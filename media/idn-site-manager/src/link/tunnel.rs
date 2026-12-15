@@ -429,17 +429,28 @@ mod tests {
     #[test]
     fn an_ended_runs_lines_change_no_status() {
         let status = Mutex::new(None);
-        set_for(&status, 1, &mut |st| st.error = Some("context canceled".into()));
+        set_for(&status, 1, &mut |st| {
+            st.error = Some("context canceled".into())
+        });
         assert!(status.lock_ok().is_none(), "off stays off");
         *status.lock_ok() = Some(Status {
             mode: "quick".into(),
             run: 2,
             ..Default::default()
         });
-        set_for(&status, 1, &mut |st| st.error = Some("context canceled".into()));
-        assert_eq!(status.lock_ok().as_ref().unwrap().error, None, "not the new run's");
+        set_for(&status, 1, &mut |st| {
+            st.error = Some("context canceled".into())
+        });
+        assert_eq!(
+            status.lock_ok().as_ref().unwrap().error,
+            None,
+            "not the new run's"
+        );
         set_for(&status, 2, &mut |st| st.connected = true);
-        assert!(status.lock_ok().as_ref().unwrap().connected, "its own run's");
+        assert!(
+            status.lock_ok().as_ref().unwrap().connected,
+            "its own run's"
+        );
     }
 
     #[test]

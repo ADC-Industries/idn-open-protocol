@@ -261,15 +261,11 @@ fn parse_args() -> Option<Args> {
                 a.lan_password = match std::env::var(&var) {
                     Ok(p) => Some(p),
                     Err(std::env::VarError::NotPresent) => {
-                        eprintln!(
-                            "idn-mixer: --lan-password-env: {var} is not set: no password"
-                        );
+                        eprintln!("idn-mixer: --lan-password-env: {var} is not set: no password");
                         None
                     }
                     Err(std::env::VarError::NotUnicode(_)) => {
-                        eprintln!(
-                            "idn-mixer: --lan-password-env: {var} is not text: no password"
-                        );
+                        eprintln!("idn-mixer: --lan-password-env: {var} is not text: no password");
                         None
                     }
                 };

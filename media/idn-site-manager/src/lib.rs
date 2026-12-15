@@ -5,8 +5,8 @@
 use idn_common::sync::LockOk as _;
 pub mod updates;
 
-use idn_open_protocol::trust::OptionScope;
 use idn_authority::Authority;
+use idn_open_protocol::trust::OptionScope;
 use idn_web::{self as web, Logins, Request, Response, Sessions};
 use std::collections::VecDeque;
 use std::io;
@@ -22,14 +22,16 @@ mod cloud;
 /// The library's sync through the site's cloud remote (§SM.8.2): the place, and what keeps
 /// it to the plan (the Node's library uses them too).
 pub use cloud::{SYNC_FOLDER, SYNC_WORK, SyncKeeper, SyncPlace};
-pub mod machines;
+#[cfg(test)]
+mod dts;
 mod machine_ops;
+pub mod machines;
 mod matrix;
 pub mod mqtt_site;
 mod netaudio;
 mod netaudio_pool;
-mod requests;
 mod reach;
+mod requests;
 mod saved;
 mod settings;
 mod site_api;
@@ -37,8 +39,6 @@ pub mod site_lists;
 pub mod site_settings;
 mod site_state;
 mod status;
-#[cfg(test)]
-mod dts;
 mod sync;
 mod tokens;
 mod voice;
@@ -48,9 +48,9 @@ mod voice;
 /// listed and revoked one by one from the command line (§SM.3.5).
 pub use tokens::{
     IssuedToken, KEEP_API_KEYS, KEEP_LOGIN_TOKENS, MAX_ISSUED, SITE_API, SiteToken, VOICE_APP,
-    chosen_tokens, is_token_id, keep_api_keys_asked, keep_login_tokens_asked,
-    live_tokens_stopped, mark_logins_off, restore_note, revoke_pending, revoke_tokens_stopped,
-    switch_off_api_keys, token_lines, utc_text,
+    chosen_tokens, is_token_id, keep_api_keys_asked, keep_login_tokens_asked, live_tokens_stopped,
+    mark_logins_off, restore_note, revoke_pending, revoke_tokens_stopped, switch_off_api_keys,
+    token_lines, utc_text,
 };
 
 mod commands;
@@ -58,10 +58,10 @@ pub mod config;
 pub mod discovery_server;
 mod events;
 mod files;
-pub mod journal;
 mod front;
 pub mod host;
 pub mod host_api;
+pub mod journal;
 pub mod link;
 pub mod presets;
 pub mod typed;
@@ -234,6 +234,7 @@ pub const BACKUP_SKIP: &[&str] = &[
     // sealed with (a restore to another machine signs in again).
     cloud::CLOUD_WORK,
     cloud::SYNC_WORK,
+    cloud::VERIFY_WORK,
     idn_cloud::sealed::KEY_FILE,
     // Voice's recordings (§SM.12): large, and written while they are made.
     "voice/rec",
@@ -332,11 +333,7 @@ fn password_chosen(
 /// running Site Manager too), then the password set as [`set_password_choosing`] sets it
 /// with the tokens kept. Nothing is written when the password is refused or the mark
 /// can't be written.
-pub fn set_password_revoking(
-    dir: &Path,
-    password: &str,
-    revoke: &[IssuedToken],
-) -> io::Result<()> {
+pub fn set_password_revoking(dir: &Path, password: &str, revoke: &[IssuedToken]) -> io::Result<()> {
     web::PasswordGate::check_password_rules(password).map_err(|_| {
         idn_common::err::invalid_input(format!(
             "the site password needs {} characters or more",
@@ -674,7 +671,9 @@ impl SiteManagerPanel {
         let s3 = state.clone();
         let gate: web::Gate = Arc::new(move |r: &web::Request| {
             s3.sessions_follow_password();
-            s3.sessions.user(r.cookie(idn_web::guard::SITE.session())).is_some()
+            s3.sessions
+                .user(r.cookie(idn_web::guard::SITE.session()))
+                .is_some()
         });
         let served = web::Server {
             tls: Some(tls),
@@ -767,7 +766,9 @@ impl SiteManagerPanel {
                         // way: the only ones a machine on the LAN only gets (a lab round).
                         // (The machine list as last made, not the whole status.)
                         if let Some(m) = &s.mqtt {
-                            m.publish_machines(&serde_json::json!({ "machines": s.machines_json() }));
+                            m.publish_machines(
+                                &serde_json::json!({ "machines": s.machines_json() }),
+                            );
                         }
                     }
                 })?;
@@ -968,7 +969,10 @@ impl State {
         }
         self.sessions_follow_password();
         let say = |line: String| idn_open_protocol::log::log(&format!("site manager: {line}"));
-        if notes.iter().any(|(k, _)| k.starts_with(tokens::REVOKE_NOTE)) {
+        if notes
+            .iter()
+            .any(|(k, _)| k.starts_with(tokens::REVOKE_NOTE))
+        {
             match tokens::apply_revoke_notes(&self.authority, store) {
                 Err(e) => wrong.push(format!(
                     "login tokens chosen at the command line not all revoked (tried again): {e}"
@@ -1122,8 +1126,14 @@ mod tests {
     #[test]
     fn a_password_notes_choice_keeps_only_when_it_says_keep() {
         let h = web::hash_password("password-one").unwrap();
-        assert_eq!(read_password_note(&password_note(&h, true)), Some((h.clone(), true)));
-        assert_eq!(read_password_note(&password_note(&h, false)), Some((h.clone(), false)));
+        assert_eq!(
+            read_password_note(&password_note(&h, true)),
+            Some((h.clone(), true))
+        );
+        assert_eq!(
+            read_password_note(&password_note(&h, false)),
+            Some((h.clone(), false))
+        );
         let odd = serde_json::json!({"hash": h, "tokens": "KEEP"}).to_string();
         assert_eq!(read_password_note(&odd), Some((h.clone(), false)));
         let none = serde_json::json!({"hash": h}).to_string();
@@ -1172,6 +1182,9 @@ mod tests {
         // One without the hash it is for (as written before): keeps nothing.
         std::fs::write(d.join(ADMIN_TOKENS_CHOICE), "keep").unwrap();
         assert!(!admin_tokens_kept(&d));
-        assert!(BACKUP_SKIP.contains(&ADMIN_TOKENS_CHOICE), "never in a backup");
+        assert!(
+            BACKUP_SKIP.contains(&ADMIN_TOKENS_CHOICE),
+            "never in a backup"
+        );
     }
 }

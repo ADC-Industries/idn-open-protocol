@@ -422,7 +422,8 @@ impl SiteMqtt {
                 said.insert(topic.clone(), text.clone());
             }
             let on = online_now[topic];
-            if let Some(what) = trust_event(was_online.get(topic).copied(), on, linked.contains(topic))
+            if let Some(what) =
+                trust_event(was_online.get(topic).copied(), on, linked.contains(topic))
             {
                 events.push(event(what, topic, text));
             }
@@ -732,12 +733,24 @@ mod tests {
     /// tell it for (lab 2026-12-12: a Node on both logged "offline" and "online" twice).
     #[test]
     fn the_trust_connection_tells_only_what_the_link_does_not() {
-        assert_eq!(trust_event(None, true, false), None, "first seen: no change");
+        assert_eq!(
+            trust_event(None, true, false),
+            None,
+            "first seen: no change"
+        );
         assert_eq!(trust_event(Some(true), true, false), None);
         assert_eq!(trust_event(Some(true), false, false), Some("offline"));
         assert_eq!(trust_event(Some(false), true, false), Some("online"));
-        assert_eq!(trust_event(Some(true), false, true), None, "the link's to tell");
-        assert_eq!(trust_event(Some(false), true, true), None, "the link's to tell");
+        assert_eq!(
+            trust_event(Some(true), false, true),
+            None,
+            "the link's to tell"
+        );
+        assert_eq!(
+            trust_event(Some(false), true, true),
+            None,
+            "the link's to tell"
+        );
     }
 
     /// A machine with a record on the link: its online and offline come from the link's

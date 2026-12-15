@@ -16,6 +16,10 @@ struct Shared {
     end: BTreeMap<String, String>,
     /// Screens taken out of the listing (unplugged).
     unplugged: std::collections::BTreeSet<String>,
+    /// The TVs by screen (`None`: no HDMI-CEC on the machine; a screen missing: none on
+    /// its connector), and what they were asked.
+    tvs: Option<BTreeMap<String, Result<TvPower, String>>>,
+    tv_asked: Vec<(TvAt, TvAsk)>,
 }
 
 struct Fake {
@@ -55,6 +59,37 @@ impl Driver for Fake {
             name: s.name.clone(),
             shared: self.shared.clone(),
         }))
+    }
+
+    fn tv(&self, at: &TvAt, ask: TvAsk) -> Option<Result<(), String>> {
+        let tv = self.tv_of(at)?;
+        self.shared.lock_ok().tv_asked.push((at.clone(), ask));
+        Some(match tv {
+            None => Err("no HDMI-CEC adapter on its connector".into()),
+            Some(Err(e)) => Err(e),
+            Some(Ok(_)) => {
+                let p = if ask == TvAsk::Standby {
+                    TvPower::Standby
+                } else {
+                    TvPower::On
+                };
+                if let Some(t) = self.shared.lock_ok().tvs.as_mut() {
+                    t.insert(at.screen.clone(), Ok(p));
+                }
+                Ok(())
+            }
+        })
+    }
+
+    fn tv_power(&self, at: &TvAt) -> Option<Result<TvPower, String>> {
+        self.tv_of(at)?
+    }
+}
+
+impl Fake {
+    fn tv_of(&self, at: &TvAt) -> Option<Option<Result<TvPower, String>>> {
+        let g = self.shared.lock_ok();
+        Some(g.tvs.as_ref()?.get(&at.screen).cloned())
     }
 }
 
@@ -562,11 +597,7 @@ fn a_feed_back_after_its_process_restarted_is_recovered() {
     // A new feed while lost: its first picture is `playing`.
     let seq = svc.event_seq();
     say(lost());
-    post(
-        &svc,
-        "feed",
-        json!({"screen": 1, "source": "LOBBY (Feed)"}),
-    );
+    post(&svc, "feed", json!({"screen": 1, "source": "LOBBY (Feed)"}));
     say(status(State::Connecting, Showing::Last));
     say(status(State::Playing, Showing::Feed));
     assert_eq!(names(seq), ["lost", "playing"]);
@@ -1255,4 +1286,127 @@ fn a_setting_change_ends_the_restart_wait() {
     );
     svc.tend();
     assert_eq!(shared.lock_ok().started.get("DP-1"), Some(&3));
+}
+
+#[test]
+fn tvs_over_hdmi_cec() {
+    let d = dir("tv");
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    // No HDMI-CEC on the machine: no TV in the state, and the command says why.
+    svc.poll_tv();
+    assert!(svc.state()["screens"][0].get("tv").is_none());
+    let r = post(&svc, "tv", json!({"screen": 1, "power": "on"}));
+    assert!(r.status.starts_with("400"), "{}", r.status);
+    assert!(body(&r)["error"].as_str().unwrap().contains("HDMI-CEC"));
+    // A TV on the second screen's connector, in standby; none on the first.
+    shared.lock_ok().tvs = Some([("HDMI-A-1".to_owned(), Ok(TvPower::Standby))].into());
+    let v = svc.version();
+    svc.poll_tv();
+    assert!(svc.version() > v);
+    let st = svc.state();
+    assert!(st["screens"][0].get("tv").is_none());
+    assert_eq!(st["screens"][1]["tv"], json!({"power": "standby"}));
+    // On, to this input: asked with the screen's setting (empty: its own adapter).
+    let r = post(
+        &svc,
+        "tv",
+        json!({"screen": "HDMI-A-1", "power": "on", "input": true}),
+    );
+    assert_eq!(r.status, "200 OK");
+    assert_eq!(body(&r)["asked"], "input");
+    {
+        let g = shared.lock_ok();
+        let (at, ask) = g.tv_asked.last().unwrap();
+        assert_eq!(
+            (at.screen.as_str(), at.cec.as_str(), *ask),
+            ("HDMI-A-1", "", TvAsk::Input)
+        );
+        assert!(!at.only_screen);
+    }
+    svc.poll_tv();
+    assert_eq!(svc.state()["screens"][1]["tv"]["power"], "on");
+    let (ev, _) = svc.events_since(0);
+    let tv = ev.iter().find(|e| e["event"] == "tv").unwrap();
+    assert_eq!(
+        (tv["power"].as_str(), tv["was"].as_str()),
+        (Some("on"), Some("standby"))
+    );
+    assert_eq!(tv["text"], "HDMI-A-1: the TV is on");
+    assert!(
+        ev.iter()
+            .any(|e| e["event"] == "tv_asked" && e["ask"] == "input")
+    );
+    // Refused: nothing asked, standby with the input, power off.
+    for b in [
+        json!({"screen": 2}),
+        json!({"screen": 2, "power": "standby", "input": true}),
+        json!({"screen": 2, "power": "off"}),
+    ] {
+        assert!(post(&svc, "tv", b.clone()).status.starts_with("400"), "{b}");
+    }
+    // A device named; then off: no TV asked, none in the state.
+    let r = post(&svc, "settings", json!({"screen": 2, "cec": "/dev/cec1"}));
+    assert_eq!(r.status, "200 OK");
+    assert_eq!(
+        post(&svc, "tv", json!({"screen": 2, "power": "standby"})).status,
+        "200 OK"
+    );
+    assert_eq!(shared.lock_ok().tv_asked.last().unwrap().0.cec, "/dev/cec1");
+    assert!(
+        post(&svc, "settings", json!({"screen": 2, "cec": "/dev/sda"}))
+            .status
+            .starts_with("400")
+    );
+    assert_eq!(
+        post(&svc, "settings", json!({"screen": 2, "cec": "off"})).status,
+        "200 OK"
+    );
+    svc.poll_tv();
+    assert!(svc.state()["screens"][1].get("tv").is_none());
+    let asked = shared.lock_ok().tv_asked.len();
+    assert!(
+        post(&svc, "tv", json!({"screen": 2, "power": "on"}))
+            .status
+            .starts_with("400")
+    );
+    assert_eq!(shared.lock_ok().tv_asked.len(), asked);
+    // `auto` is the empty setting; the screen's process never gets it.
+    assert_eq!(
+        post(&svc, "settings", json!({"screen": 2, "cec": "auto"})).status,
+        "200 OK"
+    );
+    assert!(svc.state()["screens"][1]["settings"].get("cec").is_none());
+    post(&svc, "settings", json!({"screen": 2, "cec": "/dev/cec0"}));
+    post(
+        &svc,
+        "feed",
+        json!({"screen": 2, "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    svc.tend();
+    let sent = shared
+        .lock_ok()
+        .sent
+        .get("HDMI-A-1")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        sent.iter()
+            .any(|m| matches!(m, ToChild::Settings { settings } if settings.cec.is_empty()))
+    );
+    // An adapter that can't be reached: said in the state.
+    shared.lock_ok().tvs = Some(
+        [(
+            "HDMI-A-1".to_owned(),
+            Err("/dev/cec0: no such device".to_owned()),
+        )]
+        .into(),
+    );
+    svc.poll_tv();
+    let tv = &svc.state()["screens"][1]["tv"];
+    assert_eq!(
+        (tv["power"].clone(), tv["error"].as_str()),
+        (Value::Null, Some("/dev/cec0: no such device"))
+    );
 }

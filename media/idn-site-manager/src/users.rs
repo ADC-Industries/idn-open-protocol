@@ -37,13 +37,16 @@ fn unknown_hash() -> Option<&'static str> {
 }
 
 /// The site's users and audit, kept in `dir`.
+/// The users file as last read: its change time, its size, and the users.
+type UsersRead = (std::time::SystemTime, u64, serde_json::Map<String, Value>);
+
 pub struct Users {
     dir: PathBuf,
     /// One writer at a time (the file is read, changed and written whole).
     lock: Mutex<()>,
     /// The users as last read, with the file's change time and size then: the file is read
     /// again only when it changed (every request checks a role).
-    cache: Mutex<Option<(std::time::SystemTime, u64, serde_json::Map<String, Value>)>>,
+    cache: Mutex<Option<UsersRead>>,
     /// The audit (`web::audit`: the same lines as the engines'); into the store while the
     /// link component runs (its sink).
     log: std::sync::Arc<idn_web::audit::Audit>,
@@ -343,6 +346,7 @@ pub fn needs(cmd: &str, body: &Value) -> Role {
         | "receiver_latency"
         | "logs"
         | "identify"
+        | "link_test"
         | "network-devices/do"
         | "network-devices/pool" => Role::Operator,
         "routing_preset" if body["action"] != "delete" => Role::Operator,
@@ -365,6 +369,8 @@ pub const POST_PATHS: &[&str] = &[
     "logs",
     "identify",
     "restart",
+    "link_test",
+    "link_need",
     "api_key",
     "api_key_revoke",
     "node",
@@ -390,6 +396,7 @@ pub const POST_PATHS: &[&str] = &[
     "backup_now",
     "cloud_backup",
     "cloud_backup_now",
+    "cloud_backup_verify",
     "cloud_drive_start",
     "cloud_drive_finish",
     "restore",

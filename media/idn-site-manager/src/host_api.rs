@@ -2,8 +2,8 @@
 //! as they happen ([`SiteEvent`], from [`Handle::events`](crate::host::Handle::events)), who
 //! a change is made for ([`Caller`]), and each machine's health ([`DeviceHealth`]).
 
-use idn_common::sync::LockOk as _;
 use idn_authority::{Authority, NodeReport};
+use idn_common::sync::LockOk as _;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -573,9 +573,8 @@ impl LastSeen {
                     health,
                     // (On the link alone: the version its hello said, and when the link
                     // last heard from it.)
-                    version: attr("build").or_else(|| {
-                        side.map(|l| l.version.clone()).filter(|v| !v.is_empty())
-                    }),
+                    version: attr("build")
+                        .or_else(|| side.map(|l| l.version.clone()).filter(|v| !v.is_empty())),
                     node_started,
                     machine: rep.and_then(DeviceMachine::from_report),
                     last_seen: last.map(|(at, _)| *at).or_else(|| {

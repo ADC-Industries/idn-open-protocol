@@ -166,24 +166,41 @@ pub(crate) fn site(sm: &SiteManager) -> serde_json::Value {
         "hold_days": sm.hold_days(),
         // Screen sessions start without asking the person at the machine (§SM.10.2).
         "remote_unattended": sm.remote_unattended(),
+        // What the site needs of a machine's link (idn-link.md §L.4.9).
+        "link_need": sm.link_need(),
     })
 }
 
-/// `PUT /api/site {hold_days?, remote_unattended?}` (admins): the site's settings changed
-/// by `by`, those left out kept: the hold for messages no application has taken, then
-/// unattended remote support. The changes made audited together (`site.settings`, what
-/// each was and is), also when the second then fails; a hold refused: nothing changed,
-/// nothing audited.
+/// `PUT /api/site {hold_days?, remote_unattended?, link_need?}` (admins): the site's
+/// settings changed by `by`, those left out kept: what the site needs of a machine's link
+/// (idn-link.md §L.4.9, those of its fields given), the hold for messages no application
+/// has taken, then unattended remote support. The changes made audited together
+/// (`site.settings`, what each was and is), also when a later one then fails; the first
+/// refused: nothing changed, nothing audited.
 pub(crate) async fn site_set(
     sm: &SiteManager,
     hold_days: Option<u32>,
     remote_unattended: Option<bool>,
+    link_need: Option<crate::link::server::LinkNeedChange>,
     by: &str,
 ) -> Result<(), ApiError> {
     let mut changed = serde_json::Map::new();
+    if let Some(change) = link_need {
+        let before = sm.link_need();
+        let after = off_workers(sm, move |sm| sm.set_link_need(&change)).await?;
+        changed.insert(
+            "link_need".into(),
+            serde_json::json!({ "from": before, "to": after }),
+        );
+    }
     if let Some(days) = hold_days {
         let before = sm.hold_days();
-        off_workers(sm, move |sm| sm.set_hold_days(days)).await?;
+        if let Err(e) = off_workers(sm, move |sm| sm.set_hold_days(days)).await {
+            if !changed.is_empty() {
+                sm.audit(by, "", "site.settings", changed.into());
+            }
+            return Err(e);
+        }
         changed.insert(
             "hold_days".into(),
             serde_json::json!({ "from": before, "to": days }),

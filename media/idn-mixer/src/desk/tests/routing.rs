@@ -277,10 +277,7 @@ fn a_hidden_solo_leaves_the_monitor_and_a_pan_is_held() {
     d.set_routed(vec![true, true]);
     let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK), sine(700.0, 0.25, b * BLOCK)];
     let out = run(&mut d, 20, input);
-    assert!(
-        peak(&out[MONITOR]) > 0.1,
-        "the solo on the headphones"
-    );
+    assert!(peak(&out[MONITOR]) > 0.1, "the solo on the headphones");
     let mut s = d.settings().clone();
     s.channels[0].shown = Some(false);
     d.set(s, false);
@@ -326,10 +323,7 @@ fn a_matrix_takes_an_fx_return() {
     d.set(s, false);
     let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK)];
     let out = run(&mut d, 50, input);
-    let (fx, matrix) = (
-        level(&out[fx_out(0)], 0.5),
-        level(&out[matrix_out(0)], 0.5),
-    );
+    let (fx, matrix) = (level(&out[fx_out(0)], 0.5), level(&out[matrix_out(0)], 0.5));
     assert!(fx > -20.0, "FX 1 has the channel: {fx}");
     assert!(
         (matrix - fx).abs() < 0.2,
@@ -364,7 +358,10 @@ fn an_fx_return_goes_into_the_aux_buses() {
     assert!(peak(&out[2]) < 1e-6, "aux 1 has no send from it");
     // The mono aux: both sides' mean (the left alone: half), the same on both.
     let (l, r) = (level(&out[4], 0.5), level(&out[5], 0.5));
-    assert!((l - (fx - 6.0)).abs() < 0.3 && (l - r).abs() < 0.01, "aux 2: {l} / {r}");
+    assert!(
+        (l - (fx - 6.0)).abs() < 0.3 && (l - r).abs() < 0.01,
+        "aux 2: {l} / {r}"
+    );
     // The stereo aux: side for side, 6 dB down.
     assert!(
         (level(&out[6], 0.5) - (fx - 6.0)).abs() < 0.3 && peak(&out[7]) < 1e-6,
@@ -401,7 +398,10 @@ fn a_bus_with_its_loudness_on_is_metered() {
     assert!(aux1.2 > -30.0, "integrated: {aux1:?}");
     assert_eq!(main.0, d.meters().lufs_m);
     assert!(m[STREAM_STRIP].is_some(), "the stream bus's always");
-    assert!(m[2].is_none() && m[BUS_STRIPS - 1].is_none(), "not asked for");
+    assert!(
+        m[2].is_none() && m[BUS_STRIPS - 1].is_none(),
+        "not asked for"
+    );
     // Off: no reading; on again: afresh.
     let mut s = d.settings().clone();
     s.aux[0].loudness = false;
@@ -531,7 +531,10 @@ fn bus_channels_are_numbered_in_order() {
     assert_eq!(l[fx_out(0)], format!("{} L", s.fx[0].name));
     assert_eq!(l[STREAM], "Stream L");
     assert_eq!(s.outputs[MONITOR], format!("bus:{MONITOR}"));
-    assert_eq!(s.outputs[matrix_out(0) - 1], format!("bus:{}", matrix_out(0) - 1));
+    assert_eq!(
+        s.outputs[matrix_out(0) - 1],
+        format!("bus:{}", matrix_out(0) - 1)
+    );
     assert!(s.outputs[matrix_out(0)].is_empty());
     assert_eq!(matrix_out(0), 52, "as many patched by default as before");
     assert_eq!(Tap::parse("bus:85"), Tap::Bus(85));

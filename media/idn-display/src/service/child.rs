@@ -19,6 +19,8 @@ pub struct Programs {
     /// handed a lease of its connector.
     #[cfg(target_os = "linux")]
     kms: Mutex<Option<crate::kms::Lessor>>,
+    /// One HDMI-CEC conversation at a time (the command's and the power asked).
+    cec: Mutex<()>,
 }
 
 impl Programs {
@@ -28,6 +30,7 @@ impl Programs {
             exe: std::env::current_exe().unwrap_or_else(|_| "idn-display".into()),
             #[cfg(target_os = "linux")]
             kms: Mutex::new(None),
+            cec: Mutex::new(()),
         }
     }
 }
@@ -106,6 +109,38 @@ impl Driver for Programs {
                 })
                 .collect(),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tv(&self, at: &super::TvAt, ask: super::TvAsk) -> Option<Result<(), String>> {
+        use crate::cec::{self, Found};
+        let p = match cec::adapter_for(at) {
+            Found::None => return None,
+            Found::Err(e) => return Some(Err(e)),
+            Found::NotThis(all) => {
+                let all: Vec<String> = all.iter().map(|p| p.display().to_string()).collect();
+                return Some(Err(format!(
+                    "no HDMI-CEC adapter says it is on this screen's connector: set its cec to \
+                     one of {}",
+                    all.join(", ")
+                )));
+            }
+            Found::At(p) => p,
+        };
+        let _one = self.cec.lock_ok();
+        Some(cec::Adapter::open(&p).and_then(|mut a| cec::ask(&mut a, ask)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tv_power(&self, at: &super::TvAt) -> Option<Result<super::TvPower, String>> {
+        use crate::cec::{self, Found};
+        let p = match cec::adapter_for(at) {
+            Found::None | Found::NotThis(_) => return None,
+            Found::Err(e) => return Some(Err(e)),
+            Found::At(p) => p,
+        };
+        let _one = self.cec.lock_ok();
+        Some(cec::Adapter::open(&p).and_then(|mut a| cec::power(&mut a)))
     }
 
     fn start(&self, screen: &ScreenInfo) -> Result<Box<dyn ChildLink>, String> {

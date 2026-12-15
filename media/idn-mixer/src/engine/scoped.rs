@@ -360,8 +360,8 @@ pub enum Access {
         scope: String,
         target: Result<BusTarget, String>,
     },
-    /// One IEM mix (§M.26): the scope as written and the mix's id.
-    Iem { scope: String, mix: String },
+    /// IEM mixes (§M.26): the scope as written and the mixes' ids, in order.
+    Iem { scope: String, mixes: Vec<String> },
 }
 
 impl Access {
@@ -374,7 +374,7 @@ impl Access {
             },
             Scope::Iem(m) if who.ready() => Access::Iem {
                 scope: who.scope.as_string(),
-                mix: m.clone(),
+                mixes: m.clone(),
             },
             _ => match who.may_change() {
                 Ok(()) => Access::All,
@@ -389,12 +389,13 @@ impl Access {
     }
 }
 
-/// A refusal of something an IEM mix's token may not do or read.
+/// A refusal of something an IEM mix's token may not do or read (`mix`: its mixes,
+/// comma-separated).
 pub fn outside_mix(mix: &str, what: &str) -> String {
     format!("outside this token's IEM mix ({mix}): {what}")
 }
 
-/// Whether `who` is limited to one IEM mix (§M.26; its reads too).
+/// Whether `who` is limited to its IEM mixes (§M.26; its reads too).
 pub fn limited_to_mix(who: &Who) -> bool {
     who.ready() && matches!(who.scope, Scope::Iem(_))
 }
@@ -405,14 +406,21 @@ pub fn limited(who: &Who) -> bool {
     limited_to_bus(who) || limited_to_mix(who)
 }
 
-/// Whether an `iem:<mix>` token may run `cmd` with body `v`: `iem_mix` on its own mix
+/// Whether an `iem:<mix>,…` token may run `cmd` with body `v`: `iem_mix` on its own mixes
 /// alone (§M.26).
-fn mix_permits(mix: &str, cmd: &str, v: &Value) -> Result<(), String> {
+fn mix_permits(mixes: &[String], cmd: &str, v: &Value) -> Result<(), String> {
+    let mine = || mixes.join(",");
     match cmd {
-        "iem_mix" if v["id"].as_str() == Some(mix) => Ok(()),
-        "iem_mix" => Err(outside_mix(mix, "another mix")),
+        "iem_mix"
+            if v["id"]
+                .as_str()
+                .is_some_and(|m| mixes.iter().any(|x| x == m)) =>
+        {
+            Ok(())
+        }
+        "iem_mix" => Err(outside_mix(&mine(), "another mix")),
         other => Err(outside_mix(
-            mix,
+            &mine(),
             &format!("{other} is not a change of this mix"),
         )),
     }
@@ -434,7 +442,7 @@ impl Console {
         if let (true, Scope::Iem(m)) = (limited_to_mix(who), &who.scope) {
             return Access::Iem {
                 scope: who.scope.as_string(),
-                mix: m.clone(),
+                mixes: m.clone(),
             };
         }
         if !limited_to_bus(who) {
@@ -451,6 +459,15 @@ impl Console {
     /// with why not ("read-only", "outside this token's bus (aux 5): …"). A bus token may
     /// change the channels' sends into its bus and the bus's master; nothing else.
     pub fn permits(&self, who: &Who, cmd: &str, v: &Value) -> Result<(), String> {
+        // Not a change of the desk: what a phone of `who`'s plays, checked against its
+        // session ([`Console::iem_playing`]); a read token's phone says it too.
+        if cmd == "iem_playing" {
+            return if who.ready() {
+                Ok(())
+            } else {
+                who.may_change().map_err(str::to_owned)
+            };
+        }
         if let (true, Scope::Iem(m)) = (limited_to_mix(who), &who.scope) {
             return mix_permits(m, cmd, v);
         }
@@ -461,7 +478,7 @@ impl Console {
         match Access::of(who, &s) {
             Access::All => Ok(()),
             Access::ReadOnly(e) => Err(e),
-            Access::Iem { mix, .. } => mix_permits(&mix, cmd, v),
+            Access::Iem { mixes, .. } => mix_permits(&mixes, cmd, v),
             Access::Bus { target, .. } => {
                 let t = target.map_err(|e| format!("outside this token's bus ({e})"))?;
                 t.permits(&s, cmd, v)
@@ -474,7 +491,7 @@ impl Console {
     pub fn state_for(&self, who: &Who) -> Value {
         match self.access(who) {
             Access::Bus { scope, target } => self.bus_state(&scope, &target),
-            Access::Iem { scope, mix } => self.iem_token_state(&scope, &mix),
+            Access::Iem { scope, mixes } => self.iem_token_state(&scope, &mixes),
             _ => self.state(),
         }
     }
@@ -753,6 +770,21 @@ mod tests {
             c.permits(&holder("iem:band"), "channel", &json!({}))
                 .unwrap_err()
                 .contains("outside this token's IEM mix (band)")
+        );
+        // A token of several mixes changes each of them, and no other.
+        let two = holder("iem:band,keys");
+        for m in ["band", "keys"] {
+            assert!(c.permits(&two, "iem_mix", &json!({"id": m})).is_ok(), "{m}");
+        }
+        assert!(
+            c.permits(&two, "iem_mix", &json!({"id": "drums"}))
+                .unwrap_err()
+                .contains("outside this token's IEM mix (band,keys): another mix")
+        );
+        // Which mix a phone plays is no change of the desk: a read token's phone says it.
+        assert!(
+            c.permits(&holder("read"), "iem_playing", &json!({}))
+                .is_ok()
         );
         // The audit: carol's changes, done and refused.
         let log = c.audit().newest(100);

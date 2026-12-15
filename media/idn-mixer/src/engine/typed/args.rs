@@ -200,6 +200,48 @@ pub struct AfvPatch {
     pub fade: Option<f32>,
 }
 
+/// Feedback detection's settings (§M.31; only the keys given change). Each is held to its
+/// range.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedbackPatch {
+    /// A ring's least level, dBFS (−90 to 0; default −50).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_level_db: Option<f32>,
+    /// How far a ring stands above its neighbouring frequencies, dB (6 to 40; default 15).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub above_neighbours_db: Option<f32>,
+    /// How far above the spectrum's average, dB (0 to 40; default 10).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub above_average_db: Option<f32>,
+    /// A peak with a partial (2 to 6 times it, or it 2 to 6 times another) within this many dB of it is music or a voice, dB (6 to 60; default 25).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harmonics_db: Option<f32>,
+    /// How much a ring has grown since first heard, dB (0 to 30; default 3; 0: a steady tone counts too).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rise_db: Option<f32>,
+    /// How long a peak lasts before it is a ring, ms (100 to 2000; default 250).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persist_ms: Option<f32>,
+    /// How long a ring is gone before it is over, ms (200 to 10000; default 1000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_ms: Option<f32>,
+    /// A notch's depth when placed, and its step deeper, dB (3 to 30; default 9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notch_db: Option<f32>,
+    /// The deepest a notch goes, dB (notch_db to 40; default 18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notch_max_db: Option<f32>,
+    /// A notch's width as a Q (5 to 100; default 30).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notch_q: Option<f32>,
+    /// A notch whose ring has gone is let go after this long, s (0: kept until cleared; up to 3600; default 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notch_hold_s: Option<f32>,
+    /// Notches a bus may have (1 to 6; default 6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notches: Option<usize>,
+}
+
 /// The desk's X32 setting (only the keys given change).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct X32Patch {

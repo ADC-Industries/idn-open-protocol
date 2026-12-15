@@ -186,8 +186,7 @@ pub(super) fn online_events(
                 .find(|r| &r.fingerprint == fp)
                 .and_then(|r| r.report.attr("name").map(str::to_owned));
             let record = record_name(fp);
-            let name =
-                crate::machines::name_now(reported.as_deref(), record.as_deref(), enrolled);
+            let name = crate::machines::name_now(reported.as_deref(), record.as_deref(), enrolled);
             let (name_ev, text) = if *on {
                 ("device_online", format!("{name} is connected"))
             } else {
@@ -535,7 +534,9 @@ impl EventsThread {
             }
             let link = link_sm.as_ref().and_then(|w| w.upgrade());
             online_events(&a, &ev, &mut online, |fp| {
-                link.as_ref().and_then(|sm| sm.machine_now(fp)).map(|m| m.name)
+                link.as_ref()
+                    .and_then(|sm| sm.machine_now(fp))
+                    .map(|m| m.name)
             });
             if let Some(e) = e {
                 // A machine asking for its newest release: answered (§N.42).

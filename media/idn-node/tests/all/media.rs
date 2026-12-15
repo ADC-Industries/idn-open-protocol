@@ -5,9 +5,9 @@
 use crate::common;
 use common::{event, free_port, poll, poll_every};
 
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::node::Node;
-use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_open_protocol::xml::Element;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -337,6 +337,32 @@ fn a_program_uses_the_sites_library() {
     assert_eq!(status, 404);
     // Not a library item: refused.
     assert!(lib.link("../secret.mp4").is_err());
+    // Its preview copy (IDN Data makes it, by the item's lasting id): none yet, then a
+    // link to it with byte ranges, named as the item.
+    assert!(lib.proxy_link(&w.id).is_err());
+    let copy: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let at = idn_library::proxy_file(&dir, &w.id);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, &copy).unwrap();
+    let purl = lib.proxy_link(&w.id).unwrap();
+    assert!(purl.ends_with("/Welcome.mp4"), "{purl}");
+    let purl = purl.replacen(
+        purl.split("://").nth(1).unwrap().split(':').next().unwrap(),
+        "127.0.0.1",
+        1,
+    );
+    let (status, body) = idn_web::httpc::request(
+        "GET",
+        &purl,
+        &[("Range".into(), "bytes=100-199".into())],
+        None,
+        false,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!((status, body.as_slice()), (206, &copy[100..200]));
+    assert!(lib.proxy_link("../secret.mp4").is_err());
+    std::fs::remove_file(&at).unwrap();
     // A download asked for: queued for IDN Data on A.
     let job = lib
         .download("https://example.com/v", "1080p", "Test", "Sunday")

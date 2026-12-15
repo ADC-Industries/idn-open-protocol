@@ -182,6 +182,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | desk | `clock_device_missing` | device: the transmitter chosen as the clock isn't followed (not received, or stopped) for 6 s (`over`) |
 | desk | `overloaded` | part `dsp`, block_ms, period_ms, dsp_load_pct, late_blocks, slow_blocks (`over`) |
 | desk | `iem_phone_dropped` | mix, peer, client, user, reason (`timeout`, `token`) |
+| desk | `feedback` | bus, strip, name, hz, level_db, notch_db (null in `detect` mode); `over` (a ring gone, or cleared): bus, strip, name, hz |
 | listening | `listener_dropped` | channel, peer, reason (on the Node's channel and log) |
 | Node | `join_denied`, `revoked`, `join_code_expired`, `join_code_burned`, `site_error` | error |
 | Node | `join_code_wrong` | tries_left (again at each wrong try) |
@@ -199,6 +200,11 @@ log (through the Node; the same event about the same thing once a minute at most
 | Site Manager | `join_code_wrong` | machine, address, tries_left |
 | Site Manager | `join_code_burned` | id, why |
 | Site Manager | `join_code_expired` | id |
+| Site Manager | `site_link_slow` | machine, fingerprint, reasons (`rtt`, `loss`, `test_up`, `test_down`), rtt_ms, bandwidth: a machine's link to the Site Manager counts as slow, once as it starts (`warning`) and once as it ends (`ok`, `over`) |
+| Site Manager | `site_link_tested` | machine, fingerprint, transport, test: a link test ended (`info`; `warning` under what was needed; `error` failed) |
+| Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok: a cloud backup copy failed after its last finished run, once until it finishes again (`over` then; `gone` when the copy is no longer made) |
+| Site Manager | `cloud_backup_overdue` | machine, fingerprint, job, folder, last_ok, days, since: a copy not finished for `overdue_days` (`over` when it finishes; `gone` as above) |
+| Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
 | Site Manager | any machine's event | its fields, fingerprint, app |
 
 `problems` per engine: switcher `lost`, `format_mismatch`, `camera_unreachable`,
@@ -292,7 +298,9 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
     (…)`. It reads the IEM channels and its mix (`state`, the push channel), the IEM
     channels' meters, `controls`, `schema` and `GET /api/v1/iem`; other pages 403; no
     audit. It may take the IEM flow (idn-iem.md). Details in §4.
-    Another engine treats it as `read`.
+    Another engine treats it as `read`. A token may name several mixes,
+    `iem:<mix>,<mix>,…` (at most 64): `iem_mix` on each of them, and the phone switches
+    between them without reconnecting.
 - **Showing one:** `Authorization: Bearer idn1.…` on any request. On the push channel the
   same header, or `?token=` on the upgrade, or a first message `{"token": "idn1.…"}`
   (answered `{"type": "token", "ok", "user", "scope"}`; nothing is sent before it, and
@@ -478,7 +486,7 @@ program around it (`idn mixer`) adds HTTP. HTTP `GET`: `state`, `schema`, `meter
 (`ch[i]` = [in peak, in RMS, out peak, out RMS, gate, comp, limiter, de-esser gain
 reductions], `out[j]` = [peak, RMS], `bus_gr`, `lufs` [M, S, I]), `spectrum?channel`,
 `plugins`, `plugin_levels`, `plugin_params`, `routing`, `routing/levels`, `recordings`,
-`controls`, `events`. Commands: `GET /api/v1/schema`. Locked (`lock`), only `lock`,
+`controls`, `feedback`, `events`. Commands: `GET /api/v1/schema`. Locked (`lock`), only `lock`,
 `iem_mix`, `latency_test`, `identify_input` and `identify_receiver` are taken (identify
 without a tone: a tone is refused while locked).
 
@@ -602,8 +610,14 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
 - **State** `iem {channels, layout, mixes (with who), phones, unicast, max_phones, port,
   multicast, source, frames, packets, …}`; `snapshots_iem`.
 - **An `iem:<mix>` token's state:** `{version, name, locked, scope, channels, layout, mix,
-  error}`; its meters `{ch}` (the IEM channels' rows in flow order). Its push channel
+  mixes, error}` (`mixes`: each of its mixes on the desk, in the token's order; `mix` the
+  first; `error` when none is on the desk); its meters `{ch}` (the IEM channels' rows in flow order). Its push channel
   gets a state only when this changes (not for every desk change).
+- **Which mix a phone plays:** `iem_playing {"client", "mix"}` (the phone library sends
+  it; `client` the session's id in hex, as `iem.phones` lists it): the session must be the
+  caller's user's, and an `iem:` token's mix one of its own. Until then an `iem:` token's
+  session plays its first mix. The mixes' `who`, `iem.phones[].mix` and the events below
+  follow it.
 - **A phone dropped** (no keepalive within the timeout, or its token withdrawn): an
   `iem_phone_dropped` event `{mix, peer, client, user, reason}`.
 - **Snapshots:** `snapshot_save {"name", "include_iem": true}` holds the mixes and marks;
@@ -612,14 +626,19 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   route the channel's program output (`voice-out`) to a desk input like any IDN source.
 - **Where each input's sound comes from** (idn-mixer.md §M.28.3): the state's
   `input_sources`, one per desk input, `{input, kind (idn|net|card|null), label, via,
-  via_channel, machine, origin: {kind, device, channel} | null, talkers?}`: e.g. an IDN
-  route from `FOH (Stage box)` channel 5 whose origin is `{network_device, "Stage Box
-  Left", "Mic 5"}`, or a network-audio ring input `via` the local device with the device
-  and channel its receive channel subscribes to. `talkers` (only for a transmitter that
+  via_channel, machine, origin: {kind, device, channel} | null, talkers?, talkers_ids?}`:
+  e.g. an IDN route from `FOH (Stage box)` channel 5 whose origin is `{network_device,
+  "Stage Box Left", "Mic 5"}`, or a network-audio ring input `via` the local device with
+  the device and channel its receive channel subscribes to. `talkers` (only for a transmitter that
   sends `<idn_talkers>` metadata, such as a Voice channel's `voice-out`): who is talking
   on it now, `["Alice", "Bob"]`, `[]` while nobody; while not empty the input's name in
-  `input_names` and `label` is `"<usual name>: Alice, Bob"`. Forgotten when the route
-  goes. Typed: `idn_mixer::engine::InputSource` (`talkers: Option<Vec<String>>`).
+  `input_names` and `label` is `"<usual name>: Alice, Bob"`. `talkers_ids` (with
+  `talkers`, same order): each talker's lasting id, `["alice", "handset:7"]`, the same
+  through a rename and apart from a namesake (a site user's name, a handset's
+  `handset:<id>` or `driver:<id>`, as Voice's `talkers` give it as `key`); null for a
+  talker the sender gave none (a guest, an older sender): match your own rows by it, not
+  by name. Forgotten when the route goes. Typed: `idn_mixer::engine::InputSource`
+  (`talkers: Option<Vec<String>>`, `talkers_ids: Option<Vec<Option<String>>>`).
 - **The phone's side** is IDN's mixing library, `idn_iem::receiver` (Rust) with a C ABI
   for Kotlin and Swift (`media/idn-iem/include/idn_iem.h`): connect with the desk's
   address, a token and the site CA (`Trust::Certificate`, from `GET /api/v1/site_ca`;
@@ -656,6 +675,16 @@ card's or device's rate against its label; `source` what it follows now: `card`,
 `clock_device` while `"device"` is chosen is refused; both are kept with the desk, not
 taken from snapshots. When the named transmitter isn't followed for 6 s the automatic
 choice stands in and the problem `clock_device_missing` is raised. 16 DCAs.
+
+**Multitrack recording and virtual soundcheck.** `record_start {"channels": [1, 2, 5] |
+null, "name": "Sunday"}` (null: the channels on the desk) records each chosen channel's
+input as it arrives, before any processing, to its own 32-bit float WAV, one folder a
+recording (the program's `--recordings DIR`, default `recordings` in its state folder);
+crash-safe to the last two seconds. `record_stop` ends it; `GET /api/v1/recordings` lists
+them. `soundcheck {"name": "Sunday" | null}` plays a recording in place of the live
+inputs, `soundcheck_transport {"action": "play" | "pause" | "locate" | "loop", "seconds",
+"on"}` moves it, and `soundcheck_live {"n", "live": true}` keeps a channel live. Details:
+`media/idn-mixer/README.md`.
 
 **Who listens to each output.** The state's `listeners`: `{"desk": [...], "<endpoint id>":
 [...]}`, the desk's own output and each endpoint's, every receiver connected as `{name,
@@ -702,7 +731,12 @@ identify. A router passes on at most one request per transmitter a second.
   `post_fader` (null: as `pre` says).
 Buses: `dim_db` (−60–0, default −20). Talkback: `dim_main` (the main down this much while
 talking, −40–0) and `to_iem` (its microphone a lane of the IEM flow, heard there while
-talkback is on). DCAs and mute groups: `color` (`#rrggbb`). Commands: `channel_reset {n}`
+talkback is on); `iem_mixes` (the IEM mixes it reaches, ids; `[]` or `"all"`: every
+mix), `iem_db` (its level on those phones, −40–+10, default 0: played over the
+musician's own mix, whatever they set for that channel) and `iem_dim_db` (the rest of
+their mix down this much while it is heard, −40–0, default −10). Talk to one musician:
+`talkback {"on": true, "iem_mixes": ["bass"]}`; a reached mix's state then has
+`"talkback": {"on": true, "level_db", "dim_db"}`. IEM mixes: at most 64. DCAs and mute groups: `color` (`#rrggbb`). Commands: `channel_reset {n}`
 (fresh processing, levels and sends; name, colour, inputs, failover, place and link
 kept); `snapshot_recall {name, scope: {…, parts: ["levels"|"sends"|"processing"|
 "inputs"|"names"]}, fade_s (0–10)}`; `snapshot_order {names}` (the state's `snapshots`
@@ -717,6 +751,27 @@ output_delay_ms, total_ms, measured}`; `latency_test {output, input}` sends a cl
 of a desk output (silent otherwise while it runs) and listens for it on a desk input
 looped back to it (cable, card loopback or a network route), answering `{ms, samples}`
 within about 2 s.
+
+**Feedback detection** (spec §M.31). Each bus strip's `feedback`: `off`, `detect` (a ring
+reported) or `notch` (reported, and a narrow notch placed at it, apart from the bus's EQ);
+default `detect` on aux 1–16, `off` elsewhere. A ring is a narrow peak (60 Hz–16 kHz)
+standing above its neighbours and the spectrum's average, with no harmonic family, at one
+frequency for `persist_ms`, and growing; music, speech and noise are not.
+- The desk's settings: `desk {"feedback": {min_level_db (−50), above_neighbours_db (15),
+  above_average_db (10), harmonics_db (25), rise_db (3), persist_ms (250), release_ms
+  (1000), notch_db (9), notch_max_db (18), notch_q (30), notch_hold_s (0: kept until
+  cleared), notches (6, at most 6)}}`; ranges in `controls` (`desk.feedback`). Mode and
+  settings are kept with the desk, not taken from snapshots.
+- State `feedback {buses: [{strip, bus, name, mode, rings: [{hz, level_db}], notches:
+  [{hz, depth_db}]}]}` (each watched bus, and any still holding a notch); also `GET
+  /api/v1/feedback`.
+- Event `feedback` (warning), text `feedback at 2.5 kHz on Monitor 2` (`: notched 9
+  dB` in `notch` mode); over or cleared: level `ok`, `over: true`.
+- `feedback_clear {bus? | group? | matrix? | fx?}`: that bus's notches lifted (they glide
+  out) and its rings ended, or every bus's with none named. Notches are never saved
+  (snapshots, the desk's file); they survive a recall and are gone on a restart.
+- Library: `Console::feedback() -> FeedbackView`, `Console::clear_feedback(Option<usize>)`;
+  typed `Command::FeedbackClear`, `FeedbackPatch`.
 
 ## 5. The Site Manager
 
@@ -878,6 +933,32 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     IDN Node's library, a site member asks `lib.link(id)` (a link with its own token, for
     a while). There are no links opened with a host program's long-lived key: the key
     would cross the network in plain HTTP.
+  - Preview copies (added 2026-12-15): on an IDN Node's library, IDN Data makes a small
+    copy of each video for scrubbing: H.264 + AAC in MP4 with its index at the front, at
+    most 540 lines high (aspect kept, never scaled up), about 1500 kbit/s, a keyframe
+    every second, the first sound track as stereo AAC 128 kbit/s; one at a time, at the
+    lowest priority, taking up to about three cores while a copy is made. A video no higher than a copy and at most about twice its bit rate gets
+    none (it is its own preview); pictures and sound get none. Every item says
+    `Item::proxy`: `null` (none known), or `{state: "making" | "ready" | "failed" |
+    "none", size?, height?, error?}` (`ready`: its bytes and lines; `failed`: why; a
+    refusal by ffmpeg is not tried again until the file changes, running out of time or
+    room is tried again after an hour, doubling to a day; a video ffprobe can't read, or
+    one looked at on a machine without FFmpeg's `ffmpeg` and `ffprobe` programs, is
+    `failed` saying so, and is looked at again once the programs are there; a video file
+    with sound alone gets none). It is made again when the item's file or the settings
+    change, and removed with the item. The copies use libx264 when the machine's ffmpeg
+    has it, else OpenH264 (the LGPL FFmpeg shipped with IDN). Low priority keeps them
+    out of the desk's way only while the machine has free cores: on a machine held to a
+    CPU quota (a VM or container capped by its cgroup), the copies take from the same
+    quota and the desk can run late, so turn previews off there or give it more room.
+    `Library::proxy_link(id)` (`idn.library.proxy`) gives a link to it, `{url, expires,
+    size}`, with the same token, life and byte ranges as `link`; an error while there is
+    none. The settings are the library's: `Library::set_previews(on, height, kbps)`
+    (administrators; `idn.library.settings {"previews": {"on"?, "height"?, "kbps"?}}`;
+    defaults on, 540 lines (144–1080), 1500 kbit/s (200–8000)), shown in `space()` as
+    `previews`. A copy is kept at `.library/proxies/HASH.mp4`
+    (`idn_library::proxy_file(dir, id)`, the thumbnail's name, so it goes with a moved
+    item). A host serving a library of its own has no IDN Data: no copies.
 - `join_own_site(dir, name, role)`: a service on the Site Manager's own machine (such as a host's library)
   joins the site as a member, approved at once, and gets its `Enrollment` (for
   `channel/1`). Its identity and certificate live in `dir`. After a site restore (or a
@@ -1013,13 +1094,15 @@ What a UI needs worked out, served (the page's logic once):
   node_values, down_waiting, attention}`. `connections`: `trust` (the LAN trust connection), `link`;
   `node`: its Node's last report (null without one); `link`: its record on the link
   (`topic`, `tags`, `version`, `carrier`, `enrolled_ms`, `last_seen_ms`, `left`, `online`
-  with its transport; null without one); `compat`: its version against this Site Manager
+  with its transport, `rtt_ms` and `bandwidth` (see "Link bandwidth" below); null without
+  one); `compat`: its version against this Site Manager
   (null without a link record); `health` / `node_values`: its `health/` and `node/…`
   values by name, `{value, time_ms, quality}`; `down_waiting`: the `to/` items kept for
   it until its link is back (0 without a link); `attention`: its problems, as below.
 - `status.attention`: machines needing attention, `[{fingerprint, machine, problems}]`
   (`offline`, `service_failed`, `update_failed`, `update_rolled_back`,
-  `version_mismatch`, `clock_unlocked`, and the Node's own problems); `status.versions`
+  `version_mismatch`, `clock_unlocked`, `site_link_slow`, and the Node's own problems);
+  `status.versions`
   `{site_manager, build, mismatched: [{fingerprint, machine, version, build}]}`;
   `status.rollout` `{version, state, sent, ok, failed, waiting}` (null with no rollout).
 - `POST route_cell {receiver_id, ch, tx_id, tx_ch, on?}` (operator; `on`: wanted state,
@@ -1129,6 +1212,49 @@ offers them all (lab runs only).
 - Read only (`netaudio.read_only` on any machine) refuses every change; reading still
   works. The device list shows the new value within a few seconds (the Node has it read
   again).
+
+### Link bandwidth (idn-link.md §L.4.9)
+
+Per machine on the link, what its link to the Site Manager carries, loses and takes for a
+round trip, and on demand a short test of what it can carry: a program reads them before
+it starts a service on that machine and warns when the connection is too slow. **Up** is
+what the machine sends to the Site Manager, **down** what it receives. Units: kbit/s
+(1000 bits), ms, %.
+
+- In `GET machines`, `link.online`: `rtt_ms` (the Site Manager's ping, ms) and
+  `bandwidth {up_kbps, down_kbps, up_loss_pct, down_loss_pct, sample_ms, at_ms, slow,
+  slow_since_ms, test}`. `up_kbps` / `down_kbps`: the traffic the link carried over the
+  last sample (not what it could carry; an idle link reads near 0). Loss: QUIC links only,
+  none for a way that sent fewer than 20 packets in the sample. Sampled every
+  `IDN_LINK_SAMPLE_S` (10 s by default, 2 to 300); `sample_ms` is the last sample's
+  length, `at_ms` when it was taken (0: none yet). `slow`: why the link counts as slow
+  (`rtt`, `loss`: over the site's limit two samples in a row; `test_up`, `test_down`: the
+  last test under what it needed; empty: not slow), `slow_since_ms` since when.
+- `POST link_test {fingerprint, need_up_kbps?, need_down_kbps?}` (operator; the link
+  API's `POST /api/machines/{fp}/link-test {need_up_kbps?, need_down_kbps?}`, 202) starts
+  a test and answers at once: `{ok, started_ms, max_bytes, max_ms, need_up_kbps,
+  need_down_kbps}`. Down then up, one way at a time, each a burst at bulk priority (live
+  media first) ending at `IDN_LINK_TEST_MB` (16 MiB by default, 1 to 1024) or
+  `IDN_LINK_TEST_MS` (5000 ms by default, 200 to 30000), whichever comes first. Its result
+  goes into `bandwidth.test {state ("running", "done", "failed"), started_ms, ended_ms,
+  max_bytes, max_ms, need_up_kbps, need_down_kbps, up, down, enough, error}`, each way
+  `{kbps, bytes, ms, limited_by ("bytes", "time")}` (`kbps` null when too short to say),
+  `enough` true when both ways reached what was needed (null with nothing needed), and a
+  `site_link_tested` event. Refused (409): a test of that machine running, two running on
+  the site, or the link carrying more than `IDN_LINK_TEST_BUSY_KBPS` either way (2000
+  kbit/s by default; 0: never refused for it); 503 the machine not on the link; 404 no
+  such machine; 400 a need over 100000000 kbit/s.
+- What the site needs of a link: `POST link_need {up_kbps?, down_kbps?, rtt_ms?,
+  loss_pct?}` (admin; those given change; answered with all four) or the link API's `PUT
+  /api/site {"link_need": {…}}`; `GET /api/site` says it. Defaults: `up_kbps` 0,
+  `down_kbps` 0 (0: not judged), `rtt_ms` 500, `loss_pct` 5. A test given no needs is
+  judged on the site's.
+- Warning before a service: start a test with the service's `need_up_kbps` /
+  `need_down_kbps`, then read `bandwidth.test.enough` (or wait for `site_link_tested`);
+  or watch `site_link_slow` and the machine's `attention`.
+- Library (hosting the Site Manager): `SiteManager::link_test(fp, &ask)` (refused with
+  `TestRefused`), `link_need()`, `set_link_need(&LinkNeedChange)`; typed
+  `SiteCommand::LinkTest`, `SiteCommand::LinkNeed`.
 
 ### Live streams over the link (idn-link.md §L.9.3)
 
@@ -1257,7 +1383,42 @@ carries its index as `.library/index-readable.json`. A program hosting the Site 
 that serves its library (`serve_library`) has it copied too. The status's
 `cloud.remote.access_key` is masked (`…1a2b`); each job may carry a `warning` (a file
 that can't be sent within the hours); the `site` job a `note` when there is nothing to
-copy (no site backups yet, or the state in Postgres). The desk, the switcher and the display service also copy their settings
+copy (no site backups yet, or the state in Postgres). Each job's `failed_at` is when its
+last run failed (0: it didn't; `last_error` says why).
+
+Cloud backup that tells people: the Site Manager watches every copy (its own and each
+machine's) and emits `cloud_backup_failed` (level `error`, with rclone's reason) once
+when a copy fails after its last finished run, and `cloud_backup_overdue` (`warning`)
+once when a copy hasn't finished for `overdue_days` (a `cloud_backup` setting: default
+2, 0 turns the check off, at most 365; counted from the copy's last finished run, or from
+when it was first seen if it never finished). Each ends with the same event, level `ok`
+and `over: true`, when the copy next finishes. A program can follow these on the push
+channel, `GET /api/v1/events/recent`, `Handle::events` or the broker's `idn/site/events`
+to tell an administrator. What each copy last did survives a restart of the Site Manager
+and of the machines; the status's `cloud.copies` lists it (`[{folder, job, machine,
+fingerprint, last_ok, failed_at, last_error, failing, overdue, since}]`) beside
+`cloud.overdue_days`.
+
+A restore rehearsal: `cloud_backup_verify {job?, machine?}` (admins) reads the copies in
+the remote back without restoring them, on a thread of its own, and answers at once
+(`{"ok": true, "started"}`; refused while one runs or with no remote set). Every copy
+under the plan's folder is checked (or those of one job's folder, `library`, or one
+machine's folder, its name as in the remote or its fingerprint): its files listed, each
+read back whole by rclone (one that can't be read is `unreadable`; without an index, the
+hash read is compared with the one the remote keeps, where it keeps one cheaply), and a
+library's copy checked against the index it carries (`.library/index-readable.json`):
+every item there must be in the copy (`missing`), of its size and SHA-256 (`mismatched`);
+an index that can't be fetched or read fails the copy. Nothing is written in the remote;
+the index is fetched into a temporary folder that is removed after. The status's
+`cloud.verify` is `{running: null | {started, job, machine, done, of, copy}, last}`,
+`last` the last report: `{ok, started, took_ms, stopped, error, copies, failed, files,
+checked, bytes, missing, mismatched, unreadable, results: [{job, machine, folder, ok,
+index, files, listed, checked, bytes, missing, mismatched, unreadable, missing_paths,
+mismatched_paths, unreadable_paths, error}]}` (at most 50 paths per list). A finished
+check emits `cloud_backup_verified` (`info`) or `cloud_backup_verify_failed` (`error`).
+It reads every byte of the copies, at the plan's speed cap; the Site Manager's stop ends
+it promptly (a call to rclone under way ends first). A copy being made while it runs may show files changed
+under it as `mismatched`. The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept).
 
 Sending a media file to another machine (§N.25): `<media_send to="FP|NAME" path="…"
@@ -1430,21 +1591,47 @@ if let Some(endpoint) = host::running_node() {
   the display service (unless its program is shipped), the session agent (a desktop
   session's: `idn-session`, or `idn_node_support::session::Agent` in the product's own tray app).
 - **One a process:** its log, crash reports and programs folder are process-wide.
-- **Licences:** IDN's crates are MIT OR Apache-2.0 (the OBS plugin, not in the Node,
-  GPL-2.0-or-later); NOTICE lists the copies (statime, quinn-proto, rubato). FFmpeg
+- **Licences:** IDN's crates are MIT OR Apache-2.0 (the OBS plugin crate `idn-obs`, not in
+  the Node or the release, GPL-2.0-or-later); NOTICE lists the copies (statime, quinn-proto, rubato). FFmpeg
   (LGPL, linked dynamically) comes in only through `idn-ffmpeg`. List the dependencies'
   licences in the product's notices (`cargo about`, `cargo deny`).
+
+### A test site in one call
+
+For a product's own tests, `idn-test-site` (a `[dev-dependencies]` crate, never in a
+program) starts a Site Manager, Nodes joined to it and the media library in the test's
+process, each on a port the system picks, in a folder of the site's own removed on drop
+([media/idn-test-site/README.md](../media/idn-test-site/README.md)):
+
+```rust
+let site = idn_test_site::TestSite::builder("my-test").nodes(1).library(true).start()?;
+let node = site.node(0); // in the site, connected, reporting
+let program = idn_open_protocol::node::Node::connect_to(node.endpoint(), "my-program")?;
+let token = site.token("desk", Some(node.fingerprint()), "control")?;
+let catalog = site.library()?.catalog()?;
+```
+
+`start()` returns once the site is ready (polled, no fixed sleeps); a timeout says what
+wasn't. The Nodes join only that Site Manager (their site address set before they start,
+`auto_site` and the site clock off); nothing is announced on mDNS and the environment
+isn't changed. `https_api()` gives the API's address and certificate to pin,
+`admin_token()` the built-in administrator's token for it, `http_api()` (with
+`.http_api(true)`) the link component's `/api/…` and its key, `member(name)` a
+membership of the test's own. Several sites run side by side in one process.
 
 ## 7. IDN Data, listening, watching, Voice
 
 - **IDN Data:** log in with the Node's one-time token (`Node::request(<data_panel/>)` →
   `t`, then `GET http://127.0.0.1:29212/?t=T` sets the session cookie), or show a site
   token (engine `data`); on the network, port 29221 (HTTPS) takes site tokens only. Then
-  `GET /api/v1/state`, `library`, `thumb`, `audit`, `POST upload` and `POST
+  `GET /api/v1/state`, `library`, `thumb`, `proxy`, `audit`, `POST upload` and `POST
   /api/v1/<command>` (feeds, downloads, the library, sending to machines). It has no push
   channel. Its library is the Node's media folder with the Node's index (the same
-  lasting ids as `idn.library.*`): `thumb?id=` and `lib_item`/`lib_move`/`lib_delete`
-  take those ids; `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
+  lasting ids as `idn.library.*`): `thumb?id=`, `proxy?id=` and
+  `lib_item`/`lib_move`/`lib_delete` take those ids; `GET proxy?id=` (and `HEAD`) is the
+  item's preview copy (`video/mp4`) with byte ranges: `206` with `Content-Range`, at most
+  8 MiB an answer, `416` for a range past its end, `404` when it has none;
+  `lib_previews {on?, height?, kbps?}` → `{ok, previews}` changes the copies' settings; `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
   refused while a program holds it in use unless `confirm` types back its file's name
   or id (`overridden` names the holders); `lib_move {id, folder, confirm?}` keeps the id
   and answers `{id, path}`; `lib_item` answers the item. Changes need the Node (without
@@ -1507,8 +1694,11 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
 - **State:** `{service, version, build, machine, error, screens: [{id, name, number,
   connected, width, height, refresh_hz, x, y, feed, routed_to, running, error,
   identify, adapter, status: {state, showing, reason, attempts, gave_up, for_s},
-  stats, settings, label, feed_by, feed_at, test_pattern, dropped_last_min, modes}],
+  stats, settings, label, feed_by, feed_at, test_pattern, dropped_last_min, modes, tv}],
   problems, sound_cards, lan: {on, available}}`.
+  - `tv`: the screen's TV over HDMI-CEC, `{power, error?}` (`power`: `on`, `standby`,
+    `turning_on`, `turning_off`, or null when it didn't answer), asked every 10 s;
+    missing where no HDMI-CEC adapter is the screen's (see `tv` below).
   - `label`: the screen's name for people (`label`); `feed_by` / `feed_at`: who set the
     feed (as the audit says them) and when. `modes`: `[{width, height, refresh_hz}]` the
     screen offers. `dropped_last_min`: pictures dropped over the last minute.
@@ -1544,7 +1734,11 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     the desktop). The picture on the screen stays until the new feed's first picture:
     no black between, and the screen's window and process stay.
   - `settings {screen, rotation?, overscan?, fit?, audio?, fallback?, wall?, mode?,
-    idle?}`: the fields given (each of `audio`, `fallback`, `wall` as a whole):
+    idle?, cec?}`: the fields given (each of `audio`, `fallback`, `wall` as a whole):
+    - `cec`: the HDMI-CEC adapter the screen's TV is reached by: `auto` or `""`
+      (default: the adapter on the screen's connector, or the computer's only one when it
+      has one screen), `off`, or a device (`/dev/cec0`) for a USB adapter or a
+      connector the adapter doesn't name.
     - `mode {width, height, refresh_hz}` (one of the screen's `modes`; the nearest
       refresh at that size) or `null` (the desktop's): the screen taken whole in that
       mode while it shows (Windows, X11, macOS; a Wayland desktop keeps its own mode).
@@ -1582,6 +1776,13 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     event `restarted`.
   - `lan {on}`: the API on the network on or off (kept across restarts); off, the
     network port answers 503; on this computer it stays open.
+  - `tv {screen, power?, input?}`: the screen's TV over HDMI-CEC. `power`: `on` or
+    `standby`; `input: true` turns it on and switches it to this computer. Answered
+    `{screen, asked}` once the TV took the message; 400 with why otherwise (no HDMI-CEC
+    on this computer, none for the screen, no TV on the output, the TV not answering).
+    Linux only, with a CEC adapter (a graphics card's own or a USB one; the service's
+    user in the `video` group); an adapter with no address takes one as a player named
+    `IDN Display`. Windows and macOS have none; Android leaves HDMI-CEC to system apps.
 - **Push channel** (`GET /api/v1/events`): `{"type": "state", …}` on every change (not
   the figures); typed events `{"type": "event", "event", "screen", "at", …}`:
   - `lost {feed, reason}`; `reconnecting {feed, attempt, reason}` for each new attempt;
@@ -1590,6 +1791,8 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     feed's size or frame rate changed, each `{size, frame_rate}`); `routed {feed, to}`;
   - `screens {added, removed}`; `stopped {error}` (the screen's process ended; started
     again after 3 s).
+  - `tv {power, was}` (the TV's power changed); `tv_asked {ask}` (`on`, `input` or
+    `standby`, after a `tv` command).
 
   After `{"subscribe": ["stats"]}`: `{"type": "stats", "screens": [{id, stats, for_s}]}`
   each second; `["audit"]` as the other engines.
@@ -1597,4 +1800,5 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
   lines on its standard input (`{"t": "feed"|"settings"|"identify"|"thumbnail", …}`)
   and answers on its standard output (`ready`, `status`, `thumbnail`); the service
   speaks it, a host needs only the HTTP API.
-- **Display power** (HDMI-CEC, DDC-CI) isn't in it.
+- **Display power** over DDC-CI (a monitor's own control line) isn't in it; HDMI-CEC
+  is (`tv`).

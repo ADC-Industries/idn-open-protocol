@@ -6,7 +6,7 @@ use super::{
     OverTls, admin, asked_here, bad, needs_https, not_here, safe_for_handsets, says_https,
 };
 use crate::Voice;
-use crate::model::Driver;
+use crate::model::{AtExpiry, Driver};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use idn_common::sync::LockOk as _;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -23,11 +23,13 @@ pub(super) fn routes(r: Router<Voice>) -> Router<Voice> {
         .route("/api/handsets", get(list).post(add))
         .route(
             "/api/handsets/{handset}",
-            axum::routing::put(rename).delete(remove),
+            axum::routing::put(update).delete(remove),
         )
         .route("/api/handsets/{handset}/code", post(new_code))
         .route("/api/handsets/{handset}/credential", post(new_credential))
         .route("/api/handsets/{handset}/revoke", post(revoke))
+        .route("/api/handsets/{handset}/reinstate", post(reinstate))
+        .route("/api/handsets/{handset}/talk", post(talk))
         .route("/api/driver", post(driver))
         .route("/api/sos", get(sos_list))
         .route("/api/sos/{id}/ack", post(sos_ack))
@@ -35,6 +37,25 @@ pub(super) fn routes(r: Router<Voice>) -> Router<Voice> {
 
 fn not_found(why: impl ToString) -> Response {
     super::err(StatusCode::NOT_FOUND, why)
+}
+
+/// A hub's refusal: 404 where the handset isn't there, else 400.
+fn refused(why: String) -> Response {
+    if why.starts_with("no handset") || why == "no such handset" {
+        not_found(why)
+    } else {
+        bad(why)
+    }
+}
+
+/// An `at_expiry` as given: `Ok(None)` left out; `Err` (why) one that isn't.
+fn at_expiry_of(given: Option<&str>) -> Result<Option<AtExpiry>, &'static str> {
+    match given {
+        None => Ok(None),
+        Some(s) => AtExpiry::parse(s)
+            .map(Some)
+            .ok_or("at_expiry: revoke or delete"),
+    }
 }
 
 /// This server's address as the request reached it: `https` when it came by HTTPS (over
@@ -219,9 +240,16 @@ struct AddBody {
     issue: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    /// When it expires (Unix ms, a time ahead); left out: never.
+    #[serde(default)]
+    expires_ms: Option<i64>,
+    /// `revoke` (default) or `delete`: what its expiry does.
+    #[serde(default)]
+    at_expiry: Option<String>,
 }
 
-/// `POST /api/handsets {name, issue, url}`: a new handset with its code or credential.
+/// `POST /api/handsets {name, issue, url, expires_ms, at_expiry}`: a new handset with its
+/// code or credential.
 async fn add(
     State(v): State<Voice>,
     headers: HeaderMap,
@@ -241,18 +269,25 @@ async fn add(
         "credential" => true,
         _ => return bad("issue: code or credential"),
     };
+    let at_expiry = match at_expiry_of(b.at_expiry.as_deref()) {
+        Ok(a) => a.unwrap_or_default(),
+        Err(e) => return bad(e),
+    };
     let https = says_https(&headers, peer.ip(), tls.is_some());
     if credential && !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
         return needs_https(&v);
     }
-    let h = match v.hub.handset_add(&b.name) {
+    let h = match v.hub.handset_add_expiring(&b.name, b.expires_ms, at_expiry) {
         Ok(h) => h,
         Err(e) => return bad(e),
     };
     v.hub.host.audit(
         &who.name,
         "voice.handset.add",
-        json!({"handset": h.id, "name": h.name, "issue": if credential { "credential" } else { "code" }}),
+        json!({
+            "handset": h.id, "name": h.name, "issue": if credential { "credential" } else { "code" },
+            "expires_ms": h.expires_ms, "at_expiry": h.at_expiry,
+        }),
     );
     if credential {
         match v.hub.handset_issue(&h.id) {
@@ -300,7 +335,7 @@ async fn new_code(
                 .url;
             code_answer(&v, &headers, https, url, &h, &code)
         }
-        Err(e) => not_found(e),
+        Err(e) => refused(e),
     }
 }
 
@@ -333,20 +368,30 @@ async fn new_credential(
             );
             credential_answer(&v, &headers, https, None, &h, &cred)
         }
-        Err(e) => not_found(e),
+        Err(e) => refused(e),
     }
 }
 
 #[derive(Deserialize)]
-struct RenameBody {
-    name: String,
+struct UpdateBody {
+    /// A new name; left out keeps it.
+    #[serde(default)]
+    name: Option<String>,
+    /// When it expires (Unix ms, a time ahead): a number sets it, `null` clears it, left
+    /// out keeps it.
+    #[serde(default, deserialize_with = "super::given")]
+    expires_ms: Option<Value>,
+    /// `revoke` or `delete`: what its expiry does; left out keeps it.
+    #[serde(default)]
+    at_expiry: Option<String>,
 }
 
-async fn rename(
+/// `PUT /api/handsets/{handset} {name, expires_ms, at_expiry}`: each one given changed.
+async fn update(
     State(v): State<Voice>,
     headers: HeaderMap,
     Path(key): Path<String>,
-    Json(b): Json<RenameBody>,
+    Json(b): Json<UpdateBody>,
 ) -> Response {
     if !asked_here(&headers) {
         return not_here();
@@ -355,20 +400,58 @@ async fn rename(
         Ok(u) => u,
         Err(e) => return e,
     };
+    let expires = match &b.expires_ms {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(t) => match t.as_i64() {
+            Some(t) => Some(Some(t)),
+            None => return bad("expires_ms: a time (Unix ms) or null"),
+        },
+    };
+    let at_expiry = match at_expiry_of(b.at_expiry.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return bad(e),
+    };
+    if b.name.is_none() && expires.is_none() && at_expiry.is_none() {
+        return bad("nothing to change: name, expires_ms or at_expiry");
+    }
     let Some(before) = v.hub.handset_find(&key) else {
         return not_found("no such handset");
     };
-    match v.hub.handset_rename(&key, &b.name) {
-        Ok(h) => {
-            v.hub.host.audit(
-                &who.name,
-                "voice.handset.rename",
-                json!({"handset": h.id, "from": before.name, "to": h.name}),
-            );
-            Json(h.public(crate::hub::now_ms())).into_response()
-        }
-        Err(e) => bad(e),
+    // (An expiry that can't be taken refused before the name changes.)
+    if let Some(Some(t)) = expires
+        && t <= crate::hub::now_ms()
+    {
+        return bad("expires_ms: a time ahead (Unix ms)");
     }
+    let mut h = before.clone();
+    if let Some(name) = &b.name {
+        match v.hub.handset_rename(&h.id, name) {
+            Ok(n) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.rename",
+                    json!({"handset": n.id, "from": before.name, "to": n.name}),
+                );
+                h = n;
+            }
+            Err(e) => return refused(e),
+        }
+    }
+    if expires.is_some() || at_expiry.is_some() {
+        match v.hub.handset_expiry(&h.id, expires, at_expiry) {
+            Ok(n) => {
+                v.hub.host.audit(
+                    &who.name,
+                    "voice.handset.expiry",
+                    json!({"handset": n.id, "name": n.name, "expires_ms": n.expires_ms, "at_expiry": n.at_expiry}),
+                );
+                h = n;
+            }
+            Err(e) => return refused(e),
+        }
+    }
+    Json(h.public(crate::hub::now_ms())).into_response()
 }
 
 async fn revoke(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<String>) -> Response {
@@ -389,6 +472,67 @@ async fn revoke(State(v): State<Voice>, headers: HeaderMap, Path(key): Path<Stri
             Json(h.public(crate::hub::now_ms())).into_response()
         }
         Err(e) => not_found(e),
+    }
+}
+
+/// `POST /api/handsets/{handset}/reinstate`: a revoked handset active again with the
+/// credential it had ([`crate::hub::Hub::handset_reinstate`]).
+async fn reinstate(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    let who = match admin(&v, &headers) {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    match v.hub.handset_reinstate(&key) {
+        Ok(h) => {
+            v.hub.host.audit(
+                &who.name,
+                "voice.handset.reinstate",
+                json!({"handset": h.id, "name": h.name}),
+            );
+            Json(h.public(crate::hub::now_ms())).into_response()
+        }
+        Err(e) => refused(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TalkBody {
+    channel: u32,
+    on: bool,
+}
+
+/// Its talk in one channel switched on or off ([`crate::hub::Hub::handset_talk`]).
+async fn talk(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(b): Json<TalkBody>,
+) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    let who = match admin(&v, &headers) {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    match v.hub.handset_talk(&key, b.channel, b.on) {
+        Ok(h) => {
+            v.hub.host.audit(
+                &who.name,
+                "voice.handset.talk",
+                json!({"handset": h.id, "name": h.name, "channel": b.channel, "on": b.on}),
+            );
+            Json(h.public(crate::hub::now_ms())).into_response()
+        }
+        Err(e) if e.starts_with("no handset") || e == "no such channel" => not_found(e),
+        Err(e) => bad(e),
     }
 }
 

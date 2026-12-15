@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// The most IEM mixes a desk keeps.
-pub const MAX_MIXES: usize = 16;
+/// The most IEM mixes a desk keeps. (A mix is saved levels: the phones mix, the desk
+/// doesn't, so more mixes cost the desk nothing but their settings.)
+pub const MAX_MIXES: usize = 64;
 /// The longest mix name.
 pub const MAX_NAME: usize = 64;
 /// The phones' meters (the desk's `iem_meter_hz`, idn-iem.md §I.7.1): messages a second
@@ -249,12 +250,20 @@ pub struct FlowChannel {
     /// A linked pair's other side, and this one's side (`L` or `R`).
     pub pair: Option<u16>,
     pub side: Option<&'static str>,
+    /// The talkback microphone's lane (`talkback.to_iem`, §M.28): a phone whose mix
+    /// talkback reaches plays it at talkback's level, over its own mix.
+    pub talkback: bool,
 }
 
 impl FlowChannel {
     pub fn json(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "color": self.color,
-               "pair": self.pair, "side": self.side})
+        let mut v = json!({"id": self.id, "name": self.name, "color": self.color,
+               "pair": self.pair, "side": self.side});
+        // (Only on the talkback lane: other channels as before.)
+        if self.talkback {
+            v["talkback"] = json!(true);
+        }
+        v
     }
 
     /// Its label on the IDN output ("Kick (ch 3)").
@@ -278,6 +287,22 @@ pub fn marked(s: &crate::Settings) -> Vec<usize> {
     l
 }
 
+/// The talkback microphone's channel (from 0) when it is in the IEM flow
+/// (`talkback.to_iem`), marked itself or not.
+pub fn talkback_in_flow(s: &crate::Settings) -> Option<usize> {
+    let t = &s.talkback;
+    let i = t.channel.checked_sub(1)?;
+    (t.to_iem && i < s.channels.len()).then_some(i)
+}
+
+/// Whether talkback is heard on mix `mix`'s phones now: on, in the flow, and `mix` among
+/// those it reaches (`talkback.iem_mixes`; empty: all).
+pub fn talkback_reaches(s: &crate::Settings, mix: &str) -> bool {
+    let t = &s.talkback;
+    t.on && talkback_in_flow(s).is_some()
+        && (t.iem_mixes.is_empty() || t.iem_mixes.iter().any(|m| m == mix))
+}
+
 /// The talkback microphone's channel (from 0) when it goes into the IEM flow
 /// (`talkback.to_iem`) and isn't marked itself: heard there only while talkback is on.
 pub fn talkback_lane(s: &crate::Settings) -> Option<usize> {
@@ -294,6 +319,7 @@ pub fn flow_channels(s: &crate::Settings) -> Vec<FlowChannel> {
 /// Channels `ids` (from 0) of desk `s` as the flow lists them.
 pub fn describe(s: &crate::Settings, ids: &[usize]) -> Vec<FlowChannel> {
     let n = s.channels.len();
+    let talkback = talkback_in_flow(s);
     ids.iter()
         .filter(|&&i| i < n)
         .map(|&i| {
@@ -310,6 +336,7 @@ pub fn describe(s: &crate::Settings, ids: &[usize]) -> Vec<FlowChannel> {
                 color: c.color.clone(),
                 pair: paired.then(|| (if i == lead { i + 2 } else { lead + 1 }) as u16),
                 side: paired.then_some(if i == lead { "L" } else { "R" }),
+                talkback: talkback == Some(i),
             }
         })
         .collect()

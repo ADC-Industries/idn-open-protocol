@@ -493,12 +493,24 @@ fn a_variable_rate_file_made_easy_to_play() {
     if !make(
         &src,
         &[
-            "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=4",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=4",
-            "-vf", "select='gt(n\\,29)+not(mod(n\\,3))'",
-            "-fps_mode", "vfr",
-            "-c:v", "mpeg4", "-q:v", "4",
-            "-c:a", "pcm_s16le",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=30:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=4",
+            "-vf",
+            "select='gt(n\\,29)+not(mod(n\\,3))'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "4",
+            "-c:a",
+            "pcm_s16le",
         ],
     ) {
         return;
@@ -506,7 +518,10 @@ fn a_variable_rate_file_made_easy_to_play() {
     let ff = crate::Ffmpeg::probe();
     let p = probe(&src, &ff).unwrap();
     let v = p.video.as_ref().unwrap();
-    println!("source: avg {} base {} vfr {} bit rate {:?}", v.avg_frame_rate, v.base_frame_rate, v.variable_frame_rate, p.bit_rate);
+    println!(
+        "source: avg {} base {} vfr {} bit rate {:?}",
+        v.avg_frame_rate, v.base_frame_rate, v.variable_frame_rate, p.bit_rate
+    );
     assert_eq!(v.codec, "mpeg4");
     assert!(p.bit_rate.is_some_and(|b| b > 0));
     let out = d.join("ready.mp4");
@@ -525,9 +540,18 @@ fn a_variable_rate_file_made_easy_to_play() {
     assert!((r.frames as i64 - 120).abs() <= 1, "{} frames", r.frames);
     let o = probe(&out, &ff).unwrap();
     let (ov, oa) = (o.video.unwrap(), o.audio.unwrap());
-    assert_eq!((ov.codec.as_str(), ov.pixel_format.as_str()), ("h264", "yuv420p"));
-    assert!((ov.avg_frame_rate - 30.0).abs() < 0.05 && !ov.variable_frame_rate, "{ov:?}");
-    assert_eq!((oa.codec.as_str(), oa.sample_rate, oa.channels), ("aac", 48_000, 2));
+    assert_eq!(
+        (ov.codec.as_str(), ov.pixel_format.as_str()),
+        ("h264", "yuv420p")
+    );
+    assert!(
+        (ov.avg_frame_rate - 30.0).abs() < 0.05 && !ov.variable_frame_rate,
+        "{ov:?}"
+    );
+    assert_eq!(
+        (oa.codec.as_str(), oa.sample_rate, oa.channels),
+        ("aac", 48_000, 2)
+    );
     let len = o.duration.unwrap().as_secs_f64();
     assert!((len - 4.0).abs() < 0.1, "{len} s");
     assert!(!d.join("ready.mp4.part").exists());
@@ -543,9 +567,20 @@ fn an_interlaced_file_deinterlaced_and_a_cancel() {
     if !make(
         &src,
         &[
-            "-f", "lavfi", "-i", "testsrc2=s=720x576:r=25:d=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv422p", "-flags", "+ildct+ilme",
-            "-x264-params", "tff=1", "-field_order", "tt",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=720x576:r=25:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv422p",
+            "-flags",
+            "+ildct+ilme",
+            "-x264-params",
+            "tff=1",
+            "-field_order",
+            "tt",
         ],
     ) {
         return;
@@ -565,7 +600,10 @@ fn an_interlaced_file_deinterlaced_and_a_cancel() {
     assert_eq!((r.width, r.height, r.frame_rate), (450, 360, (25, 1)));
     assert!(r.deinterlaced >= 49 && !r.audio, "{r:?}");
     let o = probe(&out, &ff).unwrap().video.unwrap();
-    assert_eq!((o.pixel_format.as_str(), o.width, o.height), ("yuv420p", 450, 360));
+    assert_eq!(
+        (o.pixel_format.as_str(), o.width, o.height),
+        ("yuv420p", 450, 360)
+    );
     assert!(!o.interlaced, "{o:?}");
     // Cancelled: an error, no file, no part.
     let gone = d.join("gone.mp4");
@@ -585,7 +623,7 @@ fn a_file_that_cant_be_finished_is_a_failed_conversion() {
     use std::os::unix::fs::PermissionsExt;
     let d = dir("convert-unfinished");
     let Some(src) = numbered(&d) else { return };
-    let locked = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0));
+    let locked = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000));
     // As root a file without permissions still opens: nothing to show there.
     let probe_file = d.join("probe");
     std::fs::write(&probe_file, b"x").unwrap();

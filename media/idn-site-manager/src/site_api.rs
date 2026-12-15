@@ -251,8 +251,7 @@ pub(crate) fn machines_with_rollup(
         &crate::attention::own_version(),
         rollout,
     );
-    let list =
-        crate::status::machine_list(devices, reports, linked, lan_tags, &roll["attention"]);
+    let list = crate::status::machine_list(devices, reports, linked, lan_tags, &roll["attention"]);
     (list, roll)
 }
 

@@ -297,9 +297,7 @@ pub(crate) fn update(s: &Settings, ip: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -
         (Provider::Dyndns2 { url, user }, _) => {
             dyndns2::dyndns2_update(url, user, &s.token, &s.hosts, ip, v6)
         }
-        (Provider::DuckDns { url }, _) => {
-            duckdns::duckdns_update(url, &s.token, &s.hosts, ip, v6)
-        }
+        (Provider::DuckDns { url }, _) => duckdns::duckdns_update(url, &s.token, &s.hosts, ip, v6),
         (Provider::Cloudflare { api }, Some(ip)) => {
             cloudflare::cloudflare_update(api, &s.token, &s.hosts, ip, v6)
         }
@@ -754,7 +752,11 @@ mod tests {
         let back = load(&store, &d, &s);
         assert_eq!((back.last, back.last_ms), (r.last, 77));
         let other = parse("duckdns", "b", None, Some("tok")).unwrap().unwrap();
-        assert_eq!(load(&store, &d, &other).last_ms, 0, "other names start afresh");
+        assert_eq!(
+            load(&store, &d, &other).last_ms,
+            0,
+            "other names start afresh"
+        );
         // Another token (another account): afresh too, so the names are sent again.
         let other = parse("duckdns", "a", None, Some("tok2")).unwrap().unwrap();
         assert_eq!(
@@ -804,7 +806,11 @@ mod tests {
         let store = open();
         move_state_in(&store, &d).unwrap();
         let back = load(&store, &d, &s);
-        assert_eq!((back.last_ms, back.last), (99, r.last), "read back after a restart");
+        assert_eq!(
+            (back.last_ms, back.last),
+            (99, r.last),
+            "read back after a restart"
+        );
     }
 
     /// A stand-in web server answering each request in turn from `answers`

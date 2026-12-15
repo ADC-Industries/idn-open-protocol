@@ -164,8 +164,8 @@ mod tests {
                 passphrase: None,
             })
             .unwrap();
-            let key =
-                idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("dev.key")).unwrap();
+            let key = idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("dev.key"))
+                .unwrap();
             a.enrol_approved(&key.spki(), "a machine", "app").unwrap();
             a.devices()[0].fingerprint.clone()
         };

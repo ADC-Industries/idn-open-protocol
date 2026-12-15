@@ -86,9 +86,10 @@ pub fn kept_api_key(dir: &Path) -> io::Result<String> {
         Ok(k) if !k.trim().is_empty() => Ok(k.trim().to_owned()),
         // There but unreadable: an error, not a new key made over the one the applications
         // have.
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(idn_common::err::other(
-            format_args!("{}: {e}", path.display()),
-        )),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(idn_common::err::other(format_args!(
+            "{}: {e}",
+            path.display()
+        ))),
         _ => {
             std::fs::create_dir_all(dir)?;
             let k = idn_open_protocol::random::token_hex(32);

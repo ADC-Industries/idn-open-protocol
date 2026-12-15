@@ -3,13 +3,13 @@
 //! send, stored before it is acknowledged and handed to the application server's side
 //! (the MQTT broker, or a sidecar's event stream).
 
-use idn_mqtt::{Broker, Hook, Msg};
+use idn_authority::{Authority, AuthorityConfig};
+use idn_common::sync::LockOk as _;
 use idn_link::store;
 use idn_link::token::{self, Token};
 use idn_link::transport::{self, Link};
 use idn_link::wire::{self, Item};
-use idn_common::sync::LockOk as _;
-use idn_authority::{Authority, AuthorityConfig};
+use idn_mqtt::{Broker, Hook, Msg};
 use idn_store::{Backend, Store, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -309,6 +309,20 @@ pub struct Config {
     /// [`links_per_address`](Self::links_per_address) (`IDN_LINK_IPV6_BLOCK`, default 64,
     /// 32 to 128; 128: each address alone). IPv4 addresses are counted alone.
     pub link_ipv6_block: u8,
+    /// How often each machine link's figures are sampled (idn-link.md §L.4.9): the Site
+    /// Manager's ping (the round trip) and the link's own counters (traffic and loss each
+    /// way) (`IDN_LINK_SAMPLE_S`, default 10 s, 2 to 300).
+    pub link_sample: Duration,
+    /// The most bytes one way of a link test sends (`IDN_LINK_TEST_MB`, default
+    /// [`bandwidth::TEST_MB_DEFAULT`] MiB, 1 to 1024).
+    pub link_test_bytes: u64,
+    /// The longest one way of a link test sends (`IDN_LINK_TEST_MS`, default
+    /// [`bandwidth::TEST_MS_DEFAULT`] ms, 200 to 30000).
+    pub link_test_time: Duration,
+    /// A link test is refused while the link carried more than this either way in its
+    /// last sample, kbit/s (`IDN_LINK_TEST_BUSY_KBPS`, default
+    /// [`bandwidth::TEST_BUSY_KBPS_DEFAULT`]; 0: never refused for it).
+    pub link_test_busy_kbps: u64,
 }
 
 /// Days an enrolment token is kept after it ran out by default.
@@ -375,6 +389,10 @@ impl Default for Config {
             dead_max_age: Duration::from_secs(DEAD_MAX_DAYS * 24 * 3600),
             links_per_address: LINKS_PER_ADDRESS,
             link_ipv6_block: per_address::IPV6_BLOCK,
+            link_sample: bandwidth::SAMPLE_DEFAULT,
+            link_test_bytes: bandwidth::TEST_MB_DEFAULT << 20,
+            link_test_time: Duration::from_millis(bandwidth::TEST_MS_DEFAULT),
+            link_test_busy_kbps: bandwidth::TEST_BUSY_KBPS_DEFAULT,
         }
     }
 }
@@ -389,6 +407,8 @@ impl Config {
     /// `IDN_DEAD_MAX_PER_MACHINE` and `IDN_DEAD_MAX_DAYS` (the dead letters kept),
     /// `IDN_LINK_PER_ADDRESS` (machine links at once from one address) and
     /// `IDN_LINK_IPV6_BLOCK` (the prefix length an IPv6 address is counted by for it),
+    /// the link's figures and test (idn-link.md §L.4.9): `IDN_LINK_SAMPLE_S`,
+    /// `IDN_LINK_TEST_MB`, `IDN_LINK_TEST_MS` and `IDN_LINK_TEST_BUSY_KBPS`,
     /// `IDN_TOKENS_PER_USER` (one user's most login tokens in the record, 10 to 10000),
     /// `IDN_PORTMAP` (`on`: ask the router to forward the QUIC port),
     /// `IDN_PORTMAP_GATEWAY` (the router's IPv4 address, when the default route's isn't it
@@ -485,6 +505,46 @@ impl Config {
         if let Some(v) = idn_common::switches::value("IDN_LINK_IPV6_BLOCK") {
             self.link_ipv6_block = per_address::parse_ipv6_block(&v)?;
         }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_SAMPLE_S") {
+            self.link_sample = match v.trim().parse::<u64>() {
+                Ok(n) if (2..=300).contains(&n) => Duration::from_secs(n),
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_LINK_SAMPLE_S: {v}: a number of seconds, 2 to 300"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_TEST_MB") {
+            self.link_test_bytes = match v.trim().parse::<u64>() {
+                Ok(n) if (1..=1024).contains(&n) => n << 20,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_LINK_TEST_MB: {v}: a number of MiB, 1 to 1024"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_TEST_MS") {
+            self.link_test_time = match v.trim().parse::<u64>() {
+                Ok(n) if (200..=30_000).contains(&n) => Duration::from_millis(n),
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_LINK_TEST_MS: {v}: a number of ms, 200 to 30000"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_TEST_BUSY_KBPS") {
+            self.link_test_busy_kbps = match v.trim().parse::<u64>() {
+                Ok(n) => n,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_LINK_TEST_BUSY_KBPS: {v}: a number of kbit/s (0: never refused for it)"
+                    )));
+                }
+            };
+        }
         // (Read where a token is recorded; refused here when out of range.)
         crate::tokens::per_user_from_env()?;
         if let Some(v) = idn_common::switches::value("IDN_DOWNLINK_TRIES") {
@@ -565,19 +625,20 @@ fn stun_list(v: &str) -> Vec<String> {
         .collect()
 }
 
+pub use bandwidth::{Bandwidth, LinkNeed, LinkNeedChange, LinkTest, TestRefused};
+pub use downlink::WaitingDown;
+pub use files::FileRefused;
 pub use idn_link::punch::LinkTimings;
-pub use sidecar::SidecarOptions;
 pub use remote_access::{
     DdnsAccess, Reached, RemoteAccess, Services, SiteMediaReach, TunnelAccess,
 };
+pub use sidecar::SidecarOptions;
 pub use site_media::SiteMedia;
-pub use downlink::WaitingDown;
-pub(crate) use users_audit::TableAudit;
-pub use files::FileRefused;
 pub use streams::{
     Handler as StreamHandler, Incoming as StreamIncoming, Service, Target, parse_services,
     tags_allow,
 };
+pub(crate) use users_audit::TableAudit;
 
 /// How machines on the WebSocket can reach the QUIC port (idn-link.md §L.4.4), as `GET /api/reach` gives it.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -668,9 +729,12 @@ pub struct Online {
     pub quic_via: Option<String>,
     /// Why the machine's last attempt to move to QUIC failed (idn-link.md §L.4.4).
     pub quic_error: Option<String>,
-    /// The link's round trip (ms): the Site Manager's own ping, every 10 s, either
-    /// transport; none until the first answer.
+    /// The link's round trip (ms): the Site Manager's own ping, every
+    /// [`Config::link_sample`] (10 s), either transport; none until the first answer.
     pub rtt_ms: Option<f64>,
+    /// The link's traffic and loss each way, whether it counts as slow, and its last link
+    /// test (idn-link.md §L.4.9).
+    pub bandwidth: Bandwidth,
 }
 
 /// Something that happened, for the application's side.
@@ -913,6 +977,9 @@ struct SavedSettings {
     /// DDNS and tunnel as set through the API (§SM.17.2); `None`: as the start settings say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<remote_access::SavedRemote>,
+    /// What the site needs of a machine's link (idn-link.md §L.4.9); `None`: the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link_need: Option<LinkNeed>,
 }
 
 fn default_hold() -> u32 {
@@ -929,6 +996,7 @@ impl Default for SavedSettings {
             portmap: None,
             site_media: None,
             remote: None,
+            link_need: None,
         }
     }
 }
@@ -960,25 +1028,26 @@ fn load_settings(store: &Store, dir: &std::path::Path) -> io::Result<SavedSettin
 /// their users' roles. Shared with the media Site Manager.
 pub use idn_web::Role;
 
+pub mod bandwidth;
 mod broker_side;
 pub(crate) mod compat;
 pub(crate) use compat::compat_json;
 pub(crate) use updates::release_part_path;
 mod dead_letters;
-mod library;
 mod downlink;
 mod enrol;
 mod files;
 mod files_watch;
+mod library;
 mod machine_links;
 mod machine_modules;
 mod per_address;
 pub use per_address::LINKS_PER_ADDRESS;
-mod screens;
-mod streams;
-pub mod sidecar;
 mod remote_access;
+mod screens;
+pub mod sidecar;
 mod site_media;
+mod streams;
 mod updates;
 mod users_audit;
 
@@ -1067,8 +1136,8 @@ impl SiteManager {
         let (store, backend, opened_here) = match &cfg.store {
             Some((s, b)) => (s.clone(), b.clone(), false),
             None => {
-                let mut backend = Backend::from_env(&cfg.data_dir.join("site.redb"))?
-                    .program("idn-site-manager");
+                let mut backend =
+                    Backend::from_env(&cfg.data_dir.join("site.redb"))?.program("idn-site-manager");
                 if let Some(schema) = &cfg.store_schema {
                     backend = backend.with_schema(schema)?;
                 }
@@ -1268,10 +1337,7 @@ impl SiteManager {
             files: files::State::new(&cfg),
             streams: Default::default(),
             life: Life::new(),
-            per_address: per_address::PerAddress::new(
-                cfg.links_per_address,
-                cfg.link_ipv6_block,
-            ),
+            per_address: per_address::PerAddress::new(cfg.links_per_address, cfg.link_ipv6_block),
             sidecar: sidecar::State::new(),
         }));
         // From here on a failed step ends what the start began (its tasks hold it, and
@@ -1281,7 +1347,8 @@ impl SiteManager {
         sm.audit_into_store();
         // The link's way for updates, and the update manager's audit the link's (its
         // machine field).
-        sm.0.updates.set_link(Arc::new(updates::LinkWay(sm.downgrade())));
+        sm.0.updates
+            .set_link(Arc::new(updates::LinkWay(sm.downgrade())));
         let w = sm.downgrade();
         sm.0.updates.set_audit(Arc::new(
             move |by: &str, fp: &str, action: &str, detail: serde_json::Value| {
@@ -1501,7 +1568,9 @@ impl SiteManager {
         };
         if changed {
             let me = self.clone();
-            self.0.rt.spawn(async move { me.push_site_settings().await });
+            self.0
+                .rt
+                .spawn(async move { me.push_site_settings().await });
         }
     }
 
@@ -1644,7 +1713,10 @@ mod tests {
             let store = open();
             let s = load_settings(&store, &dir).unwrap();
             assert_eq!(s.hold_days, 3);
-            assert_eq!(s.stun.as_deref(), Some(&["stun.example.org:3478".to_owned()][..]));
+            assert_eq!(
+                s.stun.as_deref(),
+                Some(&["stun.example.org:3478".to_owned()][..])
+            );
             assert!(!dir.join(SETTINGS_ROW).exists(), "moved, the file gone");
             // A change as `update_settings` keeps it.
             let mut s = s;
@@ -1654,7 +1726,11 @@ mod tests {
         }
         let store = open();
         let s = load_settings(&store, &dir).unwrap();
-        assert_eq!((s.hold_days, s.portmap), (5, Some(true)), "read back after a restart");
+        assert_eq!(
+            (s.hold_days, s.portmap),
+            (5, Some(true)),
+            "read back after a restart"
+        );
         assert!(!dir.join(SETTINGS_ROW).exists(), "never a file again");
         drop(store);
         // A damaged file where the store has none: set aside, the defaults.
@@ -1687,7 +1763,10 @@ mod tests {
             let store = open();
             let offers = updates::load_offers(&store, &dir).unwrap();
             assert_eq!(offers.len(), 2);
-            assert!(!dir.join("update-offers.json").exists(), "moved, the file gone");
+            assert!(
+                !dir.join("update-offers.json").exists(),
+                "moved, the file gone"
+            );
             // A change as `set_offer` makes it: one machine's offer taken out.
             store
                 .write(|w| w.remove(crate::site_state::UPDATE_OFFERS, "bb").map(drop))
@@ -1695,7 +1774,11 @@ mod tests {
         }
         let store = open();
         let offers = updates::load_offers(&store, &dir).unwrap();
-        assert_eq!(offers.keys().collect::<Vec<_>>(), ["aa"], "read back after a restart");
+        assert_eq!(
+            offers.keys().collect::<Vec<_>>(),
+            ["aa"],
+            "read back after a restart"
+        );
     }
 
     /// A start that fails after its tasks began (its QUIC port taken) ends them: nothing
@@ -1720,7 +1803,10 @@ mod tests {
             match Store::open_redb(&d.join("site.redb")) {
                 Ok(_) => break,
                 Err(e) => {
-                    assert!(std::time::Instant::now() < until, "the store still held: {e}");
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "the store still held: {e}"
+                    );
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }

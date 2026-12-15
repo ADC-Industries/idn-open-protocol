@@ -138,6 +138,7 @@ fn link_record_is_the_engine_s() {
             quic_via: None,
             quic_error: None,
             rtt_ms: None,
+            bandwidth: Default::default(),
         }),
     };
     let v = serde_json::to_value(&m).unwrap();

@@ -41,7 +41,8 @@ const SYSTEM_NAMES: [&str; 4] = [
 ];
 
 /// Endings of temp files and downloads not finished (any case).
-const TEMP_ENDINGS: [&str; 4] = [".tmp", ".part", ".crdownload", ".ytdl"];
+/// (`.part.version`: what a file arriving from another machine is resumed by.)
+const TEMP_ENDINGS: [&str; 5] = [".tmp", ".part", ".part.version", ".crdownload", ".ytdl"];
 
 /// Whether a file or folder named `name` is looked at: not hidden (a leading `.`, which
 /// takes in `.DS_Store` and editors' `.~lock…` files), not the system's own
@@ -280,7 +281,7 @@ fn change(
         return Err(index::changed_elsewhere(&now));
     }
     let kept = keep_by.and_then(|by| ix.keep_overwritten(&id, Rev::of(v), by));
-    let r = f(&mut *ix, &id);
+    let r = f(&mut ix, &id);
     ix.settle_kept(kept);
     r?;
     lib.saved(&ix);
@@ -610,6 +611,7 @@ mod tests {
             "~$Notes.docx",
             "draft.tmp",
             "Clip.mp4.part",
+            "Clip.mp4.part.version",
             "setup.crdownload",
             "video.ytdl",
             "$RECYCLE.BIN",
@@ -656,7 +658,7 @@ mod tests {
             assert_eq!(kind_by_name(n), k, "{n}");
             assert!(KINDS.contains(&k));
         }
-        assert!(OWN_FOLDER_ALL_FILES);
+        const { assert!(OWN_FOLDER_ALL_FILES) };
     }
 
     #[test]
@@ -993,11 +995,17 @@ mod tests {
         let mut all = vec![probe_id.clone(), other.clone(), junk.clone()];
         all.sort();
         assert_eq!(ids(json!({})), all);
-        assert_eq!(ids(json!({"family": "probe"})), [probe_id.clone()]);
-        assert_eq!(ids(json!({"style": "ITALIC"})), [other.clone()]);
+        assert_eq!(
+            ids(json!({"family": "probe"})),
+            std::slice::from_ref(&probe_id)
+        );
+        assert_eq!(
+            ids(json!({"style": "ITALIC"})),
+            std::slice::from_ref(&other)
+        );
         assert_eq!(
             ids(json!({"family": "sans", "style": "black"})),
-            [probe_id.clone()]
+            std::slice::from_ref(&probe_id)
         );
         assert!(ids(json!({"family": "Gothic"})).is_empty());
         // A font said to be something else is no longer one; said to be a font again, its

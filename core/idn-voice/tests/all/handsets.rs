@@ -1003,3 +1003,438 @@ async fn a_talk_that_goes_quiet_ends_and_frees_the_floor() {
         .await;
     while c.wait("talking").await["on"] != true {}
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_handsets_talk_is_switched_off_in_a_channel_and_on_again() {
+    let (addr, _v, told) = server().await;
+    let ann = login(addr, "ann").await;
+    let stage = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Stage", "kind": "walkie", "access": "auth", "allow": [{"role": "handset", "talk": true}]}),
+    )
+    .await;
+    let (id, cred) = provision(addr, &ann, "Bass").await;
+    let mut h = handset(addr, &cred, "").await;
+    h.send(json!({"t": "join", "channel": stage})).await;
+    assert_eq!(h.wait("joined").await["may_talk"], true);
+    h.send(json!({"t": "talk", "on": true, "channel": stage}))
+        .await;
+    while h.wait("talking").await["on"] != true {}
+
+    // Off: the talk ends at once, the handset stays in the channel, listening.
+    let switch = |on: bool| {
+        let id = id.clone();
+        let ann = ann.clone();
+        async move {
+            call(
+                addr,
+                "POST",
+                &format!("/voice/api/handsets/{id}/talk"),
+                &[("Cookie", &ann)],
+                &json!({"channel": stage, "on": on}),
+            )
+            .await
+        }
+    };
+    let (st, r) = switch(false).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["talk_off"], json!([stage]));
+    let t = h.wait("talking").await;
+    assert_eq!(
+        (&t["on"], &t["why"]),
+        (&json!(false), &json!("talk switched off"))
+    );
+    let c = h.wait("channels").await;
+    let mine = |c: &Value| {
+        c["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"].as_u64() == Some(stage))
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(mine(&c)["may_talk"], false);
+    h.send(json!({"t": "talk", "on": true, "channel": stage}))
+        .await;
+    assert_eq!(
+        h.wait("error").await["error"],
+        "you can't talk in this channel"
+    );
+    assert!(h.held.iter().all(|m| m["t"] != "left"));
+    assert!(audited(&told, "voice.handset.talk").await.is_some());
+
+    // Kept with the handset: a new session of it listens only there too.
+    drop(h);
+    let mut h = handset(addr, &cred, "").await;
+    assert_eq!(mine(&h.hello)["may_talk"], false, "{}", h.hello);
+
+    // On again: it talks there.
+    let (st, r) = switch(true).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["talk_off"], json!([]));
+    assert_eq!(mine(&h.wait("channels").await)["may_talk"], true);
+    h.send(json!({"t": "join", "channel": stage})).await;
+    h.send(json!({"t": "talk", "on": true, "channel": stage}))
+        .await;
+    while h.wait("talking").await["on"] != true {}
+
+    // Neither a handset nor a channel that isn't there.
+    let (st, _) = call(
+        addr,
+        "POST",
+        &format!("/voice/api/handsets/{id}/talk"),
+        &[("Cookie", &ann)],
+        &json!({"channel": 9999, "on": false}),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = call(
+        addr,
+        "POST",
+        "/voice/api/handsets/nobody/talk",
+        &[("Cookie", &ann)],
+        &json!({"channel": stage, "on": false}),
+    )
+    .await;
+    assert_eq!(st, 404);
+}
+
+/// Now, Unix ms.
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// `METHOD path body` as `ann` (her session cookie): (status, body).
+async fn as_admin(
+    addr: SocketAddr,
+    ann: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
+    call(addr, method, path, &[("Cookie", ann)], &body).await
+}
+
+/// Handset `id` as the list shows it, if it is there.
+async fn listed(addr: SocketAddr, ann: &str, id: &str) -> Option<Value> {
+    let (st, list) = as_admin(addr, ann, "GET", "/voice/api/handsets", json!({})).await;
+    assert_eq!(st, 200);
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == id)
+        .cloned()
+}
+
+/// A revoked handset reinstated: the credential it had works again, no new enrolment.
+/// Not one that isn't revoked, nor one never enrolled (a new code then).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revoked_handset_is_reinstated_with_the_credential_it_had() {
+    let (addr, _v, told) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let (id, cred) = provision(addr, &ann, "Truck 8").await;
+    let mut h = handset(addr, &cred, "").await;
+    assert_eq!(h.hello["me"]["handset"]["name"], "Truck 8");
+
+    // Revoked: its session ends, and it can't come back.
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        &format!("/voice/api/handsets/{id}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(h.wait("bye").await["why"], "this handset was revoked");
+    assert!(
+        tokio_tungstenite::connect_async(request(addr, &cred, ""))
+            .await
+            .is_err()
+    );
+
+    // Administrators only.
+    let reinstate = format!("/voice/api/handsets/{id}/reinstate");
+    let (st, _) = as_admin(addr, &bob, "POST", &reinstate, json!({})).await;
+    assert_eq!(st, 403);
+
+    // Reinstated: the same credential connects again.
+    let (st, r) = as_admin(addr, &ann, "POST", &reinstate, json!({})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(
+        (&r["revoked"], &r["enrolled"]),
+        (&json!(false), &json!(true))
+    );
+    let (who, d) = audited(&told, "voice.handset.reinstate")
+        .await
+        .expect("no reinstatement audited");
+    assert_eq!((who.as_str(), &d["handset"]), ("ann", &json!(id)));
+    let h = handset(addr, &cred, "").await;
+    assert_eq!(h.hello["me"]["handset"]["name"], "Truck 8");
+    assert_eq!(listed(addr, &ann, &id).await.unwrap()["revoked"], false);
+
+    // Not again: it isn't revoked.
+    let (st, r) = as_admin(addr, &ann, "POST", &reinstate, json!({})).await;
+    assert_eq!(st, 400, "{r}");
+    assert!(
+        r["error"].as_str().unwrap().contains("isn't revoked"),
+        "{r}"
+    );
+
+    // One made with a code and never enrolled has no credential to reinstate.
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        "/voice/api/handsets",
+        json!({"name": "Truck 4"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    let fresh = r["handset"]["id"].as_str().unwrap().to_owned();
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        &format!("/voice/api/handsets/{fresh}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        &format!("/voice/api/handsets/{fresh}/reinstate"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 400, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("new code"), "{r}");
+
+    // Nor one that isn't there.
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        "/voice/api/handsets/nobody/reinstate",
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, 404);
+}
+
+/// An expiry is checked as given, at creation and when changed, and shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handsets_expiry_is_checked_as_given_and_shown() {
+    let (addr, _v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let add = |body: Value| {
+        let ann = ann.clone();
+        async move { as_admin(addr, &ann, "POST", "/voice/api/handsets", body).await }
+    };
+    // In the past, or an expiry that does what isn't one: refused.
+    let (st, r) = add(json!({"name": "Truck 9", "expires_ms": unix_ms() - 1000})).await;
+    assert_eq!(st, 400, "{r}");
+    let (st, r) = add(json!({"name": "Truck 9", "at_expiry": "explode"})).await;
+    assert_eq!(st, 400, "{r}");
+    assert!(listed_named(addr, &ann, "Truck 9").await.is_none());
+
+    // Ahead: kept and shown, the code's answer and the list alike.
+    let until = unix_ms() + 3_600_000;
+    let (st, r) = add(json!({"name": "Truck 9", "expires_ms": until, "at_expiry": "delete"})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["handset"]["expires_ms"], until);
+    assert_eq!(r["handset"]["at_expiry"], "delete");
+    let id = r["handset"]["id"].as_str().unwrap().to_owned();
+    let h = listed(addr, &ann, &id).await.unwrap();
+    assert_eq!(
+        (&h["expires_ms"], &h["at_expiry"]),
+        (&json!(until), &json!("delete"))
+    );
+
+    // Changed: what isn't a time, one in the past, or an action that isn't one, refused;
+    // nothing given, refused.
+    let path = format!("/voice/api/handsets/{id}");
+    for bad in [
+        json!({"expires_ms": "tomorrow"}),
+        json!({"expires_ms": unix_ms() - 1000}),
+        json!({"at_expiry": "later"}),
+        json!({}),
+    ] {
+        let (st, r) = as_admin(addr, &ann, "PUT", &path, bad.clone()).await;
+        assert_eq!(st, 400, "{bad}: {r}");
+    }
+    // (A refused change changes nothing, the name given with it neither.)
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "PUT",
+        &path,
+        json!({"name": "Truck 10", "expires_ms": unix_ms() - 1000}),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(listed(addr, &ann, &id).await.unwrap()["name"], "Truck 9");
+
+    // Moved, and what it does changed: the name kept where none is given.
+    let later = until + 60_000;
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "PUT",
+        &path,
+        json!({"expires_ms": later, "at_expiry": "revoke"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(
+        (&r["name"], &r["expires_ms"], &r["at_expiry"]),
+        (&json!("Truck 9"), &json!(later), &json!("revoke"))
+    );
+    // Cleared.
+    let (st, r) = as_admin(addr, &ann, "PUT", &path, json!({"expires_ms": null})).await;
+    assert_eq!(st, 200, "{r}");
+    assert!(r["expires_ms"].is_null(), "{r}");
+    // A rename alone still works as before.
+    let (st, r) = as_admin(addr, &ann, "PUT", &path, json!({"name": "Truck 10"})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["name"], "Truck 10");
+}
+
+/// Handset `name` as the list shows it, if it is there.
+async fn listed_named(addr: SocketAddr, ann: &str, name: &str) -> Option<Value> {
+    let (_, list) = as_admin(addr, ann, "GET", "/voice/api/handsets", json!({})).await;
+    list.as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["name"] == name)
+        .cloned()
+}
+
+/// At its expiry a handset is revoked (`revoke`, the default): its live session ends, it
+/// is listed revoked, its credential refused; it can't be reinstated until its expiry is
+/// cleared or moved. One whose expiry is cleared in time is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handset_past_its_expiry_is_revoked_unless_it_was_cleared() {
+    let (addr, _v, told) = server().await;
+    let ann = login(addr, "ann").await;
+    let (id, cred) = provision(addr, &ann, "Truck 5").await;
+    let (kept, kept_cred) = provision(addr, &ann, "Truck 2").await;
+    let mut h = handset(addr, &cred, "").await;
+
+    let soon = unix_ms() + 1500;
+    for k in [&id, &kept] {
+        let (st, r) = as_admin(
+            addr,
+            &ann,
+            "PUT",
+            &format!("/voice/api/handsets/{k}"),
+            json!({"expires_ms": soon}),
+        )
+        .await;
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(
+            (&r["expires_ms"], &r["at_expiry"]),
+            (&json!(soon), &json!("revoke"))
+        );
+    }
+    assert!(audited(&told, "voice.handset.expiry").await.is_some());
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "PUT",
+        &format!("/voice/api/handsets/{kept}"),
+        json!({"expires_ms": null}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+
+    // Past it: the session ends, the handset is listed revoked, its credential refused.
+    assert_eq!(h.wait("bye").await["why"], "this handset expired");
+    let l = listed(addr, &ann, &id)
+        .await
+        .expect("an expired handset is kept");
+    assert_eq!(l["revoked"], true);
+    assert!(
+        tokio_tungstenite::connect_async(request(addr, &cred, ""))
+            .await
+            .is_err()
+    );
+    let (who, d) = audited(&told, "voice.handset.expired")
+        .await
+        .expect("no expiry audited");
+    assert_eq!(
+        (who.as_str(), &d["handset"], &d["action"]),
+        ("voice", &json!(id), &json!("revoke"))
+    );
+
+    // The one cleared in time is kept, and connects.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let k = listed(addr, &ann, &kept).await.unwrap();
+    assert_eq!(
+        (&k["revoked"], &k["expires_ms"]),
+        (&json!(false), &Value::Null)
+    );
+    let k = handset(addr, &kept_cred, "").await;
+    assert_eq!(k.hello["me"]["handset"]["name"], "Truck 2");
+
+    // Not reinstated while its expiry has passed; once cleared, it is.
+    let reinstate = format!("/voice/api/handsets/{id}/reinstate");
+    let (st, r) = as_admin(addr, &ann, "POST", &reinstate, json!({})).await;
+    assert_eq!(st, 400, "{r}");
+    assert!(r["error"].as_str().unwrap().contains("expiry"), "{r}");
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "PUT",
+        &format!("/voice/api/handsets/{id}"),
+        json!({"expires_ms": null}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, r) = as_admin(addr, &ann, "POST", &reinstate, json!({})).await;
+    assert_eq!(st, 200, "{r}");
+    let h = handset(addr, &cred, "").await;
+    assert_eq!(h.hello["me"]["handset"]["name"], "Truck 5");
+}
+
+/// At its expiry a handset made to be deleted is removed: its live session ends and it
+/// is gone from the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handset_past_its_expiry_is_deleted_where_it_says_so() {
+    let (addr, v, told) = server().await;
+    let ann = login(addr, "ann").await;
+    let (id, cred) = provision(addr, &ann, "Truck 6").await;
+    let mut h = handset(addr, &cred, "").await;
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "PUT",
+        &format!("/voice/api/handsets/{id}"),
+        json!({"expires_ms": unix_ms() + 1000, "at_expiry": "delete"}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(h.wait("bye").await["why"], "this handset expired");
+    assert!(v.hub.handset_find(&id).is_none());
+    assert!(listed(addr, &ann, &id).await.is_none());
+    assert!(
+        tokio_tungstenite::connect_async(request(addr, &cred, ""))
+            .await
+            .is_err()
+    );
+    let (_, d) = audited(&told, "voice.handset.expired")
+        .await
+        .expect("no expiry audited");
+    assert_eq!(
+        (&d["handset"], &d["action"]),
+        (&json!(id), &json!("delete"))
+    );
+}

@@ -371,8 +371,11 @@ impl SiteManager {
             })
             .collect();
         let a = &self.0.authority;
-        let mut reached =
-            crate::reach::presence(&a.devices(), |fp| crate::reach::node_reporting(a, fp), &seen);
+        let mut reached = crate::reach::presence(
+            &a.devices(),
+            |fp| crate::reach::node_reporting(a, fp),
+            &seen,
+        );
         // A machine with no link record has the tags it was given on the LAN (§SM.4.5):
         // settings scoped to a tag reach it too.
         let lan = self.lan_tags();
@@ -509,9 +512,7 @@ impl SiteManager {
         });
         match r {
             Ok(Ok((wire::ST_OK, _))) => Tried::Taken(()),
-            Ok(Ok((st, why))) => {
-                Tried::Refused(format!("{st}: {}", String::from_utf8_lossy(&why)))
-            }
+            Ok(Ok((st, why))) => Tried::Refused(format!("{st}: {}", String::from_utf8_lossy(&why))),
             Ok(Err(e)) => crate::reach::no_answer(&e),
             Err(_) => Tried::NoAnswer {
                 why: format!("the link gave no answer in {} s", PUSH_WAIT.as_secs()),

@@ -28,6 +28,9 @@ pub struct Channel {
     /// A linked pair's other side, and this one's side.
     pub pair: Option<u16>,
     pub side: Option<Side>,
+    /// The desk's talkback microphone (idn-iem.md §I.8.3): while the mix's [`Mix::talkback`]
+    /// is on, played at its level over the musician's own mix.
+    pub talkback: bool,
 }
 
 impl Channel {
@@ -42,12 +45,14 @@ impl Channel {
                 Some("R") => Some(Side::R),
                 _ => None,
             },
+            talkback: v["talkback"].as_bool().unwrap_or(false),
         })
     }
 
     pub fn to_json(&self) -> Value {
         json!({"id": self.id, "name": self.name, "color": self.color, "pair": self.pair,
-               "side": self.side.map(|s| if s == Side::L { "L" } else { "R" })})
+               "side": self.side.map(|s| if s == Side::L { "L" } else { "R" }),
+               "talkback": self.talkback})
     }
 
     /// The channel whose mix entry it uses: a pair's left side.
@@ -89,6 +94,14 @@ impl Default for ChannelMix {
     }
 }
 
+/// The desk's talkback as a mix's phones play it while it reaches them (idn-mixer.md
+/// §M.28): the talkback channel at `level_db` over the mix, the rest of it `dim_db` down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Talkback {
+    pub level_db: f32,
+    pub dim_db: f32,
+}
+
 /// A musician's mix, as saved on the desk (idn-mixer.md §M.26).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mix {
@@ -98,6 +111,9 @@ pub struct Mix {
     /// By channel id: the channels in the mix (a pair by its left side's id); a channel
     /// not listed is not heard.
     pub channels: BTreeMap<u16, ChannelMix>,
+    /// The desk's talkback while it reaches this mix (none: not, or a desk that doesn't
+    /// say).
+    pub talkback: Option<Talkback>,
 }
 
 impl Mix {
@@ -116,11 +132,17 @@ impl Mix {
                 },
             );
         }
+        let t = &v["talkback"];
+        let talkback = (t["on"] == true).then(|| Talkback {
+            level_db: t["level_db"].as_f64().unwrap_or(0.0) as f32,
+            dim_db: t["dim_db"].as_f64().unwrap_or(0.0) as f32,
+        });
         Some(Mix {
             id: v["id"].as_str()?.to_owned(),
             name: v["name"].as_str().unwrap_or_default().to_owned(),
             master_db: v["master_db"].as_f64().unwrap_or(0.0) as f32,
             channels,
+            talkback,
         })
     }
 
@@ -135,7 +157,12 @@ impl Mix {
                 )
             })
             .collect();
-        json!({"id": self.id, "name": self.name, "master_db": self.master_db, "channels": ch})
+        let talkback = match self.talkback {
+            Some(t) => json!({"on": true, "level_db": t.level_db, "dim_db": t.dim_db}),
+            None => json!({"on": false}),
+        };
+        json!({"id": self.id, "name": self.name, "master_db": self.master_db, "channels": ch,
+               "talkback": talkback})
     }
 }
 
@@ -146,18 +173,29 @@ pub(crate) struct Compiled {
 }
 
 /// `mix` over `channels` (in the flow's order). Every channel in the mix is decoded, a
-/// muted one too (unmuted, it comes back without a click).
+/// muted one too (unmuted, it comes back without a click). While talkback reaches the
+/// mix, the talkback channel is decoded and played at talkback's level in the middle,
+/// whatever the mix says of it (its level, mute, solos, master), and the rest of the mix
+/// is dimmed.
 pub(crate) fn compile(mix: Option<&Mix>, channels: &[Channel]) -> Compiled {
     let Some(mix) = mix else {
         return Compiled::default();
     };
     let any_solo = mix.channels.values().any(|e| e.solo);
     let master = gain(mix.master_db);
+    let dim = mix.talkback.map_or(1.0, |t| gain(t.dim_db.min(0.0)));
     let chans = channels
         .iter()
         .filter_map(|c| {
+            if c.talkback
+                && let Some(t) = mix.talkback
+            {
+                let g = gain(t.level_db);
+                let (l, r) = pan_law(0.0);
+                return Some((c.id, g * l, g * r));
+            }
             let e = mix.channels.get(&c.lead())?;
-            let mut g = gain(e.level_db) * master;
+            let mut g = gain(e.level_db) * master * dim;
             if e.mute || (any_solo && !e.solo) {
                 g = 0.0;
             }
@@ -181,18 +219,21 @@ pub(crate) fn compile(mix: Option<&Mix>, channels: &[Channel]) -> Compiled {
 /// neither makes nor frees any (a change of the mix's channels made Opus
 /// decoders, and freed them and the mix played, in the audio callback). Offered by the
 /// thread that compiles the mix, taken by [`Engine::take`].
+/// A compiled mix with its channels' decoders, as handed between the threads.
+type MixAndDecoders = (Arc<Compiled>, Vec<(u16, Decoder)>);
+
 #[derive(Default)]
 pub(crate) struct Handover {
     /// The newest mix not taken yet, and its decoders: new ones for the channels the
     /// engine has none for, with room for the engine's own it moves in.
-    next: Option<(Arc<Compiled>, Vec<(u16, Decoder)>)>,
+    next: Option<MixAndDecoders>,
     /// The channels the engine has decoders for once it takes `next`.
     promised: Vec<u16>,
     /// The channels it has decoders for now (as of the last `next` it took).
     held: Vec<u16>,
     /// What the engine let go when it took a mix (the mix it played, the decoders of
     /// channels gone): freed at the next offer, off the audio thread.
-    spent: Option<(Arc<Compiled>, Vec<(u16, Decoder)>)>,
+    spent: Option<MixAndDecoders>,
 }
 
 impl Handover {
@@ -482,7 +523,10 @@ mod tests {
         e.take(&mut h);
         assert_eq!(ids(&e.decoders), [2, 3]);
         let (played, gone) = h.spent.as_ref().unwrap();
-        assert!(Arc::ptr_eq(played, &first), "the mix played is freed off the thread");
+        assert!(
+            Arc::ptr_eq(played, &first),
+            "the mix played is freed off the thread"
+        );
         assert_eq!(ids(gone), [1]);
         // Two offers before the engine takes one: the second's new decoders are for what
         // the engine lacks then (5, not 4).
@@ -503,7 +547,73 @@ mod tests {
             color: String::new(),
             pair,
             side,
+            talkback: false,
         }
+    }
+
+    #[test]
+    fn talkback_is_played_over_the_mix_and_dims_the_rest() {
+        let mut tb = ch(9, None, None);
+        tb.talkback = true;
+        let chans = [ch(1, None, None), tb];
+        let mut m = Mix {
+            id: "bass".into(),
+            master_db: -144.0,
+            ..Default::default()
+        };
+        m.channels.insert(1, ChannelMix::default());
+        // The musician has the talkback channel muted and soloed something else.
+        m.channels.insert(
+            9,
+            ChannelMix {
+                mute: true,
+                ..Default::default()
+            },
+        );
+        m.channels.get_mut(&1).unwrap().solo = true;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // Talkback off: as the mix says (master off: nothing).
+        let c = compile(Some(&m), &chans);
+        assert!(c.chans.iter().all(|x| x.1 == 0.0 && x.2 == 0.0), "{c:?}");
+        // On: the talkback channel at its level in the middle, whatever the mix says.
+        m.talkback = Some(Talkback {
+            level_db: -6.0,
+            dim_db: -10.0,
+        });
+        let c = compile(Some(&m), &chans);
+        let (l, r) = pan_law(0.0);
+        let tbg = c.chans.iter().find(|x| x.0 == 9).unwrap();
+        assert!(
+            near(tbg.1, gain(-6.0) * l) && near(tbg.2, gain(-6.0) * r),
+            "{c:?}"
+        );
+        // The rest dimmed: from 0 dB master, channel 1 is −10 dB.
+        m.master_db = 0.0;
+        let c = compile(Some(&m), &chans);
+        let one = c.chans.iter().find(|x| x.0 == 1).unwrap();
+        assert!(near(one.1, gain(-10.0) * l), "{c:?}");
+        // Not in the mix at all: the talkback channel is still played.
+        m.channels.remove(&9);
+        assert!(
+            compile(Some(&m), &chans)
+                .chans
+                .iter()
+                .any(|x| x.0 == 9 && x.1 > 0.0)
+        );
+        // A desk that says nothing of talkback: the mix as before.
+        let v = json!({"id": "bass", "channels": {"1": {}}});
+        assert_eq!(Mix::from_json(&v).unwrap().talkback, None);
+        let v = json!({"id": "bass", "channels": {}, "talkback": {"on": true, "level_db": -3.0, "dim_db": -12.0}});
+        let t = Mix::from_json(&v).unwrap();
+        assert_eq!(
+            t.talkback,
+            Some(Talkback {
+                level_db: -3.0,
+                dim_db: -12.0
+            })
+        );
+        assert_eq!(Mix::from_json(&t.to_json()).unwrap(), t);
+        assert!(!Channel::from_json(&json!({"id": 2})).unwrap().talkback);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! - [`transport`]: the two transports, QUIC and a WebSocket carrying IDN's own TLS with
 //!   yamux streams inside it, the same above this module.
 //! - [`punch`]: moving a WebSocket link to QUIC (idn-link.md §L.4.4), the offer and the timings.
+//! - [`bandwidth`]: a link's rates, loss and the on-demand link test (idn-link.md §L.4.9).
 //! - [`token`]: enrolment tokens (idn-site-manager.md §SM.4.4), `IDNJ1-…`.
 //! - [`wire`]: the items and answers that cross the link (idn-link.md §L.6).
 //! - [`store`]: store and forward on disk (idn-link.md §L.6.3), the outbox and the claims.
@@ -18,6 +19,7 @@
 
 #![deny(missing_docs)]
 
+pub mod bandwidth;
 pub mod config;
 pub mod direct;
 pub mod files;

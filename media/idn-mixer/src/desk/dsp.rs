@@ -93,6 +93,9 @@ pub(super) fn glide(now: &mut [Band; EQ_BANDS], want: &[Band; EQ_BANDS]) -> bool
 pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [Vec<f32>]) {
     let (a, b) = buses.split_at_mut(l + 1);
     let (left, right) = (&mut a[l], &mut b[0]);
+    // The feedback notches (§M.31), apart from the EQ: narrow cuts at the rings found
+    // (nothing done while none cuts).
+    st.notch.run(rate(), left, right);
     // The graphic EQ (§M.14): filters only, so before or after the EQ alike.
     st.geq.run(&bus.geq, rate(), left, right);
     let want = effective(&bus.eq, bus.eq_on);

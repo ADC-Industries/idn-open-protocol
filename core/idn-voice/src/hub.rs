@@ -65,6 +65,9 @@ pub struct Who {
     /// Channels its driver was put in by the site's program: entered past their Password
     /// or Auth gate (those alone).
     pub granted: Vec<u32>,
+    /// A handset's channels where its talk is switched off ([`crate::model::Handset`]'s
+    /// `talk_off`): there it listens only, whatever else would let it talk.
+    pub talk_off: Vec<u32>,
     /// Signed in with the site program's credential ([`crate::Host::is_program`]): no
     /// person's account, so not checked against the site's users (the Site Manager's API
     /// key, user `api`, was signed out within seconds).
@@ -449,7 +452,7 @@ pub fn may(who: &Who, c: &Channel, password_ok: bool) -> Option<bool> {
     if who.feed.is_some() {
         return (who.feed == Some(c.id)).then_some(who.program != Program::Out);
     }
-    let talk_kind = !c.is_iem();
+    let talk_kind = !c.is_iem() && !who.talk_off.contains(&c.id);
     if who.admin || who.granted.contains(&c.id) {
         return Some(talk_kind);
     }

@@ -225,7 +225,8 @@ pub(crate) fn node_silent_limit() -> Duration {
 /// waited out its time there first, again and again (a lab check: 198 s since its last
 /// report).
 pub(crate) fn node_reporting(a: &idn_authority::Authority, fp: &str) -> bool {
-    a.node_report_age(fp).is_some_and(|age| age <= node_silent_limit())
+    a.node_report_age(fp)
+        .is_some_and(|age| age <= node_silent_limit())
 }
 
 /// How one try on one way went ([`deliver`]).
@@ -351,7 +352,10 @@ mod tests {
         assert!(both.in_scope(&scope("site")) && both.in_scope(&scope("tag:plant=PD")));
         assert!(both.in_scope(&scope("machine:both")) && !both.in_scope(&scope("machine:lan")));
         assert!(!lan.in_scope(&scope("tag:plant=PD")));
-        assert!(!lan.in_scope(&scope("output:Program")), "an output isn't a machine");
+        assert!(
+            !lan.in_scope(&scope("output:Program")),
+            "an output isn't a machine"
+        );
     }
 
     /// The ways in order, each tried until one answers (a lab check): no answer on
@@ -420,8 +424,14 @@ mod tests {
         assert!(way.is_none() && matches!(t, Tried::NoAnswer { sent: false, .. }));
         // An error's kind: none in time went out, not connected didn't.
         let timed = std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer");
-        assert!(matches!(no_answer::<()>(&timed), Tried::NoAnswer { sent: true, .. }));
+        assert!(matches!(
+            no_answer::<()>(&timed),
+            Tried::NoAnswer { sent: true, .. }
+        ));
         let gone = std::io::Error::new(std::io::ErrorKind::NotConnected, "not online");
-        assert!(matches!(no_answer::<()>(&gone), Tried::NoAnswer { sent: false, .. }));
+        assert!(matches!(
+            no_answer::<()>(&gone),
+            Tried::NoAnswer { sent: false, .. }
+        ));
     }
 }

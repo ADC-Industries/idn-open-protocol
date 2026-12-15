@@ -4,9 +4,9 @@
 //! it is right (into the site's alerts, idn-site-manager.md §SM.7.1), and the same as metrics for a
 //! Prometheus-style collector on the site's network (`GET /metrics`, with a token).
 
+use idn_authority::{Authority, NodeReport};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Device, DeviceKind, Monitor};
-use idn_authority::{Authority, NodeReport};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};

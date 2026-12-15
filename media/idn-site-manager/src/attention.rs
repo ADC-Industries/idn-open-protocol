@@ -94,6 +94,23 @@ pub(crate) fn link_problems(machine: &str, l: &LinkSide, own: &(String, String))
     out
 }
 
+/// A machine's link to the Site Manager as a problem (`site_link_slow`) while it counts as
+/// slow (idn-link.md §L.4.9: its `online.bandwidth.slow`), with the reasons.
+pub(crate) fn site_link_problem(machine: &str, l: &LinkSide) -> Option<Value> {
+    if !l.online {
+        return None;
+    }
+    let reasons = l.record["online"]["bandwidth"]["slow"]
+        .as_array()
+        .filter(|r| !r.is_empty())?;
+    Some(problem(
+        "site_link_slow",
+        "warning",
+        &format!("{machine}: the link to the Site Manager is slow"),
+        json!({"reasons": reasons}),
+    ))
+}
+
 /// One machine's problems from its report (none: it isn't reporting, see `offline`).
 pub(crate) fn machine_problems(r: &NodeReport, own: &(String, String)) -> Vec<Value> {
     let e = &r.report;
@@ -193,7 +210,7 @@ pub(crate) fn rollup(
             &d.name,
         )
         .to_owned();
-        let problems = match (r, link) {
+        let mut problems = match (r, link) {
             (Some(r), _) => machine_problems(r, own),
             // A machine connected on the link (a token join, or its LAN gone) reports
             // there: its version and its update.
@@ -208,6 +225,10 @@ pub(crate) fn rollup(
                 json!({}),
             )],
         };
+        // Its link to the Site Manager slow, however it reports.
+        if let Some(l) = link {
+            problems.extend(site_link_problem(&machine, l));
+        }
         if let Some(p) = problems.iter().find(|p| p["problem"] == "version_mismatch") {
             mismatched.push(json!({
                 "fingerprint": d.fingerprint, "machine": machine,
@@ -466,5 +487,61 @@ mod tests {
             .map(|m| m["fingerprint"].as_str().unwrap())
             .collect();
         assert_eq!(mismatched, ["tt", "ll"]);
+    }
+
+    /// A machine whose link to the Site Manager counts as slow has `site_link_slow`, with
+    /// the reasons, however it reports; one whose link doesn't, or that is offline, hasn't.
+    #[test]
+    fn a_slow_site_link_needs_attention() {
+        let own = (ok_version(), "Build abc123".to_owned());
+        let slow = |reasons: Value| LinkSide {
+            record: json!({"online": {"bandwidth": {"slow": reasons}}}),
+            ..on_link(&ok_version(), None)
+        };
+        let devices = vec![
+            device("ss", "SLOW", false),
+            device("ff", "FINE", false),
+            device("rr", "REPORTS", true),
+        ];
+        let reports = vec![report(
+            "rr",
+            &format!(
+                r#"<idn_node_report name="REPORTS" version="{}"/>"#,
+                ok_patch()
+            ),
+        )];
+        let linked = LinkSides::from([
+            ("ss".to_owned(), slow(json!(["rtt", "test_up"]))),
+            ("ff".to_owned(), slow(json!([]))),
+            ("rr".to_owned(), slow(json!(["loss"]))),
+        ]);
+        let v = rollup(&devices, &reports, &linked, &own, &Value::Null);
+        let of = |fp: &str| -> Vec<Value> {
+            v["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["fingerprint"] == fp)
+                .flat_map(|m| m["problems"].as_array().unwrap().clone())
+                .collect()
+        };
+        let s = of("ss");
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0]["problem"], "site_link_slow");
+        assert_eq!(s[0]["level"], "warning");
+        assert_eq!(s[0]["reasons"], json!(["rtt", "test_up"]));
+        assert!(of("ff").is_empty());
+        assert_eq!(
+            of("rr")[0]["problem"],
+            "site_link_slow",
+            "with a report too"
+        );
+        let mut gone = slow(json!(["rtt"]));
+        gone.online = false;
+        assert_eq!(
+            site_link_problem("SLOW", &gone),
+            None,
+            "offline: no link to judge"
+        );
     }
 }

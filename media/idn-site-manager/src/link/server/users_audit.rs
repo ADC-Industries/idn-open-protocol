@@ -684,7 +684,10 @@ mod tests {
             .filter_map(|(_, l)| l["i"].as_i64())
             .collect();
         assert_eq!(got, (1..=600).collect::<Vec<i64>>(), "every line, in order");
-        assert!(largest.load(Relaxed) <= AUDIT_BATCH, "at most a batch a commit");
+        assert!(
+            largest.load(Relaxed) <= AUDIT_BATCH,
+            "at most a batch a commit"
+        );
         assert!(commits.load(Relaxed) >= 600usize.div_ceil(AUDIT_BATCH));
         // A commit that fails: its line in the folder's file.
         fail.store(true, Relaxed);

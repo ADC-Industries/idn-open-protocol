@@ -10,6 +10,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -128,6 +129,98 @@ impl Link {
             }
             Inner::Mux(m) => m.closed().await,
         }
+    }
+
+    /// What the link has carried since it began, as its transport counts it
+    /// (idn-link.md §L.4.9): read twice, the difference is the traffic between.
+    pub fn stats(&self) -> LinkStats {
+        match &self.inner {
+            Inner::Quic(c, _) => {
+                let s = c.stats();
+                LinkStats {
+                    sent_bytes: s.udp_tx.bytes,
+                    received_bytes: s.udp_rx.bytes,
+                    sent_packets: Some(s.path.sent_packets),
+                    lost_packets: Some(s.path.lost_packets),
+                }
+            }
+            Inner::Mux(m) => LinkStats {
+                sent_bytes: m.counts.sent.load(Ordering::Relaxed),
+                received_bytes: m.counts.received.load(Ordering::Relaxed),
+                sent_packets: None,
+                lost_packets: None,
+            },
+        }
+    }
+}
+
+/// What a link has carried since it began ([`Link::stats`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkStats {
+    /// Bytes sent: QUIC's UDP payloads; on the WebSocket, the bytes of IDN's TLS inside it.
+    pub sent_bytes: u64,
+    /// Bytes received, counted as the sent ones are.
+    pub received_bytes: u64,
+    /// QUIC's packets sent (none on the WebSocket: TCP keeps its losses to itself).
+    pub sent_packets: Option<u64>,
+    /// Of those, the ones QUIC found lost (none on the WebSocket).
+    pub lost_packets: Option<u64>,
+}
+
+/// The bytes through a WebSocket link's byte stream, each way.
+#[derive(Debug, Default)]
+struct Counts {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+/// A byte stream with what is read and written through it counted in [`Counts`].
+struct Counted<T> {
+    io: T,
+    counts: Arc<Counts>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.io).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &r {
+            let n = (buf.filled().len() - before) as u64;
+            self.counts.received.fetch_add(n, Ordering::Relaxed);
+        }
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            self.counts.sent.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -414,7 +507,11 @@ pub async fn accept_ws(
     tls: Arc<rustls::ServerConfig>,
     remote: String,
 ) -> io::Result<Link> {
-    let io = axum_bytes(ws);
+    let counts = Arc::new(Counts::default());
+    let io = Counted {
+        io: axum_bytes(ws),
+        counts: counts.clone(),
+    };
     let tls = tokio::time::timeout(
         CONNECT_TIMEOUT,
         tokio_rustls::TlsAcceptor::from(tls).accept(io),
@@ -427,7 +524,7 @@ pub async fn accept_ws(
         .peer_certificates()
         .map(|c| c.iter().map(|c| c.clone().into_owned()).collect());
     Ok(Link {
-        inner: Inner::Mux(Mux::start(tls, yamux::Mode::Server)),
+        inner: Inner::Mux(Mux::start(tls, yamux::Mode::Server, counts)),
         alpn,
         peer_certs,
         transport: "websocket",
@@ -497,6 +594,11 @@ pub async fn connect_ws(url: &str, tls: rustls::ClientConfig) -> io::Result<Link
                 .map_err(err)?;
             Box::new(tungstenite_bytes(ws))
         };
+        let counts = Arc::new(Counts::default());
+        let io = Counted {
+            io,
+            counts: counts.clone(),
+        };
         let inner = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(ServerName::try_from(crate::tls::SERVER_NAME).unwrap(), io)
             .await?;
@@ -506,7 +608,7 @@ pub async fn connect_ws(url: &str, tls: rustls::ClientConfig) -> io::Result<Link
             .peer_certificates()
             .map(|c| c.iter().map(|c| c.clone().into_owned()).collect());
         Ok::<_, io::Error>(Link {
-            inner: Inner::Mux(Mux::start(inner, yamux::Mode::Client)),
+            inner: Inner::Mux(Mux::start(inner, yamux::Mode::Client, counts)),
             alpn,
             peer_certs,
             transport: "websocket",
@@ -521,9 +623,13 @@ pub async fn connect_ws(url: &str, tls: rustls::ClientConfig) -> io::Result<Link
 trait AsyncReadWrite: AsyncRead + AsyncWrite + std::marker::Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + std::marker::Send + Unpin> AsyncReadWrite for T {}
 
-/// The link's yamux session (shared with channel/1 over TCP), its frames sent by class.
+/// The link's yamux session (shared with channel/1 over TCP), its frames sent by class,
+/// and the bytes under it counted.
 #[derive(Clone)]
-struct Mux(Arc<idn_open_protocol::mux::Mux>);
+struct Mux {
+    session: Arc<idn_open_protocol::mux::Mux>,
+    counts: Arc<Counts>,
+}
 
 /// A yamux stream's sending half: its class follows [`SendHalf::set_priority`].
 struct MuxSend {
@@ -563,11 +669,14 @@ impl SendHalf for MuxSend {
 }
 
 impl Mux {
-    fn start<T>(io: T, mode: yamux::Mode) -> Mux
+    fn start<T>(io: T, mode: yamux::Mode, counts: Arc<Counts>) -> Mux
     where
         T: AsyncRead + AsyncWrite + std::marker::Send + Unpin + 'static,
     {
-        Mux(Arc::new(idn_open_protocol::mux::Mux::start(io, mode)))
+        Mux {
+            session: Arc::new(idn_open_protocol::mux::Mux::start(io, mode)),
+            counts,
+        }
     }
 
     fn halves(s: idn_open_protocol::mux::MuxStream) -> (Send, Recv) {
@@ -577,29 +686,51 @@ impl Mux {
 
     async fn open(&self) -> io::Result<(Send, Recv)> {
         Ok(Self::halves(
-            self.0.open().await.map_err(|_| err("link ended"))?,
+            self.session.open().await.map_err(|_| err("link ended"))?,
         ))
     }
 
     async fn accept(&self) -> io::Result<(Send, Recv)> {
         Ok(Self::halves(
-            self.0.accept().await.map_err(|_| err("link ended"))?,
+            self.session.accept().await.map_err(|_| err("link ended"))?,
         ))
     }
 
     fn close(&self) {
-        self.0.close();
+        self.session.close();
     }
 
     async fn closed(&self) {
-        self.0.closed().await;
+        self.session.closed().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{QUIC_IDLE_DEFAULT, quic_idle_from, quic_keep_alive, ws_host_port};
+    use super::{
+        Counted, Counts, QUIC_IDLE_DEFAULT, quic_idle_from, quic_keep_alive, ws_host_port,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
+
+    /// A WebSocket link's bytes are counted each way as they pass, for its figures.
+    #[tokio::test]
+    async fn the_bytes_under_a_websocket_link_are_counted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        let counts = Arc::new(Counts::default());
+        let mut a = Counted {
+            io: a,
+            counts: counts.clone(),
+        };
+        a.write_all(&[7u8; 1000]).await.unwrap();
+        b.write_all(&[9u8; 300]).await.unwrap();
+        let mut got = [0u8; 300];
+        a.read_exact(&mut got).await.unwrap();
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 1000);
+        assert_eq!(counts.received.load(Ordering::Relaxed), 300);
+    }
 
     #[test]
     fn the_idle_timeout_is_a_setting_with_a_ten_second_default() {

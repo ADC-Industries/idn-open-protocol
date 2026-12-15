@@ -95,7 +95,11 @@ pub fn parse_services(v: &str) -> io::Result<Vec<Service>> {
                 Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p != 0) => {
                     Target::Tcp(target.to_owned())
                 }
-                _ => return Err(bad(format!("{target}: host:port, machine:NAME/service or handler"))),
+                _ => {
+                    return Err(bad(format!(
+                        "{target}: host:port, machine:NAME/service or handler"
+                    )));
+                }
             }
         };
         if out.iter().any(|s| s.name == name) {
@@ -234,7 +238,13 @@ impl SiteManager {
         class: stream::Class,
     ) -> io::Result<LinkStream> {
         let r = self
-            .open_on(fp, service, serde_json::json!({}), stream::OPEN_TIMEOUT, class)
+            .open_on(
+                fp,
+                service,
+                serde_json::json!({}),
+                stream::OPEN_TIMEOUT,
+                class,
+            )
             .await;
         let detail = match &r {
             Ok(_) => None,
@@ -298,7 +308,10 @@ impl SiteManager {
     /// Logs a stream opened (`why` `None`) or refused, and audits it at most once a minute
     /// per machine, service and outcome.
     fn stream_noted(&self, fp: &str, service: &str, user: &str, way: &str, why: Option<&str>) {
-        let name = self.machine(fp).map(|m| m.name).unwrap_or_else(|| fp.to_owned());
+        let name = self
+            .machine(fp)
+            .map(|m| m.name)
+            .unwrap_or_else(|| fp.to_owned());
         match why {
             None => idn_open_protocol::log::log(&format!(
                 "site manager: stream {service} opened ({way}, {name})"
@@ -339,18 +352,30 @@ impl SiteManager {
         let payload: serde_json::Value =
             serde_json::from_slice(&it.payload).unwrap_or_else(|_| serde_json::json!({}));
         let Some(m) = self.machine(fp) else {
-            return self.stream_refused(fp, &service, s, wire::ST_REFUSED, "unknown machine").await;
+            return self
+                .stream_refused(fp, &service, s, wire::ST_REFUSED, "unknown machine")
+                .await;
         };
         let Some(slot) = self.stream_slot(fp) else {
-            return self.stream_refused(fp, &service, s, wire::ST_REFUSED, stream::TOO_MANY).await;
+            return self
+                .stream_refused(fp, &service, s, wire::ST_REFUSED, stream::TOO_MANY)
+                .await;
         };
         let handler = self.0.streams.handlers.lock_ok().get(&service).cloned();
-        let svc = self.0.cfg.services.iter().find(|x| x.name == service).cloned();
+        let svc = self
+            .0
+            .cfg
+            .services
+            .iter()
+            .find(|x| x.name == service)
+            .cloned();
         if let Some(svc) = &svc
             && !tags_allow(&svc.tags, &m.tags)
         {
             let why = "not allowed for this machine (its tags)";
-            return self.stream_refused(fp, &service, s, wire::ST_REFUSED, why).await;
+            return self
+                .stream_refused(fp, &service, s, wire::ST_REFUSED, why)
+                .await;
         }
         let idle = Some(self.0.cfg.stream_idle);
         // The opener's class, else (to a handler) the handler's.
@@ -369,11 +394,15 @@ impl SiteManager {
                     Ok(Ok(t)) => t,
                     Ok(Err(e)) => {
                         let why = format!("{addr}: {e}");
-                        return self.stream_refused(fp, &service, s, wire::ST_ERROR, &why).await;
+                        return self
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .await;
                     }
                     Err(_) => {
                         let why = format!("{addr}: no answer");
-                        return self.stream_refused(fp, &service, s, wire::ST_ERROR, &why).await;
+                        return self
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .await;
                     }
                 };
                 let _ = tcp.set_nodelay(true);
@@ -392,7 +421,9 @@ impl SiteManager {
                 let to = match self.machine_named(&machine) {
                     Ok(to) => to,
                     Err(why) => {
-                        return self.stream_refused(fp, &service, s, wire::ST_ERROR, &why).await;
+                        return self
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .await;
                     }
                 };
                 // Both hops in the opener's class: a relay is no shared queue of its own.
@@ -405,7 +436,9 @@ impl SiteManager {
                     Ok(o) => o,
                     Err(e) => {
                         let why = format!("{machine}: {e}");
-                        return self.stream_refused(fp, &service, s, wire::ST_ERROR, &why).await;
+                        return self
+                            .stream_refused(fp, &service, s, wire::ST_ERROR, &why)
+                            .await;
                     }
                 };
                 let Ok(mut st) = stream::accept(s, r, idle, Some(slot), class).await else {

@@ -1,0 +1,251 @@
+// IDN in-ear monitoring on Android: the Kotlin API over the native library
+// (libidn_iem_android.so). A musician's phone takes the desk's IEM flow, mixes it by the
+// musician's own mix (saved on the desk, changed from here or by the sound person) and
+// plays it on the phone's output with AAudio in its low-latency mode; or the app plays
+// it with its own output through render(). Spec: idn-iem.md §I.8; the C ABI's
+// documentation (media/idn-iem/README.md) says the same in more detail.
+
+package org.idn.iem
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+/** A failed call: the C ABI's code (`IDN_IEM_…`, negative), its kind (`token_refused`,
+ *  `no_mix`, `closed`, …) and why. */
+class IdnIemException(val code: Int, val kind: String, message: String) : Exception(message)
+
+/** How the flow reaches the phone. */
+enum class IdnIemTransport(internal val code: Int) {
+    /** Multicast when the desk sends it and it arrives, unicast otherwise. */
+    AUTO(0),
+    UNICAST(1),
+    MULTICAST(2),
+}
+
+/** What the phone connects with. */
+data class IdnIemConfig(
+    /** The desk, `HOST[:PORT]` (no port: 29215 over HTTPS with a trusted certificate). */
+    val desk: String,
+    /** A site token for the desk: `iem:<mix>` (or several, `iem:<mix>,<mix>`), `read`. */
+    val token: String,
+    /** The mix to play; null: the token's (its first of several). */
+    val mix: String? = null,
+    val transport: IdnIemTransport = IdnIemTransport.AUTO,
+    /** A certificate to pin, DER: the site CA's or the desk's. */
+    val caDer: ByteArray? = null,
+    /** Or the desk's certificate's SHA-256 fingerprint, hex. */
+    val caSha256: String? = null,
+    /** The jitter buffer: where it starts and its bounds (ms); null: the library's. */
+    val bufferMs: Double? = null,
+    val minBufferMs: Double? = null,
+    val maxBufferMs: Double? = null,
+    /** How long a connect may take (ms); null: 5 s. */
+    val connectTimeoutMs: Long? = null,
+) {
+    // (The keys are the native library's `Config` fields: a Rust test reads them here.)
+    internal fun toJson(): String {
+        val j = JSONObject()
+            .put("desk", desk)
+            .put("token", token)
+            .put("transport", transport.name.lowercase())
+        mix?.let { j.put("mix", it) }
+        caSha256?.let { j.put("ca_sha256", it) }
+        bufferMs?.let { j.put("buffer_ms", it) }
+        minBufferMs?.let { j.put("min_buffer_ms", it) }
+        maxBufferMs?.let { j.put("max_buffer_ms", it) }
+        connectTimeoutMs?.let { j.put("connect_timeout_ms", it) }
+        return j.toString()
+    }
+}
+
+/** One of the mixes the phone may play. */
+data class IdnIemMix(val id: String, val name: String)
+
+/**
+ * A musician's mix on this phone. [connect] blocks (up to the connect timeout): call it
+ * off the main thread. Every method is safe from any thread; after [close] they throw
+ * an [IdnIemException] of kind `closed`.
+ */
+class IdnIem private constructor(
+    private var handle: Long,
+    private val multicastLock: WifiManager.MulticastLock?,
+) : AutoCloseable {
+    // (Calls hold it to read; close() to write: the handle is never freed under a call.)
+    private val lock = ReentrantReadWriteLock()
+    @Volatile private var listener: ((JSONObject) -> Unit)? = null
+    @Volatile private var events: Thread? = null
+
+    companion object {
+        init {
+            System.loadLibrary("idn_iem_android")
+        }
+
+        /** The library's version. */
+        @JvmStatic fun version(): String = nativeVersion() ?: ""
+
+        /**
+         * Connects to the desk and starts the session. With a [context], a Wi-Fi
+         * multicast lock is held while connected (multicast needs it on Android; the app
+         * then needs `CHANGE_WIFI_MULTICAST_STATE`, which the library's manifest adds).
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun connect(config: IdnIemConfig, context: Context? = null): IdnIem {
+            val lock = context?.let {
+                val wifi = it.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager?
+                wifi?.createMulticastLock("idn-iem")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            try {
+                return IdnIem(nativeConnect(config.toJson(), config.caDer), lock)
+            } catch (e: Throwable) {
+                lock?.release()
+                throw e
+            }
+        }
+
+        @JvmStatic private external fun nativeVersion(): String?
+        @JvmStatic private external fun nativeConnect(config: String, caDer: ByteArray?): Long
+        @JvmStatic private external fun nativeFree(h: Long)
+        @JvmStatic private external fun nativePlay(h: Long)
+        @JvmStatic private external fun nativeStopPlaying(h: Long)
+        @JvmStatic private external fun nativeRender(h: Long, buf: FloatArray, frames: Int): Int
+        @JvmStatic private external fun nativeMix(h: Long): String?
+        @JvmStatic private external fun nativeMixes(h: Long): String?
+        @JvmStatic private external fun nativeChannels(h: Long): String?
+        @JvmStatic private external fun nativeStatus(h: Long): String?
+        @JvmStatic private external fun nativeMeters(h: Long): String?
+        @JvmStatic private external fun nativeSetLevel(h: Long, ch: Int, db: Float)
+        @JvmStatic private external fun nativeSetPan(h: Long, ch: Int, pan: Float)
+        @JvmStatic private external fun nativeSetMute(h: Long, ch: Int, on: Boolean)
+        @JvmStatic private external fun nativeSetSolo(h: Long, ch: Int, on: Boolean)
+        @JvmStatic private external fun nativeSetInMix(h: Long, ch: Int, on: Boolean)
+        @JvmStatic private external fun nativeSetMaster(h: Long, db: Float)
+        @JvmStatic private external fun nativeSetMix(h: Long, id: String)
+        @JvmStatic private external fun nativeSetMeters(h: Long, on: Boolean)
+        @JvmStatic private external fun nativeSetToken(h: Long, token: String)
+        @JvmStatic private external fun nativeSetTransport(h: Long, transport: Int)
+        @JvmStatic private external fun nativeSetOutputLatencyMs(h: Long, ms: Float)
+        @JvmStatic private external fun nativeNextEvent(h: Long, timeoutMs: Int): String?
+    }
+
+    private fun <T> call(f: (Long) -> T): T = lock.read {
+        if (handle == 0L) throw IdnIemException(-18, "closed", "closed")
+        f(handle)
+    }
+
+    /** Plays the mix on the phone's output (AAudio, low latency) until [stopPlaying]. */
+    fun play() = call { nativePlay(it) }
+
+    fun stopPlaying() = call { nativeStopPlaying(it) }
+
+    /**
+     * For an app with its own audio output instead of [play]: fills [buf] with [frames]
+     * frames of the mix, stereo interleaved float at 48 kHz, from the output's callback
+     * (its pace is the jitter buffer's clock). Returns the frames written.
+     */
+    fun render(buf: FloatArray, frames: Int = buf.size / 2): Int = call { nativeRender(it, buf, frames) }
+
+    /** The mix as played (`{"id","name","master_db","channels":{…},"talkback"?}`), or
+     *  null before the desk's state came. */
+    fun mix(): JSONObject? = call { nativeMix(it) }?.let { JSONObject(it) }
+
+    /** The mixes it may play: its token's, or every mix for a `read` token. */
+    fun mixes(): List<IdnIemMix> {
+        val a = JSONArray(call { nativeMixes(it) } ?: "[]")
+        return (0 until a.length()).map {
+            val m = a.getJSONObject(it)
+            IdnIemMix(m.getString("id"), m.optString("name", m.getString("id")))
+        }
+    }
+
+    /** Plays another of [mixes] at once, without reconnecting. */
+    fun setMix(id: String) = call { nativeSetMix(it, id) }
+
+    /** The flow's channels: `[{"id","name","color","pair","side","talkback"?}]`. */
+    fun channels(): JSONArray = JSONArray(call { nativeChannels(it) } ?: "[]")
+
+    /** How it goes: connected, transport, buffer_ms, loss_pct, latency_ms, playing, … */
+    fun status(): JSONObject = JSONObject(call { nativeStatus(it) } ?: "{}")
+
+    /** The desk's and the phone's own meters (on after [setMeters]`(true)`). */
+    fun meters(): JSONObject = JSONObject(call { nativeMeters(it) } ?: "{}")
+
+    fun setMeters(on: Boolean) = call { nativeSetMeters(it, on) }
+
+    /** A channel's level, dB (−144 off … +10): heard at once, saved on the desk. */
+    fun setLevel(channel: Int, db: Float) = call { nativeSetLevel(it, channel, db) }
+
+    /** A channel's pan, −1 left … +1 right (a pair's balance). */
+    fun setPan(channel: Int, pan: Float) = call { nativeSetPan(it, channel, pan) }
+
+    fun setMute(channel: Int, on: Boolean) = call { nativeSetMute(it, channel, on) }
+
+    fun setSolo(channel: Int, on: Boolean) = call { nativeSetSolo(it, channel, on) }
+
+    /** A channel into the mix (at 0 dB, centre) or out of it. */
+    fun setInMix(channel: Int, on: Boolean) = call { nativeSetInMix(it, channel, on) }
+
+    /** The mix's master level, dB. */
+    fun setMaster(db: Float) = call { nativeSetMaster(it, db) }
+
+    /** A new token, before the old one expires. */
+    fun setToken(token: String) = call { nativeSetToken(it, token) }
+
+    fun setTransport(t: IdnIemTransport) = call { nativeSetTransport(it, t.code) }
+
+    /** With [render]: the app's output latency (ms), counted in the status's latency. */
+    fun setOutputLatencyMs(ms: Float) = call { nativeSetOutputLatencyMs(it, ms) }
+
+    /**
+     * Events as they happen (`{"type": "mix_changed" | "channels_changed" | "error" |
+     * "push_connected" | …}`), on a thread of the library's; null: none.
+     */
+    fun setListener(l: ((JSONObject) -> Unit)?) {
+        listener = l
+        if (l != null && events == null) {
+            synchronized(this) {
+                if (events == null) {
+                    events = Thread({ eventLoop() }, "idn-iem-events").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun eventLoop() {
+        while (true) {
+            val e = lock.read {
+                if (handle == 0L) return
+                nativeNextEvent(handle, 200)
+            } ?: continue
+            try {
+                listener?.invoke(JSONObject(e))
+            } catch (_: Exception) {
+                // (The app's listener failing doesn't end the events.)
+            }
+        }
+    }
+
+    /** Stops the sound and ends the session. */
+    override fun close() {
+        lock.write {
+            if (handle != 0L) {
+                nativeFree(handle)
+                handle = 0L
+            }
+        }
+        val t = events
+        if (t != null && t != Thread.currentThread()) t.join(1000)
+        multicastLock?.let { if (it.isHeld) it.release() }
+    }
+}

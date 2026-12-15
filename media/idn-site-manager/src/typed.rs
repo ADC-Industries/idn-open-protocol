@@ -58,6 +58,32 @@ pub enum SiteCommand {
     },
     /// Asks the machine `fingerprint` for its log files now.
     Logs { fingerprint: String },
+    /// A link test of the machine `fingerprint` (idn-link.md §L.4.9): a bounded burst each
+    /// way over its link to the Site Manager, answered at once (`{ok, started_ms,
+    /// max_bytes, max_ms, need_up_kbps, need_down_kbps}`); its result in the machine's
+    /// `link.online.bandwidth.test` and a `site_link_tested` event. `need_up_kbps` /
+    /// `need_down_kbps`: what the service needs, kbit/s (none: the site's `link_need`).
+    /// Refused while one of the machine runs.
+    LinkTest {
+        fingerprint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        need_up_kbps: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        need_down_kbps: Option<u64>,
+    },
+    /// What the site needs of a machine's link (idn-link.md §L.4.9), those given: the
+    /// bitrates a service needs up and down (kbit/s; 0: not judged), the round trip (ms)
+    /// and the loss (%) over which it is slow (0: not checked). Answered as it now is.
+    LinkNeed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up_kbps: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        down_kbps: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loss_pct: Option<f64>,
+    },
     /// Changes the machine `fingerprint`'s settings: `name`, `interface`, `require`,
     /// `site_lock`, `video_<key>`, `clock`, `clock_domain`, `clock_protocol`,
     /// `clock_priority`, `audio_rate` (44100, 48000 or 96000; empty: the site's),
@@ -238,6 +264,68 @@ pub enum SiteCommand {
     },
     /// A scheduled-style backup now, into the schedule's folder.
     BackupNow {},
+    /// The cloud backup's settings (§SM.8.2): the fields given. `remote` as
+    /// `idn_cloud::Remote` takes it (`{"kind": "s3"|"drive"|"folder"|"rclone", …}`; kept sealed,
+    /// shown masked); `folder` the copies' folder in the remote; the hours copies run in
+    /// (`from_hour` to `to_hour`, 0–23); `limit` the bandwidth (rclone's `--bwlimit`, empty:
+    /// none); `keep_days` (1–3650); `overdue_days` (0: not looked at); what is copied
+    /// (`site`, `library`, `recordings`); `on` (needs a remote first).
+    CloudBackup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_hour: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_hour: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overdue_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        library: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recordings: Option<bool>,
+    },
+    /// A cloud copy now, outside the hours too: here and on every machine.
+    CloudBackupNow {},
+    /// The cloud copies read back without restoring them: all, or one `job` and/or
+    /// `machine` (a fingerprint or its folder). Answered at once; the result in the
+    /// status's `cloud.verify`.
+    CloudBackupVerify {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// A Google Drive sign-in started: answered `{url}`, Google's consent page to open in
+    /// the person's browser (an own Google app's `client_id` and `client_secret`, or
+    /// rclone's).
+    CloudDriveStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<String>,
+    },
+    /// The address the browser went to after agreeing, pasted back: the Drive becomes
+    /// where copies go (in `folder`; the same `client_id` and `client_secret` as at the
+    /// start).
+    CloudDriveFinish {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<String>,
+    },
     /// A user: `action` "set" (with `role` admin, operator or viewer — left out: the
     /// user's own kept, a new user a viewer — and `password`, needed for a new one) or
     /// "remove".
@@ -338,6 +426,64 @@ mod tests {
                 json!({"op": "unsubscribe", "device": "Box", "channel": 2}),
             ),
             (SiteCommand::UpdateStop {}, json!({})),
+            (
+                SiteCommand::CloudBackup {
+                    on: Some(true),
+                    remote: Some(json!({"kind": "folder", "path": "/srv/copies"})),
+                    folder: None,
+                    from_hour: Some(1),
+                    to_hour: Some(5),
+                    limit: None,
+                    keep_days: None,
+                    overdue_days: Some(3),
+                    site: None,
+                    library: Some(true),
+                    recordings: None,
+                },
+                json!({"on": true, "remote": {"kind": "folder", "path": "/srv/copies"},
+                       "from_hour": 1, "to_hour": 5, "overdue_days": 3, "library": true}),
+            ),
+            (SiteCommand::CloudBackupNow {}, json!({})),
+            (
+                SiteCommand::CloudBackupVerify {
+                    job: None,
+                    machine: Some("ab".into()),
+                },
+                json!({"machine": "ab"}),
+            ),
+            (
+                SiteCommand::CloudDriveStart {
+                    client_id: None,
+                    client_secret: None,
+                },
+                json!({}),
+            ),
+            (
+                SiteCommand::CloudDriveFinish {
+                    url: "http://127.0.0.1:53682/?code=x".into(),
+                    folder: Some("Copies".into()),
+                    client_id: None,
+                    client_secret: None,
+                },
+                json!({"url": "http://127.0.0.1:53682/?code=x", "folder": "Copies"}),
+            ),
+            (
+                SiteCommand::LinkTest {
+                    fingerprint: "ab".into(),
+                    need_up_kbps: Some(8000),
+                    need_down_kbps: None,
+                },
+                json!({"fingerprint": "ab", "need_up_kbps": 8000}),
+            ),
+            (
+                SiteCommand::LinkNeed {
+                    up_kbps: None,
+                    down_kbps: Some(20000),
+                    rtt_ms: None,
+                    loss_pct: Some(2.5),
+                },
+                json!({"down_kbps": 20000, "loss_pct": 2.5}),
+            ),
             (
                 SiteCommand::RouteCell {
                     receiver_id: "idn/ab/Desk".into(),

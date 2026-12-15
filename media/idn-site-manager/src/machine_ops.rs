@@ -8,8 +8,8 @@
 
 use crate::reach::{LinkSeen, Purpose, Way};
 use crate::site_api::ApiError;
-use idn_open_protocol::node::command::Command;
 use idn_authority::Authority;
+use idn_open_protocol::node::command::Command;
 use serde_json::{Value, json};
 use std::io;
 use std::sync::Arc;
@@ -47,6 +47,16 @@ pub(crate) trait LinkSide: Send + Sync {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<(u8, Vec<u8>)>;
+    /// Starts a link test of machine `fp` (idn-link.md §L.4.9; `body` may carry
+    /// `need_up_kbps`, `need_down_kbps`), answered at once.
+    fn link_test(&self, _fp: &str, _body: &Value) -> Result<Value, ApiError> {
+        Err(ApiError::Unavailable("the link isn't running".into()))
+    }
+    /// Changes what the site needs of a machine's link (those of `up_kbps`, `down_kbps`,
+    /// `rtt_ms`, `loss_pct` given); answers it as it now is.
+    fn link_need(&self, _change: &Value) -> Result<Value, ApiError> {
+        Err(ApiError::Unavailable("the link isn't running".into()))
+    }
 }
 
 /// The ways to the site's machines: the trust connection (the site authority) and, when
@@ -86,7 +96,9 @@ impl Ways<'_> {
 /// Manager keeps them under) on the LAN and `machine` (its host name) on the link.
 pub(crate) fn run(ways: &Ways, fp: &str, c: &Command) -> Result<Value, ApiError> {
     let r = ways.reach(fp).ok_or_else(|| {
-        ApiError::Unavailable("the machine isn't connected (neither on the LAN nor on the link)".into())
+        ApiError::Unavailable(
+            "the machine isn't connected (neither on the LAN nor on the link)".into(),
+        )
     })?;
     let purpose = match c {
         Command::Logs => Purpose::Logs,
@@ -230,7 +242,10 @@ mod tests {
             authority: &a,
             link: Some(link.clone()),
         };
-        assert_eq!(run(&ways, "linked", &Command::identify(Some(3))).unwrap(), json!({}));
+        assert_eq!(
+            run(&ways, "linked", &Command::identify(Some(3))).unwrap(),
+            json!({})
+        );
         assert_eq!(
             run(&ways, "linked", &Command::restart("display").unwrap()).unwrap(),
             json!({})
@@ -261,6 +276,11 @@ mod tests {
             authority: &a,
             link: None,
         };
-        assert_eq!(run(&no_link, "linked", &Command::Logs).unwrap_err().status(), 503);
+        assert_eq!(
+            run(&no_link, "linked", &Command::Logs)
+                .unwrap_err()
+                .status(),
+            503
+        );
     }
 }

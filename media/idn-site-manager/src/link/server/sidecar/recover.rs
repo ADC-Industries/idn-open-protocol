@@ -26,7 +26,13 @@ impl SiteManager {
         let name = hello
             .get("name")
             .and_then(|n| n.as_str())
-            .map(|n| n.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+            .map(|n| {
+                n.trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+            })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("machine-{}", &fp[..8]));
         let tags = recovered_tags(hello);
@@ -59,7 +65,11 @@ impl SiteManager {
                 .get(MACHINES, fp)?
                 .and_then(|v| serde_json::from_slice(&v).ok());
             if there.is_none() {
-                w.insert(MACHINES, fp, serde_json::to_vec(&m).map_err(err)?.as_slice())?;
+                w.insert(
+                    MACHINES,
+                    fp,
+                    serde_json::to_vec(&m).map_err(err)?.as_slice(),
+                )?;
             }
             Ok(match there {
                 Some(other) => Recovered::There(Box::new(other)),

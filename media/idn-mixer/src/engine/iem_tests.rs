@@ -441,7 +441,10 @@ fn refusals_before_the_caller_is_known_are_audited() {
     });
     let a = Phone::new(&c, 1);
     assert_eq!(a.subscribe(0, "").status, Status::Bad);
-    assert_eq!(a.subscribe(wire::WANT_UNICAST, "").status, Status::TokenNeeded);
+    assert_eq!(
+        a.subscribe(wire::WANT_UNICAST, "").status,
+        Status::TokenNeeded
+    );
     assert_eq!(
         a.subscribe(wire::WANT_UNICAST, "idn1.no.good").status,
         Status::TokenRefused
@@ -558,13 +561,17 @@ fn iem_mixes_are_kept_on_the_desk() {
     c.iem_mix_delete("lead-vocal").unwrap();
     assert!(c.iem_mix_delete("lead-vocal").is_err());
     c.iem_mix_add("Drums", None).unwrap();
-    for k in 0..13 {
+    // (Three on the desk now: up to the most.)
+    for k in 0..crate::iem::MAX_MIXES - 3 {
         c.iem_mix_add(&format!("M{k}"), None).unwrap();
     }
     assert!(c.iem_mix_add("One too many", None).is_err());
     // Kept with the desk: in the state.
     let st = c.state();
-    assert_eq!(st["settings"]["iem_mixes"].as_array().unwrap().len(), 16);
+    assert_eq!(
+        st["settings"]["iem_mixes"].as_array().unwrap().len(),
+        crate::iem::MAX_MIXES
+    );
     assert_eq!(st["iem"]["mixes"][0]["id"], "lead-vocal-2");
 }
 
@@ -936,4 +943,56 @@ fn a_refused_topic_leaves_the_others_subscribed() {
         "{r}"
     );
     stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn talkback_reaches_the_mixes_chosen_over_their_own_settings() {
+    let c = console("IEM talkback test", |cfg| cfg.iem.port = None);
+    c.iem_mix_add("Bass", None).unwrap();
+    c.iem_mix_add("Keys", None).unwrap();
+    c.talkback(&json!({"channel": 3, "to_iem": true, "iem_mixes": ["bass"], "iem_db": 4.0}))
+        .unwrap();
+    let flow = c.iem_description();
+    let lane: Vec<&Value> = flow["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ch| ch["talkback"] == true)
+        .collect();
+    assert_eq!(lane.len(), 1, "{flow}");
+    assert_eq!(lane[0]["id"], 3);
+    let on = |mix: &str| {
+        c.iem_token_state(&format!("iem:{mix}"), &[mix.to_owned()])["mix"]["talkback"].clone()
+    };
+    // Off: no mix hears it.
+    assert_eq!(on("bass"), json!({"on": false}));
+    c.talkback(&json!({"on": true})).unwrap();
+    assert_eq!(
+        on("bass"),
+        json!({"on": true, "level_db": 4.0, "dim_db": -10.0})
+    );
+    assert_eq!(on("keys"), json!({"on": false}));
+    // "all": every mix.
+    c.talkback(&json!({"iem_mixes": "all"})).unwrap();
+    assert_eq!(on("keys")["on"], true);
+    assert!(c.talkback(&json!({"iem_mixes": "some"})).is_err());
+    // Out of range: kept within it; an id that can't be a mix's left out.
+    c.talkback(
+        &json!({"iem_db": 40.0, "iem_dim_db": 5.0, "iem_mixes": ["keys", "no way", "keys"]}),
+    )
+    .unwrap();
+    let t = &c.settings().talkback;
+    assert_eq!((t.iem_db, t.iem_dim_db), (10.0, 0.0));
+    assert_eq!(t.iem_mixes, vec!["keys".to_owned()]);
+    assert_eq!(on("bass")["on"], false);
+    // Not to the phones: nobody hears it there, and no lane is flagged.
+    c.talkback(&json!({"to_iem": false})).unwrap();
+    assert_eq!(on("keys")["on"], false);
+    assert!(
+        c.iem_description()["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|ch| ch.get("talkback").is_none())
+    );
 }

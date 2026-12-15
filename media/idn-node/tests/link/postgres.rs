@@ -45,7 +45,8 @@ fn a_redb_folder_moves_into_postgres() {
     // On redb first: a user and a token.
     let (rt, sm) = start(&data);
     let sm = sm.unwrap();
-    sm.set_user("sam", "password1", Some(Role::Operator)).unwrap();
+    sm.set_user("sam", "password1", Some(Role::Operator))
+        .unwrap();
     sm.mint_token(None, BTreeMap::new(), Duration::from_secs(600))
         .unwrap();
     assert_eq!(sm.tokens().unwrap().len(), 1);

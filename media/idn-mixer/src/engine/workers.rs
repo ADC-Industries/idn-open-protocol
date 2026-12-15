@@ -371,11 +371,16 @@ pub(super) const TALKERS_FORGET: Duration = Duration::from_secs(5);
 /// input's name can show.
 const MAX_TALKERS: usize = 32;
 const MAX_TALKER_NAME: usize = 64;
+/// The longest talker id kept, in characters: a longer one is taken as none (an id cut
+/// short would be another's).
+const MAX_TALKER_ID: usize = 256;
 
-/// Who is talking, from a transmitter's metadata: the names in its `<idn_talkers>`
-/// element (`<idn_talkers><talker name="Alice"/>…</idn_talkers>`; empty: nobody), in
-/// order, blank ones left out. `None`: the metadata says nothing about talkers.
-pub(super) fn talkers_of(xml: &str) -> Option<Vec<String>> {
+/// Who is talking, from a transmitter's metadata: each talker in its `<idn_talkers>`
+/// element (`<idn_talkers><talker name="Alice" id="alice"/>…</idn_talkers>`; empty:
+/// nobody), in order, as (name, lasting id): blank names left out, `id` optional (an
+/// older sender gives none; blank or too long: none). `None`: the metadata says nothing
+/// about talkers.
+pub(super) fn talkers_of(xml: &str) -> Option<Vec<(String, Option<String>)>> {
     if !xml.contains("idn_talkers") {
         return None;
     }
@@ -389,11 +394,21 @@ pub(super) fn talkers_of(xml: &str) -> Option<Vec<String>> {
     })?;
     Some(
         e.children_named("talker")
-            .filter_map(|t| t.attr("name"))
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
+            .filter_map(|t| {
+                let name = t.attr("name")?.trim();
+                let id = t
+                    .attr("id")
+                    .map(str::trim)
+                    .filter(|i| !i.is_empty() && i.chars().count() <= MAX_TALKER_ID);
+                (!name.is_empty()).then_some((name, id))
+            })
             .take(MAX_TALKERS)
-            .map(|n| n.chars().take(MAX_TALKER_NAME).collect())
+            .map(|(n, id)| {
+                (
+                    n.chars().take(MAX_TALKER_NAME).collect(),
+                    id.map(str::to_owned),
+                )
+            })
             .collect(),
     )
 }
@@ -401,10 +416,10 @@ pub(super) fn talkers_of(xml: &str) -> Option<Vec<String>> {
 /// A transmitter's metadata: its talkers, when it names them, kept (and kept from being
 /// forgotten: each element counts, changed or not).
 pub(super) fn note_talkers(talkers: &Mutex<super::Talkers>, tx: &str, xml: &str) {
-    if let Some(names) = talkers_of(xml) {
+    if let Some(who) = talkers_of(xml) {
         talkers
             .lock_ok()
-            .insert(tx.to_owned(), (names, Instant::now()));
+            .insert(tx.to_owned(), (who, Instant::now()));
     }
 }
 
@@ -505,11 +520,11 @@ pub(super) fn update_routed(sh: &Shared) {
     let held_since = std::mem::take(&mut *sh.unlisted_heard.lock_ok());
     let mut still_held: BTreeMap<String, Instant> = BTreeMap::new();
     // Who is talking on each transmitter that says (`<idn_talkers>`, §M.28.3).
-    let talkers: BTreeMap<String, Vec<String>> = {
+    let talkers: BTreeMap<String, Vec<(String, Option<String>)>> = {
         let mut t = sh.talkers.lock_ok();
         t.retain(|_, (_, at)| at.elapsed() < TALKERS_FORGET);
         t.iter()
-            .map(|(tx, (names, _))| (tx.clone(), names.clone()))
+            .map(|(tx, (who, _))| (tx.clone(), who.clone()))
             .collect()
     };
     let routed = have_routing.then(|| {
@@ -560,8 +575,11 @@ pub(super) fn update_routed(sh: &Shared) {
             };
             // A Voice channel's sound (its program output): the input's name says who is
             // talking on it now ("Voice 1: Alice, Bob"), its usual name while nobody is.
+            // Their names, and beside them their lasting ids (same order).
             let talking = talkers.get(&r.tx);
-            if let Some(t) = talking.filter(|t| !t.is_empty()) {
+            let talker_names: Option<Vec<String>> =
+                talking.map(|t| t.iter().map(|(n, _)| n.clone()).collect());
+            if let Some(t) = talker_names.as_ref().filter(|t| !t.is_empty()) {
                 names[k] = format!("{}: {}", names[k], t.join(", "));
             }
             let o = origins.get(&r.tx);
@@ -573,7 +591,8 @@ pub(super) fn update_routed(sh: &Shared) {
                 via_channel: Some(u32::from(r.tx_ch) + 1),
                 machine: o.map(|(m, _)| m.clone()).filter(|m| !m.is_empty()),
                 origin: o.and_then(|(_, o)| origin_of(o, r.tx_ch as usize)),
-                talkers: talking.cloned(),
+                talkers: talker_names,
+                talkers_ids: talking.map(|t| t.iter().map(|(_, id)| id.clone()).collect()),
             };
         }
         if let Some(c) = card {
@@ -597,6 +616,7 @@ pub(super) fn update_routed(sh: &Shared) {
                         channel: format!("In {n}"),
                     }),
                     talkers: None,
+                    talkers_ids: None,
                 };
             }
         }
@@ -622,6 +642,7 @@ pub(super) fn update_routed(sh: &Shared) {
                         }
                     }),
                     talkers: None,
+                    talkers_ids: None,
                 };
             }
         }
@@ -1458,20 +1479,40 @@ mod source_tests {
     use std::time::{Duration, Instant};
 
     /// Who is talking, from a Voice channel's metadata (§M.28.3): the names in order,
-    /// escaped ones read back, blank ones left out; an empty element is nobody; metadata
-    /// without it says nothing.
+    /// escaped ones read back, blank ones left out; each one's id where given (escaped
+    /// ones read back; none from an older sender, a blank or an over-long one); an empty
+    /// element is nobody; metadata without it says nothing.
     #[test]
     fn talkers_from_metadata() {
+        let named = |n: &str| (n.to_owned(), None);
+        let with_id = |n: &str, id: &str| (n.to_owned(), Some(id.to_owned()));
         assert_eq!(
             talkers_of(
                 r#"<idn_talkers><talker name="Alice"/><talker name="Bob &amp; Co"/><talker name=" "/></idn_talkers>"#
             ),
-            Some(vec!["Alice".to_owned(), "Bob & Co".to_owned()])
+            Some(vec![named("Alice"), named("Bob & Co")])
+        );
+        assert_eq!(
+            talkers_of(
+                r#"<idn_talkers><talker name="Alice" id="alice"/><talker name="Phone" id="handset:7&lt;&amp;&quot;"/><talker name="Guest" id=" "/><talker name=" " id="driver:1"/></idn_talkers>"#
+            ),
+            Some(vec![
+                with_id("Alice", "alice"),
+                with_id("Phone", "handset:7<&\""),
+                named("Guest"),
+            ])
+        );
+        let long = "x".repeat(MAX_TALKER_ID + 1);
+        assert_eq!(
+            talkers_of(&format!(
+                r#"<idn_talkers><talker name="Eve" id="{long}"/></idn_talkers>"#
+            )),
+            Some(vec![named("Eve")])
         );
         assert_eq!(talkers_of("<idn_talkers/>"), Some(vec![]));
         assert_eq!(
             talkers_of(r#"<meta><idn_talkers><talker name="Carol"/></idn_talkers></meta>"#),
-            Some(vec!["Carol".to_owned()])
+            Some(vec![named("Carol")])
         );
         assert_eq!(talkers_of("<idn_site_time t=\"1\"/>"), None);
         assert_eq!(talkers_of("<idn_talkers><talker"), None);
@@ -1631,7 +1672,7 @@ mod source_tests {
         note_talkers(
             &sh.talkers,
             tx,
-            r#"<idn_talkers><talker name="Alice"/><talker name="Bob"/></idn_talkers>"#,
+            r#"<idn_talkers><talker name="Alice" id="alice"/><talker name="Bob"/></idn_talkers>"#,
         );
         // Metadata of another kind says nothing about talkers.
         note_talkers(&sh.talkers, tx, r#"<idn_site_time t="1"/>"#);
@@ -1639,6 +1680,11 @@ mod source_tests {
         assert_eq!(
             first().talkers,
             Some(vec!["Alice".to_owned(), "Bob".to_owned()])
+        );
+        // Their ids beside them, null where none was given.
+        assert_eq!(
+            first().talkers_ids,
+            Some(vec![Some("alice".to_owned()), None])
         );
         assert_eq!(first().label, "Voice 1 1: Alice, Bob");
         assert_eq!(sh.input_names.lock_ok()[0], "Voice 1 1: Alice, Bob");
@@ -1652,7 +1698,18 @@ mod source_tests {
             (first().label, first().talkers),
             (plain.clone(), Some(Vec::new()))
         );
+        assert_eq!(first().talkers_ids, Some(Vec::new()));
         assert!(c.version() > v);
+
+        // Renamed mid-service: the name changes, the id stays.
+        note_talkers(
+            &sh.talkers,
+            tx,
+            r#"<idn_talkers><talker name="Alice (FOH)" id="alice"/></idn_talkers>"#,
+        );
+        update_routed(sh);
+        assert_eq!(first().label, "Voice 1 1: Alice (FOH)");
+        assert_eq!(first().talkers_ids, Some(vec![Some("alice".to_owned())]));
 
         // Not said again for longer than TALKERS_FORGET (the program died without its
         // last element): forgotten.
@@ -1669,6 +1726,7 @@ mod source_tests {
         sh.talkers.lock_ok().get_mut(tx).unwrap().1 = stale;
         update_routed(sh);
         assert_eq!((first().label, first().talkers), (plain.clone(), None));
+        assert_eq!(first().talkers_ids, None);
         assert!(!sh.talkers.lock_ok().contains_key(tx));
 
         // The transmitter gone (its route taken away, `Gone` forgetting its talkers).
@@ -1683,6 +1741,7 @@ mod source_tests {
         sh.talkers.lock_ok().remove(tx);
         update_routed(sh);
         assert_eq!(first().talkers, None);
+        assert_eq!(first().talkers_ids, None);
         assert_eq!(first().kind, None);
     }
 }

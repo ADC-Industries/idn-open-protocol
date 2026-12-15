@@ -96,6 +96,7 @@ int32_t idn_iem_set_master(const IdnIemReceiver *h, float db);
 
 /* JSON (free with idn_iem_string_free; NULL on a bad handle). */
 char *idn_iem_mix_json(const IdnIemReceiver *h);      /* {"id","name","master_db","channels":{...}} or null */
+char *idn_iem_mixes_json(const IdnIemReceiver *h);    /* [{"id","name"}]: the mixes it may play */
 char *idn_iem_channels_json(const IdnIemReceiver *h); /* [{"id","name","color","pair","side"}] */
 char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport","buffer_ms","loss_pct","latency_ms",...} */
 
@@ -122,6 +123,9 @@ int32_t idn_iem_set_event_callback(const IdnIemReceiver *h, IdnIemEventCallback 
 int32_t idn_iem_set_output_latency_ms(const IdnIemReceiver *h, float ms);
 /* A new token (before the old one expires). */
 int32_t idn_iem_set_token(const IdnIemReceiver *h, const char *token);
+/* Plays another of the mixes it may play (idn_iem_mixes_json) without reconnecting; the
+   mix played stays on IDN_IEM_NO_MIX. */
+int32_t idn_iem_set_mix(const IdnIemReceiver *h, const char *id);
 /* 0 auto, 1 unicast, 2 multicast. */
 int32_t idn_iem_set_transport(const IdnIemReceiver *h, int32_t transport);
 

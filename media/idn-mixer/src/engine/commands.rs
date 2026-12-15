@@ -81,6 +81,8 @@ impl Console {
                 self.reset_loudness();
                 Ok(())
             }
+            // Feedback detection's notches cleared (§M.31): one bus's, or every bus's.
+            "feedback_clear" => self.feedback_clear(v),
             // Multitrack recording and virtual soundcheck (§M.13).
             "record_start" => {
                 let channels = v["channels"].as_array().map(|a| {
@@ -588,6 +590,11 @@ impl Console {
             // Each desk output's delay, ms (§M.15).
             if let Some(v) = patch.get("output_delay") {
                 s.output_delay = patched(&s.output_delay, v)?;
+            }
+            // Feedback detection's thresholds and notches (§M.31; held to their ranges
+            // with the rest of the settings).
+            if let Some(v) = patch.get("feedback") {
+                s.feedback = patched(&s.feedback, v)?;
             }
             // The X32 whose preamps the desk controls (§M.23.1): "", "auto", an address.
             if let Some(a) = patch.get("x32").and_then(|x| x.get("address")) {

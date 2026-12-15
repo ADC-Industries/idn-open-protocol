@@ -4,8 +4,8 @@
 //! change is told: a rise at once (a member needs more now), a fall once it has held for
 //! [`FALL_AFTER`] (the group's need came down, not a moment's dip).
 
-use idn_open_protocol::node::routing::{group_floors, sync_members};
 use idn_authority::Authority;
+use idn_open_protocol::node::routing::{group_floors, sync_members};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 

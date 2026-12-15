@@ -290,7 +290,7 @@ impl Index {
                 .flatten();
             if self.in_part(part, share) {
                 let mut r = r.clone();
-                if let Some(path) = r.was["path"].as_str().map(&rel) {
+                if let Some(path) = r.was["path"].as_str().map(rel) {
                     r.was["path"] = json!(path);
                 }
                 p.replaced.insert(r.id.clone(), r);
@@ -315,6 +315,7 @@ impl Index {
         if part.is_none() {
             p.seq = self.seq;
             p.trash_days = self.trash_days;
+            p.previews = self.previews;
             p.roots = self.roots.clone();
             p.sets = self.sets.clone();
             p.top_sets = self.top_sets.clone();
@@ -547,7 +548,7 @@ impl Index {
             match t {
                 Some(t) => {
                     let mut r: Replaced = t.clone();
-                    if let Some(p) = r.was["path"].as_str().map(&abs) {
+                    if let Some(p) = r.was["path"].as_str().map(abs) {
                         r.was["path"] = json!(p);
                     }
                     self.replaced.insert(id, r);

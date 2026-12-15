@@ -609,7 +609,12 @@ fn the_media_library_on_another_machine_over_the_link() {
 /// The process's CPU time so far (user + system), from `/proc/self/stat` (Linux).
 fn cpu_now() -> Duration {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-    let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    let f: Vec<&str> = s
+        .rsplit(')')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
     let ticks: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0)
         + f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
     Duration::from_millis(ticks * 10)
@@ -646,7 +651,11 @@ fn library_over_the_link_speed() {
         );
     };
     for relayed in [false, true] {
-        let w = if relayed { "relayed" } else { "at the Site Manager" };
+        let w = if relayed {
+            "relayed"
+        } else {
+            "at the Site Manager"
+        };
         let hub = Hub::start(&d.join(format!("hub-{relayed}")), |_| {});
         let server = idn_library::server::LibraryServer::open(
             &d.join(format!("library-{relayed}")),
@@ -675,7 +684,10 @@ fn library_over_the_link_speed() {
         report(&format!("fetch, {w}"), &mut || {
             lib.fetch(&id, &to, &mut |_, _| {}).unwrap();
         });
-        assert_eq!(std::fs::metadata(&to).unwrap().len(), (mb * 1_048_576) as u64);
+        assert_eq!(
+            std::fs::metadata(&to).unwrap().len(),
+            (mb * 1_048_576) as u64
+        );
         let _ = std::fs::remove_file(&to);
     }
 }

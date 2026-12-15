@@ -171,7 +171,11 @@ protocol on UDP 10023, from public documentation only.
 - Phones talk back through IDN Voice (a talkback channel, idn-iem.md), not the flow:
   route the channel's program output to a desk input. While someone talks, that
   input's name says who (the usual name plus the talkers, e.g. "Voice 1 1: Alice, Bob")
-  and `input_sources[n].talkers` lists them.
+  and `input_sources[n].talkers` lists them, with `talkers_ids` giving each one's
+  lasting id (null where the sender gives none).
+- Talkback reaches the phones too: `talkback {to_iem, iem_mixes, iem_db, iem_dim_db}`
+  sends it to the IEM mixes chosen (all by default), played over each mix whatever it
+  says, with the mix's other channels dimmed while talkback is on.
 - `send {n, bus, level?, on?, pan?, pre?}`: one channel's send into one aux bus.
 - Meters for the phones (idn-iem.md §I.7.1): a push channel that subscribes to
   `iem_meters` gets `{"type": "iem_meters", "seq", "ch": {"<id>": [peak_db, rms_db]}}`,
@@ -287,6 +291,22 @@ until asked for. The remaining outputs have peak and RMS meters only (`meters.ou
 keeps its settings through a snapshot recall (a stereo pair as one), and a recall can be
 limited to the channels, the buses or the output patch (its `scope`).
 
+## Feedback detection
+
+Each bus strip watches for feedback by its `feedback` setting: `off`, `detect` (a ring
+reported: a `feedback` event, "feedback at 2.5 kHz on Monitor 2", and the state's
+`feedback`) or `notch` (reported, and a narrow notch placed at it, in a bank of up to six
+apart from the bus's EQ). The aux buses detect by default, the rest are off. A ring is a
+narrow peak standing well above its neighbours and the spectrum's average, with no
+harmonic family (a note's partials, a voice's harmonics), at one frequency for a quarter
+of a second, and growing; held notes, chords, speech and noise are not. The analysis runs
+on a thread of its own every 43 ms (the clock thread only copies each watched bus's sound
+and plays the notches); about 0.35 % of a core per watched bus that is sounding. The
+thresholds, the notch depth (9 dB, deepened up to 18 dB while the ring keeps growing),
+width (Q 30) and hold (0: until cleared) are the desk's `feedback` settings, kept with the
+desk, not snapshots. Notches are never saved; `feedback_clear` lifts them (one bus or
+all). `GET /api/v1/feedback` gives the rings and notches alone (spec §M.31).
+
 ## Network routes from the desk
 
 `GET /api/v1/routing` (`Console::routing()`; an error without an IDN Node on the machine)
@@ -373,6 +393,9 @@ one):
 | `plugin_set` | `{"channel": 3, "index": 0, "param": 7, "value": 0.5}` (or a bus, as `insert`) |
 | `snapshot_save`, `snapshot_recall`, `snapshot_delete` | `{"name": "Sunday"}`; a recall can take `"scope": {"channels": [1, 2], "buses": false, "outputs": false}` (§M.15) |
 | `loudness_reset` | `{}` (the integrated loudness starts again) |
+| `bus`, `group`, `matrix`, `fx` (feedback) | `{"bus": 2, "feedback": "off" \| "detect" \| "notch"}` (§M.31) |
+| `desk` (feedback) | `{"feedback": {"min_level_db": -50, "above_neighbours_db": 15, "above_average_db": 10, "harmonics_db": 25, "rise_db": 3, "persist_ms": 250, "release_ms": 1000, "notch_db": 9, "notch_max_db": 18, "notch_q": 30, "notch_hold_s": 0, "notches": 6}}` |
+| `feedback_clear` | `{}` (every bus) or a bus as `insert` names it (`{"bus": 2}`, `{"matrix": 1}`): its notches lifted, its rings ended |
 | `switcher_feed` | `{"name": "HOST (Switcher)", "bus": "matrix:1"}` (`main`, `matrix:N`, `group:N`, `aux:N`; `null`: the switcher's own sound) (§M.18) |
 | `switcher_inputs`, `switcher_input` | `{"on": true}`; `{"name": "HOST (Switcher (Monitor))", "on": false}` (§M.17) |
 

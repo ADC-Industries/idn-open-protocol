@@ -2,8 +2,8 @@
 //! dropped link (its sound queued) and resumed with its token; its sessions ended; its
 //! sessions following its record (its driver, its name, its channels).
 
-use super::handsets::{CREDENTIAL_PREFIX, same};
-use super::{FrameQueue, HandsetTag, Hub, Out, Sid, State, Who, is_dispatch, may, send};
+use super::handsets::{CREDENTIAL_PREFIX, expired, same};
+use super::{FrameQueue, HandsetTag, Hub, Out, Sid, State, Who, is_dispatch, may, now_ms, send};
 use crate::model::{Driver, Handset};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::hash::sha256_hex;
@@ -20,12 +20,14 @@ pub(crate) fn resume_token() -> String {
 }
 
 impl Hub {
-    /// The handset a credential (`Authorization: Bearer …`) is, if it is a live one's.
+    /// The handset a credential (`Authorization: Bearer …`) is, if it is a live one's
+    /// (not revoked, not past its expiry though the tick hasn't revoked it yet).
     pub fn handset_by_credential(&self, token: &str) -> Option<Handset> {
         let rest = token.strip_prefix(CREDENTIAL_PREFIX)?;
         let (id, _) = rest.split_once('.')?;
         let h = self.hs.lock_ok().get(id).cloned()?;
         let ok = !h.revoked
+            && !expired(&h, now_ms())
             && !h.secret_sha256.is_empty()
             && same(&h.secret_sha256, &sha256_hex(token.as_bytes()));
         ok.then_some(h)
@@ -49,6 +51,7 @@ impl Hub {
                 roles: d.roles.clone(),
                 handset: Some(tag),
                 granted: self.granted(d),
+                talk_off: h.talk_off.clone(),
                 ..Default::default()
             },
             None => Who {
@@ -57,6 +60,7 @@ impl Hub {
                 user: true,
                 roles: vec!["handset".into()],
                 handset: Some(tag),
+                talk_off: h.talk_off.clone(),
                 ..Default::default()
             },
         }
@@ -89,10 +93,10 @@ impl Hub {
     }
 
     /// Whether handset `id`'s record still has the credential `secret` and isn't revoked
-    /// (under `hs`, held by the caller).
+    /// or past its expiry (under `hs`, held by the caller).
     fn handset_live(hs: &BTreeMap<String, Handset>, id: &str, secret: &str) -> bool {
         hs.get(id)
-            .is_some_and(|r| !r.revoked && same(&r.secret_sha256, secret))
+            .is_some_and(|r| !r.revoked && !expired(r, now_ms()) && same(&r.secret_sha256, secret))
     }
 
     /// Joins `sid` to its driver's channels it isn't in, noting them as the assignment's.
@@ -374,10 +378,18 @@ impl Hub {
                         }
                     }
                     self.join_granted(&mut st, sid, &who.granted);
-                    // Talk in each channel it is in as the assignment allows now: one no
-                    // longer assigned may be listen-only for its roles (its talk there
-                    // ends), one assigned it was already in gets talk.
+                }
+                if old.granted != who.granted || old.talk_off != who.talk_off {
+                    // Talk in each channel it is in as the assignment and its talk switches
+                    // allow now: one no longer assigned may be listen-only for its roles,
+                    // one switched off is (its talk there ends at once); one assigned it was
+                    // already in, or switched on again, gets talk.
                     // (A password channel still in, not assigned, was entered with it.)
+                    let why = if old.talk_off != who.talk_off {
+                        reason::talk::TALK_OFF
+                    } else {
+                        reason::talk::DRIVER_CHANGED
+                    };
                     let mine: Vec<u32> = st.sessions[&sid].channels.keys().copied().collect();
                     for c in mine {
                         let Some(talk) = st.channels.get(&c).and_then(|ch| may(&who, ch, true))
@@ -388,8 +400,15 @@ impl Hub {
                             s.channels.insert(c, talk);
                         }
                         if !talk {
-                            self.talk_taken_locked(&mut st, sid, c, reason::talk::DRIVER_CHANGED);
+                            self.talk_taken_locked(&mut st, sid, c, why);
                         }
+                    }
+                    // (Its `may_talk` in each channel, as it is now.)
+                    if let Some(s) = st.sessions.get(&sid) {
+                        send(
+                            s,
+                            json!({"t": "channels", "channels": Self::channel_list(&st, &who)}),
+                        );
                     }
                 }
                 continue;

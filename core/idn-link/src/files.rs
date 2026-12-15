@@ -1513,7 +1513,9 @@ mod tests {
         let part = d.join("in.part");
         std::fs::create_dir_all(&part).unwrap();
         let (r, whole) = once(&p, &info, &part, None).await;
-        let Err(e) = r else { panic!("a folder written as the part") };
+        let Err(e) = r else {
+            panic!("a folder written as the part")
+        };
         assert!(!is_final_answer(&e), "{e}");
         assert!(!whole);
         let _ = std::fs::remove_dir_all(d);
@@ -1964,14 +1966,14 @@ mod tests {
                 let _ = tokio::spawn(async move { t.store(true, Ordering::Relaxed) }).await;
             };
             let free = unbounded();
-            let (r, ()) = tokio::join!(
-                fetch_once(fs, fr, "abc", &part, None, LIMITS, &free),
-                tick
-            );
+            let (r, ()) = tokio::join!(fetch_once(fs, fr, "abc", &part, None, LIMITS, &free), tick);
             assert!(r.is_err());
             assert!(!holder.await.unwrap());
         });
-        assert!(saw.load(Ordering::Relaxed), "the runtime stalled behind the lookup");
+        assert!(
+            saw.load(Ordering::Relaxed),
+            "the runtime stalled behind the lookup"
+        );
         let _ = std::fs::remove_dir_all(d);
     }
 

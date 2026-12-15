@@ -16,6 +16,8 @@ pub(super) async fn site(State(app): State<App>, h: HeaderMap) -> Response {
 pub(super) struct SitePut {
     hold_days: Option<u32>,
     remote_unattended: Option<bool>,
+    /// What the site needs of a machine's link (idn-link.md §L.4.9): those given.
+    link_need: Option<crate::link::server::LinkNeedChange>,
 }
 
 /// The site's settings (admins): the hold for messages no application has taken, and
@@ -29,10 +31,58 @@ pub(super) async fn site_put(
     if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
-    match crate::site_api::site_admin::site_set(&app.sm, b.hold_days, b.remote_unattended, &c.name)
-        .await
+    match crate::site_api::site_admin::site_set(
+        &app.sm,
+        b.hold_days,
+        b.remote_unattended,
+        b.link_need,
+        &c.name,
+    )
+    .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
+/// `POST /api/machines/{fp}/link-test {need_up_kbps?, need_down_kbps?}` (operators; the
+/// body may be left out): a link test of the machine (idn-link.md §L.4.9), answered at once
+/// with 202 and `{ok, started_ms, max_bytes, max_ms, need_up_kbps, need_down_kbps}`; its
+/// result in the machine's `link.online.bandwidth.test` and a `site_link_tested` event.
+/// 409 while one of the machine runs (or the site's limit, or a busy link), 503 when the
+/// machine isn't on the link, 404 for no such machine. Audited `machine.link_test`.
+pub(super) async fn machine_link_test(
+    State(app): State<App>,
+    c: Caller,
+    Path(fp): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = c.need(&app, Role::Operator) {
+        return e;
+    }
+    let b: serde_json::Value = if body.iter().all(u8::is_ascii_whitespace) {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return api_err(&crate::site_api::ApiError::BadRequest(format!(
+                    "the body: {e}"
+                )));
+            }
+        }
+    };
+    let sm = app.sm.clone();
+    let (fp2, b2) = (fp.clone(), b.clone());
+    // (A machine not on the link is looked for in the store: off the runtime's workers.)
+    let r = tokio::task::spawn_blocking(move || sm.link_test(&fp2, &b2).map_err(Into::into))
+        .await
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+    match r {
+        Ok(v) => {
+            app.sm.audit(&c.name, &fp, "machine.link_test", v.clone());
+            (StatusCode::ACCEPTED, Json(v)).into_response()
+        }
         Err(e) => api_err(&e),
     }
 }

@@ -370,6 +370,34 @@ pub struct Talkback {
     /// The talkback microphone in the IEM flow (§M.28): the musicians' phones hear the
     /// engineer while talkback is on.
     pub to_iem: bool,
+    /// The IEM mixes talkback reaches, by id; empty: every mix. A command may say `"all"`.
+    #[serde(deserialize_with = "mixes_or_all")]
+    pub iem_mixes: Vec<String>,
+    /// Talkback's level on the phones it reaches, dB (−40 to +10): over the musician's own
+    /// mix, whatever they set for the talkback channel.
+    pub iem_db: f32,
+    /// The rest of a reached phone's mix turned down this much while talkback is heard,
+    /// dB (−40 to 0; 0: not).
+    pub iem_dim_db: f32,
+}
+
+/// `iem_mixes` as given: a list of mix ids, or `"all"` (or null) for every mix.
+fn mixes_or_all<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Given {
+        List(Vec<String>),
+        Word(String),
+        None(()),
+    }
+    match Given::deserialize(d)? {
+        Given::List(l) => Ok(l),
+        Given::Word(w) if w == "all" => Ok(Vec::new()),
+        Given::Word(w) => Err(serde::de::Error::custom(format!(
+            "iem_mixes: a list of mix ids or \"all\", not {w:?}"
+        ))),
+        Given::None(()) => Ok(Vec::new()),
+    }
 }
 
 impl Default for Talkback {
@@ -382,6 +410,9 @@ impl Default for Talkback {
             main: false,
             dim_main: 0.0,
             to_iem: false,
+            iem_mixes: Vec::new(),
+            iem_db: 0.0,
+            iem_dim_db: -10.0,
         }
     }
 }
@@ -788,6 +819,10 @@ pub struct Bus {
     /// Its loudness is metered (LUFS, as the main mix's: `meters.bus_lufs`). The main
     /// bus's and the stream bus's always are.
     pub loudness: bool,
+    /// Feedback detection on its sound (§M.31): `off`, `detect` (rings reported) or
+    /// `notch` (reported and notched). The aux buses watch by default, the rest not. Kept
+    /// with the desk, not taken from snapshots.
+    pub feedback: crate::feedback::FeedbackMode,
 }
 
 impl Default for Bus {
@@ -816,6 +851,7 @@ impl Default for Bus {
             safe: false,
             aux_sends: Vec::new(),
             loudness: false,
+            feedback: crate::feedback::FeedbackMode::Off,
         }
     }
 }
@@ -900,6 +936,9 @@ pub struct Settings {
     /// false on the desk itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub includes_iem: bool,
+    /// Feedback detection's thresholds and notches (§M.31; each bus's `feedback` says
+    /// whether it is watched). Kept with the desk, not taken from snapshots.
+    pub feedback: crate::feedback::FeedbackSettings,
 }
 
 /// A named output endpoint: some desk outputs published as their own

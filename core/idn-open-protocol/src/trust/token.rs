@@ -77,15 +77,20 @@ pub enum Scope {
     /// and limits filtered to it; enforced by the desk (idn-mixer.md §M.25). Other
     /// engines take it as [`Scope::Read`] and refuse every change.
     Bus(String),
-    /// One IEM mix (`iem:<mix id>`): that mix's changes, its IEM channels and the desk's
-    /// IEM flow; enforced by the desk (idn-mixer.md §M.26). Other engines take it as
-    /// [`Scope::Read`] and refuse every change.
-    Iem(String),
+    /// IEM mixes (`iem:<mix id>`, or several `iem:<mix>,<mix>`, in order): their changes,
+    /// the IEM channels and the desk's IEM flow; enforced by the desk (idn-mixer.md
+    /// §M.26). Other engines take it as [`Scope::Read`] and refuse every change. Never
+    /// empty, no mix twice.
+    Iem(Vec<String>),
 }
 
+/// The most mixes an `iem:` scope names.
+pub const MAX_IEM_MIXES: usize = 64;
+
 impl Scope {
-    /// `read`, `control`, `bus:<bus>` or `iem:<mix>` (a bus or mix of up to 64
-    /// characters: letters, digits, `:`, `-`, `_`, `.`).
+    /// `read`, `control`, `bus:<bus>` or `iem:<mix>[,<mix>…]` (a bus or mix of up to 64
+    /// characters: letters, digits, `:`, `-`, `_`, `.`; at most [`MAX_IEM_MIXES`] mixes,
+    /// none twice).
     pub fn parse(s: &str) -> Option<Scope> {
         let ok = |x: &str| {
             !x.is_empty()
@@ -100,9 +105,15 @@ impl Scope {
                 if let Some(b) = s.strip_prefix("bus:").filter(|b| ok(b)) {
                     Some(Scope::Bus(b.to_owned()))
                 } else {
-                    s.strip_prefix("iem:")
-                        .filter(|m| ok(m))
-                        .map(|m| Scope::Iem(m.to_owned()))
+                    let list = s.strip_prefix("iem:")?;
+                    let mut mixes: Vec<String> = Vec::new();
+                    for m in list.split(',') {
+                        if !ok(m) || mixes.iter().any(|x| x == m) {
+                            return None;
+                        }
+                        mixes.push(m.to_owned());
+                    }
+                    (mixes.len() <= MAX_IEM_MIXES).then_some(Scope::Iem(mixes))
                 }
             }
         }
@@ -114,7 +125,7 @@ impl Scope {
             Scope::Read => "read".into(),
             Scope::Control => "control".into(),
             Scope::Bus(b) => format!("bus:{b}"),
-            Scope::Iem(m) => format!("iem:{m}"),
+            Scope::Iem(m) => format!("iem:{}", m.join(",")),
         }
     }
 }
@@ -490,8 +501,7 @@ pub fn withdrawn(opts: &SiteOptions, fp: &str, c: &Claims) -> bool {
 
 /// [`withdrawn`] at `now` (Unix seconds).
 fn withdrawn_at(opts: &SiteOptions, fp: &str, c: &Claims, now: u64) -> bool {
-    not_before(opts, fp, &c.sub).is_some_and(|nb| c.iat < nb)
-        || revoked_at(opts, fp, &c.jti, now)
+    not_before(opts, fp, &c.sub).is_some_and(|nb| c.iat < nb) || revoked_at(opts, fp, &c.jti, now)
 }
 
 /// The site option that marks the token with id `jti` revoked (`tokens.revoked.<jti>`; an
@@ -851,10 +861,31 @@ mod tests {
             "bus:matrix:2",
             "bus:stream",
             "iem:band-1",
+            "iem:drums,keys,lead.vox",
         ] {
             assert_eq!(Scope::parse(s).unwrap().as_string(), s);
         }
-        for s in ["", "admin", "bus:", "iem:", "bus:a b", "READ"] {
+        assert_eq!(
+            Scope::parse("iem:drums,keys"),
+            Some(Scope::Iem(vec!["drums".into(), "keys".into()]))
+        );
+        let most = (0..MAX_IEM_MIXES)
+            .map(|i| format!("m{i}"))
+            .collect::<Vec<_>>();
+        assert!(Scope::parse(&format!("iem:{}", most.join(","))).is_some());
+        let over = format!("iem:{},extra", most.join(","));
+        for s in [
+            "",
+            "admin",
+            "bus:",
+            "iem:",
+            "bus:a b",
+            "READ",
+            "iem:a,,b",
+            "iem:a,",
+            "iem:a,a",
+            over.as_str(),
+        ] {
             assert_eq!(Scope::parse(s), None, "{s}");
         }
         assert_eq!(

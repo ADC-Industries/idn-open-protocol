@@ -321,7 +321,9 @@ impl Outbox {
     /// stays too: claimed again, it may go a little before the newest 10 000.
     pub fn unclaim(&self, id: &[u8; 16]) -> io::Result<()> {
         self.db()?.write(|w| {
-            if w.get(CLAIMS, id.as_slice())?.is_some_and(|b| b.first() == Some(&0)) {
+            if w.get(CLAIMS, id.as_slice())?
+                .is_some_and(|b| b.first() == Some(&0))
+            {
                 w.remove(CLAIMS, id.as_slice())?;
             }
             Ok(())

@@ -3,8 +3,8 @@
 //! by machine and receiver name; recalling it sets exactly those on each of its
 //! receivers (routes it doesn't hold are cleared), and leaves other receivers alone.
 
-use idn_open_protocol::node::routing::RouteChange;
 use idn_authority::NodeReport;
+use idn_open_protocol::node::routing::RouteChange;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

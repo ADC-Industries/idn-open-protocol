@@ -4,6 +4,10 @@ use super::*;
 use idn_voice_audio::reason;
 
 impl Hub {
+    /// Who talks in `channel` now, each `{sid, name, key}`: `key` who the talker is for
+    /// good ([`Who::key`]: a site user's name, a handset's `handset:<id>` or
+    /// `driver:<id>`), the same through renames and apart from a namesake; null for a
+    /// guest or a program, which have none.
     pub(super) fn talkers(st: &State, channel: u32) -> Vec<Value> {
         st.sessions
             .iter()
@@ -16,7 +20,10 @@ impl Hub {
                     _ => false,
                 })
             })
-            .map(|(id, s)| json!({"sid": id, "name": s.who.name}))
+            .map(|(id, s)| {
+                let key = (s.who.user && s.who.feed.is_none()).then(|| s.who.key());
+                json!({"sid": id, "name": s.who.name, "key": key})
+            })
             .collect()
     }
 

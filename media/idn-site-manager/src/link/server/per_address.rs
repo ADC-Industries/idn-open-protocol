@@ -256,7 +256,10 @@ mod tests {
         assert_eq!(p.open_from(a), 1);
         assert!(p.full("192.0.2.7").is_none() && p.full("198.51.100.1").is_none());
         let third = p.take("192.0.2.7:5003").ok().unwrap();
-        assert_eq!(p.full("192.0.2.7:1").unwrap().from, Block::of(a, IPV6_BLOCK));
+        assert_eq!(
+            p.full("192.0.2.7:1").unwrap().from,
+            Block::of(a, IPV6_BLOCK)
+        );
         assert!(p.full("127.0.0.1").is_none());
         assert!(p.take("192.0.2.7:5004").is_err());
         drop((second, third, other));

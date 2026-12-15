@@ -58,18 +58,25 @@ fn feed_puts_audio_on_the_desk_inputs() {
     let heard = || peak_in(2) > -20.0 && peak_in(3) > -20.0;
     let end = Instant::now() + Duration::from_secs(5);
     while !heard() && Instant::now() < end {
-        c.feed("prog", 3, 48_000, &[tone.clone(), tone.clone()]).unwrap();
+        c.feed("prog", 3, 48_000, &[tone.clone(), tone.clone()])
+            .unwrap();
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(heard(), "{}", c.meters()["ch"]);
-    assert!(peak_in(0) < -60.0 && peak_in(1) < -60.0, "{}", c.meters()["ch"]);
+    assert!(
+        peak_in(0) < -60.0 && peak_in(1) < -60.0,
+        "{}",
+        c.meters()["ch"]
+    );
     assert_eq!(c.shared.feeds.lock_ok().len(), 1, "one lane for the name");
     // Its map to desk inputs is kept between blocks, and follows a feed moved to others.
     let map = || c.shared.feeds.lock_ok()["prog"].1.clone();
     assert_eq!(map(), [(0usize, 2u16), (1, 3)]);
-    c.feed("prog", 1, 48_000, &[tone.clone()]).unwrap();
+    c.feed("prog", 1, 48_000, std::slice::from_ref(&tone))
+        .unwrap();
     assert_eq!(map(), [(0usize, 0u16)]);
-    c.feed("prog", 2, 48_000, &[tone.clone()]).unwrap();
+    c.feed("prog", 2, 48_000, std::slice::from_ref(&tone))
+        .unwrap();
     assert_eq!(map(), [(0usize, 1u16)]);
     assert_eq!(c.shared.feeds.lock_ok().len(), 1);
     c.feed_stop("prog");
@@ -968,12 +975,17 @@ fn a_refused_output_changes_nothing() {
         assert!(c.command("output", &body).is_err(), "{body}");
         assert_eq!(c.settings().output_delay[2], 0.0, "{body}");
     }
-    c.command("output", &json!({"out": 3, "delay": 120, "source": "bus:0"}))
-        .unwrap();
+    c.command(
+        "output",
+        &json!({"out": 3, "delay": 120, "source": "bus:0"}),
+    )
+    .unwrap();
     assert_eq!(c.settings().output_delay[2], 120.0);
     assert_eq!(c.settings().outputs[2], "bus:0");
     // A source that names nothing on the desk is refused, the patch as it was.
-    for bad in ["bus:9999", "pre:0", "post:999", "in:0", "in:9999", "bus:x", "aux:1"] {
+    for bad in [
+        "bus:9999", "pre:0", "post:999", "in:0", "in:9999", "bus:x", "aux:1",
+    ] {
         let e = c.command("output", &json!({"out": 3, "source": bad}));
         assert!(e.is_err(), "{bad}");
         assert_eq!(c.settings().outputs[2], "bus:0", "{bad}");

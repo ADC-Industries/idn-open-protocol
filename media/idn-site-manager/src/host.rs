@@ -320,6 +320,19 @@ impl Handle {
             .run(user, caller, c)
     }
 
+    /// The status's `cloud` part (§SM.8.2), as `GET /api/v1/status` answers it: the
+    /// settings (`on`, `remote` with its sign-in masked, `folder`, the hours, `limit`,
+    /// `keep_days`, `overdue_days`, what is copied), `machine` (this machine's folder in
+    /// the remote), `here` (this machine's own copy, null until it first ran: its `jobs`,
+    /// the site's backups, the library served here and Voice's recordings), `machines`
+    /// (each other machine by fingerprint: `online`, `folder`, its last `answer` with its
+    /// jobs, and when, `at`), `now_at`, `copies`, `verify` (the read-back check),
+    /// `signing_in` and `rclone`. `None` without the API ([`Config::api_port`]); change it
+    /// with [`run`](Self::run) (`SiteCommand::CloudBackup` and the others).
+    pub fn cloud_status(&self) -> Option<serde_json::Value> {
+        self.api.as_ref().map(|p| p.state.cloud_state())
+    }
+
     /// The site's typed events after place `since` (0: all still kept), oldest first, and
     /// the place to ask from next: join requests and their end, devices joined, denied,
     /// refused, removed, online and offline, join codes used, expired, burned and tried
@@ -1110,7 +1123,9 @@ pub(crate) fn take_password_note(
     say: &(dyn Fn(String) + Send + Sync),
 ) {
     if let Err(e) = crate::take_password_note(store, dir) {
-        say(format!("the site password reset from the command line: {e}"));
+        say(format!(
+            "the site password reset from the command line: {e}"
+        ));
     }
 }
 
@@ -1155,12 +1170,7 @@ pub(crate) struct CommandLineFollow {
 impl CommandLineFollow {
     /// One look: the password file read, the file of tokens to revoke looked for, and in
     /// Postgres the notes read once. What was done said; what went wrong said once.
-    pub(crate) fn look(
-        &mut self,
-        a: &Authority,
-        dir: &std::path::Path,
-        store: &idn_store::Store,
-    ) {
+    pub(crate) fn look(&mut self, a: &Authority, dir: &std::path::Path, store: &idn_store::Store) {
         let say = |line: String| idn_open_protocol::log::log(&format!("site manager: {line}"));
         let mut wrong = Vec::new();
         let notes = if store.is_postgres() {
@@ -1177,7 +1187,9 @@ impl CommandLineFollow {
         if notes.iter().any(|(k, _)| k == crate::PASSWORD_NOTE)
             && let Err(e) = crate::take_password_note(store, dir)
         {
-            wrong.push(format!("the site password reset from the command line: {e}"));
+            wrong.push(format!(
+                "the site password reset from the command line: {e}"
+            ));
         }
         let now = std::fs::read(dir.join(crate::PASSWORD_FILE)).ok();
         if self.password.as_ref() != Some(&now) {
@@ -1204,7 +1216,10 @@ impl CommandLineFollow {
                 "login tokens chosen at the command line not revoked (tried again): {e}"
             )),
         }
-        if notes.iter().any(|(k, _)| k.starts_with(crate::tokens::REVOKE_NOTE)) {
+        if notes
+            .iter()
+            .any(|(k, _)| k.starts_with(crate::tokens::REVOKE_NOTE))
+        {
             match crate::tokens::apply_revoke_notes(a, store) {
                 Ok(0) => {}
                 Ok(n) => say(format!(

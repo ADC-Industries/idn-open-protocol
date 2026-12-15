@@ -21,6 +21,8 @@ idn-linux-x64-VER-TAG/
               idn-release (signs your releases, section 6: a build-machine tool)
               rclone (v1.76.1 as released, MIT: cloud backup; the programs run only
               this exact file, checked by its SHA-256)
+              ffmpeg  ffprobe (FFmpeg 8.1's programs: `idn`'s library probes files and
+              makes thumbnails and preview copies with them)
   lib/        FFmpeg 8.1's libraries (BtbN's LGPL build), under their sonames
   plugins/    clap/IDN.clap
               vst3/IDN.vst3/Contents/x86_64-linux/IDN.so
@@ -46,10 +48,15 @@ out; signing with a YubiKey also needs the `pcscd` service on that machine). The
 
 `idn-session` and `idn-codec` load FFmpeg from `lib/`: the helper's remote support
 captures the user's real screen with it (FFmpeg's `x11grab`: an X11 session).
+`idn` runs `bin/ffmpeg` and `bin/ffprobe` for its media library (the folder beside it
+first, then the `PATH`): without them, files are listed without their details,
+thumbnails or preview copies, and are looked at again once the programs are there.
 `idn-node` itself needs no FFmpeg.
 
-The OBS plugin isn't in the Linux zip: it links each system's own OBS and FFmpeg, so it
-is built against them (`cargo build --release -p idn-obs`, media/idn-obs/README.md).
+No OBS plugin is in the release: an application that offers one builds it on
+`media/idn-obs` against each system's own OBS and FFmpeg (`cargo build --release -p
+idn-obs`, media/idn-obs/README.md) and ships it under its own name (it is GPL, as it links
+OBS).
 
 Licences as on Windows: IDN MIT OR Apache-2.0 (`NOTICE` for code built in, including
 IDN's modified statime 0.4.0, MIT OR Apache-2.0), FFmpeg LGPL-3.0-or-later (its licence

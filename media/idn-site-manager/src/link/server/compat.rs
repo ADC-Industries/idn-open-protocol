@@ -53,8 +53,7 @@ fn reason(st: Status, machine: &str) -> Option<String> {
             max_text()
         )),
         Status::Unknown => Some(
-            "the machine didn't give its version as major.minor.patch: it can't be checked"
-                .into(),
+            "the machine didn't give its version as major.minor.patch: it can't be checked".into(),
         ),
     }
 }
@@ -150,7 +149,11 @@ mod tests {
         // changed, MIN_MACHINE) is looked at again.
         let e = compat::parse(ENGINE).expect("the engine's own version");
         assert!(e >= MIN_MACHINE, "MIN_MACHINE is newer than the engine");
-        assert_eq!((e.0, e.1), NEWEST_SERIES, "NEWEST_SERIES isn't the engine's series");
+        assert_eq!(
+            (e.0, e.1),
+            NEWEST_SERIES,
+            "NEWEST_SERIES isn't the engine's series"
+        );
     }
 
     #[test]

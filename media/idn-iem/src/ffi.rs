@@ -431,6 +431,37 @@ pub unsafe extern "C" fn idn_iem_set_token(h: *const IdnIemReceiver, token: *con
     })
 }
 
+/// Plays another of the mixes it may play (`idn_iem_mixes_json`), without reconnecting.
+///
+/// # Safety
+/// `h` valid; `id` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_set_mix(h: *const IdnIemReceiver, id: *const c_char) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        match (unsafe { handle(h) }, unsafe { text(id) }) {
+            (Some(h), Some(id)) => h.rx.set_mix(id).map_or_else(|e| code(&e), |()| IDN_IEM_OK),
+            _ => IDN_IEM_BAD_ARGUMENT,
+        }
+    })
+}
+
+/// The mixes it may play as JSON: `[{"id", "name"}]` (its token's, or a whole desk's).
+///
+/// # Safety
+/// `h` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_mixes_json(h: *const IdnIemReceiver) -> *mut c_char {
+    json_of(h, |rx| {
+        serde_json::Value::Array(
+            rx.mixes()
+                .into_iter()
+                .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+                .collect(),
+        )
+    })
+}
+
 /// 0 auto, 1 unicast, 2 multicast.
 ///
 /// # Safety

@@ -272,6 +272,9 @@ pub struct JobState {
     pub last_ok: u64,
     /// Why the last one failed or stopped ("" it didn't).
     pub last_error: String,
+    /// When the last run failed (Unix seconds; 0: it didn't: it finished, was stopped,
+    /// or was cut off by the end of its hours), with `last_error` saying why.
+    pub failed_at: u64,
     /// The copy running now, or the last: bytes and files sent.
     pub bytes: u64,
     pub files: u64,
@@ -402,7 +405,7 @@ impl Backup {
     }
 
     /// How it is doing: `{"program", "machine", "jobs": [{"name", "folder", "running",
-    /// "last_ok", "last_error", "bytes", "files", "retry_at", "warning"}]}`.
+    /// "last_ok", "last_error", "failed_at", "bytes", "files", "retry_at", "warning"}]}`.
     pub fn status(&self) -> Value {
         let st = self.state.0.lock_ok();
         json!({
@@ -410,8 +413,8 @@ impl Backup {
             "machine": self.machine,
             "jobs": st.jobs.iter().map(|j| json!({"name": j.name, "folder": j.folder,
                 "running": j.running, "last_ok": j.last_ok, "last_error": j.last_error,
-                "bytes": j.bytes, "files": j.files, "retry_at": j.retry_at,
-                "warning": j.warning}))
+                "failed_at": j.failed_at, "bytes": j.bytes, "files": j.files,
+                "retry_at": j.retry_at, "warning": j.warning}))
                 .collect::<Vec<_>>(),
         })
     }
@@ -442,10 +445,7 @@ impl Stopping {
     pub fn wait_for(self, most: Duration) -> Option<Stopping> {
         let end = Instant::now() + most;
         loop {
-            let finished = match self.0.as_ref() {
-                None => return None,
-                Some(t) => t.is_finished(),
-            };
+            let finished = self.0.as_ref()?.is_finished();
             if finished {
                 self.wait();
                 return None;
@@ -695,6 +695,7 @@ fn run(
             Ok(()) => {
                 js.last_ok = idn_common::epoch::secs();
                 js.last_error.clear();
+                js.failed_at = 0;
                 js.warning.clear();
                 js.cut_off = false;
                 js.done_night = key.clone();
@@ -703,6 +704,7 @@ fn run(
             }
             Err(Fail::Hours(warning)) => {
                 js.last_error = "stopped at the end of its hours: goes on the next night".into();
+                js.failed_at = 0;
                 if !warning.is_empty() {
                     idn_open_protocol::log::log(&format!("backup: {}: {warning}", job.name));
                 }
@@ -752,6 +754,7 @@ fn run_order(cut_off: &[bool]) -> Vec<usize> {
 /// else done for the round `key`.
 fn failed(js: &mut JobState, why: &str, now_round: bool, still: Option<&str>, key: &str) {
     js.last_error = why.to_owned();
+    js.failed_at = idn_common::epoch::secs();
     js.tries += 1;
     let again = if now_round {
         js.tries <= NOW_RETRIES
@@ -918,7 +921,7 @@ fn copy(
 }
 
 /// Waits `d`, or until `stop` is set: whether the whole wait passed without a stop.
-fn wait_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
+pub(crate) fn wait_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
     let end = Instant::now() + d;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1293,6 +1296,19 @@ mod tests {
         assert_eq!(retry_wait(4), Duration::from_secs(480));
         assert_eq!(retry_wait(5), Duration::from_secs(900));
         assert_eq!(retry_wait(60), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn a_failed_copy_says_when() {
+        let mut js = JobState::default();
+        failed(&mut js, "the remote: unreachable", true, None, "now-1");
+        assert!(js.failed_at > 0);
+        assert_eq!(js.last_error, "the remote: unreachable");
+        // Tried again once (a "now"), then done for the round.
+        assert!(js.retry.is_some());
+        failed(&mut js, "the remote: unreachable", true, None, "now-1");
+        assert_eq!(js.done_night, "now-1");
+        assert!(js.failed_at > 0);
     }
 
     #[test]

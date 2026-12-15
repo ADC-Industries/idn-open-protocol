@@ -33,6 +33,174 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [Unreleased]
+
+## [v0.4.31-Beta66] — 2026-12-15 (pre-release)
+
+Crates 0.4.31. Built on v0.4.30-Beta65: the sound desk detects feedback on its buses
+and can notch it; the media library makes small preview copies of videos for scrubbing;
+the display service turns TVs on and off and switches their input over HDMI-CEC; the
+site link estimates each machine's bandwidth and can test it; Voice handsets get a talk
+switch, reinstating and expiry, with lasting talker ids; in-ear monitoring comes to
+Android phones; cloud backup tells people when a copy fails or is overdue and can verify
+its copies. Also in this release: the Linux zip ships FFmpeg's programs, and fixes from
+the lab checks.
+
+### Added
+
+- Media library: a preview copy of each video item, for scrubbing in a library view
+  (idn-extensions.md §E.12.11.1, idn-data.md §D.8). IDN Data makes it on a thread of its
+  own, one at a time, at low priority (two threads; `nice` 19, below-normal on Windows):
+  H.264 + AAC in MP4 with `faststart`, at most 540 lines (aspect kept, never scaled up),
+  about 1500 kbit/s, a keyframe every second, the first sound track as stereo AAC
+  128 kbit/s, within 5 minutes + 3 s per second of video. Kept at
+  `.library/proxies/HASH.mp4` (the thumbnail's name: it goes with a moved item), made
+  again when the file or the settings change, removed with the item. A video no higher
+  than a copy and at most about twice its bit rate needs none; pictures and sound get
+  none. The catalog's items say `proxy`: `{state: making | ready | failed | none, size,
+  height, error}` (`Item::proxy`); an ffmpeg refusal is kept and not tried again until
+  the file changes, a time limit or no room tried again after 1 h, doubling to 24 h.
+  Served by IDN Data at `GET /api/v1/proxy?id=` and over the site by
+  `idn.library.proxy` → a play link (`Library::proxy_link`), both with byte ranges.
+  Settings, the library's own: `idn.library.settings {"previews": {"on", "height",
+  "kbps"}}` (`Library::set_previews`, administrators; IDN Data's `lib_previews`),
+  defaults on, 540, 1500; shown in `space` as `previews`. Library:
+  `idn_library::proxy`, `idn_common::cmd::gently`.
+- Sound desk: feedback detection on the buses (spec idn-mixer.md §M.31). Each bus strip's
+  `feedback` is `off`, `detect` or `notch` (default `detect` on the aux buses, `off`
+  elsewhere). A ring (a narrow peak above its neighbours and the spectrum's average, with
+  no harmonic family, at one frequency for `persist_ms` and growing) is a `feedback` event
+  `{bus, strip, name, hz, level_db, notch_db}` ("feedback at 2.5 kHz on Monitor 2"), the
+  same with level `ok` and `over: true` when it ends, and is listed in the state's
+  `feedback` and `GET /api/v1/feedback`. In `notch` mode a narrow notch (up to six a bus,
+  apart from the bus's EQ) is placed at it and deepened while the ring grows;
+  `feedback_clear {bus?|group?|matrix?|fx?}` lifts them. The thresholds and notch depth,
+  width and hold are the desk's `feedback` settings (`desk {"feedback": {…}}`), kept with
+  the desk, not snapshots; notches are never saved. Analysed off the clock thread.
+  Library: `Console::feedback`, `Console::clear_feedback`, `Command::FeedbackClear`,
+  `FeedbackPatch`, module `idn_mixer::feedback`.
+- Site link: a bandwidth estimate per machine (idn-link.md §L.4.9). The machine list's
+  `link.online.bandwidth` has the traffic the link carried up and down over the last
+  sample (`up_kbps`, `down_kbps`, kbit/s; up is what the machine sends), its loss each way
+  on QUIC (`up_loss_pct`, `down_loss_pct`, %), and `slow` with its reasons (`rtt`,
+  `loss`, `test_up`, `test_down`) beside `rtt_ms`; sampled every `IDN_LINK_SAMPLE_S`
+  (10 s). A link test on demand (`/api/v1/link_test {fingerprint, need_up_kbps?,
+  need_down_kbps?}`, `POST /api/machines/{fp}/link-test`, operators) answers at once and
+  sends a bounded burst each way at bulk priority (`IDN_LINK_TEST_MB`, 16 MiB;
+  `IDN_LINK_TEST_MS`, 5000 ms), its result in `bandwidth.test` (each way `kbps`,
+  `bytes`, `ms`, `limited_by`; `enough`) and a `site_link_tested` event; refused while
+  one runs for the machine, two run on the site, or the link carries more than
+  `IDN_LINK_TEST_BUSY_KBPS` (2000 kbit/s). What the site needs of a link (`link_need`:
+  `up_kbps`, `down_kbps`, `rtt_ms` 500, `loss_pct` 5) is set by `/api/v1/link_need` or
+  `PUT /api/site`; a link under it tells `site_link_slow` as it starts and ends, and the
+  machine's `attention` lists `site_link_slow`. Library: `idn_link::Link::stats()`,
+  module `idn_link::bandwidth`.
+- A test site in one call, for a product's own tests: crate `idn-test-site` (take it as a
+  `[dev-dependencies]` path dependency). `TestSite::builder(name)` with `nodes(n)`,
+  `library(on)`, `library_file`, `https_api(on)`, `http_api(on)`, `node_settings`,
+  `site_config`, `ready_within`, then `start()`: a Site Manager, Nodes joined to it and
+  the media library in the test's process, every listener on a port the system picks, in
+  a folder of the site's own; returned once every Node is in the site, connected and
+  reporting and the library answers (polled, no fixed sleeps). The Nodes join only that
+  Site Manager (site address set before they start, `auto_site`, the site clock and
+  auto-switch off); nothing on mDNS; the environment unchanged. It gives the Discovery
+  Server's address, the HTTPS API's address and certificate, the administrator's
+  password and tokens (`admin_token`, `token`, `token_for`), each Node's endpoint and
+  fingerprint, memberships of the test's own (`member`) and the library (`library`).
+  Dropped or `stop()`ped, everything stops in order and the folder is removed. See
+  `media/idn-test-site/README.md` and docs/MEDIA-API.md, "A test site in one call".
+- Voice: a talk switch per handset (`POST /api/handsets/{handset}/talk {"channel", "on"}`).
+  Off, the handset listens only in that channel: a talk of it there ends at once (`why`
+  `talk switched off`) and it stays a member; on, it talks there again. Kept with the
+  handset (`talk_off` in the handset list); audited `voice.handset.talk`.
+- Voice: reinstate a revoked handset (`POST /api/handsets/{handset}/reinstate`). It is
+  active again with the credential it had, no new enrolment; refused where it isn't
+  revoked, was never enrolled (give it a new code) or its expiry has passed. Audited
+  `voice.handset.reinstate`.
+- Voice: a handset may expire (`expires_ms`, Unix ms, and `at_expiry`: `revoke` by default
+  or `delete`), set when it is made (`POST /api/handsets`) or changed and cleared with
+  `PUT /api/handsets/{handset}` (`null` clears; `name` now optional there). At its expiry
+  it is revoked or removed and its sessions end (`bye` `this handset expired`); its
+  credential is refused from that moment. Shown in the handset list; audited
+  `voice.handset.expiry` and `voice.handset.expired`.
+- Lasting talker ids: Voice's `talkers` messages give each talker's `key` (a site user's
+  name, a handset's `handset:<id>` or `driver:<id>`; null for guests and programs),
+  `idn-codec voice-out` sends it as an optional `id` on each `<talker>` of its
+  `<idn_talkers>` metadata (receivers reading only `name` are unaffected), and the mixer
+  gives the ids in `input_sources[].talkers_ids` beside `talkers` (same order, null where
+  the sender gave none): a talker is matched through a rename, and two of one name are
+  told apart.
+- Desk talkback to chosen IEM mixes, over the musician's own mix: `talkback.iem_mixes`
+  (mix ids; `[]` or `"all"`: every mix), `iem_db` (its level on those phones, default 0)
+  and `iem_dim_db` (the rest of their mix down while it is heard, default −10). The flow
+  flags the talkback lane (`"talkback": true`), a reached mix's state says
+  `"talkback": {"on": true, "level_db", "dim_db"}`, and `idn_iem`'s receiver plays the
+  lane at that level whatever the musician set for that channel (its level, mute, solos,
+  master). `Console::set_talkback_to_mixes`.
+- One IEM token for several mixes, `iem:<mix>,<mix>,…` (at most 64): its holder changes
+  each of them, and the phone switches between them without reconnecting
+  (`Receiver::mixes`/`set_mix`, `idn_iem_mixes_json`/`idn_iem_set_mix`). The token's
+  state lists them (`mixes`). The phone tells the desk which mix it plays (`iem_playing
+  {"client", "mix"}`), so a mix's `who`, `iem.phones[].mix` and `iem_phone_dropped`
+  name the mix played.
+- In-ear monitoring for Android phones: `idn-iem-VER-TAG.aar` (crate
+  `idn-iem-android`) with the Kotlin API `org.idn.iem.IdnIem` (connect, play with
+  AAudio in its low-latency mode or `render()` to the app's own output, the mix and its
+  changes, switching mixes, meters, events) and `org.idn.iem.IdnIemTalkback`
+  (push-to-talk through IDN Voice with the phone's microphone, or the app's own
+  samples), and a test app. Guide: `docs/ANDROID-IEM.md`.
+- Cloud backup that tells people: the Site Manager emits `cloud_backup_failed` (level
+  `error`, with the reason) once when a copy (a job of a machine) fails after its last
+  finished run, and `cloud_backup_overdue` (`warning`) once when a copy hasn't finished
+  for `overdue_days` (a new `cloud_backup` setting: default 2, 0 turns it off); each ends
+  with the same event, level `ok` and `over: true`, when the copy next finishes. What each
+  copy last did is kept through restarts and shown in the status's `cloud.copies`; each
+  job's status gains `failed_at` (`idn_cloud::backup::JobState::failed_at`).
+- Restore rehearsal: `cloud_backup_verify {job?, machine?}` reads the cloud backup's copies
+  back without restoring them: every file read whole, and a library's copy checked against
+  the index it carries (each item there, of its size and SHA-256). Nothing is written in
+  the remote. The result (files checked, missing, mismatched, unreadable, bytes, time
+  taken) is in the status's `cloud.verify`, and a finished check emits
+  `cloud_backup_verified` or `cloud_backup_verify_failed`. In the library:
+  `idn_cloud::verify::{verify, verify_with, Calls, Only, Report, CopyCheck}`.
+- TVs over HDMI-CEC from the display service (Linux, with a CEC adapter): command
+  `tv {screen, power?: on|standby, input?: true}` (on, switched to this computer's input,
+  or standby), the screen setting `cec` (`auto`, `off` or `/dev/cecN`), each screen's
+  `tv: {power, error?}` in the state (asked every 10 s), events `tv` and `tv_asked`. In
+  the library: `Driver::tv` and `Driver::tv_power` (default: no HDMI-CEC), `TvAt`,
+  `TvAsk`, `TvPower`, `TvView`, and `Settings::cec` in `idn-display-proto`.
+
+### Changed
+
+- The release no longer carries an OBS plugin (the Windows zip's `obs\` folder, the
+  handoff's `libidn_obs.so`): an application that offers one builds it on `media/idn-obs`
+  and ships it under its own name (it is GPL, as it links OBS).
+- The release no longer carries the Site Manager sidecar's container image: build it from
+  `installer/docker/site-manager-sidecar/Dockerfile`. The napi tarball stays.
+- A desk keeps up to 64 IEM mixes (was 16): a mix is saved levels, the phones mix.
+- `Scope::Iem` holds a list of mixes (`Vec<String>`, never empty); `Console::iem_token_state`
+  takes them as a slice.
+
+### Fixed
+
+- A program hosting the Site Manager can set up and read its cloud backup: typed
+  `SiteCommand::{CloudBackup, CloudBackupNow, CloudBackupVerify, CloudDriveStart,
+  CloudDriveFinish}` for `Handle::run` / `run_from` (they were only on the HTTP API, which
+  needs a sign-in the host doesn't hold), and `Handle::cloud_status()` for the status's
+  `cloud` part.
+- The Linux zip ships FFmpeg's `ffmpeg` and `ffprobe` programs in `bin/` (Windows had
+  them): without them a library on a machine with no system FFmpeg listed its files
+  without details, thumbnails or preview copies. Files looked at without the programs
+  are looked at again once they are there (before, only when the file changed), and a
+  video whose preview copy can't be made says `failed` with why instead of nothing.
+- Preview copies are made with OpenH264 when ffmpeg has no libx264 (FFmpeg's LGPL
+  builds, as IDN ships on Linux and Windows, have only OpenH264: every copy failed).
+- A HEAD of `/api/v1/proxy` answers with the copy's length (200 and its Content-Length
+  without a range; 206 with the range's), not a Content-Length of 0.
+- A library's cloud copy leaves out files still being written anywhere in it (`.part`,
+  `.part.version`, `.tmp`, `.crdownload`, `.ytdl`; nor lists them as items): a file arriving from another machine made the copy
+  fail with "source file is being updated".
+
 ## [v0.4.30-Beta65] — 2026-12-14 (pre-release)
 
 Crates 0.4.30. Built on v0.4.29-Beta64: the media library can keep its index on a share

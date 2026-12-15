@@ -15,6 +15,9 @@
 //!   (the address Google sends the browser to, pasted back).
 //! - [`Place`]: a shared place in a remote, files put, got, listed, uploaded and
 //!   downloaded (for sync between sites and items kept in the cloud).
+//! - [`verify`]: a restore rehearsal: the copies in a remote read back without restoring
+//!   them (every file read whole, a library's copy against the index it carries), nothing
+//!   written there.
 //! - [`Rclone`]: rclone itself, for other uses.
 
 pub mod backup;
@@ -24,6 +27,7 @@ pub mod rc;
 pub mod remote;
 pub mod sealed;
 pub mod sync_place;
+pub mod verify;
 
 pub use backup::{Backup, Job, Plan};
 pub use place::{Entry, Place};
@@ -66,7 +70,9 @@ pub const LINK_CLOUD: &str = "idn.cloud";
 
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):
 /// its trash, uploads arriving, files the sync is still fetching from another campus,
-/// versions waiting for a choice, rclone's own files and this machine's key.
+/// versions waiting for a choice, rclone's own files and this machine's key; anywhere,
+/// files still being written (a send from another machine, a download, a preview copy
+/// being made: the endings the library doesn't list as items).
 ///
 /// `.library/sync.json` (the library's campus id for the sync) stays in the copy: a
 /// restore at the same campus needs it. A copy restored at another campus must have it
@@ -78,6 +84,11 @@ pub const LIBRARY_EXCLUDE: &[&str] = &[
     "/.library/versions/**",
     "/.library/cloud/**",
     "/.library/cloud.key",
+    "*.part",
+    "*.part.version",
+    "*.tmp",
+    "*.crdownload",
+    "*.ytdl",
 ];
 
 /// What is said when rclone isn't where IDN puts it.

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The IDN in-ear monitoring library (AAR). Its permissions merge into the app's manifest.
+     Talkback with the library's microphone also needs RECORD_AUDIO: the app declares it
+     (and asks the user) when it offers talkback. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.idn.iem">
+    <uses-sdk android:minSdkVersion="34" />
+    <!-- The desk's API and push channel, the IEM flow, IDN Voice. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- The flow by multicast on Wi-Fi (IdnIem.connect with a Context holds the lock). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+</manifest>

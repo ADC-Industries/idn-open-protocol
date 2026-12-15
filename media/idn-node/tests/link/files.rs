@@ -37,7 +37,9 @@ impl Hub {
         let sm = rt.block_on(SiteManager::start(cfg)).unwrap();
         let router = sm.router("test-key".into());
         rt.spawn(async move {
-            let l = tokio::net::TcpListener::bind(("127.0.0.1", http)).await.unwrap();
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", http))
+                .await
+                .unwrap();
             axum::serve(
                 l,
                 router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -71,7 +73,10 @@ impl Hub {
                 .collect::<Vec<_>>(),
         );
         self.rt
-            .block_on(self.sm.put_file(id, "show.bin", Some(bytes.len() as u64), body))
+            .block_on(
+                self.sm
+                    .put_file(id, "show.bin", Some(bytes.len() as u64), body),
+            )
             .unwrap_or_else(|e| panic!("{e}"))
     }
 }
@@ -139,10 +144,17 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
     let down = data(2);
     let put = hub.put("show-1", &down);
     assert_eq!(put.sha256, sha(&down));
-    hub.sm.offer_file(&fp, "show-1", Some("show 1.bin")).unwrap();
-    wait("the machine has the file", 60, || n.files().get("show-1").is_some());
+    hub.sm
+        .offer_file(&fp, "show-1", Some("show 1.bin"))
+        .unwrap();
+    wait("the machine has the file", 60, || {
+        n.files().get("show-1").is_some()
+    });
     let (p, got) = n.files().get("show-1").unwrap();
-    assert_eq!((got.name.as_str(), got.sha256.as_str()), ("show 1.bin", put.sha256.as_str()));
+    assert_eq!(
+        (got.name.as_str(), got.sha256.as_str()),
+        ("show 1.bin", put.sha256.as_str())
+    );
     assert_eq!(std::fs::read(p).unwrap(), down);
 
     // Cut off part way (the Node stopped), then resumed from what it held.
@@ -184,7 +196,10 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
         }
         n.files().get("show-2").is_some()
     });
-    assert!(least >= held, "started over: the part went down to {least} of {held}");
+    assert!(
+        least >= held,
+        "started over: the part went down to {least} of {held}"
+    );
     let (p, got) = n.files().get("show-2").unwrap();
     assert_eq!(got.sha256, sha(&third));
     assert_eq!(std::fs::read(p).unwrap(), third);

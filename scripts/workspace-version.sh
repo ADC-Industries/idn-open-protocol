@@ -14,8 +14,9 @@ if [ "${1:-}" = --check ]; then
   missing=()
   grep -q "\"version\": *\"$VER\"" "$IMPL/media/idn-site-manager-napi/package.json" \
     || missing+=("media/idn-site-manager-napi/package.json")
-  # (The release asset: idn-android-VER-TAG.aar.)
+  # (The release assets: idn-android-VER-TAG.aar, idn-iem-VER-TAG.aar.)
   grep -qE "idn-android-${VER//./\\.}-[A-Za-z0-9]+\\.aar" "$IMPL/docs/ANDROID.md" || missing+=("docs/ANDROID.md")
+  grep -qE "idn-iem-${VER//./\\.}-[A-Za-z0-9]+\\.aar" "$IMPL/docs/ANDROID-IEM.md" || missing+=("docs/ANDROID-IEM.md")
   grep -qF "v$VER-" "$IMPL/README.md" || missing+=("README.md")
   grep -qF "v$VER-" "$IMPL/docs/INTEGRATION.md" || missing+=("docs/INTEGRATION.md")
   if [ ${#missing[@]} -gt 0 ]; then

@@ -9,6 +9,7 @@ pub mod cues;
 pub mod desk;
 pub mod dsp;
 pub mod engine;
+pub mod feedback;
 pub mod fx;
 pub mod iem;
 pub mod netaudio;

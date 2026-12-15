@@ -848,6 +848,13 @@ async fn an_all_caller_leaving_a_channel_is_no_longer_its_talker() {
     loop {
         let t = b.wait("talkers").await;
         if t["channel"].as_u64() == Some(gate) && names(&t, "ann") {
+            // A site user's lasting key: their name.
+            let ann = t["talkers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == "ann");
+            assert_eq!(ann.unwrap()["key"], "ann", "{t}");
             break;
         }
     }
@@ -949,7 +956,11 @@ async fn an_all_call_does_not_reach_a_channel_joined_during_it() {
             d.held.push(m);
         }
     }
-    assert!(d.frames.is_empty(), "{} frames reached Gate", d.frames.len());
+    assert!(
+        d.frames.is_empty(),
+        "{} frames reached Gate",
+        d.frames.len()
+    );
     // The next all-call reaches it.
     a.send(json!({"t": "talk", "on": false})).await;
     while a.wait("talking").await["on"] != false {}

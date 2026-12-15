@@ -23,7 +23,9 @@ pub(super) fn check_new<V>(
         return Ok(());
     }
     if name.chars().count() > MAX_SNAPSHOT_NAME {
-        return Err(format!("a {what} name: at most {MAX_SNAPSHOT_NAME} characters"));
+        return Err(format!(
+            "a {what} name: at most {MAX_SNAPSHOT_NAME} characters"
+        ));
     }
     if map.len() >= MAX_SNAPSHOTS {
         return Err(format!("at most {MAX_SNAPSHOTS} {what}s: delete one first"));
@@ -111,10 +113,7 @@ impl Console {
         if !include_iem {
             s.iem_mixes.clear();
         }
-        self.shared
-            .snapshots
-            .lock_ok()
-            .insert(name.to_owned(), s);
+        self.shared.snapshots.lock_ok().insert(name.to_owned(), s);
         self.save_snapshots()?;
         self.set_snapshot(name);
         self.changed();

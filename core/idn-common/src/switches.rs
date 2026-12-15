@@ -438,6 +438,11 @@ pub const ALL: &[Switch] = &[
         "the Node's link: while on the WebSocket, the longest wait in seconds between tries of QUIC (10-3600; default 300; the first try 10 s after the link came up, the wait doubling up to this)",
     ),
     s(
+        "IDN_LINK_SAMPLE_S",
+        Value,
+        "Site Manager: seconds between samples of each machine link's round trip, traffic and loss (2-300; default 10)",
+    ),
+    s(
         "IDN_LINK_SERVICES",
         Value,
         "Site Manager: the services machines may open streams to, `name=host:port|machine:NAME/svc|handler[@tag|tag]`, comma separated",
@@ -446,6 +451,21 @@ pub const ALL: &[Switch] = &[
         "IDN_LINK_STREAMS",
         Value,
         "Site Manager: open streams per machine's link (default 64)",
+    ),
+    s(
+        "IDN_LINK_TEST_BUSY_KBPS",
+        Value,
+        "Site Manager: a link test is refused while the machine's link carried more than this either way in its last sample, kbit/s (default 2000; 0: never refused for it)",
+    ),
+    s(
+        "IDN_LINK_TEST_MB",
+        Value,
+        "Site Manager: the most MiB one way of a link test sends (1-1024; default 16)",
+    ),
+    s(
+        "IDN_LINK_TEST_MS",
+        Value,
+        "Site Manager: the longest one way of a link test sends, ms (200-30000; default 5000)",
     ),
     s(
         "IDN_LISTEN_PASSWORD",

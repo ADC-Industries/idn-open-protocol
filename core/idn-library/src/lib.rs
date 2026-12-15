@@ -26,6 +26,7 @@ pub mod cache;
 pub mod filekinds;
 pub mod index;
 pub mod merge;
+pub mod proxy;
 pub mod server;
 pub mod sets;
 pub mod stream;
@@ -33,11 +34,12 @@ pub mod sync;
 
 pub use index::{FontNames, Replaced, Rights, Set};
 pub use merge::Rev;
+pub use proxy::{Previews, Proxy, proxy_file};
 pub use server::Caller;
 
+use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_open_protocol::channel::{Channel, ChannelConfig, Handler, PathSink, Reply};
 use idn_open_protocol::trust::Enrollment;
-use idn_common::sync::{LockOk as _, RwLockOk as _};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
@@ -49,7 +51,7 @@ use std::time::{Duration, Instant};
 /// File ids of library items on the channel: `lib:` and the item's id.
 pub const FILE_PREFIX: &str = "lib:";
 /// The folder inside the library that holds its index, trash, uploads and what IDN Data
-/// keeps about it (facts, thumbnails, download requests); never an item.
+/// keeps about it (facts, thumbnails, preview copies, download requests); never an item.
 pub const META_DIR: &str = ".library";
 /// The facts file IDN Data writes in [`META_DIR`], by item id ([`read_meta`]).
 pub const META_FILE: &str = "library.json";
@@ -65,6 +67,9 @@ pub mod kinds {
     pub const CATALOG: &str = "idn.library.catalog";
     /// An item's id → its thumbnail (JPEG).
     pub const THUMB: &str = "idn.library.thumb";
+    /// An item's id → `{"url", "expires", "size"}`: a link to play its preview copy
+    /// ([`proxy`](crate::proxy)), as [`LINK`]'s; an error when it has none (yet).
+    pub const PROXY: &str = "idn.library.proxy";
     /// An item's id → `{"url", "expires"}`: a link to play it directly.
     pub const LINK: &str = "idn.library.link";
     /// `{"url", "choice", "title", "folder"}` → `{"job"}`: download a video into the
@@ -119,7 +124,8 @@ pub mod kinds {
     pub const PINS: &str = "idn.library.pins";
     /// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`) fetched now.
     pub const FETCH: &str = "idn.library.fetch";
-    /// `{"trash_days"?}` → the space and settings.
+    /// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}}` → the space and
+    /// settings.
     pub const SETTINGS: &str = "idn.library.settings";
     /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{"share": NAME, "write"?,
     /// "all_files"?}` / `{}` → `{"roots": {NAME: path}, "shares": {NAME: {"path", "write",
@@ -285,6 +291,8 @@ pub struct Item {
     pub tags: Vec<String>,
     /// Whether it has a thumbnail ([`Library::thumbnail`]).
     pub thumb: bool,
+    /// Its preview copy, for a video ([`Library::proxy_link`]); `None` when none is known.
+    pub proxy: Option<Proxy>,
 }
 
 impl Item {
@@ -303,7 +311,7 @@ impl Item {
             "duration": self.duration,
             "width": self.width, "height": self.height, "codec": self.codec,
             "alpha": self.alpha, "audio_tracks": self.audio_tracks,
-            "tags": self.tags, "thumb": self.thumb,
+            "tags": self.tags, "thumb": self.thumb, "proxy": self.proxy_json(),
             "attached_to": self.attached_to, "role": self.role,
             "attachments": self.attachments_json(), "data": self.data, "rev": self.rev,
             "aliases": self.aliases, "font": self.font_json(),
@@ -319,10 +327,15 @@ impl Item {
         )
     }
 
+    fn proxy_json(&self) -> Value {
+        self.proxy.as_ref().map_or(Value::Null, Proxy::to_json)
+    }
+
     fn font_json(&self) -> Value {
-        self.font.as_ref().map_or(Value::Null, |f| {
-            json!({"family": f.family, "style": f.style, "weight": f.weight})
-        })
+        self.font.as_ref().map_or(
+            Value::Null,
+            |f| json!({"family": f.family, "style": f.style, "weight": f.weight}),
+        )
     }
 
     /// As a program reads it.
@@ -383,6 +396,7 @@ impl Item {
                 })
                 .unwrap_or_default(),
             thumb: v["thumb"].as_bool().unwrap_or(false),
+            proxy: Proxy::from_json(&v["proxy"]),
         })
     }
 }
@@ -457,7 +471,12 @@ impl Catalog {
             put(&mut out, "size", &it.size, false);
             put(&mut out, "modified", &it.modified, false);
             put(&mut out, "used", &it.used, false);
-            put(&mut out, "state", if it.away { "not_local" } else { "local" }, false);
+            put(
+                &mut out,
+                "state",
+                if it.away { "not_local" } else { "local" },
+                false,
+            );
             put(&mut out, "duration", &it.duration, false);
             put(&mut out, "width", &it.width, false);
             put(&mut out, "height", &it.height, false);
@@ -466,6 +485,7 @@ impl Catalog {
             put(&mut out, "audio_tracks", &it.audio_tracks, false);
             put(&mut out, "tags", &it.tags, false);
             put(&mut out, "thumb", &it.thumb, false);
+            put(&mut out, "proxy", &it.proxy_json(), false);
             put(&mut out, "attached_to", &it.attached_to, false);
             put(&mut out, "role", &it.role, false);
             put(&mut out, "attachments", &it.attachments_json(), false);
@@ -528,6 +548,7 @@ fn apply_meta(it: &mut Item, m: &Value) {
         it.alpha = m["alpha"].as_bool();
         it.audio_tracks = m["audio_tracks"].as_u64().map(|x| x as u32);
         it.thumb = m["thumb"].as_bool().unwrap_or(false);
+        it.proxy = Proxy::from_json(&m["proxy"]);
     }
 }
 
@@ -582,8 +603,15 @@ pub fn safe_file_name(name: &str) -> Option<String> {
 /// Where item `id`'s thumbnail is kept (IDN Data makes it; by its lasting id, so it goes
 /// with the item when moved): `.library/thumbs/HASH.jpg`.
 pub fn thumb_file(dir: &Path, id: &str) -> PathBuf {
-    let h = idn_common::hex::hex(&idn_open_protocol::hash::sha256(id.as_bytes())[..16]);
-    dir.join(META_DIR).join("thumbs").join(format!("{h}.jpg"))
+    dir.join(META_DIR)
+        .join("thumbs")
+        .join(format!("{}.jpg", id_hash(id)))
+}
+
+/// The name an item's own files are kept by in [`META_DIR`] (its thumbnail, its preview
+/// copy): its lasting id's SHA-256, the first 16 bytes in hex.
+pub(crate) fn id_hash(id: &str) -> String {
+    idn_common::hex::hex(&idn_open_protocol::hash::sha256(id.as_bytes())[..16])
 }
 
 /// A download a program asked the library for, as the library's machine tells it.
@@ -632,7 +660,13 @@ enum Way {
 }
 
 impl Way {
-    fn request(&self, host: &str, kind: &str, payload: &[u8], timeout: Duration) -> io::Result<Reply> {
+    fn request(
+        &self,
+        host: &str,
+        kind: &str,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Reply> {
         match self {
             Way::Channel(c) => c.request(host, kind, payload, timeout),
             Way::Streams(s) => s.request(kind, payload, timeout),
@@ -1272,9 +1306,9 @@ impl Library {
             .collect())
     }
 
-    /// The library's size, its disk's free and total bytes, the trash's days:
-    /// `{"library_bytes", "free_bytes", "total_bytes", "items", "trash", "trash_days",
-    /// "keep_free"}`.
+    /// The library's size, its disk's free and total bytes, the trash's days, the preview
+    /// copies' settings: `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
+    /// "trash_days", "keep_free", "previews": {"on", "height", "kbps"}}`.
     pub fn space(&self) -> io::Result<Value> {
         self.ask_json(kinds::SPACE, b"{}")
     }
@@ -1325,11 +1359,35 @@ impl Library {
         self.ask_admin(kinds::SETTINGS, json!({"trash_days": days}))
     }
 
+    /// The preview copies' settings (those given): made or not (`on`, default on), their
+    /// most lines (`height`, 144–1080, default 540) and picture bit rate (`kbps`,
+    /// 200–8000 kbit/s, default 1500). Copies made with other settings are made again.
+    /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
+    pub fn set_previews(
+        &self,
+        on: Option<bool>,
+        height: Option<u32>,
+        kbps: Option<u32>,
+    ) -> io::Result<()> {
+        let mut p = json!({});
+        if let Some(on) = on {
+            p["on"] = json!(on);
+        }
+        if let Some(h) = height {
+            p["height"] = json!(h);
+        }
+        if let Some(k) = kbps {
+            p["kbps"] = json!(k);
+        }
+        self.ask_admin(kinds::SETTINGS, json!({ "previews": p }))
+    }
+
     /// The site token this library's changes to its folders and settings carry
     /// ([`add_root`](Self::add_root), [`remove_root`](Self::remove_root),
-    /// [`set_trash_days`](Self::set_trash_days)): one for the IDN Node engine (`node`)
-    /// with `control`, which the Site Manager gives a signed-in administrator
-    /// (`POST /api/v1/token`). `None` takes it away. Everything else needs none.
+    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews)): one
+    /// for the IDN Node engine (`node`) with `control`, which the Site Manager gives a
+    /// signed-in administrator (`POST /api/v1/token`). `None` takes it away. Everything
+    /// else needs none.
     pub fn set_admin_token(&self, token: Option<&str>) {
         *self.admin_token.lock_ok() = token.map(str::to_owned);
     }
@@ -1344,15 +1402,12 @@ impl Library {
     }
 
     fn ask_long(&self, kind: &str, payload: Value, timeout: Duration) -> io::Result<Value> {
-        match self
-            .way
-            .request(
-                &self.host,
-                kind,
-                &self.with_token(payload.to_string().as_bytes()),
-                timeout,
-            )?
-        {
+        match self.way.request(
+            &self.host,
+            kind,
+            &self.with_token(payload.to_string().as_bytes()),
+            timeout,
+        )? {
             Reply::Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
             Reply::Error(e) => Err(io::Error::other(e)),
             _ => Err(io::Error::new(
@@ -1365,6 +1420,17 @@ impl Library {
     /// Item `id`'s thumbnail (JPEG).
     pub fn thumbnail(&self, id: &str) -> io::Result<Vec<u8>> {
         self.ask(kinds::THUMB, id.as_bytes())
+    }
+
+    /// A link to play item `id`'s preview copy (a small MP4 for scrubbing; its state is
+    /// the item's [`Item::proxy`]) straight off the library, with byte ranges as
+    /// [`link`](Self::link)'s, good for [`LINK_LIFE`]. An error when it has none (yet).
+    pub fn proxy_link(&self, id: &str) -> io::Result<String> {
+        let v = self.ask_json(kinds::PROXY, id.as_bytes())?;
+        v["url"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("no link"))
     }
 
     /// Fetches item `id` to the file `to` (its folder made), resuming what an earlier
@@ -1458,7 +1524,7 @@ pub fn job_from_json(v: &Value) -> Job {
 
 /// The library's facts ([`META_FILE`]) as IDN Data writes them: by item id (the lasting
 /// one), the file's size and time they were found for, and duration, size in pixels,
-/// codec, alpha, sound tracks, thumbnail.
+/// codec, alpha, sound tracks, thumbnail, preview copy.
 pub fn read_meta(dir: &Path) -> BTreeMap<String, Value> {
     load_meta(dir)["items"]
         .as_object()
@@ -1486,10 +1552,21 @@ mod tests {
     #[test]
     fn only_a_cut_upload_is_pushed_again() {
         use io::ErrorKind as K;
-        for k in [K::ConnectionReset, K::ConnectionAborted, K::TimedOut, K::UnexpectedEof] {
+        for k in [
+            K::ConnectionReset,
+            K::ConnectionAborted,
+            K::TimedOut,
+            K::UnexpectedEof,
+        ] {
             assert!(is_cut(k), "{k:?}");
         }
-        for k in [K::PermissionDenied, K::InvalidInput, K::NotFound, K::StorageFull, K::Other] {
+        for k in [
+            K::PermissionDenied,
+            K::InvalidInput,
+            K::NotFound,
+            K::StorageFull,
+            K::Other,
+        ] {
             assert!(!is_cut(k), "{k:?}");
         }
         let waits: Vec<u64> = (0..6).map(|n| retry_wait(n).as_secs()).collect();
@@ -1537,7 +1614,10 @@ mod tests {
         // (Every file in the library's own folder is an item, of its kind.)
         assert_eq!(paths, ["Background.png", "Sunday/Welcome.mp4", "notes.txt"]);
         assert_eq!(
-            c.items.iter().find(|i| i.path == "notes.txt").map(|i| i.kind.as_str()),
+            c.items
+                .iter()
+                .find(|i| i.path == "notes.txt")
+                .map(|i| i.kind.as_str()),
             Some("document")
         );
         let w = c
@@ -1561,7 +1641,9 @@ mod tests {
         // IDN Data's facts for this very file are taken, by id; stale ones aren't.
         let meta = json!({"items": {
             (w.id.clone()): {"size": 5, "modified": w.modified, "duration": 12.5,
-                           "width": 1920, "height": 1080, "codec": "h264", "thumb": true},
+                           "width": 1920, "height": 1080, "codec": "h264", "thumb": true,
+                           "proxy": {"state": "ready", "size": 3, "height": 540,
+                                     "made_for": [540, 1500]}},
             (b.clone()): {"size": 999, "modified": 1, "duration": 3.0}
         }});
         std::fs::write(dir.join(".library/library.json"), meta.to_string()).unwrap();
@@ -1583,14 +1665,20 @@ mod tests {
             )
         );
         assert_eq!(s.item(&b).unwrap().duration, None);
+        // Its preview copy as the catalog tells it (the facts' own fields left out).
+        assert_eq!(
+            it.proxy.as_ref().map(Proxy::to_json),
+            Some(json!({"state": "ready", "size": 3, "height": 540}))
+        );
+        assert_eq!(s.item(&b).unwrap().proxy, None);
         // Moved: the id, title, tags and facts stay with it.
         let e = s.move_item(&w.id, "Archive", None).unwrap();
         assert_eq!(e.path, "Archive/Welcome.mp4");
         let c = s.catalog();
         let moved = c.item(&w.id).unwrap();
         assert_eq!(
-            (moved.title.as_str(), moved.duration),
-            ("Welcome!", Some(12.5))
+            (moved.title.as_str(), moved.duration, moved.proxy.is_some()),
+            ("Welcome!", Some(12.5), true)
         );
         assert_eq!(Catalog::from_json(&c.to_json()).unwrap(), c);
         let text: Value = serde_json::from_slice(&c.to_json_text()).unwrap();
@@ -1666,7 +1754,10 @@ mod tests {
             v.sort();
             v
         };
-        assert_eq!(ids(lib.catalog_of(&["document"]).unwrap()), [pdf.clone()]);
+        assert_eq!(
+            ids(lib.catalog_of(&["document"]).unwrap()),
+            std::slice::from_ref(&pdf)
+        );
         assert_eq!(
             ids(lib.catalog_of(&["document", "video"]).unwrap()).len(),
             2
@@ -1680,7 +1771,7 @@ mod tests {
         let (ch, _, _) = lib
             .changes_of(since, Duration::ZERO, &["document"])
             .unwrap();
-        assert_eq!(about(&ch), [pdf.clone()]);
+        assert_eq!(about(&ch), std::slice::from_ref(&pdf));
         let (ch, _, _) = lib.changes(since, Duration::ZERO).unwrap();
         assert_eq!(about(&ch), [video.clone(), pdf.clone()]);
 
@@ -1690,10 +1781,7 @@ mod tests {
         let e = lib
             .set_kind(&pdf, "package", Rev::seen(rev - 1))
             .unwrap_err();
-        assert!(
-            e.to_string().starts_with(index::CHANGED_ELSEWHERE),
-            "{e}"
-        );
+        assert!(e.to_string().starts_with(index::CHANGED_ELSEWHERE), "{e}");
         let over = Rev {
             rev: Some(rev - 1),
             overwrite: true,

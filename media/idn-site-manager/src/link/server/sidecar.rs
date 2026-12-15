@@ -24,7 +24,8 @@ pub use snapshot::{
 // The site's journal (`crate::journal`, the one event log) and its own values.
 use crate::journal::{STREAM_EVENTS, STREAM_META};
 /// Inbox items that are a dead letter sent again: their sequence → the retry's number.
-pub(super) const STREAM_RETRIES: idn_store::Table<u64, u32> = idn_store::Table::new("stream_retries");
+pub(super) const STREAM_RETRIES: idn_store::Table<u64, u32> =
+    idn_store::Table::new("stream_retries");
 /// Every fingerprint revoked here (from either API, or the console) or applied by the
 /// application, known machine or not: fingerprint → JSON `{at_ms, by, source}`. A
 /// sidecar's never removed (§SC.5); the usual Site Manager's cleared when the site CA
@@ -236,8 +237,7 @@ impl SiteManager {
             self.store_settled().await;
             links.len()
         };
-        let ((), closed) =
-            tokio::join!(self.release_port_mapping(STOP_UNMAP_WITHIN), settle);
+        let ((), closed) = tokio::join!(self.release_port_mapping(STOP_UNMAP_WITHIN), settle);
         // The closed links' `Offline` and every event still queued written to the journal
         // before its task ends: the application's stream resumes from it.
         self.journal_drained(JOURNAL_DRAIN_WITHIN).await;
@@ -327,7 +327,10 @@ impl SiteManager {
 
 /// A fingerprint as machines are keyed: 64 hex digits, lower case.
 pub(super) fn fingerprint_ok(fp: &str) -> bool {
-    fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fp.len() == 64
+        && fp
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `plant=PD,role=batch` back into its pairs.

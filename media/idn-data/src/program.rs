@@ -502,7 +502,7 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
             s["build"] = json!(idn_open_protocol::build_line());
             Response::json(s.to_string()).with("Cache-Control", "no-store")
         }
-        // The library (§D.8): its catalog and thumbnails.
+        // The library (§D.8): its catalog, thumbnails and preview copies.
         ("GET", "/api/v1/library") => match app.library.catalog() {
             Ok(c) => Response::json(c.to_string()).with("Cache-Control", "no-store"),
             Err(e) => Response::json_err("503 Service Unavailable", &e),
@@ -512,6 +512,18 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
         ("GET", "/api/v1/thumb") => match app.library.thumb(&param(&r, "id")) {
             Some(b) => Response::ok("image/jpeg", b),
             None => Response::json_err("404 Not Found", "no thumbnail"),
+        },
+        // An item's preview copy (MP4), with byte ranges: a player opens it and seeks.
+        ("GET" | "HEAD", "/api/v1/proxy") => match app.library.proxy(&param(&r, "id")) {
+            Some(p) => idn_library::proxy::file_answer(
+                &r.method,
+                r.header("range"),
+                &p,
+                "video/mp4",
+                idn_library::proxy::CHUNK,
+            )
+            .with("Cache-Control", "no-cache"),
+            None => Response::json_err("404 Not Found", "no preview copy"),
         },
         // A piece of an upload: the body is the file's bytes.
         ("POST", "/api/v1/upload") => {
@@ -660,6 +672,11 @@ fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
             .library
             .remove_folder(&s("path"))
             .map(|()| json!({"ok": true})),
+        // The preview copies' settings, those given: {"on"?, "height"?, "kbps"?}.
+        "lib_previews" => app
+            .library
+            .previews(v)
+            .map(|p| json!({"ok": true, "previews": p})),
         "download_cancel" => dl.cancel(id()?).map(|()| json!({"ok": true})),
         "download_forget" => dl.forget(id()?).map(|()| json!({"ok": true})),
         "yt_dlp_update" => dl.tool().update().map(|()| json!({"ok": true})),
@@ -842,6 +859,24 @@ mod tests {
             request("GET", "/api/v1/state", Some(&other), Value::Null),
         );
         assert!(r.status.starts_with("401"), "{}", r.status);
+        // An item's preview copy, with byte ranges (a reader may play it); none: 404.
+        let id = "0123456789abcdef";
+        let proxy = |range: Option<&str>| {
+            let mut q = request("GET", "/api/v1/proxy", Some(&read), Value::Null);
+            q.query = format!("id={id}");
+            if let Some(r) = range {
+                q.headers.insert("range".into(), r.into());
+            }
+            handle(&app, q)
+        };
+        assert!(proxy(None).status.starts_with("404"));
+        let at = idn_library::proxy_file(&dir.join("media"), id);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, b"0123456789").unwrap();
+        let r = proxy(Some("bytes=2-5"));
+        assert_eq!((r.status, r.ctype), ("206 Partial Content", "video/mp4"));
+        assert_eq!(r.body, b"2345");
+        assert!(proxy(Some("bytes=20-")).status.starts_with("416"));
         // Without a token or the Node's session: not logged in (401, as everywhere).
         let r = handle(&app, request("GET", "/api/v1/state", None, Value::Null));
         assert!(r.status.starts_with("401"), "{}", r.status);

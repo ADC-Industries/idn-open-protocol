@@ -136,7 +136,11 @@ fn a_send_fading_out_keeps_its_bus_processing() {
     d.set(s, true);
     let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
     d.process(&tone(100), &mut out);
-    assert!(peak(&out[2]) > 0.18, "fading from its level: {}", peak(&out[2]));
+    assert!(
+        peak(&out[2]) > 0.18,
+        "fading from its level: {}",
+        peak(&out[2])
+    );
 }
 
 /// Audio follows video (§M.12): a following channel up while its input is on air,

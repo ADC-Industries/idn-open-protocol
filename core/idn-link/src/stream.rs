@@ -84,7 +84,9 @@ impl Counter {
     /// A slot if fewer than `max` streams are open; `None`: refuse ([`TOO_MANY`]).
     pub fn take(&self, max: usize) -> Option<Slot> {
         self.0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
             .ok()
             .map(|_| Slot(self.0.clone()))
     }
@@ -400,8 +402,8 @@ pub async fn splice_ws(
     let asked = changes.clone();
     let service = service.to_owned();
     let mut said = false;
-    let mut io = crate::transport::axum_bytes_with_text(ws, move |at, text| {
-        match class_message(text) {
+    let mut io =
+        crate::transport::axum_bytes_with_text(ws, move |at, text| match class_message(text) {
             Some(class) => asked.push(at, class),
             None if !said => {
                 said = true;
@@ -411,8 +413,7 @@ pub async fn splice_ws(
                 ));
             }
             None => {}
-        }
-    });
+        });
     splice_classed(st, &mut io, changes).await
 }
 
@@ -494,13 +495,78 @@ where
                     format!("no bytes either way for {} s", idle.as_secs()),
                 )));
             }
-            wake.as_mut().reset(tokio::time::Instant::now() + (idle - quiet));
+            wake.as_mut()
+                .reset(tokio::time::Instant::now() + (idle - quiet));
             if wake.as_mut().poll(cx).is_pending() {
                 return Poll::Pending;
             }
         }
     })
     .await
+}
+
+/// A [`LinkStream`] for code that reads and writes without a runtime (`std::io::Read`,
+/// `Write`): each call waits on `runtime`. For plain threads and blocking tasks only: a
+/// call on a runtime's worker thread panics, as any wait there does.
+pub struct Blocking {
+    stream: LinkStream,
+    runtime: tokio::runtime::Handle,
+    /// How long a read may wait (the stream's own idle limit ends it too).
+    read_timeout: Option<Duration>,
+}
+
+impl Blocking {
+    /// `stream`, read and written through `runtime` (the one it was opened on).
+    pub fn new(stream: LinkStream, runtime: tokio::runtime::Handle) -> Blocking {
+        Blocking {
+            stream,
+            runtime,
+            read_timeout: None,
+        }
+    }
+
+    /// How long a read may wait from now on (`None`: until the stream's idle limit).
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
+    /// Ends this side's sending properly (what was written is on its way, the other side
+    /// reads the end), waiting a moment for it.
+    pub fn close(&mut self) {
+        let stream = &mut self.stream;
+        let _ = self.runtime.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(5), stream.shutdown()).await
+        });
+    }
+}
+
+impl io::Read for Blocking {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt as _;
+        let (stream, wait) = (&mut self.stream, self.read_timeout);
+        self.runtime.block_on(async move {
+            match wait {
+                Some(t) => tokio::time::timeout(t, stream.read(buf))
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                None => stream.read(buf).await,
+            }
+        })
+    }
+}
+
+impl io::Write for Blocking {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use tokio::io::AsyncWriteExt as _;
+        let stream = &mut self.stream;
+        self.runtime.block_on(stream.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let stream = &mut self.stream;
+        self.runtime.block_on(stream.flush())
+    }
 }
 
 #[cfg(test)]
@@ -524,7 +590,10 @@ mod tests {
             refusal("a.b", wire::ST_REFUSED, TOO_MANY.as_bytes()).kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert_eq!(refusal("a.b", wire::ST_UNKNOWN, b"").kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            refusal("a.b", wire::ST_UNKNOWN, b"").kind(),
+            io::ErrorKind::NotFound
+        );
         let e = refusal("a.b", wire::ST_ERROR, b"connection refused");
         assert!(e.to_string().contains("connection refused"), "{e}");
     }
@@ -533,9 +602,16 @@ mod tests {
     async fn an_idle_stream_ends() {
         let (a, _b) = tokio::io::duplex(64);
         let (r, w) = tokio::io::split(a);
-        let mut s = LinkStream::new(Box::new(w), Box::new(r), Some(Duration::from_millis(50)), None);
+        let mut s = LinkStream::new(
+            Box::new(w),
+            Box::new(r),
+            Some(Duration::from_millis(50)),
+            None,
+        );
         let mut buf = [0u8; 8];
-        let e = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await.unwrap_err();
+        let e = tokio::io::AsyncReadExt::read(&mut s, &mut buf)
+            .await
+            .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     }
 
@@ -545,7 +621,12 @@ mod tests {
         // and never closes: the copy is left waiting on the other side alone.
         let (near, mut far) = tokio::io::duplex(64);
         let (r, w) = tokio::io::split(near);
-        let mut s = LinkStream::new(Box::new(w), Box::new(r), Some(Duration::from_millis(100)), None);
+        let mut s = LinkStream::new(
+            Box::new(w),
+            Box::new(r),
+            Some(Duration::from_millis(100)),
+            None,
+        );
         let (mut other, _silent) = tokio::io::duplex(64);
         far.write_all(b"hi").await.unwrap();
         far.shutdown().await.unwrap();
@@ -651,74 +732,9 @@ mod tests {
         far.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"abcdefgh");
         let log = log.lock_ok().clone();
-        let sent_in = |class: Class| -> usize {
-            log.iter().filter(|e| e.1 == class).map(|e| e.0).sum()
-        };
+        let sent_in =
+            |class: Class| -> usize { log.iter().filter(|e| e.1 == class).map(|e| e.0).sum() };
         assert_eq!((sent_in(Class::Normal), sent_in(Class::Realtime)), (3, 5));
         drop(program);
-    }
-}
-
-/// A [`LinkStream`] for code that reads and writes without a runtime (`std::io::Read`,
-/// `Write`): each call waits on `runtime`. For plain threads and blocking tasks only: a
-/// call on a runtime's worker thread panics, as any wait there does.
-pub struct Blocking {
-    stream: LinkStream,
-    runtime: tokio::runtime::Handle,
-    /// How long a read may wait (the stream's own idle limit ends it too).
-    read_timeout: Option<Duration>,
-}
-
-impl Blocking {
-    /// `stream`, read and written through `runtime` (the one it was opened on).
-    pub fn new(stream: LinkStream, runtime: tokio::runtime::Handle) -> Blocking {
-        Blocking {
-            stream,
-            runtime,
-            read_timeout: None,
-        }
-    }
-
-    /// How long a read may wait from now on (`None`: until the stream's idle limit).
-    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.read_timeout = timeout;
-    }
-
-    /// Ends this side's sending properly (what was written is on its way, the other side
-    /// reads the end), waiting a moment for it.
-    pub fn close(&mut self) {
-        let stream = &mut self.stream;
-        let _ = self.runtime.block_on(async move {
-            tokio::time::timeout(Duration::from_secs(5), stream.shutdown()).await
-        });
-    }
-}
-
-impl io::Read for Blocking {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use tokio::io::AsyncReadExt as _;
-        let (stream, wait) = (&mut self.stream, self.read_timeout);
-        self.runtime.block_on(async move {
-            match wait {
-                Some(t) => tokio::time::timeout(t, stream.read(buf))
-                    .await
-                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
-                None => stream.read(buf).await,
-            }
-        })
-    }
-}
-
-impl io::Write for Blocking {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        use tokio::io::AsyncWriteExt as _;
-        let stream = &mut self.stream;
-        self.runtime.block_on(stream.write(buf))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt as _;
-        let stream = &mut self.stream;
-        self.runtime.block_on(stream.flush())
     }
 }

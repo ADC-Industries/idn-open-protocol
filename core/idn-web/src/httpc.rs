@@ -1271,8 +1271,7 @@ mod tests {
             .unwrap();
         let live = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = live.local_addr().unwrap();
-        let t = super::connect_any(&[dead, to], std::time::Duration::from_secs(2), None)
-            .unwrap();
+        let t = super::connect_any(&[dead, to], std::time::Duration::from_secs(2), None).unwrap();
         assert_eq!(t.peer_addr().unwrap(), to);
         assert!(super::connect_any(&[dead], std::time::Duration::from_secs(2), None).is_err());
     }

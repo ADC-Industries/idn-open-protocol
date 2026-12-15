@@ -37,13 +37,12 @@ impl idn_authority::NodeTraffic for TrustTraffic {
         // end, after the Site Manager's stop) the station's; a chat reply the station's.
         let user = if rest == "remote" {
             let session = detail.get("session").and_then(|s| s.as_str()).unwrap_or("");
-            let known = sm
-                .0
-                .screens
-                .lock_ok()
-                .get(session)
-                .filter(|s| s.fp == fingerprint)
-                .map(|s| s.user.clone());
+            let known =
+                sm.0.screens
+                    .lock_ok()
+                    .get(session)
+                    .filter(|s| s.fp == fingerprint)
+                    .map(|s| s.user.clone());
             known.unwrap_or_else(|| "station".to_owned())
         } else {
             "station".to_owned()
@@ -65,12 +64,11 @@ impl idn_authority::NodeTraffic for TrustTraffic {
             return Err(format!("no streams of kind {:?} here", first.name));
         }
         let session = first.attr("session").unwrap_or("");
-        let ours = sm
-            .0
-            .screens
-            .lock_ok()
-            .get(session)
-            .is_some_and(|s| s.fp == fingerprint);
+        let ours =
+            sm.0.screens
+                .lock_ok()
+                .get(session)
+                .is_some_and(|s| s.fp == fingerprint);
         if ours {
             Ok(())
         } else {
@@ -96,12 +94,11 @@ impl idn_authority::NodeTraffic for TrustTraffic {
             }
         }
         // When the stream ends, so does the session (its viewers see it end).
-        let still = sm
-            .0
-            .screens
-            .lock_ok()
-            .get(&session)
-            .is_some_and(|s| s.fp == fingerprint);
+        let still =
+            sm.0.screens
+                .lock_ok()
+                .get(&session)
+                .is_some_and(|s| s.fp == fingerprint);
         if still {
             self.rt.spawn(async move {
                 sm.end_screen(&session, "the machine's stream ended").await;
@@ -553,7 +550,12 @@ impl SiteManager {
     /// Reads a machine's screen stream and fans the pictures out to the browsers watching
     /// the session (idn-site-manager.md §SM.10.3): only a session on machine `fp`. When the stream ends, so
     /// does the session (its viewers see it end instead of waiting).
-    pub(super) async fn relay_screen(&self, fp: &str, session: String, r: idn_link::transport::Recv) {
+    pub(super) async fn relay_screen(
+        &self,
+        fp: &str,
+        session: String,
+        r: idn_link::transport::Recv,
+    ) {
         let ours = self
             .0
             .screens
@@ -565,7 +567,8 @@ impl SiteManager {
         }
         self.relay_pictures(&session, r).await;
         if self.0.screens.lock_ok().contains_key(&session) {
-            self.end_screen(&session, "the machine's stream ended").await;
+            self.end_screen(&session, "the machine's stream ended")
+                .await;
         }
     }
 
@@ -674,7 +677,10 @@ impl SiteManager {
                 self.session_command(&session, fp, via, "remote.chat", payload, wait)
                     .await?
             }
-            None => self.remote_command(fp, "remote.chat", payload, wait).await?,
+            None => {
+                self.remote_command(fp, "remote.chat", payload, wait)
+                    .await?
+            }
         };
         let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
         self.audit(

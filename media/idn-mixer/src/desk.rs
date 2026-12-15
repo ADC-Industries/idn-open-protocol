@@ -232,7 +232,10 @@ impl Prepared {
                 })
                 .collect(),
             patch: Some(patch_of(s, outputs)),
-            iem: Some((Arc::new(crate::iem::marked(s)), crate::iem::talkback_lane(s))),
+            iem: Some((
+                Arc::new(crate::iem::marked(s)),
+                crate::iem::talkback_lane(s),
+            )),
         }
     }
 }
@@ -244,8 +247,11 @@ pub struct Replaced {
     /// The settings before.
     pub settings: Arc<Settings>,
     /// (Held only to be freed where the caller drops it.)
-    _rest: (Vec<(usize, crate::fx::MadeFx)>, Vec<Tap>, Arc<Vec<usize>>),
+    _rest: ReplacedRest,
 }
+
+/// What [`Replaced`] holds to be freed: the effect units, the output patch, the IEM list.
+type ReplacedRest = (Vec<(usize, crate::fx::MadeFx)>, Vec<Tap>, Arc<Vec<usize>>);
 
 /// Plugin hosts a desk let go of ([`Desk::set_plugins`]): dropped by the caller with the
 /// desk let go (a host's last drop stops its process).
@@ -497,6 +503,8 @@ struct BusState {
     /// Its built-in effect and graphic EQ (§M.14).
     fx: crate::fx::FxState,
     geq: crate::fx::GeqState,
+    /// Its feedback notches (§M.31), apart from its EQ.
+    notch: crate::feedback::NotchBank,
     /// As a strip's: a change made while a recall's fade runs moved its levels.
     taken: bool,
 }
@@ -519,6 +527,7 @@ impl BusState {
             ],
             fx: crate::fx::FxState::default(),
             geq: crate::fx::GeqState::default(),
+            notch: crate::feedback::NotchBank::new(rate()),
             taken: false,
         }
     }
@@ -733,6 +742,13 @@ pub struct Desk {
     analyze: Option<usize>,
     scope: Vec<f32>,
     scope_at: usize,
+    /// Feedback detection (§M.31): per bus strip, its sound after its fader (its two
+    /// sides' mean) as last heard, a ring of a frame's length (made with the desk:
+    /// nothing is made on the clock thread), where the next sample goes, and the samples
+    /// written since it was last watched.
+    fb_ring: Vec<Vec<f32>>,
+    fb_at: Vec<usize>,
+    fb_written: Vec<u64>,
     strips: Vec<Strip>,
     main: BusState,
     aux: Vec<BusState>,
@@ -923,6 +939,9 @@ impl Desk {
             analyze: None,
             scope: vec![0.0; SCOPE],
             scope_at: 0,
+            fb_ring: vec![vec![0.0; crate::feedback::frame_len(rate_hz())]; BUS_STRIPS],
+            fb_at: vec![0; BUS_STRIPS],
+            fb_written: vec![0; BUS_STRIPS],
             strips: Vec::new(),
             main: BusState::new(&settings.main, 1.0),
             aux: Vec::new(),
@@ -1108,6 +1127,78 @@ impl Desk {
         v
     }
 
+    /// Feedback detection (§M.31): bus strip `k`'s samples written since it was watched
+    /// (0 while it isn't).
+    pub fn feedback_written(&self, k: usize) -> u64 {
+        self.fb_written.get(k).copied().unwrap_or(0)
+    }
+
+    /// Bus strip `k`'s last samples after its fader (its two sides' mean), oldest first,
+    /// into `out` (a frame's length, [`crate::feedback::frame_len`]): copied, nothing made.
+    pub fn feedback_frame(&self, k: usize, out: &mut [f32]) {
+        let Some(ring) = self.fb_ring.get(k) else {
+            return;
+        };
+        let at = self.fb_at[k];
+        let n = ring.len();
+        if out.len() != n {
+            return;
+        }
+        out[..n - at].copy_from_slice(&ring[at..]);
+        out[n - at..].copy_from_slice(&ring[..at]);
+    }
+
+    /// Bus strip `k`'s peak meter after its fader (the louder side), as a gain.
+    pub fn feedback_peak(&self, k: usize) -> f32 {
+        let first = bus_strip(k).1;
+        let side = |j: usize| self.meters.outputs.get(j).map_or(0.0, |m| m.peak);
+        side(first).max(side(first + 1))
+    }
+
+    /// Bus strip `k`'s feedback notches (§M.31), by place: (Hz, depth dB), each `q` wide.
+    /// They glide in and out on the clock thread.
+    pub fn set_feedback_notches(
+        &mut self,
+        k: usize,
+        targets: &[Option<(f32, f32)>; crate::feedback::MAX_NOTCHES],
+        q: f32,
+    ) {
+        if let Some(st) = self.bus_state_mut(k) {
+            st.notch.set(targets, q);
+        }
+    }
+
+    /// Bus strip `k`'s feedback notches as they play now: (Hz, cut dB) by place.
+    pub fn feedback_notches(&self, k: usize) -> [(f32, f32); crate::feedback::MAX_NOTCHES] {
+        let st = match k {
+            0 => Some(&self.main),
+            k if k <= AUX => self.aux.get(k - 1),
+            k if k <= AUX + GROUPS => self.groups.get(k - 1 - AUX),
+            k if k <= AUX + GROUPS + MATRIX => self.matrix.get(k - 1 - AUX - GROUPS),
+            k if k <= AUX + GROUPS + MATRIX + FX => self.fx.get(k - 1 - AUX - GROUPS - MATRIX),
+            STREAM_STRIP => Some(&self.stream),
+            k if k == BUS_STRIPS - 1 => Some(&self.monitor),
+            _ => None,
+        };
+        st.map_or([(0.0, 0.0); crate::feedback::MAX_NOTCHES], |st| {
+            st.notch.now()
+        })
+    }
+
+    /// Bus strip `k`'s processing state (the order of [`Settings::bus`]).
+    fn bus_state_mut(&mut self, k: usize) -> Option<&mut BusState> {
+        match k {
+            0 => Some(&mut self.main),
+            k if k <= AUX => self.aux.get_mut(k - 1),
+            k if k <= AUX + GROUPS => self.groups.get_mut(k - 1 - AUX),
+            k if k <= AUX + GROUPS + MATRIX => self.matrix.get_mut(k - 1 - AUX - GROUPS),
+            k if k <= AUX + GROUPS + MATRIX + FX => self.fx.get_mut(k - 1 - AUX - GROUPS - MATRIX),
+            STREAM_STRIP => Some(&mut self.stream),
+            k if k == BUS_STRIPS - 1 => Some(&mut self.monitor),
+            _ => None,
+        }
+    }
+
     /// Which desk inputs something is routed to (all, until told).
     pub fn set_routed(&mut self, routed: Vec<bool>) {
         self.routed = routed;
@@ -1178,7 +1269,8 @@ impl Desk {
     /// done by the caller, with the desk let go). The settings before, to be dropped there
     /// too.
     pub fn set_normalised(&mut self, s: Settings, slow: bool) -> Arc<Settings> {
-        self.set_normalised_with(s, slow, Prepared::default()).settings
+        self.set_normalised_with(s, slow, Prepared::default())
+            .settings
     }
 
     /// The channels whose noise suppression `s` turns on and that have none made: made by
@@ -1264,17 +1356,17 @@ impl Desk {
         // Effects of a new kind made here, not on the clock thread; made ahead by
         // the caller where it could, the units they replace handed back.
         for (k, (st, f)) in self.fx.iter_mut().zip(&s.fx).enumerate() {
-            let ahead = made_fx
-                .iter_mut()
-                .find(|(i, _)| *i == k)
-                .map(|(_, m)| m);
+            let ahead = made_fx.iter_mut().find(|(i, _)| *i == k).map(|(_, m)| m);
             st.fx.prepare_with(&f.effect, rate(), ahead);
         }
         self.settings_gen += 1;
         // The IEM flow's channels (§M.26), each linked pair's two sides.
         let (iem, talkback) = match made_iem {
             Some(m) => m,
-            None => (Arc::new(crate::iem::marked(&s)), crate::iem::talkback_lane(&s)),
+            None => (
+                Arc::new(crate::iem::marked(&s)),
+                crate::iem::talkback_lane(&s),
+            ),
         };
         // (The list not taken, new or old, goes back to be freed.)
         let old_iem = if *self.iem != *iem {
@@ -1372,7 +1464,10 @@ impl Desk {
     /// results): waited for by the clock thread with the desk let go ([`PluginAsk::wait`]),
     /// then handed to [`Desk::process_fetched`].
     pub fn plugin_ask(&self) -> Option<PluginAsk> {
-        let host = self.plugins.as_ref().filter(|_| self.sent && !self.chains.is_empty())?;
+        let host = self
+            .plugins
+            .as_ref()
+            .filter(|_| self.sent && !self.chains.is_empty())?;
         Some(PluginAsk {
             host: host.clone(),
             seq: self.seq.checked_sub(1)?,
@@ -1464,7 +1559,8 @@ impl Desk {
                 data: Vec::with_capacity(2 * block),
             });
         }
-        self.expect.reserve(chains.saturating_sub(self.expect.len()));
+        self.expect
+            .reserve(chains.saturating_sub(self.expect.len()));
     }
 
     /// A stage's latency now, in samples: a block and its longest chain, while it has any.

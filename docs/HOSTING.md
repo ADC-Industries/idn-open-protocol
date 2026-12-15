@@ -116,6 +116,7 @@ HTTP port, `Handle::link_error()` says why.
 | `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since` (0: all still kept), as `SiteEvents { events, next, missed }`. `events_wait` waits up to `timeout` when there is none yet. |
 | `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. A machine on the link alone: its build from its hello, `last_seen` when the link last heard from it, its services as its Node sends them there. |
 | `run(user, &SiteCommand)`, `run_from(user, &Caller, &SiteCommand)` | A change made as `user`: their role is checked and it is audited as theirs. `run_from` adds the caller's address and client to the audit. Needs the API. |
+| `cloud_status()` | The status's `cloud` part, as `GET /api/v1/status` has it (§SM.8.2): the settings (the remote's sign-in masked), `machine` (this machine's folder), `here` (this machine's own copy and its `jobs`; null until it first ran), `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`, `at`), `now_at`, `copies`, `verify`, `signing_in`, `rclone`. Needs the API. Changed with `run`: `SiteCommand::CloudBackup`, `CloudBackupNow`, `CloudBackupVerify`, `CloudDriveStart` (answers `{url}`), `CloudDriveFinish`. |
 | `issue_token(user, &TokenAud, scope, ttl)` | An engine token (§SM.3.5) for one of the host's users. No role is checked here. `ttl` at most 12 hours. Works without the API. |
 | `verify_token(token, app)` | Checks a token for the host's own API (audience `app:<app>`): signature, audience, life, withdrawal. Gives `SiteToken` with its claims and the holder's role. |
 | `join_own_site(dir, name, role)` | A service of the host on this machine joins the site, approved at once without a click. Waits up to 15 s. |
@@ -453,6 +454,19 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_NODE` | The Node's endpoint that IDN's programs and `running_node()` look at. |
 
 On/off switches take `0`, `off`, `false` or `no` (any case) as off.
+
+**IDN's programs beside yours.** Some parts start one of IDN's own programs rather than
+run in your process: IDN Voice's channels as sources (`voice-out`, phone talkback to the
+desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; cloud backup
+runs rclone (`IDN_RCLONE`). `idn-codec` is looked for in IDN's programs folder only (not
+the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
+Node's `Config::programs_dir` sets it), else the folder of your process's executable.
+Voice looks once, when it starts: set the folder before `host::start`. Build `idn-codec`
+as IDN's package does (`cargo build --release -p idn-ffmpeg --bins --features gpu,sound`)
+and ship it with FFmpeg's shared libraries where it loads them: `lib/` beside `bin/` on
+Linux (docs/LINUX-COMPONENTS.md), the DLLs beside it on Windows
+(docs/WINDOWS-COMPONENTS.md). Without it, Voice says "needs idn-codec on this machine"
+for those channels; the rest of Voice works.
 
 **Memory over days (Linux).** IDN's own programs call `idn_common::memory::tune()` first
 thing in `main`: it keeps glibc's allocator from holding on to freed memory (a fixed

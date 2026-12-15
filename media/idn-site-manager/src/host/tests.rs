@@ -40,6 +40,7 @@ fn a_site_manager_hosted_in_this_process() {
         site.run("nobody", &SiteCommand::Close {}).is_err(),
         "no such user: refused"
     );
+    cloud_backup_hosted(&site, &dir.to_path_buf());
     // The matrix's cells, copies and templates answered (no machines here).
     let cell = SiteCommand::RouteCell {
         receiver_id: "idn/ab/Desk".into(),
@@ -204,6 +205,75 @@ fn a_site_manager_hosted_in_this_process() {
 /// The host's typed view: a machine asking to join, approved for a
 /// caller, coming online and going: typed events in order, waited for; its health; the
 /// audit with the caller's address and client.
+/// The cloud backup set up and read by the host, as a user: the typed commands, and the
+/// status's `cloud` part.
+fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
+    use crate::typed::SiteCommand;
+    let copies = dir.join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    let set = SiteCommand::CloudBackup {
+        on: None,
+        remote: Some(serde_json::json!({"kind": "folder", "path": copies})),
+        folder: Some("Church".into()),
+        from_hour: Some(1),
+        to_hour: Some(5),
+        limit: None,
+        keep_days: None,
+        overdue_days: Some(3),
+        site: None,
+        library: Some(true),
+        recordings: None,
+    };
+    assert_eq!(site.run("admin", &set).unwrap()["ok"], true);
+    let c = site.cloud_status().expect("with the API");
+    assert_eq!(c["remote"]["kind"], "folder");
+    assert_eq!(
+        (
+            c["folder"].as_str(),
+            c["from_hour"].as_u64(),
+            c["overdue_days"].as_u64()
+        ),
+        (Some("Church"), Some(1), Some(3))
+    );
+    assert_eq!(
+        (c["on"].as_bool(), c["library"].as_bool()),
+        (Some(false), Some(true))
+    );
+    assert!(c["machines"].is_object() && c["machine"].is_string(), "{c}");
+    // Checked as over HTTP: a bad hour, a copy now while it is off.
+    let bad = SiteCommand::CloudBackup {
+        on: None,
+        remote: None,
+        folder: None,
+        from_hour: Some(30),
+        to_hour: None,
+        limit: None,
+        keep_days: None,
+        overdue_days: None,
+        site: None,
+        library: None,
+        recordings: None,
+    };
+    assert!(site.run("admin", &bad).unwrap_err().contains("0 to 23"));
+    assert!(
+        site.run("admin", &SiteCommand::CloudBackupNow {})
+            .unwrap_err()
+            .contains("off")
+    );
+    // A pasted address with no sign-in under way.
+    let finish = SiteCommand::CloudDriveFinish {
+        url: "http://127.0.0.1:53682/?code=x".into(),
+        folder: None,
+        client_id: None,
+        client_secret: None,
+    };
+    assert!(
+        site.run("admin", &finish)
+            .unwrap_err()
+            .contains("no sign-in")
+    );
+}
+
 fn events_health_and_callers(site: &Handle) {
     use crate::typed::{SiteCommand, TokenAud};
     use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
@@ -618,12 +688,11 @@ fn events_health_and_callers(site: &Handle) {
     // backup): set aside, joined here anew with the same
     // identity.
     let oauth = idn_common::testing::TempDir::new("idn-sm-host-other-auth");
-    let other =
-        idn_authority::Authority::open(idn_authority::AuthorityConfig {
-            state_dir: oauth.to_path_buf(),
-            passphrase: Some("other".into()),
-        })
-        .unwrap();
+    let other = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: oauth.to_path_buf(),
+        passphrase: Some("other".into()),
+    })
+    .unwrap();
     let ods = other.discovery_server(0).unwrap();
     let xdir = idn_common::testing::TempDir::new("idn-sm-host-other");
     let x =
@@ -1994,8 +2063,8 @@ fn one_operation_on_both_apis() {
 /// next start.
 #[test]
 fn a_site_a_node_made_takes_join_codes() {
-    use idn_open_protocol::trust::JoinMode;
     use idn_authority::AuthorityConfig;
+    use idn_open_protocol::trust::JoinMode;
     let dir = idn_common::testing::TempDir::new("idn-sm-node-made");
     drop(
         Authority::open(AuthorityConfig {
@@ -2132,9 +2201,16 @@ fn a_changed_start_password_withdraws_the_admins_tokens() {
     assert!(admin_nb().is_some(), "the first password set");
     clear();
     start_settings(&cfg("first-password"), &a, &store, &say);
-    assert_eq!(admin_nb(), None, "the same password again: nothing withdrawn");
+    assert_eq!(
+        admin_nb(),
+        None,
+        "the same password again: nothing withdrawn"
+    );
     start_settings(&cfg("second-password"), &a, &store, &say);
-    assert!(admin_nb().is_some(), "a new password: the old tokens withdrawn");
+    assert!(
+        admin_nb().is_some(),
+        "a new password: the old tokens withdrawn"
+    );
     let hash = crate::site_password_hash(&dir).expect("set");
     assert!(idn_web::verify_password(&hash, "second-password"));
 }
@@ -2176,9 +2252,7 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
             .unwrap()
             .to_owned()
     };
-    let ok = |site: &Handle, tok: &str| {
-        crate::voice::voice_token_ok(site.authority(), &users, tok)
-    };
+    let ok = |site: &Handle, tok: &str| crate::voice::voice_token_ok(site.authority(), &users, tok);
     let nb = |site: &Handle| token::not_before(&site.authority().options(), "", admin);
     // A password set before the first start: nothing remembered yet, nothing withdrawn.
     crate::set_password(&dir, "first-password").unwrap();
@@ -2191,7 +2265,10 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
     crate::set_password(&dir, "second-password").unwrap();
     let site = start(cfg(), |_| {}).expect("it starts again");
     let withdrawn = nb(&site).expect("withdrawn at the start");
-    assert!(!ok(&site, &before), "a token from before the reset is refused");
+    assert!(
+        !ok(&site, &before),
+        "a token from before the reset is refused"
+    );
     // (Tokens of the withdrawal's own second are stopped too.)
     while idn_common::epoch::secs() < withdrawn {
         std::thread::sleep(Duration::from_millis(50));
@@ -2239,7 +2316,6 @@ fn stopped_as_a_host_stops_it_with_machines_connected_it_starts_again_at_once() 
 /// thread; 1: inside a multi-thread runtime; 2: a current-thread one; 3: as 1 on a
 /// blocking thread, with QUIC, a stream service and the host's own membership) and
 /// started again on the same folder.
-
 fn restart_with_machines(voice: bool, link: bool, mode: u8) {
     use crate::typed::SiteCommand;
     use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
@@ -2285,7 +2361,11 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
             discovery_server: format!("127.0.0.1:{}", site.discovery_port()),
             state_dir: ddir.to_path_buf(),
             name: format!("PC {n}"),
-            role: if n == 3 { DeviceRole::Output } else { DeviceRole::App },
+            role: if n == 3 {
+                DeviceRole::Output
+            } else {
+                DeviceRole::App
+            },
             passphrase: None,
         })
         .unwrap();
@@ -2342,9 +2422,13 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
         }
         m => {
             let rt = if m != 2 {
-                tokio::runtime::Builder::new_multi_thread().enable_all().build()
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
             } else {
-                tokio::runtime::Builder::new_current_thread().enable_all().build()
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
             }
             .unwrap();
             if m == 3 {
@@ -2374,7 +2458,9 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
                 let site = Arc::try_unwrap(site).ok().expect("the only handle");
                 let t = std::time::Instant::now();
                 rt.block_on(async {
-                    tokio::task::spawn_blocking(move || site.stop()).await.unwrap()
+                    tokio::task::spawn_blocking(move || site.stop())
+                        .await
+                        .unwrap()
                 });
                 assert!(
                     t.elapsed() < Duration::from_secs(3),

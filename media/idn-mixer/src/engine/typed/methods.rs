@@ -22,6 +22,7 @@ impl Command {
             Command::Press { .. } => "press",
             Command::ClearSolo {} => "clear_solo",
             Command::LoudnessReset {} => "loudness_reset",
+            Command::FeedbackClear { .. } => "feedback_clear",
             Command::RecordStart { .. } => "record_start",
             Command::RecordStop {} => "record_stop",
             Command::Soundcheck { .. } => "soundcheck",
@@ -160,6 +161,25 @@ impl Console {
             dim_main: None,
             to_iem: None,
             main: None,
+            iem_mixes: None,
+            iem_db: None,
+            iem_dim_db: None,
+        })
+    }
+
+    /// Talks on talkback to these IEM mixes' phones only (empty: every mix), or stops.
+    pub fn set_talkback_to_mixes(&self, on: bool, mixes: &[&str]) -> Result<(), String> {
+        self.run(Command::Talkback {
+            channel: None,
+            on: Some(on),
+            level: None,
+            aux: None,
+            dim_main: None,
+            to_iem: None,
+            main: None,
+            iem_mixes: Some(mixes.iter().map(|m| (*m).to_owned()).collect()),
+            iem_db: None,
+            iem_dim_db: None,
         })
     }
 }

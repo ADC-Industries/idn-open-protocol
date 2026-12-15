@@ -272,6 +272,8 @@ pub struct Index {
     pub(crate) dir: PathBuf,
     /// Days a deleted item stays in the trash (0 in a fresh index: [`TRASH_DAYS`]).
     pub(crate) trash_days: u64,
+    /// The preview copies' settings (kept in the file only when not the defaults).
+    pub(crate) previews: crate::proxy::Previews,
     /// Items whose files a look found gone, with when (Unix seconds), oldest first: one
     /// whose file comes back is that item again ([`GONE_KEPT_S`]).
     pub(crate) gone: VecDeque<(Entry, u64)>,
@@ -351,8 +353,7 @@ pub(crate) fn is_safe_path(path: &str) -> bool {
         && !path.contains(['\\', '\0'])
         && path.split('/').enumerate().all(|(i, p)| {
             let b = p.as_bytes();
-            let drive =
-                cfg!(windows) && b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+            let drive = cfg!(windows) && b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
             !p.is_empty() && p != "." && p != ".." && !(i == 0 && drive)
         })
 }
@@ -508,9 +509,8 @@ impl Set {
     }
 
     pub fn from_json(v: &Value) -> Option<Set> {
-        let ids = |v: &Value| -> Vec<String> {
-            strings(v).into_iter().filter(|i| is_id(i)).collect()
-        };
+        let ids =
+            |v: &Value| -> Vec<String> { strings(v).into_iter().filter(|i| is_id(i)).collect() };
         Some(Set {
             id: v["id"].as_str().filter(|i| is_id(i))?.to_owned(),
             name: v["name"].as_str().unwrap_or("").to_owned(),
@@ -654,17 +654,25 @@ impl Index {
 
     /// The settings and counters kept beside the items ("meta" in the file and journal).
     fn meta_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "seq": self.seq,
             "trash_days": self.trash_days,
             "roots": self.roots.iter().map(|(n, r)| (n.clone(), r.to_json())).collect::<serde_json::Map<_, _>>(),
             "top_sets": self.top_sets,
-        })
+        });
+        if self.previews != crate::proxy::Previews::default() {
+            v["previews"] = self.previews.to_json();
+        }
+        v
     }
 
     fn take_meta(&mut self, v: &Value) {
         self.seq = v["seq"].as_u64().unwrap_or(0);
         self.trash_days = v["trash_days"].as_u64().unwrap_or(0);
+        // (Ones out of bounds, written by hand: the defaults.)
+        self.previews = crate::proxy::Previews::default()
+            .with(&v["previews"])
+            .unwrap_or_default();
         self.roots = v["roots"]
             .as_object()
             .into_iter()
@@ -1015,7 +1023,9 @@ impl Index {
                     let id = e.id.clone();
                     self.note("changed", &id);
                     changed = true;
-                    let Some(e) = self.items.get_mut(&id) else { continue };
+                    let Some(e) = self.items.get_mut(&id) else {
+                        continue;
+                    };
                     if (e.size, e.mtime) != (size, mtime) {
                         (e.size, e.mtime) = (size, mtime);
                         if let Some(sha) = e.sha256.take() {
@@ -1456,6 +1466,18 @@ impl Index {
         Ok(())
     }
 
+    /// The preview copies' settings ([`crate::proxy`]).
+    pub fn previews(&self) -> crate::proxy::Previews {
+        self.previews
+    }
+
+    /// Changes the preview copies' settings: those `v` gives (`{"on"?, "height"?,
+    /// "kbps"?}`), checked ([`crate::proxy::Previews::with`]).
+    pub fn set_previews(&mut self, v: &Value) -> Result<(), String> {
+        self.previews = self.previews.with(v)?;
+        Ok(())
+    }
+
     /// Deletes item `id` (by `by`) into the trash: refused while anyone holds it in use
     /// (named in the error; [`delete_in_use`](Self::delete_in_use) overrides that).
     pub fn delete(&mut self, id: &str, by: &str) -> Result<(), String> {
@@ -1887,10 +1909,24 @@ mod tests {
     fn ids_and_paths_from_files_stay_inside_the_library() {
         assert!(is_id("0123456789abcdef") && !is_id("../../..") && !is_id("/srv"));
         assert!(is_sha(&"a".repeat(64)) && !is_sha("../x"));
-        for ok in ["a.mp4", "Sunday/Welcome.mp4", "@NAS/x/y.wav", "Sunday/a:b.mp4"] {
+        for ok in [
+            "a.mp4",
+            "Sunday/Welcome.mp4",
+            "@NAS/x/y.wav",
+            "Sunday/a:b.mp4",
+        ] {
             assert!(is_safe_path(ok), "{ok}");
         }
-        for bad in ["", "/etc/shadow", "../x", "a/../../x", "a//b", "./a", "a\\..\\b", "a\0b"] {
+        for bad in [
+            "",
+            "/etc/shadow",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "a\\..\\b",
+            "a\0b",
+        ] {
             assert!(!is_safe_path(bad), "{bad:?}");
         }
         // (A drive on Windows; a plain name elsewhere.)
@@ -2266,6 +2302,15 @@ mod tests {
         ix.set_trash_days(7).unwrap();
         ix.save().unwrap();
         assert_eq!(Index::open(&d).trash_days(), 7);
+        // The preview copies' settings: the defaults, changed in part and kept; refused
+        // out of bounds.
+        assert_eq!(ix.previews(), crate::proxy::Previews::default());
+        assert!(ix.set_previews(&json!({"height": 4000})).is_err());
+        ix.set_previews(&json!({"height": 720, "kbps": 2500}))
+            .unwrap();
+        ix.save().unwrap();
+        let p = Index::open(&d).previews();
+        assert_eq!((p.on, p.height, p.kbps), (true, 720, 2500));
         // The library's folder out of reach (a drive not mounted yet): its items kept.
         let away = d.with_extension("away");
         std::fs::rename(&d, &away).unwrap();

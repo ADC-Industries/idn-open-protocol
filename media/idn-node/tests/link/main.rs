@@ -4,6 +4,7 @@
 
 mod common;
 
+mod bandwidth;
 mod files;
 mod link;
 mod mqtt;

@@ -723,12 +723,7 @@ impl Shared {
                     // Not sent (its address's budget spent): the out thread sends it all,
                     // as changes from nothing, once the budget is back (
                     // it was never sent, only later changes).
-                    if let Some(s) = self
-                        .subscribers
-                        .lock_ok()
-                        .iter_mut()
-                        .find(|s| s.to == from)
-                    {
+                    if let Some(s) = self.subscribers.lock_ok().iter_mut().find(|s| s.to == from) {
                         s.welcome = Some((Arc::new(Value::Null), Flat::new()));
                     }
                 }

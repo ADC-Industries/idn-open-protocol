@@ -1982,7 +1982,7 @@ mod tests {
             (Viewer, VOICE_APP, &Scope::Control, false),
             // ... and control, an operator's own role in Voice (never more).
             (Operator, VOICE_APP, &Scope::Control, true),
-            (Operator, VOICE_APP, &Scope::Iem("m1".into()), false),
+            (Operator, VOICE_APP, &Scope::Iem(vec!["m1".into()]), false),
             (Admin, VOICE_APP, &Scope::Control, true),
         ] {
             assert_eq!(

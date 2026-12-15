@@ -333,11 +333,10 @@ impl SiteManager {
             // on.
             let (me, f2, k2, it2) = (self.clone(), fp.clone(), key.clone(), it.clone());
             let why2 = why.clone();
-            let dead = tokio::task::spawn_blocking(move || {
-                me.down_to_dead(&f2, &k2, &it2, code, &why2)
-            })
-            .await
-            .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+            let dead =
+                tokio::task::spawn_blocking(move || me.down_to_dead(&f2, &k2, &it2, code, &why2))
+                    .await
+                    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
             match dead {
                 Ok(n) => {
                     self.0.down_tries.lock_ok().remove(&key);
@@ -380,7 +379,10 @@ mod tests {
         let mqtt = item(KIND_MQTT);
         let other = item("plant.recipe");
         assert_eq!(tried(&Ok((wire::ST_OK, vec![])), &mqtt), Tried::Taken);
-        assert_eq!(tried(&Ok((wire::ST_DUPLICATE, vec![])), &other), Tried::Taken);
+        assert_eq!(
+            tried(&Ok((wire::ST_DUPLICATE, vec![])), &other),
+            Tried::Taken
+        );
         assert!(matches!(
             tried(&Ok((wire::ST_ERROR, b"bad".to_vec())), &mqtt),
             Tried::Refused("error", w) if w.contains("bad")
@@ -397,7 +399,10 @@ mod tests {
             tried(&Ok((wire::ST_REFUSED, vec![])), &mqtt),
             Tried::Refused("refused", _)
         ));
-        assert!(matches!(tried(&Err(err("no answer")), &mqtt), Tried::Again(_)));
+        assert!(matches!(
+            tried(&Err(err("no answer")), &mqtt),
+            Tried::Again(_)
+        ));
     }
 
     #[test]

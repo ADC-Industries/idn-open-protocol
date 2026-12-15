@@ -5,9 +5,9 @@
 
 use idn_common::sync::LockOk as _;
 pub mod audit;
+pub mod auth;
 #[cfg(feature = "axum")]
 pub mod axum;
-pub mod auth;
 pub mod engine;
 pub mod events;
 pub mod headers;
@@ -19,7 +19,6 @@ pub mod problems;
 mod server;
 mod sessions;
 pub mod ui;
-pub use idn_open_protocol::access::{guard, limits};
 pub use auth::{SiteKeys, TokenCheck, TokenCheckBuilder, Via, Who};
 pub use headers::{
     Headers, SameSite, SetCookie, TrustedProxies, bearer, came_by_https, client_ip, cookie,
@@ -27,11 +26,12 @@ pub use headers::{
 };
 pub(crate) use hosts::panel_cert;
 pub use hosts::{lan_host_ok, loopback_host, open_browser, open_existing, self_signed};
+pub use idn_open_protocol::access::{guard, limits};
 pub use limits::{LoginLimits, LoginRefused, LoginVerdict, Logins, PasswordChecks, PinLock};
 pub use server::{Gate, Server, serve};
 pub use sessions::{
-    HandOff, MIN_PASSWORD, PasswordGate, Role, SITE_PASSWORD_FILE, Sessions,
-    check_password_rules, hash_password, set_site_password, verify_password,
+    HandOff, MIN_PASSWORD, PasswordGate, Role, SITE_PASSWORD_FILE, Sessions, check_password_rules,
+    hash_password, set_site_password, verify_password,
 };
 
 use std::collections::HashMap;
@@ -104,6 +104,9 @@ pub struct Response {
     pub ctype: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The Content-Length said instead of the body's: a HEAD's answer, the length a GET's
+    /// body would have.
+    pub length: Option<u64>,
     /// A WebSocket: the connection is handed over after the 101 ([`Response::websocket`]).
     pub upgrade: Option<Upgrade>,
 }
@@ -142,6 +145,7 @@ impl Response {
             ctype,
             headers: Vec::new(),
             body: body.into(),
+            length: None,
             upgrade: None,
         }
     }
@@ -245,7 +249,7 @@ Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'
 Connection: close\r\n",
             self.status,
             self.ctype,
-            self.body.len()
+            self.length.unwrap_or(self.body.len() as u64)
         );
         for (k, v) in &self.headers {
             h.push_str(&format!("{k}: {v}\r\n"));

@@ -16,11 +16,14 @@ mod args;
 mod methods;
 pub mod views;
 pub use args::{
-    AfvPatch, BusName, BusRef, IemSendPatch, InsertOp, NumText, Rate, RouteChange, ScopeChannels,
-    SendBus, SendBusName, SnapshotScope, Strip, Transport, X32Patch,
+    AfvPatch, BusName, BusRef, FeedbackPatch, IemSendPatch, InsertOp, NumText, Rate, RouteChange,
+    ScopeChannels, SendBus, SendBusName, SnapshotScope, Strip, Transport, X32Patch,
 };
 
 /// One desk command (the body of `POST /api/v1/<cmd>`).
+// (One command at a time, parsed and applied: the size difference costs nothing worth a
+// box, and boxing would show in the JSON schema's Rust users.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "cmd", content = "body", rename_all = "snake_case")]
 pub enum Command {
@@ -78,7 +81,7 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
-    /// Changes a group bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
+    /// Changes a group bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Group {
         /// The group bus, from 1.
         group: usize,
@@ -86,7 +89,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes a matrix mix by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
+    /// Changes a matrix mix by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Matrix {
         /// The matrix mix, from 1.
         matrix: usize,
@@ -94,7 +97,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes an FX return bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
+    /// Changes an FX return bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Fx {
         /// The FX bus, from 1.
         fx: usize,
@@ -139,6 +142,16 @@ pub enum Command {
         /// The talkback microphone in the IEM flow, heard there while talkback is on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_iem: Option<bool>,
+        /// The IEM mixes it reaches, by id (empty: every mix).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iem_mixes: Option<Vec<String>>,
+        /// Its level on the phones it reaches, dB (−40 to +10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iem_db: Option<f32>,
+        /// The rest of a reached phone's mix turned down this much while it is heard, dB
+        /// (−40 to 0; 0: not).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iem_dim_db: Option<f32>,
     },
     /// Changes a user button (only the keys given change).
     Button {
@@ -160,6 +173,21 @@ pub enum Command {
     ClearSolo {},
     /// Resets the loudness meters.
     LoudnessReset {},
+    /// Clears feedback detection's notches (§M.31) on one bus strip, or on every bus when none is named; the rings reported there end, and are found again if they still ring.
+    FeedbackClear {
+        /// The main bus, an aux bus from 1, "stream" or "headphones".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bus: Option<BusRef>,
+        /// A group bus, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<usize>,
+        /// A matrix mix, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matrix: Option<usize>,
+        /// An FX bus, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fx: Option<usize>,
+    },
     /// Starts a multitrack recording.
     RecordStart {
         /// The channels recorded, from 1; absent: all.
@@ -239,6 +267,9 @@ pub enum Command {
         /// Meter messages a second to phones that asked for them (§M.26): 0 (off), 1, 2, 4, 5, 10 or 20.
         #[serde(skip_serializing_if = "Option::is_none")]
         iem_meter_hz: Option<u32>,
+        /// Feedback detection's thresholds and notches (§M.31; only the keys given change); kept with the desk, not in snapshots. Each bus's `feedback` (off, detect, notch) is a bus setting.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feedback: Option<FeedbackPatch>,
     },
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {
@@ -318,7 +349,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes the main bus, an aux bus, the stream bus or the headphones by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
+    /// Changes the main bus, an aux bus, the stream bus or the headphones by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness, feedback).
     Bus {
         /// The bus: "main", an aux bus from 1, "stream" or "headphones".
         bus: BusRef,

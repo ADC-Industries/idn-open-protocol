@@ -172,6 +172,10 @@ struct Ctl {
     next_id: u64,
     next_seq: u64,
     no_mix_said: bool,
+    /// The mixes it may play, from the last state: its token's, or the whole desk's.
+    offered: Vec<Value>,
+    /// Whether they are a token's own (its first played when none is named).
+    token_mixes: bool,
 }
 
 /// The desk's last `iem_meters` message (idn-iem.md §I.7.1).
@@ -367,7 +371,9 @@ const PUSH_THREAD: &str = "idn-iem-push";
 /// The time to `end`; no end (a wait too long to add to now, e.g. `Duration::MAX`) is
 /// waiting for good, not a panic.
 fn time_left(end: Option<Instant>) -> Duration {
-    end.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now()))
+    end.map_or(Duration::MAX, |end| {
+        end.saturating_duration_since(Instant::now())
+    })
 }
 
 /// [`Receiver::set_event_callback`]'s work: `f` from now on, the callback it replaced no
@@ -468,6 +474,8 @@ impl Receiver {
                 next_id: 1,
                 next_seq: 1,
                 no_mix_said: false,
+                offered: Vec::new(),
+                token_mixes: false,
             }),
             desc: Mutex::new(desc),
             compiled: Mutex::default(),
@@ -572,6 +580,48 @@ impl Receiver {
     /// The mix as played now (`None` until the desk's state came).
     pub fn mix(&self) -> Option<Mix> {
         self.core.ctl.lock_ok().mix.clone()
+    }
+
+    /// The mixes it may play, `(id, name)`, as the desk said last: its `iem:` token's, in
+    /// the token's order, or for a whole desk's token every mix (empty until the desk's
+    /// state came).
+    pub fn mixes(&self) -> Vec<(String, String)> {
+        let c = self.core.ctl.lock_ok();
+        c.offered
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                Some((id.to_owned(), m["name"].as_str().unwrap_or(id).to_owned()))
+            })
+            .collect()
+    }
+
+    /// Plays mix `id` from now on, one of [`mixes`](Self::mixes), without reconnecting:
+    /// the flow and the session stay, a `MixChanged` event follows, and the desk is told
+    /// (idn-iem.md §I.8.4). Changes to the old mix not sent yet are dropped. Not one of
+    /// them: `NoMix`, and the mix played stays.
+    pub fn set_mix(&self, id: &str) -> Result<(), Error> {
+        let core = &self.core;
+        if core.stop.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let mut c = core.ctl.lock_ok();
+        if !c.offered.iter().any(|m| m["id"] == id) {
+            return Err(Error::NoMix(format!(
+                "{id:?} is not a mix this phone may play"
+            )));
+        }
+        if c.mix_id.as_deref() == Some(id) && c.mix.is_some() {
+            return Ok(());
+        }
+        c.mix_id = Some(id.to_owned());
+        c.pending.clear();
+        c.mix = None;
+        c.desk_mix = None;
+        c.no_mix_said = false;
+        core.follow(c, None);
+        core.event(Event::MixChanged);
+        Ok(())
     }
 
     /// The flow's channels, in order.
@@ -1047,6 +1097,8 @@ mod tests {
             next_id: 1,
             next_seq: 1,
             no_mix_said: false,
+            offered: Vec::new(),
+            token_mixes: false,
         };
         for k in ["master_db", "c1.level_db", "c5.pan"] {
             c.pending.insert(
@@ -1130,6 +1182,8 @@ mod tests {
                 next_id: 1,
                 next_seq: 1,
                 no_mix_said: false,
+                offered: Vec::new(),
+                token_mixes: false,
             }),
             desc: Mutex::new(Description {
                 desk: "test".into(),
@@ -1181,7 +1235,10 @@ mod tests {
         let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx = bare(&desk);
         rx.core.event(Event::MixChanged);
-        assert!(matches!(rx.next_event(Duration::MAX), Some(Event::MixChanged)));
+        assert!(matches!(
+            rx.next_event(Duration::MAX),
+            Some(Event::MixChanged)
+        ));
         assert_eq!(time_left(None), Duration::MAX);
         rx.core.stop.store(true, Ordering::SeqCst);
         assert!(rx.next_event(Duration::MAX).is_none(), "stopped: none");

@@ -1,0 +1,642 @@
+//! Cloud backup that tells people (idn-site-manager.md §SM.8.2): each copy (a job of a
+//! machine, `FOLDER/JOB/MACHINE` in the remote) looked at as its machine last said it
+//! did (this Site Manager's own copy, each machine's answer), every few seconds:
+//!
+//! - **`cloud_backup_failed`** (`error`) once when a copy fails after its last finished
+//!   run (rclone's reason; the backup program not starting is a failure of each of that
+//!   machine's copies), the same event with `level` `ok` and `over` when it next finishes.
+//!   Retries failing again within one spell are not said again.
+//! - **`cloud_backup_overdue`** (`warning`) once when a copy hasn't finished for the
+//!   settings' `overdue_days` ([`OVERDUE_DAYS`] by default; 0: not looked at), counted
+//!   from its last finished run, or from when it was first seen when it never finished;
+//!   the same with `ok` and `over` when it next finishes.
+//!
+//! What each copy last did is kept in [`WATCH_FILE`] (the machines start their copies
+//! afresh after a restart, knowing nothing of before): a restart neither forgets a
+//! copy's last finished run nor says again what was said. A copy that is no longer made
+//! (its machine left the site or says it doesn't copy it, the backup turned off) is let
+//! go of, what was said of it ended (`over`, `gone`); so is one not heard of for
+//! [`FORGET_AFTER`]. A machine not heard from since this start (offline) keeps its
+//! copies as they were: they go overdue as any other.
+
+use super::*;
+use std::collections::BTreeSet;
+
+/// What each copy last did, in the Site Manager's folder.
+pub(super) const WATCH_FILE: &str = "cloud-backup-copies.json";
+/// Days a copy may go without finishing before it is said overdue, by default.
+pub(super) const OVERDUE_DAYS: u32 = 2;
+/// The most `overdue_days` takes.
+pub(super) const OVERDUE_DAYS_MOST: u32 = 365;
+/// A copy not heard of for this long is let go of (s).
+const FORGET_AFTER: u64 = 90 * 86_400;
+/// When a copy was last heard of is kept to this (s): the file isn't written at each
+/// look.
+const SEEN_STEP: u64 = 3600;
+const DAY: u64 = 86_400;
+
+/// One copy as last heard of, and what was said of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub job: String,
+    /// The machine's name, and its fingerprint (the site's for this Site Manager).
+    pub machine: String,
+    pub fingerprint: String,
+    /// Its last finished run (Unix seconds; 0 none seen).
+    pub last_ok: u64,
+    /// When it was first seen, and last heard of (to [`SEEN_STEP`]).
+    pub since: u64,
+    pub seen: u64,
+    /// Its last failure (Unix seconds; 0 none seen) and why.
+    pub failed_at: u64,
+    pub error: String,
+    /// Its failure was said and its end not yet.
+    pub failing: bool,
+    /// When it was said overdue (0: it isn't).
+    pub overdue_at: u64,
+}
+
+impl Seen {
+    fn to_json(&self) -> Value {
+        json!({"job": self.job, "machine": self.machine, "fingerprint": self.fingerprint,
+            "last_ok": self.last_ok, "since": self.since, "seen": self.seen,
+            "failed_at": self.failed_at, "error": self.error, "failing": self.failing,
+            "overdue_at": self.overdue_at})
+    }
+
+    fn from_json(v: &Value) -> Seen {
+        let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        Seen {
+            job: s("job"),
+            machine: s("machine"),
+            fingerprint: s("fingerprint"),
+            last_ok: n("last_ok"),
+            since: n("since"),
+            seen: n("seen"),
+            failed_at: n("failed_at"),
+            error: s("error"),
+            failing: v["failing"] == true,
+            overdue_at: n("overdue_at"),
+        }
+    }
+
+    /// The fields every event of it carries.
+    fn fields(&self, folder: &str) -> Value {
+        json!({"machine": self.machine, "fingerprint": self.fingerprint, "job": self.job,
+            "folder": folder, "last_ok": self.last_ok})
+    }
+
+    /// `{job} on {machine}`, as said.
+    fn said_as(&self) -> String {
+        format!("{} on {}", self.job, self.machine)
+    }
+}
+
+/// The copies, by their folder in the remote (`FOLDER/JOB/MACHINE`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Record {
+    pub copies: BTreeMap<String, Seen>,
+}
+
+impl Record {
+    fn to_json(&self) -> Value {
+        json!({ "copies": self
+            .copies
+            .iter()
+            .map(|(f, s)| (f.clone(), s.to_json()))
+            .collect::<serde_json::Map<_, _>>() })
+    }
+
+    fn from_json(v: &Value) -> Record {
+        Record {
+            copies: v["copies"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(f, s)| (f.clone(), Seen::from_json(s)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// For the status: `[{folder, job, machine, fingerprint, last_ok, failed_at,
+    /// last_error, failing, overdue, since}]`.
+    pub(super) fn copies_json(&self) -> Value {
+        json!(
+            self.copies
+                .iter()
+                .map(
+                    |(f, s)| json!({"folder": f, "job": s.job, "machine": s.machine,
+                    "fingerprint": s.fingerprint, "last_ok": s.last_ok,
+                    "failed_at": s.failed_at, "last_error": s.error, "failing": s.failing,
+                    "overdue": s.overdue_at > 0, "since": s.since})
+                )
+                .collect::<Vec<_>>()
+        )
+    }
+}
+
+/// The record kept in `dir` (none: empty).
+pub(super) fn load_record(dir: &Path) -> Record {
+    let v: Option<Value> =
+        idn_common::fsutil::load_json(&dir.join(WATCH_FILE)).unwrap_or_else(|e| {
+            idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+            None
+        });
+    v.map(|v| Record::from_json(&v)).unwrap_or_default()
+}
+
+fn store_record(dir: &Path, v: &Value) {
+    let r = serde_json::to_vec_pretty(v)
+        .map_err(io::Error::other)
+        .and_then(|b| idn_common::fsutil::write_private(&dir.join(WATCH_FILE), &b));
+    match r {
+        Ok(()) => crate::files::changed(dir),
+        Err(e) => idn_open_protocol::log::log(&format!("cloud backup: {WATCH_FILE}: {e}")),
+    }
+}
+
+/// A copy as its machine says it does now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Observed {
+    pub folder: String,
+    pub job: String,
+    pub machine: String,
+    pub fingerprint: String,
+    pub last_ok: u64,
+    /// Its last run's failure (0: none) and why.
+    pub failed_at: u64,
+    pub error: String,
+    /// When it is tried again (0: not waiting).
+    pub retry_at: u64,
+}
+
+/// The copies in a machine's backup status (`idn_cloud::Backup::status`; `machine` its
+/// name, `fingerprint` its), at `now`: the backup program not starting is a failure of
+/// each one that didn't fail otherwise.
+pub(super) fn observed(
+    status: &Value,
+    fingerprint: &str,
+    machine: &str,
+    now: u64,
+) -> Vec<Observed> {
+    let program = status["program"].as_str().unwrap_or("");
+    status["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|j| {
+            let folder = j["folder"].as_str().filter(|f| !f.is_empty())?;
+            let mut failed_at = j["failed_at"].as_u64().unwrap_or(0);
+            let mut error = if failed_at > 0 {
+                j["last_error"].as_str().unwrap_or("").to_owned()
+            } else {
+                String::new()
+            };
+            if failed_at == 0 && !program.is_empty() {
+                failed_at = now;
+                error = format!("the backup program: {program}");
+            }
+            Some(Observed {
+                folder: folder.to_owned(),
+                job: j["name"].as_str().unwrap_or("").to_owned(),
+                machine: machine.to_owned(),
+                fingerprint: fingerprint.to_owned(),
+                last_ok: j["last_ok"].as_u64().unwrap_or(0),
+                failed_at,
+                error,
+                retry_at: j["retry_at"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// An event to say.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Said {
+    pub name: &'static str,
+    pub level: &'static str,
+    pub text: String,
+    pub fields: Value,
+}
+
+const FAILED: &str = "cloud_backup_failed";
+const OVERDUE: &str = "cloud_backup_overdue";
+
+/// What was said of copy `s` (at `folder`) ended, it being let go of (`why`).
+fn let_go(s: &Seen, folder: &str, why: &str, said: &mut Vec<Said>) {
+    for (name, open) in [(FAILED, s.failing), (OVERDUE, s.overdue_at > 0)] {
+        if open {
+            let mut f = s.fields(folder);
+            f["over"] = json!(true);
+            f["gone"] = json!(true);
+            said.push(Said {
+                name,
+                level: "ok",
+                text: format!("cloud backup of {}: {why}", s.said_as()),
+                fields: f,
+            });
+        }
+    }
+}
+
+/// One look: `rec` brought up to what the machines say now and what is said of it.
+/// `known`: each machine whose copies are known now (its fingerprint, and every copy it
+/// makes: none when it makes none); `members`: the fingerprints of the site's machines
+/// (this Site Manager's too); `on`: the backup is on; `days`: the settings'
+/// `overdue_days`.
+pub(super) fn step(
+    rec: &mut Record,
+    known: &[(String, Vec<Observed>)],
+    members: &BTreeSet<String>,
+    on: bool,
+    now: u64,
+    days: u32,
+) -> Vec<Said> {
+    let mut said = Vec::new();
+    if !on {
+        for (f, s) in std::mem::take(&mut rec.copies) {
+            let_go(&s, &f, "the backup is off", &mut said);
+        }
+        return said;
+    }
+    // Copies no longer made: their machine gone from the site, or saying it doesn't
+    // make them; or not heard of for long.
+    let gone: Vec<(String, &'static str)> = rec
+        .copies
+        .iter()
+        .filter_map(|(f, s)| {
+            if !members.contains(&s.fingerprint) {
+                return Some((f.clone(), "its machine left the site"));
+            }
+            let says = known.iter().find(|(fp, _)| *fp == s.fingerprint);
+            let made_now = says.is_some_and(|(_, l)| l.iter().any(|o| o.folder == *f));
+            if says.is_some() && !made_now {
+                return Some((f.clone(), "no longer copied"));
+            }
+            (!made_now && now.saturating_sub(s.seen) >= FORGET_AFTER)
+                .then(|| (f.clone(), "not heard of for long"))
+        })
+        .collect();
+    for (f, why) in gone {
+        if let Some(s) = rec.copies.remove(&f) {
+            let_go(&s, &f, why, &mut said);
+        }
+    }
+    for o in known.iter().flat_map(|(_, l)| l) {
+        let s = rec.copies.entry(o.folder.clone()).or_insert_with(|| Seen {
+            since: now,
+            seen: now,
+            ..Default::default()
+        });
+        s.job.clone_from(&o.job);
+        s.machine.clone_from(&o.machine);
+        s.fingerprint.clone_from(&o.fingerprint);
+        if now.saturating_sub(s.seen) >= SEEN_STEP {
+            s.seen = now;
+        }
+        // (The most recent of what was kept and what it says: a machine restarted
+        // knows nothing of its runs before.)
+        s.last_ok = s.last_ok.max(o.last_ok);
+        // A failure said ends at the next finished run.
+        if s.failing && s.last_ok > s.failed_at {
+            s.failing = false;
+            let mut f = s.fields(&o.folder);
+            f["over"] = json!(true);
+            said.push(Said {
+                name: FAILED,
+                level: "ok",
+                text: format!("cloud backup of {} finished again", s.said_as()),
+                fields: f,
+            });
+        }
+        // One starts at a failure after the last finished run: said once (its retries
+        // failing again aren't).
+        if !o.error.is_empty() && o.failed_at > s.last_ok {
+            if !s.failing {
+                s.failing = true;
+                s.failed_at = o.failed_at;
+                s.error.clone_from(&o.error);
+                let mut f = s.fields(&o.folder);
+                f["error"] = json!(o.error);
+                f["failed_at"] = json!(o.failed_at);
+                f["retry_at"] = json!(o.retry_at);
+                said.push(Said {
+                    name: FAILED,
+                    level: "error",
+                    text: format!("cloud backup of {} failed: {}", s.said_as(), o.error),
+                    fields: f,
+                });
+            } else if s.error != o.error {
+                s.error.clone_from(&o.error);
+            }
+        }
+    }
+    // Overdue: every copy kept, heard from now or not (a machine offline goes overdue).
+    for (folder, s) in &mut rec.copies {
+        let late = days > 0 && {
+            let from = if s.last_ok > 0 { s.last_ok } else { s.since };
+            now.saturating_sub(from) >= u64::from(days) * DAY
+        };
+        if late && s.overdue_at == 0 {
+            s.overdue_at = now;
+            let mut f = s.fields(folder);
+            f["days"] = json!(days);
+            f["since"] = json!(s.since);
+            let text = if s.last_ok > 0 {
+                format!(
+                    "cloud backup of {}: none finished for {} days",
+                    s.said_as(),
+                    now.saturating_sub(s.last_ok) / DAY
+                )
+            } else {
+                format!(
+                    "cloud backup of {}: none finished in the {} days since it began",
+                    s.said_as(),
+                    now.saturating_sub(s.since) / DAY
+                )
+            };
+            said.push(Said {
+                name: OVERDUE,
+                level: "warning",
+                text,
+                fields: f,
+            });
+        } else if !late && s.overdue_at > 0 {
+            let text = if days == 0 {
+                format!("cloud backup of {}: no longer looked at", s.said_as())
+            } else if s.last_ok >= s.overdue_at {
+                format!("cloud backup of {} finished", s.said_as())
+            } else {
+                format!("cloud backup of {}: no longer overdue", s.said_as())
+            };
+            s.overdue_at = 0;
+            let mut f = s.fields(folder);
+            f["over"] = json!(true);
+            said.push(Said {
+                name: OVERDUE,
+                level: "ok",
+                text,
+                fields: f,
+            });
+        }
+    }
+    said
+}
+
+impl State {
+    /// Every few seconds ([`State::cloud_poll`]): what the copies say now, here and on
+    /// each machine, looked at ([`step`]); what changed is kept and said as events.
+    pub(super) fn cloud_watch(&self) {
+        let s = load(&self.dir);
+        let now = idn_common::epoch::secs();
+        let own = self.authority.ca_fingerprint();
+        let devices: Vec<(String, String)> = self
+            .authority
+            .devices()
+            .into_iter()
+            .filter(|d| !d.revoked)
+            .map(|d| (d.fingerprint, d.name))
+            .collect();
+        let mut members: BTreeSet<String> = devices.iter().map(|(fp, _)| fp.clone()).collect();
+        members.insert(own.clone());
+        let host = idn_open_protocol::discovery::hostname();
+        let (said, changed) = {
+            let mut c = self.cloud.lock_ok();
+            if c.stopped {
+                return;
+            }
+            let mut known: Vec<(String, Vec<Observed>)> = Vec::new();
+            // (The copy here is known once it followed the settings: none before that is
+            // not "none made".)
+            if c.ticked > 0 {
+                let here = c.backup.as_ref().map(|(_, b)| b.status());
+                known.push((
+                    own.clone(),
+                    here.map(|h| observed(&h, &own, &host, now))
+                        .unwrap_or_default(),
+                ));
+            }
+            for (fp, m) in &c.machines {
+                // (Only an answer saying how its copy does: not one that failed.)
+                let Some(b) = m
+                    .answer
+                    .get("backup")
+                    .filter(|_| m.answer["error"].is_null())
+                else {
+                    continue;
+                };
+                let name = devices
+                    .iter()
+                    .find(|(f, _)| f == fp)
+                    .map(|(_, n)| n.clone())
+                    .or_else(|| b["machine"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| fp.clone());
+                known.push((fp.clone(), observed(b, fp, &name, now)));
+            }
+            let rec = c.record.get_or_insert_with(|| load_record(&self.dir));
+            let before = rec.clone();
+            let said = step(rec, &known, &members, s.on, now, s.overdue_days);
+            let changed = (*rec != before).then(|| rec.to_json());
+            (said, changed)
+        };
+        if let Some(v) = changed {
+            store_record(&self.dir, &v);
+        }
+        for x in said {
+            self.watch.events.emit(x.name, x.level, &x.text, x.fields);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FP: &str = "3fa9c1aa";
+    const FOLDER: &str = "IDN/library/Stage PC (3fa9c1)";
+
+    fn members() -> BTreeSet<String> {
+        [FP.to_owned()].into()
+    }
+
+    /// A machine's status with its library job, as `idn_cloud::Backup::status` gives it.
+    fn status(last_ok: u64, failed_at: u64, error: &str, program: &str) -> Value {
+        json!({"program": program, "machine": "Stage PC (3fa9c1)", "jobs": [
+            {"name": "library", "folder": FOLDER, "running": false, "last_ok": last_ok,
+                "last_error": error, "failed_at": failed_at, "bytes": 0, "files": 0,
+                "retry_at": 0, "warning": ""}]})
+    }
+
+    fn look(rec: &mut Record, st: &Value, now: u64, days: u32) -> Vec<Said> {
+        let known = vec![(FP.to_owned(), observed(st, FP, "Stage PC", now))];
+        step(rec, &known, &members(), true, now, days)
+    }
+
+    fn names(said: &[Said]) -> Vec<(&str, &str)> {
+        said.iter().map(|s| (s.name, s.level)).collect()
+    }
+
+    #[test]
+    fn a_failure_said_once_and_its_end_when_it_finishes() {
+        let mut rec = Record::default();
+        let t = 1_000_000;
+        assert!(look(&mut rec, &status(t - 100, 0, "", ""), t, 2).is_empty());
+        // It fails: said, with the reason.
+        let said = look(
+            &mut rec,
+            &status(t - 100, t + 10, "the remote: 403 Forbidden", ""),
+            t + 20,
+            2,
+        );
+        assert_eq!(names(&said), [(FAILED, "error")]);
+        assert_eq!(said[0].fields["error"], "the remote: 403 Forbidden");
+        assert_eq!(said[0].fields["folder"], FOLDER);
+        assert_eq!(said[0].fields["machine"], "Stage PC");
+        assert!(said[0].text.contains("403 Forbidden"), "{}", said[0].text);
+        // Its retries failing again: not said again.
+        assert!(
+            look(
+                &mut rec,
+                &status(t - 100, t + 80, "the remote: 403 Forbidden", ""),
+                t + 90,
+                2
+            )
+            .is_empty()
+        );
+        assert!(
+            look(
+                &mut rec,
+                &status(t - 100, t + 200, "timed out", ""),
+                t + 210,
+                2
+            )
+            .is_empty()
+        );
+        assert_eq!(rec.copies[FOLDER].error, "timed out");
+        // It finishes: the end said, once.
+        let said = look(&mut rec, &status(t + 300, 0, "", ""), t + 310, 2);
+        assert_eq!(names(&said), [(FAILED, "ok")]);
+        assert_eq!(said[0].fields["over"], true);
+        assert!(look(&mut rec, &status(t + 300, 0, "", ""), t + 320, 2).is_empty());
+        // Its last failure kept for the status.
+        let all = rec.copies_json();
+        let c = &all[0];
+        assert_eq!(
+            (c["failing"].clone(), c["failed_at"].clone()),
+            (json!(false), json!(t + 10))
+        );
+    }
+
+    #[test]
+    fn the_backup_program_not_starting_is_a_failure() {
+        let mut rec = Record::default();
+        let t = 2_000_000;
+        let said = look(&mut rec, &status(0, 0, "", "rclone didn't start"), t, 2);
+        assert_eq!(names(&said), [(FAILED, "error")]);
+        assert!(
+            said[0].fields["error"]
+                .as_str()
+                .unwrap()
+                .contains("rclone didn't start")
+        );
+        // Still so at the next looks: said once, the record unchanged.
+        let before = rec.clone();
+        assert!(look(&mut rec, &status(0, 0, "", "rclone didn't start"), t + 5, 2).is_empty());
+        assert_eq!(rec, before);
+        let said = look(&mut rec, &status(t + 60, 0, "", ""), t + 70, 2);
+        assert_eq!(names(&said), [(FAILED, "ok")]);
+    }
+
+    #[test]
+    fn overdue_said_once_a_spell() {
+        let mut rec = Record::default();
+        let t = 10 * DAY;
+        assert!(look(&mut rec, &status(t - DAY, 0, "", ""), t, 2).is_empty());
+        // Two days after its last finished run: overdue, once.
+        let said = look(&mut rec, &status(t - DAY, 0, "", ""), t + DAY, 2);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+        assert_eq!(said[0].fields["days"], 2);
+        assert!(
+            said[0].text.contains("none finished for 2 days"),
+            "{}",
+            said[0].text
+        );
+        assert!(look(&mut rec, &status(t - DAY, 0, "", ""), t + DAY + 60, 2).is_empty());
+        // A restart: the record read back keeps it said, and the last run.
+        let mut back = Record::from_json(&rec.to_json());
+        assert_eq!(back, rec);
+        assert!(look(&mut back, &status(0, 0, "", ""), t + DAY + 120, 2).is_empty());
+        assert_eq!(back.copies[FOLDER].last_ok, t - DAY);
+        // It finishes: over.
+        let said = look(
+            &mut back,
+            &status(t + 2 * DAY, 0, "", ""),
+            t + 2 * DAY + 5,
+            2,
+        );
+        assert_eq!(names(&said), [(OVERDUE, "ok")]);
+        assert!(said[0].text.ends_with("finished"), "{}", said[0].text);
+        // 0: not looked at.
+        let mut rec = Record::default();
+        look(&mut rec, &status(1, 0, "", ""), 1, 0);
+        assert!(look(&mut rec, &status(1, 0, "", ""), 100 * DAY, 0).is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_never_finished_goes_overdue_from_its_start() {
+        let mut rec = Record::default();
+        let t = 5 * DAY;
+        assert!(look(&mut rec, &status(0, 0, "", ""), t, 3).is_empty());
+        assert!(look(&mut rec, &status(0, 0, "", ""), t + 2 * DAY, 3).is_empty());
+        let said = look(&mut rec, &status(0, 0, "", ""), t + 3 * DAY, 3);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+        assert!(said[0].text.contains("since it began"), "{}", said[0].text);
+    }
+
+    #[test]
+    fn a_machine_offline_keeps_its_copies_and_one_gone_is_let_go_of() {
+        let mut rec = Record::default();
+        let t = 20 * DAY;
+        look(&mut rec, &status(t, t + 1, "unreachable", ""), t + 2, 2);
+        assert!(rec.copies[FOLDER].failing);
+        // Not heard from (offline since a restart): kept, and goes overdue.
+        let said = step(&mut rec, &[], &members(), true, t + 2 * DAY, 2);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+        // It says it no longer makes that copy: what was said ends, `gone`.
+        let said = step(
+            &mut rec,
+            &[(FP.to_owned(), vec![])],
+            &members(),
+            true,
+            t + 2 * DAY + 5,
+            2,
+        );
+        assert_eq!(names(&said), [(FAILED, "ok"), (OVERDUE, "ok")]);
+        assert!(said.iter().all(|s| s.fields["gone"] == true));
+        assert!(rec.copies.is_empty());
+        // A machine that left the site; the backup turned off.
+        let t = t + 3 * DAY;
+        assert!(look(&mut rec, &status(t, 0, "", ""), t, 2).is_empty());
+        assert_eq!(rec.copies.len(), 1);
+        assert!(step(&mut rec, &[], &BTreeSet::new(), true, t, 2).is_empty());
+        assert!(rec.copies.is_empty());
+        look(&mut rec, &status(t, t + 1, "unreachable", ""), t + 2, 2);
+        let said = step(&mut rec, &[], &members(), false, t + 3, 2);
+        assert_eq!(names(&said), [(FAILED, "ok")]);
+        assert!(
+            said[0].text.contains("the backup is off"),
+            "{}",
+            said[0].text
+        );
+        assert!(rec.copies.is_empty());
+        // One not heard of for long: let go of; one heard of now never is.
+        look(&mut rec, &status(t, 0, "", ""), t, 0);
+        assert!(look(&mut rec, &status(t, 0, "", ""), t + FORGET_AFTER, 0).is_empty());
+        assert_eq!(rec.copies.len(), 1);
+        step(&mut rec, &[], &members(), true, t + 2 * FORGET_AFTER, 0);
+        assert!(rec.copies.is_empty());
+    }
+}

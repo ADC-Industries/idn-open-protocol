@@ -432,8 +432,7 @@ impl SiteManager {
     /// (a provider gone) is logged and off.
     pub(super) fn remote_at_start(&self) -> (Option<ddns::Settings>, Option<tunnel::Settings>) {
         let cfg = &self.0.cfg;
-        if self.saved_settings().remote.is_none() && (cfg.ddns.is_some() || cfg.tunnel.is_some())
-        {
+        if self.saved_settings().remote.is_none() && (cfg.ddns.is_some() || cfg.tunnel.is_some()) {
             self.import_remote_once();
         }
         let s = self.saved_settings();

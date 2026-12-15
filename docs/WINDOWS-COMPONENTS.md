@@ -42,7 +42,6 @@ idn-windows-x64-VER-TAG/
     drivers\display\        VirtualDrivers' Virtual Display Driver, as released (MIT, signed)
     drivers\audio\          VirtualDrivers' Virtual Audio Driver, as released (MIT, signed)
   ffmpeg/                   FFmpeg 8.1 (BtbN's LGPL build): copy into bin\ (section 10)
-  obs/                      the OBS Studio plugin, laid out as OBS's folder (section 9)
   audio-plugins/            IDN.clap and IDN.vst3, laid out as Common Files (section 9)
   docs/                     this guide, LINUX-COMPONENTS.md, the programs' read-mes
   LICENSE-MIT  LICENSE-APACHE  NOTICE  BUILD.txt
@@ -53,7 +52,7 @@ for `idn-session.exe`, `idn-aoip.exe` and `drivers\` beside itself, and the prog
 the FFmpeg DLLs and `dxcompiler.dll` from beside themselves.
 
 The licences: IDN is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`; third-party code
-built in is listed in `NOTICE`), except the OBS plugin, which is GPL-2.0-or-later. FFmpeg
+built in is listed in `NOTICE`). FFmpeg
 is LGPL (its `LICENSE.txt` in `ffmpeg\`, to be installed beside the DLLs as
 `FFmpeg-LICENSE.txt`). DXC is LLVM/NCSA. Each driver folder carries its `LICENSE.txt`.
 Ship these with the files.
@@ -228,7 +227,8 @@ netsh advfirewall firewall add rule name="IDN: idn-node (audio network)" dir=in 
 ```
 
 The second is the site clock's PTP (UDP 319 and 320), so the clock can follow the audio
-network's leader. With the OBS plugin installed, OBS receives and sends through it:
+network's leader. With an OBS plugin built on IDN installed (section 9), OBS receives and
+sends through it:
 
 ```bat
 netsh advfirewall firewall add rule name="IDN: OBS Studio" dir=in action=allow profile=private,domain program="<OBS>\bin\64bit\obs64.exe" enable=yes
@@ -255,18 +255,14 @@ virtual camera, which `idn-display` creates.
 
 ## 9. Plugins other programs load
 
-**OBS Studio** (GPL-2.0-or-later): `obs\` mirrors OBS's own folder. Copy
-
-- `obs\obs-plugins\64bit\idn_obs.dll` to `<OBS>\obs-plugins\64bit\`;
-- `obs\data\obs-plugins\idn_obs\bin\idn_obs_ffmpeg7.dll` and `idn_obs_ffmpeg8.dll` to
-  `<OBS>\data\obs-plugins\idn_obs\bin\`.
-
-`idn_obs.dll` is a loader: it loads the build that fits the FFmpeg the running OBS ships
-(OBS 32: FFmpeg 7, OBS 33: FFmpeg 8) from the data folder, where OBS doesn't load DLLs as
-modules, so an OBS update keeps it working. `<OBS>` is the folder OBS's installer records
-(`HKLM\SOFTWARE\OBS Studio`, default value), else `%ProgramFiles%\obs-studio`; it is
-there when `bin\64bit\obs64.exe` is. OBS must be closed while its plugin folder changes.
-The plugin uses OBS's own FFmpeg, not ours.
+**OBS Studio**: no OBS plugin is in the release. An application that offers one builds it
+on `media/idn-obs` (an IDN Source and an IDN Output for OBS, with `media/idn-obs-loader`,
+which loads the build that fits the running OBS's FFmpeg) and ships it under its own name
+and licence: a plugin linking OBS is GPL-2.0-or-later. Its read-me says how to build it.
+OBS plugins go in `<OBS>\obs-plugins\64bit\` (and their own files in
+`<OBS>\data\obs-plugins\NAME\`); `<OBS>` is the folder OBS's installer records
+(`HKLM\SOFTWARE\OBS Studio`, default value), else `%ProgramFiles%\obs-studio`. OBS must
+be closed while its plugin folder changes.
 
 **Audio editors** (IDN Send and IDN Return, CLAP and VST3; one library): `audio-plugins\`
 mirrors `%CommonProgramFiles%` (`C:\Program Files\Common Files`):
@@ -403,8 +399,8 @@ As administrator, in this order (each step tolerates "not there"):
 5. `idn-node group-remove`.
 6. Delete the firewall rules (section 7).
 7. `regsvr32 /s /u` both DLLs (section 8).
-8. Remove the plugins (section 9; files in use, by a running OBS or audio editor, at the
-   next restart).
+8. Remove the plugins (section 9; files in use, by a running audio editor, at the next
+   restart).
 9. Delete `bin\` and the `HKLM\…\Run` value an older setup may have left for the helper.
 
 **Kept unless the user asks:** `%ProgramData%\IDN Node` (the machine's identity and site
@@ -446,7 +442,7 @@ Node checks the release against your key and runs your install command to apply 
    {"keys": [{"product": "your-product", "key": "HEX"}]}` on a Site Manager reached over
    the link.
 4. Your installer runs unattended over an existing install, keeping the choices made at
-   the first install (the OBS plugin only where it was installed, and so on). The Node
+   the first install (the audio plugins only where they were installed, and so on). The Node
    (LocalSystem) starts the command detached, so your installer may stop and replace the
    `idn-node` service; at its end, before it starts the service again, it registers again
    with the new `--installed-version`, which tells the Node the install went in

@@ -260,8 +260,8 @@ who joined); talk into it, expect no sound back.
 | `left` | `channel`, `why`: `left`, `access changed`, `channel removed`, `your role changed`, `driver changed` | out of a channel |
 | `rejoined` | `channels` [id] | a fresh handset connection took over its earlier session's channels |
 | `members` | `channel`, `members` [name] | a channel's members changed (each tick, 250 ms) |
-| `talkers` | `channel`, `talkers` [{`sid`, `name`}] | who talks there |
-| `talking` | `on`, `n` (the talk start's number, as your `talk` gave it), `latency` and `frame_ms` (on: the talk's mode and frame length, its channel's, else the site's; encode in this length if you guessed otherwise), `why` (off): `released`, `replaced`, `time limit`, `too long`, `no sound`, `taken`, `left`, `access changed`, `your role changed`, `driver changed`, `link lost`, `a new recording` | your own talk started or ended |
+| `talkers` | `channel`, `talkers` [{`sid`, `name`, `key`}]: `key` who the talker is for good (a site user's name, a handset's `handset:<id>` or `driver:<id>`, as `presence` and `instant` give it), the same through a rename and apart from a namesake; null for a guest or a program | who talks there |
+| `talking` | `on`, `n` (the talk start's number, as your `talk` gave it), `latency` and `frame_ms` (on: the talk's mode and frame length, its channel's, else the site's; encode in this length if you guessed otherwise), `why` (off): `released`, `replaced`, `time limit`, `too long`, `no sound`, `taken`, `left`, `access changed`, `your role changed`, `driver changed`, `talk switched off`, `link lost`, `a new recording` | your own talk started or ended |
 | `busy` | `channel`, `by` | half duplex: someone has the floor (you weren't sent) |
 | `taken` | `channel`, `by` | dispatch took your floor (your talk ended) |
 | `instant` | `from` (their key: answer with `talk {user: from}`), `name`, `on` | someone talks to you directly |
@@ -283,7 +283,7 @@ assume `m.settings` is there (read `latency`/`frame_ms`/`link` when it isn't).
 | `sos_sent` | `id` | the handset's SOS reached the server |
 | `sos_ack` | `id`, `by`, `time_ms` | an SOS was acknowledged |
 | `error` | `what` (the command), `error` | a command refused |
-| `bye` | `why` (e.g. `this handset was revoked`, `this handset connected again`, `resumed on another connection`, `your account was removed`, `too far behind`, `QUIC is off on this site`, `not an enrolled handset`) | the server ends the session |
+| `bye` | `why` (e.g. `this handset was revoked`, `this handset expired`, `this handset connected again`, `resumed on another connection`, `your account was removed`, `too far behind`, `QUIC is off on this site`, `not an enrolled handset`) | the server ends the session |
 | `pong` | | answer to `ping` |
 | `link` | `link` {as `hello`'s `link`} | on the WebSocket: the site's `link` setting changed (§12 step 5) |
 
@@ -475,13 +475,15 @@ Administrators (a site user's session) or the API key:
 
 | Method, path | Body | Answer |
 |---|---|---|
-| `GET /api/handsets` | | [{`id`, `name`, `device`, `created_ms`, `enrolled_ms`, `last_seen_ms`, `revoked`, `enrolled`, `code_expires_ms`, `driver`, `connected`}] |
-| `POST /api/handsets` | `name`, `issue` (`code` default, `credential`), `url` | code: `handset`, `code`, `expires_ms`, `link`, `qr`; credential: `handset`, `credential`, `urls`, `cert_sha256` |
-| `PUT /api/handsets/{handset}` | `name` | the handset |
+| `GET /api/handsets` | | [{`id`, `name`, `device`, `created_ms`, `enrolled_ms`, `last_seen_ms`, `revoked`, `enrolled`, `code_expires_ms`, `driver`, `talk_off` (channel ids where its talk is off), `expires_ms` (Unix ms, or `null`: never), `at_expiry` (`revoke` or `delete`), `connected`}] |
+| `POST /api/handsets` | `name`, `issue` (`code` default, `credential`), `url`, `expires_ms` (optional, a time ahead), `at_expiry` (`revoke` default, `delete`) | code: `handset`, `code`, `expires_ms` (the code's), `link`, `qr`; credential: `handset`, `credential`, `urls`, `cert_sha256` |
+| `PUT /api/handsets/{handset}` | any of `name`, `expires_ms` (a time ahead sets it, `null` clears it, left out keeps it), `at_expiry` | the handset; 400 for an expiry in the past or an `at_expiry` that isn't `revoke` or `delete` (nothing changed) |
 | `DELETE /api/handsets/{handset}` | | `{}` (its sessions end) |
 | `POST /api/handsets/{handset}/code` | `url` (optional) | as `issue: code` |
 | `POST /api/handsets/{handset}/credential` | | as `issue: credential` |
-| `POST /api/handsets/{handset}/revoke` | | the handset (its sessions end) |
+| `POST /api/handsets/{handset}/revoke` | | the handset (its sessions end; its credential is kept, refused) |
+| `POST /api/handsets/{handset}/reinstate` | | the handset, a revoked one active again with the credential it had (no new enrolment); 400 where it isn't revoked, was never enrolled (give it a new code) or its expiry has passed (clear or move it first) |
+| `POST /api/handsets/{handset}/talk` | `channel` (id), `on` | the handset: its talk in that channel switched off (a talk there ends at once, `why` `talk switched off`; it stays in the channel listening, `may_talk` false in its `channels`) or on again; kept with the handset (`talk_off`) |
 | `POST /api/driver` | `handset`, `driver` or null | §5 |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
@@ -492,6 +494,11 @@ Administrators (a site user's session) or the API key:
 | `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels (with `store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps; `latency`: `standard`, `low` or `datagram` sets the channel's own mode, `null` unsets (the site's), left out keeps; an IEM `source` may be `SOURCE|ch=N`, N 1–63) |
 
 `{handset}` is its id or its name (URL-encoded). Every change is audited.
+
+A handset's expiry: once `expires_ms` has passed it is revoked (`at_expiry` `revoke`; it
+may be reinstated once its expiry is cleared or moved) or removed (`delete`), its
+sessions ending with `bye` `this handset expired`; its credential is refused from that
+moment. A new code or credential isn't given to a handset past its expiry.
 
 MQTT on the site's broker (`idn/site/voice/…`):
 

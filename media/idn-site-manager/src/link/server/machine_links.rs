@@ -5,9 +5,6 @@
 
 use super::*;
 
-/// How often the Site Manager measures a link's round trip.
-const RTT_EVERY: Duration = Duration::from_secs(10);
-
 impl SiteManager {
     /// A link, either transport: joining, or an enrolled machine.
     pub async fn link(&self, link: Link) {
@@ -248,6 +245,7 @@ impl SiteManager {
                 .filter(|v| !on_ws && ["direct", "punched"].contains(&v.as_str())),
             quic_error: said("quic_error").filter(|_| on_ws),
             rtt_ms: None,
+            bandwidth: Default::default(),
         };
         // A machine connected twice (a reconnect racing the old link): the newer wins.
         static LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -276,7 +274,8 @@ impl SiteManager {
         if on_ws {
             tokio::spawn(self.clone().offer_quic(link.clone()));
         }
-        tokio::spawn(self.clone().measure_rtt(fp.clone(), link.clone(), me_id));
+        // Its round trip, traffic and loss sampled while it lasts (idn-link.md §L.4.9).
+        tokio::spawn(self.clone().measure_link(fp.clone(), link.clone(), me_id));
         // On the WebSocket, a link that has said nothing for longer than the machine's
         // pings allow is dead (a machine cut off: TCP would hold it for many minutes).
         // QUIC finds that itself (its idle timeout, `IDN_LINK_IDLE_S`).
@@ -758,6 +757,30 @@ impl crate::machine_ops::LinkSide for LinkCommands {
         // (From a thread outside the runtime: the LAN API's, or a blocking task.)
         self.rt.block_on(sm.command(fp, kind, payload, timeout))
     }
+
+    fn link_test(
+        &self,
+        fp: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::site_api::ApiError> {
+        let sm = self.sm.upgrade().ok_or_else(|| {
+            crate::site_api::ApiError::Unavailable("the link isn't running".into())
+        })?;
+        sm.link_test(fp, body).map_err(Into::into)
+    }
+
+    fn link_need(
+        &self,
+        change: &serde_json::Value,
+    ) -> Result<serde_json::Value, crate::site_api::ApiError> {
+        let sm = self.sm.upgrade().ok_or_else(|| {
+            crate::site_api::ApiError::Unavailable("the link isn't running".into())
+        })?;
+        let change: super::LinkNeedChange = serde_json::from_value(change.clone())
+            .map_err(|e| crate::site_api::ApiError::BadRequest(e.to_string()))?;
+        let need = sm.set_link_need(&change)?;
+        Ok(serde_json::to_value(need).unwrap_or_default())
+    }
 }
 
 /// Settings for a Node with no trust connection go over the link
@@ -1054,39 +1077,6 @@ impl SiteManager {
             }
             let every = Duration::from_secs(self.link_timings().stun_every_s);
             let _ = tokio::time::timeout(every, self.0.stun_now.notified()).await;
-        }
-    }
-
-    /// The link's round trip, by a ping of the Site Manager's own every [`RTT_EVERY`]
-    /// (answered by the machine at once), kept in its `online` while this link is the
-    /// machine's (lab N32).
-    pub(super) async fn measure_rtt(self, fp: String, link: Link, id: u64) {
-        loop {
-            let t0 = std::time::Instant::now();
-            let r = tokio::time::timeout(Duration::from_secs(15), async {
-                let (mut s, mut r) = link.open().await?;
-                wire::write_item(&mut s, &Item::new(wire::OP_PING, "idn.ping", Vec::new())).await?;
-                tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
-                wire::read_answer(&mut r).await
-            })
-            .await;
-            let ms = t0.elapsed().as_secs_f64() * 1e3;
-            {
-                let mut on = self.0.online.lock_ok();
-                match on.get_mut(&fp) {
-                    Some((_, o, me)) if *me == id => {
-                        if let Ok(Ok(_)) = r {
-                            o.rtt_ms = Some((ms * 10.0).round() / 10.0);
-                        }
-                    }
-                    // Replaced or gone: done.
-                    _ => return,
-                }
-            }
-            tokio::select! {
-                _ = link.closed() => return,
-                _ = tokio::time::sleep(RTT_EVERY) => {}
-            }
         }
     }
 
@@ -1406,10 +1396,7 @@ fn peer_ip(l: &Link) -> Option<std::net::IpAddr> {
 /// addresses named, for the machine's status. The usual cause is harmless: a machine on
 /// the Site Manager's own network (or the same host) whose STUN server sees the site's
 /// way out to the internet, where its link comes by a local address.
-fn from_link_source(
-    seen: Option<std::net::IpAddr>,
-    asked: std::net::IpAddr,
-) -> Result<(), String> {
+fn from_link_source(seen: Option<std::net::IpAddr>, asked: std::net::IpAddr) -> Result<(), String> {
     let asked = asked.to_canonical();
     let Some(seen) = seen.map(|s| s.to_canonical()) else {
         return Err(format!(
@@ -1734,6 +1721,13 @@ impl SiteManager {
     }
 }
 
+/// Whether a values item's payload names a Node's value (`"node/…`), the only ones the
+/// Site Manager reads for itself (its carrier, its name).
+fn mentions_node_value(payload: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"node/";
+    payload.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1746,7 +1740,10 @@ mod tests {
     fn punching_goes_only_where_the_link_comes_from() {
         let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
         // The same address, either way mapped into IPv6.
-        assert_eq!(from_link_source(Some(ip("198.51.100.7")), ip("198.51.100.7")), Ok(()));
+        assert_eq!(
+            from_link_source(Some(ip("198.51.100.7")), ip("198.51.100.7")),
+            Ok(())
+        );
         assert_eq!(
             from_link_source(Some(ip("::ffff:198.51.100.7")), ip("198.51.100.7")),
             Ok(())
@@ -1755,17 +1752,33 @@ mod tests {
             from_link_source(Some(ip("198.51.100.7")), ip("::ffff:198.51.100.7")),
             Ok(())
         );
-        assert_eq!(from_link_source(Some(ip("2001:db8::7")), ip("2001:db8::7")), Ok(()));
+        assert_eq!(
+            from_link_source(Some(ip("2001:db8::7")), ip("2001:db8::7")),
+            Ok(())
+        );
         // Another address: refused, both named.
         let e = from_link_source(Some(ip("198.51.100.7")), ip("203.0.113.9")).unwrap_err();
-        assert!(e.contains("203.0.113.9") && e.contains("(198.51.100.7)"), "{e}");
+        assert!(
+            e.contains("203.0.113.9") && e.contains("(198.51.100.7)"),
+            "{e}"
+        );
         assert!(!e.contains("local network"), "{e}");
         // The link over the LAN, STUN seeing the way out: said as such.
         let e = from_link_source(Some(ip("::ffff:192.168.1.20")), ip("::ffff:203.0.113.9"))
             .unwrap_err();
-        assert!(e.contains("203.0.113.9 ") && e.contains("(192.168.1.20)"), "{e}");
+        assert!(
+            e.contains("203.0.113.9 ") && e.contains("(192.168.1.20)"),
+            "{e}"
+        );
         assert!(e.contains("local network"), "{e}");
-        for lan in ["10.1.2.3", "172.18.0.4", "127.0.0.1", "100.70.1.2", "fd00::4", "::1"] {
+        for lan in [
+            "10.1.2.3",
+            "172.18.0.4",
+            "127.0.0.1",
+            "100.70.1.2",
+            "fd00::4",
+            "::1",
+        ] {
             let e = from_link_source(Some(ip(lan)), ip("203.0.113.9")).unwrap_err();
             assert!(e.contains("local network"), "{lan}: {e}");
         }
@@ -1775,11 +1788,4 @@ mod tests {
         let e = from_link_source(None, ip("198.51.100.7")).unwrap_err();
         assert!(e.contains("isn't known"), "{e}");
     }
-}
-
-/// Whether a values item's payload names a Node's value (`"node/…`), the only ones the
-/// Site Manager reads for itself (its carrier, its name).
-fn mentions_node_value(payload: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b"\"node/";
-    payload.windows(NEEDLE.len()).any(|w| w == NEEDLE)
 }

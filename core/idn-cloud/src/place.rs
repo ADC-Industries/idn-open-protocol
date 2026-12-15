@@ -456,7 +456,7 @@ fn hash_name(k: &str) -> String {
 /// The hash to check copies with in a remote, from rclone's `operations/fsinfo` answer:
 /// the first of [`HASHES`] it has, unless its hashes are slow to make (a share's or a
 /// folder's: read whole each time; rclone's own check of each copy covers those).
-fn pick_hash(info: &Value) -> Option<String> {
+pub(crate) fn pick_hash(info: &Value) -> Option<String> {
     if info["Features"]["SlowHash"] == true {
         return None;
     }
@@ -474,7 +474,7 @@ fn pick_hash(info: &Value) -> Option<String> {
 
 /// A finished job's end, from rclone's `job/status` answer: its output, or its error (of
 /// kind [`io::ErrorKind::NotFound`] when what it was given isn't there).
-fn job_result(method: &str, s: &Value) -> io::Result<Value> {
+pub(crate) fn job_result(method: &str, s: &Value) -> io::Result<Value> {
     if s["success"] == true {
         return Ok(s["output"].clone());
     }

@@ -42,6 +42,9 @@ const SEEN_WAIT: Duration = Duration::from_secs(120);
 /// folder until 2026-12-09.
 const PINS: &str = "updates.json";
 
+/// An update way and the facts it gave.
+type WayFacts<'a> = (Arc<dyn UpdateWay>, &'a [(String, UpdateFacts)]);
+
 /// The pins' file a Site Manager from before kept in its folder `dir`, moved into the
 /// store ([`crate::site_state::move_file`]); whether it was. Its old rule kept: one that
 /// can't be read is an error, left in place.
@@ -660,7 +663,7 @@ impl Updates {
         crate::reach::presence_of(&trust, &seen)
             .into_iter()
             .filter_map(|r| {
-                let ways: Vec<(Arc<dyn UpdateWay>, &[(String, UpdateFacts)])> = r
+                let ways: Vec<WayFacts> = r
                     .ways_for(Purpose::Update)
                     .into_iter()
                     .filter_map(|w| match w {
@@ -730,7 +733,11 @@ impl Updates {
             // The site stopping: the rest said so at once, not each asked and waited for.
             if self.authority.closing() {
                 let n = out.len();
-                out.extend(to[n..].iter().map(|(fp, ..)| (fp.clone(), Err("the site is stopping".to_owned()))));
+                out.extend(
+                    to[n..]
+                        .iter()
+                        .map(|(fp, ..)| (fp.clone(), Err("the site is stopping".to_owned()))),
+                );
                 break;
             }
             out.extend(self.send_some(some, r, token, when, by));
@@ -1204,7 +1211,11 @@ impl Updates {
                      not sent"
                 ));
                 let refused = rest.iter().map(|fp| (fp.clone(), Err(why.clone())));
-                self.rest_sent(token, refused.collect(), Some("stopped: the release is gone"));
+                self.rest_sent(
+                    token,
+                    refused.collect(),
+                    Some("stopped: the release is gone"),
+                );
                 return;
             }
         };
@@ -1768,9 +1779,11 @@ mod tests {
         u.set_link(link.clone());
         let audit: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
         let a = audit.clone();
-        u.set_audit(Arc::new(move |_: &str, fp: &str, action: &str, d: Value| {
-            a.lock_ok().push((fp.to_owned(), action.to_owned(), d));
-        }));
+        u.set_audit(Arc::new(
+            move |_: &str, fp: &str, action: &str, d: Value| {
+                a.lock_ok().push((fp.to_owned(), action.to_owned(), d));
+            },
+        ));
         let o = u
             .offer("example-player", "2.0.0", "all", "now", "test")
             .unwrap();
@@ -1783,7 +1796,10 @@ mod tests {
         assert_eq!(*link.sent.lock_ok(), ["aa"]);
         let entries = audit.lock_ok().clone();
         let actions: Vec<&str> = entries.iter().map(|(_, a, _)| a.as_str()).collect();
-        assert_eq!(actions, ["update.offer", "update.delivery", "update.delivery"]);
+        assert_eq!(
+            actions,
+            ["update.offer", "update.delivery", "update.delivery"]
+        );
         let of = |fp: &str| {
             entries
                 .iter()
@@ -1802,7 +1818,10 @@ mod tests {
         lan.machines.lock_ok()[1].1.update = Some(("installing".into(), "2.0.0".into()));
         u.tick();
         let last = audit.lock_ok().last().unwrap().clone();
-        assert_eq!((last.0.as_str(), last.1.as_str()), ("bb", "update.delivery"));
+        assert_eq!(
+            (last.0.as_str(), last.1.as_str()),
+            ("bb", "update.delivery")
+        );
         assert_eq!(last.2["result"], "sent");
         assert_eq!(last.2["settled"], true);
         u.tick();
@@ -1991,7 +2010,11 @@ mod tests {
         );
         assert_eq!(token_left(start, start + day), None);
         assert_eq!(token_left(start, start + 30 * day), None, "a month on");
-        assert_eq!(token_left(start, start - day), Some(TOKEN_FOR), "a clock set back");
+        assert_eq!(
+            token_left(start, start - day),
+            Some(TOKEN_FOR),
+            "a clock set back"
+        );
     }
 
     /// A machine pinned while a staged rollout waits on its first machine isn't sent the
@@ -2072,7 +2095,11 @@ mod tests {
         u.tick();
         assert_eq!(u.job()["state"], "sent");
         // What a stop in the middle of the send would have left kept.
-        let kept = lan.kept.lock_ok().take().expect("the store read as cc was sent");
+        let kept = lan
+            .kept
+            .lock_ok()
+            .take()
+            .expect("the store read as cc was sent");
         let job: Job = serde_json::from_slice(&kept).unwrap();
         assert_eq!(job.rest, ["cc"], "cc still waiting while it is sent");
         assert_eq!(job.state, SENDING);
@@ -2084,7 +2111,11 @@ mod tests {
         again.set_lan(lan.clone());
         assert_eq!(again.job()["waiting"], json!(["cc"]));
         again.tick();
-        assert_eq!(*lan.sent.lock_ok(), ["cc"], "the rest sent after the restart");
+        assert_eq!(
+            *lan.sent.lock_ok(),
+            ["cc"],
+            "the rest sent after the restart"
+        );
         assert_eq!(again.job()["state"], "sent");
         assert_eq!(again.job()["waiting"], json!([]));
     }

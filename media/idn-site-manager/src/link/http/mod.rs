@@ -123,7 +123,10 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/site", get(site).put(site_put))
-        .route("/api/remote-access", get(remote_access).put(remote_access_put))
+        .route(
+            "/api/remote-access",
+            get(remote_access).put(remote_access_put),
+        )
         .route("/api/reach", get(reach))
         .route("/api/voice", get(voice_info))
         .route("/api/token", post(api::engine_token))
@@ -175,6 +178,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/machines/{fp}/logs", post(machine_logs))
         .route("/api/machines/{fp}/identify", post(machine_identify))
         .route("/api/machines/{fp}/restart", post(machine_restart))
+        .route("/api/machines/{fp}/link-test", post(machine_link_test))
         .route("/api/machines/{fp}/tags", axum::routing::put(machine_tags))
         .route("/api/machines/{fp}/chat", post(chat_send))
         // A machine's service over the link, as a WebSocket (idn-link.md §L.9.3).
@@ -185,8 +189,9 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         // A machine's display API, forwarded over its link (idn-link.md §L.9.5).
         .route(
             "/api/machines/{fp}/display/{*path}",
-            axum::routing::any(streams::machine_display)
-                .layer(axum::extract::DefaultBodyLimit::max(idn_link::http::MAX_BODY)),
+            axum::routing::any(streams::machine_display).layer(
+                axum::extract::DefaultBodyLimit::max(idn_link::http::MAX_BODY),
+            ),
         )
         // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and the screen viewer (a page
         // to embed, opened with the one-time ticket `screen_start` gives).
@@ -207,8 +212,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/health", get(sidecar::health))
         .route("/api/events", get(sidecar::events));
     if mqtt {
-        r = r
-            .route("/mqtt", get(mqtt_ws));
+        r = r.route("/mqtt", get(mqtt_ws));
     }
     // IDN Voice (§SM.12) at /voice: the Site Manager's own, or (a sidecar's) started here.
     let voice_routes = match opts.voice_routes {
@@ -224,9 +228,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
     // 404). The router's trusted proxies go with each request, for
     // `remote` (which the handlers call with the request's parts, not the state).
     r.fallback(|| async { err(StatusCode::NOT_FOUND, "no such page") })
-        .layer(axum::middleware::map_response(
-            idn_web::axum::json_errors,
-        ))
+        .layer(axum::middleware::map_response(idn_web::axum::json_errors))
         .layer(axum::middleware::from_fn(with_request_line))
         .layer(axum::Extension(trust))
         .with_state(app)
@@ -553,7 +555,10 @@ mod tests {
         assert_eq!(ev["text"], "Batch 1: request");
         let mut online = crate::journal::complete(serde_json::json!({"event": "online"}));
         hidden_for_viewer(&mut online);
-        assert!(online.get("payload_hidden").is_none() && online["text"] == "online", "{online}");
+        assert!(
+            online.get("payload_hidden").is_none() && online["text"] == "online",
+            "{online}"
+        );
         let mut dead = serde_json::json!({"n": 3, "text": "the item", "kept": true});
         hidden_for_viewer(&mut dead);
         assert!(dead.get("text").is_none() && dead["kept"] == true, "{dead}");

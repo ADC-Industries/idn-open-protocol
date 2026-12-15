@@ -104,6 +104,33 @@ pub fn own_group(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// The tool at a low priority, out of the way of the machine's live work (a long encode in
+/// the background): `nice` 19 on Unix, the below-normal priority class (and no console
+/// window) on Windows. What it starts runs so too.
+pub fn gently(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: between fork and exec only setpriority, a plain system call (safe there),
+        // on the child itself.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = cmd;
+}
+
 /// Stops the tool and what it started: its process group on Unix (made by [`own_group`]),
 /// its process tree on Windows.
 pub fn kill_all(child: &mut std::process::Child) {
@@ -190,6 +217,17 @@ mod tests {
             (o.stdout.as_slice(), o.stderr.as_slice()),
             (&b"out\n"[..], &b"err\n"[..])
         );
+    }
+
+    /// A tool run gently runs at the lowest priority (what it starts too).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gentle_tool_runs_low() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "nice"]);
+        gently(&mut c);
+        let o = c.output_within(Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "19");
     }
 
     /// A timeout stops what the tool started too, and a program left holding its output

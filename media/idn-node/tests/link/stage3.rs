@@ -7,8 +7,8 @@
 use crate::common;
 use common::{dir, free_tcp, free_udp, wait};
 
-use idn_node::link::modules::Supervisor;
 use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_node::link::modules::Supervisor;
 use idn_site_manager::link::server::{Config, Role, SiteManager};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -71,8 +71,10 @@ fn node(d: &Path, h: &Hub, name: &str) -> LinkClient {
 fn users_have_roles() {
     let d = dir("users");
     let h = hub(&d);
-    h.sm.set_user("sam", "password1", Some(Role::Operator)).unwrap();
-    h.sm.set_user("viv", "password2", Some(Role::Viewer)).unwrap();
+    h.sm.set_user("sam", "password1", Some(Role::Operator))
+        .unwrap();
+    h.sm.set_user("viv", "password2", Some(Role::Viewer))
+        .unwrap();
     assert_eq!(h.sm.verify_user("sam", "password1"), Some(Role::Operator));
     assert_eq!(h.sm.verify_user("viv", "password2"), Some(Role::Viewer));
     assert_eq!(h.sm.verify_user("sam", "wrong"), None);
@@ -274,9 +276,8 @@ fn without_unattended_support_a_session_nobody_can_allow_is_refused() {
     // Unattended support is off by default: the person at the machine would be asked,
     // and with no desktop worker there is nobody to ask.
     assert!(!sup.remote().unattended());
-    let e = h
-        .rt
-        .block_on(h.sm.start_screen(
+    let e =
+        h.rt.block_on(h.sm.start_screen(
             &fp,
             serde_json::json!({ "control": false, "fps": 10 }),
             "sam",
@@ -366,7 +367,9 @@ fn lan_machine(d: &Path, h: &Hub, name: &str) -> LanMachine {
             .with_attr("v", "1")
             .with_attr("name", name),
     );
-    wait("reached over the LAN", 10, || h.sm.remote_via(&fp) == Some("lan"));
+    wait("reached over the LAN", 10, || {
+        h.sm.remote_via(&fp) == Some("lan")
+    });
     let n = LinkClient::start(LinkConfig {
         state_dir: d.join("node"),
         name: name.into(),
@@ -455,7 +458,9 @@ fn lan_settings_machine(d: &Path, h: &Hub, name: &str) -> LanSettings {
             .with_attr("v", "1")
             .with_attr("name", name),
     );
-    wait("reporting on the LAN", 10, || h.sm.authority().node_online(&fp));
+    wait("reporting on the LAN", 10, || {
+        h.sm.authority().node_online(&fp)
+    });
     let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (e2, got2, stop2) = (e.clone(), got.clone(), stop.clone());
@@ -495,14 +500,13 @@ fn one_settings_write_reaches_every_reader() {
     let d = dir("one-settings");
     let h = hub(&d);
     let linked = node(&d.join("linked"), &h, "Linked");
-    let fp = h
-        .sm
-        .machines()
-        .unwrap()
-        .into_iter()
-        .find(|m| m.name == "Linked")
-        .unwrap()
-        .fingerprint;
+    let fp =
+        h.sm.machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "Linked")
+            .unwrap()
+            .fingerprint;
     let tags = BTreeMap::from([("plant".to_owned(), "PD".to_owned())]);
     h.rt.block_on(h.sm.set_tags(&fp, tags.clone())).unwrap();
     let lan = lan_settings_machine(&d.join("lan"), &h, "Lan");
@@ -510,14 +514,33 @@ fn one_settings_write_reaches_every_reader() {
     // A site option, through the authority.
     h.rt.block_on(h.sm.set_remote_unattended(true)).unwrap();
     let a = h.sm.authority();
-    assert_eq!(a.options().for_device(&fp).bool("remote.unattended"), Some(true));
+    assert_eq!(
+        a.options().for_device(&fp).bool("remote.unattended"),
+        Some(true)
+    );
     let kept = h.sm.settings().options().unwrap();
-    assert_eq!(kept.version, a.options().version, "the store holds the authority's");
-    assert_eq!(kept.for_device(&lan.fp).bool("remote.unattended"), Some(true));
-    assert_eq!(h.sm.config_of(&lan.fp, &BTreeMap::new())["remote_unattended"], true);
-    wait("the LAN machine's push", 10, || lan.last()["remote_unattended"] == true);
+    assert_eq!(
+        kept.version,
+        a.options().version,
+        "the store holds the authority's"
+    );
+    assert_eq!(
+        kept.for_device(&lan.fp).bool("remote.unattended"),
+        Some(true)
+    );
+    assert_eq!(
+        h.sm.config_of(&lan.fp, &BTreeMap::new())["remote_unattended"],
+        true
+    );
+    wait("the LAN machine's push", 10, || {
+        lan.last()["remote_unattended"] == true
+    });
     wait("the LAN machine's options/1", 10, || {
-        lan.e.options().for_device(&lan.fp).bool("remote.unattended") == Some(true)
+        lan.e
+            .options()
+            .for_device(&lan.fp)
+            .bool("remote.unattended")
+            == Some(true)
     });
     wait("the linked machine's push", 10, || {
         linked.site_config()["remote_unattended"] == true
@@ -539,7 +562,10 @@ fn one_settings_write_reaches_every_reader() {
     });
     put("tag:plant=PD", &file("tag"));
     put(&format!("machine:{fp}"), &file("machine"));
-    assert_eq!(h.sm.config_of(&fp, &tags)["modules"]["silo"], file("machine").as_str());
+    assert_eq!(
+        h.sm.config_of(&fp, &tags)["modules"]["silo"],
+        file("machine").as_str()
+    );
     assert_eq!(
         h.sm.config_of(&lan.fp, &BTreeMap::new())["modules"]["silo"],
         file("site").as_str(),
@@ -557,13 +583,12 @@ fn one_settings_write_reaches_every_reader() {
     });
     assert_eq!(lan.last()["modules"]["silo"], file("site").as_str());
     // The listing, by scope.
-    let scopes: Vec<String> = h
-        .sm
-        .module_files()
-        .unwrap()
-        .into_iter()
-        .map(|(scope, ..)| scope)
-        .collect();
+    let scopes: Vec<String> =
+        h.sm.module_files()
+            .unwrap()
+            .into_iter()
+            .map(|(scope, ..)| scope)
+            .collect();
     assert_eq!(scopes, ["site", "tag:plant=PD"]);
     drop(lan);
     linked.stop();
@@ -579,10 +604,7 @@ fn a_lan_machine_with_no_link_gets_remote_support_over_its_trust_connection() {
     // options.
     h.rt.block_on(h.sm.set_remote_unattended(true)).unwrap();
     wait("the site's option on the machine", 10, || {
-        m.e.options()
-            .for_device(&m.fp)
-            .bool("remote.unattended")
-            == Some(true)
+        m.e.options().for_device(&m.fp).bool("remote.unattended") == Some(true)
     });
 
     let (session, w, hgt) =
@@ -599,7 +621,11 @@ fn a_lan_machine_with_no_link_gets_remote_support_over_its_trust_connection() {
 
     // The machine's pictures come up its dedicated trust stream to the same relay; the
     // first a browser sees is a keyframe.
-    assert_eq!(first_picture(&h, &session)[0], 1, "the first picture is a keyframe");
+    assert_eq!(
+        first_picture(&h, &session)[0],
+        1,
+        "the first picture is a keyframe"
+    );
 
     // Input and the clipboard, over the trust connection's requests.
     let ans =
@@ -765,20 +791,25 @@ fn a_lan_machine_asks_first_refused_then_allowed() {
         audited(&h, "session.refused")
     );
     wait("the machine's own record of the refusal", 10, || {
-        audited(&h, "remote").iter().any(|r| r["detail"]["event"] == "refused")
+        audited(&h, "remote")
+            .iter()
+            .any(|r| r["detail"]["event"] == "refused")
     });
 
     // The desktop worker, connected to the Node's local API: it asks the person.
     let cmds = idn_node::link::modules::dispatch(&m.n, m.sup.clone());
     let token = idn_node::link::local_api::token(&d.join("node")).unwrap();
     let port = free_tcp();
-    let router =
-        idn_node::link::local_api::router_with(m.n.clone(), token.clone(), cmds, Some(m.sup.clone()));
+    let router = idn_node::link::local_api::router_with(
+        m.n.clone(),
+        token.clone(),
+        cmds,
+        Some(m.sup.clone()),
+    );
     // Bound before the worker connects (else, on a busy machine, it may come first).
-    let l = h
-        .rt
-        .block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
-        .unwrap();
+    let l =
+        h.rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
+            .unwrap();
     h.rt.spawn(async move {
         let _ = idn_node::link::local_api::serve(l, router, std::future::pending()).await;
     });
@@ -788,7 +819,9 @@ fn a_lan_machine_asks_first_refused_then_allowed() {
         token,
         allow.clone(),
     ));
-    wait("the desktop worker connected", 10, || m.sup.remote().has_worker());
+    wait("the desktop worker connected", 10, || {
+        m.sup.remote().has_worker()
+    });
 
     // The person says no.
     let e = start(true).expect_err("refused by the person");
@@ -822,10 +855,9 @@ fn a_lan_machine_asks_first_refused_then_allowed() {
         })
     });
     // A viewer ends only their own session (§SM.10.7).
-    let e = h
-        .rt
-        .block_on(h.sm.stop_screen_as(&session, "viv", false))
-        .expect_err("another user's session");
+    let e =
+        h.rt.block_on(h.sm.stop_screen_as(&session, "viv", false))
+            .expect_err("another user's session");
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
     assert_eq!(h.sm.screens().len(), 1);
     h.rt.block_on(h.sm.stop_screen_as(&session, "sam", false))
@@ -840,10 +872,7 @@ fn a_lan_machine_asks_first_refused_then_allowed() {
 fn lan_session(h: &Hub, m: &LanMachine) -> String {
     h.rt.block_on(h.sm.set_remote_unattended(true)).unwrap();
     wait("the site's option on the machine", 10, || {
-        m.e.options()
-            .for_device(&m.fp)
-            .bool("remote.unattended")
-            == Some(true)
+        m.e.options().for_device(&m.fp).bool("remote.unattended") == Some(true)
     });
     let (session, _, _) =
         h.rt.block_on(h.sm.start_screen(
@@ -867,23 +896,24 @@ fn an_oversize_clipboard_or_chat_is_refused_and_the_trust_session_stays() {
     let big = "x".repeat(MAX_REMOTE_TEXT + 1);
 
     // At the Site Manager: a viewer's clipboard, and chat.
-    let e = h
-        .rt
-        .block_on(h.sm.send_input(
+    let e =
+        h.rt.block_on(h.sm.send_input(
             &session,
             serde_json::json!([{ "t": "clipboardset", "text": big }]),
         ))
         .expect_err("an oversize clipboard");
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
     assert!(e.to_string().contains("too large"), "{e}");
-    let e = h
-        .rt
-        .block_on(h.sm.send_chat(&m.fp, "sam", &big))
-        .expect_err("an oversize chat");
+    let e =
+        h.rt.block_on(h.sm.send_chat(&m.fp, "sam", &big))
+            .expect_err("an oversize chat");
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
     // Quotes count as they travel (`\&quot;`): fewer of them fit.
     let quotes = "\"".repeat(MAX_REMOTE_TEXT / 7 + 1);
-    assert!(h.rt.block_on(h.sm.send_chat(&m.fp, "sam", &quotes)).is_err());
+    assert!(
+        h.rt.block_on(h.sm.send_chat(&m.fp, "sam", &quotes))
+            .is_err()
+    );
 
     // At the machine, whichever way a request came: refused with the reason.
     let refused = |kind: &str, payload: serde_json::Value| {
@@ -900,14 +930,20 @@ fn an_oversize_clipboard_or_chat_is_refused_and_the_trust_session_stays() {
     );
     assert_ne!(st, 0);
     assert!(String::from_utf8_lossy(&why).contains("too large"));
-    let (st, why) = refused("remote.chat", serde_json::json!({ "from": "sam", "text": big }));
+    let (st, why) = refused(
+        "remote.chat",
+        serde_json::json!({ "from": "sam", "text": big }),
+    );
     assert_ne!(st, 0);
     assert!(String::from_utf8_lossy(&why).contains("too large"));
     // The station's reply alike.
     assert!(m.sup.remote().chat_reply(&big).is_err());
 
     // The trust session is still up: the same session's input, and chat, go through.
-    assert!(matches!(m.e.state(), TrustState::Enrolled { connected: true }));
+    assert!(matches!(
+        m.e.state(),
+        TrustState::Enrolled { connected: true }
+    ));
     assert_eq!(h.sm.remote_via(&m.fp), Some("lan"));
     let ans =
         h.rt.block_on(h.sm.send_input(
@@ -953,7 +989,9 @@ fn a_lan_session_keeps_its_way_when_a_link_comes_up() {
     )
     .unwrap();
     wait("linked", 20, || m.n.status().connected);
-    wait("reached by the link", 10, || h.sm.remote_via(&m.fp) == Some("link"));
+    wait("reached by the link", 10, || {
+        h.sm.remote_via(&m.fp) == Some("link")
+    });
     let ans =
         h.rt.block_on(h.sm.send_input(
             &session,
@@ -981,9 +1019,8 @@ fn a_lan_session_keeps_its_way_when_a_link_comes_up() {
         !h.sm.authority().node_online(&m.fp)
     });
     assert_eq!(h.sm.remote_via(&m.fp), Some("link"));
-    let e = h
-        .rt
-        .block_on(h.sm.send_input(
+    let e =
+        h.rt.block_on(h.sm.send_input(
             &session,
             serde_json::json!([{ "t": "move", "x": 1, "y": 1 }]),
         ))

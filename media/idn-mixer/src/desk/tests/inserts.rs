@@ -346,7 +346,11 @@ fn plugin_results_go_back_to_the_host() {
 #[test]
 fn room_for_the_chains_blocks_is_made_with_the_chains() {
     let mut d = Desk::new(4);
-    let chains = BTreeMap::from([(channel_chain(0), 0), (channel_chain(1), 0), (MAIN_CHAIN, 0)]);
+    let chains = BTreeMap::from([
+        (channel_chain(0), 0),
+        (channel_chain(1), 0),
+        (MAIN_CHAIN, 0),
+    ]);
     let _ = d.set_plugins(Some(Arc::new(Fake::default())), chains);
     assert!(d.outgoing.len() >= 3, "{}", d.outgoing.len());
     assert!(d.outgoing.iter().all(|c| c.data.capacity() >= 2 * BLOCK));
@@ -500,6 +504,10 @@ fn bus_inserts_back_again_replay_nothing_old() {
     for b in 0..4 {
         d.process(&silence(b), &mut out);
         assert!(peak(&out[0]) < 1e-4, "main, block {b}: {:?}", &out[0][..16]);
-        assert!(peak(&out[2]) < 1e-4, "aux 1, block {b}: {:?}", &out[2][..16]);
+        assert!(
+            peak(&out[2]) < 1e-4,
+            "aux 1, block {b}: {:?}",
+            &out[2][..16]
+        );
     }
 }

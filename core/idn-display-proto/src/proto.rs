@@ -162,6 +162,11 @@ pub struct Settings {
     /// logo or the slideshow), so a screen is never the desktop.
     #[serde(default)]
     pub idle: Idle,
+    /// The HDMI-CEC adapter the screen's TV is reached by (the `tv` command and status):
+    /// empty for the one on the screen's connector (or the machine's only one, with one
+    /// screen), `off`, or a device (`/dev/cec0`, Linux).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cec: String,
 }
 
 /// What a screen with no feed shows.
@@ -196,7 +201,18 @@ impl Settings {
         {
             return Err("mode: width and height 64 to 16384, refresh_hz 0 to 1000".into());
         }
+        if !cec_setting_ok(&self.cec) {
+            return Err("cec: empty (this screen's own), off, or a device (/dev/cec0)".into());
+        }
         self.fallback.check()
+    }
+}
+
+/// A screen's `cec` setting is one taken: empty, `off`, or `/dev/cecN`.
+pub fn cec_setting_ok(s: &str) -> bool {
+    match s.strip_prefix("/dev/cec") {
+        Some(n) => !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()),
+        None => s.is_empty() || s == "off",
     }
 }
 
@@ -452,6 +468,13 @@ mod tests {
         assert!(bad(serde_json::json!({"fallback": {"show": "slideshow"}})));
         assert!(bad(serde_json::json!({"fallback": {"show": "fireworks"}})));
         assert!(bad(serde_json::json!({"fit": "zoom"})));
+        // The TV's adapter: empty, off or a device only.
+        for c in ["/dev/sda", "/dev/cec", "/dev/cec0x", "auto", "/dev/cec1234"] {
+            assert!(bad(serde_json::json!({ "cec": c })), "{c}");
+        }
+        for c in ["", "off", "/dev/cec0", "/dev/cec12"] {
+            assert!(!bad(serde_json::json!({ "cec": c })), "{c}");
+        }
     }
 
     #[test]

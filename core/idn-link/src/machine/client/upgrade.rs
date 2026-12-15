@@ -63,9 +63,13 @@ impl LinkClient {
         let mut said: Option<String> = None;
         loop {
             let offer = offers.borrow_and_update().clone().filter(Offer::any);
-            let due = offer
-                .as_ref()
-                .and_then(|_| self.0.upgrade.retry.lock_ok().due_in(std::time::Instant::now()));
+            let due = offer.as_ref().and_then(|_| {
+                self.0
+                    .upgrade
+                    .retry
+                    .lock_ok()
+                    .due_in(std::time::Instant::now())
+            });
             let (Some(offer), Some(due)) = (offer, due) else {
                 if offers.changed().await.is_err() {
                     std::future::pending::<()>().await;
@@ -96,7 +100,11 @@ impl LinkClient {
                     return (q, via);
                 }
                 Err(why) => {
-                    self.0.upgrade.retry.lock_ok().failed(std::time::Instant::now());
+                    self.0
+                        .upgrade
+                        .retry
+                        .lock_ok()
+                        .failed(std::time::Instant::now());
                     self.0.status.lock_ok().quic_error = Some(why.clone());
                     if said.as_ref() != Some(&why) {
                         idn_open_protocol::log::log(&format!(
@@ -200,7 +208,6 @@ impl LinkClient {
                 )
             })
     }
-
 }
 
 #[cfg(test)]

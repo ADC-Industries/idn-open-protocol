@@ -596,11 +596,7 @@ impl SiteManager {
     /// dead letter by `site manager`, code `inbox_full`, the reason saying so, without
     /// its item (kept, the items would fill the disk all the same). The dead letters'
     /// numbers, to be told once the write is done ([`inbox_trimmed`](Self::inbox_trimmed)).
-    pub(super) fn inbox_trim_in(
-        &self,
-        w: &idn_store::Write<'_>,
-        fp: &str,
-    ) -> io::Result<Vec<u64>> {
+    pub(super) fn inbox_trim_in(&self, w: &idn_store::Write<'_>, fp: &str) -> io::Result<Vec<u64>> {
         let (most_items, most_bytes) = (self.0.cfg.inbox_max_items, self.0.cfg.inbox_max_bytes);
         let taken = inbox_trim_rows(w, fp, most_items, most_bytes)?;
         let mut made = Vec::with_capacity(taken.len());
@@ -890,7 +886,10 @@ mod tests {
         let taken = db.write(|w| inbox_trim_rows(w, b, u64::MAX, most)).unwrap();
         let left = held(b);
         assert!(left.1 <= most - most / 100, "{left:?}");
-        assert!(left.1 + size > most - most / 100, "no more than needed: {left:?}");
+        assert!(
+            left.1 + size > most - most / 100,
+            "no more than needed: {left:?}"
+        );
         assert_eq!(left.0 + taken.len() as u64, 100);
         // An item done (as `inbox_done_in` does it) is counted off once, however often.
         let seq = a_seqs[101];
@@ -1012,24 +1011,23 @@ mod tests {
         .unwrap();
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let now = wire::now_ms();
-        let made: Vec<u64> = sm
-            .0
-            .store
-            .write(|w| {
-                let mut made = Vec::new();
-                for i in 0..5u8 {
-                    let mut x = dead(&format!("{i:02x}"), Some(a.as_str()));
+        let made: Vec<u64> =
+            sm.0.store
+                .write(|w| {
+                    let mut made = Vec::new();
+                    for i in 0..5u8 {
+                        let mut x = dead(&format!("{i:02x}"), Some(a.as_str()));
+                        x.at_ms = now;
+                        made.push(dead_new(w, &x)?);
+                    }
+                    let mut x = dead("bb", Some(b.as_str()));
                     x.at_ms = now;
                     made.push(dead_new(w, &x)?);
-                }
-                let mut x = dead("bb", Some(b.as_str()));
-                x.at_ms = now;
-                made.push(dead_new(w, &x)?);
-                // Last refused long ago (`at_ms` 0): past any age.
-                made.push(dead_new(w, &dead("cc", Some(b.as_str())))?);
-                Ok(made)
-            })
-            .unwrap();
+                    // Last refused long ago (`at_ms` 0): past any age.
+                    made.push(dead_new(w, &dead("cc", Some(b.as_str())))?);
+                    Ok(made)
+                })
+                .unwrap();
         // (The start's own hourly pruning may run meanwhile: what is left is looked at.)
         sm.dead_prune().unwrap();
         let left: Vec<u64> = sm

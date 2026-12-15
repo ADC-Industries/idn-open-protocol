@@ -382,26 +382,33 @@ impl Core {
     }
 
     /// The desk's state from the push channel: an `iem:` token's (`channels`, `layout`,
-    /// `mix`), or the whole desk's (`iem.channels`, `iem.mixes`).
+    /// `mixes`, `error`), or the whole desk's (`iem.channels`, `iem.mixes`).
     pub(super) fn apply_state(&self, st: &Value) {
-        let (chans, layout, mix_v, err) = if st.get("mix").is_some() {
+        let (chans, layout, offered, token, err) = if st.get("mix").is_some() {
+            let offered = match st["mixes"].as_array() {
+                Some(l) => l.clone(),
+                None => st["mix"]
+                    .is_object()
+                    .then(|| st["mix"].clone())
+                    .into_iter()
+                    .collect(),
+            };
             (
                 &st["channels"],
                 &st["layout"],
-                st["mix"].clone(),
+                offered,
+                true,
                 st["error"].as_str(),
             )
         } else if st["iem"].is_object() {
-            let want = self.ctl.lock_ok().mix_id.clone();
-            let m = st["iem"]["mixes"]
-                .as_array()
-                .and_then(|l| {
-                    l.iter()
-                        .find(|m| want.as_deref().is_some_and(|w| m["id"] == w))
-                        .cloned()
-                })
-                .unwrap_or(Value::Null);
-            (&st["iem"]["channels"], &st["iem"]["layout"], m, None)
+            let offered = st["iem"]["mixes"].as_array().cloned().unwrap_or_default();
+            (
+                &st["iem"]["channels"],
+                &st["iem"]["layout"],
+                offered,
+                false,
+                None,
+            )
         } else {
             return;
         };
@@ -413,15 +420,31 @@ impl Core {
                 self.set_channels(mixing::channels_of(chans));
             }
         }
-        let desk = Mix::from_json(&mix_v);
         let mut c = self.ctl.lock_ok();
-        let Some(desk) = desk else {
+        c.offered = offered;
+        c.token_mixes = token;
+        self.follow(c, err);
+    }
+
+    /// The mix named (`Ctl::mix_id`) taken from the mixes offered last: for a token of
+    /// mixes, its first when none is named. None: a `no_mix` error, once, and silence.
+    pub(super) fn follow<'a>(&'a self, mut c: MutexGuard<'a, Ctl>, err: Option<&str>) {
+        let found = match &c.mix_id {
+            Some(w) => c.offered.iter().find(|m| m["id"] == w.as_str()),
+            None if c.token_mixes => c.offered.first(),
+            None => None,
+        };
+        let Some(desk) = found.and_then(Mix::from_json) else {
             if !c.no_mix_said {
                 c.no_mix_said = true;
-                let why = err.map(str::to_owned).unwrap_or_else(|| match &c.mix_id {
-                    Some(m) => format!("no IEM mix {m:?} on this desk"),
-                    None => "name a mix (Config::mix): this token is not for one".into(),
-                });
+                let why = match (&c.mix_id, err) {
+                    (_, Some(e)) => e.to_owned(),
+                    (Some(m), None) if c.token_mixes => {
+                        format!("IEM mix {m:?} is not one of this token's on this desk")
+                    }
+                    (Some(m), None) => format!("no IEM mix {m:?} on this desk"),
+                    (None, None) => "name a mix (Config::mix): this token is not for one".into(),
+                };
                 drop(c);
                 self.event(Event::Error(Error::NoMix(why)));
                 c = self.ctl.lock_ok();
@@ -621,6 +644,8 @@ pub(super) fn push_loop(core: Arc<Core>) {
     let mut last_flush = Instant::now();
     // Whether this channel is subscribed to the desk's meters (a new one isn't).
     let mut meters_asked = false;
+    // The mix the desk was told this phone plays, on this channel (§I.8.4).
+    let mut told: Option<String> = None;
     while !core.stop.load(Ordering::Relaxed) {
         if core.refetch.load(Ordering::Relaxed)
             && last_fetch.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
@@ -644,6 +669,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
                         .set_read_timeout(Some(Duration::from_millis(15)));
                     ws = Some(w);
                     meters_asked = false;
+                    told = None;
                     heard = Instant::now();
                     backoff = Duration::from_millis(500);
                     said_down = false;
@@ -761,6 +787,20 @@ pub(super) fn push_loop(core: Arc<Core>) {
                             c.pending.remove(&k);
                         }
                     }
+                }
+                // Which mix it plays, for the desk's list of who is on each (its answer
+                // not waited for: a refusal changes nothing here).
+                let playing = c.mix.as_ref().map(|m| m.id.clone());
+                if playing.is_some() && playing != told {
+                    let id = c.next_id;
+                    c.next_id += 1;
+                    out.push(
+                        json!({"id": id, "cmd": "iem_playing",
+                               "body": {"client": format!("{:016x}", core.client),
+                                        "mix": playing}})
+                        .to_string(),
+                    );
+                    told = playing;
                 }
                 out
             };

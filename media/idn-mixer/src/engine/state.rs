@@ -22,11 +22,16 @@ impl Console {
             v["cost"] = st.cost.json();
             v
         };
-        let mut lanes: Vec<Value> = sh.lanes.lock_ok().iter().map(|(tx, l)| {
-            let mut v = lane_json(l.stats());
-            v["tx"] = json!(tx);
-            v
-        }).collect();
+        let mut lanes: Vec<Value> = sh
+            .lanes
+            .lock_ok()
+            .iter()
+            .map(|(tx, l)| {
+                let mut v = lane_json(l.stats());
+                v["tx"] = json!(tx);
+                v
+            })
+            .collect();
         lanes.extend(sh.feeds.lock_ok().iter().map(|(name, l)| {
             let mut v = lane_json(l.0.stats());
             v["feed"] = json!(name);
@@ -152,6 +157,8 @@ impl Console {
         let channels_next = self.channels_next();
         let iem = self.iem_state(&s);
         let problems = self.problems();
+        // Feedback detection's rings and notches (§M.31), the desk let go.
+        let feedback = json!(sh.feedback.lock_ok().view(&s));
         let st = DeskState {
             version: self.version(),
             name: sh.cfg.name.clone(),
@@ -230,6 +237,7 @@ impl Console {
             iem,
             endpoints: sh.endpoints.state(),
             problems,
+            feedback,
             slow_blocks: json!(sh.slow_blocks.load(Ordering::Relaxed)),
             snapshots_iem,
             derived: Derived::default(),
@@ -383,6 +391,12 @@ pub struct InputSource {
     /// transmitter hasn't said it again for 5 s (it repeats it every 2 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talkers: Option<Vec<String>>,
+    /// Each talker's lasting id beside [`InputSource::talkers`], in the same order (the
+    /// `id` of its `<talker>`: a handset's `handset:<id>` or `driver:<id>`, a site user's
+    /// name): the same through a rename, apart from a namesake. Null for a talker its
+    /// sender gave none (a guest, an older sender). Present exactly when `talkers` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talkers_ids: Option<Vec<Option<String>>>,
 }
 
 /// A device and its channel, where a desk input's sound starts (§M.28.3).
@@ -504,6 +518,10 @@ pub struct DeskState {
     pub endpoints: Value,
     /// What is wrong now (§M.27).
     pub problems: Vec<Value>,
+    /// Feedback detection (§M.31): `{"buses": [{strip, bus, name, mode, rings: [{hz,
+    /// level_db}], notches: [{hz, depth_db}]}]}`, each bus watched (and any still holding
+    /// notches).
+    pub feedback: Value,
     /// Blocks over their time.
     pub slow_blocks: Value,
     /// The snapshots that hold the IEM mixes.

@@ -1,0 +1,22 @@
+[package]
+name = "idn-test-site"
+description = "A whole IDN site in the test's own process: a Site Manager, Nodes joined to it and the media library, on free ports in a folder removed on drop (for tests only)"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# For tests: take it as a `[dev-dependencies]` path dependency, so none of it reaches a
+# program.
+[dependencies]
+idn-common = { path = "../../core/idn-common" }
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-authority = { path = "../../core/idn-authority" }
+idn-library = { path = "../../core/idn-library" }
+idn-node = { path = "../idn-node" }
+idn-site-manager = { path = "../idn-site-manager" }
+serde_json = "1"
+# Each Node's settings document, written before it starts (re-exported: `idn_test_site::toml`).
+toml = "0.8"

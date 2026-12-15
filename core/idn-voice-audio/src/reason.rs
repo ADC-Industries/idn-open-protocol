@@ -48,9 +48,11 @@ pub mod talk {
     pub const LEFT: &str = "left";
     /// The handset's driver changed.
     pub const DRIVER_CHANGED: &str = "driver changed";
+    /// The handset's talk in the channel was switched off.
+    pub const TALK_OFF: &str = "talk switched off";
 
     /// Every reason above.
-    pub const ALL: [&str; 10] = [
+    pub const ALL: [&str; 11] = [
         RELEASED,
         REPLACED,
         NEW_RECORDING,
@@ -61,6 +63,7 @@ pub mod talk {
         TAKEN,
         LEFT,
         DRIVER_CHANGED,
+        TALK_OFF,
     ];
 
     /// Whether a talk ended with `why` was ended by the client's own doing (or goes on by

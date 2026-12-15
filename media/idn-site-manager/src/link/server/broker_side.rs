@@ -993,7 +993,12 @@ mod rescan_tests {
     #[test]
     fn a_held_command_cut_short_is_sent_again() {
         use io::ErrorKind as K;
-        for kind in [K::UnexpectedEof, K::ConnectionReset, K::BrokenPipe, K::Other] {
+        for kind in [
+            K::UnexpectedEof,
+            K::ConnectionReset,
+            K::BrokenPipe,
+            K::Other,
+        ] {
             let e = io::Error::new(kind, "link ended");
             assert_eq!(held_again(&e), Some(HELD_AGAIN_AFTER), "{kind:?}");
         }

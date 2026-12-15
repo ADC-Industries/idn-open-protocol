@@ -648,8 +648,34 @@ impl Desk {
             };
             *was = Some((meter.momentary(), meter.short_term(), i));
         }
-        self.meters.bus_lufs[0] = Some((self.meters.lufs_m, self.meters.lufs_s, self.meters.lufs_i));
+        self.meters.bus_lufs[0] =
+            Some((self.meters.lufs_m, self.meters.lufs_s, self.meters.lufs_i));
         self.meters.bus_lufs[STREAM_STRIP] = Some(self.meters.stream_lufs);
+        // Feedback detection (§M.31): each watched bus's sound after its fader (its two
+        // sides' mean, as it goes to its speakers) into its ring, for the analysis off
+        // this thread. Copied only; a bus no longer watched starts its count again.
+        for k in 0..BUS_STRIPS {
+            if !s
+                .bus(k)
+                .is_some_and(|b| b.feedback != crate::feedback::FeedbackMode::Off)
+            {
+                self.fb_written[k] = 0;
+                continue;
+            }
+            let first = bus_strip(k).1;
+            let ring = &mut self.fb_ring[k];
+            let len = ring.len();
+            let mut at = self.fb_at[k];
+            for (&a, &b) in self.buses[first].iter().zip(&self.buses[first + 1]) {
+                ring[at] = (a + b) * 0.5;
+                at += 1;
+                if at == len {
+                    at = 0;
+                }
+            }
+            self.fb_at[k] = at;
+            self.fb_written[k] += self.block as u64;
+        }
         // This block to the plugins.
         if let Some(p) = &plugins {
             if send {

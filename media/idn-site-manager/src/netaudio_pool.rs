@@ -7,8 +7,8 @@
 //! reports again) and the saved routing presets'.
 
 use super::*;
-use idn_open_protocol::node::routing::RouteChange;
 use idn_authority::NodeReport;
+use idn_open_protocol::node::routing::RouteChange;
 use idn_open_protocol::xml::Element;
 use serde_json::Value;
 

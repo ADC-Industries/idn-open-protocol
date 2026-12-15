@@ -142,7 +142,9 @@ impl Engine for Console {
             && !(r.path == "/api/v1/iem" && scoped::limited_to_mix(who))
         {
             let why = match &who.scope {
-                idn_open_protocol::trust::token::Scope::Iem(m) => scoped::outside_mix(m, &r.path),
+                idn_open_protocol::trust::token::Scope::Iem(m) => {
+                    scoped::outside_mix(&m.join(","), &r.path)
+                }
                 _ => scoped::outside_bus(&r.path),
             };
             return Some(Response::json_err("403 Forbidden", &why));
@@ -175,6 +177,10 @@ impl Engine for Console {
                 Ok(l) => Response::json(json!({"plugins": l}).to_string()),
                 Err(e) => Response::json_err("503 Service Unavailable", &e),
             },
+            // Feedback detection (§M.31): each watched bus's rings and notches.
+            ("GET", "/api/v1/feedback") => {
+                Response::json(json!(this.feedback()).to_string()).with("Cache-Control", "no-store")
+            }
             // The EQ analyzer: a channel's spectrum (§M.11).
             ("GET", "/api/v1/spectrum") => {
                 match r.param("channel").and_then(|n| n.parse::<usize>().ok()) {

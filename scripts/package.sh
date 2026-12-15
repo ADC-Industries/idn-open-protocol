@@ -36,6 +36,9 @@
 #     idn-android-VER-TAG.aar             (--android) the Android display library
 #                                         (docs/ANDROID.md); its test app
 #                                         idn-android-demo-VER-TAG.apk in the handoff only
+#     idn-iem-VER-TAG.aar                 (--android) the Android in-ear monitoring library
+#                                         (docs/ANDROID.md); its test app
+#                                         idn-iem-demo-VER-TAG.apk in the handoff only
 #   The five newest builds are kept in ROOT/Releases; older ones go.
 #   (scripts/release.sh checks them all and prints the upload command.)
 #
@@ -99,10 +102,10 @@ if [ "$CAP" = none ]; then
   cargo_plain() { shift 3; cargo "$@"; local rc=$?; echo "cargo exit $rc"; return $rc; }
 fi
 [ -d "$K/h264" ] || { echo "no Windows kit at $K (scripts/setup-windows-kit.sh)" >&2; exit 1; }
-# The OBS plugin's two builds (OBS 32's FFmpeg 7, OBS 33's FFmpeg 8) and FFmpeg 8.1:
-# checked up front, not by a link error later.
+# The Windows build's FFmpeg (7.1, for idn-ffmpeg's library) and FFmpeg 8.1: checked up
+# front, not by a link error later.
 if [ "$LAB" != linux ]; then
-  for d in ffmpeg8-dl ffmpeg/lib ffmpeg-obs33/lib obs33-dll; do
+  for d in ffmpeg8-dl ffmpeg/lib; do
     [ -d "$K/$d" ] || { echo "the Windows kit has no $d: run scripts/setup-windows-kit.sh" >&2; exit 1; }
   done
 fi
@@ -165,27 +168,15 @@ if todo b-linux; then
   done_step b-linux
 fi
 FF="$(cat "$STATE/ffmpeg")"
-# The OBS plugin for Linux links this host's OBS and FFmpeg: built here (the handoff's).
-todo b-obs && { $CAP pkg-linux 12G 8 build --release -p idn-obs 2>&1 | quiet; done_step b-obs; }
 fi # (not a Windows lab build)
 if [ "$LAB" != linux ] && todo b-windows; then
-# Windows: the plugin binds to OBS 32's FFmpeg 7.1 (and below, OBS 33's 8.1); the rest
-# builds with it too (none of these loads FFmpeg).
-FFMPEG_DIR=$K/ffmpeg IDN_OBS_INCLUDE=$K/include IDN_OBS_LIB=$K/dll \
+# Windows: the main build's idn-ffmpeg library binds to the kit's FFmpeg 7.1 (none of
+# these programs loads FFmpeg; those that do are built below against 8.1).
+FFMPEG_DIR=$K/ffmpeg \
   $CAP pkg-win 12G 8 build --release --target x86_64-pc-windows-gnu \
   "${WINDOWS_ARGS[@]}" --bins --lib \
   --features idn-site-manager/postgres 2>&1 \
   | quiet
-# The plugin again for OBS 33, which ships FFmpeg 8.1 (avcodec-62.dll): its headers and
-# import libraries made from OBS 33's own DLLs (the kit's ffmpeg-obs33). idn_obs.dll is
-# then media/idn-obs-loader, which loads the build for the OBS it runs in.
-CARGO_TARGET_DIR=target/win-obs-ff8 FFMPEG_DIR=$K/ffmpeg-obs33 IDN_OBS_INCLUDE=$K/include IDN_OBS_LIB=$K/dll \
-  $CAP pkg-win-obs8 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-obs 2>&1 | quiet
-# Each build against the OBS it is for: every OBS and FFmpeg function it imports there.
-scripts/dev/obs-imports-check.py target/x86_64-pc-windows-gnu/release/idn_obs.dll $K/dll $K/ffmpeg/dll \
-  || { echo "the OBS plugin's FFmpeg 7 build doesn't fit OBS 32" >&2; exit 1; }
-scripts/dev/obs-imports-check.py target/win-obs-ff8/x86_64-pc-windows-gnu/release/idn_obs.dll $K/obs33-dll \
-  || { echo "the OBS plugin's FFmpeg 8 build doesn't fit OBS 33" >&2; exit 1; }
 $CAP pkg-win-gpu 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-display --bins 2>&1 | quiet
 # What loads FFmpeg 8.1 (BtbN's LGPL build, in the zip's ffmpeg folder): idn-codec, the
 # switcher, and the per-user helper with the `capture` feature (remote support's screen:
@@ -245,8 +236,15 @@ done
 # install, DEPENDS.txt), from the build's image: the lab host need not have it.
 IMG="idn-linux-builder:bookworm-$(sha256sum installer/linux/build/Dockerfile | cut -c1-12)"
 "$(command -v docker || command -v podman)" run --rm "$IMG" cat /usr/lib/x86_64-linux-gnu/libodbc.so.2 > "$H/lib/libodbc.so.2"
+# FFmpeg's ffmpeg and ffprobe programs (IDN Data probes files and makes thumbnails and
+# preview copies with them), beside the programs as in the zip's bin/. Their run path is
+# $ORIGIN/../lib, which here is not the handoff's lib/: the image's patchelf points it there.
+for p in ffmpeg ffprobe; do
+  "$(command -v docker || command -v podman)" run --rm -i "$IMG" sh -c \
+    'cat > /tmp/p && patchelf --set-rpath "\$ORIGIN/lib" /tmp/p && cat /tmp/p' < "$FF/bin/$p" > "$H/$p"
+  chmod 755 "$H/$p"
+done
 cp "$LB/DEPENDS.txt" "$H/"
-cp target/release/libidn_obs.so "$H/"
 # The audio editors' plugins: one library, as IDN.clap and inside IDN.vst3.
 cp "$LB/libidn_audio_plugins.so" "$H/IDN.clap"
 mkdir -p "$H/IDN.vst3/Contents/x86_64-linux"
@@ -344,12 +342,6 @@ VDD="$K/vdd/x"; VAD="$K/vad/x"
 mkdir -p "$B/drivers/display" "$B/drivers/audio"
 cp "$VDD/VirtualDisplayDriver/"* "$VDD/LICENSE.txt" "$B/drivers/display/"
 cp "$VAD/Virtual Audio Driver/"* "$VAD/LICENSE.txt" "$B/drivers/audio/"
-# The OBS plugin, laid out as OBS's folder: the loader as idn_obs.dll, the two builds it
-# chooses from in its data folder.
-mkdir -p "$WD/obs/obs-plugins/64bit" "$WD/obs/data/obs-plugins/idn_obs/bin"
-cp $W/idn_obs_loader.dll "$WD/obs/obs-plugins/64bit/idn_obs.dll"
-cp $W/idn_obs.dll "$WD/obs/data/obs-plugins/idn_obs/bin/idn_obs_ffmpeg7.dll"
-cp target/win-obs-ff8/x86_64-pc-windows-gnu/release/idn_obs.dll "$WD/obs/data/obs-plugins/idn_obs/bin/idn_obs_ffmpeg8.dll"
 # The audio editors' plugins, laid out as Common Files: one library as IDN.clap and IDN.vst3.
 mkdir -p "$WD/audio-plugins/CLAP" "$WD/audio-plugins/VST3/IDN.vst3/Contents/x86_64-win"
 cp $W/idn_audio_plugins.dll "$WD/audio-plugins/CLAP/IDN.clap"
@@ -360,7 +352,6 @@ cp "$F8"/bin/*.dll "$F8"/bin/ffmpeg.exe "$F8"/bin/ffprobe.exe "$F8/LICENSE.txt" 
 licences "$WD"
 WS="$STAGE/$WN-symbols"
 split_symbols x86_64-w64-mingw32- "$WS" "$B"/idn*.exe "$B"/idn_*.dll \
-  "$WD/obs/obs-plugins/64bit/idn_obs.dll" "$WD/obs/data/obs-plugins/idn_obs/bin/"*.dll \
   "$WD/audio-plugins/CLAP/IDN.clap"
 cp "$WD/audio-plugins/CLAP/IDN.clap" "$WD/audio-plugins/VST3/IDN.vst3/Contents/x86_64-win/IDN.vst3"
 rm -f "$OUT/$WN.zip" "$OUT/$WN-symbols.zip"
@@ -402,6 +393,9 @@ for so in libavcodec libavformat libavutil libswscale libswresample libavdevice 
   f=$(readlink -f "$FF/lib/$so.so")
   install -m 644 "$f" "$LD/lib/$(objdump -p "$f" | awk '/SONAME/{print $2}')"
 done
+# FFmpeg's ffmpeg and ffprobe programs: IDN Data probes files and makes thumbnails and
+# preview copies with them (their run path is $ORIGIN/../lib too).
+install -m 755 "$FF/bin/ffmpeg" "$FF/bin/ffprobe" "$LD/bin/"
 cp "$FF/LICENSE.txt" "$LD/lib/FFmpeg-LICENSE.txt"
 install -m 644 "$LB/libidn_audio_plugins.so" "$LD/plugins/clap/IDN.clap"
 install -m 644 "$LB/libidn_asio.so" "$LD/plugins/cwASIO/libidn_asio.so"
@@ -446,7 +440,8 @@ if [ -n "$SIDECAR" ]; then
     || { echo "package: $NAPI isn't build $TAG" >&2; exit 1; }
   cp "$NAPI" "$OUT/"
 fi
-# The Android display library (AAR) and its test app (the lab's, in the handoff).
+# The Android libraries (AARs: display, in-ear monitoring) and their test apps (the lab's,
+# in the handoff).
 if [ -n "${ANDROID:-}" ] && todo android; then
   # A failed build stops the run (it was hidden, and an older AAR left in the stage could
   # be shipped); build-android.sh removes its earlier AAR first.
@@ -454,12 +449,14 @@ if [ -n "${ANDROID:-}" ] && todo android; then
     | grep -E "^build-android: /|error" \
     || { echo "package: the Android build failed" >&2; exit 1; }
   AV="$VER"
-  [ -f "$STAGE/android/idn-android-$AV.aar" ] || { echo "package: no AAR built" >&2; exit 1; }
-  cp "$STAGE/android/idn-android-$AV.aar" "$OUT/idn-android-$VT.aar"
-  if [ -d "$H" ]; then
-    cp "$STAGE/android/idn-android-demo-$AV.apk" "$H/idn-android-demo-$VT.apk"
-    (cd "$H" && sha256sum idn-android-demo-$VT.apk >> SHA256SUMS)
-  fi
+  for lib in idn-android idn-iem; do
+    [ -f "$STAGE/android/$lib-$AV.aar" ] || { echo "package: no $lib AAR built" >&2; exit 1; }
+    cp "$STAGE/android/$lib-$AV.aar" "$OUT/$lib-$VT.aar"
+    if [ -d "$H" ]; then
+      cp "$STAGE/android/$lib-demo-$AV.apk" "$H/$lib-demo-$VT.apk"
+      (cd "$H" && sha256sum "$lib-demo-$VT.apk" >> SHA256SUMS)
+    fi
+  done
   done_step android
 fi
 (cd "$OUT" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS)
@@ -475,6 +472,6 @@ done
 echo "$LINE"
 echo "handoff: $H"
 # (A Windows lab handoff has the tools alone: none of these.)
-(cd "$H" && grep -E " idn$| idn-node$| idn-session$| idn-switcher$| idn-site-manager$|libidn_obs" SHA256SUMS | cut -c1-16,65- || true)
+(cd "$H" && grep -E " idn$| idn-node$| idn-session$| idn-switcher$| idn-site-manager$" SHA256SUMS | cut -c1-16,65- || true)
 echo "release: $OUT"
 (cd "$OUT" && cut -c1-16,65- SHA256SUMS && ls -l --block-size=K)

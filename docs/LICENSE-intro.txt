@@ -5,11 +5,6 @@ The IDN programs (the IDN Node, idn-session, the IDN Site Manager, the idn comma
 tools), the ASIO driver, the virtual camera and the CLAP/VST3 plug-ins are licensed under
 the MIT License or the Apache License 2.0, at your option. Both texts follow.
 
-The IDN plugin for OBS Studio (idn_obs.dll, its loader, and idn_obs_ffmpeg7.dll and
-idn_obs_ffmpeg8.dll, its builds for OBS Studio 32 and 33) is part of OBS Studio's plugin system and is
-distributed under the GNU General Public License, version 2 or later. It does not contain
-idn-audio or ASIO.
-
 ASIO is a trademark of Steinberg Media Technologies GmbH. IDN's ASIO support (idn-audio's
 ASIO sound cards and the IDN ASIO driver, idn_asio.dll) is IDN's own, written from the
 interface definitions of cwASIO (github.com/s13n/cwASIO), Copyright (c) 2024 Stefan

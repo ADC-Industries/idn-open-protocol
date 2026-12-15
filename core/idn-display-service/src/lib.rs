@@ -10,6 +10,7 @@
 pub mod api;
 mod run;
 mod state;
+mod tv;
 mod typed;
 
 use state::event_words;
@@ -24,7 +25,8 @@ pub fn is_picture(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
 }
 
-pub use typed::{Command, ScreenRef};
+pub use tv::{NO_CEC, TV_EVERY, TvAsk, TvAt, TvPower, TvView};
+pub use typed::{Command, ScreenRef, TvPowerAsk};
 
 use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{
@@ -84,6 +86,15 @@ pub trait Driver: Send + Sync {
     /// The machine's sound cards that play (`{name, id, default, channels}`); `None`: not
     /// listed here.
     fn sound_cards(&self) -> Option<Vec<Value>> {
+        None
+    }
+    /// Asks a screen's TV over HDMI-CEC (§D.8.11); `None`: no HDMI-CEC on this machine.
+    fn tv(&self, _at: &TvAt, _ask: TvAsk) -> Option<Result<(), String>> {
+        None
+    }
+    /// A screen's TV's power as it says it; `None`: no HDMI-CEC for this screen (none on
+    /// the machine, or none on its connector).
+    fn tv_power(&self, _at: &TvAt) -> Option<Result<TvPower, String>> {
         None
     }
 }
@@ -179,6 +190,8 @@ struct Inner {
     cards_at: Option<Instant>,
     /// The network API turned off (`lan`), kept in `service.json`.
     lan_off: bool,
+    /// Each screen's TV as last asked (screens with HDMI-CEC only).
+    tv: BTreeMap<String, TvView>,
 }
 
 impl Default for Inner {
@@ -200,6 +213,7 @@ impl Default for Inner {
             cards: None,
             cards_at: None,
             lan_off: false,
+            tv: BTreeMap::new(),
         }
     }
 }
@@ -298,6 +312,8 @@ pub struct Service {
     next_id: AtomicU64,
     seq: Mutex<idn_web::events::Sequencer>,
     stop: AtomicBool,
+    /// The TVs asked again soon (a `tv` command ran).
+    tv_soon: AtomicBool,
     /// The failure events to the Site Manager's log through the Node (idn-node.md §N.41),
     /// rate-limited; its sink set by whoever runs the service.
     pub log: idn_web::problems::LogForward,
@@ -356,12 +372,14 @@ impl Service {
             next_id: AtomicU64::new(1),
             seq: Mutex::default(),
             stop: AtomicBool::new(false),
+            tv_soon: AtomicBool::new(false),
             log: Default::default(),
         })
     }
 
     /// Looks after the screens until [`Service::stop`]: ten times a second.
     pub fn start(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
+        self.start_tv();
         let me = self.clone();
         std::thread::Builder::new()
             .name("idn-display-service".into())
@@ -526,6 +544,8 @@ impl Service {
     /// slideshow's folder as full paths.
     fn resolved(&self, s: &Settings) -> Settings {
         let mut s = s.clone();
+        // (The TV's adapter is the service's: not the process's.)
+        s.cec.clear();
         let f = &mut s.fallback;
         f.logo = if f.logo.trim().is_empty() {
             self.media
@@ -899,7 +919,10 @@ impl Service {
                 .ok_or_else(|| format!("{name} shows nothing now (no feed)"))?;
             let now = Instant::now();
             if !r.may_thumb(now) {
-                return r.thumb_last.clone().ok_or_else(|| THUMBNAIL_BUSY.to_owned());
+                return r
+                    .thumb_last
+                    .clone()
+                    .ok_or_else(|| THUMBNAIL_BUSY.to_owned());
             }
             r.link.send(&ToChild::Thumbnail { id, width })?;
             r.thumb_out = Some((id, now));

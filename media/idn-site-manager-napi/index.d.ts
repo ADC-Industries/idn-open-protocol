@@ -195,7 +195,47 @@ export interface LinkRecord {
     quic_error: string | null;
     /** The link's round trip, ms; null until the first answer. */
     rtt_ms: number | null;
+    /**
+     * The link's figures (idn-link.md §L.4.9), up and down from the machine's side: the
+     * traffic it carried in the last sample (kbit/s, not what it could carry), the share
+     * of packets lost each way (%, QUIC only), why it counts as slow now (`rtt`, `loss`,
+     * `test_up`, `test_down`; empty: it doesn't) and its last link test.
+     */
+    bandwidth: {
+      up_kbps: number | null;
+      down_kbps: number | null;
+      up_loss_pct: number | null;
+      down_loss_pct: number | null;
+      sample_ms: number;
+      at_ms: number;
+      slow: string[];
+      slow_since_ms: number | null;
+      test: null | {
+        state: 'running' | 'done' | 'failed';
+        started_ms: number;
+        ended_ms: number | null;
+        max_bytes: number;
+        max_ms: number;
+        need_up_kbps: number;
+        need_down_kbps: number;
+        up: null | LinkTestLeg;
+        down: null | LinkTestLeg;
+        enough: boolean | null;
+        error: string | null;
+      };
+    };
   };
+}
+
+/** One way of a link test, measured where it arrived (idn-link.md §L.4.9). */
+export interface LinkTestLeg {
+  /** kbit/s; null when too little arrived to say. */
+  kbps: number | null;
+  bytes: number;
+  /** From the first byte to the last. */
+  ms: number;
+  /** `bytes`: all that was asked arrived (the rate is at least this); `time`: the time was up first. */
+  limited_by: 'bytes' | 'time';
 }
 
 /**

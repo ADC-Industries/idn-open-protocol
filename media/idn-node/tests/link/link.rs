@@ -78,7 +78,10 @@ impl Hub {
             let l = tokio::net::TcpListener::bind(("127.0.0.1", http))
                 .await
                 .unwrap();
-            axum::serve(l, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            axum::serve(
+                l,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
             .await
             .unwrap();
         });
@@ -167,10 +170,7 @@ fn messages_cross(quic: bool, ws: bool, want: &str) {
     assert_eq!(n.tags().get("plant").map(String::as_str), Some("PD"));
     // The site's name machines are given at the join (`site`) is the one it is announced
     // by on the LAN, not its link's host (lab 629).
-    assert_eq!(
-        hub.sm.site_name(),
-        idn_open_protocol::discovery::hostname()
-    );
+    assert_eq!(hub.sm.site_name(), idn_open_protocol::discovery::hostname());
     for i in 0..200 {
         n.send("batch.ticket", format!("{{\"n\":{i}}}").into_bytes())
             .unwrap();
@@ -259,7 +259,9 @@ fn a_machine_keeps_the_site_managers_new_addresses() {
         c.public_urls = vec![at(q)];
     });
     wait("linked again", 60, || n.status().connected);
-    wait("the new addresses kept", 20, || kept_urls(&d) == [at(q), at(p)]);
+    wait("the new addresses kept", 20, || {
+        kept_urls(&d) == [at(q), at(p)]
+    });
     // The link as it was: still up, still carrying.
     std::thread::sleep(Duration::from_millis(2500));
     assert!(n.status().connected, "{:?}", n.status());
@@ -272,7 +274,9 @@ fn a_machine_keeps_the_site_managers_new_addresses() {
     });
     wait("linked at the new address", 90, || n.status().connected);
     n.send("a.moved", b"2".to_vec()).unwrap();
-    wait("stored there", 20, || hub.kinds().contains(&"a.moved".to_owned()));
+    wait("stored there", 20, || {
+        hub.kinds().contains(&"a.moved".to_owned())
+    });
     wait("only the new address kept", 20, || kept_urls(&d) == [at(q)]);
     n.stop();
     hub.stop();
@@ -447,7 +451,10 @@ fn a_program_sends_through_the_local_api_and_needs_the_token() {
     // A name that isn't loopback: refused for the Host, whatever the token.
     let foreign = call_at("example.com", &token, r#"{"type":"a.b","payload":1}"#);
     assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
-    assert!(foreign.contains("Host must be a loopback name"), "{foreign}");
+    assert!(
+        foreign.contains("Host must be a loopback name"),
+        "{foreign}"
+    );
     assert!(call(&token, r#"{"type":"Bad Type","payload":1}"#).starts_with("HTTP/1.1 400"));
     // The Node's own audit records: refused, never stored (the wait below sees only the
     // ticket).
@@ -520,7 +527,10 @@ fn a_websocket_link_moves_to_quic_at_the_address_offered_and_back() {
     }
     wait("on QUIC", 20, || n.status().transport == Some("quic"));
     let st = n.status();
-    assert_eq!((st.quic_via, st.quic_error.as_deref()), (Some("direct"), None));
+    assert_eq!(
+        (st.quic_via, st.quic_error.as_deref()),
+        (Some("direct"), None)
+    );
     wait("on QUIC at the Site Manager", 10, || {
         online(&hub) == Some(("quic".to_owned(), Some("direct".to_owned()), None))
     });

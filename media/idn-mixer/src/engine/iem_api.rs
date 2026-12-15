@@ -158,7 +158,7 @@ impl Console {
         let hub = &self.shared.iem;
         let chans = iem::flow_channels(s);
         let layout = hub.layout_of(&chans);
-        let mixes: Vec<Value> = s.iem_mixes.iter().map(|m| self.mix_json(m)).collect();
+        let mixes: Vec<Value> = s.iem_mixes.iter().map(|m| self.mix_json(s, m)).collect();
         let mut v = hub.status();
         v["channels"] = json!(chans.iter().map(iem::FlowChannel::json).collect::<Vec<_>>());
         v["layout"] = json!(layout);
@@ -166,20 +166,36 @@ impl Console {
         v
     }
 
-    /// A mix as the state shows it: its settings and the phones on it now.
-    fn mix_json(&self, m: &IemMix) -> Value {
+    /// A mix as the state shows it: its settings, the phones on it now, and talkback as
+    /// its phones play it (§M.28): `{"on": true, "level_db", "dim_db"}` while talkback
+    /// reaches it, else `{"on": false}`.
+    fn mix_json(&self, s: &Settings, m: &IemMix) -> Value {
         let mut v = serde_json::to_value(m).unwrap_or_default();
         // Who is on it now (§M.28): the phones listening to this mix.
         v["who"] = json!(self.shared.iem.phones_on(&m.id));
+        v["talkback"] = if iem::talkback_reaches(s, &m.id) {
+            json!({"on": true, "level_db": s.talkback.iem_db, "dim_db": s.talkback.iem_dim_db})
+        } else {
+            json!({"on": false})
+        };
         v
     }
 
-    /// The state for an `iem:<mix>` token (§M.25, §M.26): the desk's name, version and
-    /// lock, the flow's channels and that mix alone (`error` when it isn't on the desk).
-    pub fn iem_token_state(&self, scope: &str, mix: &str) -> Value {
+    /// The state for an `iem:<mix>,…` token (§M.25, §M.26): the desk's name, version and
+    /// lock, the flow's channels and its mixes alone (`mixes`, in the token's order; `mix`
+    /// the first; `error` when none of them is on the desk).
+    pub fn iem_token_state(&self, scope: &str, mixes: &[String]) -> Value {
         let s = self.settings();
         let (chans, layout) = self.iem_channels();
-        let m = s.iem_mixes.iter().find(|m| m.id == mix);
+        let found: Vec<Value> = mixes
+            .iter()
+            .filter_map(|id| s.iem_mixes.iter().find(|m| &m.id == id))
+            .map(|m| self.mix_json(&s, m))
+            .collect();
+        let error = found.is_empty().then(|| match mixes {
+            [one] => format!("no IEM mix {one:?} on this desk"),
+            _ => format!("none of the IEM mixes {mixes:?} on this desk"),
+        });
         json!({
             "version": self.version(),
             "name": self.shared.cfg.name,
@@ -187,9 +203,28 @@ impl Console {
             "scope": scope,
             "channels": chans.iter().map(iem::FlowChannel::json).collect::<Vec<_>>(),
             "layout": layout,
-            "mix": m.map(|m| self.mix_json(m)),
-            "error": m.is_none().then(|| format!("no IEM mix {mix:?} on this desk")),
+            "mix": found.first(),
+            "mixes": found,
+            "error": error,
         })
+    }
+
+    /// `iem_playing {"client", "mix"}` (§M.26): `who`'s phone session `client` (its id in
+    /// hex, as the state's `iem.phones` give it) plays `mix` now, a mix on the desk.
+    pub fn iem_playing(&self, who: &idn_web::Who, v: &Value) -> Result<(), String> {
+        let client = v["client"]
+            .as_str()
+            .and_then(|c| u64::from_str_radix(c, 16).ok())
+            .ok_or("client: the phone's session id, in hex")?;
+        let mix = v["mix"].as_str().ok_or("mix: the mix's id")?;
+        if !self.settings().iem_mixes.iter().any(|m| m.id == mix) {
+            return Err(format!("no IEM mix {mix:?} on this desk"));
+        }
+        if self.shared.iem.set_playing(who, client, mix)? {
+            // (The mixes' `who` changed.)
+            self.changed();
+        }
+        Ok(())
     }
 }
 

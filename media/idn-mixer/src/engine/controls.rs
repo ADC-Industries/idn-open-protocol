@@ -229,7 +229,9 @@ pub fn controls() -> Value {
             "effect": effect(),
         },
         "dca": {"fader": level(0.0, 10.0)},
-        "talkback": {"level": level(0.0, 10.0), "dim_main": ctl(-40.0, 0.0, 1.0, 0.0, "dB", "lin")},
+        "talkback": {"level": level(0.0, 10.0), "dim_main": ctl(-40.0, 0.0, 1.0, 0.0, "dB", "lin"),
+            "iem_db": ctl(-40.0, 10.0, 0.5, 0.0, "dB", "lin"),
+            "iem_dim_db": ctl(-40.0, 0.0, 1.0, -10.0, "dB", "lin")},
         "ducker": {
             "threshold": ctl(-80.0, 0.0, 1.0, f(du.threshold), "dB", "lin"),
             "depth": ctl(-60.0, 0.0, 1.0, f(du.depth), "dB", "lin"),
@@ -283,6 +285,25 @@ pub fn controls() -> Value {
         "about": "auto: the card, else site time, else its own; device: the transmitter clock_device names"});
     v["desk"]["iem_meter_hz"] = json!({"options": crate::iem::METER_HZ_ALLOWED,
         "default": crate::iem::METER_HZ, "unit": "Hz", "about": "meter messages a second to each phone that asks; 0: none"});
+    // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
+    v["bus"]["feedback"] = json!({"options": options(&[(json!("off"), "Off"), (json!("detect"), "Detect"), (json!("notch"), "Detect and notch")]),
+        "default": "off", "about": "the aux buses are on detect on a new desk"});
+    let fb = crate::feedback::FeedbackSettings::default();
+    let f = |x: f32| f64::from(x);
+    v["desk"]["feedback"] = json!({
+        "min_level_db": ctl(-90.0, 0.0, 1.0, f(fb.min_level_db), "dBFS", "lin"),
+        "above_neighbours_db": ctl(6.0, 40.0, 0.5, f(fb.above_neighbours_db), "dB", "lin"),
+        "above_average_db": ctl(0.0, 40.0, 0.5, f(fb.above_average_db), "dB", "lin"),
+        "harmonics_db": ctl(6.0, 60.0, 1.0, f(fb.harmonics_db), "dB", "lin"),
+        "rise_db": ctl(0.0, 30.0, 0.5, f(fb.rise_db), "dB", "lin"),
+        "persist_ms": ctl(100.0, 2000.0, 10.0, f(fb.persist_ms), "ms", "lin"),
+        "release_ms": ctl(200.0, 10_000.0, 50.0, f(fb.release_ms), "ms", "lin"),
+        "notch_db": ctl(3.0, 30.0, 0.5, f(fb.notch_db), "dB", "lin"),
+        "notch_max_db": {"min": 3.0, "max": 40.0, "step": 0.5, "default": f(fb.notch_max_db), "unit": "dB", "scale": "lin", "about": "at least notch_db"},
+        "notch_q": ctl(5.0, 100.0, 1.0, f(fb.notch_q), "", "log"),
+        "notch_hold_s": ctl(0.0, 3600.0, 1.0, f(fb.notch_hold_s), "s", "lin"),
+        "notches": ctl(1.0, crate::feedback::MAX_NOTCHES as f64, 1.0, fb.notches as f64, "", "lin"),
+    });
     // In the IEM flow (§M.26), and an IEM mix's levels (`iem_mix`).
     v["channel"]["iem"] = json!({"options": [false, true], "default": false, "label": "IEM"});
     v["iem_mix"] = json!({
@@ -403,6 +424,65 @@ mod tests {
         for tap in t["output"]["source"]["taps"].as_array().unwrap() {
             let src = format!("{}:1", tap["value"].as_str().unwrap());
             c.patch_output(1, &src).unwrap();
+        }
+    }
+
+    /// Feedback detection's controls (§M.31) are the desk's own: each default a new
+    /// desk's, a value past either end held at it; each bus mode one a bus takes.
+    #[test]
+    fn the_feedback_controls_match_what_the_desk_keeps() {
+        let t = controls();
+        let c = Console::start(ConsoleConfig {
+            name: "Feedback controls test".into(),
+            channels: 2,
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let defaults = serde_json::to_value(crate::feedback::FeedbackSettings::default()).unwrap();
+        let fb = t["desk"]["feedback"].as_object().unwrap();
+        assert_eq!(fb.len(), defaults.as_object().unwrap().len());
+        for (key, ctl) in fb {
+            let now = serde_json::to_value(c.settings().feedback).unwrap();
+            assert_eq!(
+                now[key].as_f64(),
+                ctl["default"].as_f64(),
+                "{key}'s default"
+            );
+            let (min, max) = (ctl["min"].as_f64().unwrap(), ctl["max"].as_f64().unwrap());
+            // (The deepest a notch goes is never less than its first depth.)
+            let low = if key == "notch_max_db" {
+                defaults["notch_db"].as_f64().unwrap()
+            } else {
+                min
+            };
+            let below = if key == "notches" {
+                json!(0)
+            } else {
+                json!(min - 1000.0)
+            };
+            let above = if key == "notches" {
+                json!(max as u64 + 1000)
+            } else {
+                json!(max + 1000.0)
+            };
+            for (v, want) in [(below, low), (above, max)] {
+                let mut patch = json!({});
+                patch[key.as_str()] = v.clone();
+                c.desk(&json!({ "feedback": patch })).unwrap();
+                let got = serde_json::to_value(c.settings().feedback).unwrap()[key]
+                    .as_f64()
+                    .unwrap();
+                assert!(
+                    (got - want).abs() < 1e-3,
+                    "{key}: {v} became {got}, want {want}"
+                );
+                c.desk(&json!({"feedback": defaults})).unwrap();
+            }
+        }
+        for m in t["bus"]["feedback"]["options"].as_array().unwrap() {
+            c.command("bus", &json!({"bus": 1, "feedback": m["value"]}))
+                .unwrap();
         }
     }
 }

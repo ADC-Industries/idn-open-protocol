@@ -544,6 +544,39 @@ pub struct Handset {
     /// The driver the site's program (its dispatch system) assigned it.
     #[serde(default)]
     pub driver: Option<Driver>,
+    /// Channels where its talk is switched off (by an administrator or the site's
+    /// program): it stays in them, listening.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub talk_off: Vec<u32>,
+    /// When it expires (Unix ms); `None`: never. Then it is revoked or removed, as
+    /// `at_expiry` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<i64>,
+    /// What its expiry does.
+    #[serde(default)]
+    pub at_expiry: AtExpiry,
+}
+
+/// What a handset's expiry does (§V.13.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AtExpiry {
+    /// Revoked, as by an administrator: its sessions end; it may be reinstated.
+    #[default]
+    Revoke,
+    /// Removed, as by an administrator.
+    Delete,
+}
+
+impl AtExpiry {
+    /// `revoke` or `delete`.
+    pub fn parse(s: &str) -> Option<AtExpiry> {
+        match s {
+            "revoke" => Some(AtExpiry::Revoke),
+            "delete" => Some(AtExpiry::Delete),
+            _ => None,
+        }
+    }
 }
 
 impl Handset {
@@ -561,6 +594,9 @@ impl Handset {
             "code_expires_ms": (!self.code_sha256.is_empty() && self.code_until_ms > now_ms)
                 .then_some(self.code_until_ms),
             "driver": self.driver,
+            "talk_off": self.talk_off,
+            "expires_ms": self.expires_ms,
+            "at_expiry": self.at_expiry,
         })
     }
 }

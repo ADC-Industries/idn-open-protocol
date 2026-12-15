@@ -299,19 +299,48 @@ impl State {
                     Err(e) => Response::json_err("400 Bad Request", &e),
                 }
             }
-            // Backup to the cloud (§SM.8.2): the settings, a copy now, a Google Drive
-            // sign-in (its consent page, then the address pasted back).
-            "cloud_backup" | "cloud_backup_now" | "cloud_drive_start" | "cloud_drive_finish" => {
+            // Backup to the cloud (§SM.8.2): the settings, a copy now, a check of the
+            // copies (read back, not restored), a Google Drive sign-in (its consent page,
+            // then the address pasted back).
+            "cloud_backup"
+            | "cloud_backup_now"
+            | "cloud_backup_verify"
+            | "cloud_drive_start"
+            | "cloud_drive_finish" => {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 let r = match cmd {
-                    "cloud_backup" => self.cloud_backup(&v).map(|()| serde_json::json!({"ok": true})),
-                    "cloud_backup_now" => self.cloud_backup_now().map(|()| serde_json::json!({"ok": true})),
+                    "cloud_backup" => self
+                        .cloud_backup(&v)
+                        .map(|()| serde_json::json!({"ok": true})),
+                    "cloud_backup_now" => self
+                        .cloud_backup_now()
+                        .map(|()| serde_json::json!({"ok": true})),
+                    "cloud_backup_verify" => self.cloud_backup_verify(&v),
                     "cloud_drive_start" => self.cloud_drive_start(&v),
-                    _ => self.cloud_drive_finish(&v).map(|()| serde_json::json!({"ok": true})),
+                    _ => self
+                        .cloud_drive_finish(&v)
+                        .map(|()| serde_json::json!({"ok": true})),
                 };
                 match r {
                     Ok(v) => Response::json(v.to_string()),
                     Err(e) => Response::json_err("400 Bad Request", &e),
+                }
+            }
+            // A link test of a machine, answered at once, and what the site needs of a
+            // machine's link (idn-link.md §L.4.9): the link component's.
+            "link_test" | "link_need" => {
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                let Some(l) = self.link_side.lock_ok().clone() else {
+                    return Response::json_err("503 Service Unavailable", "the link isn't running");
+                };
+                let r = if cmd == "link_test" {
+                    l.link_test(v["fingerprint"].as_str().unwrap_or(""), &v)
+                } else {
+                    l.link_need(&v)
+                };
+                match r {
+                    Ok(v) => Response::json(v.to_string()),
+                    Err(e) => e.lan(),
                 }
             }
             "backup_now" => match self.backup_now() {
@@ -776,7 +805,13 @@ mod tests {
     /// The `node` command's keys: its settings and `video_<key>`; anything else not.
     #[test]
     fn node_keys_are_its_settings() {
-        for k in ["fingerprint", "name", "audio_rate", "pin_site_only", "video_threads"] {
+        for k in [
+            "fingerprint",
+            "name",
+            "audio_rate",
+            "pin_site_only",
+            "video_threads",
+        ] {
             assert!(node_key(k), "{k}");
         }
         for k in ["nonsense_key", "video_", "video_nonsense", "audio.rate"] {

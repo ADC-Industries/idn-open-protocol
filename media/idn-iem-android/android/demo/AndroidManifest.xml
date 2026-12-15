@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The IDN in-ear monitoring library's test app (not a product: an application ships its
+     own). Driven from adb: see DemoActivity.kt. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.idn.iem.demo">
+    <!-- (No uses-sdk: scripts/build-android.sh gives the library manifest's minimum.) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <application android:label="IDN IEM test" android:extractNativeLibs="true">
+        <activity android:name=".DemoActivity" android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

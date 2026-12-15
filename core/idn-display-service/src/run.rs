@@ -6,6 +6,15 @@ use super::*;
 impl Service {
     /// Runs a typed command for `by`.
     pub fn run_by(&self, c: Command, by: &str) -> Result<Value, String> {
+        // (The TV answers in up to a second: asked outside the lock.)
+        if let Command::Tv {
+            screen,
+            power,
+            input,
+        } = &c
+        {
+            return self.tv_command(screen, *power, *input);
+        }
         let mut g = self.inner.lock_ok();
         match c {
             Command::Feed { screen, source } => {
@@ -51,6 +60,7 @@ impl Service {
                 wall,
                 mode,
                 idle,
+                cec,
             } => {
                 let name = self.resolve(&g, &screen)?;
                 // Its files checked only when the fallback is given: a saved logo gone
@@ -98,6 +108,10 @@ impl Service {
                 }
                 if let Some(i) = idle {
                     s.idle = i;
+                }
+                if let Some(c) = cec {
+                    let c = c.trim();
+                    s.cec = if c == "auto" { "" } else { c }.to_owned();
                 }
                 s.check()?;
                 if new_fallback && !s.fallback.logo.trim().is_empty() {
@@ -250,6 +264,7 @@ impl Service {
                 self.bump(&mut g);
                 Ok(json!({"on": on}))
             }
+            Command::Tv { .. } => unreachable!("run above, outside the lock"),
         }
     }
 

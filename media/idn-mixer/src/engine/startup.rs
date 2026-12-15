@@ -77,7 +77,7 @@ pub(super) fn desk_output(
     desk: &Desk,
     outputs: usize,
 ) -> io::Result<Output> {
-    Ok(Output::new(
+    Output::new(
         publisher,
         OutputConfig {
             audio_labels: (0..outputs)
@@ -89,7 +89,7 @@ pub(super) fn desk_output(
             identify: true,
             ..OutputConfig::new(&cfg.name)
         },
-    )?)
+    )
 }
 
 /// The saved snapshots, made what the desk's settings are made on loading (one that
@@ -232,6 +232,7 @@ pub(super) fn shared(
         cards_status: Mutex::new(None),
         origin: Mutex::new(Vec::new()),
         endpoints: endpoints::Endpoints::new(publisher.clone()),
+        feedback: Mutex::new(crate::feedback::Watch::new(rate_hz())),
         cfg,
     })
 }
@@ -449,10 +450,11 @@ pub(super) struct Threads {
     pub(super) follow: std::thread::JoinHandle<()>,
     pub(super) switcher_outputs: Option<std::thread::JoinHandle<()>>,
     pub(super) x32_watch: std::thread::JoinHandle<()>,
+    pub(super) feedback: std::thread::JoinHandle<()>,
 }
 
 /// Starts the desk's threads, in this order: the clock, the plugins' watch, audio follows
-/// video, switchers' outputs (with a Node), the X32.
+/// video, switchers' outputs (with a Node), the X32, feedback detection.
 pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Threads> {
     let clock = {
         let shared = shared.clone();
@@ -506,11 +508,19 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
             .name("idn-mixer-x32".into())
             .spawn(move || x32_link::watch(&shared))?
     };
+    // Feedback detection (§M.31): the buses' sound analysed off the clock thread.
+    let feedback = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-mixer-feedback".into())
+            .spawn(move || super::feedback::run(&shared))?
+    };
     Ok(Threads {
         clock,
         watch,
         follow,
         switcher_outputs,
         x32_watch,
+        feedback,
     })
 }

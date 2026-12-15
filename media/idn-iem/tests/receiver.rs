@@ -46,15 +46,14 @@ struct InSite {
 
 impl InSite {
     fn new(dir: &std::path::Path) -> InSite {
-        use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
         use idn_authority::{Authority, AuthorityConfig};
+        use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
         let authority = Authority::open(AuthorityConfig {
             state_dir: dir.join("authority"),
             passphrase: Some("choir".into()),
         })
         .unwrap();
-        let ds = authority.discovery_server(0)
-            .unwrap();
+        let ds = authority.discovery_server(0).unwrap();
         let member = Enrollment::start(EnrollmentConfig {
             discovery_server: format!("127.0.0.1:{}", ds.port()),
             state_dir: dir.join("machine"),
@@ -686,6 +685,84 @@ fn tokens_and_a_pinned_certificate() {
     wait_for("the desk's value back", Duration::from_secs(3), || {
         rx.mix().unwrap().master_db == before
     });
+}
+
+/// A musician's token of two mixes: the first played until the phone picks another,
+/// which it does without reconnecting; the desk's list of who is on each mix follows,
+/// and its changes go to the mix it plays. A mix not its token's is refused.
+#[test]
+fn one_token_of_two_mixes_switches_without_reconnecting() {
+    let d = Desk::new(
+        "two-mixes",
+        Opts {
+            tokens: true,
+            tls: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(d.c.iem_mix_add("Keys", None).unwrap(), "keys");
+    d.c.iem_mix(&json!({"id": "keys", "channels": {"3": {}}}))
+        .unwrap();
+    assert_eq!(d.c.iem_mix_add("Bass", None).unwrap(), "bass");
+    let (der, _) = d.cert.clone().unwrap();
+    let rx = Receiver::connect(Config {
+        token: d.token("alice", "iem:drums,keys"),
+        trust: Some(Trust::Certificate(der)),
+        mix: None,
+        ..d.config()
+    })
+    .unwrap();
+    assert_eq!(rx.mix().unwrap().id, "drums", "the token's first mix");
+    let ids: Vec<String> = rx.mixes().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["drums", "keys"]);
+    let on = |mix: &str| -> Vec<Value> {
+        d.c.state()["iem"]["mixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == mix)
+            .unwrap()["who"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    wait_for("alice on drums", Duration::from_secs(3), || {
+        on("drums").iter().any(|w| w["user"] == "alice")
+    });
+    let subscribes = rx.status().subscribes;
+    let _ = events(&rx);
+    rx.set_mix("keys").unwrap();
+    assert_eq!(rx.mix().unwrap().id, "keys");
+    let seen = events(&rx);
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::MixChanged)),
+        "{seen:?}"
+    );
+    wait_for("alice on keys, not drums", Duration::from_secs(3), || {
+        on("keys").iter().any(|w| w["user"] == "alice") && on("drums").is_empty()
+    });
+    // Its changes go to the mix it plays now.
+    rx.set_level(3, -4.0).unwrap();
+    wait_for("the change on keys", Duration::from_secs(3), || {
+        d.c.state()["iem"]["mixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "keys" && m["channels"]["3"]["level_db"] == -4.0)
+    });
+    assert_eq!(d.mix()["channels"]["3"]["level_db"], 0.0, "drums untouched");
+    // Not its token's: refused, and the mix played stays.
+    assert!(matches!(rx.set_mix("bass"), Err(Error::NoMix(_))));
+    assert_eq!(rx.mix().unwrap().id, "keys");
+    let st = rx.status();
+    assert!(st.session, "{st:?}");
+    assert_eq!(st.subscribes, subscribes, "the same session throughout");
+    assert!(
+        !events(&rx)
+            .iter()
+            .any(|e| matches!(e, Event::PushDisconnected { .. })),
+        "the push channel stayed"
+    );
 }
 
 /// A relay between the phone and the desk that loses, reorders and repeats packets:

@@ -89,16 +89,10 @@ impl Console {
         // plugin of the strip set aside after a crash: that one is said with the errors,
         // and the strip's others, this one too, still run.)
         if let Some((chain, at, key)) = added
-            && let Some(e) = self
-                .shared
-                .plugins
-                .load_errors()
-                .iter()
-                .find(|e| {
-                    e["strip"] == "host"
-                        || e["strip"] == plugins::strip_name(chain)
-                            && had.as_ref() != Some(&e["error"])
-                })
+            && let Some(e) = self.shared.plugins.load_errors().iter().find(|e| {
+                e["strip"] == "host"
+                    || e["strip"] == plugins::strip_name(chain) && had.as_ref() != Some(&e["error"])
+            })
         {
             let e = e["error"].as_str().unwrap_or("").to_owned();
             // Only if it is still there (the chain may have changed in the seconds the

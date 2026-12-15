@@ -29,6 +29,15 @@
 //! ([`SyncPlace`], kept to the plan by a [`SyncKeeper`]): for the library served here and,
 //! on each machine, the Node's own; each with an rclone of its own, started only while the
 //! library syncs a set.
+//!
+//! What each copy does is watched ([`watch`]): a copy that fails, or that hasn't finished
+//! for the days set, is said as an event, and again when it finishes. A restore rehearsal
+//! ([`verify`]) reads the copies in the remote back without restoring them.
+
+mod verify;
+mod watch;
+
+pub(crate) use verify::VERIFY_WORK;
 
 use super::*;
 use idn_cloud::backup::Stopping;
@@ -116,6 +125,11 @@ pub(super) struct Running {
     in_hours: bool,
     /// The served library's sync place, kept to the plan.
     sync: Option<Arc<SyncKeeper>>,
+    /// What each copy last did, and what was said of it ([`watch::Record`]): read from
+    /// [`watch::WATCH_FILE`] at the first look.
+    record: Option<watch::Record>,
+    /// A restore rehearsal running, and the last one's report ([`verify`]).
+    verify: verify::Verifying,
 }
 
 /// What a machine was sent and said.
@@ -162,6 +176,9 @@ struct Settings {
     site: bool,
     library: bool,
     recordings: bool,
+    /// Days a copy may go without finishing before it is said overdue ([`watch`]); 0: not
+    /// looked at.
+    overdue_days: u32,
     /// Each machine's folder (fingerprint → name), this Site Manager's under the site's
     /// fingerprint ([`folder_for`]).
     machines: BTreeMap<String, String>,
@@ -172,7 +189,8 @@ impl Settings {
         json!({"on": self.on, "sealed": self.sealed, "folder": self.folder,
             "from_hour": self.from_hour, "to_hour": self.to_hour, "limit": self.limit,
             "keep_days": self.keep_days, "site": self.site, "library": self.library,
-            "recordings": self.recordings, "machines": self.machines})
+            "recordings": self.recordings, "overdue_days": self.overdue_days,
+            "machines": self.machines})
     }
 
     fn from_json(v: &Value) -> Settings {
@@ -187,6 +205,9 @@ impl Settings {
             site: v["site"].as_bool().unwrap_or(true),
             library: v["library"].as_bool().unwrap_or(true),
             recordings: v["recordings"].as_bool().unwrap_or(true),
+            overdue_days: v["overdue_days"].as_u64().map_or(watch::OVERDUE_DAYS, |d| {
+                d.min(u64::from(watch::OVERDUE_DAYS_MOST)) as u32
+            }),
             machines: v["machines"]
                 .as_object()
                 .map(|m| {
@@ -318,8 +339,9 @@ impl State {
     }
 
     /// `cloud_backup {on?, remote?, folder?, from_hour?, to_hour?, limit?, keep_days?,
-    /// site?, library?, recordings?}` (admins): the fields given. `remote`: `{"kind":
-    /// "folder"|"s3"|"rclone", …}` with its sign-in (Google Drive: [`State::cloud_drive_finish`]).
+    /// site?, library?, recordings?, overdue_days?}` (admins): the fields given.
+    /// `remote`: `{"kind": "folder"|"s3"|"rclone", …}` with its sign-in (Google Drive:
+    /// [`State::cloud_drive_finish`]). `overdue_days`: 0 to 365 (0: not looked at).
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
         let s = {
             let _one = EDIT.lock_ok();
@@ -386,6 +408,17 @@ impl State {
                 return Err("keep_days: 1 to 3650".into());
             }
             s.keep_days = d as u32;
+        }
+        if !v["overdue_days"].is_null() {
+            match v["overdue_days"].as_u64() {
+                Some(d) if d <= u64::from(watch::OVERDUE_DAYS_MOST) => s.overdue_days = d as u32,
+                _ => {
+                    return Err(format!(
+                        "overdue_days: 0 (not looked at) to {}",
+                        watch::OVERDUE_DAYS_MOST
+                    ));
+                }
+            }
         }
         for (k, b) in [
             ("site", &mut s.site),
@@ -608,7 +641,7 @@ impl State {
     pub(super) fn cloud_stop(&self) {
         // (A tick under way ends first: what it starts is stopped here.)
         let _one = TICK.lock_ok();
-        let (backup, ending, sync, sign_in) = {
+        let (backup, ending, sync, sign_in, verifying) = {
             let mut c = self.cloud.lock_ok();
             c.stopped = true;
             (
@@ -616,11 +649,22 @@ impl State {
                 c.ending.take(),
                 c.sync.take(),
                 c.sign_in.take(),
+                c.verify.stop(),
             )
         };
         drop(sign_in);
         if let Some(k) = sync {
             k.stop();
+        }
+        // (A restore rehearsal told to stop above: it sees it within a tenth of a second,
+        // a call to rclone under way aside.)
+        if let Some(v) = verifying
+            && !v.wait_for(STOP_WAIT)
+        {
+            idn_open_protocol::log::log(&format!(
+                "cloud backup: the check still ending {} s after the stop; it ends by itself",
+                STOP_WAIT.as_secs()
+            ));
         }
         let stopping = backup.map(|(_, b)| b.stop_soon()).or(ending);
         if stopping.and_then(|s| s.wait_for(STOP_WAIT)).is_some() {
@@ -660,6 +704,8 @@ impl State {
         if tick {
             self.cloud_tick();
         }
+        // What the copies said, looked at (a failure, a copy overdue, one finished again).
+        self.cloud_watch();
         if self.cloud.lock_ok().asking {
             return;
         }
@@ -828,7 +874,12 @@ impl State {
         };
         // The site's job when it has nothing to copy: said as a job of its own.
         let site_note = (s.on && s.site).then(|| self.site_source().err()).flatten();
-        let c = self.cloud.lock_ok();
+        let mut c = self.cloud.lock_ok();
+        let verify = self.verify_state(&mut c.verify);
+        let copies = match &c.record {
+            Some(r) => r.copies_json(),
+            None => watch::load_record(&self.dir).copies_json(),
+        };
         let mut here = c.backup.as_ref().map(|(_, b)| b.status());
         if let Some(note) = site_note {
             let h = here
@@ -837,8 +888,8 @@ impl State {
                 jobs.insert(
                     0,
                     json!({"name": "site", "folder": "", "running": false, "last_ok": 0,
-                        "last_error": "", "bytes": 0, "files": 0, "retry_at": 0,
-                        "warning": "", "note": note}),
+                        "last_error": "", "failed_at": 0, "bytes": 0, "files": 0,
+                        "retry_at": 0, "warning": "", "note": note}),
                 );
             }
         }
@@ -858,11 +909,14 @@ impl State {
             "on": s.on, "remote": remote, "folder": s.folder, "from_hour": s.from_hour,
             "to_hour": s.to_hour, "limit": s.limit, "keep_days": s.keep_days,
             "site": s.site, "library": s.library, "recordings": s.recordings,
+            "overdue_days": s.overdue_days,
             "machine": own,
             "here": here,
             "signing_in": c.sign_in.is_some(),
             "machines": machines,
             "now_at": c.now_at,
+            "copies": copies,
+            "verify": verify,
             "rclone": idn_cloud::RCLONE_VERSION,
         })
     }

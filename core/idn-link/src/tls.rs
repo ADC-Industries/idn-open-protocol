@@ -6,11 +6,11 @@
 
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::trust::pki::{Anchor, CertInfo, DeviceCreds, KeyFile, fingerprint};
+use rustls::DistinguishedName;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::DistinguishedName;
 use std::io;
 use std::sync::{Arc, Mutex};
 

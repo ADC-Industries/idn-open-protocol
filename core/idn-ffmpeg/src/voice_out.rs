@@ -206,15 +206,23 @@ pub(crate) fn wait_hello(ws: &mut Socket) -> io::Result<Option<serde_json::Value
     Ok(None)
 }
 
-/// The `<idn_talkers>` element for `names` (§E.30): each a `<talker name="…"/>`, its name
-/// escaped as an XML attribute; `<idn_talkers/>` for nobody. Names that would take it past
+/// The `<idn_talkers>` element for `talkers` (§E.30), each (name, lasting id): a
+/// `<talker name="…" id="…"/>`, both escaped as XML attributes, `id` left out where the
+/// talker has none; `<idn_talkers/>` for nobody. Talkers that would take it past
 /// [`TALKERS_MOST`] bytes are left out.
-pub(crate) fn talkers_xml(names: &[String]) -> String {
+pub(crate) fn talkers_xml(talkers: &[(String, Option<String>)]) -> String {
     const END: &str = "</idn_talkers>";
     let mut x = String::from("<idn_talkers>");
     let mut any = false;
-    for n in names {
-        let t = format!("<talker name=\"{}\"/>", attr_escape(n));
+    for (n, id) in talkers {
+        let t = match id {
+            Some(id) => format!(
+                "<talker name=\"{}\" id=\"{}\"/>",
+                attr_escape(n),
+                attr_escape(id)
+            ),
+            None => format!("<talker name=\"{}\"/>", attr_escape(n)),
+        };
         if x.len() + t.len() + END.len() > TALKERS_MOST {
             break;
         }
@@ -227,6 +235,9 @@ pub(crate) fn talkers_xml(names: &[String]) -> String {
     x.push_str(END);
     x
 }
+
+/// A talker as a `talkers` message gives it: (sid, name, lasting key).
+type Talking = (u64, String, Option<String>);
 
 /// Text as an XML attribute value (in double quotes): the five markup characters as
 /// entities, and control characters (which XML 1.0 can't carry) as spaces.
@@ -246,10 +257,11 @@ fn attr_escape(s: &str) -> String {
     o
 }
 
-/// The talkers' names from a `talkers` message (`{"t":"talkers","channel":c,"talkers":
-/// [{"sid","name"}]}`) for channel `ours` (any channel while it isn't known yet), in the
-/// server's order; `None` for another channel's or a message that isn't one.
-fn talkers_of(v: &serde_json::Value, ours: Option<u64>) -> Option<Vec<(u64, String)>> {
+/// Who talks, from a `talkers` message (`{"t":"talkers","channel":c,"talkers":
+/// [{"sid","name","key"}]}`) for channel `ours` (any channel while it isn't known yet), in
+/// the server's order: (sid, name, lasting key; `None` where null, empty or not given);
+/// `None` for another channel's or a message that isn't one.
+fn talkers_of(v: &serde_json::Value, ours: Option<u64>) -> Option<Vec<Talking>> {
     if v["t"] != "talkers" {
         return None;
     }
@@ -266,6 +278,10 @@ fn talkers_of(v: &serde_json::Value, ours: Option<u64>) -> Option<Vec<(u64, Stri
                 (
                     t["sid"].as_u64().unwrap_or(0),
                     t["name"].as_str().unwrap_or("").to_owned(),
+                    t["key"]
+                        .as_str()
+                        .filter(|k| !k.is_empty())
+                        .map(str::to_owned),
                 )
             })
             .collect(),
@@ -312,9 +328,9 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
     }
     let mut limits = effective(channel, site_limits, &each_limits);
     let mut limiter = Limiter::default();
-    // Who talks (sid, name) as the server last said; the element for them, and the one
-    // last sent and when.
-    let mut talking: Vec<(u64, String)> = Vec::new();
+    // Who talks (sid, name, key) as the server last said; the element for them, and the
+    // one last sent and when.
+    let mut talking: Vec<Talking> = Vec::new();
     let mut talkers_now = talkers_xml(&[]);
     let mut sent_talkers: Option<(String, Instant)> = None;
     // When the next block is due: one frame after the last, by the clock.
@@ -369,8 +385,11 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
                     && t != talking
                 {
                     talking = t;
-                    let names: Vec<String> = talking.iter().map(|(_, n)| n.clone()).collect();
-                    talkers_now = talkers_xml(&names);
+                    let who: Vec<(String, Option<String>)> = talking
+                        .iter()
+                        .map(|(_, n, k)| (n.clone(), k.clone()))
+                        .collect();
+                    talkers_now = talkers_xml(&who);
                 }
             }
             Ok(Message::Close(_)) => return Ok(()),
@@ -424,16 +443,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The element: names escaped, nobody as an empty one, and never past the limit.
+    /// The element: names and ids escaped, no `id` where a talker has none, nobody as an
+    /// empty one, and never past the limit.
     #[test]
     fn talkers_are_an_element() {
         assert_eq!(talkers_xml(&[]), "<idn_talkers/>");
         assert_eq!(
-            talkers_xml(&["Alice".into(), "Bob \"B\" <&>'\n".into()]),
-            "<idn_talkers><talker name=\"Alice\"/>\
-             <talker name=\"Bob &quot;B&quot; &lt;&amp;&gt;&apos; \"/></idn_talkers>"
+            talkers_xml(&[
+                ("Alice".into(), Some("alice".into())),
+                ("Bob \"B\" <&>'\n".into(), None),
+                ("Phone".into(), Some("handset:7<&\"".into())),
+            ]),
+            "<idn_talkers><talker name=\"Alice\" id=\"alice\"/>\
+             <talker name=\"Bob &quot;B&quot; &lt;&amp;&gt;&apos; \"/>\
+             <talker name=\"Phone\" id=\"handset:7&lt;&amp;&quot;\"/></idn_talkers>"
         );
-        let many: Vec<String> = (0..500).map(|i| format!("Talker number {i}")).collect();
+        // A receiver that reads the name alone still finds it, the id beside it.
+        let x = talkers_xml(&[("Phone".into(), Some("handset:7".into()))]);
+        let e = idn_open_protocol::xml::parse(&x).unwrap();
+        let t = e.children_named("talker").next().unwrap();
+        assert_eq!(
+            (t.attr("name"), t.attr("id")),
+            (Some("Phone"), Some("handset:7"))
+        );
+        let many: Vec<(String, Option<String>)> = (0..500)
+            .map(|i| (format!("Talker number {i}"), Some(format!("handset:{i}"))))
+            .collect();
         let x = talkers_xml(&many);
         assert!(x.len() <= TALKERS_MOST, "{} bytes", x.len());
         assert!(x.ends_with("</idn_talkers>"));
@@ -445,12 +480,25 @@ mod tests {
     #[test]
     fn talkers_and_frames_from_messages() {
         let m = json!({"t": "talkers", "channel": 4,
-            "talkers": [{"sid": 7, "name": "Alice"}, {"sid": 9, "name": "Bob"}]});
+            "talkers": [{"sid": 7, "name": "Alice", "key": "alice"},
+                        {"sid": 9, "name": "Bob", "key": "handset:3"},
+                        {"sid": 11, "name": "Visitor (guest)", "key": null}]});
         assert_eq!(
             talkers_of(&m, Some(4)),
-            Some(vec![(7, "Alice".to_owned()), (9, "Bob".to_owned())])
+            Some(vec![
+                (7, "Alice".to_owned(), Some("alice".to_owned())),
+                (9, "Bob".to_owned(), Some("handset:3".to_owned())),
+                (11, "Visitor (guest)".to_owned(), None),
+            ])
         );
-        assert_eq!(talkers_of(&m, None).map(|t| t.len()), Some(2));
+        // A server that gives no key: the names alone.
+        let old = json!({"t": "talkers", "channel": 4,
+            "talkers": [{"sid": 7, "name": "Alice"}]});
+        assert_eq!(
+            talkers_of(&old, Some(4)),
+            Some(vec![(7, "Alice".to_owned(), None)])
+        );
+        assert_eq!(talkers_of(&m, None).map(|t| t.len()), Some(3));
         assert_eq!(talkers_of(&m, Some(5)), None);
         assert_eq!(talkers_of(&json!({"t": "hello"}), Some(4)), None);
         let empty = json!({"t": "talkers", "channel": 4, "talkers": []});

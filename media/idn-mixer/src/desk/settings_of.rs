@@ -186,9 +186,12 @@ impl Settings {
                 stereo: true,
                 ..Default::default()
             },
+            // The aux buses feed the wedges and in-ears, where feedback happens: watched
+            // for it (reported, nothing changed in the sound) from the start (§M.31).
             aux: (1..=AUX)
                 .map(|i| Bus {
                     name: format!("Aux {i}"),
+                    feedback: crate::feedback::FeedbackMode::Detect,
                     ..Default::default()
                 })
                 .collect(),
@@ -278,6 +281,7 @@ impl Settings {
             iem_control: false,
             iem_meter_hz: crate::iem::METER_HZ,
             includes_iem: false,
+            feedback: Default::default(),
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -455,6 +459,7 @@ impl Settings {
             self.clock_device.clear();
         }
         self.normalise_endpoint_ids();
+        self.feedback = self.feedback.bounded();
         if !CLOCKS.contains(&self.clock.as_str())
             || (self.clock == "device" && self.clock_device.is_empty())
         {
@@ -473,6 +478,17 @@ impl Settings {
         } else {
             0.0
         };
+        let within = |v: f32, lo: f32, hi: f32, or: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { or }
+        };
+        self.talkback.iem_db = within(self.talkback.iem_db, -40.0, 10.0, 0.0);
+        self.talkback.iem_dim_db = within(self.talkback.iem_dim_db, -40.0, 0.0, 0.0);
+        // (Mix ids as a mix takes them, each once.)
+        let mut seen = std::collections::BTreeSet::new();
+        self.talkback
+            .iem_mixes
+            .retain(|m| crate::iem::valid_id(m) && seen.insert(m.clone()));
+        self.talkback.iem_mixes.truncate(crate::iem::MAX_MIXES);
         // The new auxes (9–16 on a desk of before 2026-11-08) on only if every one was.
         let all = self.talkback.aux.iter().all(|&a| a);
         self.talkback.aux.resize(AUX, all);

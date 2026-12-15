@@ -42,6 +42,9 @@ struct Session {
     flags: u8,
     /// Its holder, for the state and the audit.
     who: Who,
+    /// The mix it plays, as far as the desk knows (§M.26): an `iem:` token's first until
+    /// the phone says (`iem_playing`); none for other tokens until then.
+    playing: Option<String>,
     claims: Option<Claims>,
     last: Instant,
     checked: Instant,
@@ -385,6 +388,7 @@ impl Hub {
                     "user": x.who.user,
                     "name": x.who.name,
                     "scope": x.who.scope.as_string(),
+                    "mix": x.playing,
                     "address": x.addr.to_string(),
                     "unicast": x.flags & wire::WANT_UNICAST != 0,
                     "multicast": x.flags & wire::WANT_MULTICAST != 0,
@@ -406,16 +410,46 @@ impl Hub {
         })
     }
 
-    /// The phones on mix `id` now (§M.28, the mix's `who`): those holding its
-    /// `iem:<mix>` token; each holder's name.
+    /// The phones on mix `id` now (§M.28, the mix's `who`): those playing it (an
+    /// `iem:` token's first mix until the phone says another); each holder's name.
     pub fn phones_on(&self, id: &str) -> Vec<Value> {
         self.sessions
             .lock_ok()
             .map
             .values()
-            .filter(|x| matches!(&x.who.scope, Scope::Iem(m) if m == id))
+            .filter(|x| x.playing.as_deref() == Some(id))
             .map(|x| json!({"name": x.who.name, "user": x.who.user}))
             .collect()
+    }
+
+    /// `who`'s phone session `client` plays `mix` now (§M.26 `iem_playing`): one of its
+    /// `iem:` token's mixes, or for a `read` or `control` token any. `Ok(true)` when that
+    /// changed what the desk knew.
+    pub fn set_playing(&self, who: &Who, client: u64, mix: &str) -> Result<bool, String> {
+        if let Scope::Iem(mine) = &who.scope
+            && !mine.iter().any(|m| m == mix)
+        {
+            return Err(super::scoped::outside_mix(
+                &mine.join(","),
+                &format!("mix {mix:?}"),
+            ));
+        }
+        if matches!(who.scope, Scope::Bus(_)) {
+            return Err("a bus token has no IEM session".into());
+        }
+        let mut s = self.sessions.lock_ok();
+        let x = s
+            .map
+            .get_mut(&client)
+            .ok_or_else(|| format!("no IEM session {client:016x}"))?;
+        if x.who.user != who.user {
+            return Err("this client's session is another user's".into());
+        }
+        if x.playing.as_deref() == Some(mix) {
+            return Ok(false);
+        }
+        x.playing = Some(mix.to_owned());
+        Ok(true)
     }
 
     /// The phones' meters now (idn-iem.md §I.7.1): `{"seq", "ch": {"<id>": [peak dB,
@@ -919,10 +953,7 @@ fn sweep(sh: &Shared) {
         }
         if !keep {
             ended.push((x.who.clone(), *client));
-            let mix = match &x.who.scope {
-                Scope::Iem(m) => Some(m.clone()),
-                _ => None,
-            };
+            let mix = x.playing.clone();
             let why = if quiet { "timeout" } else { "token" };
             dropped.push((why, mix, x.addr, x.who.clone(), *client));
         }
@@ -1146,12 +1177,21 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
         sh.audit_iem(&who, "iem_subscribe", client, Some("too many sessions"));
         return refuse(Status::Full, "too many sessions");
     }
+    // A renewed session keeps the mix it said it plays while its token allows it.
+    let before = s.map.get(&client).and_then(|x| x.playing.clone());
+    let playing = match &who.scope {
+        Scope::Iem(mine) => before
+            .filter(|p| mine.contains(p))
+            .or_else(|| mine.first().cloned()),
+        _ => before,
+    };
     let old = s.map.insert(
         client,
         Session {
             addr: from,
             flags: req.flags,
             who: who.clone(),
+            playing,
             claims,
             last: Instant::now(),
             checked: Instant::now(),
@@ -1265,6 +1305,7 @@ mod ready_tests {
             addr: addr.parse().unwrap(),
             flags,
             who: Who::host("t"),
+            playing: None,
             claims: None,
             last: Instant::now(),
             checked: Instant::now(),

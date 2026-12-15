@@ -32,6 +32,7 @@ use workers::*;
 mod commands;
 pub mod controls;
 pub mod describe;
+mod feedback;
 mod network_routing;
 mod problems;
 pub mod scoped;
@@ -148,8 +149,12 @@ impl Default for ConsoleConfig {
     }
 }
 
-/// Who talks on each routed input (its source's name): the names and when last told.
-pub(crate) type Talkers = BTreeMap<String, (Vec<String>, Instant)>;
+/// Who talks on each routed input (its source's name): each talker's name and lasting id
+/// (where the sender gives one), and when last told.
+pub(crate) type Talkers = BTreeMap<String, (Vec<(String, Option<String>)>, Instant)>;
+
+/// A host-fed input lane and its channels' map to desk inputs (channel, desk input).
+type HostFeed = (Lane, Vec<(usize, u16)>);
 
 struct Shared {
     cfg: ConsoleConfig,
@@ -170,7 +175,7 @@ struct Shared {
     input: Arc<Mixer>,
     /// Host-fed input lanes by name ([`Console::feed`]), apart from the routed ones, each
     /// with its channels' map to desk inputs as last fed (made again only when it changes).
-    feeds: Mutex<BTreeMap<String, (Lane, Vec<(usize, u16)>)>>,
+    feeds: Mutex<BTreeMap<String, HostFeed>>,
     /// When each transmitter's sound last arrived: a backup input's failover goes by it
     /// (a stopped transmitter keeps its route and lane).
     heard: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -280,6 +285,9 @@ struct Shared {
     origin: Mutex<Vec<String>>,
     /// The named output endpoints' IDN outputs.
     endpoints: endpoints::Endpoints,
+    /// Feedback detection's analysis of the buses (§M.31), run by its own thread. Taken
+    /// before `desk`, never while it is held.
+    feedback: Mutex<crate::feedback::Watch>,
 }
 
 /// The switcher as audio follows video hears it (§M.12).
@@ -332,6 +340,8 @@ pub struct Console {
     /// Connects the X32 the settings name and turns its changes into new versions
     /// (§M.23.1).
     x32_watch: Option<std::thread::JoinHandle<()>>,
+    /// Feedback detection's analysis (§M.31).
+    feedback: Option<std::thread::JoinHandle<()>>,
     cards: Option<Cards>,
     /// Saves the desk through `shutdown`'s hooks (a stop within a second of a change
     /// lost it); `shutdown::install` is the application's choice.
@@ -427,9 +437,12 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
         c.shown = d.shown;
         c.safe = d.safe;
     }
+    // Feedback detection too (§M.31): which buses are watched and how, the desk's.
+    s.feedback = desk.feedback;
     for k in 0..BUS_STRIPS {
         if let (Some(b), Some(d)) = (s.bus_mut(k), desk.bus(k)) {
             b.safe = d.safe;
+            b.feedback = d.feedback;
         }
     }
 }
@@ -550,10 +563,12 @@ fn recalled(snapshot: &Settings, desk: &Settings, scope: &SnapshotRecallScope) -
         }
     }
     if scope.buses {
+        // (A bus's feedback detection is the desk's, §M.31.)
         let take = |o: &mut Bus, sc: &Bus| {
             if !o.safe {
                 *o = Bus {
                     safe: o.safe,
+                    feedback: o.feedback,
                     ..sc.clone()
                 };
             }
@@ -700,6 +715,7 @@ impl Console {
             follow: Some(threads.follow),
             switcher_outputs: threads.switcher_outputs,
             x32_watch: Some(threads.x32_watch),
+            feedback: Some(threads.feedback),
             cards,
             _on_stop: on_stop,
         })
@@ -720,14 +736,12 @@ impl Console {
     /// OSC, a snapshot cue; §M.25). Locked (§M.11), only `lock`. Refused outside their
     /// scope ([`Console::permits`]: read-only, one bus); their front checks that first
     /// for its own answer (HTTP's 403).
-    pub fn command_as(
-        &self,
-        who: &idn_web::Who,
-        cmd: &str,
-        v: &Value,
-    ) -> Result<(), String> {
+    pub fn command_as(&self, who: &idn_web::Who, cmd: &str, v: &Value) -> Result<(), String> {
         let done = if let Err(e) = self.permits(who, cmd, v) {
             Err(e)
+        } else if cmd == "iem_playing" {
+            // (Whose phone it is matters: not a command of the desk's own.)
+            self.iem_playing(who, v)
         } else if self.locked() && !works_locked(cmd) {
             Err("the desk is locked".to_owned())
         } else {
@@ -967,6 +981,9 @@ impl Drop for Console {
             let _ = t.join();
         }
         if let Some(t) = self.x32_watch.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.feedback.take() {
             let _ = t.join();
         }
         for t in self.iem_threads.drain(..) {

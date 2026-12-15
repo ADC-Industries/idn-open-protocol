@@ -634,12 +634,11 @@ mod tests {
         use crate::users::{Role, Users};
         use idn_open_protocol::trust::token::Scope;
         let dir = idn_common::testing::TempDir::new("idn-sm-voice-token");
-        let a =
-            idn_authority::Authority::open(idn_authority::AuthorityConfig {
-                state_dir: dir.join("authority"),
-                passphrase: Some("voice".into()),
-            })
-            .unwrap();
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: dir.join("authority"),
+            passphrase: Some("voice".into()),
+        })
+        .unwrap();
         let users = Users::new(&dir);
         users
             .set("ann", Some("a long password"), Some(Role::Viewer))
@@ -801,12 +800,11 @@ mod tests {
         let dir = idn_common::testing::TempDir::new("idn-sm-voice-info");
         let rt = runtime();
         let _g = rt.enter();
-        let a =
-            idn_authority::Authority::open(idn_authority::AuthorityConfig {
-                state_dir: dir.join("authority"),
-                passphrase: Some("voice".into()),
-            })
-            .unwrap();
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: dir.join("authority"),
+            passphrase: Some("voice".into()),
+        })
+        .unwrap();
         let parts = super::Parts {
             public_urls: None,
             dir: dir.join("sm"),
@@ -932,12 +930,11 @@ mod tests {
         use crate::users::{Role, Users};
         use idn_open_protocol::trust::token::Scope;
         let dir = idn_common::testing::TempDir::new("idn-sm-voice-token-ok");
-        let a =
-            idn_authority::Authority::open(idn_authority::AuthorityConfig {
-                state_dir: dir.join("authority"),
-                passphrase: Some("voice".into()),
-            })
-            .unwrap();
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: dir.join("authority"),
+            passphrase: Some("voice".into()),
+        })
+        .unwrap();
         let users = Users::new(&dir);
         users
             .set("ann", Some("a long password"), Some(Role::Operator))

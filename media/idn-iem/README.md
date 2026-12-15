@@ -25,23 +25,21 @@ with CMake by `opusic-c` (BSD-3-Clause). TLS is rustls with ring (no OpenSSL), t
 channel tungstenite; talkback adds idn-voice-client (quinn, tokio; built for Android as
 it is). Nothing else is native.
 
-| Target | Rust target | Crate type | Notes |
-|---|---|---|---|
-| Android arm64 | `aarch64-linux-android` | `cdylib` (`libidn_iem.so`) | the NDK's clang and CMake toolchain (`cargo ndk -t arm64-v8a`, or `CC_aarch64_linux_android`, `AR_…`, `ANDROID_NDK_HOME` set); minSdk 24+ |
-| Android x86-64 (emulator) | `x86_64-linux-android` | `cdylib` | as above |
-| iOS | `aarch64-apple-ios` | `staticlib` (`libidn_iem.a`) | Xcode's clang; wrap in an XCFramework with the simulator's `aarch64-apple-ios-sim` |
+**Android:** IDN builds it: `idn-iem-VER-TAG.aar` (a release asset; crate
+`media/idn-iem-android`) holds it for arm64-v8a, armeabi-v7a and x86_64 with a Kotlin
+API and low-latency AAudio sound in and out. Its guide: `docs/ANDROID-IEM.md`. Android
+14 (API 34) or later.
 
-The crate type is chosen at build time, so IDN's own builds stay plain Rust libraries:
+**iOS and other C hosts:** the C ABI below, built as a static library (the crate type is
+chosen at build time, so IDN's own builds stay plain Rust libraries):
 
 ```sh
-# Android (with cargo-ndk):
-cargo ndk -t arm64-v8a rustc -p idn-iem --lib --release --crate-type cdylib
-# iOS:
+# iOS (Xcode's clang; wrap in an XCFramework with the simulator's aarch64-apple-ios-sim):
 cargo rustc -p idn-iem --lib --release --target aarch64-apple-ios --crate-type staticlib
 ```
 
-(Not yet built for Android or iOS in IDN's lab: the host has neither toolchain. The
-library is checked for Linux and Windows, and linked from C as a `staticlib` on Linux.)
+(Not yet built for iOS in IDN's lab: the host has no Apple toolchain. The C ABI is
+checked on Linux, linked from C as a `staticlib`.)
 
 Without the `play` feature (the default) there is no audio-output dependency: the app
 plays the mix with its own low-latency output and pulls it with `idn_iem_render`.
@@ -60,6 +58,7 @@ idn_iem_render(rx, buffer, frames);
 char *mix = idn_iem_mix_json(rx);        // {"id","name","master_db","channels":{"3":{"level_db",...}}}
 char *chans = idn_iem_channels_json(rx); // [{"id":3,"name":"Keys L","pair":4,"side":"L"},...]
 idn_iem_string_free(mix); idn_iem_string_free(chans);
+idn_iem_set_mix(rx, "keys");             // another of idn_iem_mixes_json's, no reconnect
 idn_iem_set_level(rx, 3, -6.0f);         // a fader (a pair by either side)
 idn_iem_set_pan(rx, 3, 0.25f);           // a pair: its balance
 idn_iem_set_mute(rx, 5, 1); idn_iem_set_solo(rx, 2, 1); idn_iem_set_master(rx, -3.0f);
@@ -103,8 +102,14 @@ Long` …) over these functions; render from an Oboe callback into a `FloatArray
   its SHA-256 fingerprint (`"ca_sha256"`) as the desk prints it; once that machine joins
   a site, its port presents the site's certificate instead, and only the site CA works.
 - **Token:** a site token from the Site Manager, `iem:<mix>` for a musician (its own mix
-  only: the library learns which from the desk). `control` and `read` tokens need
-  `"mix"`. Renew it before it expires with `idn_iem_set_token`.
+  only: the library learns which from the desk), or `iem:<mix>,<mix>,…` for one who
+  plays several (the first unless `"mix"` names another). `control` and `read` tokens
+  need `"mix"`. Renew it before it expires with `idn_iem_set_token`.
+- **Switching mixes:** `idn_iem_mixes_json` lists the mixes it may play (`[{"id",
+  "name"}]`: the token's, or every mix for a `read`/`control` token);
+  `idn_iem_set_mix(rx, "keys")` plays another at once, with no reconnect (the sound
+  keeps going, a `mix_changed` event follows, the desk shows the phone on its new mix).
+  Changes to the old mix not yet sent (15 ms at most) are dropped.
 - **Transport:** `auto` (multicast when the desk sends it and audio arrives within
   `multicast_wait_ms`, 1.5 s; unicast otherwise, or if multicast stops), `unicast`, or
   `multicast`; `idn_iem_set_transport` changes it live. Multicast on a phone needs:

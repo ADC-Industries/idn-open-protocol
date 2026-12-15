@@ -116,6 +116,9 @@ fn samples() -> Vec<Command> {
             main: None,
             dim_main: Some(-10.0),
             to_iem: Some(true),
+            iem_mixes: Some(vec!["bass".into()]),
+            iem_db: Some(-3.0),
+            iem_dim_db: Some(-12.0),
         },
         Command::Button {
             button: 1,
@@ -125,6 +128,18 @@ fn samples() -> Vec<Command> {
         Command::Press { button: 2 },
         Command::ClearSolo {},
         Command::LoudnessReset {},
+        Command::FeedbackClear {
+            bus: None,
+            group: None,
+            matrix: None,
+            fx: None,
+        },
+        Command::FeedbackClear {
+            bus: Some(BusRef::Aux(2)),
+            group: None,
+            matrix: None,
+            fx: None,
+        },
         Command::RecordStart {
             channels: None,
             name: None,
@@ -162,6 +177,11 @@ fn samples() -> Vec<Command> {
             clock_device: Some("STAGE (Desk A)".into()),
             iem_control: Some(true),
             iem_meter_hz: Some(10),
+            feedback: Some(FeedbackPatch {
+                notch_db: Some(6.0),
+                notch_hold_s: Some(0.0),
+                ..Default::default()
+            }),
         },
         Command::Preamp {
             n: 1,
@@ -435,6 +455,7 @@ fn typed_round_trips() {
                 clock_device: None,
                 iem_control: None,
                 iem_meter_hz: None,
+                feedback: None,
             },
             json!({"automix": true, "block": 64, "rate": 96000, "output_delay": [null, 5.0]}),
         ),
@@ -585,19 +606,31 @@ fn the_typed_routing_reads_the_matrix() {
     .unwrap();
     assert_eq!(v.desk.receiver, "Desk");
     let tx = &v.audio.transmitters[0];
-    assert_eq!((tx.name.as_str(), tx.channels, tx.machine.as_str()), ("Desk out", 8, "FOH"));
+    assert_eq!(
+        (tx.name.as_str(), tx.channels, tx.machine.as_str()),
+        ("Desk out", 8, "FOH")
+    );
     assert_eq!(tx.labels, ["Main L", "Main R"]);
     let rx = &v.audio.receivers[0];
-    assert_eq!((rx.name.as_str(), rx.channels, rx.latency_ms), ("Desk", 32, Some(10)));
+    assert_eq!(
+        (rx.name.as_str(), rx.channels, rx.latency_ms),
+        ("Desk", 32, Some(10))
+    );
     let r = &rx.routes[0];
-    assert_eq!((r.ch, r.tx.as_str(), r.tx_ch), (Some(3), "STAGE (Stage box)", Some(0)));
+    assert_eq!(
+        (r.ch, r.tx.as_str(), r.tx_ch),
+        (Some(3), "STAGE (Stage box)", Some(0))
+    );
     assert!(r.signal);
     assert_eq!(r.via.as_deref(), Some("network"));
     assert_eq!(r.cast.as_deref(), Some("multicast"));
     assert_eq!(r.lock.as_ref().map(|l| l.state.as_str()), Some("locked"));
     assert_eq!(r.cost, None);
     let idle = &rx.routes[1];
-    assert_eq!((idle.ch, idle.signal, idle.via.as_deref()), (Some(4), false, None));
+    assert_eq!(
+        (idle.ch, idle.signal, idle.via.as_deref()),
+        (Some(4), false, None)
+    );
     assert_eq!(idle.lock, None);
     assert_eq!(v.network[0].channels, Some(16));
     assert_eq!(v.network[1].channels, None);

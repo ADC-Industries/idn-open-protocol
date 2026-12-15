@@ -241,6 +241,8 @@ struct Shared {
     streams: crate::machine::streams::Streams,
     /// Large files over the link (idn-link.md §L.9.2).
     files: Arc<crate::machine::files::NodeFiles>,
+    /// One way of a link test runs now (idn-link.md §L.4.9): a second at once is refused.
+    link_test: std::sync::atomic::AtomicBool,
 }
 
 /// The active site ([`Shared::site`]).
@@ -413,6 +415,7 @@ impl LinkClient {
             },
             streams: Default::default(),
             files,
+            link_test: Default::default(),
         }));
         node.follow_outbox(site.as_ref());
         // Copies in `files/out/` no offer in the outbox is for (the Node stopped between

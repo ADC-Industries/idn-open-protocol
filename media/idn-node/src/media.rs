@@ -16,7 +16,7 @@ use idn_open_protocol::channel::{FileInfo, FileSink, Handler, PathSink, Peer, Re
 use idn_web::{Request, Response};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, Weak};
 /// The port of the links that play library items directly (HTTP, ranges).
 pub const LINK_PORT: u16 = idn_common::ports::MEDIA_LINK;
 /// The most a link's answer carries at once (players ask for the rest as they go).
-const LINK_CHUNK: u64 = 8 << 20;
+const LINK_CHUNK: u64 = lib::proxy::CHUNK;
 
 /// Offers whose id starts so are media files (other uses of the channel are left alone).
 pub const ID_PREFIX: &str = "media:";
@@ -414,41 +414,13 @@ impl Media {
                 _ => return not_found(),
             }
         };
-        let Ok(mut f) = std::fs::File::open(&path) else {
-            return not_found();
-        };
-        let size = f.metadata().map_or(0, |m| m.len());
-        let (start, end) = match r.header("range").and_then(|v| range(v, size)) {
-            Some(x) => x,
-            None if r.header("range").is_some() => {
-                return Response::new("416 Range Not Satisfiable", "text/plain", "")
-                    .with("Content-Range", &format!("bytes */{size}"));
-            }
-            None => (0, size.saturating_sub(1)),
-        };
-        let end = end.min(start + LINK_CHUNK - 1);
-        // (A HEAD answers without the bytes: no room made for them.)
-        let mut body = vec![
-            0u8;
-            if size == 0 || r.method == "HEAD" {
-                0
-            } else {
-                (end - start + 1) as usize
-            }
-        ];
-        if r.method == "GET"
-            && (f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut body).is_err())
-        {
-            return Response::json_err("500 Internal Server Error", "read");
-        }
         let ctype = match lib::kind_of(&path.to_string_lossy()) {
             Some("picture") => "image/jpeg",
             Some("sound") => "audio/mpeg",
             _ => "video/mp4",
         };
-        Response::new("206 Partial Content", ctype, body)
-            .with("Accept-Ranges", "bytes")
-            .with("Content-Range", &format!("bytes {start}-{end}/{size}"))
+        // (The same byte ranges as IDN Data's preview copies.)
+        lib::proxy::file_answer(&r.method, r.header("range"), &path, ctype, LINK_CHUNK)
     }
 
     /// A download a program asked for (§N.26): written for IDN Data to pick up; its id.
@@ -664,25 +636,6 @@ impl FileSink for Counting {
     }
 }
 
-/// A `Range: bytes=A-B` / `bytes=A-` / `bytes=-N` of a file of `size` bytes, as (first,
-/// last); `None` when it isn't one that fits.
-fn range(v: &str, size: u64) -> Option<(u64, u64)> {
-    let r = v.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
-    let (a, b) = r.split_once('-')?;
-    if size == 0 {
-        return None;
-    }
-    let (start, end) = match (a.trim(), b.trim()) {
-        ("", n) => {
-            let n: u64 = n.parse().ok()?;
-            (size.saturating_sub(n), size - 1)
-        }
-        (a, "") => (a.parse().ok()?, size - 1),
-        (a, b) => (a.parse().ok()?, b.parse::<u64>().ok()?.min(size - 1)),
-    };
-    (start <= end && start < size).then_some((start, end))
-}
-
 impl Handler for Media {
     /// The library's requests (§N.26): only with the library on.
     fn on_request(&self, from: &Peer, kind: &str, payload: Vec<u8>) -> Reply {
@@ -709,6 +662,25 @@ impl Handler for Media {
             kinds::THUMB => match item() {
                 Some(_) => std::fs::read(lib::thumb_file(&dir, &id()))
                     .map_err(|_| "no thumbnail".to_owned()),
+                None => Err("no such item".into()),
+            },
+            // A link to its preview copy (IDN Data makes it, by the item's lasting id).
+            kinds::PROXY => match item() {
+                Some((rel, _)) => {
+                    let p = lib::proxy_file(&dir, &id());
+                    match std::fs::metadata(&p) {
+                        Ok(m) if m.is_file() => {
+                            // (Named as the item, as an MP4: what a player shows.)
+                            let name = rel.rsplit('/').next().unwrap_or(&rel);
+                            let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+                            self.link(&format!("{stem}.mp4"), p).map(|mut v| {
+                                v["size"] = json!(m.len());
+                                v.to_string().into_bytes()
+                            })
+                        }
+                        _ => Err("no preview copy (yet)".into()),
+                    }
+                }
                 None => Err("no such item".into()),
             },
             kinds::LINK => match item() {

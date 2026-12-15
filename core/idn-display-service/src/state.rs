@@ -99,6 +99,7 @@ impl Service {
             },
             stats: status.stats,
             settings: saved.settings,
+            tv: g.tv.get(name).cloned(),
             adapter: r.and_then(|r| r.ready.as_ref()).map(|(_, a)| a.clone()),
             listed: listed.map(|(n, s)| Listed {
                 number: n,
@@ -151,6 +152,18 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
             ),
         ),
         "recovered" => ("ok", format!("{screen}: {feed} is back")),
+        "tv" => ("info", crate::tv::tv_words(screen, f)),
+        "tv_asked" => (
+            "info",
+            format!(
+                "{screen}: the TV asked {}",
+                match f["ask"].as_str() {
+                    Some("input") => "on, to this input",
+                    Some("standby") => "to standby",
+                    _ => "on",
+                }
+            ),
+        ),
         "format" => ("info", format!("{screen}: {feed} changed its format")),
         "decoder_trouble" => (
             "warning",
@@ -376,6 +389,9 @@ pub struct ScreenView {
     pub status: StatusView,
     pub stats: idn_display_proto::proto::Stats,
     pub settings: Settings,
+    /// Its TV over HDMI-CEC; missing: none reached (no adapter for it, or `cec` off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tv: Option<crate::tv::TvView>,
     /// The GPU drawing it.
     pub adapter: Option<String>,
     /// Listed now: its number (from 1), size, refresh, place and modes.

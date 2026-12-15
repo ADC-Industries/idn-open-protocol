@@ -6,6 +6,8 @@ step with the picture, and serves the same display API as a desktop display box 
 API, `docs/MEDIA-API.md` §9). Your app draws its own screens (not connected, identify, the
 logo); the library tells it when.
 
+(A musician's phone as an in-ear monitor is another library: `docs/ANDROID-IEM.md`.)
+
 - **Library:** `idn-android-VER-TAG.aar`, a release asset of IDN, not on Maven.
   - It holds the Kotlin API `org.idn.android.IdnDisplay` and the native library for
     arm64-v8a, armeabi-v7a (many TV devices run 32-bit Android) and x86_64 (the emulator).
@@ -28,7 +30,7 @@ logo); the library tells it when.
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.30-Beta65.aar"))
+    implementation(files("libs/idn-android-0.4.31-Beta66.aar"))
 }
 ```
 

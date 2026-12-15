@@ -632,11 +632,13 @@ fn an_iem_token_mixes_its_own_mix_alone() {
     assert_eq!(
         keys,
         [
-            "channels", "error", "layout", "locked", "mix", "name", "scope", "version"
+            "channels", "error", "layout", "locked", "mix", "mixes", "name", "scope", "version"
         ]
         .into()
     );
     assert_eq!(st["mix"]["id"], "drums");
+    assert_eq!(st["mixes"][0]["id"], "drums");
+    assert_eq!(st["mixes"].as_array().map(Vec::len), Some(1));
     assert_eq!(st["channels"][0]["name"], "Snare");
     assert!(!st.to_string().contains("\"keys\""), "{st}");
     let (code, desc) = d.call(&alice, "GET", "/api/v1/iem", &Value::Null);

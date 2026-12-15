@@ -359,8 +359,15 @@ impl LinkClient {
                     me.0.files.serve(s, r, &it).await;
                     return;
                 }
+                // One way of a link test (idn-link.md §L.4.9): a burst on this stream.
+                if it.op == wire::OP_LINK && it.kind == crate::bandwidth::TEST {
+                    crate::bandwidth::answer(s, r, &it, &me.0.link_test).await;
+                    return;
+                }
                 let (st, p) = match it.op {
-                    wire::OP_PING => (wire::ST_OK, Vec::new()),
+                    // Answered with this side's packet counts on QUIC, for the Site
+                    // Manager's loss figure up (idn-link.md §L.4.9).
+                    wire::OP_PING => (wire::ST_OK, me.ping_answer()),
                     wire::OP_CONFIG => {
                         me.apply_config(&it.payload, &creds, &site, false);
                         (wire::ST_OK, Vec::new())
@@ -378,6 +385,22 @@ impl LinkClient {
                 };
                 let _ = wire::write_answer(&mut s, st, &p).await;
             });
+        }
+    }
+}
+
+impl LinkClient {
+    /// The answer to the Site Manager's ping: `{"sent_packets", "lost_packets"}` of this
+    /// side of a QUIC link, nothing on the WebSocket (idn-link.md §L.4.9).
+    fn ping_answer(&self) -> Vec<u8> {
+        let Some(st) = self.link_now().map(|l| l.stats()) else {
+            return Vec::new();
+        };
+        match st.sent_packets.zip(st.lost_packets) {
+            Some((sent, lost)) => serde_json::json!({"sent_packets": sent, "lost_packets": lost})
+                .to_string()
+                .into_bytes(),
+            None => Vec::new(),
         }
     }
 }

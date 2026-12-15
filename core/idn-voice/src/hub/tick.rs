@@ -6,9 +6,11 @@ use idn_voice_audio::reason;
 impl Hub {
     // ---- time
 
-    /// Every quarter second: half-duplex limits, the longest talk, unanswered calls.
+    /// Every quarter second: half-duplex limits, the longest talk, unanswered calls,
+    /// handsets past their expiry.
     pub fn tick(&self) {
         self.follow_users();
+        self.handset_expire();
         let mut st = self.st.lock_ok();
         let now = Instant::now();
         let silence = Duration::from_secs(st.settings.talk_silence_s as u64);

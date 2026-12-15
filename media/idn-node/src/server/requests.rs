@@ -246,7 +246,7 @@ impl NodeCore {
 
     /// The media folder's index, for a program on this machine (IDN Data, §N.26):
     /// `<library json="{op, …}"/>` → `<ok json="…"/>` (`LibraryServer::local`: rescan,
-    /// set, move, delete, import).
+    /// set, move, delete, import, the preview copies' settings).
     fn req_library(&self, rq: &Req<'_>) -> Element {
         let v: serde_json::Value = match serde_json::from_str(rq.m.attr("json").unwrap_or("")) {
             Ok(v) => v,
@@ -588,10 +588,8 @@ impl NodeCore {
             .attr(channels_attr)
             .and_then(|c| c.parse::<u16>().ok())
             .filter(|c| (1..=idn_open_protocol::node::routing::MAX_CHANNELS).contains(c));
-        if kind == "audio_rx" {
-            if name.trim().is_empty() || channels.is_none() {
-                return rq.error("bad", "a receiver needs a name and 1 to 256 channels");
-            }
+        if kind == "audio_rx" && (name.trim().is_empty() || channels.is_none()) {
+            return rq.error("bad", "a receiver needs a name and 1 to 256 channels");
         }
         let reg = Reg {
             kind: kind.clone(),

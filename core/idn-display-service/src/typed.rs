@@ -84,6 +84,10 @@ pub enum Command {
         /// What it shows with no feed: `desktop` or `fallback`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idle: Option<Idle>,
+        /// The HDMI-CEC adapter its TV is reached by: `auto` (or empty) for the one on the
+        /// screen's connector, `off`, or a device (`/dev/cec0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cec: Option<String>,
     },
     /// The screen's number and name (and feed), large over its picture, for `seconds`
     /// (default 5, 0.5 to 600): one screen, or `"all"`. A screen with no feed shows it on
@@ -109,6 +113,23 @@ pub enum Command {
     Restart { screen: ScreenRef },
     /// The API on the network on or off (kept); on this machine it stays open.
     Lan { on: bool },
+    /// The screen's TV over HDMI-CEC: `power` on or to standby, and with `input` the TV
+    /// switched to this machine (turned on first). Answered once the TV took the message.
+    Tv {
+        screen: ScreenRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        power: Option<TvPowerAsk>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<bool>,
+    },
+}
+
+/// The power a `tv` command asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TvPowerAsk {
+    On,
+    Standby,
 }
 
 #[cfg(test)]
@@ -124,6 +145,7 @@ impl Command {
             Command::TestPattern { .. } => "test_pattern",
             Command::Restart { .. } => "restart",
             Command::Lan { .. } => "lan",
+            Command::Tv { .. } => "tv",
         }
     }
 
@@ -180,6 +202,24 @@ mod tests {
             _ => panic!(),
         }
         assert!(s(json!({"screen": "DP-2", "fit": "zoom"})).is_err());
+        let c: Command = serde_json::from_value(
+            json!({"cmd": "tv", "body": {"screen": 1, "power": "on", "input": true}}),
+        )
+        .unwrap();
+        assert_eq!(
+            c,
+            Command::Tv {
+                screen: ScreenRef::Number(1),
+                power: Some(TvPowerAsk::On),
+                input: Some(true)
+            }
+        );
+        assert!(
+            serde_json::from_value::<Command>(
+                json!({"cmd": "tv", "body": {"screen": 1, "power": "off"}})
+            )
+            .is_err()
+        );
         let sc = schema().to_string();
         for name in [
             "feed",
@@ -188,6 +228,8 @@ mod tests {
             "forget",
             "reconnect_cap",
             "bezel_mm",
+            "tv",
+            "standby",
         ] {
             assert!(sc.contains(name), "{name} in the schema");
         }

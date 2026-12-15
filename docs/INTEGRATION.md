@@ -15,14 +15,15 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.30-Beta65`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.31-Beta66`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
 Each tag carries IDN's components as release assets: `idn-windows-x64-VER-TAG.zip` and
 `idn-linux-x64-VER-TAG.zip` (every program and plug-in, with their debug symbols in
-separate zips), the sidecar's container image as an archive with its digest, the napi
-binding's tarball, and `SHA256SUMS` over them; the release notes say which have been
+separate zips), the napi binding's tarball, the Android libraries (AARs), and
+`SHA256SUMS` over them (the Site Manager sidecar's container image is built from
+`installer/docker/site-manager-sidecar/Dockerfile`, not shipped); the release notes say which have been
 lab-checked. IDN has no installers or packages of its own: your installer carries the
 components, as
 [WINDOWS-COMPONENTS.md](WINDOWS-COMPONENTS.md) and
@@ -818,8 +819,8 @@ the `idn` group, reading and writing as the owning account does:
     programs on one machine) and, in `idn-web`, `webpki-roots` (its feature `http-client`).
 
   The library has no FFmpeg and no codec library. FFmpeg is used only by the `idn-ffmpeg`
-  crate and what is built on it: the switcher (recording, streaming, media inputs), the
-  OBS plugin, the Node's per-user helper (remote support's screen capture), and the
+  crate and what is built on it: the switcher (recording, streaming, media inputs), an
+  OBS plugin built on `idn-obs`, the Node's per-user helper (remote support's screen capture), and the
   `idn-codec` program.
 - `quinn-proto` is vendored in `vendor/quinn-proto` with one small patch: NDI-Compatible
   QUIC never changes keys, so quinn's routine first key update is skipped for it (see

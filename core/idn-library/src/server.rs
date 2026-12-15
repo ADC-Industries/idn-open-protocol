@@ -190,6 +190,9 @@ impl Caller {
     }
 }
 
+/// IDN Data's facts as last read, and their file's stamp then (`None`: no file).
+type KeptMeta = (Option<Stamp>, Arc<BTreeMap<String, Value>>);
+
 /// The library's machine side; dropping it stops its background work.
 pub struct LibraryServer {
     pub(crate) dir: PathBuf,
@@ -206,7 +209,7 @@ pub struct LibraryServer {
     /// IDN Data's facts ([`super::read_meta`]) as last read, with their file's stamp then
     /// (`None`: no file): read again only once the file changed (read
     /// and parsed whole for every catalog and every item asked for).
-    meta: Mutex<Option<(Option<Stamp>, Arc<BTreeMap<String, Value>>)>>,
+    meta: Mutex<Option<KeptMeta>>,
     /// The index or the facts changed in the background and aren't written yet; and
     /// when they last were.
     index_dirty: AtomicBool,
@@ -478,7 +481,14 @@ impl LibraryServer {
             let weak = Arc::downgrade(&s);
             let stop = s.stop.clone();
             std::thread::Builder::new()
-                .name(if files { "idn-library-files" } else { "idn-library-sync" }.into())
+                .name(
+                    if files {
+                        "idn-library-files"
+                    } else {
+                        "idn-library-sync"
+                    }
+                    .into(),
+                )
                 .spawn(move || sync_loop(weak, stop, files))?;
         }
         Ok(s)
@@ -652,7 +662,10 @@ impl LibraryServer {
         }
     }
 
-    /// Item `id`'s file, if it is in the library now.
+    /// Item `id`'s file, if it is in the library now. Its file is looked for on disk at
+    /// each call: `None` as soon as the file is gone, before the library's next look
+    /// (every [`RESCAN_EVERY`]) tells `removed` on [`changes`](Self::changes), and the
+    /// file again once it is back; the item's id stays meanwhile.
     pub fn path_of(&self, id: &str) -> Option<PathBuf> {
         let ix = self.index.lock_ok();
         let p = ix.full(&ix.get(id)?.path)?;
@@ -702,7 +715,7 @@ impl LibraryServer {
         json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
             "items": ix.items().count(), "trash": ix.trash().len(),
             "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
-            "sync": self.sync.space(&ix)})
+            "previews": ix.previews().to_json(), "sync": self.sync.space(&ix)})
     }
 
     /// Whether `size` more bytes fit (leaving [`KEEP_FREE`]).
@@ -907,7 +920,9 @@ impl LibraryServer {
     ///   the trash);
     /// - `import` `{path, folder}`: a file the program put in [`UPLOADS_DIR`], moved into
     ///   the library (the item already there when it has the same SHA-256) → `{"id",
-    ///   "path"}`.
+    ///   "path"}`;
+    /// - `previews` `{on?, height?, kbps?}`: the preview copies' settings changed (none
+    ///   given: as they are) → `{"on", "height", "kbps"}`.
     ///
     /// (`rev`: the item's revision the change was made against, refused with
     /// [`index::changed_elsewhere`] when it changed since, unless `overwrite`.)
@@ -947,6 +962,7 @@ impl LibraryServer {
                     json!({ "overridden": held })
                 })
             }
+            "previews" => self.set_previews(v),
             "import" => {
                 // (Only a file in the uploads folder: the keeper may run as another user,
                 // and would otherwise move any file it can read into the library.)
@@ -968,7 +984,7 @@ impl LibraryServer {
                 .extended(&Caller::local(v), &format!("idn.library.{other}"), v)
                 .unwrap_or_else(|| {
                     Err(format!(
-                        "op {other:?}: rescan, set, move, delete, import or a library request's name (sets, merge…)"
+                        "op {other:?}: rescan, set, move, delete, import, previews or a library request's name (sets, merge…)"
                     ))
                 }),
         }
@@ -1124,6 +1140,15 @@ impl LibraryServer {
         Ok(())
     }
 
+    /// Changes the preview copies' settings (`{"on"?, "height"?, "kbps"?}`; IDN Data makes
+    /// the copies, [`crate::proxy`]): the settings now.
+    pub fn set_previews(&self, v: &Value) -> Result<Value, String> {
+        let mut ix = self.index.lock_ok();
+        ix.set_previews(v)?;
+        self.saved(&ix);
+        Ok(ix.previews().to_json())
+    }
+
     /// An upload offered by machine `from`: its token, once the name, folder and size are
     /// good and it fits.
     fn upload_offer(&self, from: &Peer, v: &Value) -> Result<Value, String> {
@@ -1269,7 +1294,8 @@ impl LibraryServer {
         if !(v["add"].is_string()
             || v["remove"].is_string()
             || v["share"].is_string()
-            || !v["trash_days"].is_null())
+            || !v["trash_days"].is_null()
+            || !v["previews"].is_null())
         {
             return Ok(());
         }
@@ -1481,10 +1507,20 @@ impl LibraryServer {
             }
             kinds::SETTINGS => self
                 .admin_for(&v)
+                // (Both checked before either is changed.)
+                .and_then(|()| {
+                    let now = self.index.lock_ok().previews();
+                    now.with(&v["previews"]).map(drop)
+                })
                 .and_then(|()| match v["trash_days"].as_u64() {
-                    Some(d) => self.set_trash_days(d).map(|()| self.space()),
-                    None => Ok(self.space()),
-                }),
+                    Some(d) => self.set_trash_days(d),
+                    None => Ok(()),
+                })
+                .and_then(|()| match &v["previews"] {
+                    Value::Null => Ok(()),
+                    p => self.set_previews(p).map(drop),
+                })
+                .map(|()| self.space()),
             _ => {
                 let who = self.caller(from, &v);
                 self.extended(&who, kind, &v)?
@@ -1523,7 +1559,9 @@ impl LibraryServer {
         if let Some(set) = v["set"].as_str() {
             let mode = match v["mode"].as_str() {
                 Some("off") => None,
-                Some(m) => Some(crate::sync::Mode::of(m).ok_or("mode: both, publish, take or off")?),
+                Some(m) => {
+                    Some(crate::sync::Mode::of(m).ok_or("mode: both, publish, take or off")?)
+                }
                 None => Some(crate::sync::Mode::Both),
             };
             self.sync.link(&self.index.lock_ok(), set, mode)?;
@@ -1954,6 +1992,31 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
 mod tests {
     use super::*;
 
+    /// A file moved out of the library by hand and back: `removed`, then the same id
+    /// `added` again, on the feed.
+    #[test]
+    fn a_file_moved_away_and_back_is_told_on_the_feed() {
+        let base = idn_common::testing::TempDir::new("lib-away-back");
+        let dir = base.join("library");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/clip.mp4"), b"some video bytes").unwrap();
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let id = s.id_of("sub/clip.mp4").unwrap();
+        let (_, at, _) = s.changes(0, Duration::ZERO);
+        std::fs::rename(dir.join("sub/clip.mp4"), base.join("clip.mp4")).unwrap();
+        s.rescan();
+        let (c, at2, missed) = s.changes(at, Duration::ZERO);
+        let kinds: Vec<_> = c.iter().map(|c| (c.kind, c.id.clone())).collect();
+        assert!(!missed);
+        assert_eq!(kinds, vec![("removed", id.clone())], "gone");
+        std::fs::rename(base.join("clip.mp4"), dir.join("sub/clip.mp4")).unwrap();
+        s.rescan();
+        let (c, _, _) = s.changes(at2, Duration::ZERO);
+        let kinds: Vec<_> = c.iter().map(|c| (c.kind, c.id.clone())).collect();
+        assert_eq!(kinds, vec![("added", id.clone())], "back");
+        assert!(s.path_of(&id).is_some());
+    }
+
     /// A host's own media taken in (a migration): copied in with its SHA-256 kept; the
     /// same file again is the item already there, nothing copied.
     #[test]
@@ -2077,6 +2140,35 @@ mod tests {
             ask(kinds::SETTINGS, json!({"trash_days": 3, "token": admin})),
             Some(Reply::Ok(_))
         ));
+        // The preview copies' settings: administrators only over the site, the program
+        // beside the keeper too; shown in the space.
+        assert!(matches!(
+            ask(kinds::SETTINGS, json!({"previews": {"on": false}})),
+            Some(Reply::Error(_))
+        ));
+        assert!(matches!(
+            ask(
+                kinds::SETTINGS,
+                json!({"previews": {"height": 9}, "token": admin})
+            ),
+            Some(Reply::Error(_))
+        ));
+        let Some(Reply::Ok(b)) = ask(
+            kinds::SETTINGS,
+            json!({"previews": {"kbps": 900}, "token": admin}),
+        ) else {
+            panic!("previews refused")
+        };
+        let sp: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(
+            sp["previews"],
+            json!({"on": true, "height": 540, "kbps": 900})
+        );
+        assert_eq!(
+            s.local(&json!({"op": "previews", "on": false})).unwrap(),
+            json!({"on": false, "height": 540, "kbps": 900})
+        );
+        assert!(!s.index.lock_ok().previews().on);
         // A place past the newest (another index, or this one started again): at once.
         let (t, newest) = (Instant::now(), s.index.lock_ok().seq());
         let (_, next, missed) = s.changes(newest + 50, Duration::from_secs(5));

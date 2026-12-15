@@ -12,7 +12,7 @@ HANDOFF_PROGRAMS=("${PROGRAMS[@]}" idn-fake-machine)
 # are in the main Windows build's.
 WINDOWS_FFMPEG8_PROGRAMS=(idn-session idn-codec idn-switcher)
 # The crates whose README goes into the zips' docs and the handoff (as CRATE-README.md).
-README_CRATES=(idn-node idn-site-manager idn-obs idn-audio idn-asio idn-switcher idn-mixer
+README_CRATES=(idn-node idn-site-manager idn-audio idn-asio idn-switcher idn-mixer
   idn-display)
 
 # The programs that draw on the GPU (the switcher, idn-display, idn-codec's capture) turn
@@ -20,11 +20,12 @@ README_CRATES=(idn-node idn-site-manager idn-obs idn-audio idn-asio idn-switcher
 # gives every program the library with it, and each grew by wgpu's 2 MB for nothing.
 GPU_CRATES=(idn-switcher idn-display idn-ffmpeg)
 GPU_FEATURES=idn-ffmpeg/gpu,idn-ffmpeg/sound
-# The OBS plugin: built apart (it links each system's own OBS and FFmpeg).
+# The OBS plugin: not in the release (an integrating application builds its own on
+# media/idn-obs, which links each system's own OBS and FFmpeg); left out of the builds.
 OBS_CRATES=(idn-obs idn-obs-loader)
 # The main Windows build's crates (hand-picked: the Linux build is the whole workspace
 # but the GPU and OBS crates).
-WINDOWS_CRATES=(idn-node idn-site-manager idn-obs idn-obs-loader idn-open-protocol idn-ffmpeg
+WINDOWS_CRATES=(idn-node idn-site-manager idn-open-protocol idn-ffmpeg
   idn-audio idn-mixer idn-plugin-host idn-audio-plugins idn-cli idn-asio idn-camera-source
   idn-aoip idn-release)
 
