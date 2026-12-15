@@ -9,22 +9,28 @@
 //! - [`Remote`]: where copies go (Google Drive, an S3 store, a folder, any rclone remote),
 //!   with its sign-in; [`Sealed`]: sign-ins kept encrypted with a key of this machine.
 //! - [`Backup`]: the nightly copy of some folders to a remote, in the hours it may run,
-//!   at the speed it may take; files deleted or replaced here kept in the remote's dated
-//!   `removed` folder for a number of days.
+//!   at the speed it may take, each machine's in folders of its own; files deleted or
+//!   replaced here kept in the remote's dated `removed` folder for a number of days.
 //! - [`drive`]: a Google Drive sign-in from a page whose browser isn't on this machine
 //!   (the address Google sends the browser to, pasted back).
+//! - [`Place`]: a shared place in a remote, files put, got, listed, uploaded and
+//!   downloaded (for sync between sites and items kept in the cloud).
 //! - [`Rclone`]: rclone itself, for other uses.
 
 pub mod backup;
 pub mod drive;
+pub mod place;
 pub mod rc;
 pub mod remote;
 pub mod sealed;
+pub mod sync_place;
 
 pub use backup::{Backup, Job, Plan};
+pub use place::{Entry, Place};
 pub use rc::Rclone;
 pub use remote::Remote;
 pub use sealed::Sealed;
+pub use sync_place::{SyncKeeper, SyncPlace};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,16 +56,25 @@ pub const PINNED: &[(&str, &str)] = &[
 ];
 
 /// The link item a Site Manager sends a machine its part of the site's backup with:
-/// `{"plan": Plan's JSON (with the sign-in) | null, "library": bool, "recordings": bool}`
-/// (`null`: none), or `{"status": true}`; answered with the machine's backup status.
+/// `{"plan": Plan's JSON (with the sign-in and the machine's folder) | null, "library":
+/// bool, "recordings": bool, "now"?: true}` (`null`: none; `now`: copy now, with the plan
+/// it comes with), or `{"status": true}`; answered with the machine's backup status and
+/// what it holds that a plan would copy or sync (`{"backup": Backup::status | null,
+/// "has": {"library", "recordings", "sync"}}`): the plan goes only to a machine holding
+/// something it copies or syncs, `{"status": true}` while that isn't known yet.
 pub const LINK_CLOUD: &str = "idn.cloud";
 
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):
-/// its trash, uploads arriving, versions waiting for a choice, rclone's own files and
-/// this machine's key.
+/// its trash, uploads arriving, files the sync is still fetching from another campus,
+/// versions waiting for a choice, rclone's own files and this machine's key.
+///
+/// `.library/sync.json` (the library's campus id for the sync) stays in the copy: a
+/// restore at the same campus needs it. A copy restored at another campus must have it
+/// removed first, so that the library there gets a campus id of its own.
 pub const LIBRARY_EXCLUDE: &[&str] = &[
     "/.library/trash/**",
     "/.library/incoming/**",
+    "/.library/sync-incoming/**",
     "/.library/versions/**",
     "/.library/cloud/**",
     "/.library/cloud.key",

@@ -50,6 +50,17 @@ fn quoted(v: &str) -> String {
     }
 }
 
+/// A key as it may be shown: its last 4 characters (`…1a2b`), enough to tell keys apart;
+/// nothing for a key shorter than 8.
+fn masked(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() < 8 {
+        return String::new();
+    }
+    let last: String = chars[chars.len() - 4..].iter().collect();
+    format!("…{last}")
+}
+
 /// `a/b` joined with `c` (either may be empty).
 fn join(a: &str, c: &str) -> String {
     let a = a.trim_matches('/');
@@ -138,7 +149,8 @@ impl Remote {
         }
     }
 
-    /// What may be shown: everything but the sign-in.
+    /// What may be shown: everything but the sign-in (an S3 access key only by its last
+    /// characters, [`masked`]).
     pub fn public_json(&self) -> Value {
         match self {
             Remote::Folder { path } => json!({"kind": "folder", "path": path}),
@@ -151,8 +163,8 @@ impl Remote {
                 path,
                 ..
             } => json!({"kind": "s3", "provider": provider, "endpoint": endpoint,
-                "region": region, "access_key": access_key, "bucket": bucket, "path": path,
-                "signed_in": true}),
+                "region": region, "access_key": masked(access_key), "bucket": bucket,
+                "path": path, "signed_in": true}),
             Remote::Drive {
                 client_id, folder, ..
             } => json!({"kind": "drive", "client_id": client_id, "folder": folder,
@@ -277,6 +289,18 @@ mod tests {
             path: String::new(),
         };
         assert!(!s.public_json().to_string().contains("SECRET"));
+        assert_eq!(s.public_json()["access_key"], "");
+        let k = Remote::S3 {
+            provider: String::new(),
+            endpoint: String::new(),
+            region: String::new(),
+            access_key: "GK31c2f218a2e44f485b941a2b".into(),
+            secret_key: "SECRET".into(),
+            bucket: "b".into(),
+            path: String::new(),
+        };
+        assert_eq!(k.public_json()["access_key"], "…1a2b");
+        assert!(!k.public_json().to_string().contains("GK31c2"));
         assert_eq!(Remote::from_json(&s.to_json()).unwrap(), s);
         assert!(Remote::from_json(&json!({"kind": "s3"})).is_err());
     }

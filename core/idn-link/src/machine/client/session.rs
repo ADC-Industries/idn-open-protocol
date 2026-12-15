@@ -272,11 +272,10 @@ impl LinkClient {
             // serving, and 64 whole items of up to 16 MiB each were read to keep 4 MiB of
             // them.
             let me = self.clone();
-            let peeked = tokio::task::spawn_blocking(move || {
-                me.0.outbox.peek_within(0, BATCH, BATCH_BYTES)
-            })
-            .await
-            .unwrap_or_else(|e| Err(err(e)));
+            let peeked =
+                tokio::task::spawn_blocking(move || me.0.outbox.peek_within(0, BATCH, BATCH_BYTES))
+                    .await
+                    .unwrap_or_else(|e| Err(err(e)));
             let batch = match peeked {
                 Ok(b) => b,
                 Err(e) => return e,
@@ -367,7 +366,7 @@ impl LinkClient {
                         (wire::ST_OK, Vec::new())
                     }
                     wire::OP_LINK if it.kind == punch::OFFER => me.offered(&it.payload),
-                    wire::OP_REQUEST => me.command(it).await,
+                    wire::OP_REQUEST => me.command(it, &site.slot).await,
                     wire::OP_MESSAGE if it.kind == crate::files::OFFER => {
                         me.0.files.offered(&it.payload)
                     }

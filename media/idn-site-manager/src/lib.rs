@@ -19,6 +19,9 @@ use std::time::Duration;
 mod attention;
 mod backups;
 mod cloud;
+/// The library's sync through the site's cloud remote (§SM.8.2): the place, and what keeps
+/// it to the plan (the Node's library uses them too).
+pub use cloud::{SYNC_FOLDER, SYNC_WORK, SyncKeeper, SyncPlace};
 pub mod machines;
 mod machine_ops;
 mod matrix;
@@ -230,6 +233,7 @@ pub const BACKUP_SKIP: &[&str] = &[
     // Backup to the cloud: rclone's own files, and this machine's key its sign-ins are
     // sealed with (a restore to another machine signs in again).
     cloud::CLOUD_WORK,
+    cloud::SYNC_WORK,
     idn_cloud::sealed::KEY_FILE,
     // Voice's recordings (§SM.12): large, and written while they are made.
     "voice/rec",
@@ -555,6 +559,9 @@ impl Drop for SiteManagerPanel {
         if let Some(t) = self.served.take() {
             let _ = t.join();
         }
+        // The cloud backup's copy and the served library's sync, with their rclones in
+        // the folder: stopped with the Site Manager, not left to whoever holds its state.
+        self.state.cloud_stop();
     }
 }
 
@@ -736,7 +743,11 @@ impl SiteManagerPanel {
                         // long as the folder takes.)
                         if rounds.is_multiple_of(12) && !s.authority.closing() {
                             s.backup_tick();
-                            s.cloud_tick();
+                        }
+                        // Backup to the cloud (§SM.8.2): the copy here once a minute, the
+                        // machines told and asked when due (a "now" within seconds).
+                        if !s.authority.closing() {
+                            s.cloud_poll();
                         }
                         if rounds.is_multiple_of(6) {
                             // Saved presets' routes count as in use.

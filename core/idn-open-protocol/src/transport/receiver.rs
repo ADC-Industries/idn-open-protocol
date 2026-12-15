@@ -16,6 +16,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Called for every reassembled message: (media, transport name, frame or parse error).
+/// Called on receiving threads and async tasks, the link's with a lock held to keep its
+/// pictures in order: it must hand the message on without blocking.
 pub type Sink = Arc<dyn Fn(MediaKind, &'static str, Result<Frame, FrameError>) + Send + Sync>;
 
 /// Stops its threads when dropped.

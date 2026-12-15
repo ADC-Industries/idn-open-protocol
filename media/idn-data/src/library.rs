@@ -531,7 +531,9 @@ impl Library {
                 .map_or(0, |d| d.as_millis() as u64)
         };
         let meta = self.dir.join(META_DIR);
-        ms(meta.join(lib::index::INDEX_FILE)).max(ms(meta.join(META_FILE)))
+        ms(meta.join(lib::index::INDEX_FILE))
+            .max(ms(meta.join(lib::index::JOURNAL_FILE)))
+            .max(ms(meta.join(META_FILE)))
     }
 
     /// Item `id`'s thumbnail.
@@ -865,7 +867,10 @@ mod tests {
         let state = dir.join(".library/requests/7.state");
         let t0 = Instant::now();
         while !state.exists() {
-            assert!(t0.elapsed() < Duration::from_secs(4), "waited behind the refresh");
+            assert!(
+                t0.elapsed() < Duration::from_secs(4),
+                "waited behind the refresh"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -894,7 +899,11 @@ mod tests {
         // The room left.
         let keep = lib::server::KEEP_FREE;
         assert!(upload_fits(Some(keep + 10), 10).is_ok());
-        assert!(upload_fits(Some(keep + 9), 10).unwrap_err().contains("no room"));
+        assert!(
+            upload_fits(Some(keep + 9), 10)
+                .unwrap_err()
+                .contains("no room")
+        );
         assert!(upload_fits(None, 10).is_ok());
     }
 

@@ -813,13 +813,45 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     with rights and an optional owning program); `Library::duplicates` and `merge` (keep
     one copy, the others' ids answer as it for ever) and `restore_as(id, "new" |
     "unmerge")`; `attach`, `detach`, `item_data` (your program's own JSON on an item, up
-    to 8 KB), `fonts`, and every item's `kind`. Pass the `rev` you last saw
+    to 8 KB, nested at most 16 deep, at most 32 programs' data on one item), `fonts`, and every item's `kind`. Pass the `rev` you last saw
     (`set_info_rev`, `move_item_rev`, `delete_rev`): a change made elsewhere since is
     refused as `changed_elsewhere` with the item as it is now; send it again with
     `overwrite` to replace it. `Library::set_share(name, write, all_files)` sets an
-    indexed folder's switches (admins).
-  - Show boxes use `Library::find(member)` and `library::cache::Cache` (pin what the box
-    must keep; item states; a size cap). In a site with more than one library (the host's
+    indexed folder's switches (admins). `Library::catalog_of(&["font"])` and
+    `changes_of(since, wait, &[..])` filter by kind. `attach`, `detach`, `item_data` and
+    `set_kind` take a `Rev` like `set_info_rev`. An overwrite keeps what it replaced:
+    `Library::replaced(of)` lists those versions and `replaced_restore(id)` gives one
+    back. Each item says when it was last fetched or played (`Item::used`; also in
+    `duplicates`) and whether its file is on the library's machine (`"state": "local"`
+    or `"not_local"`).
+  - The index is kept as `.library/index.cbor` plus a journal `.library/index.log`
+    (CBOR); an index from an earlier release is brought over at the next save, the old
+    one kept as `index.json.old`. `idn-node library dump FOLDER` prints it as readable
+    JSON.
+  - Shared index, sync and on-demand (idn-extensions.md §E.12.11.4): an indexed share's
+    index can be kept on the share for every server indexing it (`roots {share,
+    shared_index: true}`). Chosen top-level sets sync with other campuses through a
+    shared place (`idn.library.sync`, `sync_place`; from a program `Library::sync_set(set,
+    mode)`, `sync_options(name, index_in_hours, folder, on_demand)` and `sync_place()`
+    with an administrator's token; an item changed on both sides waits for
+    `Library::choose(id, theirs)`); `Library::sync_status`, `pins(holder, how, ids,
+    sets)` and `fetch_here(ids)` for an on-demand library (which lets go of files no one
+    pins, least recently used first, when its disk needs room). Where the site has cloud
+    backup set up, a Node's library and the library the Site Manager's host serves sync
+    through the same remote (`<folder>/sync`, in its hours and at its cap) by themselves;
+    a program hosting a library itself gives a place with
+    `LibraryServer::set_sync_place(Some(place))` (`idn_cloud::SyncPlace`);
+    the `Place` trait and `FolderPlace` are public in `idn_library::sync`.
+  - Show boxes use `Library::find(member)` and `library::cache::Cache`.
+    `Cache::pins(holder, "set"|"add"|"remove", ids)` pins items per holder (an item stays
+    while any holder pins it; at most 10,000 per holder and 64 holders; `pin(ids)` is
+    holder `""` with `set`); `pin_kinds(holder, ["font"])` keeps every item of those
+    kinds, new ones included. An id merged into another answers as the kept item's copy.
+    `state(id)` says `local`, `fetching {done,total}`, `waiting`, `missing`, `failed
+    {why}` or `not_local` (`ItemState::to_json`); `path(id)` answers at once, `None` when
+    not here, and `want(id)` fetches now. `space()` / `space_of(holder)` gives `{pinned,
+    local, not_local, copies, bytes_used, cap}`. Over the cap, unpinned copies go, least
+    recently used first. In a site with more than one library (the host's
     box and an IDN Node's media folder), `Library::find_on(member, fingerprint, timeout)`
     reaches a given machine's, `find_named(member, "MyLibrary", timeout)` one by its own
     name, and `Library::list(member, timeout)` lists them (`LibraryInfo { name, machine,
@@ -1202,7 +1234,8 @@ Leaving the site, or cancelling a join still waiting (idn-node.md §N.42):
   `<site_leave/>` (IPC; while programs need approval, root or an elevated administrator
   only), `idn-node leave`, or `NodeCore::leave_site` (a host).
 - The site's certificates on the machine are forgotten, its address cleared and site
-  search turned off; the status's `state` is `none`. Refused on the machine running the
+  search turned off; the status's `state` is `none`. The site's cloud backup plan is
+  deleted, and the machine's copy and library sync through the site's remote stop. Refused on the machine running the
   site's Site Manager. The site lists the machine until its admin removes it.
 - The status's `site_devices`: the site's device count from its directory (in a site;
   null until known).
@@ -1215,7 +1248,16 @@ remote, folder, from_hour, to_hour, limit, keep_days, site, library, recordings}
 `cloud_drive_finish {url}` (the address the browser ends on, pasted back); the status's
 `cloud` (never a sign-in). The site's backups, each machine's media library and its
 recordings are copied each night inside the hours set, through the rclone shipped
-beside the programs. The desk, the switcher and the display service also copy their settings
+beside the programs. A machine is sent the plan, and the sign-in with it, only when its
+answer says it holds something to copy (files in its media library, recordings) or a
+library that syncs a set (the status's `cloud.machines[fp].answer.has`); one holding
+nothing is sent none and drops one it had. Each machine's copies go to `<folder>/<job>/<machine name
+(fingerprint)>/current`, removed files to `…/removed/<date>/<time>`; the library's copy
+carries its index as `.library/index-readable.json`. A program hosting the Site Manager
+that serves its library (`serve_library`) has it copied too. The status's
+`cloud.remote.access_key` is masked (`…1a2b`); each job may carry a `warning` (a file
+that can't be sent within the hours); the `site` job a `note` when there is nothing to
+copy (no site backups yet, or the state in Postgres). The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept).
 
 Sending a media file to another machine (§N.25): `<media_send to="FP|NAME" path="…"

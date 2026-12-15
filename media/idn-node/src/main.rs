@@ -56,6 +56,7 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
        idn-node group-setup | group-remove   (Windows, as administrator)
        idn-node virtual-screen [add WxH[@HZ] [--connector C] | remove [C] | status]   (as root / administrator)
        idn-node driver [install|remove display|audio | status]   (Windows, as administrator)
+       idn-node library dump FOLDER   (a library's or share's index as JSON)
        idn-node version
 
   run        runs the Node in the foreground (what the service manager starts). --user keeps
@@ -296,6 +297,15 @@ fn main() {
                 ),
             }
         }
+        // A library's index as readable JSON (its files are kept in a compact form), for
+        // support: read only, the library may be running.
+        Some("library") => match (args.next().as_deref(), args.next()) {
+            (Some("dump"), Some(folder)) if args.next().is_none() => {
+                idn_library::index::readable_index(std::path::Path::new(&folder))
+                    .map(|j| println!("{j}"))
+            }
+            _ => args.fail("library dump FOLDER"),
+        },
         Some("--help" | "-h") => args.help(),
         _ => args.fail("missing or unknown command"),
     };

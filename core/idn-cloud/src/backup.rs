@@ -1,27 +1,63 @@
-//! The nightly copy ([`Backup`]): some folders ([`Job`]) copied to a remote ([`Plan`]) in
-//! the hours they may be ([`Plan::from_hour`]–[`Plan::to_hour`], local time), at the speed
-//! they may take ([`Plan::limit`]), one after the other, each once a night.
+//! The nightly copy ([`Backup`]): some folders ([`Job`]) of one machine copied to a remote
+//! ([`Plan`]) in the hours they may be ([`Plan::from_hour`]–[`Plan::to_hour`], local
+//! time), at the speed they may take ([`Plan::limit`]), one after the other, each once a
+//! night.
 //!
-//! In the remote, under the plan's folder: `JOB/current/…` the files as they are here,
-//! under their real names (readable without IDN), and `JOB/removed/YYYY-MM-DD/…` the
-//! files that were deleted or replaced here that night, kept [`Plan::keep_days`] days.
+//! In the remote, under the plan's folder, each job of each machine has a folder of its
+//! own, `JOB/MACHINE` ([`Plan::machine`], made by [`machine_folder`]: the machine's name
+//! and the start of its fingerprint), so machines never touch each other's copies, and two
+//! jobs of one machine never share one ([`job_folders`]):
+//! - `JOB/MACHINE/current/…`: the files as they are here, under their real names
+//!   (readable without IDN);
+//! - `JOB/MACHINE/removed/YYYY-MM-DD/HHMMSS/…`: the files deleted or replaced here by the
+//!   run that began then, kept [`Plan::keep_days`] days. Each run has a folder of its own,
+//!   so a file removed twice in one day keeps both copies.
+//!
 //! After the first night only new and changed files are sent. A copy still going at the
-//! end of its hours is stopped and goes on the next night where it was.
+//! end of its hours is stopped and goes on the next night where it was (a file cut off
+//! mid-way is sent again whole: one too large for the hours at the speed it takes is
+//! said in the job's `warning`); the next night it goes after the others, so one large
+//! job doesn't keep the rest from running. Before the first job of a round the remote is
+//! looked at once: a refused sign-in is each job's error, as rclone says it, and no job
+//! starts. A copy that fails
+//! (rclone ended under it, the remote unreachable) is tried again while its hours last:
+//! [`RETRY_FIRST`] later, the wait doubling up to [`RETRY_MOST`]; a copy asked for now
+//! ([`Backup::run_now`]) is tried again once. A "now" or [`Backup::wake`] tries at once
+//! what waits (rclone that wouldn't start, a copy to try again).
 
 use crate::{Rclone, Remote};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a running copy is looked at.
 const LOOK: Duration = Duration::from_secs(5);
+/// How soon a stop is seen while a copy runs (the wait between looks is cut into these).
+const STOP_STEP: Duration = Duration::from_millis(100);
 /// How long the runner rests between looks at the clock.
 const REST: Duration = Duration::from_secs(20);
-/// After rclone failed to start: tried again after this long.
+/// After rclone failed to start: tried again after this long (or at a "now").
 const START_AGAIN: Duration = Duration::from_secs(300);
+/// A failed copy is tried again this long after its first failure…
+pub const RETRY_FIRST: Duration = Duration::from_secs(60);
+/// …the wait doubling after each, to at most this.
+pub const RETRY_MOST: Duration = Duration::from_secs(15 * 60);
+/// How many times a copy asked for now is tried again after failing.
+const NOW_RETRIES: u32 = 1;
+/// The longest a machine's name is kept in its folder's name.
+const NAME_MOST: usize = 60;
+
+/// The job copying a media library: its readable index is written before each run
+/// ([`put_readable_index`]).
+pub const LIBRARY_JOB: &str = "library";
+
+/// Where a library's readable index is written in its folder before each copy, for the
+/// copy to carry ([`put_readable_index`]).
+pub const READABLE_INDEX: &str = ".library/index-readable.json";
 
 /// A folder to copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +76,9 @@ pub struct Plan {
     pub remote: Remote,
     /// The folder in the remote everything goes under ("" its top).
     pub folder: String,
+    /// This machine's folder under each job's ([`machine_folder`]): set by the Site
+    /// Manager, which keeps one per machine.
+    pub machine: String,
     pub jobs: Vec<Job>,
     /// Local hours it may run: from (0–23) to (0–23, not included); the same: all day.
     pub from_hour: u8,
@@ -55,8 +94,8 @@ impl Plan {
     /// (not the jobs: each machine has its own).
     pub fn to_json(&self) -> Value {
         json!({"remote": self.remote.to_json(), "folder": self.folder,
-            "from_hour": self.from_hour, "to_hour": self.to_hour, "limit": self.limit,
-            "keep_days": self.keep_days})
+            "machine": self.machine, "from_hour": self.from_hour, "to_hour": self.to_hour,
+            "limit": self.limit, "keep_days": self.keep_days})
     }
 
     /// From [`Plan::to_json`]'s form, with no jobs.
@@ -73,21 +112,34 @@ impl Plan {
             return Err("keep_days: 1 to 3650".into());
         }
         let limit = v["limit"].as_str().unwrap_or("").trim().to_owned();
-        if !limit
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':'))
-        {
+        if !crate::rc::limit_ok(&limit) {
             return Err("limit: as rclone writes it (5M, 500k), or empty".into());
+        }
+        let machine = v["machine"].as_str().unwrap_or("").to_owned();
+        if !folder_name_ok(&machine) {
+            return Err("machine: this machine's folder's name (a plain name)".into());
         }
         Ok(Plan {
             remote: Remote::from_json(&v["remote"])?,
             folder: v["folder"].as_str().unwrap_or("").trim().to_owned(),
+            machine,
             jobs: Vec::new(),
             from_hour: hour("from_hour", 1)?,
             to_hour: hour("to_hour", 5)?,
             limit,
             keep_days: keep_days as u32,
         })
+    }
+
+    /// The folder of a job (its folder's name, [`job_folders`]) of this machine in the
+    /// remote, from the remote's top: `FOLDER/JOB/MACHINE`.
+    pub fn job_path(&self, job_folder: &str) -> String {
+        [self.folder.as_str(), job_folder, self.machine.as_str()]
+            .iter()
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("/")
     }
 }
 
@@ -98,6 +150,7 @@ impl Default for Plan {
                 path: String::new(),
             },
             folder: String::new(),
+            machine: String::new(),
             jobs: Vec::new(),
             from_hour: 1,
             to_hour: 5,
@@ -107,10 +160,113 @@ impl Default for Plan {
     }
 }
 
+/// `s` made a folder's name every remote takes and every system shows: the characters
+/// Windows, Drive or a share refuse (`/ \ : * ? " < > |`, controls) as `_`, no dots or
+/// spaces at either end (hidden, or dropped by Windows), at most `most` characters.
+fn clean(s: &str, most: usize) -> String {
+    let refused = |c: char| {
+        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    };
+    let s: String = s
+        .chars()
+        .map(|c| if refused(c) { '_' } else { c })
+        .collect();
+    let s: String = s
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .chars()
+        .take(most)
+        .collect();
+    s.trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned()
+}
+
+/// Whether `s` is a plain folder's name, as [`machine_folder`] and [`job_folders`] make
+/// them.
+pub fn folder_name_ok(s: &str) -> bool {
+    !s.is_empty() && clean(s, 200) == s
+}
+
+/// A machine's folder's name in the remote: its name made safe for a folder, and the
+/// first `digits` of its fingerprint (`Stage PC (3fa9c1)`): readable without IDN, and two
+/// machines of one name kept apart. The Site Manager gives each machine one and keeps it
+/// (a renamed machine goes on in its folder); where two would meet, it takes more digits.
+pub fn machine_folder(name: &str, fingerprint: &str, digits: usize) -> String {
+    let mut n = clean(name, NAME_MOST);
+    if n.is_empty() {
+        n = "machine".into();
+    }
+    let fp: String = fingerprint
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(digits)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if fp.is_empty() {
+        n
+    } else {
+        format!("{n} ({fp})")
+    }
+}
+
+/// The jobs' folders' names, in their order: each job's name made safe for a folder; one
+/// that would meet an earlier one (letter case aside: some remotes don't tell them apart)
+/// gets ` (2)`, ` (3)`…
+pub fn job_folders(jobs: &[Job]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        let mut base = clean(&j.name, NAME_MOST);
+        if base.is_empty() {
+            base = "job".into();
+        }
+        let taken = |f: &str, out: &[String]| out.iter().any(|o| o.eq_ignore_ascii_case(f));
+        let mut name = base.clone();
+        let mut n = 2;
+        while taken(&name, &out) {
+            name = format!("{base} ({n})");
+            n += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// The wait before trying a failed copy again, after its `tries`th failure (1 the first):
+/// [`RETRY_FIRST`], doubled each time, at most [`RETRY_MOST`].
+fn retry_wait(tries: u32) -> Duration {
+    let first = RETRY_FIRST.as_secs();
+    let s = first.saturating_mul(1u64 << tries.saturating_sub(1).min(20));
+    Duration::from_secs(s.min(RETRY_MOST.as_secs()))
+}
+
+/// A library's index as readable JSON (`made`: the library's own,
+/// `idn_library::index::readable_index`) written into its folder `dir` at
+/// [`READABLE_INDEX`], through a temporary file renamed into place, for its copy to carry.
+/// Nothing written where there is no library (no `.library` folder). A failure is logged,
+/// never the copy's.
+pub fn put_readable_index(dir: &Path, made: io::Result<String>) {
+    if !dir.join(".library").is_dir() {
+        return;
+    }
+    let r = made.and_then(|text| {
+        idn_common::fsutil::write_atomic(&dir.join(READABLE_INDEX), text.as_bytes())
+    });
+    if let Err(e) = r {
+        idn_open_protocol::log::log(&format!(
+            "backup: the library's readable index in {}: {e} (the copy goes on without it)",
+            dir.display()
+        ));
+    }
+}
+
+/// What a program does before each job's run (the readable index of a library).
+pub type BeforeRun = Arc<dyn Fn(&Job) + Send + Sync>;
+
 /// How one folder's copy is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobState {
     pub name: String,
+    /// Where its copy is in the remote, from the remote's top ([`Plan::job_path`]).
+    pub folder: String,
     pub running: bool,
     /// The last whole copy (Unix seconds; 0 none yet).
     pub last_ok: u64,
@@ -119,8 +275,21 @@ pub struct JobState {
     /// The copy running now, or the last: bytes and files sent.
     pub bytes: u64,
     pub files: u64,
+    /// When it is tried again after failing (Unix seconds; 0 not waiting).
+    pub retry_at: u64,
+    /// What the last run that ended at the end of its hours leaves to be done about
+    /// ("" nothing): a file cut off there, too large for the hours at the speed it took.
+    pub warning: String,
+    /// The last run was stopped by the end of its hours: the next round takes it after
+    /// the others.
+    pub cut_off: bool,
     /// The night it was last done (`YYYY-MM-DD` of the hours' start).
     done_night: String,
+    /// The round (night or "now") its tries count for, and how many failed.
+    round: String,
+    tries: u32,
+    /// When it may be tried again.
+    retry: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -128,12 +297,18 @@ struct State {
     jobs: Vec<JobState>,
     /// rclone isn't there or won't start: why.
     program: String,
-    run_now: bool,
+    /// "Now"s asked for, counted.
+    now_seq: u64,
+    /// Wake-ups (a "now", [`Backup::wake`]), counted: what waits is tried at once.
+    signal: u64,
 }
+
+type Shared = Arc<(Mutex<State>, Condvar)>;
 
 /// The nightly copy, running on its own thread until dropped.
 pub struct Backup {
-    state: Arc<(Mutex<State>, Condvar)>,
+    state: Shared,
+    machine: String,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -141,13 +316,34 @@ pub struct Backup {
 impl Backup {
     /// Starts copying by `plan`, rclone's files in `work`.
     pub fn start(work: PathBuf, plan: Plan) -> Backup {
+        Backup::start_with(work, plan, Arc::new(|_: &Job| {}))
+    }
+
+    /// [`Backup::start`], `before` done before each job's run (a library's readable index,
+    /// [`put_readable_index`]).
+    pub fn start_with(work: PathBuf, plan: Plan, before: BeforeRun) -> Backup {
+        Backup::start_after(None, work, plan, before)
+    }
+
+    /// [`Backup::start_with`] once `after` (the copy it replaces, being stopped:
+    /// [`Backup::stop_soon`]) has ended, waited for on the new copy's own thread: the
+    /// caller never waits, and only one rclone at a time works in `work`.
+    pub fn start_after(
+        after: Option<Stopping>,
+        work: PathBuf,
+        plan: Plan,
+        before: BeforeRun,
+    ) -> Backup {
+        let folders = job_folders(&plan.jobs);
         let state = Arc::new((
             Mutex::new(State {
                 jobs: plan
                     .jobs
                     .iter()
-                    .map(|j| JobState {
+                    .zip(&folders)
+                    .map(|(j, f)| JobState {
                         name: j.name.clone(),
+                        folder: plan.job_path(f),
                         ..Default::default()
                     })
                     .collect(),
@@ -156,35 +352,67 @@ impl Backup {
             Condvar::new(),
         ));
         let stop = Arc::new(AtomicBool::new(false));
+        let machine = plan.machine.clone();
         let thread = {
             let (state, stop) = (state.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("idn-backup".into())
-                .spawn(move || run(&work, &plan, &state, &stop))
+                .spawn(move || {
+                    if let Some(old) = after {
+                        old.wait();
+                    }
+                    run(&work, &plan, &folders, &before, &state, &stop);
+                })
                 .ok()
         };
         Backup {
             state,
+            machine,
             stop,
             thread,
         }
     }
 
-    /// Copies now, outside its hours too (once).
+    /// Told to stop, not waited for: its thread ends at its next look (a call to rclone
+    /// under way ends first), its rclone with it. What it gives back is waited for by
+    /// the next copy in the same folder ([`Backup::start_after`]), or by a stop that must
+    /// end ([`Stopping::wait_for`]).
+    pub fn stop_soon(mut self) -> Stopping {
+        self.stop.store(true, Ordering::Relaxed);
+        // (Counted as a wake-up under the lock too: a runner about to rest doesn't miss it.)
+        self.state.0.lock_ok().signal += 1;
+        self.state.1.notify_all();
+        Stopping(self.thread.take())
+    }
+
+    /// Copies now, outside its hours too (once), trying at once what waits.
     pub fn run_now(&self) {
-        self.state.0.lock_ok().run_now = true;
+        let mut st = self.state.0.lock_ok();
+        st.now_seq += 1;
+        st.signal += 1;
+        drop(st);
         self.state.1.notify_all();
     }
 
-    /// How it is doing: `{"program", "jobs": [{"name", "running", "last_ok",
-    /// "last_error", "bytes", "files"}]}`.
+    /// Tries at once what waits: rclone that wouldn't start (a program put right), a copy
+    /// to try again.
+    pub fn wake(&self) {
+        self.state.0.lock_ok().signal += 1;
+        self.state.1.notify_all();
+    }
+
+    /// How it is doing: `{"program", "machine", "jobs": [{"name", "folder", "running",
+    /// "last_ok", "last_error", "bytes", "files", "retry_at", "warning"}]}`.
     pub fn status(&self) -> Value {
         let st = self.state.0.lock_ok();
         json!({
             "program": st.program,
-            "jobs": st.jobs.iter().map(|j| json!({"name": j.name, "running": j.running,
-                "last_ok": j.last_ok, "last_error": j.last_error, "bytes": j.bytes,
-                "files": j.files})).collect::<Vec<_>>(),
+            "machine": self.machine,
+            "jobs": st.jobs.iter().map(|j| json!({"name": j.name, "folder": j.folder,
+                "running": j.running, "last_ok": j.last_ok, "last_error": j.last_error,
+                "bytes": j.bytes, "files": j.files, "retry_at": j.retry_at,
+                "warning": j.warning}))
+                .collect::<Vec<_>>(),
         })
     }
 }
@@ -195,6 +423,37 @@ impl Drop for Backup {
         self.state.1.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+/// A copy told to stop ([`Backup::stop_soon`]), still ending. Dropped, it ends by itself.
+pub struct Stopping(Option<std::thread::JoinHandle<()>>);
+
+impl Stopping {
+    /// Waits for its end.
+    pub fn wait(mut self) {
+        if let Some(t) = self.0.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// Waits up to `most` for its end: `None` once ended, else itself, still ending.
+    pub fn wait_for(self, most: Duration) -> Option<Stopping> {
+        let end = Instant::now() + most;
+        loop {
+            let finished = match self.0.as_ref() {
+                None => return None,
+                Some(t) => t.is_finished(),
+            };
+            if finished {
+                self.wait();
+                return None;
+            }
+            if Instant::now() >= end {
+                return Some(self);
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -223,6 +482,12 @@ fn night(from: u8, to: u8, now: &idn_open_protocol::localtime::LocalTime) -> Opt
     }
 }
 
+/// Whether now (local time) is inside the hours `from`–`to` (the same: all day), as a
+/// plan's hours are read.
+pub fn in_hours(from: u8, to: u8) -> bool {
+    night(from, to, &idn_open_protocol::localtime::now()).is_some()
+}
+
 /// The date before `y-m-d`.
 fn day_before(y: i32, m: u8, d: u8) -> (i32, u8, u8) {
     if d > 1 {
@@ -239,55 +504,119 @@ fn day_before(y: i32, m: u8, d: u8) -> (i32, u8, u8) {
     (y, m, last)
 }
 
+/// Why a copy ended without finishing.
+enum Fail {
+    /// Its hours ended: it goes on the next night; what that leaves to be done about
+    /// ("" nothing).
+    Hours(String),
+    /// The copy is being stopped (its plan changed, the program ends).
+    Stopped,
+    /// It failed: tried again while its hours last.
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Fail {
+        Fail::Failed(e)
+    }
+}
+
 fn run(
-    work: &std::path::Path,
+    work: &Path,
     plan: &Plan,
-    state: &Arc<(Mutex<State>, Condvar)>,
+    folders: &[String],
+    before: &BeforeRun,
+    state: &Shared,
     stop: &AtomicBool,
 ) {
     let mut rclone: Option<Rclone> = None;
-    let mut failed_at: Option<std::time::Instant> = None;
+    let mut failed_at: Option<Instant> = None;
     // A "now" under way: its own round of the jobs.
     let mut now_round: Option<String> = None;
+    // (From 0, as the state starts: a "now" asked before this thread began is seen.)
+    let (mut now_seen, mut signal_seen) = (0u64, 0u64);
+    // Each job's last run's `removed` folder: the next never the same.
+    let mut stamps: Vec<String> = vec![String::new(); plan.jobs.len()];
+    // The round the remote was last found reachable in (looked at once a round).
+    let mut remote_ok: Option<String> = None;
     while !stop.load(Ordering::Relaxed) {
         let now = idn_open_protocol::localtime::now();
-        let run_now = state.0.lock_ok().run_now;
-        if run_now && now_round.is_none() {
-            now_round = Some(format!("now-{}", idn_common::epoch::secs()));
+        {
+            let mut st = state.0.lock_ok();
+            if st.signal != signal_seen {
+                signal_seen = st.signal;
+                failed_at = None;
+                for js in &mut st.jobs {
+                    js.retry = None;
+                    js.retry_at = 0;
+                }
+            }
+            if st.now_seq != now_seen {
+                now_seen = st.now_seq;
+                now_round = Some(format!("now-{}-{now_seen}", idn_common::epoch::secs()));
+            }
         }
         let tonight = night(plan.from_hour, plan.to_hour, &now);
         let key = now_round.clone().or(tonight).unwrap_or_default();
-        let due: Option<usize> = (!key.is_empty())
-            .then(|| {
-                let st = state.0.lock_ok();
-                (0..plan.jobs.len()).find(|i| st.jobs[*i].done_night != key)
-            })
-            .flatten();
+        // The next job to copy, and the soonest a failed one may be tried again.
+        let (due, waiting) = {
+            let mut st = state.0.lock_ok();
+            let mut due: Option<usize> = None;
+            let mut waiting: Option<Instant> = None;
+            if !key.is_empty() {
+                let cut: Vec<bool> = st.jobs.iter().map(|j| j.cut_off).collect();
+                for i in run_order(&cut) {
+                    let js = &mut st.jobs[i];
+                    if js.round != key {
+                        js.round = key.clone();
+                        js.tries = 0;
+                        js.retry = None;
+                        js.retry_at = 0;
+                    }
+                    if js.done_night == key {
+                        continue;
+                    }
+                    match js.retry {
+                        Some(t) if t > Instant::now() => {
+                            waiting = Some(waiting.map_or(t, |w| w.min(t)));
+                        }
+                        _ => {
+                            due = due.or(Some(i));
+                        }
+                    }
+                }
+            } else {
+                // (Out of its hours: nothing waits to be tried again.)
+                for js in &mut st.jobs {
+                    js.retry = None;
+                    js.retry_at = 0;
+                }
+            }
+            (due, waiting)
+        };
         let Some(i) = due else {
-            // Nothing to do: rclone let go of until the next night.
-            state.0.lock_ok().run_now = false;
-            now_round = None;
+            if let Some(t) = waiting {
+                // (A failed job waits to be tried again: rclone kept for it.)
+                let d = t.saturating_duration_since(Instant::now()).min(REST);
+                rest(state, d, now_seen, signal_seen);
+                continue;
+            }
+            // Nothing to do: the round is over, rclone let go of until the next.
             if let Some(r) = rclone.take() {
                 r.stop();
             }
-            rest(state, REST);
+            if now_round.take().is_none() {
+                rest(state, REST, now_seen, signal_seen);
+            }
             continue;
         };
         if rclone.is_none() {
             if failed_at.is_some_and(|t| t.elapsed() < START_AGAIN) {
-                rest(state, REST);
+                rest(state, REST, now_seen, signal_seen);
                 continue;
             }
-            match Rclone::start(&work.join("rclone")) {
+            match Rclone::start_with(&work.join("rclone"), &plan.limit) {
                 Ok(r) => {
-                    let rate = if plan.limit.trim().is_empty() {
-                        "off".to_owned()
-                    } else {
-                        plan.limit.trim().to_owned()
-                    };
-                    if let Err(e) = r.call("core/bwlimit", &json!({ "rate": rate })) {
-                        idn_open_protocol::log::log(&format!("backup: speed limit: {e}"));
-                    }
                     state.0.lock_ok().program.clear();
                     rclone = Some(r);
                     failed_at = None;
@@ -295,15 +624,70 @@ fn run(
                 Err(e) => {
                     state.0.lock_ok().program = e.to_string();
                     idn_open_protocol::log::log(&format!("backup: {e}"));
-                    failed_at = Some(std::time::Instant::now());
+                    failed_at = Some(Instant::now());
+                    // (A "now" can't be done without it: its round ends. The next "now"
+                    // tries the program again at once.)
+                    now_round = None;
                     continue;
                 }
             }
         }
         let Some(r) = rclone.as_ref() else { continue };
+        // The remote looked at once a round before any job: a refused sign-in said as
+        // rclone says it, not as whatever each copy would make of it.
+        if remote_ok.as_deref() != Some(key.as_str()) {
+            if let Err(e) = check_remote(r, plan) {
+                let why = format!("the remote: {e}");
+                let still = night(
+                    plan.from_hour,
+                    plan.to_hour,
+                    &idn_open_protocol::localtime::now(),
+                );
+                let mut st = state.0.lock_ok();
+                let due_now = |j: &JobState| {
+                    j.done_night != key && j.retry.is_none_or(|t| t <= Instant::now())
+                };
+                for js in st.jobs.iter_mut().filter(|j| due_now(j)) {
+                    failed(js, &why, now_round.is_some(), still.as_deref(), &key);
+                }
+                continue;
+            }
+            remote_ok = Some(key.clone());
+        }
         let job = &plan.jobs[i];
-        let date = format!("{:04}-{:02}-{:02}", now.year, now.month, now.day);
-        let result = copy(r, plan, job, &date, state, i, stop, now_round.is_some());
+        (**before)(job);
+        let stamp = {
+            let t = idn_open_protocol::localtime::now();
+            let base = format!(
+                "{:04}-{:02}-{:02}/{:02}{:02}{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            );
+            let mut s = base.clone();
+            let mut n = 2;
+            while s == stamps[i] || stamps[i].starts_with(&format!("{s}-")) {
+                s = format!("{base}-{n}");
+                n += 1;
+            }
+            stamps[i] = s.clone();
+            s
+        };
+        let result = copy(
+            r,
+            plan,
+            job,
+            &folders[i],
+            &stamp,
+            state,
+            i,
+            stop,
+            now_round.is_some(),
+        );
+        let ok = result.is_ok();
+        let still = night(
+            plan.from_hour,
+            plan.to_hour,
+            &idn_open_protocol::localtime::now(),
+        );
         let mut st = state.0.lock_ok();
         let js = &mut st.jobs[i];
         js.running = false;
@@ -311,22 +695,41 @@ fn run(
             Ok(()) => {
                 js.last_ok = idn_common::epoch::secs();
                 js.last_error.clear();
+                js.warning.clear();
+                js.cut_off = false;
+                js.done_night = key.clone();
+                js.retry = None;
+                js.retry_at = 0;
+            }
+            Err(Fail::Hours(warning)) => {
+                js.last_error = "stopped at the end of its hours: goes on the next night".into();
+                if !warning.is_empty() {
+                    idn_open_protocol::log::log(&format!("backup: {}: {warning}", job.name));
+                }
+                js.warning = warning;
+                js.cut_off = true;
                 js.done_night = key.clone();
             }
-            Err(e) => {
-                js.last_error = e.to_string();
-                // (Stopped at the end of its hours: goes on the next night. Failed: not
-                // tried again tonight.)
-                js.done_night = key.clone();
-                idn_open_protocol::log::log(&format!("backup: {}: {e}", job.name));
+            Err(Fail::Stopped) => {
+                js.last_error = "stopped".into();
+            }
+            Err(Fail::Failed(e)) => {
+                failed(
+                    js,
+                    &e.to_string(),
+                    now_round.is_some(),
+                    still.as_deref(),
+                    &key,
+                );
             }
         }
         drop(st);
-        if !r.running() {
-            // (rclone stopped under it: started afresh for the next.)
+        if r.gave_up() {
+            // (rclone kept stopping: started afresh for the next. One that stopped once is
+            // started again by its keeper within seconds, as its log says.)
             rclone = None;
-        } else if result_is_ok_for_prune(&state.0.lock_ok().jobs[i]) {
-            prune(r, plan, job);
+        } else if ok && !stop.load(Ordering::Relaxed) {
+            prune(r, plan, &folders[i], stop);
         }
     }
     if let Some(r) = rclone.take() {
@@ -334,14 +737,104 @@ fn run(
     }
 }
 
-fn result_is_ok_for_prune(js: &JobState) -> bool {
-    js.last_error.is_empty()
+/// The order jobs are taken in, by whether each was stopped by the end of its hours last
+/// time (`cut_off`): those that weren't (never ran, finished, failed) first, then those
+/// that were, each in their usual order. So one job too large for the hours doesn't keep
+/// the others from ever running.
+fn run_order(cut_off: &[bool]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..cut_off.len()).filter(|i| !cut_off[*i]).collect();
+    order.extend((0..cut_off.len()).filter(|i| cut_off[*i]));
+    order
 }
 
-/// Waits `d`, or until woken (a "now", the stop).
-fn rest(state: &Arc<(Mutex<State>, Condvar)>, d: Duration) {
+/// A job's run (or the look at the remote before it) failed with `why`: tried again
+/// while its hours last (`still`: the night it is now, if inside them), a "now" once;
+/// else done for the round `key`.
+fn failed(js: &mut JobState, why: &str, now_round: bool, still: Option<&str>, key: &str) {
+    js.last_error = why.to_owned();
+    js.tries += 1;
+    let again = if now_round {
+        js.tries <= NOW_RETRIES
+    } else {
+        still == Some(key)
+    };
+    if again {
+        let wait = retry_wait(js.tries);
+        js.retry = Some(Instant::now() + wait);
+        js.retry_at = idn_common::epoch::secs() + wait.as_secs();
+        idn_open_protocol::log::log(&format!(
+            "backup: {}: {why} (tried again in {} min)",
+            js.name,
+            wait.as_secs().div_ceil(60)
+        ));
+    } else {
+        js.done_night = key.to_owned();
+        idn_open_protocol::log::log(&format!("backup: {}: {why}", js.name));
+    }
+}
+
+/// The remote reached and signed in to: its top (an S3 bucket, a Drive folder, a folder)
+/// listed, not the plan's folder in it: that one is often not there yet (rclone logs an
+/// error for it), and an S3 store refusing the sign-in may answer a look at a folder path
+/// with "is a file" instead of its 403. A top that isn't there yet is fine; a refused
+/// sign-in is never taken for that. The error is rclone's own.
+///
+/// A key allowed only under a prefix (an S3 policy, a B2 key limited to a name prefix)
+/// may be refused at the top though it may list and write the plan's folder: when the
+/// top is refused, the plan's folder is listed instead, and the top's refusal said only
+/// when that fails too.
+fn check_remote(r: &Rclone, plan: &Plan) -> io::Result<()> {
+    let list = |sub: &str| {
+        r.call(
+            "operations/list",
+            &json!({"fs": plan.remote.fs(sub), "remote": "",
+                "opt": {"dirsOnly": true, "noMimeType": true, "noModTime": true}}),
+        )
+    };
+    let top = list("");
+    let folder = plan.folder.trim_matches('/');
+    let top = match top {
+        Err(e) if crate::rc::refused(&e.to_string()) && !folder.is_empty() => {
+            match list(folder) {
+                // (Not there yet but not refused: the key may look there.)
+                Ok(_) => return Ok(()),
+                Err(f) if f.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => Err(e),
+            }
+        }
+        other => other,
+    };
+    match top {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.to_string().contains("is a file not a directory") => {
+            // (Asked again as a folder, its path ending in `/`: a sign-in the remote
+            // refuses is said as that, not taken for a file.)
+            let again = r.call(
+                "operations/list",
+                &json!({"fs": format!("{}/", plan.remote.fs("")), "remote": "",
+                    "opt": {"dirsOnly": true, "noMimeType": true, "noModTime": true}}),
+            );
+            match again {
+                Err(f) if crate::rc::refused(&f.to_string()) => Err(f),
+                _ => Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e} (the remote's folder names a file, or the remote refused the \
+                         sign-in: check the keys)"
+                    ),
+                )),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Waits `d`, or until woken (a "now", a wake-up, the stop): returns at once when one
+/// came that the runner hasn't seen (`now_seen`, `signal_seen`).
+fn rest(state: &Shared, d: Duration, now_seen: u64, signal_seen: u64) {
     let st = state.0.lock_ok();
-    if st.run_now {
+    if st.now_seq != now_seen || st.signal != signal_seen {
         return;
     }
     let _ = state.1.wait_timeout(st, d);
@@ -353,64 +846,57 @@ fn copy(
     r: &Rclone,
     plan: &Plan,
     job: &Job,
-    date: &str,
-    state: &Arc<(Mutex<State>, Condvar)>,
+    folder: &str,
+    stamp: &str,
+    state: &Shared,
     i: usize,
     stop: &AtomicBool,
     run_now: bool,
-) -> std::io::Result<()> {
+) -> Result<(), Fail> {
     if !job.source.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
+        return Err(Fail::Failed(io::Error::new(
+            io::ErrorKind::NotFound,
             format!("{} isn't there", job.source.display()),
-        ));
+        )));
     }
-    let base = |s: &str| {
-        let f = plan.folder.trim_matches('/');
-        if f.is_empty() {
-            format!("{}/{s}", job.name)
-        } else {
-            format!("{f}/{}/{s}", job.name)
-        }
-    };
-    let started = r.call(
-        "sync/sync",
-        &json!({
-            "srcFs": job.source.to_string_lossy(),
-            "dstFs": plan.remote.fs(&base("current")),
-            "_async": true,
-            "_config": {"BackupDir": plan.remote.fs(&base(&format!("removed/{date}")))},
-            "_filter": {"ExcludeRule": job.exclude},
-        }),
-    )?;
-    let id = started["jobid"]
-        .as_u64()
-        .ok_or_else(|| std::io::Error::other(format!("rclone didn't start the copy: {started}")))?;
+    let started = r.call("sync/sync", &sync_params(plan, job, folder, stamp))?;
+    let id = started["jobid"].as_u64().ok_or_else(|| {
+        Fail::Failed(io::Error::other(format!(
+            "rclone didn't start the copy: {started}"
+        )))
+    })?;
     {
         let mut st = state.0.lock_ok();
         let js = &mut st.jobs[i];
         js.running = true;
         js.bytes = 0;
         js.files = 0;
+        js.retry_at = 0;
     }
+    let group = format!("job/{id}");
+    // The largest file on its way at the last look.
+    let mut flight: Option<InFlight> = None;
     loop {
-        std::thread::sleep(LOOK);
-        let s = r.call("job/status", &json!({ "jobid": id }))?;
-        if let Ok(stats) = r.call(
-            "core/stats",
-            &json!({"group": format!("job/{id}"), "short": true}),
-        ) {
-            let mut st = state.0.lock_ok();
-            st.jobs[i].bytes = stats["bytes"].as_u64().unwrap_or(0);
-            st.jobs[i].files = stats["transfers"].as_u64().unwrap_or(0);
+        if !wait_unless_stopped(LOOK, stop) {
+            let _ = r.call("job/stop", &json!({ "jobid": id }));
+            return Err(Fail::Stopped);
         }
-        if s["finished"] == true {
+        let s = r.call("job/status", &json!({ "jobid": id }))?;
+        let finished = s["finished"] == true;
+        if let Some((bytes, files, f)) = sent(r, &group, finished) {
+            flight = f;
+            let mut st = state.0.lock_ok();
+            st.jobs[i].bytes = bytes;
+            st.jobs[i].files = files;
+        }
+        if finished {
+            let _ = r.call("core/stats-delete", &json!({ "group": group }));
             return if s["success"] == true {
                 Ok(())
             } else {
-                Err(std::io::Error::other(
+                Err(Fail::Failed(io::Error::other(
                     s["error"].as_str().unwrap_or("failed").to_owned(),
-                ))
+                )))
             };
         }
         let out_of_hours = !run_now
@@ -422,45 +908,228 @@ fn copy(
             .is_none();
         if stop.load(Ordering::Relaxed) || out_of_hours {
             let _ = r.call("job/stop", &json!({ "jobid": id }));
-            return Err(std::io::Error::other(if out_of_hours {
-                "stopped at the end of its hours: goes on the next night"
+            return Err(if out_of_hours {
+                Fail::Hours(flight.map(|f| cut_warning(&f, plan)).unwrap_or_default())
             } else {
-                "stopped"
-            }));
+                Fail::Stopped
+            });
         }
     }
 }
 
-/// `removed` nights older than the plan's days deleted from the remote.
-fn prune(r: &Rclone, plan: &Plan, job: &Job) {
-    let f = plan.folder.trim_matches('/');
-    let removed = if f.is_empty() {
-        format!("{}/removed", job.name)
+/// Waits `d`, or until `stop` is set: whether the whole wait passed without a stop.
+fn wait_unless_stopped(d: Duration, stop: &AtomicBool) -> bool {
+    let end = Instant::now() + d;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(STOP_STEP));
+    }
+}
+
+/// rclone's `sync/sync` of a job into its folder's `current`, what it replaces or removes
+/// moved to `removed/STAMP` (`YYYY-MM-DD/HHMMSS`).
+fn sync_params(plan: &Plan, job: &Job, folder: &str, stamp: &str) -> Value {
+    let base = plan.job_path(folder);
+    json!({
+        "srcFs": job.source.to_string_lossy(),
+        "dstFs": plan.remote.fs(&format!("{base}/current")),
+        "_async": true,
+        "_config": {"BackupDir": plan.remote.fs(&format!("{base}/removed/{stamp}"))},
+        "_filter": {"ExcludeRule": job.exclude},
+    })
+}
+
+/// What a copy (rclone's stats `group`) has sent so far: bytes, files whole
+/// (`transfers`), and the largest file on its way. At its end, when rclone counted bytes
+/// but no file, the files are counted from its list of finished transfers.
+fn sent(r: &Rclone, group: &str, end: bool) -> Option<(u64, u64, Option<InFlight>)> {
+    let s = r.call("core/stats", &json!({ "group": group })).ok()?;
+    let (bytes, mut files) = stats_counts(&s);
+    if end
+        && files == 0
+        && bytes > 0
+        && let Ok(t) = r.call("core/transferred", &json!({ "group": group }))
+    {
+        files = transferred_files(&t);
+    }
+    Some((bytes, files, in_flight(&s)))
+}
+
+/// A file on its way: its name, size and the speed it goes at (bytes a second).
+#[derive(Debug, Clone, PartialEq)]
+struct InFlight {
+    name: String,
+    size: u64,
+    speed: f64,
+}
+
+/// The largest file on its way, from rclone's `core/stats` answer (`transferring`, where
+/// rclone gives each one's size and speed; the group's speed where a file has none).
+fn in_flight(s: &Value) -> Option<InFlight> {
+    let group_speed = s["speed"].as_f64().unwrap_or(0.0);
+    s["transferring"]
+        .as_array()?
+        .iter()
+        .filter_map(|t| {
+            let size = t["size"].as_u64().filter(|n| *n > 0)?;
+            let speed = [&t["speed"], &t["speedAvg"]]
+                .into_iter()
+                .filter_map(Value::as_f64)
+                .find(|v| *v > 0.0)
+                .unwrap_or(group_speed);
+            Some(InFlight {
+                name: t["name"].as_str().unwrap_or("").to_owned(),
+                size,
+                speed,
+            })
+        })
+        .max_by_key(|f| f.size)
+}
+
+/// How long the plan's hours last, in seconds (the same hour from and to: all day).
+fn hours_secs(from: u8, to: u8) -> u64 {
+    if from == to {
+        86_400
     } else {
-        format!("{f}/{}/removed", job.name)
+        u64::from((to + 24 - from) % 24) * 3600
+    }
+}
+
+/// `b` bytes as said to people: `300 MB`, `1.5 GB` (1024 to the next).
+fn size_text(b: f64) -> String {
+    let mut v = b.max(0.0);
+    let mut unit = "B";
+    for u in ["KB", "MB", "GB", "TB"] {
+        if v < 1024.0 {
+            break;
+        }
+        v /= 1024.0;
+        unit = u;
+    }
+    if v < 10.0 && unit != "B" {
+        format!("{v:.1} {unit}")
+    } else {
+        format!("{v:.0} {unit}")
+    }
+}
+
+/// What a file cut off at the end of the hours leaves to be done about: rclone sends a
+/// cut-off file again whole, so one larger than the hours hold at the speed it took never
+/// arrives.
+fn cut_warning(f: &InFlight, plan: &Plan) -> String {
+    let name = if f.name.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", f.name)
     };
-    let Ok(l) = r.call(
+    let size = size_text(f.size as f64);
+    let window = hours_secs(plan.from_hour, plan.to_hour) as f64;
+    if f.speed > 0.0 && f.size as f64 > f.speed * window {
+        let limit = plan.limit.trim();
+        if limit.is_empty() {
+            format!(
+                "a file of {size}{name} can't be sent within the hours at {}/s: widen the hours",
+                size_text(f.speed)
+            )
+        } else {
+            format!(
+                "a file of {size}{name} can't be sent within the hours at {}/s (the cap {limit}): \
+                 widen the hours or raise the cap",
+                size_text(f.speed)
+            )
+        }
+    } else {
+        format!(
+            "a file of {size}{name} was cut off at the end of the hours: it is sent again whole \
+             next time"
+        )
+    }
+}
+
+/// Bytes and files sent, from rclone's `core/stats` answer.
+fn stats_counts(s: &Value) -> (u64, u64) {
+    (
+        s["bytes"].as_u64().unwrap_or(0),
+        s["transfers"].as_u64().unwrap_or(0),
+    )
+}
+
+/// Files sent whole, from rclone's `core/transferred` answer: those transferred (not only
+/// checked or deleted) without an error.
+fn transferred_files(t: &Value) -> u64 {
+    t["transferred"]
+        .as_array()
+        .map(|l| {
+            l.iter()
+                .filter(|x| {
+                    x["checked"] != true
+                        && x["error"].as_str().unwrap_or("").is_empty()
+                        && matches!(x["what"].as_str(), None | Some("transferring"))
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+/// `removed` days older than the plan's days deleted from the remote; ended early when
+/// the copy is being stopped (each purge may take a while).
+fn prune(r: &Rclone, plan: &Plan, folder: &str, stop: &AtomicBool) {
+    let base = plan.job_path(folder);
+    // (Looked for first: rclone logs a list of a folder that isn't there as an error,
+    // and `removed` is made only when a run first moves something there.)
+    match r.call(
+        "operations/stat",
+        &json!({"fs": plan.remote.fs(&base), "remote": "removed",
+            "opt": {"dirsOnly": true, "noMimeType": true, "noModTime": true}}),
+    ) {
+        Ok(v) if v["item"].is_null() => return,
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            idn_open_protocol::log::log(&format!("backup: {base}/removed: {e}"));
+            return;
+        }
+    }
+    let removed = format!("{base}/removed");
+    let l = match r.call(
         "operations/list",
-        &json!({"fs": plan.remote.fs(&removed), "remote": "", "opt": {"dirsOnly": true}}),
-    ) else {
-        return;
+        &json!({"fs": plan.remote.fs(&removed), "remote": "",
+            "opt": {"dirsOnly": true, "noMimeType": true, "noModTime": true}}),
+    ) {
+        Ok(l) => l,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            idn_open_protocol::log::log(&format!("backup: {removed}: {e}"));
+            return;
+        }
     };
     let keep = idn_common::epoch::secs().saturating_sub(u64::from(plan.keep_days) * 86_400);
     for d in l["list"].as_array().into_iter().flatten() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(name) = d["Name"].as_str() else {
             continue;
         };
-        if days_since_1970(name).is_some_and(|day| day * 86_400 < keep) {
-            let _ = r.call(
+        if days_since_1970(name).is_some_and(|day| day * 86_400 < keep)
+            && let Err(e) = r.call(
                 "operations/purge",
                 &json!({"fs": plan.remote.fs(&format!("{removed}/{name}")), "remote": ""}),
-            );
+            )
+        {
+            idn_open_protocol::log::log(&format!("backup: {removed}/{name}: {e}"));
         }
     }
 }
 
 /// `YYYY-MM-DD` as days since 1970-01-01.
-fn days_since_1970(s: &str) -> Option<u64> {
+pub(crate) fn days_since_1970(s: &str) -> Option<u64> {
     let mut p = s.splitn(3, '-');
     let y: i64 = p.next()?.parse().ok()?;
     let m: i64 = p.next()?.parse().ok()?;
@@ -468,20 +1137,39 @@ fn days_since_1970(s: &str) -> Option<u64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || s.len() != 10 {
         return None;
     }
-    // (Civil date to days: the proleptic Gregorian calendar.)
+    u64::try_from(days_from_civil(y, m, d)).ok()
+}
+
+/// Days from 1970-01-01 to `y-m-d` (proleptic Gregorian; negative before).
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    u64::try_from(era * 146_097 + doe - 719_468).ok()
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use idn_open_protocol::localtime::LocalTime;
+
+    #[test]
+    fn a_wait_between_looks_ends_at_a_stop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(wait_unless_stopped(Duration::from_millis(20), &stop));
+        let s = stop.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            s.store(true, Ordering::Relaxed);
+        });
+        let began = Instant::now();
+        assert!(!wait_unless_stopped(LOOK, &stop));
+        assert!(began.elapsed() < Duration::from_secs(2));
+        t.join().unwrap();
+    }
 
     fn at(day: u8, hour: u8) -> LocalTime {
         LocalTime {
@@ -492,6 +1180,14 @@ mod tests {
             minute: 0,
             second: 0,
             weekday: 0,
+        }
+    }
+
+    fn job(name: &str) -> Job {
+        Job {
+            name: name.into(),
+            source: PathBuf::from("/srv/media"),
+            exclude: vec!["/.library/trash/**".into()],
         }
     }
 
@@ -515,5 +1211,177 @@ mod tests {
         assert_eq!(days_since_1970("2026-12-14"), Some(20_801));
         assert_eq!(days_since_1970("2026-13-14"), None);
         assert_eq!(days_since_1970("later"), None);
+    }
+
+    #[test]
+    fn machines_have_folders_of_their_own() {
+        let fp = "3FA9C1D2E3F4";
+        assert_eq!(machine_folder("Stage PC", fp, 6), "Stage PC (3fa9c1)");
+        // Two machines of one name: apart by their fingerprints.
+        assert_ne!(
+            machine_folder("Stage PC", "aaaaaa11", 6),
+            machine_folder("Stage PC", "bbbbbb11", 6)
+        );
+        // What no remote or system takes in a folder's name.
+        assert_eq!(machine_folder("a/b\\c:d*?", "ab", 6), "a_b_c_d__ (ab)");
+        assert_eq!(machine_folder(" .hidden. ", "ab", 6), "hidden (ab)");
+        assert_eq!(machine_folder("", "ab", 6), "machine (ab)");
+        assert!(folder_name_ok(&machine_folder("Stage PC", fp, 6)));
+        assert!(!folder_name_ok(""));
+        assert!(!folder_name_ok("a/b"));
+        assert!(!folder_name_ok(".."));
+        assert!(!folder_name_ok(" x"));
+    }
+
+    #[test]
+    fn two_jobs_never_share_a_folder() {
+        let f = job_folders(&[job("library"), job("Library"), job("library"), job("a/b")]);
+        assert_eq!(f, ["library", "Library (2)", "library (3)", "a_b"]);
+    }
+
+    #[test]
+    fn each_job_of_each_machine_in_its_own_folder() {
+        let plan = Plan {
+            remote: Remote::Folder {
+                path: "/mnt/nas".into(),
+            },
+            folder: "IDN/".into(),
+            machine: "Stage PC (3fa9c1)".into(),
+            jobs: vec![job("library")],
+            ..Default::default()
+        };
+        assert_eq!(plan.job_path("library"), "IDN/library/Stage PC (3fa9c1)");
+        let p = sync_params(&plan, &plan.jobs[0], "library", "2026-12-14/031500");
+        assert_eq!(p["dstFs"], "/mnt/nas/IDN/library/Stage PC (3fa9c1)/current");
+        assert_eq!(
+            p["_config"]["BackupDir"],
+            "/mnt/nas/IDN/library/Stage PC (3fa9c1)/removed/2026-12-14/031500"
+        );
+        assert_eq!(p["_async"], true);
+        assert_eq!(p["_filter"]["ExcludeRule"][0], "/.library/trash/**");
+        // At the remote's top.
+        let top = Plan {
+            folder: String::new(),
+            ..plan
+        };
+        assert_eq!(top.job_path("site"), "site/Stage PC (3fa9c1)");
+    }
+
+    #[test]
+    fn a_plan_names_its_machine() {
+        let plan = Plan {
+            remote: Remote::Folder {
+                path: "/mnt/nas".into(),
+            },
+            folder: "IDN".into(),
+            machine: "Stage PC (3fa9c1)".into(),
+            limit: "5M".into(),
+            ..Default::default()
+        };
+        assert_eq!(Plan::from_json(&plan.to_json()).unwrap(), plan);
+        let mut v = plan.to_json();
+        v["machine"] = json!("");
+        assert!(Plan::from_json(&v).is_err());
+        v["machine"] = json!("../other");
+        assert!(Plan::from_json(&v).is_err());
+    }
+
+    #[test]
+    fn failed_copies_wait_longer_each_time() {
+        assert_eq!(retry_wait(1), Duration::from_secs(60));
+        assert_eq!(retry_wait(2), Duration::from_secs(120));
+        assert_eq!(retry_wait(4), Duration::from_secs(480));
+        assert_eq!(retry_wait(5), Duration::from_secs(900));
+        assert_eq!(retry_wait(60), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn a_job_cut_off_by_the_hours_goes_after_the_others() {
+        assert_eq!(run_order(&[]), Vec::<usize>::new());
+        assert_eq!(run_order(&[false, false, false]), [0, 1, 2]);
+        // The library cut off last night: the recordings first, then it.
+        assert_eq!(run_order(&[true, false, false]), [1, 2, 0]);
+        assert_eq!(run_order(&[false, true, false, true]), [0, 2, 1, 3]);
+        assert_eq!(run_order(&[true, true]), [0, 1]);
+    }
+
+    #[test]
+    fn a_file_too_large_for_the_hours_said() {
+        // As the manual gives core/stats' answer, two files on their way.
+        let s = json!({"bytes": 10, "speed": 1000.0, "transferring": [
+            {"bytes": 5, "eta": 10, "name": "a.wav", "percentage": 1, "speed": 2000.0,
+                "speedAvg": 1900.0, "size": 1000},
+            {"bytes": 5, "eta": null, "name": "Easter/service.mp4", "percentage": 0,
+                "speed": 20480.0, "speedAvg": 0.0, "size": 314_572_800u64}
+        ]});
+        let f = in_flight(&s).unwrap();
+        assert_eq!(
+            (f.name.as_str(), f.size),
+            ("Easter/service.mp4", 314_572_800)
+        );
+        let mut plan = Plan {
+            from_hour: 1,
+            to_hour: 2,
+            limit: "20k".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cut_warning(&f, &plan),
+            "a file of 300 MB (Easter/service.mp4) can't be sent within the hours at \
+             20 KB/s (the cap 20k): widen the hours or raise the cap"
+        );
+        // One that fits the hours (all day), cut off because it began late.
+        plan.to_hour = 1;
+        assert!(cut_warning(&f, &plan).contains("sent again whole next time"));
+        // A file with no speed of its own: the copy's.
+        let s = json!({"speed": 50.0, "transferring": [{"name": "b", "size": 4096}]});
+        assert_eq!(in_flight(&s).unwrap().speed, 50.0);
+        assert_eq!(in_flight(&json!({"transferring": []})), None);
+        assert_eq!(in_flight(&json!({})), None);
+        assert_eq!(hours_secs(22, 4), 6 * 3600);
+        assert_eq!(hours_secs(3, 3), 86_400);
+        assert_eq!(size_text(1536.0 * 1024.0 * 1024.0), "1.5 GB");
+        assert_eq!(size_text(12.0), "12 B");
+    }
+
+    #[test]
+    fn files_counted_from_rclones_answers() {
+        // As the manual gives core/stats' answer.
+        let s = json!({"bytes": 5_000_000, "checks": 3, "transfers": 2, "totalTransfers": 4,
+            "errors": 0, "speed": 1000.5});
+        assert_eq!(stats_counts(&s), (5_000_000, 2));
+        // core/transferred: one sent, one only checked, one failed, one deleted.
+        let t = json!({"transferred": [
+            {"name": "a.mp4", "size": 10, "bytes": 10, "checked": false, "what": "transferring",
+                "timestamp": 1, "error": "", "jobid": 3},
+            {"name": "b.mp4", "size": 10, "bytes": 0, "checked": true, "what": "checking",
+                "timestamp": 1, "error": "", "jobid": 3},
+            {"name": "c.mp4", "size": 10, "bytes": 4, "checked": false, "what": "transferring",
+                "timestamp": 1, "error": "connection reset", "jobid": 3},
+            {"name": "d.mp4", "size": 10, "bytes": 0, "checked": true, "what": "deleting",
+                "timestamp": 1, "error": "", "jobid": 3}
+        ]});
+        assert_eq!(transferred_files(&t), 1);
+        assert_eq!(transferred_files(&json!({})), 0);
+    }
+
+    #[test]
+    fn the_readable_index_beside_the_library() {
+        let d = std::env::temp_dir().join(format!("idn-cloud-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // No library there: nothing written.
+        put_readable_index(&d, Ok("{}".into()));
+        assert!(!d.join(READABLE_INDEX).exists());
+        std::fs::create_dir_all(d.join(".library")).unwrap();
+        put_readable_index(&d, Ok(r#"{"items": []}"#.into()));
+        assert_eq!(
+            std::fs::read_to_string(d.join(READABLE_INDEX)).unwrap(),
+            r#"{"items": []}"#
+        );
+        // A failure leaves the one before.
+        put_readable_index(&d, Err(io::Error::other("unreadable")));
+        assert!(d.join(READABLE_INDEX).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

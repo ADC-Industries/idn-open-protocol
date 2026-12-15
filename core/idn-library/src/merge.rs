@@ -4,6 +4,12 @@
 //! `unmerged`. Also the revision a change to an item was made against ([`Rev`]), and a
 //! merged copy put back from the trash ([`Index::restore_as`]).
 //!
+//! A change sent with `overwrite` over a newer revision than it saw (one that would have
+//! been refused as changed elsewhere) keeps the item or set as it was, as a version
+//! ([`crate::index::Replaced`]) for the trash's days: `replaced` lists them, and
+//! `replaced_restore` gives the item or set back what a version had (keeping what that
+//! replaces as a version in turn), so a wrong choice can be undone.
+//!
 //! A merge, for each dropped id in turn (all of it or none of it for one id; never
 //! automatic): its file goes into the trash under its id (the one step that can fail:
 //! nothing else is changed when it does); the feed says `merged {id, into}`; its id
@@ -15,12 +21,12 @@
 //! item's is merged into that one). Its trash entry keeps what it had (`merged`), for an
 //! unmerge. No `removed` is told for it: `merged` says its file went.
 
-use crate::index::{self, Entry, Index, MAX_MARKS, MAX_SET_ITEMS, MAX_TAGS, TRASH_DIR, Trashed};
+use crate::index::{self, Entry, Index, MAX_MARKS, MAX_SET_ITEMS, MAX_TAGS, Replaced, Trashed};
+use crate::kinds;
 use crate::server::{Caller, LibraryServer, entry_item};
-use crate::{META_DIR, kinds};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -59,7 +65,17 @@ impl Rev {
     pub fn ok(&self, now: u64) -> bool {
         !self.checks() || self.rev == Some(now)
     }
+
+    /// Whether a change carrying it overwrites a thing at revision `now` on purpose: a
+    /// `rev` given that isn't `now`, and `overwrite` (refused without it). What it replaces
+    /// is kept then ([`Index::keep_overwritten`]).
+    pub fn overwrites(&self, now: u64) -> bool {
+        self.overwrite && self.rev.is_some_and(|r| r != now)
+    }
 }
+
+/// The answer for a version that isn't kept, or that the caller may not see.
+const NO_SUCH_VERSION: &str = "no such version";
 
 /// Whether a change to item `id` made against `seen` may go ahead: refused with
 /// [`index::changed_elsewhere`] and the item as it is now when it changed since. An id
@@ -129,6 +145,13 @@ pub(crate) fn request(
         kinds::RESTORE => lib
             .restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
             .map(|e| json!({"id": e.id, "path": e.path})),
+        kinds::REPLACED => Ok(lib.replaced(who, v["of"].as_str())),
+        kinds::REPLACED_RESTORE => lib.replaced_restore(
+            who,
+            v["id"].as_str().unwrap_or(""),
+            Rev::of(v),
+            v["holder"].as_str(),
+        ),
         _ => return None,
     })
 }
@@ -174,9 +197,10 @@ pub(crate) fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 impl LibraryServer {
     /// Copies of the same file: live items grouped by SHA-256 (groups of two or more),
     /// only those of `kinds` when given. `{"groups": [{"sha256", "suggest", "items":
-    /// [{"id", "path", "size", "added", "holders", "sets", "writable", "kind"}]}],
-    /// "unhashed"}`: `suggest` the copy to keep (a hint only), `unhashed` how many items
-    /// have no SHA-256 yet (so "no copies" isn't said too early).
+    /// [{"id", "path", "size", "added", "holders", "sets", "writable", "kind", "used"}]}],
+    /// "unhashed"}`: `suggest` the copy to keep (a hint only), `used` when the copy was
+    /// last fetched or played (0 not known), `unhashed` how many items have no SHA-256
+    /// yet (so "no copies" isn't said too early).
     pub fn duplicates(&self, prefer_holder: Option<&str>, kinds: Option<&[String]>) -> Value {
         self.index.lock_ok().duplicates(prefer_holder, kinds)
     }
@@ -206,9 +230,148 @@ impl LibraryServer {
                 .collect::<Vec<_>>(),
         }))
     }
+
+    /// The versions overwrites replaced, of item or set `of` only when given (an item
+    /// through its aliases), newest first: `{"versions": [{"id", "what", "of", "at", "by",
+    /// "was"}]}`. A set's only when `who` may see the set (a set no longer there: only an
+    /// administrator).
+    pub fn replaced(&self, who: &Caller, of: Option<&str>) -> Value {
+        let ix = self.index.lock_ok();
+        let versions: Vec<Value> = ix
+            .replaced(None)
+            .into_iter()
+            .filter(|r| of.is_none_or(|o| r.of == o || ix.resolve(&r.of) == ix.resolve(o)))
+            .filter(|r| r.what != "set" || ix.version_seen(who, &r.of))
+            .map(Replaced::to_json)
+            .collect();
+        json!({ "versions": versions })
+    }
+
+    /// Gives the item or set version `id` is of back what the version had: an item its
+    /// title, tags, kind and programs' data (not its place or file); a set its name,
+    /// items, rights (while it is a top-level set) and holder (not its place in the
+    /// tree). Refused when it is no longer there, or `who` may not change it as for any
+    /// change to it (a viewer never; an owned set only with its `holder`, or by an
+    /// administrator), or it changed since `seen`. What it replaces is kept as a version in
+    /// turn; the version given back is no longer kept. The item or set now; on the feed
+    /// `changed` (an item), `set_changed {what: "restored"}` (a set).
+    pub fn replaced_restore(
+        &self,
+        who: &Caller,
+        id: &str,
+        seen: Rev,
+        holder: Option<&str>,
+    ) -> Result<Value, String> {
+        // (The facts locked before the index, as everywhere.)
+        let meta = self.meta();
+        let facts = self.facts.lock_ok();
+        let mut ix = self.index.lock_ok();
+        let r = ix.replaced.get(id).cloned().ok_or(NO_SUCH_VERSION)?;
+        let by = who.label();
+        let now = if r.what == "set" {
+            if !ix.version_seen(who, &r.of) {
+                return Err(NO_SUCH_VERSION.into());
+            }
+            ix.set_put_back(who, &r, seen, holder, &by)?
+        } else {
+            if who.role == "viewer" {
+                return Err("a viewer can't change items".into());
+            }
+            let of = ix.resolve(&r.of).to_owned();
+            if !ix.items.contains_key(&of) {
+                return Err(if ix.trash.contains_key(&of) {
+                    "the item is in the trash: put it back first".into()
+                } else {
+                    "the item is no longer in the library".into()
+                });
+            }
+            check_rev(&ix, &of, seen, &meta, &facts)?;
+            ix.item_put_back(&of, &r.was, &by)?;
+            let e = ix.items.get(&of).ok_or("no such item")?;
+            entry_item(&ix, e, &meta, &facts).map_or(Value::Null, |i| i.to_json())
+        };
+        ix.replaced.remove(id);
+        self.saved(&ix);
+        Ok(now)
+    }
 }
 
 impl Index {
+    /// Item `id` as it is now kept (by `by`) as the version a change carrying `seen`
+    /// replaces, when `seen` overwrites a newer revision ([`Rev::overwrites`]): the
+    /// version's id. [`settle_kept`](Self::settle_kept) once the change is done.
+    pub(crate) fn keep_overwritten(&mut self, id: &str, seen: Rev, by: &str) -> Option<String> {
+        let id = self.resolve(id).to_owned();
+        let e = self.items.get(&id)?;
+        if !seen.overwrites(e.rev) {
+            return None;
+        }
+        let was = e.to_json();
+        Some(self.keep_replaced("item", &id, was, by))
+    }
+
+    /// Version `kept` ([`keep_overwritten`](Self::keep_overwritten)) let go of again when
+    /// the change it was kept for changed nothing (refused, or the same as before: the
+    /// item's or set's `rev` is still the version's).
+    pub(crate) fn settle_kept(&mut self, kept: Option<String>) {
+        let Some(k) = kept else {
+            return;
+        };
+        let changed = self.replaced.get(&k).is_some_and(|r| {
+            let now = if r.what == "set" {
+                self.sets.get(&r.of).map(|s| s.rev)
+            } else {
+                self.items.get(&r.of).map(|e| e.rev)
+            };
+            now.is_some() && now != r.was["rev"].as_u64()
+        });
+        if !changed {
+            self.replaced.remove(&k);
+        }
+    }
+
+    /// Whether `who` sees the versions of set `set`: one it may see; one no longer there
+    /// only an administrator.
+    fn version_seen(&self, who: &Caller, set: &str) -> bool {
+        if self.sets.contains_key(set) {
+            self.may_see_set(who, set)
+        } else {
+            who.admin()
+        }
+    }
+
+    /// Item `id` given back what version `was` (its [`Entry`] JSON as kept) had: its
+    /// title, tags, kind (a font's names with it) and programs' data; not its place or
+    /// file. What it had is kept first as a version by `by` (so this can be undone too).
+    /// Told `changed`, and `data_changed` for each holder whose data it changes.
+    fn item_put_back(&mut self, id: &str, was: &Value, by: &str) -> Result<(), String> {
+        let was = Entry::from_json(was).ok_or("the version can't be read")?;
+        let now = self.items.get(id).cloned().ok_or("no such item")?;
+        let data_changed: BTreeSet<String> = now
+            .data
+            .keys()
+            .chain(was.data.keys())
+            .filter(|h| now.data.get(*h) != was.data.get(*h))
+            .cloned()
+            .collect();
+        self.keep_replaced("item", id, now.to_json(), by);
+        let e = self.items.get_mut(id).ok_or("no such item")?;
+        e.font = if was.kind == "font" {
+            was.font.or(now.font)
+        } else {
+            None
+        };
+        e.title = was.title;
+        e.tags = was.tags;
+        e.kind = was.kind;
+        e.data = was.data;
+        self.note("changed", id);
+        for h in data_changed {
+            self.note_with("data_changed", id, Some(json!({ "holder": h })));
+        }
+        Ok(())
+    }
+
     /// Whether the library may change the file at library path `path`: in its own folder,
     /// or on an indexed share with writing on.
     pub(crate) fn may_write(&self, path: &str) -> bool {
@@ -276,7 +439,7 @@ impl Index {
                 .map(|e| {
                     json!({"id": e.id, "path": e.path, "size": e.size, "added": e.added,
                         "holders": self.holders(&e.id), "sets": sets_of(e.id.as_str()),
-                        "writable": self.may_write(&e.path), "kind": e.kind})
+                        "writable": self.may_write(&e.path), "kind": e.kind, "used": e.used})
                 })
                 .collect();
             groups.push(json!({"sha256": sha, "suggest": suggest, "items": items}));
@@ -321,6 +484,11 @@ impl Index {
         }
         if k.attached_to.as_deref() == Some(drop) || d.attached_to.as_deref() == Some(keep) {
             return Some("attached to the item kept".into());
+        }
+        // (Its attachments would go to the item kept, itself attached: attachments of an
+        // attachment aren't kept.)
+        if k.attached_to.is_some() && !self.attachments_of(drop).is_empty() {
+            return Some("it has attached files, and the item kept is itself attached".into());
         }
         let others: Vec<String> = self
             .holders(drop)
@@ -381,7 +549,7 @@ impl Index {
         let from = self
             .full(&d.path)
             .ok_or("its indexed share is no longer indexed")?;
-        let into = self.dir.join(META_DIR).join(TRASH_DIR).join(drop);
+        let into = self.trash_dir_of(&d.path).join(drop);
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         if let Err(e) = move_file(&from, &into.join(file_name(&d.path))) {
             let _ = std::fs::remove_dir(&into);
@@ -431,7 +599,8 @@ impl Index {
                 holders.push(h.clone());
             }
         }
-        // Tags added (the kept item's title stays); programs' data where it has none.
+        // Tags added (the kept item's title stays); programs' data where it has none; its
+        // last use, if later.
         if let Some(k) = self.items.get_mut(keep) {
             for t in &d.tags {
                 if k.tags.len() >= MAX_TAGS {
@@ -444,6 +613,7 @@ impl Index {
             for (h, data) in &d.data {
                 k.data.entry(h.clone()).or_insert_with(|| data.clone());
             }
+            k.used = k.used.max(d.used);
         }
         // Its attachments: to the kept item, or merged into one of the kept item's with
         // the same role and SHA-256.
@@ -523,23 +693,26 @@ impl Index {
     }
 
     /// Trashed item `t`'s file put back where it was ("NAME (2)" beside one of its name):
-    /// its library path now. On an indexed share only while the library may still write
-    /// there; else into the library's own folder.
+    /// its library path now. On an indexed share only while the library may write there
+    /// (refused while its write switch is off); one no longer indexed: into the library's
+    /// own folder.
     pub(crate) fn put_back(&self, t: &Trashed) -> Result<String, String> {
         let path = &t.entry.path;
         let name = file_name(path);
         let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
-        let from = self
-            .dir
-            .join(META_DIR)
-            .join(TRASH_DIR)
-            .join(&t.entry.id)
-            .join(name);
+        let from = self.trashed_at(path, &t.entry.id).join(name);
         let (base, prefix, folder) = match folder.strip_prefix('@') {
             Some(rest) => {
                 let (n, f) = rest.split_once('/').unwrap_or((rest, ""));
-                match self.roots.get(n).filter(|r| r.write) {
-                    Some(r) => (r.path.clone(), format!("@{n}/"), f),
+                // (Its folder still indexed but read-only now: refused, not put into the
+                // library's own folder behind the person's back. Its folder no longer
+                // indexed: the library's own folder is the one place left.)
+                match self.roots.get(n) {
+                    Some(r) if r.write => (r.path.clone(), format!("@{n}/"), f),
+                    Some(_) => {
+                        return Err(index::READ_ONLY_SHARE.to_owned()
+                            + ": turn it on to put the item back there");
+                    }
                     None => (self.dir.clone(), String::new(), f),
                 }
             }
@@ -666,7 +839,8 @@ impl Index {
 impl crate::Library {
     /// Copies of the same file in the library ([`LibraryServer::duplicates`]): `{"groups":
     /// [{"sha256", "suggest", "items": [{"id", "path", "size", "added", "holders", "sets",
-    /// "writable", "kind"}]}], "unhashed"}`; only items of `only_kinds` when not empty.
+    /// "writable", "kind", "used"}]}], "unhashed"}`; only items of `only_kinds` when not
+    /// empty.
     pub fn duplicates(
         &self,
         prefer_holder: Option<&str>,
@@ -722,6 +896,29 @@ impl crate::Library {
             v["id"].as_str().unwrap_or("").to_owned(),
             v["path"].as_str().unwrap_or("").to_owned(),
         ))
+    }
+
+    /// The versions overwrites replaced ([`LibraryServer::replaced`]), of item or set `of`
+    /// only when given, newest first.
+    pub fn replaced(&self, of: Option<&str>) -> io::Result<Vec<Replaced>> {
+        let v = self.ask_json(kinds::REPLACED, json!({ "of": of }).to_string().as_bytes())?;
+        Ok(v["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Replaced::from_json)
+            .collect())
+    }
+
+    /// Gives the item or set that version `id` ([`replaced`](Self::replaced)) is of back
+    /// what the version had ([`LibraryServer::replaced_restore`]): the item or set now, as
+    /// the library answers it ([`crate::Item::from_json`] or [`crate::Set::from_json`]
+    /// reads it, by the version's `what`).
+    pub fn replaced_restore(&self, id: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::REPLACED_RESTORE,
+            json!({ "id": id }).to_string().as_bytes(),
+        )
     }
 
     /// [`set_info`](crate::Library::set_info) made against revision `seen` of the item:
@@ -788,7 +985,9 @@ impl crate::Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::META_DIR;
     use crate::index::Set;
+    use crate::index::TRASH_DIR;
     use std::time::Duration;
 
     /// Every item's SHA-256 worked out now (not waiting for the background).
@@ -853,8 +1052,8 @@ mod tests {
         let a = s.id_of("a.mp4").unwrap();
         let b = s.id_of("Sunday/b.mp4").unwrap();
         let c = s.id_of("c.mp4").unwrap();
-        put_set(&s, "set1", &[&b, &c]);
-        put_set(&s, "set2", &[&a, &b]);
+        put_set(&s, "5e70000000000001", &[&b, &c]);
+        put_set(&s, "5e70000000000002", &[&a, &b]);
         s.marks("show", "add", std::slice::from_ref(&b)).unwrap();
         s.marks("planner", "add", std::slice::from_ref(&a)).unwrap();
         s.set_info(&a, "Welcome", &["sunday".into()]).unwrap();
@@ -892,7 +1091,7 @@ mod tests {
             .iter()
             .find(|i| i["id"] == json!(b))
             .unwrap();
-        assert_eq!(ids(&gb["sets"]), ["set1", "set2"]);
+        assert_eq!(ids(&gb["sets"]), ["5e70000000000001", "5e70000000000002"]);
         assert_eq!(ids(&gb["holders"]), ["show"]);
         assert_eq!(gb["writable"], true);
         assert_eq!(gb["kind"], "video");
@@ -968,8 +1167,11 @@ mod tests {
         assert_eq!(it.tags, ["sunday", "intro"]);
         assert_eq!(it.data["show-app"], json!({"cue": 3}));
         // Sets: replaced, or taken out where the kept item was already; revs raised.
-        assert_eq!(set_items(&s, "set1"), (vec![a.clone(), c.clone()], 1));
-        assert_eq!(set_items(&s, "set2"), (vec![a.clone()], 1));
+        assert_eq!(
+            set_items(&s, "5e70000000000001"),
+            (vec![a.clone(), c.clone()], 1)
+        );
+        assert_eq!(set_items(&s, "5e70000000000002"), (vec![a.clone()], 1));
         // Marks moved, once a holder.
         assert_eq!(s.marked("show"), [a.clone()]);
         assert_eq!(s.marked("planner"), [a.clone()]);
@@ -986,7 +1188,10 @@ mod tests {
             let ix = s.index.lock_ok();
             let m = ix.trash[&b].merged.clone().unwrap();
             assert_eq!(m["into"], json!(a));
-            assert_eq!(m["sets"], json!([["set1", 0], ["set2", 1]]));
+            assert_eq!(
+                m["sets"],
+                json!([["5e70000000000001", 0], ["5e70000000000002", 1]])
+            );
             assert_eq!(ids(&m["holders"]), ["show"]);
         }
         // The feed: `merged` first, the sets, the kept item changed; no `removed`.
@@ -1038,8 +1243,11 @@ mod tests {
         assert!(dir.join("Sunday/b.mp4").is_file());
         assert_eq!(s.item(&b).unwrap().id, b);
         assert!(s.item(&a).unwrap().aliases.is_empty());
-        assert_eq!(set_items(&s, "set1").0, [b.clone(), a.clone(), c.clone()]);
-        assert_eq!(set_items(&s, "set2").0, [a.clone(), b.clone()]);
+        assert_eq!(
+            set_items(&s, "5e70000000000001").0,
+            [b.clone(), a.clone(), c.clone()]
+        );
+        assert_eq!(set_items(&s, "5e70000000000002").0, [a.clone(), b.clone()]);
         let mut show = vec![a.clone(), b.clone()];
         show.sort();
         assert_eq!(s.marked("show"), show);
@@ -1196,6 +1404,240 @@ mod tests {
         s.local(&json!({"op": "delete", "id": a, "by": "Ann"}))
             .unwrap();
         assert!(s.item(&a).is_none());
+        drop(s);
+    }
+
+    /// A request from a program on the library's machine.
+    fn op(s: &LibraryServer, v: Value) -> Result<Value, String> {
+        s.local(&v)
+    }
+
+    /// The versions kept (of `of` when given), as an administrator sees them.
+    fn versions(s: &LibraryServer, of: Option<&str>) -> Vec<Value> {
+        s.replaced(&admin(), of)["versions"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// The id of the version whose `was` has `field` `is`.
+    fn version_where(s: &LibraryServer, field: &str, is: &str) -> Option<String> {
+        versions(s, None)
+            .iter()
+            .find(|r| r["was"][field] == is)
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+    }
+
+    /// An overwrite of a newer revision keeps the item as it was, as a version (a title, a
+    /// kind, programs' data, a move); one over the revision it saw, one refused and one
+    /// that changes nothing keep none. The versions survive a close and an open. One given
+    /// back puts back the title, tags, kind and data (not the place), keeps what it
+    /// replaced in turn, and is refused to a viewer, over a newer revision, and once the
+    /// item is in the trash.
+    #[test]
+    fn an_overwrite_keeps_what_it_replaced_and_it_comes_back() {
+        let base = idn_common::testing::TempDir::new("lib-merge-replaced");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mp4"), b"aaaa").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        hash_all(&s);
+        let a = s.id_of("a.mp4").unwrap();
+        op(
+            &s,
+            json!({"op": "set", "id": a, "title": "First", "tags": ["intro"]}),
+        )
+        .unwrap();
+        op(
+            &s,
+            json!({"op": "item_data", "id": a, "holder": "show-app", "data": {"cue": 1}}),
+        )
+        .unwrap();
+        let r1 = s.item(&a).unwrap().rev;
+        // Over the revision it saw, or without one: nothing kept.
+        op(
+            &s,
+            json!({"op": "set", "id": a, "title": "Second", "tags": ["intro"], "rev": r1,
+                "overwrite": true}),
+        )
+        .unwrap();
+        op(
+            &s,
+            json!({"op": "set", "id": a, "title": "Third", "tags": ["intro"]}),
+        )
+        .unwrap();
+        assert!(versions(&s, None).is_empty());
+        let r2 = s.item(&a).unwrap().rev;
+        // Over a newer one without overwrite: refused, nothing kept.
+        let e = op(&s, json!({"op": "set", "id": a, "title": "x", "rev": r1})).unwrap_err();
+        assert!(e.starts_with(index::CHANGED_ELSEWHERE), "{e}");
+        assert!(versions(&s, None).is_empty());
+
+        // Overwritten from a machine of the site: what it replaced kept, with who.
+        let peer = idn_open_protocol::channel::Peer {
+            fingerprint: "ab".repeat(32),
+            name: "BOOTH".into(),
+            kind: "app".into(),
+        };
+        let r = s.request(
+            &peer,
+            kinds::SET,
+            json!({"id": a, "title": "Mine", "tags": [], "rev": r1, "overwrite": true})
+                .to_string()
+                .as_bytes(),
+        );
+        assert!(matches!(r, Some(idn_open_protocol::channel::Reply::Ok(_))));
+        let v = versions(&s, Some(a.as_str()));
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            (
+                v[0]["what"].as_str(),
+                v[0]["of"].as_str(),
+                v[0]["by"].as_str()
+            ),
+            (Some("item"), Some(a.as_str()), Some("BOOTH"))
+        );
+        assert_eq!(v[0]["was"]["title"], "Third");
+        assert_eq!(v[0]["was"]["tags"], json!(["intro"]));
+        assert_eq!(v[0]["was"]["rev"], r2);
+
+        // A kind, programs' data and a move, each over the old revision: each kept.
+        let over = |mut v: Value| {
+            v["rev"] = json!(r1);
+            v["overwrite"] = json!(true);
+            v
+        };
+        op(&s, over(json!({"op": "kind", "id": a, "kind": "other"}))).unwrap();
+        // (The same kind again changes nothing: nothing kept.)
+        op(&s, over(json!({"op": "kind", "id": a, "kind": "other"}))).unwrap();
+        op(
+            &s,
+            over(json!({"op": "item_data", "id": a, "holder": "show-app", "data": {"cue": 2}})),
+        )
+        .unwrap();
+        assert_eq!(versions(&s, Some(a.as_str())).len(), 3);
+        // A move refused (held in use): nothing kept.
+        s.marks("show", "add", std::slice::from_ref(&a)).unwrap();
+        assert!(op(&s, over(json!({"op": "move", "id": a, "folder": "Sunday"}))).is_err());
+        assert_eq!(versions(&s, Some(a.as_str())).len(), 3);
+        s.marks("show", "remove", std::slice::from_ref(&a)).unwrap();
+        let moved = op(&s, over(json!({"op": "move", "id": a, "folder": "Sunday"}))).unwrap();
+        assert_eq!(moved["path"], "Sunday/a.mp4");
+        assert_eq!(versions(&s, Some(a.as_str())).len(), 4);
+        assert!(versions(&s, Some("0123456789abcdef")).is_empty());
+
+        // Kept through a close and an open.
+        let before = versions(&s, None);
+        s.close().unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        assert_eq!(versions(&s, None), before);
+
+        // Given back: refused to a viewer, over a newer revision, for no such version.
+        let third = version_where(&s, "title", "Third").unwrap();
+        let viewer = Caller {
+            role: "viewer".into(),
+            ..Default::default()
+        };
+        assert!(
+            s.replaced_restore(&viewer, &third, Rev::default(), None)
+                .is_err()
+        );
+        let e = s
+            .replaced_restore(&admin(), &third, Rev::seen(r1), None)
+            .unwrap_err();
+        assert!(e.starts_with(index::CHANGED_ELSEWHERE), "{e}");
+        let e = s
+            .replaced_restore(&admin(), "0123456789abcdef", Rev::default(), None)
+            .unwrap_err();
+        assert_eq!(e, NO_SUCH_VERSION);
+        assert_eq!(versions(&s, None).len(), 4);
+        // Its title, tags, kind and data back; not its place.
+        let seq = s.index.lock_ok().seq();
+        let it = op(&s, json!({"op": "replaced_restore", "id": third})).unwrap();
+        assert_eq!(
+            (
+                it["title"].as_str(),
+                it["kind"].as_str(),
+                it["path"].as_str()
+            ),
+            (Some("Third"), Some("video"), Some("Sunday/a.mp4"))
+        );
+        assert_eq!(it["tags"], json!(["intro"]));
+        assert_eq!(it["data"]["show-app"], json!({"cue": 1}));
+        let (ch, _, _) = s.changes(seq, Duration::ZERO);
+        assert!(
+            ch.iter()
+                .any(|c| (c.kind, c.id.as_str()) == ("changed", a.as_str()))
+        );
+        assert!(ch.iter().any(|c| c.kind == "data_changed"
+            && c.id == a
+            && c.detail == Some(json!({"holder": "show-app"}))));
+        // What it replaced kept in turn; the version given back no longer kept.
+        let v = versions(&s, None);
+        assert_eq!(v.len(), 4);
+        assert!(v.iter().all(|r| r["id"] != json!(third)));
+        // That one given back too: the overwrite as it was.
+        let undo = version_where(&s, "path", "Sunday/a.mp4").unwrap();
+        let it = s
+            .replaced_restore(&admin(), &undo, Rev::default(), None)
+            .unwrap();
+        assert_eq!(
+            (it["title"].as_str(), it["kind"].as_str()),
+            (Some("Mine"), Some("other"))
+        );
+        assert_eq!(it["data"]["show-app"], json!({"cue": 2}));
+        // The item in the trash: refused.
+        op(&s, json!({"op": "delete", "id": a, "by": "Ann"})).unwrap();
+        let any = versions(&s, None)[0]["id"].as_str().unwrap().to_owned();
+        let e = s
+            .replaced_restore(&admin(), &any, Rev::default(), None)
+            .unwrap_err();
+        assert!(e.contains("trash"), "{e}");
+        drop(s);
+    }
+
+    /// A fetch keeps when the item was last used, written at most hourly, without a
+    /// change on the feed or a new revision; `duplicates` says it of each copy; kept
+    /// through a close and an open.
+    #[test]
+    fn the_last_use_is_kept_to_the_hour() {
+        let base = idn_common::testing::TempDir::new("lib-merge-used");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mp4"), b"the same bytes").unwrap();
+        std::fs::write(dir.join("b.mp4"), b"the same bytes").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        hash_all(&s);
+        let (a, b) = (s.id_of("a.mp4").unwrap(), s.id_of("b.mp4").unwrap());
+        let file = |id: &str| format!("{}{id}", crate::FILE_PREFIX);
+        assert_eq!(s.item(&a).unwrap().used, 0);
+        let (rev, seq) = (s.item(&a).unwrap().rev, s.index.lock_ok().seq());
+        assert_eq!(s.file(&file(&a)), Some(dir.join("a.mp4")));
+        let used = s.item(&a).unwrap().used;
+        assert!(used > 0);
+        assert_eq!(s.item(&a).unwrap().rev, rev);
+        assert_eq!(s.index.lock_ok().seq(), seq);
+        // Used again within the hour: not written again.
+        s.index.lock_ok().items.get_mut(&a).unwrap().used = used - 1800;
+        assert!(s.file(&file(&a)).is_some());
+        assert_eq!(s.item(&a).unwrap().used, used - 1800);
+        // Over an hour since: now.
+        s.index.lock_ok().items.get_mut(&a).unwrap().used = used - 7200;
+        s.note_used(&a);
+        let now = s.item(&a).unwrap().used;
+        assert!(now >= used);
+        assert!(s.file(&file("0123456789abcdef")).is_none());
+        // Each copy's last use among the copies (0: not known).
+        let d = s.duplicates(None, None);
+        let items = d["groups"][0]["items"].as_array().unwrap();
+        let used_of =
+            |id: &str| items.iter().find(|i| i["id"] == json!(id)).unwrap()["used"].clone();
+        assert_eq!(used_of(&a), json!(now));
+        assert_eq!(used_of(&b), json!(0));
+        // Kept through a close and an open.
+        s.close().unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        assert_eq!(s.item(&a).unwrap().used, now);
         drop(s);
     }
 }

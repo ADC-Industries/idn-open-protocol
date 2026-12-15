@@ -398,6 +398,7 @@ impl Supervisor {
         s.reload();
         // This machine's part of the site's backup to the cloud, as last sent.
         {
+            crate::cloud::begin(&s.state);
             let state = s.state.clone();
             std::thread::spawn(move || crate::cloud::follow(&state));
         }
@@ -422,10 +423,16 @@ impl Supervisor {
             }
         });
         // Another active site (or none): the last site's pushed files and its choice of
-        // unattended support go; the new site's come with its hello.
+        // unattended support go; the new site's come with its hello. So does the last
+        // site's cloud backup plan, with its sign-in (kept for the same site under a new
+        // certificate).
         let me = s.clone();
         s.node.set_on_site(move || {
             me.remote.set_unattended(false);
+            {
+                let (state, site) = (me.state.clone(), me.node.status().site);
+                std::thread::spawn(move || crate::cloud::site_changed(&state, site.as_deref()));
+            }
             match write_pushed(&me.state, &serde_json::json!({})) {
                 Ok(true) => me.reload(),
                 Ok(false) => {}
@@ -447,6 +454,9 @@ impl Supervisor {
             old.stop.store(true, Ordering::Relaxed);
         }
         self.remote.set_enabled(false);
+        // The cloud backup's copy and the library's sync, with their rclones: they live
+        // in the process, not in the modules, and would outlive the Node.
+        crate::cloud::stop(&self.state);
     }
 
     /// Stops the modules and starts them again from the files.
@@ -648,10 +658,11 @@ impl Supervisor {
         if c.kind == idn_open_protocol::node::command::LINK_NODE_SET {
             let sites = self.node.sites();
             let text = String::from_utf8_lossy(&c.payload).into_owned();
+            let slot = c.slot().to_owned();
             let r = tokio::task::spawn_blocking(move || {
                 let m = idn_open_protocol::xml::parse(&text)
                     .ok_or_else(|| "not an idn_node_set".to_owned())?;
-                sites.node_set(&m).map_err(|e| e.to_string())
+                sites.node_set(&m, &slot).map_err(|e| e.to_string())
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
@@ -664,9 +675,12 @@ impl Supervisor {
         // This machine's part of the site's backup to the cloud (§SM.8.2).
         if c.kind == idn_cloud::LINK_CLOUD {
             let (state, payload) = (self.state.clone(), c.payload.clone());
-            let r = tokio::task::spawn_blocking(move || crate::cloud::handle(&state, &payload))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+            let site = self.node.status().site;
+            let r = tokio::task::spawn_blocking(move || {
+                crate::cloud::handle(&state, &payload, site.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
                 Err(e) => c.answer(false, e.into_bytes()),

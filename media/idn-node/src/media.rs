@@ -286,6 +286,8 @@ impl Media {
                     if let Some(c) = self.admins.lock_ok().clone() {
                         x.set_admin_check(c);
                     }
+                    // (Its sync goes through the site's cloud remote when there is one.)
+                    crate::cloud::library_opened(&x);
                     *s = Some(x)
                 }
                 Err(e) => {
@@ -710,7 +712,10 @@ impl Handler for Media {
                 None => Err("no such item".into()),
             },
             kinds::LINK => match item() {
-                Some((rel, p)) => self.link(&rel, p).map(|v| v.to_string().into_bytes()),
+                Some((rel, p)) => {
+                    server.note_used(&id());
+                    self.link(&rel, p).map(|v| v.to_string().into_bytes())
+                }
                 None => Err("no such item".into()),
             },
             kinds::DOWNLOAD => self
@@ -1036,7 +1041,10 @@ mod tests {
         let a2 = m.on_push(&peer("a"), &offer("1-intro.mp4")).unwrap();
         drop(a);
         let t = m.transfers();
-        assert_eq!((t[0].file.as_str(), t[0].state.as_str()), ("intro.mp4", "receiving"));
+        assert_eq!(
+            (t[0].file.as_str(), t[0].state.as_str()),
+            ("intro.mp4", "receiving")
+        );
         assert_eq!(t[2].state, "failed: interrupted");
         drop((a2, b));
     }

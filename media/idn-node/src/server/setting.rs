@@ -793,9 +793,11 @@ impl NodeCore {
 
     /// The site's settings sent over the link to a Node with no trust connection
     /// (`idn.node_set`): taken as [`Self::apply_node_set`] takes them, settings only (the
-    /// site's other changes have their own link items). The link is the active site's:
-    /// it connects to the active slot's Site Manager.
-    pub(crate) fn apply_link_node_set(self: &Arc<Self>, m: &Element) -> Element {
+    /// site's other changes have their own link items). `slot`: the slot whose site's
+    /// link it came on. The link follows the active slot, but a message that came on the
+    /// link of a site switched away from (still running, or queued for the modules) is
+    /// that site's: not applied, as on the trust connection.
+    pub(crate) fn apply_link_node_set(self: &Arc<Self>, m: &Element, slot: &str) -> Element {
         let reply =
             || Element::new("idn_node_set_result").with_attr("id", m.attr("id").unwrap_or("0"));
         let ok = || reply().with_attr("ok", "true");
@@ -813,7 +815,12 @@ impl NodeCore {
             self.take_update_available(v);
             return ok();
         }
+        let switched = || self.settings().site.as_deref() != Some(slot);
+        let changed = "this machine's active site changed: not applied";
         if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
+            if switched() {
+                return no(changed);
+            }
             return match serde_json::from_str::<serde_json::Value>(v) {
                 Ok(cfg) if cfg.is_object() => {
                     if self.take_site_settings(cfg) {
@@ -829,7 +836,12 @@ impl NodeCore {
             return ok();
         }
         let r = (|| -> io::Result<()> {
+            // Checked and applied under one hold of `changing`: a switch in between
+            // would keep the old site's values as the new one's pushed ones.
             let _one_at_a_time = self.changing.lock_ok();
+            if switched() {
+                return Err(io::Error::other(changed));
+            }
             let c = change_from_message(m);
             // (On a copy first: a value refused here leaves everything as it was.)
             let mut trial = self.settings();

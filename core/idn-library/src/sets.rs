@@ -16,13 +16,16 @@
 //!
 //! Every change raises the set's `rev` and is told on the feed as `set_changed` with
 //! `{"what", "rev", …}`: `what` one of `made`, `renamed`, `moved`, `items`, `order`,
-//! `rights`, `holder`, `deleted`. A set whose child sets changed (one made, moved in or
-//! out, reordered, deleted) is told as `order` with its `children`; a set whose items only
-//! changed order as `order` with the items' `order`; `items` carries the ids `added` and
-//! `removed`. A change carrying an older `rev` is refused as changed elsewhere (with the
-//! set as it is now), unless sent with `"overwrite": true`.
+//! `rights`, `holder`, `restored`, `deleted`. A set whose child sets changed (one made,
+//! moved in or out, reordered, deleted) is told as `order` with its `children`; a set
+//! whose items only changed order as `order` with the items' `order`; `items` carries the
+//! ids `added` and `removed`; `restored`: given back what a version had
+//! ([`crate::merge`]). A change carrying an older `rev` is refused as changed elsewhere
+//! (with the set as it is now), unless sent with `"overwrite": true`: the set as it was is
+//! kept as a version then.
 
-use crate::index::{self, Index, MAX_SET_DEPTH, MAX_SET_ITEMS, MAX_SETS, Rights, Set};
+use crate::index::{self, Index, MAX_SET_DEPTH, MAX_SET_ITEMS, MAX_SETS, Replaced, Rights, Set};
+use crate::merge::Rev;
 use crate::server::{Caller, LibraryServer};
 use crate::{Library, kinds};
 use idn_common::sync::LockOk as _;
@@ -59,8 +62,18 @@ pub(crate) fn request(
     let r = match kind {
         kinds::SETS => return Some(ix.sets_answer(who, v)),
         kinds::SET_MAKE => ix.set_make(who, v),
-        kinds::SET_CHANGE => ix.set_change(who, v),
-        kinds::SET_ITEMS => ix.set_items(who, v),
+        kinds::SET_CHANGE | kinds::SET_ITEMS => {
+            // (An overwrite keeps the set as it was: a version, let go of again when
+            // nothing changed.)
+            let kept = ix.keep_set_overwritten(v, &who.label());
+            let r = if kind == kinds::SET_CHANGE {
+                ix.set_change(who, v)
+            } else {
+                ix.set_items(who, v)
+            };
+            ix.settle_kept(kept);
+            r
+        }
         _ => ix.set_delete(who, v),
     };
     if r.is_ok() {
@@ -69,10 +82,19 @@ pub(crate) fn request(
     Some(r)
 }
 
+/// The callers' roles ([`Caller::role`]): in a set's rights such a name is always the
+/// role, never a user of that name.
+const ROLES: [&str; 3] = ["admin", "operator", "viewer"];
+
 /// Whether `who` is named in `list`, by role or user name.
 fn listed(list: &[String], who: &Caller) -> bool {
-    list.iter()
-        .any(|n| *n == who.role || (!who.user.is_empty() && *n == who.user))
+    list.iter().any(|n| {
+        if ROLES.contains(&n.as_str()) {
+            *n == who.role
+        } else {
+            !who.user.is_empty() && *n == who.user
+        }
+    })
 }
 
 /// Whether request `v` has field `k` (`null` included).
@@ -274,7 +296,7 @@ impl Index {
     }
 
     /// How deep set `id` is (a top-level set: 1).
-    fn set_depth(&self, id: &str) -> usize {
+    pub(crate) fn set_depth(&self, id: &str) -> usize {
         let (mut n, mut at) = (1, id);
         for _ in 0..=self.sets.len() {
             match self.sets.get(at).and_then(|s| s.parent.as_deref()) {
@@ -812,6 +834,57 @@ impl Index {
         Ok(self.set_json(&self.sets[&id]))
     }
 
+    /// Set `v["id"]` as it is now kept (by `by`) as the version request `v` replaces, when
+    /// it overwrites a newer revision than it saw ([`Rev::overwrites`]): the version's id.
+    fn keep_set_overwritten(&mut self, v: &Value, by: &str) -> Option<String> {
+        let id = v["id"].as_str()?;
+        let s = self.sets.get(id)?;
+        if !Rev::of(v).overwrites(s.rev) {
+            return None;
+        }
+        let was = s.to_json();
+        Some(self.keep_replaced("set", id, was, by))
+    }
+
+    /// Set `r.of` given back what version `r` (its [`Set::to_json`] as an overwrite
+    /// replaced it) had: its name, items (those still here or in the trash), holder, and
+    /// rights while it is a top-level set; not its place in the tree. Refused as any change
+    /// to it would be (`holder`: its owner; `seen`: the set's `rev` as last seen). What it
+    /// had is kept first as a version by `by`. Told as `restored`. The set now.
+    pub(crate) fn set_put_back(
+        &mut self,
+        who: &Caller,
+        r: &Replaced,
+        seen: Rev,
+        holder: Option<&str>,
+        by: &str,
+    ) -> Result<Value, String> {
+        if !self.sets.contains_key(&r.of) {
+            return Err("the set is no longer in the library".into());
+        }
+        let ask = json!({"holder": holder, "rev": seen.rev, "overwrite": seen.overwrite});
+        let now = self.set_to_change(who, &ask, &r.of)?.clone();
+        let was = Set::from_json(&r.was).ok_or("the version can't be read")?;
+        let items = self.set_items_kept(&was.items);
+        if items.len() > MAX_SET_ITEMS {
+            return Err(format!("at most {MAX_SET_ITEMS} items in a set"));
+        }
+        self.keep_replaced("set", &r.of, now.to_json(), by);
+        if let Some(x) = self.sets.get_mut(&r.of) {
+            if !was.name.is_empty() {
+                x.name = was.name;
+            }
+            x.items = items;
+            x.holder = was.holder;
+            if now.parent.is_none() {
+                x.rights = was.rights;
+            }
+        }
+        let rev = self.set_raise(&r.of);
+        self.set_tell(&r.of, rev, "restored", json!({}));
+        Ok(self.set_json(&self.sets[&r.of]))
+    }
+
     /// `set_delete {id, holder?, with_children?}` → `{"deleted": [ids]}`. Its items stay;
     /// the sets under it move up into its place (`with_children`: deleted with it).
     fn set_delete(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
@@ -991,6 +1064,18 @@ mod tests {
             user: user.into(),
             role: role.into(),
         }
+    }
+
+    /// A role's name in a set's rights is the role only: a user of that name with another
+    /// role isn't named by it.
+    #[test]
+    fn a_role_in_rights_is_never_a_user_of_that_name() {
+        let list = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(listed(&list(&["admin"]), &who("admin", "")));
+        assert!(!listed(&list(&["admin"]), &who("viewer", "admin")));
+        assert!(!listed(&list(&["operator"]), &who("viewer", "operator")));
+        assert!(listed(&list(&["alice"]), &who("viewer", "alice")));
+        assert!(!listed(&list(&["alice"]), &who("alice", "")));
     }
 
     /// A library with four small media files `a` to `d`: the server, their ids in that
@@ -1179,11 +1264,7 @@ mod tests {
             who("viewer", "val"),
         );
         // Owned: only with its holder, or by an administrator.
-        let owned = make(
-            &lib,
-            &ann,
-            json!({"name": "Owned", "holder": "show-app"}),
-        );
+        let owned = make(&lib, &ann, json!({"name": "Owned", "holder": "show-app"}));
         let e = ask(
             &lib,
             &ann,
@@ -1529,6 +1610,139 @@ mod tests {
             strs(&one(&lib, &op, &s)["items"]),
             vec![ids[2].clone(), ids[0].clone()]
         );
+        lib.close().unwrap();
+    }
+
+    /// An overwrite of a newer revision keeps the set as it was, as a version (seen only by
+    /// those who may see the set); one over the revision it saw, or that changes nothing,
+    /// keeps none. Given back (by its owner holder or an administrator, never a viewer),
+    /// its name, items and rights return, what it replaced kept in turn. The versions
+    /// survive a close and an open; once the set is gone, giving one back is refused.
+    #[test]
+    fn an_overwritten_set_comes_back_from_its_version() {
+        let base = idn_common::testing::TempDir::new("lib-sets-replaced");
+        let (lib, ids, dir) = library(&base);
+        let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+        let (admin, ann, bob, viewer) = (
+            who("admin", ""),
+            who("operator", "ann"),
+            who("operator", "bob"),
+            who("viewer", "val"),
+        );
+        let s = make(
+            &lib,
+            &admin,
+            json!({"name": "Service", "holder": "show-app",
+                "rights": {"see": ["operator"], "edit": ["ann", "bob"]}}),
+        );
+        ask(
+            &lib,
+            &ann,
+            kinds::SET_ITEMS,
+            json!({"id": s, "holder": "show-app", "how": "add", "ids": [a, b]}),
+        )
+        .unwrap();
+        let seen = one(&lib, &ann, &s)["rev"].as_u64().unwrap();
+        let versions = |lib: &LibraryServer, w: &Caller| -> Vec<Value> {
+            lib.replaced(w, Some(s.as_str()))["versions"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        // Over the revision it saw: nothing kept.
+        ask(
+            &lib,
+            &ann,
+            kinds::SET_CHANGE,
+            json!({"id": s, "holder": "show-app", "name": "Service 2", "rev": seen,
+                "overwrite": true}),
+        )
+        .unwrap();
+        assert!(versions(&lib, &admin).is_empty());
+        // Over a newer one: kept, for a rename and for its items.
+        ask(
+            &lib,
+            &bob,
+            kinds::SET_CHANGE,
+            json!({"id": s, "holder": "show-app", "name": "Changed", "rev": seen,
+                "overwrite": true}),
+        )
+        .unwrap();
+        ask(
+            &lib,
+            &bob,
+            kinds::SET_ITEMS,
+            json!({"id": s, "holder": "show-app", "how": "set", "ids": [c], "rev": seen,
+                "overwrite": true}),
+        )
+        .unwrap();
+        // (One that changes nothing keeps nothing.)
+        ask(
+            &lib,
+            &bob,
+            kinds::SET_ITEMS,
+            json!({"id": s, "holder": "show-app", "how": "add", "ids": [c], "rev": seen,
+                "overwrite": true}),
+        )
+        .unwrap();
+        let v = versions(&lib, &ann);
+        assert_eq!(v.len(), 2);
+        assert!(
+            v.iter()
+                .all(|r| r["what"] == "set" && r["of"] == json!(s) && r["by"] == "bob")
+        );
+        // A set the caller may not see: none of its versions.
+        assert!(versions(&lib, &viewer).is_empty());
+
+        // Given back: only with its holder (or by an administrator); never by a viewer;
+        // not over a newer revision.
+        let first = v.iter().find(|r| r["was"]["name"] == "Service 2").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let e = lib
+            .replaced_restore(&bob, &first, Rev::default(), None)
+            .unwrap_err();
+        assert!(e.contains("owned by"), "{e}");
+        assert!(
+            lib.replaced_restore(&viewer, &first, Rev::default(), Some("show-app"))
+                .is_err()
+        );
+        let e = lib
+            .replaced_restore(&bob, &first, Rev::seen(seen), Some("show-app"))
+            .unwrap_err();
+        assert!(e.starts_with(index::CHANGED_ELSEWHERE), "{e}");
+        let now = lib
+            .replaced_restore(&bob, &first, Rev::default(), Some("show-app"))
+            .unwrap();
+        assert_eq!(now["name"], "Service 2");
+        assert_eq!(strs(&now["items"]), vec![a.clone(), b.clone()]);
+        assert_eq!(now["rights"]["edit"], json!(["ann", "bob"]));
+        assert_eq!(now["holder"], "show-app");
+        assert_eq!(told(&lib, &s).last().unwrap()["what"], "restored");
+        // What it replaced kept in turn; the version given back no longer kept.
+        let v = versions(&lib, &ann);
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|r| r["id"] != json!(first)));
+        assert!(
+            v.iter()
+                .any(|r| r["was"]["name"] == "Changed" && strs(&r["was"]["items"]) == [c.clone()])
+        );
+
+        // Kept through a close and an open.
+        let before = versions(&lib, &admin);
+        lib.close().unwrap();
+        let lib = LibraryServer::open(&dir, "Sets").unwrap();
+        assert_eq!(versions(&lib, &admin), before);
+        // The set gone: its versions shown only to an administrator, and none given back.
+        ask(&lib, &admin, kinds::SET_DELETE, json!({"id": s})).unwrap();
+        assert!(versions(&lib, &ann).is_empty());
+        assert_eq!(versions(&lib, &admin).len(), 2);
+        let left = before[0]["id"].as_str().unwrap().to_owned();
+        let e = lib
+            .replaced_restore(&admin, &left, Rev::default(), None)
+            .unwrap_err();
+        assert!(e.contains("no longer"), "{e}");
         lib.close().unwrap();
     }
 }

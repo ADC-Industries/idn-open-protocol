@@ -29,8 +29,9 @@ pub mod merge;
 pub mod server;
 pub mod sets;
 pub mod stream;
+pub mod sync;
 
-pub use index::{FontNames, Rights, Set};
+pub use index::{FontNames, Replaced, Rights, Set};
 pub use merge::Rev;
 pub use server::Caller;
 
@@ -59,7 +60,8 @@ pub const LINK_LIFE: Duration = Duration::from_secs(12 * 3600);
 pub mod kinds {
     /// `{}` → `{"name", "items", "version"}`: is this the library.
     pub const HELLO: &str = "idn.library.hello";
-    /// → the [`Catalog`](super::Catalog) as JSON.
+    /// `{"kinds"?}` → the [`Catalog`](super::Catalog) as JSON (only items of those kinds
+    /// when given).
     pub const CATALOG: &str = "idn.library.catalog";
     /// An item's id → its thumbnail (JPEG).
     pub const THUMB: &str = "idn.library.thumb";
@@ -73,7 +75,9 @@ pub mod kinds {
     // Media library v2 (2026-11-22): lasting ids, changes, uploads, deletes, marks.
     /// `{"id"}` → one item as the catalog lists it.
     pub const ITEM: &str = "idn.library.item";
-    /// `{"since", "wait_s"}` → `{"events": [{"seq", "kind", "id"}], "next", "missed"}`.
+    /// `{"since", "wait_s", "kinds"?}` → `{"events": [{"seq", "kind", "id"}], "next",
+    /// "missed"}` (`kinds`: only events of items of those kinds, and every event not about
+    /// an item here now).
     pub const CHANGES: &str = "idn.library.changes";
     /// `{"name", "folder", "size"}` → `{"token", "file_id"}`; then the file pushed as
     /// `file_id`.
@@ -93,8 +97,28 @@ pub mod kinds {
     /// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count"}`.
     pub const MARKS: &str = "idn.library.marks";
     /// `{}` → `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
-    /// "trash_days", "keep_free"}`.
+    /// "trash_days", "keep_free", "sync": {"on_demand", "synced", "local", "not_local",
+    /// "pinned"}}`.
     pub const SPACE: &str = "idn.library.space";
+    /// `{}` → the sync of chosen sets between campuses (`{"campus", "name",
+    /// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "campuses",
+    /// "fetching", "failed", "needs_choice"}]}`); `{"set", "mode": "both"|"publish"|
+    /// "take"|"off"}` syncs a top-level set or stops; `{"name"?, "index_in_hours"?,
+    /// "folder"?, "on_demand"?}` its options (administrators).
+    pub const SYNC: &str = "idn.library.sync";
+    /// `{}` → `{"sets": [{"set", "name", "campuses"}], "place"}`: the synced sets in the
+    /// place, to choose one to take. `place` false: no place yet (a library that syncs
+    /// nothing yet is given the site's cloud remote within a minute of asking: ask again).
+    pub const SYNC_PLACE: &str = "idn.library.sync_place";
+    /// `{"id", "take": "theirs"|"mine"}` → the item as it is now: settles an item another
+    /// campus changed while this one did too (`needs_choice`).
+    pub const CHOOSE: &str = "idn.library.choose";
+    /// `{"holder", "how": "set"|"add"|"remove", "ids"?, "sets"?}` → `{"count"}`: the
+    /// items and sets `holder` keeps on this library's machine when it syncs on-demand
+    /// (fetched ahead; a pinned set's items and the sets under it).
+    pub const PINS: &str = "idn.library.pins";
+    /// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`) fetched now.
+    pub const FETCH: &str = "idn.library.fetch";
     /// `{"trash_days"?}` → the space and settings.
     pub const SETTINGS: &str = "idn.library.settings";
     /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{"share": NAME, "write"?,
@@ -138,6 +162,14 @@ pub mod kinds {
     /// `{"id", "kind", "rev"?}` → the item: what it is, said by a program (not guessed
     /// from its file's ending).
     pub const KIND: &str = "idn.library.kind";
+    /// `{"of"?}` → `{"versions": [{"id", "what", "of", "at", "by", "was"}]}`, newest
+    /// first: what overwrites replaced (`what`: `item` or `set`; `was`: it as it was), kept
+    /// for the trash's days. A set's only to those who may see it.
+    pub const REPLACED: &str = "idn.library.replaced";
+    /// `{"id", "rev"?, "holder"?}` → the item or set as it is now, given back what version
+    /// `id` had (an item its title, tags, kind and programs' data; a set its name, items,
+    /// rights and holder). What it replaces is kept as a version in turn.
+    pub const REPLACED_RESTORE: &str = "idn.library.replaced_restore";
 }
 
 /// What an item is, by its file's ending.
@@ -231,6 +263,12 @@ pub struct Item {
     pub size: u64,
     /// When the file last changed, Unix seconds.
     pub modified: u64,
+    /// When it was last fetched or played from the library, Unix seconds (kept to the
+    /// hour); 0 not known.
+    pub used: u64,
+    /// Its file isn't on the library's machine (yet): an item another campus shares whose
+    /// bytes haven't come. Said as `"state": "not_local"` (else `"local"`).
+    pub away: bool,
     /// Seconds (video and sound), when known.
     pub duration: Option<f64>,
     /// The picture's width in pixels, when known.
@@ -260,7 +298,9 @@ impl Item {
         json!({
             "id": self.id, "path": self.path, "sha256": self.sha256,
             "title": self.title, "kind": self.kind, "folder": self.folder,
-            "size": self.size, "modified": self.modified, "duration": self.duration,
+            "size": self.size, "modified": self.modified, "used": self.used,
+            "state": if self.away { "not_local" } else { "local" },
+            "duration": self.duration,
             "width": self.width, "height": self.height, "codec": self.codec,
             "alpha": self.alpha, "audio_tracks": self.audio_tracks,
             "tags": self.tags, "thumb": self.thumb,
@@ -326,6 +366,8 @@ impl Item {
             folder: s("folder"),
             size: v["size"].as_u64().unwrap_or(0),
             modified: v["modified"].as_u64().unwrap_or(0),
+            used: v["used"].as_u64().unwrap_or(0),
+            away: v["state"] == "not_local",
             duration: v["duration"].as_f64(),
             width: v["width"].as_u64().map(|x| x as u32),
             height: v["height"].as_u64().map(|x| x as u32),
@@ -414,6 +456,8 @@ impl Catalog {
             put(&mut out, "folder", &it.folder, false);
             put(&mut out, "size", &it.size, false);
             put(&mut out, "modified", &it.modified, false);
+            put(&mut out, "used", &it.used, false);
+            put(&mut out, "state", if it.away { "not_local" } else { "local" }, false);
             put(&mut out, "duration", &it.duration, false);
             put(&mut out, "width", &it.width, false);
             put(&mut out, "height", &it.height, false);
@@ -898,13 +942,41 @@ impl Library {
         }
     }
 
-    fn ask_json(&self, kind: &str, payload: &[u8]) -> io::Result<Value> {
-        serde_json::from_slice(&self.ask(kind, payload)?).map_err(io::Error::other)
+    pub(crate) fn ask_json(&self, kind: &str, payload: &[u8]) -> io::Result<Value> {
+        let payload = self.with_token(payload);
+        serde_json::from_slice(&self.ask(kind, &payload)?).map_err(io::Error::other)
+    }
+
+    /// A JSON request carrying the site token when there is one
+    /// ([`set_admin_token`](Self::set_admin_token)): the library then knows who asks (an
+    /// administrator sees and changes what only administrators may, and is told of it on
+    /// the changes feed). Any other payload as it is.
+    fn with_token<'a>(&self, payload: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        let Some(t) = self.admin_token.lock_ok().clone() else {
+            return payload.into();
+        };
+        match serde_json::from_slice::<Value>(payload) {
+            Ok(Value::Object(mut o)) if !o.contains_key("token") => {
+                o.insert("token".into(), json!(t));
+                Value::Object(o).to_string().into_bytes().into()
+            }
+            _ => payload.into(),
+        }
     }
 
     /// The catalog now.
     pub fn catalog(&self) -> io::Result<Catalog> {
-        Catalog::from_json(&self.ask_json(kinds::CATALOG, b"")?)
+        self.catalog_of(&[])
+    }
+
+    /// The catalog with only the items of kinds `only` (`"font"`, `"video"`…; none given:
+    /// every item).
+    pub fn catalog_of(&self, only: &[&str]) -> io::Result<Catalog> {
+        let mut v = json!({});
+        if !only.is_empty() {
+            v["kinds"] = json!(only);
+        }
+        Catalog::from_json(&self.ask_json(kinds::CATALOG, v.to_string().as_bytes())?)
             .ok_or_else(|| io::Error::other("the library's catalog isn't readable"))
     }
 
@@ -918,11 +990,23 @@ impl Library {
     /// `wait` (at most 25 s) for one: the changes, the place to ask from next, and whether
     /// some after `since` were no longer kept (read the catalog again then).
     pub fn changes(&self, since: u64, wait: Duration) -> io::Result<(Vec<Change>, u64, bool)> {
-        let v = self.ask_long(
-            kinds::CHANGES,
-            json!({"since": since, "wait_s": wait.as_secs().min(25)}),
-            wait + Duration::from_secs(10),
-        )?;
+        self.changes_of(since, wait, &[])
+    }
+
+    /// [`changes`](Self::changes) with only the events of items of kinds `only` (none
+    /// given: all), and every event that isn't about an item there now (a removal, a
+    /// set's change).
+    pub fn changes_of(
+        &self,
+        since: u64,
+        wait: Duration,
+        only: &[&str],
+    ) -> io::Result<(Vec<Change>, u64, bool)> {
+        let mut ask = json!({"since": since, "wait_s": wait.as_secs().min(25)});
+        if !only.is_empty() {
+            ask["kinds"] = json!(only);
+        }
+        let v = self.ask_long(kinds::CHANGES, ask, wait + Duration::from_secs(10))?;
         let events = v["events"]
             .as_array()
             .into_iter()
@@ -1228,6 +1312,13 @@ impl Library {
         self.ask_admin(kinds::ROOTS, v)
     }
 
+    /// Indexed folder `name`'s index kept on the share itself (`on`), for every server
+    /// indexing it, or in the library's own files.
+    /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
+    pub fn set_shared_index(&self, name: &str, on: bool) -> io::Result<()> {
+        self.ask_admin(kinds::ROOTS, json!({"share": name, "shared_index": on}))
+    }
+
     /// How long deleted items stay in the trash (1–365 days).
     /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
     pub fn set_trash_days(&self, days: u64) -> io::Result<()> {
@@ -1255,7 +1346,12 @@ impl Library {
     fn ask_long(&self, kind: &str, payload: Value, timeout: Duration) -> io::Result<Value> {
         match self
             .way
-            .request(&self.host, kind, payload.to_string().as_bytes(), timeout)?
+            .request(
+                &self.host,
+                kind,
+                &self.with_token(payload.to_string().as_bytes()),
+                timeout,
+            )?
         {
             Reply::Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
             Reply::Error(e) => Err(io::Error::other(e)),
@@ -1512,5 +1608,131 @@ mod tests {
         assert!(beside.folders.contains(&"Archive".to_owned()));
         // A catalog's item without a path isn't one.
         assert!(Item::from_json(&json!({"id": "0123456789abcdef"})).is_none());
+    }
+
+    /// A library served over loopback streams, each one a connection, as machine
+    /// "Remote".
+    fn served(lib: &Arc<server::LibraryServer>) -> impl stream::Dial {
+        use std::net::{TcpListener, TcpStream};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let lib = Arc::downgrade(lib);
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (Ok(mut s), Some(lib)) = (s, lib.upgrade()) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let from = idn_open_protocol::channel::Peer {
+                        fingerprint: "ab".repeat(32),
+                        name: "Remote".into(),
+                        kind: "app".into(),
+                    };
+                    let _ = lib.serve_stream(&from, &mut s);
+                });
+            }
+        });
+        move |_bulk: bool| -> io::Result<Box<dyn stream::LibraryStream>> {
+            Ok(Box::new(TcpStream::connect(addr)?))
+        }
+    }
+
+    /// The client's kind filter on the catalog and the changes; a kind said against an
+    /// older revision (refused), overwritten (what it replaced kept) and given back from
+    /// that version; an attachment with the same revision style; a fetch kept as the
+    /// item's last use.
+    #[test]
+    fn the_client_filters_by_kind_and_undoes_an_overwrite() {
+        let base = idn_common::testing::TempDir::new("lib-client-kinds");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Welcome.mp4"), b"video bytes").unwrap();
+        std::fs::write(dir.join("Notes.pdf"), b"%PDF notes").unwrap();
+        let server = server::LibraryServer::open(&dir, "MyLibrary").unwrap();
+        // (Hashed first: the background's hashing raises revisions.)
+        let end = Instant::now() + Duration::from_secs(10);
+        while !server.index.lock_ok().unhashed().is_empty() {
+            assert!(Instant::now() < end, "never hashed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let lib = Library::over(served(&server), Duration::from_secs(5)).unwrap();
+        let (video, pdf) = (
+            server.id_of("Welcome.mp4").unwrap(),
+            server.id_of("Notes.pdf").unwrap(),
+        );
+        // Only the kinds asked for; none asked: all.
+        let ids = |c: Catalog| -> Vec<String> {
+            let mut v: Vec<String> = c.items.into_iter().map(|i| i.id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(lib.catalog_of(&["document"]).unwrap()), [pdf.clone()]);
+        assert_eq!(
+            ids(lib.catalog_of(&["document", "video"]).unwrap()).len(),
+            2
+        );
+        assert!(lib.catalog_of(&["font"]).unwrap().items.is_empty());
+        assert_eq!(ids(lib.catalog().unwrap()).len(), 2);
+        let (_, since, _) = lib.changes(0, Duration::ZERO).unwrap();
+        lib.set_info(&video, "Welcome", &[]).unwrap();
+        lib.set_info(&pdf, "Notes", &[]).unwrap();
+        let about = |ch: &[Change]| -> Vec<String> { ch.iter().map(|c| c.id.clone()).collect() };
+        let (ch, _, _) = lib
+            .changes_of(since, Duration::ZERO, &["document"])
+            .unwrap();
+        assert_eq!(about(&ch), [pdf.clone()]);
+        let (ch, _, _) = lib.changes(since, Duration::ZERO).unwrap();
+        assert_eq!(about(&ch), [video.clone(), pdf.clone()]);
+
+        // A kind said against an older revision: refused; overwriting it: done, the kind
+        // it replaced kept, and given back from there.
+        let rev = lib.item(&pdf).unwrap().rev;
+        let e = lib
+            .set_kind(&pdf, "package", Rev::seen(rev - 1))
+            .unwrap_err();
+        assert!(
+            e.to_string().starts_with(index::CHANGED_ELSEWHERE),
+            "{e}"
+        );
+        let over = Rev {
+            rev: Some(rev - 1),
+            overwrite: true,
+        };
+        assert_eq!(lib.set_kind(&pdf, "package", over).unwrap().kind, "package");
+        let v = lib.replaced(Some(pdf.as_str())).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            (v[0].what.as_str(), v[0].of.as_str(), v[0].by.as_str()),
+            ("item", pdf.as_str(), "Remote")
+        );
+        assert_eq!(v[0].was["kind"], "document");
+        let back = Item::from_json(&lib.replaced_restore(&v[0].id).unwrap()).unwrap();
+        assert_eq!(
+            (back.id.as_str(), back.kind.as_str()),
+            (pdf.as_str(), "document")
+        );
+        let v = lib.replaced(None).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].was["kind"], "package");
+        // Attached and detached with the revision seen, the same style.
+        let it = lib
+            .attach(&pdf, &video, "notes", Rev::seen(back.rev))
+            .unwrap();
+        assert_eq!(it.attached_to.as_deref(), Some(video.as_str()));
+        assert!(lib.detach(&pdf, Rev::seen(back.rev)).is_err());
+        assert!(
+            lib.detach(&pdf, Rev::default())
+                .unwrap()
+                .attached_to
+                .is_none()
+        );
+
+        // A fetch: the item's last use.
+        assert_eq!(lib.item(&video).unwrap().used, 0);
+        lib.fetch(&video, &base.join("copy.mp4"), &mut |_, _| {})
+            .unwrap();
+        assert!(lib.item(&video).unwrap().used > 0);
+        drop(lib);
+        drop(server);
     }
 }

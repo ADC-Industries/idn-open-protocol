@@ -528,6 +528,9 @@ fn run(standalone: bool) -> std::io::Result<()> {
             println!("error: {e}");
         }
     }
+    // (The authority's handle let go first: it holds the site's database, which the stop
+    // waits to see closed.)
+    drop(a);
     println!("stopping");
     site.stop();
     println!("stopped");

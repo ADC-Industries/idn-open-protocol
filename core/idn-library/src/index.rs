@@ -1,7 +1,7 @@
 //! The library's index (media library v2, idn-extensions.md §E.12.11, 2026-11-22): every
 //! item's lasting id, its place in the folder and its SHA-256; the changes as they happen
 //! (so a program that was away catches up from where it was); the items programs hold in
-//! use (they can't be deleted); and the trash. Kept in `.library/index.json`.
+//! use (they can't be deleted); and the trash. Kept in `.library/` ([`INDEX_FILE`]).
 //!
 //! An item keeps its id when it is renamed or moved: a file that appears where one went
 //! away, with the same size and time (a move keeps both), or the same SHA-256 once known,
@@ -11,15 +11,18 @@
 //! time (at its old path first), or later its SHA-256, is that item again. Ids are 16 hex
 //! digits, random.
 //!
-//! Written as a snapshot (`index.json`) and a journal of changes beside it
-//! ([`journal::JOURNAL_FILE`]): a change writes a line, not the whole index; the journal is
-//! folded into the snapshot now and then. Beside items: sets ([`Set`]), aliases (an id merged
+//! Written as a snapshot ([`INDEX_FILE`]) and a journal of changes beside it
+//! ([`journal::JOURNAL_FILE`]), both CBOR records ([`cbor`]): a change writes a record, not
+//! the whole index; the journal is folded into the snapshot now and then. Beside items: sets ([`Set`]), aliases (an id merged
 //! into another answers as that one), and each item's kind, attachments, programs' data and
 //! revision.
 
+pub(crate) mod cbor;
 mod journal;
+mod shared;
 
-pub use journal::JOURNAL_FILE;
+pub use journal::{JOURNAL_FILE, OLD_JOURNAL_FILE};
+pub use shared::{LOCK_STALE, LOCK_WAIT};
 
 use super::META_DIR;
 use serde_json::{Value, json};
@@ -29,7 +32,9 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// The index's file in the library's [`META_DIR`].
-pub const INDEX_FILE: &str = "index.json";
+pub const INDEX_FILE: &str = "index.cbor";
+/// Where an index was kept as JSON (read once, then kept beside as `index.json.old`).
+pub const OLD_INDEX_FILE: &str = "index.json";
 /// The trash folder in [`META_DIR`]: a deleted item's file, under its id.
 pub const TRASH_DIR: &str = "trash";
 /// Changes kept for catching up (an older place answers `missed`).
@@ -77,6 +82,13 @@ pub struct Entry {
     pub rev: u64,
     /// A font's names, read from its file.
     pub font: Option<FontNames>,
+    /// When it was last used (fetched or played from the library), Unix seconds; 0 not
+    /// known.
+    pub used: u64,
+    /// Its file isn't here (yet): an item another campus shares whose bytes haven't
+    /// arrived, or one let go of to make room (on-demand). Its size and SHA-256 are the
+    /// file's as it is elsewhere; a look at the folder leaves it be.
+    pub away: bool,
 }
 
 /// A font's names as its file gives them.
@@ -137,8 +149,12 @@ pub struct Root {
     pub shared_index: bool,
 }
 
-/// At most this many bytes of a holder's data on an item.
+/// At most this many bytes of a holder's data on an item…
 pub const MAX_DATA: usize = 8 * 1024;
+/// …nested at most this deep (lists and maps)…
+pub const MAX_DATA_DEPTH: usize = 16;
+/// …and at most this many holders' data on one item.
+pub const MAX_DATA_HOLDERS: usize = 32;
 /// At most this many sets.
 pub const MAX_SETS: usize = 10_000;
 /// Sets at most this many levels deep.
@@ -177,6 +193,41 @@ pub struct Trashed {
     pub merged: Option<Value>,
 }
 
+/// A version an overwrite replaced (a change sent with `overwrite` over one made
+/// elsewhere): kept for the trash's days, so a wrong choice can be undone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replaced {
+    /// Its own id (16 hex digits).
+    pub id: String,
+    /// What it was a version of: `item` or `set`.
+    pub what: String,
+    /// That item's or set's id.
+    pub of: String,
+    /// The item or set as it was ([`Entry`]'s or [`Set`]'s JSON as kept).
+    pub was: Value,
+    /// When it was replaced (Unix seconds), and by whom.
+    pub at: u64,
+    pub by: String,
+}
+
+impl Replaced {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"id": self.id, "what": self.what, "of": self.of, "was": self.was,
+            "at": self.at, "by": self.by})
+    }
+
+    pub(crate) fn from_json(v: &Value) -> Option<Replaced> {
+        Some(Replaced {
+            id: v["id"].as_str().filter(|i| is_id(i))?.to_owned(),
+            what: v["what"].as_str()?.to_owned(),
+            of: v["of"].as_str()?.to_owned(),
+            was: v["was"].clone(),
+            at: v["at"].as_u64().unwrap_or(0),
+            by: v["by"].as_str().unwrap_or("").to_owned(),
+        })
+    }
+}
+
 /// What happened to an item or a set ([`Index::changes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -212,6 +263,8 @@ pub const MAX_HOLDER_NAME: usize = 64;
 pub struct Index {
     pub(crate) items: BTreeMap<String, Entry>,
     pub(crate) trash: BTreeMap<String, Trashed>,
+    /// Versions overwrites replaced, by their own id ([`Replaced`]).
+    pub(crate) replaced: BTreeMap<String, Replaced>,
     /// Holder → the ids it holds in use.
     pub(crate) marks: BTreeMap<String, BTreeSet<String>>,
     pub(crate) changes: VecDeque<Change>,
@@ -248,6 +301,11 @@ pub struct Index {
     pub(crate) top_sets: Vec<String>,
     /// What the files on disk hold now ([`journal`]).
     pub(crate) written: std::cell::RefCell<journal::Written>,
+    /// What this server knows of the shares whose index is kept on them ([`shared`]).
+    pub(crate) shares: std::cell::RefCell<BTreeMap<String, shared::ShareState>>,
+    /// Holders' marks at other campuses on synced items, as `HOLDER@CAMPUS` → ids
+    /// ([`crate::sync`]; not kept in the file).
+    pub(crate) far_marks: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// An indexed folder's name ([`Index::add_root`]): 1–32 letters, digits, `-`, `_`.
@@ -269,8 +327,34 @@ fn unlink(map: &mut HashMap<String, BTreeSet<String>>, key: &str, id: &str) {
     }
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
+}
+
+/// Whether `id` is one of the library's ids (16 hex digits, [`new_id`]). Every id read from
+/// a file, a share or another campus is held to it: ids name files in the trash.
+pub(crate) fn is_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `sha` is a SHA-256 in hex (64 digits): it names files on their way in.
+pub(crate) fn is_sha(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `path` is a library path that stays inside its folder (`a/b.mp4`, or
+/// `@NAME/a/b.mp4` in an indexed folder): no empty, `.` or `..` part, no backslash, no NUL,
+/// not absolute, and on Windows no drive (`C:`; elsewhere a plain name). Every path read
+/// from a file, a share or another campus is held to it.
+pub(crate) fn is_safe_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', '\0'])
+        && path.split('/').enumerate().all(|(i, p)| {
+            let b = p.as_bytes();
+            let drive =
+                cfg!(windows) && b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+            !p.is_empty() && p != "." && p != ".." && !(i == 0 && drive)
+        })
 }
 
 /// The strings of JSON array `v` (others left out).
@@ -329,23 +413,39 @@ impl Entry {
         if let Some(f) = &self.font {
             v["font"] = json!({"family": f.family, "style": f.style, "weight": f.weight});
         }
+        if self.used > 0 {
+            v["used"] = json!(self.used);
+        }
+        if self.away {
+            v["away"] = json!(true);
+        }
         v
     }
 
+    /// As kept (`None`: not one: an id, path, SHA-256 or attachment that isn't one, read
+    /// from a file anyone with the share may have written).
     pub(crate) fn from_json(v: &Value) -> Option<Entry> {
-        let path = v["path"].as_str()?.to_owned();
+        let path = v["path"].as_str().filter(|p| is_safe_path(p))?.to_owned();
+        let sha256 = match &v["sha256"] {
+            Value::Null => None,
+            x => Some(x.as_str().filter(|s| is_sha(s))?.to_owned()),
+        };
+        let attached_to = match &v["attached_to"] {
+            Value::Null => None,
+            x => Some(x.as_str().filter(|s| is_id(s))?.to_owned()),
+        };
         Some(Entry {
-            id: v["id"].as_str()?.to_owned(),
+            id: v["id"].as_str().filter(|i| is_id(i))?.to_owned(),
             size: v["size"].as_u64().unwrap_or(0),
             mtime: v["mtime"].as_u64().unwrap_or(0),
-            sha256: v["sha256"].as_str().map(str::to_owned),
+            sha256,
             added: v["added"].as_u64().unwrap_or(0),
             title: v["title"].as_str().unwrap_or("").to_owned(),
             tags: strings(&v["tags"]),
             kind: v["kind"]
                 .as_str()
                 .map_or_else(|| kind_for(&path), str::to_owned),
-            attached_to: v["attached_to"].as_str().map(str::to_owned),
+            attached_to,
             role: v["role"].as_str().unwrap_or("").to_owned(),
             data: v["data"]
                 .as_object()
@@ -359,6 +459,8 @@ impl Entry {
                 style: f["style"].as_str().unwrap_or("").to_owned(),
                 weight: f["weight"].as_u64().unwrap_or(400).min(1000) as u16,
             }),
+            used: v["used"].as_u64().unwrap_or(0),
+            away: v["away"] == true,
             path,
         })
     }
@@ -406,13 +508,16 @@ impl Set {
     }
 
     pub fn from_json(v: &Value) -> Option<Set> {
+        let ids = |v: &Value| -> Vec<String> {
+            strings(v).into_iter().filter(|i| is_id(i)).collect()
+        };
         Some(Set {
-            id: v["id"].as_str()?.to_owned(),
+            id: v["id"].as_str().filter(|i| is_id(i))?.to_owned(),
             name: v["name"].as_str().unwrap_or("").to_owned(),
-            parent: v["parent"].as_str().map(str::to_owned),
+            parent: v["parent"].as_str().filter(|i| is_id(i)).map(str::to_owned),
             holder: v["holder"].as_str().map(str::to_owned),
-            items: strings(&v["items"]),
-            children: strings(&v["children"]),
+            items: ids(&v["items"]),
+            children: ids(&v["children"]),
             rights: Rights::from_json(&v["rights"]),
             rev: v["rev"].as_u64().unwrap_or(0),
         })
@@ -448,7 +553,10 @@ impl Index {
     /// refuses instead.
     pub fn open(dir: &Path) -> Index {
         Index::load(dir).unwrap_or_else(|e| {
-            let path = dir.join(META_DIR).join(INDEX_FILE);
+            let mut path = dir.join(META_DIR).join(INDEX_FILE);
+            if !path.is_file() {
+                path = dir.join(META_DIR).join(OLD_INDEX_FILE);
+            }
             let why = idn_common::fsutil::load_saved(&path, |_| None::<()>)
                 .err()
                 .unwrap_or_else(|| e.to_string());
@@ -468,25 +576,41 @@ impl Index {
             dir: dir.to_owned(),
             ..Default::default()
         };
-        let b = match std::fs::read(ix.file()) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ix),
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", ix.file().display()),
-                ));
-            }
+        // (Its file, else one kept as JSON before: brought over at the next write.)
+        let read = |path: &Path| match std::fs::read(path) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         };
-        let v = serde_json::from_slice::<Value>(&b).map_err(|e| {
+        let unreadable = |path: &Path, why: String| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{} can't be read ({e}): put it right, or move it away to start the index afresh",
-                    ix.file().display()
+                    "{} can't be read ({why}): put it right, or move it away to start the \
+                     index afresh",
+                    path.display()
                 ),
             )
-        })?;
+        };
+        let (v, old) = match read(&ix.file())? {
+            Some(b) => {
+                let v = journal::read_snapshot(&b)
+                    .ok_or_else(|| unreadable(&ix.file(), "damaged or cut short".into()))?;
+                (v, false)
+            }
+            None => match read(&ix.old_file())? {
+                Some(b) => {
+                    let v = serde_json::from_slice::<Value>(&b)
+                        .map_err(|e| unreadable(&ix.old_file(), e.to_string()))?;
+                    (v, true)
+                }
+                None => {
+                    journal::replay(&mut ix, false)?;
+                    ix.follow_all();
+                    return Ok(ix);
+                }
+            },
+        };
         ix.take_meta(&v);
         for e in v["items"].as_array().into_iter().flatten() {
             if let Some(e) = Entry::from_json(e) {
@@ -512,13 +636,19 @@ impl Index {
         }
         if let Some(a) = v["aliases"].as_object() {
             for (from, to) in a {
-                if let Some(to) = to.as_str() {
+                if let Some(to) = to.as_str().filter(|t| is_id(t) && is_id(from)) {
                     ix.put_alias(from, to);
                 }
             }
         }
+        for r in v["replaced"].as_array().into_iter().flatten() {
+            if let Some(r) = Replaced::from_json(r) {
+                ix.replaced.insert(r.id.clone(), r);
+            }
+        }
         // The changes since the snapshot, from the journal.
-        journal::replay(&mut ix)?;
+        journal::replay(&mut ix, old)?;
+        ix.follow_all();
         Ok(ix)
     }
 
@@ -581,6 +711,12 @@ impl Index {
         v["gone"] = self.gone_json();
         v["sets"] = json!(self.sets.values().map(Set::to_json).collect::<Vec<_>>());
         v["aliases"] = json!(self.aliases);
+        v["replaced"] = json!(
+            self.replaced
+                .values()
+                .map(Replaced::to_json)
+                .collect::<Vec<_>>()
+        );
         v
     }
 
@@ -588,16 +724,42 @@ impl Index {
         self.dir.join(META_DIR).join(INDEX_FILE)
     }
 
+    fn old_file(&self) -> PathBuf {
+        self.dir.join(META_DIR).join(OLD_INDEX_FILE)
+    }
+
     /// Writes what changed since the last write: a line in the journal for each item, set,
     /// alias or setting changed; the whole index once the journal is long (or at the
     /// first write), the journal then emptied.
+    /// A share whose index is on it gets its part (when no other server wrote there since
+    /// this one read it; else after [`Index::follow_shares`]).
     pub fn save(&self) -> io::Result<()> {
-        journal::save(self, false)
+        self.save_parts(false)
     }
 
     /// Writes the whole index, the journal folded into it.
     pub fn save_whole(&self) -> io::Result<()> {
-        journal::save(self, true)
+        self.save_parts(true)
+    }
+
+    fn save_parts(&self, whole: bool) -> io::Result<()> {
+        let shares = self.shared_roots();
+        if shares.is_empty() {
+            return journal::save(self, whole);
+        }
+        // The library's own part, then each share's (one out of reach or busy now: kept
+        // for the next write).
+        let own = self.part(None);
+        own.written.swap(&self.written);
+        let wrote = journal::save(&own, whole);
+        own.written.swap(&self.written);
+        wrote?;
+        for n in shares {
+            if let Err(e) = self.write_share(&n, whole) {
+                idn_open_protocol::log::log(&format!("library: share {n}: not written: {e}"));
+            }
+        }
+        Ok(())
     }
 
     /// How many lines the journal holds (not yet folded into the snapshot).
@@ -711,6 +873,12 @@ impl Index {
         {
             e.rev += 1;
         }
+        self.tell(kind, id, detail);
+    }
+
+    /// A change told on the feed as it is (its revision as it came: another server's,
+    /// [`shared`]).
+    pub(crate) fn tell(&mut self, kind: &'static str, id: &str, detail: Option<Value>) {
         self.seq += 1;
         self.changes.push_back(Change {
             seq: self.seq,
@@ -823,7 +991,9 @@ impl Index {
         let gone_ids: Vec<String> = self
             .items
             .values()
-            .filter(|e| !found.contains_key(&e.path) && !(recheck && here(self, &e.path)))
+            .filter(|e| {
+                !e.away && !found.contains_key(&e.path) && !(recheck && here(self, &e.path))
+            })
             .map(|e| e.id.clone())
             .collect();
         let mut gone: HashMap<(u64, u64), Vec<Entry>> = HashMap::new();
@@ -839,6 +1009,21 @@ impl Index {
             // at each rescan.)
             let id = self.paths.get(&path).and_then(|ids| ids.first()).cloned();
             if let Some(e) = id.and_then(|id| self.items.get_mut(&id)) {
+                // (Its file come: here now.)
+                if e.away {
+                    e.away = false;
+                    let id = e.id.clone();
+                    self.note("changed", &id);
+                    changed = true;
+                    let Some(e) = self.items.get_mut(&id) else { continue };
+                    if (e.size, e.mtime) != (size, mtime) {
+                        (e.size, e.mtime) = (size, mtime);
+                        if let Some(sha) = e.sha256.take() {
+                            unlink(&mut self.shas, &sha, &id);
+                        }
+                    }
+                    continue;
+                }
                 if (e.size, e.mtime) != (size, mtime) {
                     (e.size, e.mtime) = (size, mtime);
                     let id = e.id.clone();
@@ -949,7 +1134,7 @@ impl Index {
     pub fn unhashed(&self) -> Vec<(String, String)> {
         self.items
             .values()
-            .filter(|e| e.sha256.is_none())
+            .filter(|e| e.sha256.is_none() && !e.away)
             .map(|e| (e.id.clone(), e.path.clone()))
             .collect()
     }
@@ -1078,6 +1263,7 @@ impl Index {
         let id = self.resolve(id);
         self.marks
             .iter()
+            .chain(&self.far_marks)
             .filter(|(_, s)| s.contains(id))
             .map(|(h, _)| h.clone())
             .collect()
@@ -1237,6 +1423,7 @@ impl Index {
     /// Stops indexing folder `name`: its items leave the catalog (their files untouched).
     pub fn remove_root(&mut self, name: &str) -> Result<(), String> {
         self.roots.remove(name).ok_or("no such indexed folder")?;
+        self.shares.borrow_mut().remove(name);
         let prefix = format!("@{name}/");
         let gone: Vec<String> = self
             .items
@@ -1325,7 +1512,7 @@ impl Index {
         if !self.may_write(&e.path) {
             return Err(READ_ONLY_SHARE.to_owned() + ": delete it there");
         }
-        let into = self.dir.join(META_DIR).join(TRASH_DIR).join(id);
+        let into = self.trash_dir_of(&e.path).join(id);
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         let from = self.full(&e.path).ok_or("no such folder")?;
@@ -1342,6 +1529,35 @@ impl Index {
         );
         self.note(kind, id);
         Ok(())
+    }
+
+    /// Keeps `was` (an item's or set's JSON as kept) as the version an overwrite of `of`
+    /// by `by` replaced: its id.
+    pub(crate) fn keep_replaced(&mut self, what: &str, of: &str, was: Value, by: &str) -> String {
+        let id = new_id();
+        self.replaced.insert(
+            id.clone(),
+            Replaced {
+                id: id.clone(),
+                what: what.to_owned(),
+                of: of.to_owned(),
+                was,
+                at: idn_common::epoch::secs(),
+                by: by.to_owned(),
+            },
+        );
+        id
+    }
+
+    /// The versions overwrites replaced (of `of` only, when given), newest first.
+    pub fn replaced(&self, of: Option<&str>) -> Vec<&Replaced> {
+        let mut r: Vec<&Replaced> = self
+            .replaced
+            .values()
+            .filter(|r| of.is_none_or(|o| r.of == o))
+            .collect();
+        r.sort_by_key(|r| std::cmp::Reverse(r.at));
+        r
     }
 
     /// The trash, newest first.
@@ -1363,28 +1579,34 @@ impl Index {
         self.trash.remove(id);
         self.put(e.clone());
         self.note("added", id);
-        crate::filekinds::after_restore(self, id);
+        crate::filekinds::after_restore(self, id, t.at, &t.by);
         Ok(e)
     }
 
     /// Trash older than [`trash_days`](Self::trash_days) removed for good.
     pub fn purge_trash(&mut self) {
         let old = idn_common::epoch::secs().saturating_sub(self.trash_days() * 86_400);
-        let ids: Vec<String> = self
+        let ids: Vec<(String, PathBuf)> = self
             .trash
             .iter()
             .filter(|(_, t)| t.at < old)
-            .map(|(id, _)| id.clone())
+            .map(|(id, t)| (id.clone(), self.trashed_at(&t.entry.path, id)))
             .collect();
-        for id in ids {
-            let _ = std::fs::remove_dir_all(self.dir.join(META_DIR).join(TRASH_DIR).join(&id));
+        for (id, dir) in ids {
+            let _ = std::fs::remove_dir_all(dir);
             self.trash.remove(&id);
         }
+        self.replaced.retain(|_, r| r.at >= old);
     }
 
     /// The bytes the library's items and trash take.
     pub fn bytes(&self) -> u64 {
-        self.items.values().map(|e| e.size).sum::<u64>()
+        // (Not the items whose file isn't on this machine: on-demand, they take no room.)
+        self.items
+            .values()
+            .filter(|e| !e.away)
+            .map(|e| e.size)
+            .sum::<u64>()
             + self.trash.values().map(|t| t.entry.size).sum::<u64>()
     }
 }
@@ -1435,7 +1657,9 @@ pub fn look(dir: &Path, roots: &BTreeMap<String, Root>) -> Option<Look> {
     for (name, root) in roots {
         let all = root.all_files;
         let root = &root.path;
-        if !root.is_dir() {
+        // (One with nothing in it at all is taken for a share not mounted, an empty mount
+        // point, rather than for every file deleted: its items are kept as they were.)
+        if !root.is_dir() || empty_dir(root) {
             l.unreachable.push(format!("@{name}/"));
             continue;
         }
@@ -1455,6 +1679,44 @@ pub fn look(dir: &Path, roots: &BTreeMap<String, Root>) -> Option<Look> {
     }
     l.folders.sort();
     Some(l)
+}
+
+/// Whether `dir` is a folder with nothing in it.
+pub(crate) fn empty_dir(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none())
+}
+
+/// The index of the library at `dir` (its folder) as readable JSON, whatever form its
+/// files keep it in: for backups, so a copy can be read without IDN. Read from its
+/// files as they are (the library may be running: nothing is written).
+pub fn readable_index(dir: &Path) -> io::Result<String> {
+    // (A folder with no index is refused rather than shown as an empty one: most likely the
+    // wrong folder was given.)
+    if !dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{}: no such folder", dir.display()),
+        ));
+    }
+    let meta = dir.join(META_DIR);
+    let files = [
+        INDEX_FILE,
+        OLD_INDEX_FILE,
+        journal::JOURNAL_FILE,
+        journal::OLD_JOURNAL_FILE,
+    ];
+    if !files.iter().any(|f| meta.join(f).exists()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{}: no library index here (looked for {}/{INDEX_FILE})",
+                dir.display(),
+                META_DIR
+            ),
+        ));
+    }
+    let ix = Index::load(dir)?;
+    serde_json::to_string_pretty(&ix.snapshot()).map_err(io::Error::other)
 }
 
 /// What an indexed folder read-only to the library is refused with.
@@ -1622,6 +1884,44 @@ mod tests {
     }
 
     #[test]
+    fn ids_and_paths_from_files_stay_inside_the_library() {
+        assert!(is_id("0123456789abcdef") && !is_id("../../..") && !is_id("/srv"));
+        assert!(is_sha(&"a".repeat(64)) && !is_sha("../x"));
+        for ok in ["a.mp4", "Sunday/Welcome.mp4", "@NAS/x/y.wav", "Sunday/a:b.mp4"] {
+            assert!(is_safe_path(ok), "{ok}");
+        }
+        for bad in ["", "/etc/shadow", "../x", "a/../../x", "a//b", "./a", "a\\..\\b", "a\0b"] {
+            assert!(!is_safe_path(bad), "{bad:?}");
+        }
+        // (A drive on Windows; a plain name elsewhere.)
+        assert_eq!(is_safe_path("C:x"), !cfg!(windows));
+        // An entry naming a place outside, or an id that isn't one: not taken.
+        let e = |id: &str, path: &str| Entry::from_json(&json!({"id": id, "path": path}));
+        assert!(e("0123456789abcdef", "a.mp4").is_some());
+        assert!(e("/srv", "a.mp4").is_none() && e("0123456789abcdef", "/abs").is_none());
+        let t = json!({"entry": {"id": "../..", "path": "x.mp4"}, "at": 0});
+        assert!(Trashed::from_json(&t).is_none());
+    }
+
+    #[test]
+    fn readable_index_refuses_a_folder_without_one() {
+        let d = dir("readable");
+        // No such folder, and a folder with no index: refused, nothing written.
+        let e = readable_index(&d.join("nowhere")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        let e = readable_index(&d).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(!d.join(META_DIR).exists());
+        // Once indexed, it reads.
+        std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+        let mut ix = Index::open(&d);
+        assert!(ix.rescan());
+        ix.save().unwrap();
+        let v: Value = serde_json::from_str(&readable_index(&d).unwrap()).unwrap();
+        assert_eq!(v["items"].as_array().map(|a| a.len()), Some(1));
+    }
+
+    #[test]
     fn ids_last_through_renames_and_moves() {
         let d = dir("ids");
         std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
@@ -1772,6 +2072,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&nas);
     }
 
+    /// An index written by the release before the journal (one file, roots as paths, no
+    /// kinds or revisions) is read as it is: its ids, trash, marks and folders kept.
+    #[test]
+    fn an_index_from_before_the_journal_keeps_its_ids() {
+        let d = dir("old-format");
+        let nas = dir("old-format-nas");
+        std::fs::write(d.join("Welcome.mp4"), b"welcome").unwrap();
+        std::fs::create_dir_all(d.join(META_DIR)).unwrap();
+        let old = json!({
+            "seq": 7, "trash_days": 14,
+            "roots": {"NAS": nas.to_string_lossy()},
+            "items": [{"id": "00112233aabbccdd", "path": "Welcome.mp4", "size": 7,
+                "mtime": mtime_of(&std::fs::metadata(d.join("Welcome.mp4")).unwrap()),
+                "sha256": null, "added": 1, "title": "Hello", "tags": ["a"]}],
+            "trash": [{"entry": {"id": "99887766aabbccdd", "path": "Old.mp4", "size": 3,
+                "mtime": 1, "sha256": null, "added": 1, "title": "", "tags": []},
+                "at": 5, "by": "x"}],
+            "marks": {"show-app": ["00112233aabbccdd"]},
+        });
+        std::fs::write(d.join(META_DIR).join("index.json"), old.to_string()).unwrap();
+        // (And its JSON-lines journal: a tag added after the snapshot.)
+        let mut later = old["items"][0].clone();
+        later["tags"] = json!(["a", "b"]);
+        std::fs::write(
+            d.join(META_DIR).join(OLD_JOURNAL_FILE),
+            format!("{}\n", json!({ "item": later })),
+        )
+        .unwrap();
+        let mut ix = Index::open(&d);
+        assert_eq!(ix.by_path("Welcome.mp4").unwrap().tags, ["a", "b"]);
+        ix.rescan();
+        let e = ix.by_path("Welcome.mp4").unwrap();
+        assert_eq!(e.id, "00112233aabbccdd");
+        assert_eq!(e.title, "Hello");
+        assert_eq!(e.kind, "video");
+        assert_eq!(ix.trash().len(), 1);
+        assert_eq!(ix.holders("00112233aabbccdd"), ["show-app"]);
+        assert_eq!(ix.roots()["NAS"].path, nas.to_path_buf());
+        assert_eq!(ix.trash_days(), 14);
+        // Written in the new form at the first write: the JSON kept beside, its journal
+        // gone.
+        ix.save().unwrap();
+        let meta = d.join(META_DIR);
+        assert!(meta.join(INDEX_FILE).is_file());
+        assert!(!meta.join(OLD_INDEX_FILE).exists() && meta.join("index.json.old").is_file());
+        assert!(!meta.join(OLD_JOURNAL_FILE).exists());
+        let again = Index::open(&d);
+        assert_eq!(again.by_path("Welcome.mp4").unwrap().id, "00112233aabbccdd");
+        assert_eq!(again.by_path("Welcome.mp4").unwrap().tags, ["a", "b"]);
+        assert_eq!(again.holders("00112233aabbccdd"), ["show-app"]);
+        let _ = std::fs::remove_dir_all(&nas);
+    }
+
     /// An indexed folder with its write switch on: its items move, go to the trash and
     /// come back there, and move into the library's own folder; off again: refused. Its
     /// `all_files` switch takes in every file at once.
@@ -1804,6 +2157,16 @@ mod tests {
         assert!(d.join("Moved/Easter.mp4").exists());
         let e = ix.move_to(&id, "@NAS", None).unwrap();
         assert_eq!(e.path, "@NAS/Easter.mp4");
+
+        // Deleted while writing is on, then turned off: put back there only once it's on
+        // again (not into the library's own folder behind the person's back).
+        ix.delete(&id, "x").unwrap();
+        ix.set_share("NAS", Some(false), None).unwrap();
+        let err = ix.restore(&id).unwrap_err();
+        assert!(err.contains("write switch"), "{err}");
+        assert_eq!(ix.trash().len(), 1);
+        ix.set_share("NAS", Some(true), None).unwrap();
+        assert_eq!(ix.restore(&id).unwrap().path, "@NAS/Easter.mp4");
 
         assert!(ix.set_share("NAS", None, Some(true)).unwrap());
         ix.rescan();

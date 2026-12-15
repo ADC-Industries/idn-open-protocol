@@ -1,37 +1,108 @@
-//! The index's journal: what changed since the snapshot (`index.json`), one JSON line per
-//! item, set, alias, holder's marks or setting changed, each the thing's whole state then
-//! (or that it went). Read after the snapshot, in order, at every load; folded into the
+//! The index's files: a snapshot ([`super::INDEX_FILE`]) and a journal of what changed
+//! since ([`JOURNAL_FILE`]), each record the whole state then of one item, set, alias,
+//! holder's marks or setting (or that it went), or a holder's marks added or taken away.
+//! The journal is read after the snapshot, in order, at every load, and folded into the
 //! snapshot once long ([`FOLD_LINES`], [`FOLD_BYTES`]), at the first write after a load
 //! that read one, and at the library's close.
 //!
-//! Lines hold whole states, so reading the journal again over a newer snapshot (a fold
-//! cut between writing the snapshot and removing the journal) ends in the same index. A
-//! last line cut short (the machine stopped mid-write) is left out.
+//! Records are CBOR ([`super::cbor`]: numbered field names, ids and SHA-256s as bytes),
+//! each framed by its length and a CRC-32: a record cut short or damaged (the machine
+//! stopped mid-write) is found, and it and anything after it left out. Each file starts
+//! with its own 8 bytes ([`INDEX_MAGIC`], [`JOURNAL_MAGIC`]). An index kept before this
+//! form (`index.json` and its JSON-lines journal) is read once and written in this form at
+//! the next write; `index.json` is kept beside as `index.json.old`.
+//!
+//! Records hold whole states, so reading the journal again over a newer snapshot (a fold
+//! cut between writing the snapshot and removing the journal) ends in the same index.
 //!
 //! What was written is kept beside the index ([`Written`]): a write compares the index
 //! with it and writes only what differs. (Not an embedded database: those aren't safe on
 //! a network share, where a library may live.)
 
-use super::{Entry, Index, META_DIR, Set, Trashed};
+use super::{Entry, Index, META_DIR, Replaced, Set, Trashed};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 /// The journal's file in the library's [`META_DIR`].
-pub const JOURNAL_FILE: &str = "index.journal";
-/// The journal is folded into the snapshot once it has this many lines…
+pub const JOURNAL_FILE: &str = "index.log";
+/// The journal of an index kept as JSON (read once, to bring it over).
+pub const OLD_JOURNAL_FILE: &str = "index.journal";
+/// The first bytes of the snapshot's file…
+pub const INDEX_MAGIC: &[u8; 8] = b"IDNINDX1";
+/// …and of the journal's.
+pub const JOURNAL_MAGIC: &[u8; 8] = b"IDNJRNL1";
+/// The journal is folded into the snapshot once it has this many records…
 const FOLD_LINES: usize = 5_000;
 /// …or this many bytes.
-const FOLD_BYTES: u64 = 16 * 1024 * 1024;
+const FOLD_BYTES: u64 = 2 * 1024 * 1024;
+/// A record longer than this is damage, not a record.
+const MAX_RECORD: usize = 1 << 30;
+
+/// `v` as a framed record: its length and CRC-32 (each 4 bytes, little-endian), then its
+/// CBOR.
+fn frame(v: &Value) -> Vec<u8> {
+    let body = super::cbor::encode(v);
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// The framed records in `b` from `at` on, as far as they are whole and sound, and where
+/// reading stopped (`b.len()` when all were).
+fn unframe(b: &[u8], mut at: usize) -> (Vec<Value>, usize) {
+    let mut out = Vec::new();
+    while at < b.len() {
+        let Some(h) = b.get(at..at + 8) else { break };
+        let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+        let crc = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        if len > MAX_RECORD {
+            break;
+        }
+        let Some(body) = b.get(at + 8..at + 8 + len) else {
+            break;
+        };
+        if crc32fast::hash(body) != crc {
+            break;
+        }
+        let Some(v) = super::cbor::decode(body) else {
+            break;
+        };
+        out.push(v);
+        at += 8 + len;
+    }
+    (out, at)
+}
+
+/// The snapshot's file's bytes for `v`.
+pub(super) fn snapshot_bytes(v: &Value) -> Vec<u8> {
+    let mut out = INDEX_MAGIC.to_vec();
+    out.extend_from_slice(&frame(v));
+    out
+}
+
+/// The snapshot in a snapshot file's bytes, if they are one, whole and sound.
+pub(super) fn read_snapshot(b: &[u8]) -> Option<Value> {
+    let rest = b.strip_prefix(INDEX_MAGIC.as_slice())?;
+    let (mut vs, end) = unframe(rest, 0);
+    (vs.len() == 1 && end == rest.len()).then(|| vs.remove(0))
+}
 
 /// The index as its files hold it now.
-#[derive(Debug, Default)]
-pub struct Written {
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Written {
     /// Whether the files hold the index as below (`false`: the next write is whole).
     known: bool,
+    /// The files as read held something that couldn't be read (a record cut short or
+    /// damaged, an index kept as JSON before): the next write is whole, so nothing is
+    /// written after bytes no one can read past.
+    unreadable: bool,
     items: BTreeMap<String, Entry>,
     trash: BTreeMap<String, Trashed>,
+    replaced: BTreeMap<String, Replaced>,
     sets: BTreeMap<String, Set>,
     aliases: BTreeMap<String, String>,
     marks: BTreeMap<String, BTreeSet<String>>,
@@ -44,11 +115,12 @@ pub struct Written {
 
 impl Written {
     /// What the files hold once `ix` is written whole.
-    fn of(ix: &Index) -> Written {
+    pub(super) fn of(ix: &Index) -> Written {
         Written {
             known: true,
             items: ix.items.clone(),
             trash: ix.trash.clone(),
+            replaced: ix.replaced.clone(),
             sets: ix.sets.clone(),
             aliases: ix.aliases.clone(),
             marks: ix.marks.clone(),
@@ -56,7 +128,39 @@ impl Written {
             gone: ix.gone.clone(),
             lines: 0,
             bytes: 0,
+            unreadable: false,
         }
+    }
+
+    /// The files as just read by [`Index::load`] (`ix.written`), taken as what they hold
+    /// (a share followed): known unless something in them couldn't be read, their
+    /// journal's real length kept (so it is folded in when long).
+    pub(super) fn as_read(ix: &Index) -> Written {
+        let mut w = ix.written.borrow().clone();
+        w.known = !w.unreadable;
+        w
+    }
+}
+
+impl Written {
+    /// Whether it says what the files hold (`false`: nothing read or written yet).
+    pub(super) fn is_known(&self) -> bool {
+        self.known
+    }
+    pub(super) fn items(&self) -> &BTreeMap<String, Entry> {
+        &self.items
+    }
+    pub(super) fn trash(&self) -> &BTreeMap<String, Trashed> {
+        &self.trash
+    }
+    pub(super) fn replaced(&self) -> &BTreeMap<String, Replaced> {
+        &self.replaced
+    }
+    pub(super) fn aliases(&self) -> &BTreeMap<String, String> {
+        &self.aliases
+    }
+    pub(super) fn marks(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.marks
     }
 }
 
@@ -96,17 +200,28 @@ pub(super) fn save(ix: &Index, whole: bool) -> io::Result<()> {
     std::fs::create_dir_all(ix.dir.join(META_DIR))?;
     if whole || !w.known || w.lines >= FOLD_LINES || w.bytes >= FOLD_BYTES {
         w.known = false;
-        idn_common::fsutil::write_private(&ix.file(), ix.snapshot().to_string().as_bytes())?;
-        // (Its lines are all in the snapshot now.)
-        match std::fs::remove_file(journal_path(ix)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        idn_common::fsutil::write_private(&ix.file(), &snapshot_bytes(&ix.snapshot()))?;
+        // (Its records are all in the snapshot now; so is a JSON index brought over, kept
+        // beside once as it was.)
+        for gone in [
+            journal_path(ix),
+            ix.dir.join(META_DIR).join(OLD_JOURNAL_FILE),
+        ] {
+            match std::fs::remove_file(gone) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let old = ix.old_file();
+        if old.is_file() {
+            std::fs::rename(&old, old.with_extension("json.old"))?;
         }
         *w = Written::of(ix);
         return Ok(());
     }
-    let mut out = Vec::new();
+    let before = w.clone();
+    let mut out: Vec<Value> = Vec::new();
     diff(
         &ix.items,
         &mut w.items,
@@ -119,6 +234,13 @@ pub(super) fn save(ix: &Index, whole: bool) -> io::Result<()> {
         &mut w.trash,
         |t| json!({ "trash": t.to_json() }),
         |id| json!({ "trash_gone": id }),
+        &mut out,
+    );
+    diff(
+        &ix.replaced,
+        &mut w.replaced,
+        |r| json!({ "replaced": r.to_json() }),
+        |id| json!({ "replaced_gone": id }),
         &mut out,
     );
     diff(
@@ -147,27 +269,54 @@ pub(super) fn save(ix: &Index, whole: bool) -> io::Result<()> {
         &mut out,
     );
     w.aliases = ix.aliases.clone();
-    let named: BTreeMap<String, (String, BTreeSet<String>)> = ix
-        .marks
-        .iter()
-        .map(|(h, s)| (h.clone(), (h.clone(), s.clone())))
-        .collect();
-    let mut was_named: BTreeMap<String, (String, BTreeSet<String>)> = w
-        .marks
-        .iter()
-        .map(|(h, s)| (h.clone(), (h.clone(), s.clone())))
-        .collect();
-    diff(
-        &named,
-        &mut was_named,
-        |(h, s)| json!({ "marks": [h, s] }),
-        |h| json!({ "marks_gone": h }),
-        &mut out,
-    );
+    // (A holder's marks as what was added and taken away, when that is shorter than all
+    // of them: a program marking one item writes that one, not its thousands.)
+    for (h, now) in &ix.marks {
+        let Some(was) = w.marks.get(h) else {
+            out.push(json!({ "marks": [h, now] }));
+            continue;
+        };
+        if was == now {
+            continue;
+        }
+        let add: Vec<&String> = now.difference(was).collect();
+        let take: Vec<&String> = was.difference(now).collect();
+        if add.len() + take.len() >= now.len() {
+            out.push(json!({ "marks": [h, now] }));
+            continue;
+        }
+        if !add.is_empty() {
+            out.push(json!({ "marks_add": [h, add] }));
+        }
+        if !take.is_empty() {
+            out.push(json!({ "marks_remove": [h, take] }));
+        }
+    }
+    for h in w.marks.keys().filter(|h| !ix.marks.contains_key(*h)) {
+        out.push(json!({ "marks_gone": h }));
+    }
     w.marks = ix.marks.clone();
+    // (Only the feed's place moved, as with most changes: that alone, not every setting.)
     let meta = ix.meta_json();
     if meta != w.meta {
-        out.push(json!({ "meta": meta }));
+        let but_seq = |m: &Value| {
+            let mut m = m.clone();
+            if let Some(o) = m.as_object_mut() {
+                o.remove("seq");
+            }
+            m
+        };
+        if but_seq(&meta) == but_seq(&w.meta) {
+            // (In the change's own record when there is one: one record a change.)
+            match out.last_mut().and_then(Value::as_object_mut) {
+                Some(last) if !last.contains_key("seq") => {
+                    last.insert("seq".into(), json!(ix.seq));
+                }
+                _ => out.push(json!({ "seq": ix.seq })),
+            }
+        } else {
+            out.push(json!({ "meta": meta }));
+        }
         w.meta = meta;
     }
     if ix.gone != w.gone {
@@ -177,14 +326,20 @@ pub(super) fn save(ix: &Index, whole: bool) -> io::Result<()> {
     if out.is_empty() {
         return Ok(());
     }
-    let mut text = String::new();
-    for v in &out {
-        text.push_str(&v.to_string());
-        text.push('\n');
+    let path = journal_path(ix);
+    let mut text = Vec::new();
+    // (A journal left empty by a power cut is begun again too.)
+    if std::fs::metadata(&path).map_or(true, |m| m.len() == 0) {
+        text.extend_from_slice(JOURNAL_MAGIC);
     }
-    let wrote = append(&journal_path(ix), text.as_bytes());
+    for v in &out {
+        text.extend_from_slice(&frame(v));
+    }
+    let wrote = append(&path, &text);
     if wrote.is_err() {
-        // (What the files hold is unknown now: the next write is whole.)
+        // (What the files hold is unknown now: the next write is whole. What they held
+        // before is kept: a share read again meanwhile isn't taken as having this.)
+        *w = before;
         w.known = false;
     }
     wrote?;
@@ -213,11 +368,16 @@ fn append(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     f.sync_data()
 }
 
-/// The journal's lines taken into `ix`, just read from its snapshot. Its next write is
-/// whole when there were any (the journal folded in).
-pub(super) fn replay(ix: &mut Index) -> io::Result<()> {
-    let path = journal_path(ix);
-    let text = match std::fs::read(&path) {
+/// The journal taken into `ix`, just read from its snapshot (`old`: a JSON index, whose
+/// JSON-lines journal is read instead). Its next write is whole when there was any
+/// journal (folded in), and always for a JSON index (written in this form).
+pub(super) fn replay(ix: &mut Index, old: bool) -> io::Result<()> {
+    let path = if old {
+        ix.dir.join(META_DIR).join(OLD_JOURNAL_FILE)
+    } else {
+        journal_path(ix)
+    };
+    let b = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
@@ -225,39 +385,74 @@ pub(super) fn replay(ix: &mut Index) -> io::Result<()> {
         }
     };
     let mut lines = 0;
-    for (n, line) in text.split(|b| *b == b'\n').enumerate() {
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
+    let unreadable = std::cell::Cell::new(false);
+    let stopped = |what: String| {
+        // (The last record cut short by a stop mid-write; anything after it isn't trusted
+        // either. The next write is whole: nothing is added after bytes no one can read
+        // past.)
+        unreadable.set(true);
+        idn_open_protocol::log::log(&format!(
+            "library: {}: {what} not read (and none after it)",
+            path.display()
+        ));
+    };
+    if old {
+        for (n, line) in b.split(|c| *c == b'\n').enumerate() {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let taken = serde_json::from_slice::<Value>(line)
+                .ok()
+                .is_some_and(|v| take_line(ix, &v));
+            if !taken {
+                stopped(format!("line {}", n + 1));
+                break;
+            }
+            lines += 1;
         }
-        let taken = serde_json::from_slice::<Value>(line)
-            .ok()
-            .is_some_and(|v| take_line(ix, &v));
-        if !taken {
-            // (The last line cut short by a stop mid-write; anything after it isn't
-            // trusted either.)
-            idn_open_protocol::log::log(&format!(
-                "library: {} line {}: not read (and none after it)",
-                path.display(),
-                n + 1
-            ));
-            break;
+    } else if path.is_file() {
+        match b.strip_prefix(JOURNAL_MAGIC.as_slice()) {
+            None => stopped("the start".into()),
+            Some(rest) => {
+                let (vs, end) = unframe(rest, 0);
+                for v in &vs {
+                    if !take_line(ix, v) {
+                        stopped(format!("record {}", lines + 1));
+                        break;
+                    }
+                    lines += 1;
+                }
+                if end < rest.len() && lines == vs.len() {
+                    stopped(format!("record {}", lines + 1));
+                }
+            }
         }
-        lines += 1;
     }
     let mut w = Written::of(ix);
+    w.unreadable = old || unreadable.get();
+    if !old {
+        w.lines = lines;
+        w.bytes = b.len() as u64;
+    }
     // (Folded into the snapshot at the next write.)
-    w.known = lines == 0 && ix.file().is_file();
+    w.known = !w.unreadable && lines == 0 && ix.file().is_file();
     *ix.written.borrow_mut() = w;
     Ok(())
 }
 
-/// One journal line taken into `ix`: whether it was one.
+/// One journal line (record) taken into `ix`: whether it was one. A record holds one
+/// change, with the feed's place beside it (`seq`) when that moved too.
 fn take_line(ix: &mut Index, v: &Value) -> bool {
-    let Some((op, x)) = v.as_object().and_then(|o| o.iter().next()) else {
+    let Some(o) = v.as_object().filter(|o| !o.is_empty()) else {
         return false;
     };
+    o.iter().all(|(op, x)| take_op(ix, op, x))
+}
+
+/// One change of a record taken into `ix`: whether it was one.
+fn take_op(ix: &mut Index, op: &str, x: &Value) -> bool {
     let s = |x: &Value| x.as_str().map(str::to_owned);
-    match op.as_str() {
+    match op {
         "item" => match Entry::from_json(x) {
             Some(e) => ix.put(e),
             None => return false,
@@ -276,6 +471,16 @@ fn take_line(ix: &mut Index, v: &Value) -> bool {
             let Some(id) = s(x) else { return false };
             ix.trash.remove(&id);
         }
+        "replaced" => match Replaced::from_json(x) {
+            Some(r) => {
+                ix.replaced.insert(r.id.clone(), r);
+            }
+            None => return false,
+        },
+        "replaced_gone" => {
+            let Some(id) = s(x) else { return false };
+            ix.replaced.remove(&id);
+        }
         "set" => match Set::from_json(x) {
             Some(st) => {
                 ix.sets.insert(st.id.clone(), st);
@@ -290,6 +495,9 @@ fn take_line(ix: &mut Index, v: &Value) -> bool {
             let (Some(from), Some(to)) = (s(&x[0]), s(&x[1])) else {
                 return false;
             };
+            if !super::is_id(&from) || !super::is_id(&to) {
+                return false;
+            }
             // (As written: the line says where it points, its followers have their own.)
             ix.remove_alias(&from);
             ix.alias_of
@@ -307,11 +515,27 @@ fn take_line(ix: &mut Index, v: &Value) -> bool {
             ix.marks
                 .insert(h, super::strings(&x[1]).into_iter().collect());
         }
+        "marks_add" | "marks_remove" => {
+            let Some(h) = s(&x[0]) else { return false };
+            let ids = super::strings(&x[1]);
+            let m = ix.marks.entry(h).or_default();
+            for id in ids {
+                if op == "marks_add" {
+                    m.insert(id);
+                } else {
+                    m.remove(&id);
+                }
+            }
+        }
         "marks_gone" => {
             let Some(h) = s(x) else { return false };
             ix.marks.remove(&h);
         }
         "meta" => ix.take_meta(x),
+        "seq" => {
+            let Some(n) = x.as_u64() else { return false };
+            ix.seq = n;
+        }
         "gone" => ix.take_gone(x),
         _ => return false,
     }
@@ -336,49 +560,73 @@ mod tests {
         Entry::new(id.into(), path.into(), 10, 20)
     }
 
+    /// The journal's records as JSON.
+    fn records(ix: &Index) -> Vec<Value> {
+        let b = std::fs::read(journal_path(ix)).unwrap();
+        let rest = b.strip_prefix(JOURNAL_MAGIC.as_slice()).unwrap();
+        let (vs, end) = unframe(rest, 0);
+        assert_eq!(end, rest.len());
+        vs
+    }
+
     #[test]
     fn changes_go_to_the_journal_and_come_back() {
         let d = dir("back");
         let mut ix = Index::load(&d).unwrap();
-        ix.put(entry("a1", "x.mp4"));
+        ix.put(entry("00000000000000a1", "x.mp4"));
         ix.save().unwrap();
         // (The first write is whole.)
         assert!(!journal_path(&ix).exists());
-        ix.put(entry("b2", "y.mp4"));
-        ix.take("a1");
-        ix.put_alias("a1", "b2");
+        ix.put(entry("00000000000000b2", "y.mp4"));
+        ix.take("00000000000000a1");
+        ix.put_alias("00000000000000a1", "00000000000000b2");
         ix.sets.insert(
-            "s1".into(),
+            "5e70000000000001".into(),
             Set {
-                id: "s1".into(),
+                id: "5e70000000000001".into(),
                 name: "Sunday".into(),
-                items: vec!["b2".into()],
+                items: vec!["00000000000000b2".into()],
                 ..Default::default()
             },
         );
-        ix.top_sets.push("s1".into());
-        ix.marks.insert("h".into(), ["b2".to_owned()].into());
+        ix.top_sets.push("5e70000000000001".into());
+        ix.marks
+            .insert("h".into(), ["00000000000000b2".to_owned()].into());
         ix.seq = 7;
         ix.save().unwrap();
-        let j = std::fs::read_to_string(journal_path(&ix)).unwrap();
-        assert_eq!(j.lines().count(), 6, "{j}");
+        assert_eq!(records(&ix).len(), 6, "{:?}", records(&ix));
         // Nothing more changed: nothing written.
         ix.save().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(journal_path(&ix))
-                .unwrap()
-                .lines()
-                .count(),
-            6
-        );
+        assert_eq!(records(&ix).len(), 6);
+        // One item changed and the feed's place moved with it: one record, the item and
+        // the place, not every setting again.
+        let mut e = ix.items["00000000000000b2"].clone();
+        e.title = "T".into();
+        ix.put(e);
+        ix.seq = 8;
+        ix.save().unwrap();
+        let r = records(&ix);
+        assert_eq!(r.len(), 7, "{r:?}");
+        assert_eq!(r[6]["item"]["title"], "T");
+        assert_eq!(r[6]["seq"], 8);
+        assert_eq!(Index::load(&d).unwrap().seq, 8);
         let back = Index::load(&d).unwrap();
-        assert!(back.get("b2").is_some() && back.items.get("a1").is_none());
-        assert_eq!(back.get("a1").map(|e| e.id.as_str()), Some("b2"));
-        assert_eq!(back.aliases_of("b2"), vec!["a1".to_owned()]);
-        assert_eq!(back.sets["s1"].name, "Sunday");
-        assert_eq!(back.top_sets, vec!["s1".to_owned()]);
-        assert_eq!(back.holders("a1"), vec!["h".to_owned()]);
-        assert_eq!(back.seq, 7);
+        assert!(
+            back.get("00000000000000b2").is_some() && back.items.get("00000000000000a1").is_none()
+        );
+        assert_eq!(
+            back.get("00000000000000a1").map(|e| e.id.as_str()),
+            Some("00000000000000b2")
+        );
+        assert_eq!(
+            back.aliases_of("00000000000000b2"),
+            vec!["00000000000000a1".to_owned()]
+        );
+        assert_eq!(back.sets["5e70000000000001"].name, "Sunday");
+        assert_eq!(back.top_sets, vec!["5e70000000000001".to_owned()]);
+        assert_eq!(back.holders("00000000000000a1"), vec!["h".to_owned()]);
+        assert_eq!(back.seq, 8);
+        assert_eq!(back.items["00000000000000b2"].title, "T");
         // Read with a journal: folded at the next write.
         back.save().unwrap();
         assert!(!journal_path(&back).exists());
@@ -392,17 +640,92 @@ mod tests {
     fn a_last_line_cut_short_is_left_out() {
         let d = dir("cut");
         let mut ix = Index::load(&d).unwrap();
-        ix.put(entry("a1", "x.mp4"));
+        ix.put(entry("00000000000000a1", "x.mp4"));
         ix.save().unwrap();
-        ix.put(entry("b2", "y.mp4"));
+        ix.put(entry("00000000000000b2", "y.mp4"));
         ix.save().unwrap();
         let p = journal_path(&ix);
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-        f.write_all(br#"{"item": {"id": "c3", "pa"#).unwrap();
+        let whole = frame(&json!({"item": {"id": "00000000000000c3", "path": "z.mp4"}}));
+        f.write_all(&whole[..whole.len() - 3]).unwrap();
         drop(f);
+        let mut back = Index::load(&d).unwrap();
+        assert!(back.get("00000000000000b2").is_some());
+        assert!(back.get("00000000000000c3").is_none());
+        // The next change isn't written after the bytes no one can read past: it is read
+        // back.
+        back.put(entry("00000000000000d4", "w.mp4"));
+        back.save().unwrap();
+        let again = Index::load(&d).unwrap();
+        assert!(again.get("00000000000000d4").is_some() && again.get("00000000000000b2").is_some());
+        // Nor after a journal a power cut left empty.
+        std::fs::write(journal_path(&again), b"").unwrap();
+        let mut back = Index::load(&d).unwrap();
+        back.put(entry("00000000000000e5", "v.mp4"));
+        back.save().unwrap();
+        assert!(Index::load(&d).unwrap().get("00000000000000e5").is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A record whose bytes changed (its CRC-32 no longer theirs) is left out, and so is
+    /// everything after it.
+    #[test]
+    fn a_damaged_record_and_those_after_it_are_left_out() {
+        let d = dir("damaged");
+        let mut ix = Index::load(&d).unwrap();
+        ix.put(entry("00000000000000a1", "x.mp4"));
+        ix.save().unwrap();
+        ix.put(entry("00000000000000b2", "y.mp4"));
+        ix.save().unwrap();
+        let b2_ends = std::fs::metadata(journal_path(&ix)).unwrap().len() as usize;
+        ix.put(entry("00000000000000c3", "z.mp4"));
+        ix.save().unwrap();
+        ix.put(entry("00000000000000d4", "w.mp4"));
+        ix.save().unwrap();
+        let mut b = std::fs::read(journal_path(&ix)).unwrap();
+        b[b2_ends + 12] ^= 0xff;
+        std::fs::write(journal_path(&ix), b).unwrap();
         let back = Index::load(&d).unwrap();
-        assert!(back.get("b2").is_some());
-        assert!(back.get("c3").is_none());
+        assert!(back.get("00000000000000b2").is_some());
+        assert!(back.get("00000000000000c3").is_none() && back.get("00000000000000d4").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A holder's marks: what was added or taken away, not all of them each time.
+    #[test]
+    fn marks_are_written_as_what_changed() {
+        let d = dir("marks");
+        let mut ix = Index::load(&d).unwrap();
+        let ids: Vec<String> = (0..50).map(|i| format!("{i:016x}")).collect();
+        for id in &ids {
+            ix.put(entry(id, &format!("{id}.mp4")));
+        }
+        ix.marks
+            .insert("show-app".into(), ids[..40].iter().cloned().collect());
+        ix.save().unwrap();
+        ix.marks
+            .get_mut("show-app")
+            .unwrap()
+            .insert(ids[45].clone());
+        ix.save().unwrap();
+        ix.marks.get_mut("show-app").unwrap().remove(&ids[0]);
+        ix.marks.insert("other".into(), [ids[1].clone()].into());
+        ix.save().unwrap();
+        let r = records(&ix);
+        assert!(
+            r.contains(&json!({"marks_add": ["show-app", [ids[45]]]})),
+            "{r:?}"
+        );
+        assert!(
+            r.contains(&json!({"marks_remove": ["show-app", [ids[0]]]})),
+            "{r:?}"
+        );
+        assert!(r.contains(&json!({"marks": ["other", [ids[1]]]})), "{r:?}");
+        ix.marks.remove("other");
+        ix.save().unwrap();
+        assert_eq!(records(&ix).last(), Some(&json!({"marks_gone": "other"})));
+        let back = Index::load(&d).unwrap();
+        assert_eq!(back.marks, ix.marks);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -410,16 +733,16 @@ mod tests {
     fn read_again_over_a_newer_snapshot_ends_the_same() {
         let d = dir("refold");
         let mut ix = Index::load(&d).unwrap();
-        ix.put(entry("a1", "x.mp4"));
+        ix.put(entry("00000000000000a1", "x.mp4"));
         ix.save().unwrap();
-        let mut e = entry("a1", "x.mp4");
+        let mut e = entry("00000000000000a1", "x.mp4");
         e.title = "one".into();
         ix.put(e.clone());
         ix.save().unwrap();
         e.title = "two".into();
         ix.put(e);
-        ix.take("a1");
-        ix.put(entry("b2", "y.mp4"));
+        ix.take("00000000000000a1");
+        ix.put(entry("00000000000000b2", "y.mp4"));
         ix.save().unwrap();
         // A fold cut after the snapshot, before the journal went.
         let j = std::fs::read(journal_path(&ix)).unwrap();

@@ -33,7 +33,156 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
-## [Unreleased]
+## [v0.4.30-Beta65] — 2026-12-14 (pre-release)
+
+Crates 0.4.30. Built on v0.4.29-Beta64: the media library can keep its index on a share
+for several servers at once, sync chosen sets between campuses through a shared place
+(a cloud remote, an on-site S3 or a plain folder) with the same ids everywhere, keep
+other campuses' items on demand and fetch them when pinned or asked for, and keep what
+an overwrite replaced. Cloud backup also copies the hosting program's library and
+Voice's recordings, gives the plan only to machines that copy something, and stops with
+the machine or when it leaves the site. Also in this release: fixes from a code review
+of the newest work.
+
+### Added
+
+- Media library: a shared index on a share. With an indexed folder's `shared_index`
+  switch on (`roots {share, shared_index: true}`), the share's part of the index is kept
+  in the share's own `.library/`, so several servers indexing it see the same ids,
+  trash, aliases and marks. Writes take a lock file on the share; each server follows
+  the others' changes every 2 s. Not every NAS makes a file "only if missing"
+  dependably: on such a share two servers writing at once can both take the lock.
+- Media library: sync of chosen top-level sets between campuses through a shared place
+  (a cloud remote, an on-site S3 or a plain folder): `idn.library.sync`, `sync_place`,
+  `choose`. Sets under the top set, their items and attachments, titles, tags, kinds,
+  data, merges, deletes and in-use marks travel; ids are the same everywhere. An item
+  changed at two campuses waits for a choice (`needs_choice`); sets changed at both are
+  merged. Client: `Library::sync_status`, `choose`; host: `LibraryServer::set_sync_place`,
+  `syncs_anything`, with the `Place` trait and `FolderPlace` public in `idn_library::sync`.
+  Where cloud backup is set up, sets chosen for sync go through the site's remote
+  (`<folder>/sync`) in its hours and at its cap (`idn_cloud::{SyncPlace, SyncKeeper}`).
+- Media library: on-demand. A library with `on_demand` on takes other campuses' items as
+  entries (`not_local`) and fetches a file when pinned (`idn.library.pins`,
+  `Library::pins`) or asked for (`idn.library.fetch`, `Library::fetch_here`). When its
+  disk needs room (2 GB kept free), files no one pins, asks for, holds in use or used
+  within the trash's days are let go of, least recently used first; they stay listed
+  and are fetched again when needed. `space` gains `sync`.
+- Media library: an `overwrite` keeps what it replaced as a version for the trash's days:
+  `idn.library.replaced` lists them, `replaced_restore` gives one back (`Library::replaced`,
+  `replaced_restore`).
+- Media library: each item says when it was last fetched or played (`used`, kept to the
+  hour; also in `duplicates`) and whether its file is here (`state`: `local` or
+  `not_local`; on a synced library's `item` answer also `fetching`, `failed`,
+  `needs_choice`).
+- Media library: `Library::catalog_of(kinds)` and `changes_of(since, wait, kinds)` filter
+  by kind; `attach`, `detach`, `item_data` and `set_kind` take a `Rev`.
+- `idn-node library dump FOLDER` prints a library's (or a share's) index as readable
+  JSON. Before each library copy, cloud backup writes it as
+  `.library/index-readable.json` for the copy to carry.
+- Show-box cache: pins per holder (`Cache::pins(holder, how, ids)`, at most 10,000 per
+  holder and 64 holders; `pin(ids)` is holder `""`), `pin_kinds(holder, kinds)` (every
+  item of those kinds, new ones too), `space()` / `space_of(holder)`, and
+  `ItemState::to_json`. An id merged into another answers as the kept item's copy.
+- Cloud backup: the Site Manager also copies the library its hosting program serves
+  (`serve_library`; job `library`) and Voice's recordings (job `recordings-voice`).
+  The status gains `machine`, `now_at`, `machines.{fp}.folder` and, per job, `folder`,
+  `retry_at` and `warning`.
+
+### Changed
+
+- Media library: the index is kept as `.library/index.cbor` (a snapshot) plus
+  `.library/index.log` (a journal), CBOR with numbered field names, each record framed
+  with its length and a CRC-32; unknown fields are kept. An index kept as `index.json` /
+  `index.journal` is read once and written in the new form at the next save; the old file
+  is kept as `index.json.old`.
+- Media library: an attached item is restored with its main item only when it was
+  deleted together with it (same `by`, within 2 s); one deleted on its own stays in the
+  trash.
+- Show-box cache: `cache::ItemState::Cached` is now `Local`, `NotKept` is now `NotLocal`.
+  `cache.json` keeps pins by holder; an older file reads as holder `""`.
+- Cloud backup: each machine copies into a folder of its own,
+  `<folder>/<job>/<machine>/current` (`<machine>`: its name and the start of its
+  fingerprint, given once by the Site Manager and kept in `cloud-backup.json`, so a
+  renamed machine keeps its folder). Removed and replaced files go to
+  `…/removed/<date>/<HHMMSS>`, a folder per run. Copies made by the previous release
+  under `<job>/current` stay and can be deleted by hand.
+- Cloud backup: a failed copy is tried again 1, 2, 4, 8, then every 15 minutes while the
+  hours last (one from `cloud_backup_now` once). A "now" reaches each online machine
+  within seconds, and a machine that comes online within 5 minutes after; machines are
+  asked how they do 15 s later, then every 30 s while one copies. A "now" or a changed
+  plan retries a backup program that failed to start.
+
+### Fixed
+
+- Media library: a restore onto a share with its write switch off is refused, instead
+  of going to the library's own folder.
+- Media library: the client's `changes` carries the site token.
+- Media library: the journal no longer writes two records for one change.
+- Show-box cache: a merge no longer adds a duplicate entry to the cache's catalog.
+- Cloud backup: machines no longer overwrite each other's copies (each has its own
+  folder).
+- Cloud backup: a job cut off by the end of its hours goes last the next night, so one
+  large library no longer keeps the recordings from running; a file too large for the
+  hours at the cap is reported in the job's `warning`; a wrong S3 secret or a withdrawn
+  sign-in is reported as the remote's own error (no job starts) instead of a misleading
+  one; the S3 access key is masked in the status.
+- Media library, shared index: a server's lock on the share is written again every
+  10 s while held, so a write longer than 30 s isn't taken over by another server. A
+  share whose folder is empty (not mounted) is taken as out of reach: its items are
+  kept, and nothing is written onto the disk under the mount point.
+- Media library, sync: a copy of a library (restored or copied from another campus,
+  its sync state with it) notices that its campus id is in use, takes a new one and
+  reads the other copy's changes from where the two parted. Changes from the place
+  reach only what the synced set holds (an alias, a set change or a set delete for
+  anything else is passed over), and a set over the set size or depth limits isn't
+  taken in. A plain-folder place stops a transfer under way when the library closes
+  (`Place::cancel`). An item deleted at another campus stays here while this campus uses
+  it: held in use, in a set of its own outside the synced one, or with a file of its own
+  attached. A download that can't be put in place isn't kept in `sync-incoming`.
+- Cloud backup: a sign-in the remote refuses is said as that when rclone first answers
+  that the remote's folder is a file.
+- Media library, sets: `admin`, `operator` and `viewer` in a set's rights name the role
+  only, never a user of that name.
+- Cloud backup: the plan, sign-in included, goes only to a machine that holds something
+  it copies or syncs (its answer says what: `has {library, recordings, sync}`); a machine
+  with nothing to copy is told no plan, and one not known yet is only asked how it does.
+  rclone is sent nothing until it says it serves on its port. Machines are asked how
+  their copies did shortly after the plan's hours end.
+- Cloud backup: the status's `machines` leaves out machines revoked or removed from the
+  site, and says whether each is `online` (an offline one's answer is its last). The
+  library's sync through the cloud says a sign-in the remote refuses as that, not as
+  "is a file not a directory".
+- The Site Manager run from the console stops at once: it no longer waited 15 s for its
+  database, held by the console's own handle to the site.
+- Cloud backup: a copy under way sees a stop within a tenth of a second (it looked only
+  every 5 s, so a Node or Site Manager stopped mid-copy waited 5 s for it), and a stop
+  that comes just as the runner goes to rest is no longer missed for up to 20 s.
+- The desk takes a switcher's output by its name in any case (as the network finds it):
+  a route typed in another case is parked with it, not placed as an ordinary input.
+- Link: a Node leaving its site is answered before the Site Manager closes its link (it
+  logged "its Site Manager not told: unexpected end of file" though the Site Manager had
+  taken the leave).
+- Link: a Node's settings sent over the link of a site it has since switched away from
+  are refused, not kept as the new site's.
+- The switcher asks a Node that refused it again every 60 s (not every 5 s), and says
+  the refusal once.
+- Cloud backup: a machine that leaves its site, is revoked by it or moves to another
+  site deletes the site's plan and stops its copy and its library's sync through the
+  site's remote (rotate the remote's keys after revoking a machine).
+- Cloud backup: stopping a hosted Node or Site Manager stops its copy, its library's
+  sync and their rclones. A copy being replaced is no longer waited for by the caller
+  (`idn_cloud::Backup::start_after`, `stop_soon`, `backup::Stopping`), and the library's
+  sync place is started on a thread of its own (`SyncKeeper::follow_soon`; `stop`, and
+  a dropped keeper takes its place back from the library).
+- Cloud backup: the `site` job no longer fails every night where there are no site
+  backups to copy (none made yet, or the state in Postgres): its status entry says
+  `note: "nothing to copy: …"`. A site backup still being written (`*.part`) is left
+  out, and so are the library sync's files still arriving (`.library/sync-incoming`).
+- Cloud backup: a "now" that never reached a machine is sent again while it lasts; a
+  Google Drive sign-in not finished in 15 minutes stops rclone's sign-in; a church's own
+  Google client secret goes to rclone in its environment, not on its command line; a
+  plan sealed with another machine's key is logged once, not every minute; an S3 key
+  limited to a prefix, refused at the bucket's top, is checked at the plan's folder.
 
 ## [v0.4.29-Beta64] — 2026-12-14 (pre-release)
 

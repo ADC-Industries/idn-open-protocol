@@ -208,8 +208,14 @@ pub trait SiteStore: Send + Sync {
     /// Takes the site's settings for this machine sent over the link to a Node with no
     /// trust connection (`idn.node_set`: an `idn_node_set` of settings as attributes,
     /// idn-node.md §N.11.2), as that connection's are taken; the answer, an
-    /// `idn_node_set_result`. Refused where no Node holds the machine's settings.
-    fn node_set(&self, _m: &idn_open_protocol::xml::Element) -> io::Result<idn_open_protocol::xml::Element> {
+    /// `idn_node_set_result`. `slot`: the slot whose site's link it came on (one from a
+    /// site switched away from is not applied). Refused where no Node holds the
+    /// machine's settings.
+    fn node_set(
+        &self,
+        _m: &idn_open_protocol::xml::Element,
+        _slot: &str,
+    ) -> io::Result<idn_open_protocol::xml::Element> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this needs the IDN Node",

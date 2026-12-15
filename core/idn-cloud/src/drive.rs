@@ -29,17 +29,26 @@ pub struct SignIn {
 }
 
 /// The JSON rclone takes after `authorize drive` for what to ask (unpadded URL-safe
-/// base64): the scope, and a church's own Google client if given.
-fn blob(client_id: &str, client_secret: &str) -> String {
-    let mut v = serde_json::json!({ "scope": "drive.file" });
-    if !client_id.is_empty() {
-        v["client_id"] = client_id.into();
-        v["client_secret"] = client_secret.into();
-    }
+/// base64): the scope only. A church's own Google client goes in the environment
+/// ([`client_env`]), never on the command line, which other users of the machine can read.
+fn blob() -> String {
+    let v = serde_json::json!({ "scope": "drive.file" });
     idn_common::text::base64(v.to_string())
         .trim_end_matches('=')
         .replace('+', "-")
         .replace('/', "_")
+}
+
+/// A church's own Google client (none: rclone's), as rclone's sign-in reads it from its
+/// environment (the Drive backend's options as `RCLONE_DRIVE_*`).
+fn client_env(client_id: &str, client_secret: &str) -> Vec<(&'static str, String)> {
+    if client_id.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        ("RCLONE_DRIVE_CLIENT_ID", client_id.to_owned()),
+        ("RCLONE_DRIVE_CLIENT_SECRET", client_secret.to_owned()),
+    ]
 }
 
 impl SignIn {
@@ -50,15 +59,11 @@ impl SignIn {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, crate::NOT_INSTALLED))?;
         crate::checked(&prog)?;
         let mut cmd = Command::new(prog);
-        cmd.args([
-            "authorize",
-            "drive",
-            &blob(client_id, client_secret),
-            "--auth-no-open-browser",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        cmd.args(["authorize", "drive", &blob(), "--auth-no-open-browser"])
+            .envs(client_env(client_id, client_secret))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         idn_common::supervisor::only_given_idn_env(&mut cmd);
         let mut child = idn_common::supervisor::spawn_owned(&mut cmd)?;
         let lines = Arc::new(Mutex::new(Vec::new()));
@@ -194,7 +199,9 @@ mod tests {
     #[test]
     fn what_rclone_is_asked_for() {
         // {"scope":"drive.file"}
-        assert_eq!(blob("", ""), "eyJzY29wZSI6ImRyaXZlLmZpbGUifQ");
-        assert!(!blob("id+/", "s").contains(['+', '/', '=']));
+        assert_eq!(blob(), "eyJzY29wZSI6ImRyaXZlLmZpbGUifQ");
+        assert!(client_env("", "").is_empty());
+        let env = client_env("id", "secret");
+        assert!(env.contains(&("RCLONE_DRIVE_CLIENT_SECRET", "secret".to_owned())));
     }
 }

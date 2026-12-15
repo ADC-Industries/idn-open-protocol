@@ -23,7 +23,7 @@ const VOICE_STORE_FILE: &str = "voice/voice.redb";
 
 /// Whether the Site Manager of `dir` keeps its state in Postgres (its running store's, else
 /// `IDN_STORE` as set).
-fn on_postgres(dir: &Path) -> bool {
+pub(crate) fn on_postgres(dir: &Path) -> bool {
     match crate::files::store_of(dir) {
         Some(s) => s.redb().is_none(),
         None => idn_store::Backend::env_is_postgres(),
@@ -639,11 +639,17 @@ mod tests {
         assert_eq!(free_name(&d, &stamp), format!("{stamp}-3{SUFFIX}"));
         assert_eq!(own_counter(&first, &own), Some(1));
         assert_eq!(own_counter(&second, &own), Some(2));
-        assert!(!is_own(&format!("{stamp}-{SUFFIX}"), &own), "no counter after the dash");
+        assert!(
+            !is_own(&format!("{stamp}-{SUFFIX}"), &own),
+            "no counter after the dash"
+        );
         // Made in the same second: the first goes first.
         let at = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
         for n in [&first, &second] {
-            let f = std::fs::File::options().write(true).open(d.join(n)).unwrap();
+            let f = std::fs::File::options()
+                .write(true)
+                .open(d.join(n))
+                .unwrap();
             f.set_modified(at).unwrap();
         }
         prune(&d, &own, 1);

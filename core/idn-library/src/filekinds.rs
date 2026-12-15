@@ -10,6 +10,7 @@
 use crate::Item;
 use crate::index::{self, FontNames, Index};
 use crate::kinds;
+use crate::merge::Rev;
 use crate::server::{Caller, LibraryServer, entry_item};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
@@ -26,6 +27,10 @@ pub const KINDS: [&str; 8] = [
 
 /// A font file read for its names: at most this many bytes (a bigger one isn't read).
 pub const MAX_FONT_FILE: u64 = 64 * 1024 * 1024;
+
+/// An attachment went into the trash together with its main item when it went at most
+/// this many seconds from it, by the same (deleted with it, [`after_delete`]).
+const TOGETHER_S: u64 = 2;
 
 /// Names that are the system's own, never content (any case).
 const SYSTEM_NAMES: [&str; 4] = [
@@ -149,13 +154,20 @@ pub(crate) fn after_delete(ix: &mut Index, id: &str, by: &str) {
     }
 }
 
-/// Item `id` just put back from the trash: the items attached to it in the trash come
-/// back with it (not those merged into another item).
-pub(crate) fn after_restore(ix: &mut Index, id: &str) {
+/// Item `id` just put back from the trash, where `by` had put it at `at` (Unix seconds):
+/// the items attached to it that went into the trash with it come back with it (by the
+/// same, within [`TOGETHER_S`] of it). One deleted on its own before, or merged into
+/// another item, stays in the trash.
+pub(crate) fn after_restore(ix: &mut Index, id: &str, at: u64, by: &str) {
     let attached: Vec<String> = ix
         .trash
         .values()
-        .filter(|t| t.merged.is_none() && t.entry.attached_to.as_deref() == Some(id))
+        .filter(|t| {
+            t.merged.is_none()
+                && t.entry.attached_to.as_deref() == Some(id)
+                && t.by == by
+                && t.at.abs_diff(at) <= TOGETHER_S
+        })
         .map(|t| t.entry.id.clone())
         .collect();
     for a in attached {
@@ -177,7 +189,8 @@ pub(crate) fn after_restore(ix: &mut Index, id: &str) {
 ///   removes it).
 ///
 /// A change sent with the `rev` it saw is refused when the item changed since
-/// ([`index::changed_elsewhere`]); a viewer changes nothing.
+/// ([`index::changed_elsewhere`]); sent again with `overwrite`, a kind or data it replaces
+/// is kept as a version ([`LibraryServer::replaced`]). A viewer changes nothing.
 pub(crate) fn request(
     lib: &LibraryServer,
     who: &Caller,
@@ -197,6 +210,7 @@ pub(crate) fn request(
         return Some(Err("a viewer can't change items".into()));
     }
     let s = |k: &str| v[k].as_str().unwrap_or("");
+    let by = who.label();
     Some(match kind {
         kinds::KIND => {
             let k = s("kind");
@@ -206,10 +220,13 @@ pub(crate) fn request(
             } else {
                 None
             };
-            change(lib, v, |ix, id| set_kind(ix, id, k, names))
+            change(lib, v, Some(by.as_str()), |ix, id| {
+                set_kind(ix, id, k, names)
+            })
         }
-        kinds::ATTACH => change(lib, v, |ix, id| attach(ix, id, s("to"), s("role"))),
-        kinds::DETACH => change(lib, v, detach),
+        // (An attachment isn't given back by a version: none kept.)
+        kinds::ATTACH => change(lib, v, None, |ix, id| attach(ix, id, s("to"), s("role"))),
+        kinds::DETACH => change(lib, v, None, detach),
         _ => {
             let holder = s("holder").trim();
             if holder.is_empty() || holder.len() > index::MAX_HOLDER_NAME {
@@ -227,17 +244,27 @@ pub(crate) fn request(
                     index::MAX_DATA
                 )));
             }
-            change(lib, v, |ix, id| put_data(ix, id, holder, data))
+            if depth(data) > index::MAX_DATA_DEPTH {
+                return Some(Err(format!(
+                    "data: lists and maps nested at most {} deep",
+                    index::MAX_DATA_DEPTH
+                )));
+            }
+            change(lib, v, Some(by.as_str()), |ix, id| {
+                put_data(ix, id, holder, data)
+            })
         }
     })
 }
 
 /// Item `v["id"]` changed by `f` (given its id; it refuses before changing anything) with
 /// the index held, and written: the item now. Refused, with the item as it is now, when
-/// `v` carries a `rev` the item has moved on from.
+/// `v` carries a `rev` the item has moved on from; sent with `overwrite`, the item as it
+/// was is kept as a version by `keep_by` when given.
 fn change(
     lib: &LibraryServer,
     v: &Value,
+    keep_by: Option<&str>,
     f: impl FnOnce(&mut Index, &str) -> Result<(), String>,
 ) -> Result<Value, String> {
     let meta = lib.meta();
@@ -252,7 +279,10 @@ fn change(
         let now = entry_item(&ix, e, &meta, &facts).map_or(Value::Null, |i| i.to_json());
         return Err(index::changed_elsewhere(&now));
     }
-    f(&mut *ix, &id)?;
+    let kept = keep_by.and_then(|by| ix.keep_overwritten(&id, Rev::of(v), by));
+    let r = f(&mut *ix, &id);
+    ix.settle_kept(kept);
+    r?;
     lib.saved(&ix);
     let e = ix.items.get(&id).ok_or("no such item")?;
     entry_item(&ix, e, &meta, &facts)
@@ -346,10 +376,25 @@ fn detach(ix: &mut Index, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How deep lists and maps nest in `v` (a plain value: 0).
+pub(crate) fn depth(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => 1 + a.iter().map(depth).max().unwrap_or(0),
+        Value::Object(o) => 1 + o.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// `holder`'s data on item `id` set to `data` (`null`: removed); on the feed as
 /// `data_changed` with the holder when it changed.
 fn put_data(ix: &mut Index, id: &str, holder: &str, data: &Value) -> Result<(), String> {
     let e = ix.items.get_mut(id).ok_or("no such item")?;
+    if !data.is_null() && !e.data.contains_key(holder) && e.data.len() >= index::MAX_DATA_HOLDERS {
+        return Err(format!(
+            "at most {} programs' data on one item",
+            index::MAX_DATA_HOLDERS
+        ));
+    }
     let changed = if data.is_null() {
         e.data.remove(holder).is_some()
     } else {
@@ -394,39 +439,36 @@ fn fonts(lib: &LibraryServer, v: &Value) -> Result<Value, String> {
 impl crate::Library {
     /// Attaches item `id` to item `to` as `role` (1–32 of `a-z`, `0-9`, `-`:
     /// `subtitle`): it then follows that item (sets, pins, backup, delete and restore).
-    /// `rev`: the item's revision as last seen (refused with `changed_elsewhere` when it
-    /// moved on). The item now.
-    pub fn attach(&self, id: &str, to: &str, role: &str, rev: Option<u64>) -> io::Result<Item> {
+    /// `seen`: the item's revision as last seen (refused with `changed_elsewhere` when it
+    /// moved on, unless it overwrites; [`Rev::default`]: the latest wins). The item now.
+    pub fn attach(&self, id: &str, to: &str, role: &str, seen: Rev) -> io::Result<Item> {
         self.item_change(
             kinds::ATTACH,
-            json!({"id": id, "to": to, "role": role, "rev": rev}),
+            json!({"id": id, "to": to, "role": role}),
+            seen,
         )
     }
 
-    /// Item `id` its own again. The item now.
-    pub fn detach(&self, id: &str, rev: Option<u64>) -> io::Result<Item> {
-        self.item_change(kinds::DETACH, json!({"id": id, "rev": rev}))
+    /// Item `id` its own again (`seen` as for [`attach`](Self::attach)). The item now.
+    pub fn detach(&self, id: &str, seen: Rev) -> io::Result<Item> {
+        self.item_change(kinds::DETACH, json!({ "id": id }), seen)
     }
 
-    /// `holder`'s data on item `id` (any JSON, at most 8 KB as text; `null` removes it).
-    /// The item now.
-    pub fn item_data(
-        &self,
-        id: &str,
-        holder: &str,
-        data: &Value,
-        rev: Option<u64>,
-    ) -> io::Result<Item> {
+    /// `holder`'s data on item `id` (any JSON, at most 8 KB as text; `null` removes it;
+    /// `seen` as for [`attach`](Self::attach)). The item now.
+    pub fn item_data(&self, id: &str, holder: &str, data: &Value, seen: Rev) -> io::Result<Item> {
         self.item_change(
             kinds::ITEM_DATA,
-            json!({"id": id, "holder": holder, "data": data, "rev": rev}),
+            json!({"id": id, "holder": holder, "data": data}),
+            seen,
         )
     }
 
     /// Says what item `id` is: `video`, `picture`, `sound`, `font`, `document`,
-    /// `subtitle`, `package` or `other` (not guessed from its file's ending). The item now.
-    pub fn set_kind(&self, id: &str, kind: &str, rev: Option<u64>) -> io::Result<Item> {
-        self.item_change(kinds::KIND, json!({"id": id, "kind": kind, "rev": rev}))
+    /// `subtitle`, `package` or `other` (not guessed from its file's ending; `seen` as for
+    /// [`attach`](Self::attach)). The item now.
+    pub fn set_kind(&self, id: &str, kind: &str, seen: Rev) -> io::Result<Item> {
+        self.item_change(kinds::KIND, json!({"id": id, "kind": kind}), seen)
     }
 
     /// The library's fonts, those whose family and style hold `family` and `style` (any
@@ -446,7 +488,11 @@ impl crate::Library {
             .collect())
     }
 
-    fn item_change(&self, kind: &str, v: Value) -> io::Result<Item> {
+    /// Request `kind` with `v`'s fields and `seen`'s (`"rev"`, `"overwrite"`): the item
+    /// now.
+    fn item_change(&self, kind: &str, mut v: Value, seen: Rev) -> io::Result<Item> {
+        v["rev"] = json!(seen.rev);
+        v["overwrite"] = json!(seen.overwrite);
         let v = self.ask_json(kind, v.to_string().as_bytes())?;
         Item::from_json(&v).ok_or_else(|| io::Error::other("the library's item isn't readable"))
     }
@@ -792,10 +838,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(it["data"]["show-app"]["page"], 3);
-        assert_eq!(
-            s.item(&pdf).unwrap().data["show-app"],
-            json!({"page": 3})
-        );
+        assert_eq!(s.item(&pdf).unwrap().data["show-app"], json!({"page": 3}));
         let (ch, _, _) = s.changes(since, Duration::ZERO);
         let d = ch
             .iter()
@@ -834,13 +877,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            op(
-                kinds::ITEM_DATA,
-                json!({"id": pdf, "holder": "show-app"})
-            )
-            .is_err()
-        );
+        assert!(op(kinds::ITEM_DATA, json!({"id": pdf, "holder": "show-app"})).is_err());
         assert!(
             ask(
                 &s,
@@ -983,6 +1020,71 @@ mod tests {
         .unwrap();
         assert_eq!(it["font"]["family"], "Probe Sans");
         assert_eq!(it["font"]["weight"], 900);
+        drop(s);
+    }
+
+    /// A main item put back from the trash brings back only the attachments that went in
+    /// with it: not one deleted on its own before (by another, or by the same a minute
+    /// earlier). Those come back on their own, attached again.
+    #[test]
+    fn only_attachments_deleted_with_their_item_come_back_with_it() {
+        let base = idn_common::testing::TempDir::new("lib-filekinds-restore");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["Welcome.mp4", "Welcome.srt", "Welcome.lrc", "Welcome.vtt"] {
+            std::fs::write(dir.join(f), format!("the bytes of {f}")).unwrap();
+        }
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let id = |p: &str| s.id_of(p).unwrap();
+        let (video, srt, lrc, vtt) = (
+            id("Welcome.mp4"),
+            id("Welcome.srt"),
+            id("Welcome.lrc"),
+            id("Welcome.vtt"),
+        );
+        for (x, role) in [
+            (&srt, "subtitle"),
+            (&lrc, "lyric-timing"),
+            (&vtt, "captions"),
+        ] {
+            ask(
+                &s,
+                "operator",
+                kinds::ATTACH,
+                json!({"id": x, "to": video, "role": role}),
+            )
+            .unwrap();
+        }
+        // One deleted on its own by another; one by the same, a minute before.
+        s.delete(&lrc, "Other", None).unwrap();
+        s.delete(&vtt, "Presenter", None).unwrap();
+        s.index.lock_ok().trash.get_mut(&vtt).unwrap().at -= 60;
+        // The video deleted: its subtitles go with it.
+        s.delete(&video, "Presenter", None).unwrap();
+        {
+            let ix = s.index.lock_ok();
+            for x in [&video, &srt, &lrc, &vtt] {
+                assert!(ix.trash.contains_key(x.as_str()), "{x}");
+            }
+        }
+        // Put back: the subtitles with it; the other two stay in the trash.
+        s.restore(&video).unwrap();
+        {
+            let ix = s.index.lock_ok();
+            assert_eq!(
+                ix.get(&srt).unwrap().attached_to.as_deref(),
+                Some(video.as_str())
+            );
+            assert!(ix.get(&lrc).is_none() && ix.get(&vtt).is_none());
+            assert!(ix.trash.contains_key(&lrc) && ix.trash.contains_key(&vtt));
+            assert!(!ix.trash.contains_key(&srt));
+        }
+        assert!(dir.join("Welcome.srt").is_file() && !dir.join("Welcome.lrc").exists());
+        assert_eq!(s.item(&video).unwrap().attachments.len(), 1);
+        // Each put back on its own: attached again.
+        s.restore(&lrc).unwrap();
+        s.restore(&vtt).unwrap();
+        assert_eq!(s.item(&video).unwrap().attachments.len(), 3);
         drop(s);
     }
 }

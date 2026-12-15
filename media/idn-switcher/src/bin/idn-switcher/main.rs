@@ -19,6 +19,31 @@ use std::time::Duration;
 /// How often a Node that wasn't running at the start is looked for.
 const NODE_RETRY: Duration = Duration::from_secs(5);
 
+/// How often a Node that answered and refused this program is asked again.
+const NODE_REFUSED_RETRY: Duration = Duration::from_secs(60);
+
+/// The wait before the Node is looked for again after `e`. One that answered and refused
+/// this program (blocked in its panel, another version), or that this account may not
+/// use, changes only by hand, and each try is a line in its log: asked again only every
+/// [`NODE_REFUSED_RETRY`].
+fn node_retry_after(e: &std::io::Error) -> Duration {
+    use std::io::ErrorKind::{PermissionDenied, Unsupported};
+    if matches!(e.kind(), Unsupported | PermissionDenied) {
+        NODE_REFUSED_RETRY
+    } else {
+        NODE_RETRY
+    }
+}
+
+/// What to say of the try that failed with `e`: a refusal, once until it changes (the
+/// Node not running was said at the start).
+fn node_refusal_to_say(e: &std::io::Error, said: &mut Option<String>) -> Option<String> {
+    let now = (node_retry_after(e) == NODE_REFUSED_RETRY).then(|| e.to_string());
+    let new = now.is_some() && now != *said;
+    *said = now;
+    new.then(|| said.clone()).flatten()
+}
+
 /// Looks for the machine's Node every [`NODE_RETRY`] on a thread of its own until it is
 /// reached, then hands it to the service ([`Service::attach_node`]): the site clock, the
 /// routable receiver and the desks' feeds from then on, as with a Node at the start.
@@ -26,11 +51,23 @@ fn look_for_node_later(svc: Arc<Service>) {
     let spawned = std::thread::Builder::new()
         .name("idn-switcher-node".into())
         .spawn(move || {
+            let (mut wait, mut said) = (NODE_RETRY, None);
             loop {
-                std::thread::sleep(NODE_RETRY);
-                if let Ok(n) = idn_open_protocol::node::Node::connect("idn-switcher") {
-                    svc.attach_node(Arc::new(n));
-                    return;
+                std::thread::sleep(wait);
+                match idn_open_protocol::node::Node::connect("idn-switcher") {
+                    Ok(n) => {
+                        svc.attach_node(Arc::new(n));
+                        return;
+                    }
+                    Err(e) => {
+                        wait = node_retry_after(&e);
+                        if let Some(t) = node_refusal_to_say(&e, &mut said) {
+                            eprintln!(
+                                "idn-switcher: the IDN Node refuses this program ({t}); asking again every {} s",
+                                wait.as_secs()
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -354,5 +391,31 @@ fn main() {
     idn_open_protocol::shutdown::install();
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    /// A Node not running is looked for often; one that refused this program is asked
+    /// again rarely, and its refusal said once until it changes.
+    #[test]
+    fn a_refusing_node_is_asked_rarely_and_said_once() {
+        let gone = Error::new(ErrorKind::NotFound, "no IDN Node");
+        let blocked = Error::new(ErrorKind::Unsupported, "IDN Node refused: blocked");
+        let version = Error::new(ErrorKind::Unsupported, "IDN Node refused: version");
+        assert_eq!(node_retry_after(&gone), NODE_RETRY);
+        assert_eq!(node_retry_after(&blocked), NODE_REFUSED_RETRY);
+        let mut said = None;
+        assert_eq!(node_refusal_to_say(&gone, &mut said), None);
+        let first = node_refusal_to_say(&blocked, &mut said);
+        assert_eq!(first.as_deref(), Some("IDN Node refused: blocked"));
+        assert_eq!(node_refusal_to_say(&blocked, &mut said), None);
+        assert!(node_refusal_to_say(&version, &mut said).is_some());
+        // Gone and refusing again: said again.
+        assert_eq!(node_refusal_to_say(&gone, &mut said), None);
+        assert!(node_refusal_to_say(&version, &mut said).is_some());
     }
 }

@@ -119,15 +119,16 @@ impl LinkClient {
 
     /// A command, claimed by its id first (idn-site-manager.md §SM.6.3): one sent again (a retry, a Site
     /// Manager restart) gets the first one's answer, waits for it while it runs, or is
-    /// said to have been cut short by a restart of the Node; never run twice.
-    pub(super) async fn command(&self, it: Item) -> (u8, Vec<u8>) {
+    /// said to have been cut short by a restart of the Node; never run twice. `slot`: the
+    /// slot whose site's link it came on.
+    pub(super) async fn command(&self, it: Item, slot: &str) -> (u8, Vec<u8>) {
         // Remote support (mouse and keys, the screen, chat) isn't claimed on disk: a
         // session's many inputs pushed the plant's commands out of the claims kept, and a
         // held plant command sent again would then run twice.
         // Sent again, an input is at worst repeated.
         // (A direct link's offer alike: a path asked again is a new one.)
         if it.kind.starts_with("remote.") || it.kind == crate::punch::DIRECT_OFFER {
-            return self.run_command(it).await.unwrap_or_else(|a| a);
+            return self.run_command(it, slot).await.unwrap_or_else(|a| a);
         }
         let id = it.id;
         // Running here now: wait for that run's answer. Not running: marked so in the same
@@ -169,7 +170,7 @@ impl LinkClient {
             ),
             Ok(crate::store::Claim::New) => {
                 let kind = it.kind.clone();
-                let a = match self.run_command(it).await {
+                let a = match self.run_command(it, slot).await {
                     Ok(a) => a,
                     // Never handed to the program (its queue full): nothing ran, so the
                     // claim goes and the same command sent again runs (
@@ -193,11 +194,10 @@ impl LinkClient {
                 // Not kept: a resend of this command finds it claimed but unanswered (cut
                 // short), and isn't run again.
                 let (me, kept) = (self.clone(), a.clone());
-                let kept = tokio::task::spawn_blocking(move || {
-                    me.0.outbox.answered(&id, kept.0, &kept.1)
-                })
-                .await
-                .unwrap_or_else(|e| Err(err(e)));
+                let kept =
+                    tokio::task::spawn_blocking(move || me.0.outbox.answered(&id, kept.0, &kept.1))
+                        .await
+                        .unwrap_or_else(|e| Err(err(e)));
                 if let Err(e) = kept {
                     idn_open_protocol::log::log(&format!(
                         "link: command {} ({}): its answer wasn't kept: {e}",
@@ -215,13 +215,14 @@ impl LinkClient {
 
     /// A command run by the program: its answer, or `Err` with the answer when it was
     /// never handed over (nothing ran).
-    async fn run_command(&self, it: Item) -> Result<(u8, Vec<u8>), (u8, Vec<u8>)> {
+    async fn run_command(&self, it: Item, slot: &str) -> Result<(u8, Vec<u8>), (u8, Vec<u8>)> {
         let c_kind_is_screen_start = it.kind == "remote.screen.start";
         let (tx, rx) = oneshot::channel();
         let c = Command {
             kind: it.kind,
             payload: it.payload,
             id: idn_common::hex::hex(&it.id),
+            slot: slot.to_owned(),
             reply: tx,
         };
         if self.0.commands.try_send(c).is_err() {
@@ -245,4 +246,3 @@ impl LinkClient {
         })
     }
 }
-

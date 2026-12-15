@@ -186,15 +186,25 @@ impl NodeCore {
             let cert = std::fs::read(&cert_p)?;
             let id = idn_open_protocol::trust::pki::Anchor::new(ca.clone())
                 .map(|a| a.ca_id().to_owned())?;
-            let slot = match self
-                .slots()
-                .into_iter()
-                .find(|s| self.record(s).id == id)
-            {
-                Some(slot) => slot,
+            // The slot's files and record are written by a join, a settings push and the
+            // site loop under the same hold; and this runs from the Node's loop and from
+            // the hosting program at once (two found no slot, and each made one). Let go
+            // before the site is made the active one below (that takes it too).
+            let _one_at_a_time = self.changing.lock_ok();
+            let existing = self.slots().into_iter().find(|s| self.record(s).id == id);
+            let slot = match &existing {
+                Some(slot) => slot.clone(),
                 None => self.new_slot()?,
             };
-            idn_open_protocol::trust::install_issued(&self.slot_dir(&slot), &ca, &cert)?;
+            if let Err(e) =
+                idn_open_protocol::trust::install_issued(&self.slot_dir(&slot), &ca, &cert)
+            {
+                // (A new slot left without its site's id was made again at each try.)
+                if existing.is_none() {
+                    self.drop_slot(&slot);
+                }
+                return Err(e);
+            }
             let mut rec = self.record(&slot);
             rec.id = id;
             if rec.name.is_empty() {
@@ -203,8 +213,14 @@ impl NodeCore {
             self.save_record(&slot, &rec);
             Ok(slot)
         })();
-        // (The CA stays: the site is found by it at the next start.)
-        let _ = std::fs::remove_file(&cert_p);
+        // Taken in: the certificate is done with (the CA stays: the site is found by it
+        // at the next start). Not taken in: kept, and tried again at the loop's next
+        // pass, the failure said once (the Site Manager issues it only as it starts).
+        static FAILED: Mutex<String> = Mutex::new(String::new());
+        if r.is_ok() {
+            let _ = std::fs::remove_file(&cert_p);
+            FAILED.lock_ok().clear();
+        }
         let taken = "site: this machine's certificate from the Site Manager it runs beside";
         match r {
             Ok(slot) if self.settings().site.as_deref() == Some(slot.as_str()) => {
@@ -222,9 +238,16 @@ impl NodeCore {
                 Ok(()) => self.log(&format!("{taken}; its site is the active one")),
                 Err(e) => self.log(&format!("{taken}; making it the active site: {e}")),
             },
-            Err(e) => self.log(&format!(
-                "site: the certificate from the Site Manager this machine runs beside couldn't be taken in: {e}"
-            )),
+            Err(e) => {
+                let said = e.to_string();
+                let mut last = FAILED.lock_ok();
+                if *last != said {
+                    self.log(&format!(
+                        "site: the certificate from the Site Manager this machine runs beside couldn't be taken in: {said}"
+                    ));
+                    *last = said;
+                }
+            }
         }
     }
 

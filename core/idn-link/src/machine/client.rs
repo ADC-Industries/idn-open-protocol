@@ -136,10 +136,18 @@ pub struct Command {
     pub payload: Vec<u8>,
     /// The item's id (hex), unique per command.
     pub id: String,
+    /// The slot (`site-N`) whose site's link it came on.
+    slot: String,
     reply: oneshot::Sender<(u8, Vec<u8>)>,
 }
 
 impl Command {
+    /// The slot (`site-N`) whose site's link the command came on: one that came before
+    /// the active site changed is the site's switched away from, not the new one's.
+    pub fn slot(&self) -> &str {
+        &self.slot
+    }
+
     /// `ok`: the answer's payload; otherwise the payload says why it failed.
     pub fn answer(self, ok: bool, payload: Vec<u8>) {
         let _ = self

@@ -18,6 +18,8 @@ impl SiteManager {
     /// The library isn't kept open by this: it ends with the program's last handle, and
     /// is no longer served then.
     pub fn serve_library(&self, library: &Arc<LibraryServer>) -> io::Result<()> {
+        // (Its folder copied with the site's backup to the cloud, §SM.8.2.)
+        crate::cloud::library_served(self.data_dir(), library);
         let library = Arc::downgrade(library);
         let rt = self.0.rt.clone();
         self.serve_streams(SERVICE, Class::Normal, move |inc| {

@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 idn-common = { path = "../idn-common" }
+idn-library = { path = "../idn-library" }
 idn-open-protocol = { path = "../idn-open-protocol" }
 # (rclone's remote-control API over HTTP on this machine.)
 idn-web = { path = "../idn-web", features = ["http-client"] }

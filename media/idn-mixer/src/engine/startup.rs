@@ -227,6 +227,7 @@ pub(super) fn shared(
         events,
         watcher: Mutex::default(),
         listed: Mutex::new(None),
+        unlisted_heard: Mutex::default(),
         slow_blocks: AtomicU64::new(0),
         cards_status: Mutex::new(None),
         origin: Mutex::new(Vec::new()),

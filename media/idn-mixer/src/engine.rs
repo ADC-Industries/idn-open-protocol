@@ -266,7 +266,12 @@ struct Shared {
     events: Arc<idn_web::problems::Events>,
     watcher: Mutex<problems::Watcher>,
     /// The sources on the network as last listed (with a Node): a lost source's cause.
+    /// Set only once the watcher has browsed for `LISTING_SETTLE`.
     listed: Mutex<Option<std::collections::BTreeSet<String>>>,
+    /// Routed transmitters heard but not listed, and since when: their channels are
+    /// held back from the desk meanwhile (a switcher's output is heard before it is
+    /// listed), for `UNLISTED_HOLD` at most.
+    unlisted_heard: Mutex<BTreeMap<String, Instant>>,
     /// Blocks whose processing took longer than their time (the DSP over its budget).
     slow_blocks: AtomicU64,
     /// The sound cards' state, while the desk has one (§M.6).

@@ -468,6 +468,43 @@ fn a_sites_service_switches_are_each_kept() {
     assert!(core.settings().audio.mic);
 }
 
+/// Settings sent over the link of a site switched away from (the message still on its
+/// way, or queued) are not applied, nor kept as the active site's pushed values; the
+/// active site's are.
+#[test]
+fn a_link_node_set_from_a_site_switched_away_from_is_not_applied() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-link-set-switched");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.name = "Before".into();
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let (old, new) = (core.new_slot().unwrap(), core.new_slot().unwrap());
+    core.settings.lock_ok().site = Some(new.clone());
+    let set = Element::new("idn_node_set")
+        .with_attr("id", "7")
+        .with_attr("name", "Old site");
+    let r = core.apply_link_node_set(&set, &old);
+    assert_eq!(r.attr("ok"), Some("false"), "{}", r.to_xml());
+    assert_eq!(core.settings().name, "Before");
+    assert!(core.record(&new).pushed.get("name").is_none());
+    let cfg = Element::new("idn_node_set").with_attr(super::sites::SITE_SETTINGS, "{}");
+    let r = core.apply_link_node_set(&cfg, &old);
+    assert_eq!(r.attr("ok"), Some("false"), "{}", r.to_xml());
+    // The active site's own.
+    let set = Element::new("idn_node_set")
+        .with_attr("id", "8")
+        .with_attr("name", "New site");
+    let r = core.apply_link_node_set(&set, &new);
+    assert_eq!(r.attr("ok"), Some("true"), "{}", r.to_xml());
+    assert_eq!(core.settings().name, "New site");
+    assert_eq!(
+        core.record(&new).pushed.get("name").map(String::as_str),
+        Some("New site")
+    );
+}
+
 #[test]
 fn slot_names_and_sites_settings() {
     assert!(sites::valid_slot("site-1") && sites::valid_slot("site-999"));

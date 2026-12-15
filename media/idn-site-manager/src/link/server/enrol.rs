@@ -498,7 +498,18 @@ impl SiteManager {
             }
         };
         if let Some((l, _, _)) = self.0.online.lock_ok().remove(fp) {
-            l.close("left the site");
+            // (Closed a moment later: when it was the machine's own leave, asked on this
+            // link, its answer goes out first, and the machine knows it was told.)
+            let later = l.clone();
+            let spawned = std::thread::Builder::new()
+                .name("idn-sm-left".into())
+                .spawn(move || {
+                    std::thread::sleep(LEFT_CLOSE_AFTER);
+                    later.close("left the site");
+                });
+            if spawned.is_err() {
+                l.close("left the site");
+            }
         }
         if let Some(m) = marked {
             self.publish_status(fp);
@@ -876,3 +887,5 @@ fn check_tags(tags: &BTreeMap<String, String>) -> io::Result<()> {
 /// The most bytes a join item may take on the wire (header included), read before the
 /// machine has proved anything.
 const MAX_JOIN_ITEM: u64 = 64 << 10;
+/// How long after a machine left the site its link is closed (its answer sent first).
+const LEFT_CLOSE_AFTER: std::time::Duration = std::time::Duration::from_millis(500);

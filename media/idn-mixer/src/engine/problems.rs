@@ -232,8 +232,10 @@ impl Watcher {
             match (down, self.lost.contains_key(tx)) {
                 (true, false) => {
                     // (Only a source by name is listed; one routed by address isn't.)
-                    let unlisted =
-                        tx.contains('(') && l.listed.as_ref().is_some_and(|n| !n.contains(tx));
+                    let unlisted = tx.contains('(')
+                        && l.listed
+                            .as_ref()
+                            .is_some_and(|n| !n.iter().any(|x| x.eq_ignore_ascii_case(tx)));
                     let reason = if unlisted {
                         "not found on the network".to_owned()
                     } else {

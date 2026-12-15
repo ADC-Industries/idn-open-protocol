@@ -17,5 +17,7 @@ idn-web = { path = "../idn-web" }
 serde = "1"
 serde_json = "1"
 sha2 = "0.11"
+# (The index's records: each checked by its CRC-32.)
+crc32fast = "1"
 # (A font's family, style and weight read from its file.)
 ttf-parser = "0.25"

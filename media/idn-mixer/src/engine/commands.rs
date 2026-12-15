@@ -563,9 +563,7 @@ impl Console {
             if let Some(v) = patch.get("clock") {
                 let c = v.as_str().unwrap_or("");
                 if !crate::desk::CLOCKS.contains(&c) {
-                    return Err(
-                        "clock: \"auto\", \"card\", \"site\", \"own\" or \"device\"".into(),
-                    );
+                    return Err("clock: \"auto\", \"card\", \"site\", \"own\" or \"device\"".into());
                 }
                 s.clock = c.to_owned();
             }
@@ -654,8 +652,13 @@ fn output_source_ok(source: &str, channels: usize, inputs: usize) -> Result<(), 
 impl Console {
     /// [`output_source_ok`] for this desk's channels and inputs.
     fn output_source_ok(&self, source: &str) -> Result<(), String> {
-        let channels = self.shared.desk.lock_ok().settings().channels.len();
-        output_source_ok(source, channels, self.shared.cfg.inputs)
+        // (The desk's own input count: the configured one is clamped when the desk is
+        // made.)
+        let (channels, inputs) = {
+            let d = self.shared.desk.lock_ok();
+            (d.settings().channels.len(), d.io().0)
+        };
+        output_source_ok(source, channels, inputs)
     }
 }
 

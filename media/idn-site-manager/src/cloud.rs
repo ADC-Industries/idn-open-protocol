@@ -1,37 +1,150 @@
 //! Backup to the cloud (idn-site-manager.md §SM.8.2): set up once here for the whole site,
 //! each machine doing its part through rclone (`idn_cloud`): this Site Manager copies its
-//! scheduled site backups' folder (§N.42); each machine that holds the media library or
-//! recordings is sent the plan ([`idn_cloud::LINK_CLOUD`]) and copies those. Copies are
-//! readable without IDN (files under their names; site backups as the `.idnsite` files
-//! they are).
+//! scheduled site backups' folder (§N.42), the library its hosting program serves here
+//! ([`library_served`]) and Voice's recordings; each machine that holds files in its media
+//! library, recordings, or a library that syncs a set is sent the plan
+//! ([`idn_cloud::LINK_CLOUD`]) and copies those ([`machine_item`]: what it holds is in its
+//! answer; until that is known it is only asked, and one holding nothing is told none).
+//! Copies are readable without IDN (files under their names; site backups as the
+//! `.idnsite` files they are; a library with its index as JSON).
+//!
+//! Each machine copies into folders of its own (`JOB/MACHINE`, [`idn_cloud::backup`]): the
+//! name of each is given here once ([`folder_for`]: the machine's name and the start of its
+//! fingerprint) and kept with the settings, so a renamed machine goes on in its folder.
+//!
+//! Machines are told the plan when it changes and every [`ASK_EVERY`], which also asks how
+//! their copies do; a "now" goes to each online machine with the plan, and to a machine
+//! that comes online within [`NOW_LATE`] after; machines are asked again [`ASK_AFTER_NOW`]
+//! after a "now", then every [`ASK_WHILE_RUNNING`] while one says a copy runs, and every
+//! [`ASK_IN_HOURS`] in the plan's hours (a copy may start there without a "now"), and once
+//! [`ASK_AFTER_HOURS`] after they end (the copies stopped there). The asking has a thread of
+//! its own: a slow machine holds up nothing else.
 //!
 //! Kept in [`CLOUD_FILE`]: where (its sign-in sealed with this machine's key,
 //! [`idn_cloud::Sealed`], the key in [`idn_cloud::sealed::KEY_FILE`], which site backups
-//! leave out: a restore to another machine signs in again), when, how fast, and what.
+//! leave out: a restore to another machine signs in again), when, how fast, what, and the
+//! machines' folders.
+//!
+//! The library's sync of chosen sets goes through the same remote, in `<folder>/sync`
+//! ([`SyncPlace`], kept to the plan by a [`SyncKeeper`]): for the library served here and,
+//! on each machine, the Node's own; each with an rclone of its own, started only while the
+//! library syncs a set.
 
 use super::*;
+use idn_cloud::backup::Stopping;
 use idn_cloud::{Backup, Job, Plan, Remote, Sealed};
+use idn_library::server::LibraryServer;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Weak;
 
 /// The settings' file in the Site Manager's folder.
 pub(super) const CLOUD_FILE: &str = "cloud-backup.json";
 /// rclone's working folder (its config and cache), left out of site backups.
 pub(super) const CLOUD_WORK: &str = "cloud";
-/// A machine is told the plan again, and asked how its copy is doing, this often.
+pub use idn_cloud::sync_place::{SYNC_FOLDER, SYNC_WORK, SyncKeeper, SyncPlace};
+/// A machine is told the plan again, and asked how its copy is doing, this often (s).
 const ASK_EVERY: u64 = 300;
+/// Machines are asked how their copies do this long after a "now" (s)…
+const ASK_AFTER_NOW: u64 = 15;
+/// …then this often while one says a copy runs (s).
+const ASK_WHILE_RUNNING: u64 = 30;
+/// …and this often in the plan's hours, where a copy starts by itself (s)…
+const ASK_IN_HOURS: u64 = 60;
+/// …and once this long after they end, where the copies stop (s).
+const ASK_AFTER_HOURS: u64 = 15;
+/// A machine that comes online this long after a "now" is sent it too (s).
+const NOW_LATE: u64 = 300;
+/// The copy here is made to follow the settings this often (s).
+const TICK_EVERY: u64 = 60;
 /// How long a machine is waited for.
 const MACHINE_WAIT: Duration = Duration::from_secs(10);
-/// A Google sign-in not finished in this long is let go of.
+/// A Google sign-in not finished in this long is let go of (rclone's sign-in stopped).
 const SIGN_IN_LIFE: Duration = Duration::from_secs(15 * 60);
+/// How long the Site Manager's stop waits for the copy here to end (a call to rclone
+/// under way may take longer: the copy then ends by itself).
+const STOP_WAIT: Duration = Duration::from_secs(5);
+/// Voice's recordings, in the Site Manager's folder (`voice/rec`, §SM.12).
+const VOICE_RECORDINGS: [&str; 2] = ["voice", "rec"];
 
-/// What runs: the site backups' copy, a sign-in under way, what each machine said.
+/// The settings' changes one at a time (an API call, the machines' folders given).
+static EDIT: Mutex<()> = Mutex::new(());
+/// The copy here changed one at a time ([`State::cloud_tick`]).
+static TICK: Mutex<()> = Mutex::new(());
+
+/// The libraries served by the programs hosting a Site Manager
+/// (`SiteManager::serve_library`), by the Site Manager's folder.
+static SERVED: Mutex<Vec<(PathBuf, Weak<LibraryServer>)>> = Mutex::new(Vec::new());
+
+/// The program hosting the Site Manager whose folder is `dir` serves `library` here: its
+/// folder is copied with the site's backup when `library` is on. Not kept alive by this.
+pub(crate) fn library_served(dir: &Path, library: &Arc<LibraryServer>) {
+    let mut v = SERVED.lock_ok();
+    v.retain(|(d, l)| d != dir && l.strong_count() > 0);
+    v.push((dir.to_owned(), Arc::downgrade(library)));
+}
+
+/// The library served here (`dir` the Site Manager's), while it is open.
+fn served_library(dir: &Path) -> Option<Arc<LibraryServer>> {
+    SERVED
+        .lock_ok()
+        .iter()
+        .find(|(d, _)| d == dir)
+        .and_then(|(_, l)| l.upgrade())
+}
+
+/// What runs: the copy here, a sign-in under way, what each machine said.
 #[derive(Default)]
 pub(super) struct Running {
     backup: Option<(String, Backup)>,
+    /// The last copy told to stop with none started after it, still ending: the next
+    /// start waits for it (one rclone at a time in its folder).
+    ending: Option<Stopping>,
+    /// The Site Manager stopped ([`State::cloud_stop`]): nothing is started again.
+    stopped: bool,
     sign_in: Option<(std::time::Instant, idn_cloud::drive::SignIn)>,
-    /// Machine → (the plan it was sent, when, its answer).
-    machines: BTreeMap<String, (String, u64, Value)>,
+    machines: BTreeMap<String, Machine>,
+    /// The last "now" (Unix seconds; 0 none).
+    now_at: u64,
+    /// When the machines are asked again out of turn (Unix seconds; 0 not).
+    ask_at: u64,
+    /// When the copy here last followed the settings (Unix seconds).
+    ticked: u64,
+    /// The machines are being asked (on a thread of its own).
+    asking: bool,
+    /// The plan's hours held at the last look ([`Running::hours_now`]).
+    in_hours: bool,
+    /// The served library's sync place, kept to the plan.
+    sync: Option<Arc<SyncKeeper>>,
+}
+
+/// What a machine was sent and said.
+#[derive(Default)]
+struct Machine {
+    /// The item it was last sent (without `now`), when, and its answer.
+    sent: String,
+    at: u64,
+    answer: Value,
+    /// The "now" it was last sent ([`Running::now_at`]).
+    now: u64,
+    /// What it holds that the plan copies or syncs, as it last said (`null`: not known).
+    has: Value,
+}
+
+impl Running {
+    /// The plan's hours as seen at `now` (`in_hours`): when they have just ended, the
+    /// machines are asked [`ASK_AFTER_HOURS`] later (a copy stopped there, its `warning`),
+    /// not only at the next round.
+    fn hours_now(&mut self, in_hours: bool, now: u64) {
+        if self.in_hours && !in_hours {
+            let at = now + ASK_AFTER_HOURS;
+            // (One still to come sooner is kept.)
+            if self.ask_at <= now || self.ask_at > at {
+                self.ask_at = at;
+            }
+        }
+        self.in_hours = in_hours;
+    }
 }
 
 /// The settings as kept.
@@ -40,7 +153,7 @@ struct Settings {
     on: bool,
     /// The remote's sign-in sealed ([`Sealed`]); "" none yet.
     sealed: String,
-    /// The plan's other parts ([`Plan::to_json`] but `remote`).
+    /// The plan's other parts ([`Plan::to_json`] but `remote` and `machine`).
     folder: String,
     from_hour: u8,
     to_hour: u8,
@@ -49,6 +162,9 @@ struct Settings {
     site: bool,
     library: bool,
     recordings: bool,
+    /// Each machine's folder (fingerprint → name), this Site Manager's under the site's
+    /// fingerprint ([`folder_for`]).
+    machines: BTreeMap<String, String>,
 }
 
 impl Settings {
@@ -56,7 +172,7 @@ impl Settings {
         json!({"on": self.on, "sealed": self.sealed, "folder": self.folder,
             "from_hour": self.from_hour, "to_hour": self.to_hour, "limit": self.limit,
             "keep_days": self.keep_days, "site": self.site, "library": self.library,
-            "recordings": self.recordings})
+            "recordings": self.recordings, "machines": self.machines})
     }
 
     fn from_json(v: &Value) -> Settings {
@@ -71,6 +187,15 @@ impl Settings {
             site: v["site"].as_bool().unwrap_or(true),
             library: v["library"].as_bool().unwrap_or(true),
             recordings: v["recordings"].as_bool().unwrap_or(true),
+            machines: v["machines"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, f)| Some((k.clone(), f.as_str()?.to_owned())))
+                        .filter(|(_, f)| idn_cloud::backup::folder_name_ok(f))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -95,6 +220,61 @@ fn store(dir: &Path, s: &Settings) -> io::Result<()> {
     Ok(())
 }
 
+/// The folder of machine `fp` (named `name`): the one it was given, else one made
+/// ([`idn_cloud::backup::machine_folder`]) and kept in `s`, with more of the fingerprint
+/// where it would meet another machine's (letter case aside). `true` with it when made.
+fn folder_for(s: &mut Settings, fp: &str, name: &str) -> (String, bool) {
+    if let Some(f) = s.machines.get(fp) {
+        return (f.clone(), false);
+    }
+    let mut digits = 6;
+    let f = loop {
+        let f = idn_cloud::backup::machine_folder(name, fp, digits);
+        let taken = s.machines.values().any(|g| g.eq_ignore_ascii_case(&f));
+        if !taken || digits >= fp.len() {
+            break f;
+        }
+        digits += 2;
+    };
+    s.machines.insert(fp.to_owned(), f.clone());
+    (f, true)
+}
+
+/// Whether a machine's answer says one of its copies runs.
+fn copy_running(answer: &Value) -> bool {
+    answer["backup"]["jobs"]
+        .as_array()
+        .is_some_and(|j| j.iter().any(|j| j["running"] == true))
+}
+
+/// Whether a machine holding `has` (as its answer says) needs the plan: it holds
+/// something the settings copy, or a library that syncs through the remote. `None` while
+/// not known (no answer saying it yet).
+fn needs_plan(has: &Value, s: &Settings) -> Option<bool> {
+    has.is_object().then(|| {
+        (s.library && has["library"] == true)
+            || (s.recordings && has["recordings"] == true)
+            || has["sync"] == true
+    })
+}
+
+/// What a machine holding `has` is sent (without `now`): the plan with its folder when it
+/// needs it ([`needs_plan`]); `null` when there is none or it holds nothing (a plan it was
+/// given is dropped, its sign-in with it); only asked how it does (`status`: a plan it
+/// holds is kept) while what it holds isn't known.
+fn machine_item(plan: Option<&Plan>, folder: &str, s: &Settings, has: &Value) -> String {
+    let plan = match (plan, needs_plan(has, s)) {
+        (Some(_), None) => return json!({ "status": true }).to_string(),
+        (Some(p), Some(true)) => {
+            let mut p = p.clone();
+            p.machine = folder.to_owned();
+            Some(p.to_json())
+        }
+        _ => None,
+    };
+    json!({"plan": plan, "library": s.library, "recordings": s.recordings}).to_string()
+}
+
 impl State {
     fn sealed(&self) -> Result<Sealed, String> {
         Sealed::new(&self.dir).map_err(|e| format!("this machine's key: {e}"))
@@ -110,7 +290,16 @@ impl State {
         Remote::from_json(&v).map(Some)
     }
 
-    /// The whole plan (no jobs), when on with a remote.
+    /// This Site Manager's own folder: kept under the site's fingerprint, else made from
+    /// this machine's name.
+    fn own_folder(&self, s: &Settings) -> String {
+        let fp = self.authority.ca_fingerprint();
+        s.machines.get(&fp).cloned().unwrap_or_else(|| {
+            idn_cloud::backup::machine_folder(&idn_open_protocol::discovery::hostname(), &fp, 6)
+        })
+    }
+
+    /// The whole plan (no jobs; this Site Manager's folder), when on with a remote.
     fn plan_of(&self, s: &Settings) -> Option<Plan> {
         if !s.on {
             return None;
@@ -119,6 +308,7 @@ impl State {
         Some(Plan {
             remote,
             folder: s.folder.clone(),
+            machine: self.own_folder(s),
             jobs: Vec::new(),
             from_hour: s.from_hour,
             to_hour: s.to_hour,
@@ -131,7 +321,39 @@ impl State {
     /// site?, library?, recordings?}` (admins): the fields given. `remote`: `{"kind":
     /// "folder"|"s3"|"rclone", …}` with its sign-in (Google Drive: [`State::cloud_drive_finish`]).
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
-        let mut s = load(&self.dir);
+        let s = {
+            let _one = EDIT.lock_ok();
+            let mut s = load(&self.dir);
+            self.cloud_change(&mut s, v)?;
+            store(&self.dir, &s).map_err(|e| e.to_string())?;
+            s
+        };
+        self.log(&format!(
+            "cloud backup: {} ({}–{} h{})",
+            if s.on { "on" } else { "off" },
+            s.from_hour,
+            s.to_hour,
+            if s.limit.is_empty() {
+                String::new()
+            } else {
+                format!(", at most {}/s", s.limit)
+            }
+        ));
+        // Followed at once: the copy here (what waits tried again), and every machine
+        // told again at the next look (within seconds).
+        self.cloud_tick();
+        let mut c = self.cloud.lock_ok();
+        if let Some((_, b)) = &c.backup {
+            b.wake();
+        }
+        for m in c.machines.values_mut() {
+            m.sent.clear();
+        }
+        Ok(())
+    }
+
+    /// The fields of `v` changed in `s`, checked.
+    fn cloud_change(&self, s: &mut Settings, v: &Value) -> Result<(), String> {
         if !v["remote"].is_null() {
             let r = Remote::from_json(&v["remote"])?;
             if let Remote::Folder { path } = &r
@@ -183,53 +405,30 @@ impl State {
         // (Checked as a machine will take it.)
         if s.on {
             let mut whole = self
-                .plan_of(&s)
+                .plan_of(s)
                 .ok_or("the sign-in can't be opened here: set the remote again")?
                 .to_json();
             whole["limit"] = json!(s.limit);
             Plan::from_json(&whole)?;
         }
-        store(&self.dir, &s).map_err(|e| e.to_string())?;
-        self.log(&format!(
-            "cloud backup: {} ({}–{} h{})",
-            if s.on { "on" } else { "off" },
-            s.from_hour,
-            s.to_hour,
-            if s.limit.is_empty() {
-                String::new()
-            } else {
-                format!(", at most {}/s", s.limit)
-            }
-        ));
-        // Followed at once: the copy here, and every machine told again.
-        self.cloud.lock_ok().machines.clear();
-        self.cloud_tick();
         Ok(())
     }
 
-    /// Copies now, outside the hours too: here, and on every machine.
+    /// Copies now, outside the hours too: here, and on every machine (each sent the plan
+    /// with it, within seconds; a machine coming online within [`NOW_LATE`] too).
     pub(super) fn cloud_backup_now(&self) -> Result<(), String> {
         let s = load(&self.dir);
         if !s.on {
             return Err("cloud backup is off".into());
         }
         self.cloud_tick();
-        if let Some((_, b)) = &self.cloud.lock_ok().backup {
+        let now = idn_common::epoch::secs();
+        let mut c = self.cloud.lock_ok();
+        if let Some((_, b)) = &c.backup {
             b.run_now();
         }
-        let link = self.link_side.lock_ok().clone();
-        if let Some(link) = link {
-            for d in self.authority.devices() {
-                if !d.revoked && link.online(&d.fingerprint) {
-                    let _ = link.request(
-                        &d.fingerprint,
-                        idn_cloud::LINK_CLOUD,
-                        br#"{"now": true}"#.to_vec(),
-                        MACHINE_WAIT,
-                    );
-                }
-            }
-        }
+        c.now_at = now;
+        c.ask_at = now + ASK_AFTER_NOW;
         Ok(())
     }
 
@@ -274,68 +473,334 @@ impl State {
         self.cloud_backup(&json!({ "remote": r.to_json() }))
     }
 
-    /// Once a minute: the copy here as the settings say, and each online machine told the
-    /// plan (again every few minutes, which also asks how its copy is doing).
-    pub(super) fn cloud_tick(&self) {
-        let s = load(&self.dir);
-        let plan = self.plan_of(&s);
-        // Here: the site backups' folder.
-        let here = plan.clone().filter(|_| s.site).map(|mut p| {
-            p.jobs.push(Job {
+    /// The folder the `site` job copies: the scheduled site backups' (§SM.8.1), once
+    /// there is one; else why there is nothing to copy for the site (said in the status,
+    /// not a copy that fails every night).
+    fn site_source(&self) -> Result<PathBuf, &'static str> {
+        if crate::backups::on_postgres(&self.dir) {
+            return Err(
+                "nothing to copy: the site's state is in Postgres, backed up with the database",
+            );
+        }
+        let dir = self.backups_folder();
+        if dir.is_dir() {
+            Ok(dir)
+        } else {
+            Err("nothing to copy: no site backups made yet (turn scheduled backups on)")
+        }
+    }
+
+    /// The jobs here: the site backups' folder, the library served here, Voice's
+    /// recordings, each as the settings say and only when there.
+    fn jobs_here(&self, s: &Settings) -> Vec<Job> {
+        let mut jobs = Vec::new();
+        if s.site
+            && let Ok(dir) = self.site_source()
+        {
+            jobs.push(Job {
                 name: "site".into(),
-                source: self.backups_folder(),
-                exclude: Vec::new(),
+                source: dir,
+                // (A backup being written: copied once it is whole.)
+                exclude: vec!["*.part".into()],
             });
+        }
+        if s.library
+            && let Some(dir) = served_library(&self.dir).map(|l| l.dir().to_owned())
+        {
+            jobs.push(Job {
+                name: idn_cloud::backup::LIBRARY_JOB.into(),
+                source: dir,
+                exclude: idn_cloud::LIBRARY_EXCLUDE
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            });
+        }
+        let rec: PathBuf = VOICE_RECORDINGS
+            .iter()
+            .fold(self.dir.clone(), |d, p| d.join(p));
+        if s.recordings && rec.is_dir() {
+            jobs.push(Job {
+                name: "recordings-voice".into(),
+                source: rec,
+                exclude: vec!["*.part".into(), "*.tmp".into()],
+            });
+        }
+        jobs
+    }
+
+    /// The copy here made to follow the settings (started, changed or stopped); cheap
+    /// when nothing changed.
+    fn cloud_tick(&self) {
+        let _one = TICK.lock_ok();
+        if self.cloud.lock_ok().stopped {
+            return;
+        }
+        let s = {
+            let _one = EDIT.lock_ok();
+            let mut s = load(&self.dir);
+            // (This Site Manager's folder kept, as each machine's is.)
+            if s.on {
+                let fp = self.authority.ca_fingerprint();
+                let (_, made) = folder_for(&mut s, &fp, &idn_open_protocol::discovery::hostname());
+                if made && let Err(e) = store(&self.dir, &s) {
+                    idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+                }
+            }
+            s
+        };
+        // The served library's sync through the remote (an rclone of its own, started on
+        // a thread of its own: this runs on the panel's tick).
+        let keeper = self
+            .cloud
+            .lock_ok()
+            .sync
+            .get_or_insert_with(|| Arc::new(SyncKeeper::new(self.dir.join(SYNC_WORK))))
+            .clone();
+        keeper.follow_soon(
+            self.plan_of(&s).as_ref(),
+            served_library(&self.dir).as_ref(),
+        );
+        let here = self.plan_of(&s).map(|mut p| {
+            p.jobs = self.jobs_here(&s);
             p
         });
+        let here = here.filter(|p| !p.jobs.is_empty());
         let key = here
             .as_ref()
             .map(|p| format!("{:?}", (p.to_json(), &p.jobs)))
             .unwrap_or_default();
-        {
-            let mut c = self.cloud.lock_ok();
-            if c.backup.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str()) {
-                c.backup = here.map(|p| (key.clone(), Backup::start(self.dir.join(CLOUD_WORK), p)));
-            }
+        let mut c = self.cloud.lock_ok();
+        if c.backup.as_ref().map(|(k, _)| k.as_str()) == Some(key.as_str()) {
+            return;
         }
-        // The machines.
+        // (The old one told to stop, not waited for on this thread, the panel's tick: the
+        // new one's own thread waits for its end, so one rclone at a time works in its
+        // folder.)
+        let before = match c.backup.take() {
+            Some((_, b)) => Some(b.stop_soon()),
+            None => c.ending.take(),
+        };
+        match here {
+            Some(p) => {
+                let b = Backup::start_after(
+                    before,
+                    self.dir.join(CLOUD_WORK),
+                    p,
+                    Arc::new(|j: &Job| {
+                        if j.name == idn_cloud::backup::LIBRARY_JOB {
+                            idn_cloud::backup::put_readable_index(
+                                &j.source,
+                                idn_library::index::readable_index(&j.source),
+                            );
+                        }
+                    }),
+                );
+                c.backup = Some((key, b));
+            }
+            None => c.ending = before,
+        }
+    }
+
+    /// The Site Manager stopping: the copy here told to stop (waited for [`STOP_WAIT`] at
+    /// most), the served library's sync place taken back and its rclone stopped, a Google
+    /// sign-in under way let go of. Nothing is started again.
+    pub(super) fn cloud_stop(&self) {
+        // (A tick under way ends first: what it starts is stopped here.)
+        let _one = TICK.lock_ok();
+        let (backup, ending, sync, sign_in) = {
+            let mut c = self.cloud.lock_ok();
+            c.stopped = true;
+            (
+                c.backup.take(),
+                c.ending.take(),
+                c.sync.take(),
+                c.sign_in.take(),
+            )
+        };
+        drop(sign_in);
+        if let Some(k) = sync {
+            k.stop();
+        }
+        let stopping = backup.map(|(_, b)| b.stop_soon()).or(ending);
+        if stopping.and_then(|s| s.wait_for(STOP_WAIT)).is_some() {
+            idn_open_protocol::log::log(&format!(
+                "cloud backup: the copy still ending {} s after the stop; it ends by itself",
+                STOP_WAIT.as_secs()
+            ));
+        }
+    }
+
+    /// Every few seconds: the copy here once a minute ([`State::cloud_tick`]), and the
+    /// machines due (a changed plan, a "now", their status) asked on a thread of its own.
+    pub(super) fn cloud_poll(self: &Arc<Self>) {
+        // A Google sign-in not finished in its time: let go of, rclone's sign-in (waiting
+        // on its local port) stopped.
+        let expired = {
+            let mut c = self.cloud.lock_ok();
+            if c.sign_in
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() >= SIGN_IN_LIFE)
+            {
+                c.sign_in.take()
+            } else {
+                None
+            }
+        };
+        drop(expired);
+        let now = idn_common::epoch::secs();
+        let tick = {
+            let mut c = self.cloud.lock_ok();
+            let due = now.saturating_sub(c.ticked) >= TICK_EVERY;
+            if due {
+                c.ticked = now;
+            }
+            due
+        };
+        if tick {
+            self.cloud_tick();
+        }
+        if self.cloud.lock_ok().asking {
+            return;
+        }
         let Some(link) = self.link_side.lock_ok().clone() else {
             return;
         };
-        let msg = json!({"plan": plan.as_ref().map(Plan::to_json), "library": s.library,
-            "recordings": s.recordings})
-        .to_string();
-        let now = idn_common::epoch::secs();
-        for d in self.authority.devices() {
-            let fp = d.fingerprint;
-            if d.revoked || !link.online(&fp) {
-                continue;
-            }
-            let due = self
-                .cloud
-                .lock_ok()
-                .machines
-                .get(&fp)
-                .is_none_or(|(sent, at, _)| *sent != msg || now.saturating_sub(*at) >= ASK_EVERY);
-            if !due {
-                continue;
-            }
-            let answer = match link.request(
-                &fp,
-                idn_cloud::LINK_CLOUD,
-                msg.clone().into_bytes(),
-                MACHINE_WAIT,
-            ) {
-                Ok((st, body)) if st == idn_link::wire::ST_OK => {
-                    serde_json::from_slice(&body).unwrap_or(Value::Null)
+        let online: Vec<(String, String)> = self
+            .authority
+            .devices()
+            .into_iter()
+            .filter(|d| !d.revoked && link.online(&d.fingerprint))
+            .map(|d| (d.fingerprint, d.name))
+            .collect();
+        if online.is_empty() {
+            return;
+        }
+        // Each machine's folder, given once and kept.
+        let s = {
+            let _one = EDIT.lock_ok();
+            let mut s = load(&self.dir);
+            if s.on {
+                let mut made = false;
+                for (fp, name) in &online {
+                    made |= folder_for(&mut s, fp, name).1;
                 }
-                Ok((_, body)) => json!({ "error": String::from_utf8_lossy(&body) }),
-                Err(e) => json!({ "error": e.to_string() }),
+                if made && let Err(e) = store(&self.dir, &s) {
+                    idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+                }
+            }
+            s
+        };
+        let plan = self.plan_of(&s);
+        // What each machine is due: (fingerprint, item, the "now" sent with it).
+        let mut work: Vec<(String, String, Option<u64>)> = Vec::new();
+        {
+            let mut c = self.cloud.lock_ok();
+            let in_hours = plan
+                .as_ref()
+                .is_some_and(|p| idn_cloud::backup::in_hours(p.from_hour, p.to_hour));
+            c.hours_now(in_hours, now);
+            let now_open =
+                plan.is_some() && c.now_at > 0 && now.saturating_sub(c.now_at) <= NOW_LATE;
+            let ask_out_of_turn = c.ask_at > 0 && now >= c.ask_at;
+            for (fp, _) in &online {
+                let folder = s.machines.get(fp).map(String::as_str).unwrap_or("");
+                let m = c.machines.get(fp);
+                let has = m.map_or(&Value::Null, |m| &m.has);
+                let item = machine_item(plan.as_ref(), folder, &s, has);
+                // (A "now" goes only with the plan: one sent with a mere asking would count
+                // as had.)
+                let send_now = now_open
+                    && needs_plan(has, &s) == Some(true)
+                    && m.is_none_or(|m| m.now != c.now_at);
+                let due = send_now
+                    || m.is_none_or(|m| {
+                        m.sent != item
+                            || now.saturating_sub(m.at) >= ASK_EVERY
+                            || (ask_out_of_turn && m.at < c.ask_at)
+                            || (in_hours && now.saturating_sub(m.at) >= ASK_IN_HOURS)
+                    });
+                if due {
+                    work.push((fp.clone(), item, send_now.then_some(c.now_at)));
+                }
+            }
+        }
+        if work.is_empty() {
+            let mut c = self.cloud.lock_ok();
+            if c.ask_at > 0 && now >= c.ask_at {
+                c.ask_at = 0;
+            }
+            return;
+        }
+        self.cloud.lock_ok().asking = true;
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("idn-cloud-ask".into())
+            .spawn(move || me.ask_machines(link.as_ref(), work));
+        if spawned.is_err() {
+            self.cloud.lock_ok().asking = false;
+        }
+    }
+
+    /// Each machine in `work` sent its item (with `now` when one is given), its answer
+    /// kept; asked again soon while one says a copy runs.
+    fn ask_machines(
+        &self,
+        link: &dyn crate::machine_ops::LinkSide,
+        work: Vec<(String, String, Option<u64>)>,
+    ) {
+        for (fp, item, now_for) in work {
+            let body = match now_for {
+                Some(_) => {
+                    let mut v: Value = serde_json::from_str(&item).unwrap_or_default();
+                    v["now"] = json!(true);
+                    v.to_string()
+                }
+                None => item.clone(),
             };
-            self.cloud
-                .lock_ok()
-                .machines
-                .insert(fp, (msg.clone(), now, answer));
+            // (The "now" counts as sent once the machine answered, or may have had it: no
+            // answer in time. Not when it never reached the machine: sent again while
+            // the "now" lasts.)
+            let (answer, reached) =
+                match link.request(&fp, idn_cloud::LINK_CLOUD, body.into_bytes(), MACHINE_WAIT) {
+                    Ok((st, body)) if st == idn_link::wire::ST_OK => {
+                        (serde_json::from_slice(&body).unwrap_or(Value::Null), true)
+                    }
+                    Ok((_, body)) => (json!({ "error": String::from_utf8_lossy(&body) }), true),
+                    Err(e) => (
+                        json!({ "error": e.to_string() }),
+                        e.kind() == io::ErrorKind::TimedOut,
+                    ),
+                };
+            let mut c = self.cloud.lock_ok();
+            let m = c.machines.entry(fp).or_default();
+            m.sent = item;
+            m.at = idn_common::epoch::secs();
+            // (An answer without it, an error, leaves what was known.)
+            if answer["has"].is_object() {
+                m.has = answer["has"].clone();
+            }
+            m.answer = answer;
+            if let Some(n) = now_for
+                && reached
+            {
+                m.now = n;
+            }
+        }
+        let now = idn_common::epoch::secs();
+        let mut c = self.cloud.lock_ok();
+        c.asking = false;
+        // (An answer older than a round of asking, from a machine gone since, says
+        // nothing of now.)
+        let running = c
+            .machines
+            .values()
+            .any(|m| now.saturating_sub(m.at) < ASK_EVERY && copy_running(&m.answer));
+        if running {
+            c.ask_at = now + ASK_WHILE_RUNNING;
+        } else if c.ask_at <= now {
+            // (One asked for after a "now" and still to come is kept.)
+            c.ask_at = 0;
         }
     }
 
@@ -346,20 +811,181 @@ impl State {
             .remote_of(&s)
             .map(|r| r.map(|r| r.public_json()))
             .unwrap_or_else(|e| Some(json!({ "error": e })));
+        let own = self.own_folder(&s);
+        // The site's machines (revoked or removed ones left out of the status) and which
+        // are online now: an offline one's last answer is said as that.
+        let members: BTreeMap<String, bool> = {
+            let link = self.link_side.lock_ok().clone();
+            self.authority
+                .devices()
+                .into_iter()
+                .filter(|d| !d.revoked)
+                .map(|d| {
+                    let on = link.as_ref().is_some_and(|l| l.online(&d.fingerprint));
+                    (d.fingerprint, on)
+                })
+                .collect()
+        };
+        // The site's job when it has nothing to copy: said as a job of its own.
+        let site_note = (s.on && s.site).then(|| self.site_source().err()).flatten();
         let c = self.cloud.lock_ok();
+        let mut here = c.backup.as_ref().map(|(_, b)| b.status());
+        if let Some(note) = site_note {
+            let h = here
+                .get_or_insert_with(|| json!({"program": "", "machine": own.clone(), "jobs": []}));
+            if let Some(jobs) = h["jobs"].as_array_mut() {
+                jobs.insert(
+                    0,
+                    json!({"name": "site", "folder": "", "running": false, "last_ok": 0,
+                        "last_error": "", "bytes": 0, "files": 0, "retry_at": 0,
+                        "warning": "", "note": note}),
+                );
+            }
+        }
         let machines: serde_json::Map<String, Value> = c
             .machines
             .iter()
-            .map(|(fp, (_, at, a))| (fp.clone(), json!({"at": at, "answer": a})))
+            .filter_map(|(fp, m)| {
+                let online = *members.get(fp)?;
+                Some((
+                    fp.clone(),
+                    json!({"at": m.at, "answer": m.answer, "online": online,
+                        "folder": s.machines.get(fp).cloned().unwrap_or_default()}),
+                ))
+            })
             .collect();
         json!({
             "on": s.on, "remote": remote, "folder": s.folder, "from_hour": s.from_hour,
             "to_hour": s.to_hour, "limit": s.limit, "keep_days": s.keep_days,
             "site": s.site, "library": s.library, "recordings": s.recordings,
-            "here": c.backup.as_ref().map(|(_, b)| b.status()),
+            "machine": own,
+            "here": here,
             "signing_in": c.sign_in.is_some(),
             "machines": machines,
+            "now_at": c.now_at,
             "rclone": idn_cloud::RCLONE_VERSION,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_machine_keeps_a_folder_of_its_own() {
+        let mut s = Settings::default();
+        let (a, made) = folder_for(&mut s, "3fa9c1aa", "Stage PC");
+        assert_eq!((a.as_str(), made), ("Stage PC (3fa9c1)", true));
+        // Kept: renamed, it goes on in its folder.
+        assert_eq!(
+            folder_for(&mut s, "3fa9c1aa", "Lobby").0,
+            "Stage PC (3fa9c1)"
+        );
+        // One of the same name whose fingerprint starts alike: more of it.
+        let (b, _) = folder_for(&mut s, "3FA9C1bb", "stage pc");
+        assert_eq!(b, "stage pc (3fa9c1bb)");
+        assert_ne!(a, b);
+        // Kept with the settings.
+        let back = Settings::from_json(&s.to_json());
+        assert_eq!(back.machines, s.machines);
+    }
+
+    #[test]
+    fn a_machine_is_sent_its_folder_with_the_plan() {
+        let s = Settings {
+            library: true,
+            recordings: false,
+            ..Default::default()
+        };
+        let plan = Plan {
+            remote: Remote::Folder {
+                path: "/mnt/nas".into(),
+            },
+            folder: "IDN".into(),
+            machine: "Site Manager (aaaaaa)".into(),
+            ..Default::default()
+        };
+        let has = json!({"library": true, "recordings": false, "sync": false});
+        let item = |plan: Option<&Plan>, has: &Value| -> Value {
+            serde_json::from_str(&machine_item(plan, "Stage PC (3fa9c1)", &s, has)).unwrap()
+        };
+        let v = item(Some(&plan), &has);
+        let p = Plan::from_json(&v["plan"]).unwrap();
+        assert_eq!(p.machine, "Stage PC (3fa9c1)");
+        assert_eq!(v["library"], true);
+        assert_eq!(v["recordings"], false);
+        let none = item(None, &has);
+        assert!(none.get("plan").is_some_and(Value::is_null));
+        // Off: dropped, even by one not asked yet.
+        assert!(
+            item(None, &Value::Null)
+                .get("plan")
+                .is_some_and(Value::is_null)
+        );
+    }
+
+    #[test]
+    fn the_plan_goes_only_where_something_is_copied() {
+        let s = Settings {
+            library: true,
+            recordings: false,
+            ..Default::default()
+        };
+        let plan = Plan {
+            remote: Remote::Folder {
+                path: "/mnt/nas".into(),
+            },
+            folder: "IDN".into(),
+            ..Default::default()
+        };
+        let item = |has: Value| -> Value {
+            serde_json::from_str(&machine_item(Some(&plan), "Lobby (aaaaaa)", &s, &has)).unwrap()
+        };
+        // Not known yet: only asked; a plan it holds is kept (no "plan" at all).
+        let v = item(Value::Null);
+        assert_eq!(v["status"], true);
+        assert!(v.get("plan").is_none());
+        // Nothing to copy (an empty library, recordings not copied): told none.
+        let v = item(json!({"library": false, "recordings": true, "sync": false}));
+        assert!(v.get("plan").is_some_and(Value::is_null));
+        // A library with files, or one that syncs a set: the plan.
+        assert!(
+            item(json!({"library": true, "recordings": false, "sync": false}))["plan"].is_object()
+        );
+        assert!(
+            item(json!({"library": false, "recordings": false, "sync": true}))["plan"].is_object()
+        );
+        assert_eq!(needs_plan(&Value::Null, &s), None);
+    }
+
+    #[test]
+    fn machines_asked_soon_after_the_hours_end() {
+        let mut c = Running::default();
+        c.hours_now(true, 100);
+        assert_eq!(c.ask_at, 0);
+        c.hours_now(false, 200);
+        assert_eq!(c.ask_at, 200 + ASK_AFTER_HOURS);
+        // Once: out of the hours, no more.
+        c.ask_at = 0;
+        c.hours_now(false, 260);
+        assert_eq!(c.ask_at, 0);
+        // An ask still to come sooner is kept.
+        c.hours_now(true, 300);
+        c.ask_at = 305;
+        c.hours_now(false, 301);
+        assert_eq!(c.ask_at, 305);
+    }
+
+    #[test]
+    fn running_copies_seen_in_answers() {
+        assert!(copy_running(
+            &json!({"backup": {"jobs": [{"name": "library", "running": true}]}})
+        ));
+        assert!(!copy_running(
+            &json!({"backup": {"jobs": [{"name": "library", "running": false}]}})
+        ));
+        assert!(!copy_running(&json!({"backup": null})));
+        assert!(!copy_running(&json!({"error": "no answer"})));
     }
 }

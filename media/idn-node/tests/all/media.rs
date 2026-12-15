@@ -516,8 +516,8 @@ fn library_v2(
     c.pin(&[w.id.clone(), uid.clone()]);
     poll(Duration::from_secs(30), || {
         let s = c.states();
-        if matches!(s.get(&w.id), Some(ItemState::Cached(_)))
-            && matches!(s.get(&uid), Some(ItemState::Cached(_)))
+        if matches!(s.get(&w.id), Some(ItemState::Local(_)))
+            && matches!(s.get(&uid), Some(ItemState::Local(_)))
         {
             Ok(())
         } else {
@@ -550,7 +550,7 @@ fn library_v2(
         c.path(&w.id).is_none()
     });
     assert!(c.path(&uid).is_some(), "the pinned one stays");
-    assert_eq!(c.state("ffffffffffffffff"), ItemState::NotKept);
+    assert_eq!(c.state("ffffffffffffffff"), ItemState::NotLocal);
     // Wanted, but bigger than the room the pinned one leaves: failed, not fetched and
     // removed at once.
     c.want(&w.id);
@@ -600,7 +600,7 @@ fn library_v2(
     poll(
         Duration::from_secs(4).saturating_sub(asked.elapsed()),
         || match c2.state(&fid) {
-            ItemState::Cached(_) => Ok(()),
+            ItemState::Local(_) => Ok(()),
             s => Err(format!("not looked for at once: {s:?}")),
         },
     );

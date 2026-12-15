@@ -85,6 +85,17 @@ pub(super) fn watch_switcher(sh: &Arc<Shared>) {
     }
 }
 
+/// How long the network is browsed before its sources count as listed: right after the
+/// start only some of them (or none) have answered, and a switcher's output not yet among
+/// them would count as an ordinary source and go on the desk.
+const LISTING_SETTLE: Duration = Duration::from_secs(5);
+
+/// How long a routed transmitter heard but not listed is held back from the desk: a
+/// switcher's output started after the desk is heard before it is listed (mDNS asks
+/// again every 5 s, the watcher looks every 2 s). One never listed (on another network,
+/// routed through the site) goes on after this.
+const UNLISTED_HOLD: Duration = Duration::from_secs(15);
+
 /// Brings each switcher output on the network onto two desk inputs the first time it is
 /// seen (§M.17); gives back the inputs of one gone for an hour that no channel uses; and
 /// notices inputs the user took off (they stay off).
@@ -99,12 +110,14 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
         Ok(b) => b,
         Err(e) => {
             idn_open_protocol::log::log(&format!("mixer: switchers' outputs: {e}"));
-            // (Nothing to wait for: `update_routed` places routed channels.)
+            // (Nothing to wait for: `update_routed` places routed channels, each once
+            // heard for `UNLISTED_HOLD`.)
             *sh.listed.lock_ok() = Some(Default::default());
             return;
         }
     };
-    let mut next = Instant::now();
+    let started = Instant::now();
+    let mut next = started;
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
         if Instant::now() < next {
@@ -112,8 +125,12 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
         }
         next = Instant::now() + Duration::from_secs(2);
         let all = browser.sources();
-        // Every source's name, for a lost route's cause (§M.27).
-        *sh.listed.lock_ok() = Some(all.iter().map(|s| s.name.clone()).collect());
+        // Every source's name, for a lost route's cause (§M.27), and for which routes are
+        // from a switcher: once the network has been browsed for a while (before, the
+        // routed channels wait).
+        if started.elapsed() >= LISTING_SETTLE {
+            *sh.listed.lock_ok() = Some(all.iter().map(|s| s.name.clone()).collect());
+        }
         let sources: Vec<idn_open_protocol::discovery::Source> = all
             .into_iter()
             .filter(|s| s.offers(ROLE.split('/').next().unwrap_or(ROLE)))
@@ -480,7 +497,13 @@ pub(super) fn update_routed(sh: &Shared) {
     let switchers_here = sh.switchers_here.lock_ok().clone();
     // Over the Node, until the network's sources have been listed once: which routes
     // are from a switcher isn't known yet, and none is placed.
-    let unlisted = rx.is_some() && sh.listed.lock_ok().is_none();
+    let listed = sh.listed.lock_ok().clone();
+    let unlisted = rx.is_some() && listed.is_none();
+    // The inputs whose transmitter is not listed yet: held back (not parked) and looked
+    // at again each round; and since when each such transmitter has been heard.
+    let mut waiting = vec![false; inputs];
+    let held_since = std::mem::take(&mut *sh.unlisted_heard.lock_ok());
+    let mut still_held: BTreeMap<String, Instant> = BTreeMap::new();
     // Who is talking on each transmitter that says (`<idn_talkers>`, §M.28.3).
     let talkers: BTreeMap<String, Vec<String>> = {
         let mut t = sh.talkers.lock_ok();
@@ -498,17 +521,39 @@ pub(super) fn update_routed(sh: &Shared) {
                 continue;
             }
             routed[k] = true;
-            from_switcher[k] =
-                unlisted || switchers.contains_key(&r.tx) || switchers_here.contains(&r.tx);
+            // (Names as the network takes them: whatever their case.)
+            let switcher = switchers.keys().any(|n| n.eq_ignore_ascii_case(&r.tx))
+                || switchers_here.iter().any(|n| n.eq_ignore_ascii_case(&r.tx));
+            from_switcher[k] = unlisted || switcher;
             // Sound arrives: its transmitter was heard within the last 200 ms.
             live[k] = heard
                 .get(&r.tx)
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+            // A source by name not among those listed (only one by name is listed): it
+            // may be a switcher's output not listed yet, so it waits, until listed or
+            // heard for `UNLISTED_HOLD` (silent for 2 s: counted afresh).
+            let not_listed = !switcher
+                && r.tx.contains('(')
+                && listed
+                    .as_ref()
+                    .is_some_and(|l| !l.iter().any(|n| n.eq_ignore_ascii_case(&r.tx)));
+            if not_listed {
+                let recent = heard
+                    .get(&r.tx)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                let since = recent.then(|| {
+                    let first = held_since.get(&r.tx).copied();
+                    *still_held
+                        .entry(r.tx.clone())
+                        .or_insert_with(|| first.unwrap_or_else(Instant::now))
+                });
+                waiting[k] = since.is_none_or(|t| t.elapsed() < UNLISTED_HOLD);
+            }
             // "HOST (Stage box)" channel 13 → "Stage box 13"; a switcher's output's
             // two sides L and R (§M.17).
             let short = crate::switchers::short_name(&r.tx);
             names[k] = match r.tx_ch {
-                0 | 1 if switchers.contains_key(&r.tx) => {
+                0 | 1 if switchers.keys().any(|n| n.eq_ignore_ascii_case(&r.tx)) => {
                     format!("{short} {}", ["L", "R"][r.tx_ch as usize])
                 }
                 n => format!("{short} {}", u32::from(n) + 1),
@@ -582,6 +627,7 @@ pub(super) fn update_routed(sh: &Shared) {
         }
         routed
     });
+    *sh.unlisted_heard.lock_ok() = still_held;
     for (s, n) in sources.iter_mut().zip(&names) {
         s.label = n.clone();
     }
@@ -634,11 +680,14 @@ pub(super) fn update_routed(sh: &Shared) {
     let active_now: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
     let mut shown_now = shown_before.clone();
     for (i, c) in d.settings().channels.iter().enumerate() {
-        // (Held back from placing: parked below, or waiting for the list.)
+        // (Held back from placing: parked below, or waiting for the list or for its
+        // transmitter to be listed.)
         let inputs_of = [c.source.unwrap_or(i + 1), c.input_b];
-        let held = inputs_of
-            .iter()
-            .any(|&k| k > 0 && from_switcher.get(k - 1).copied().unwrap_or(false));
+        let held = inputs_of.iter().any(|&k| {
+            k > 0
+                && (from_switcher.get(k - 1).copied().unwrap_or(false)
+                    || waiting.get(k - 1).copied().unwrap_or(false))
+        });
         if held && shown_now[i].is_none() {
             shown_now[i] = Some(false);
         }
@@ -1509,6 +1558,47 @@ mod source_tests {
         sh.switchers_here.lock_ok().clear();
         update_routed(sh);
         assert_eq!(shown()[1], Some(false));
+    }
+
+    /// A source by name that the network's list doesn't have yet waits (neither placed nor
+    /// parked): a switcher's output started after the desk is heard before it is listed.
+    /// Listed as a switcher's, it is parked; a listed ordinary source goes on at once.
+    #[test]
+    fn a_named_source_not_listed_yet_waits() {
+        let c = Console::start(ConsoleConfig {
+            name: "Unlisted test".into(),
+            channels: 4,
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let sh = &c.shared;
+        let route = |ch: u16, tx: &str| idn_open_protocol::node::routing::Route {
+            ch,
+            tx: tx.into(),
+            tx_ch: 0,
+        };
+        *sh.listed.lock_ok() = Some(["HOST (Stage box)".to_owned()].into());
+        // (The third by the same name in another case: the network takes it as the same.)
+        *sh.test_routes.lock_ok() = Some(vec![
+            route(0, "HOST (Stage box)"),
+            route(1, "HOST (SW)"),
+            route(2, "host (sw)"),
+        ]);
+        for tx in ["HOST (SW)", "host (sw)"] {
+            sh.heard.lock_ok().insert(tx.into(), Instant::now());
+        }
+        let shown = || -> Vec<Option<bool>> {
+            let d = sh.desk.lock_ok();
+            d.settings().channels.iter().map(|c| c.shown).collect()
+        };
+        update_routed(sh);
+        assert_eq!(shown()[..3], [Some(true), None, None]);
+        update_routed(sh);
+        assert_eq!(shown()[1..3], [None, None], "still waiting");
+        sh.switchers_here.lock_ok().insert("HOST (SW)".into());
+        update_routed(sh);
+        assert_eq!(shown()[1..3], [Some(false), Some(false)]);
     }
 
     /// A Voice channel's talkers on the desk (§M.28.3), end to end from the router's

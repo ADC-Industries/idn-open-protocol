@@ -108,8 +108,8 @@ fn a_command_sent_twice_at_once_runs_once() {
             runs
         });
         let (i1, i2) = (it.clone(), it);
-        let a = tokio::spawn(async move { one.command(i1).await });
-        let b = tokio::spawn(async move { two.command(i2).await });
+        let a = tokio::spawn(async move { one.command(i1, "site-1").await });
+        let b = tokio::spawn(async move { two.command(i2, "site-1").await });
         (a.await.unwrap(), b.await.unwrap(), program.await.unwrap())
     });
     assert_eq!(runs, 1);
@@ -218,6 +218,7 @@ fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
             kind: "filler".into(),
             payload: Vec::new(),
             id: String::new(),
+            slot: String::new(),
             reply,
         };
         if c.0.commands.try_send(filler).is_err() {
@@ -227,15 +228,17 @@ fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
     let it = Item::new(wire::OP_REQUEST, "plant.start", b"{}".to_vec());
     let me = c.clone();
     let (first, again) = runtime().block_on(async move {
-        let first = me.command(it.clone()).await;
+        let first = me.command(it.clone(), "site-1").await;
         // The queue drained; the program answers what comes next.
         while programs.try_recv().is_ok() {}
         let program = tokio::spawn(async move {
             if let Some(cmd) = programs.recv().await {
+                // (It carries the slot whose link it came on.)
+                assert_eq!(cmd.slot(), "site-1");
                 cmd.answer(true, b"done".to_vec());
             }
         });
-        let again = me.command(it).await;
+        let again = me.command(it, "site-1").await;
         program.await.unwrap();
         (first, again)
     });

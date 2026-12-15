@@ -36,6 +36,9 @@ const INCOMING_DIR: &str = "incoming";
 /// first look hashes thousands of small files, and its index written whole after each
 /// would be gigabytes of writes on a disk others use.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How often the index files on shares whose index is kept there are looked at, for
+/// other servers' changes.
+pub const SHARES_FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// A file that couldn't be read for its hash (no permission, a share down) is tried
 /// again after this long, others hashed meanwhile.
 const HASH_RETRY: Duration = Duration::from_secs(600);
@@ -43,6 +46,9 @@ const HASH_RETRY: Duration = Duration::from_secs(600);
 /// arriving, its room on the disk and its place among the uploads given back (an offer
 /// whose push never came held both for a day).
 const UPLOAD_IDLE: Duration = Duration::from_secs(15 * 60);
+/// An item's last use ([`Entry::used`]) is written again only once it is this old: a
+/// show fetching and playing the same items all day writes nothing more.
+pub const USED_EVERY: Duration = Duration::from_secs(3600);
 
 /// An upload, from its offer to its item.
 #[derive(Debug, Clone)]
@@ -113,6 +119,8 @@ pub(crate) fn entry_item(
         folder: e.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned(),
         size: e.size,
         modified: e.mtime,
+        used: e.used,
+        away: e.away,
         tags: e.tags.clone(),
         ..Default::default()
     };
@@ -150,6 +158,18 @@ impl Caller {
     /// Whether it may do what an administrator may.
     pub fn admin(&self) -> bool {
         self.role == "admin"
+    }
+
+    /// Who it is, as kept versions say it: the machine it came from and its user
+    /// ("BOOTH (ann)"), one of them, or "" (a program on the library's machine naming no
+    /// user).
+    pub(crate) fn label(&self) -> String {
+        match (self.machine.is_empty(), self.user.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => self.user.clone(),
+            (false, true) => self.machine.clone(),
+            (false, false) => format!("{} ({})", self.machine, self.user),
+        }
     }
 
     /// A program on the library's machine ([`LibraryServer::local`]): who it says it acts
@@ -197,6 +217,8 @@ pub struct LibraryServer {
     /// Checks the site token a change to the folders or settings carries
     /// ([`set_admin_check`](Self::set_admin_check)); `None`: no such change over the site.
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
+    /// Sync of chosen sets with other campuses ([`crate::sync`]).
+    pub(crate) sync: crate::sync::SetSync,
 }
 
 /// The folders a library is open on in this program: one at a time (an
@@ -440,7 +462,9 @@ impl LibraryServer {
             saved_at: Mutex::new(Instant::now()),
             held,
             admins: Mutex::new(None),
+            sync: crate::sync::SetSync::open(dir, name),
         });
+        s.sync.set_keep_free(KEEP_FREE);
         // (Held by the instance from now on: its `Drop` lets go.)
         holding.0 = None;
         let weak = Arc::downgrade(&s);
@@ -449,6 +473,14 @@ impl LibraryServer {
             .name("idn-library".into())
             .spawn(move || background(weak, stop))?;
         *s.worker.lock_ok() = Some(w);
+        // Sync: the index's changes on one thread, the files' bytes on another.
+        for files in [false, true] {
+            let weak = Arc::downgrade(&s);
+            let stop = s.stop.clone();
+            std::thread::Builder::new()
+                .name(if files { "idn-library-files" } else { "idn-library-sync" }.into())
+                .spawn(move || sync_loop(weak, stop, files))?;
+        }
         Ok(s)
     }
 
@@ -461,6 +493,7 @@ impl LibraryServer {
     pub fn close(self: Arc<Self>) -> io::Result<()> {
         let held = self.held.clone();
         self.stop.store(true, Ordering::Relaxed);
+        self.sync.stop();
         drop(self);
         let open = open_dirs_wait(OPEN_WAIT, |o| !o.contains(&held));
         if open.contains(&held) {
@@ -668,7 +701,8 @@ impl LibraryServer {
         let ix = self.index.lock_ok();
         json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
             "items": ix.items().count(), "trash": ix.trash().len(),
-            "trash_days": ix.trash_days(), "keep_free": KEEP_FREE})
+            "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
+            "sync": self.sync.space(&ix)})
     }
 
     /// Whether `size` more bytes fit (leaving [`KEEP_FREE`]).
@@ -782,7 +816,8 @@ impl LibraryServer {
     }
 
     /// [`set_info`](Self::set_info) made against revision `seen` of the item: refused with
-    /// [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites).
+    /// [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites: what
+    /// it replaces is kept then, [`LibraryServer::replaced`]).
     pub fn set_info_rev(
         &self,
         id: &str,
@@ -790,13 +825,28 @@ impl LibraryServer {
         tags: &[String],
         seen: crate::merge::Rev,
     ) -> Result<super::Item, String> {
+        self.set_info_by(id, title, tags, seen, "")
+    }
+
+    /// [`set_info_rev`](Self::set_info_rev) by `by` (as a version it replaces says).
+    pub(crate) fn set_info_by(
+        &self,
+        id: &str,
+        title: &str,
+        tags: &[String],
+        seen: crate::merge::Rev,
+        by: &str,
+    ) -> Result<super::Item, String> {
         {
             let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
             let mut ix = self.index.lock_ok();
             if let Some((meta, facts)) = &held {
                 crate::merge::check_rev(&ix, id, seen, meta, facts)?;
             }
-            ix.set_info(id, title, tags)?;
+            let kept = ix.keep_overwritten(id, seen, by);
+            let r = ix.set_info(id, title, tags);
+            ix.settle_kept(kept);
+            r?;
             self.saved(&ix);
         }
         self.item(id).ok_or_else(|| "no such item".into())
@@ -814,7 +864,8 @@ impl LibraryServer {
     }
 
     /// [`move_item`](Self::move_item) made against revision `seen` of the item: refused
-    /// with [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites).
+    /// with [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites:
+    /// what it replaces is kept then, [`LibraryServer::replaced`]).
     pub fn move_item_rev(
         &self,
         id: &str,
@@ -822,12 +873,27 @@ impl LibraryServer {
         confirm: Option<&str>,
         seen: crate::merge::Rev,
     ) -> Result<Entry, String> {
+        self.move_item_by(id, folder, confirm, seen, "")
+    }
+
+    /// [`move_item_rev`](Self::move_item_rev) by `by` (as a version it replaces says).
+    pub(crate) fn move_item_by(
+        &self,
+        id: &str,
+        folder: &str,
+        confirm: Option<&str>,
+        seen: crate::merge::Rev,
+        by: &str,
+    ) -> Result<Entry, String> {
         let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
         let mut ix = self.index.lock_ok();
         if let Some((meta, facts)) = &held {
             crate::merge::check_rev(&ix, id, seen, meta, facts)?;
         }
-        let e = ix.move_to(id, folder, confirm)?;
+        let kept = ix.keep_overwritten(id, seen, by);
+        let r = ix.move_to(id, folder, confirm);
+        ix.settle_kept(kept);
+        let e = r?;
         self.saved(&ix);
         Ok(e)
     }
@@ -850,14 +916,21 @@ impl LibraryServer {
         match s("op") {
             "rescan" => Ok(json!({"changed": self.rescan()})),
             "set" => self
-                .set_info_rev(s("id"), s("title"), &tags_of(v), crate::merge::Rev::of(v))
+                .set_info_by(
+                    s("id"),
+                    s("title"),
+                    &tags_of(v),
+                    crate::merge::Rev::of(v),
+                    &Caller::local(v).label(),
+                )
                 .map(|i| i.to_json()),
             "move" => self
-                .move_item_rev(
+                .move_item_by(
                     s("id"),
                     s("folder"),
                     v["confirm"].as_str(),
                     crate::merge::Rev::of(v),
+                    &Caller::local(v).label(),
                 )
                 .map(|e| json!({"id": e.id, "path": e.path})),
             "delete" => {
@@ -978,16 +1051,16 @@ impl LibraryServer {
 
     /// Indexed folder `name`'s switches, those `v` gives: `"write"` (the library may move,
     /// delete, merge and upload there), `"all_files"` (every file an item, not only
-    /// media). `"shared_index"` isn't taken yet: the index stays in the library's folder.
+    /// media), `"shared_index"` (its part of the index kept on the share itself, for every
+    /// server indexing it: [`Index::set_shared_index`]).
     pub fn set_share(&self, name: &str, v: &Value) -> Result<(), String> {
-        if v["shared_index"] == true {
-            return Err(
-                "shared_index: not in this version (the share's index stays in the \
-                        library's folder)"
-                    .into(),
-            );
-        }
         let mut ix = self.index.lock_ok();
+        if !ix.roots().contains_key(name) {
+            return Err("no such indexed folder".into());
+        }
+        if let Some(on) = v["shared_index"].as_bool() {
+            ix.set_shared_index(name, on)?;
+        }
         if ix.set_share(name, v["write"].as_bool(), v["all_files"].as_bool())? {
             ix.rescan();
         }
@@ -1200,6 +1273,11 @@ impl LibraryServer {
         {
             return Ok(());
         }
+        self.admin_token(v)
+    }
+
+    /// Whether request `v` carries an administrator's site token.
+    fn admin_token(&self, v: &Value) -> Result<(), String> {
         const WHO: &str = "only the site's administrators change the library's folders and \
                            settings";
         let Some(check) = self.admins.lock_ok().clone() else {
@@ -1250,9 +1328,7 @@ impl LibraryServer {
             }
             kinds::ITEM => {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
-                self.item(&id)
-                    .map(|i| i.to_json())
-                    .ok_or_else(|| "no such item".to_owned())
+                self.item_json(&id).ok_or_else(|| "no such item".to_owned())
             }
             kinds::CHANGES => {
                 let (ch, next, missed) = self.changes(
@@ -1302,19 +1378,21 @@ impl LibraryServer {
                     })
             }
             kinds::SET => self
-                .set_info_rev(
+                .set_info_by(
                     v["id"].as_str().unwrap_or(""),
                     v["title"].as_str().unwrap_or(""),
                     &tags_of(&v),
                     crate::merge::Rev::of(&v),
+                    &self.caller(from, &v).label(),
                 )
                 .map(|i| i.to_json()),
             kinds::MOVE => self
-                .move_item_rev(
+                .move_item_by(
                     v["id"].as_str().unwrap_or(""),
                     v["folder"].as_str().unwrap_or(""),
                     v["confirm"].as_str(),
                     crate::merge::Rev::of(&v),
+                    &self.caller(from, &v).label(),
                 )
                 .map(|e| json!({"id": e.id, "path": e.path})),
             kinds::TRASH => Ok(self.trash()),
@@ -1351,6 +1429,56 @@ impl LibraryServer {
                 };
                 r.map(|()| self.roots())
             }),
+            kinds::SYNC => self.sync_request(&v),
+            // (`place` false: none yet; one given by the site's cloud remote comes within a
+            // minute of this first ask: ask again then.)
+            kinds::SYNC_PLACE => self
+                .sync
+                .in_place()
+                .map(|s| json!({ "sets": s, "place": self.sync.has_place() }))
+                .map_err(|e| e.to_string()),
+            kinds::PINS | kinds::FETCH => {
+                let who = self.caller(from, &v);
+                if who.role == "viewer" {
+                    Err("a viewer doesn't change what is kept here".into())
+                } else if kind == kinds::FETCH {
+                    let n = self.sync.fetch(&self.index.lock_ok(), &ids(&v));
+                    Ok(json!({ "fetching": n }))
+                } else {
+                    let sets = ids(&json!({"ids": v["sets"]}));
+                    self.sync
+                        .pins(
+                            &self.index.lock_ok(),
+                            v["holder"].as_str().unwrap_or(""),
+                            v["how"].as_str().unwrap_or(""),
+                            &ids(&v),
+                            &sets,
+                        )
+                        .map(|n| json!({ "count": n }))
+                }
+            }
+            kinds::CHOOSE => {
+                let who = self.caller(from, &v);
+                let id = v["id"].as_str().unwrap_or("");
+                if who.role == "viewer" {
+                    Err("a viewer doesn't change items".into())
+                } else {
+                    let theirs = match v["take"].as_str() {
+                        Some("theirs") => Ok(true),
+                        Some("mine") => Ok(false),
+                        _ => Err("take: theirs or mine".to_owned()),
+                    };
+                    theirs
+                        .and_then(|t| {
+                            let mut ix = self.index.lock_ok();
+                            self.sync.choose(&mut ix, id, t)?;
+                            self.saved(&ix);
+                            self.sync.save_state();
+                            Ok(())
+                        })
+                        .and_then(|()| self.item_json(id).ok_or_else(|| "no such item".into()))
+                }
+            }
             kinds::SETTINGS => self
                 .admin_for(&v)
                 .and_then(|()| match v["trash_days"].as_u64() {
@@ -1368,9 +1496,91 @@ impl LibraryServer {
         })
     }
 
-    /// The file behind a channel file id (`lib:<id>`), if it is an item now.
+    /// Item `id` as answered: its sync state too (`fetching`, `failed` with `why`,
+    /// `needs_choice`), when it has one.
+    fn item_json(&self, id: &str) -> Option<Value> {
+        let i = self.item(id)?;
+        let mut j = i.to_json();
+        if let Some(st) = self.sync.item_state(&i.id) {
+            j["state"] = st["state"].clone();
+            if !st["why"].is_null() {
+                j["why"] = st["why"].clone();
+            }
+        }
+        Some(j)
+    }
+
+    /// The sync's request ([`kinds::SYNC`]): its state, a set synced or not, its options
+    /// (those changes by administrators).
+    fn sync_request(&self, v: &Value) -> Result<Value, String> {
+        let options = !v["name"].is_null()
+            || !v["index_in_hours"].is_null()
+            || !v["folder"].is_null()
+            || !v["on_demand"].is_null();
+        if v["set"].is_string() || options {
+            self.admin_token(v)?;
+        }
+        if let Some(set) = v["set"].as_str() {
+            let mode = match v["mode"].as_str() {
+                Some("off") => None,
+                Some(m) => Some(crate::sync::Mode::of(m).ok_or("mode: both, publish, take or off")?),
+                None => Some(crate::sync::Mode::Both),
+            };
+            self.sync.link(&self.index.lock_ok(), set, mode)?;
+        }
+        if options {
+            self.sync.set_options(
+                v["name"].as_str(),
+                v["index_in_hours"].as_bool(),
+                v["folder"].as_str(),
+                v["on_demand"].as_bool(),
+            )?;
+        }
+        Ok(self.sync.status())
+    }
+
+    /// The place this library syncs its chosen sets through (a cloud remote; `None`: the
+    /// folder its settings name, if any).
+    pub fn set_sync_place(&self, place: Option<Arc<dyn crate::sync::Place>>) {
+        self.sync.set_place(place);
+    }
+
+    /// Whether this library syncs any set through a place it is given: some set synced
+    /// (or the place's sets asked for lately, to choose one to take), and no folder named
+    /// in its own sync settings (that folder is used then, and a place given would take
+    /// its place).
+    pub fn syncs_anything(&self) -> bool {
+        let st = self.sync.status();
+        (st["sets"].as_array().is_some_and(|s| !s.is_empty()) || self.sync.looking())
+            && st["folder"].as_str().unwrap_or("").is_empty()
+    }
+
+    /// The file behind a channel file id (`lib:<id>`), if it is an item now: a fetch of it,
+    /// its last use kept ([`note_used`](Self::note_used)).
     pub fn file(&self, id: &str) -> Option<PathBuf> {
-        self.path_of(id.strip_prefix(FILE_PREFIX)?)
+        let id = id.strip_prefix(FILE_PREFIX)?;
+        let path = self.path_of(id)?;
+        self.note_used(id);
+        Some(path)
+    }
+
+    /// Item `id` used now (fetched, or a link made to play it): kept as its last use
+    /// ([`Entry::used`], in `duplicates` and the catalog), written only once the one kept
+    /// is [`USED_EVERY`] old. Not a change to the item: its `rev` stays, nothing on the
+    /// feed.
+    pub fn note_used(&self, id: &str) {
+        let now = idn_common::epoch::secs();
+        let mut ix = self.index.lock_ok();
+        let id = ix.resolve(id).to_owned();
+        let Some(e) = ix.items.get_mut(&id) else {
+            return;
+        };
+        if now.saturating_sub(e.used) < USED_EVERY.as_secs() {
+            return;
+        }
+        e.used = now;
+        // (Written with the background's changes, at most every few seconds.)
+        self.touched(&ix);
     }
 
     /// An upload's file offered by `from` (`upload:<token>`): where it is received.
@@ -1569,10 +1779,59 @@ pub(crate) fn event_json(c: &index::Change) -> Value {
     v
 }
 
+/// Sync's work ([`crate::sync`]): the index's changes sent within
+/// [`SEND_AFTER`](crate::sync::SEND_AFTER) and the place looked at every
+/// [`LOOK_EVERY`](crate::sync::LOOK_EVERY) (`files` false), or the files' bytes moved
+/// (`files`). A place out of reach is tried again a little later, said once.
+fn sync_loop(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>, files: bool) {
+    let mut last_look: Option<Instant> = None;
+    let mut sent_seq = 0;
+    let mut pending: Option<Instant> = None;
+    let mut not_before = Instant::now();
+    let mut said = String::new();
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(500));
+        let Some(s) = lib.upgrade() else { return };
+        if Instant::now() < not_before {
+            continue;
+        }
+        let r = if files {
+            not_before = Instant::now() + Duration::from_secs(10);
+            s.sync.files_step(&s.index, &|ix| s.saved(ix))
+        } else {
+            let seq = s.index.lock_ok().seq();
+            if seq != sent_seq && pending.is_none() {
+                pending = Some(Instant::now());
+            }
+            let due = last_look.is_none_or(|t| t.elapsed() >= crate::sync::LOOK_EVERY)
+                || pending.is_some_and(|t| t.elapsed() >= crate::sync::SEND_AFTER);
+            if !due {
+                continue;
+            }
+            pending = None;
+            sent_seq = seq;
+            last_look = Some(Instant::now());
+            s.sync.step(&s.index, &|ix| s.saved(ix))
+        };
+        match r {
+            Ok(_) => said.clear(),
+            Err(e) => {
+                let e = e.to_string();
+                if e != said {
+                    idn_open_protocol::log::log(&format!("library: sync: {e} (tried again soon)"));
+                    said = e;
+                }
+                not_before = Instant::now() + Duration::from_secs(30);
+            }
+        }
+    }
+}
+
 /// The background work: the folder looked at again every [`RESCAN_EVERY`], new files
 /// hashed (at [`HASH_RATE`]), the trash emptied of what is past its days (hourly).
 fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
     let mut last_scan = Instant::now();
+    let mut last_follow = Instant::now();
     let mut last_purge: Option<Instant> = None;
     let mut failed: BTreeMap<String, Instant> = BTreeMap::new();
     while !stop.load(Ordering::Relaxed) {
@@ -1580,6 +1839,15 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         if last_scan.elapsed() >= RESCAN_EVERY {
             s.rescan();
             last_scan = Instant::now();
+        }
+        // Other servers' changes on shares whose index is kept there.
+        if last_follow.elapsed() >= SHARES_FOLLOW_EVERY {
+            let mut ix = s.index.lock_ok();
+            if ix.follow_shares() {
+                s.saved(&ix);
+            }
+            drop(ix);
+            last_follow = Instant::now();
         }
         if last_purge.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
             let mut ix = s.index.lock_ok();
@@ -1648,6 +1916,7 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                     .find(|e| {
                         // (Only media is probed.)
                         matches!(e.kind.as_str(), "video" | "picture" | "sound")
+                            && !e.away
                             && facts
                                 .get(&e.id)
                                 .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))

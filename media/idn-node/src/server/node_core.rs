@@ -127,6 +127,8 @@ impl NodeCore {
         core.rebuild_member();
         core.apply_library();
         core.restart_clock();
+        // A machine its site revokes stops using the site's cloud backup plan.
+        crate::cloud::watch_membership(dir, &core);
         let weak = Arc::downgrade(&core);
         std::thread::Builder::new()
             .name("idn-node-watch".into())
@@ -373,6 +375,16 @@ impl NodeCore {
         )
     }
 
+    /// Whether the active site revoked this machine, or refuses it now: it then stops
+    /// using the site's cloud backup plan, whose sign-in it holds (`crate::cloud`).
+    pub(crate) fn dropped_by_site(&self) -> bool {
+        let m = self.member.read_ok();
+        matches!(
+            m.enrollment.as_ref().map(|e| e.state()),
+            Some(TrustState::Revoked | TrustState::Denied)
+        )
+    }
+
     /// A routing matrix watches this machine's levels (idn-routing.md §A.15): the programs
     /// with outputs are told to report them (for 5 s, told again every 2 s while it
     /// watches).
@@ -552,6 +564,9 @@ impl NodeCore {
         // In no site by choice: not switched back into a remembered one while the Node
         // runs (§N.43.3).
         self.pause_auto_switch();
+        // The site's cloud backup plan goes too: its sign-in is the site's, and the copy
+        // and the library's sync through it stop.
+        crate::cloud::forget_plan(&self.dir);
         self.log("site: left the site (its certificates and settings forgotten)");
         Ok(())
     }
