@@ -52,7 +52,8 @@ const NOW_RETRIES: u32 = 1;
 const NAME_MOST: usize = 60;
 
 /// The job copying a media library: its readable index is written before each run
-/// ([`put_readable_index`]).
+/// ([`put_readable_index`]), and the recordings being made in it are left out of that
+/// run.
 pub const LIBRARY_JOB: &str = "library";
 
 /// Where a library's readable index is written in its folder before each copy, for the
@@ -258,8 +259,10 @@ pub fn put_readable_index(dir: &Path, made: io::Result<String>) {
     }
 }
 
-/// What a program does before each job's run (the readable index of a library).
-pub type BeforeRun = Arc<dyn Fn(&Job) + Send + Sync>;
+/// What a program does before each job's run (the readable index of a library): more
+/// rules to leave out of that run alone, beside the job's own (a library's recordings
+/// being made: copied whole by a later run).
+pub type BeforeRun = Arc<dyn Fn(&Job) -> Vec<String> + Send + Sync>;
 
 /// How one folder's copy is doing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -319,7 +322,7 @@ pub struct Backup {
 impl Backup {
     /// Starts copying by `plan`, rclone's files in `work`.
     pub fn start(work: PathBuf, plan: Plan) -> Backup {
-        Backup::start_with(work, plan, Arc::new(|_: &Job| {}))
+        Backup::start_with(work, plan, Arc::new(|_: &Job| Vec::new()))
     }
 
     /// [`Backup::start`], `before` done before each job's run (a library's readable index,
@@ -654,8 +657,10 @@ fn run(
             }
             remote_ok = Some(key.clone());
         }
-        let job = &plan.jobs[i];
-        (**before)(job);
+        // (This run's own rules beside the job's.)
+        let mut job = plan.jobs[i].clone();
+        job.exclude.extend((**before)(&job));
+        let job = &job;
         let stamp = {
             let t = idn_open_protocol::localtime::now();
             let base = format!(

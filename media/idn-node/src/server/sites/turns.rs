@@ -329,7 +329,10 @@ mod tests {
             auto_switch_pick(a, &others, &[ca(b)]),
             AutoSwitch::To("site-2".into())
         );
-        assert_eq!(auto_switch_pick(a, &others, &[ca(a), ca(b)]), AutoSwitch::Stay);
+        assert_eq!(
+            auto_switch_pick(a, &others, &[ca(a), ca(b)]),
+            AutoSwitch::Stay
+        );
         assert_eq!(auto_switch_pick(a, &others, &[]), AutoSwitch::Stay);
         assert_eq!(
             auto_switch_pick(a, &others, &[ca(b), ca(c)]),

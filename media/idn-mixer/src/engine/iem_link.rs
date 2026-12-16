@@ -763,7 +763,7 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
         }
     }
     let _meters_end = MetersEnd(&sh.iem);
-    let rate = rate_hz();
+    let rate = sh.rate;
     let block = sh.desk.lock_ok().block();
     let mut f = Flow {
         ids: Arc::default(),

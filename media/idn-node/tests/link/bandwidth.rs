@@ -161,10 +161,12 @@ fn both_ways_within_the_byte_cap(quic: bool) {
         let leg = leg.as_ref().unwrap_or_else(|| panic!("{way}: {t:?}"));
         assert_eq!(leg.bytes, 1 << 20, "{way}: the cap, all of it");
         assert_eq!(leg.limited_by, "bytes", "{way}");
-        let kbps = leg
-            .kbps
-            .unwrap_or_else(|| panic!("{way}: no rate: {leg:?}"));
-        assert!(kbps > 1000, "{way}: {kbps} kbit/s over loopback");
+        // (All of it within a millisecond, on a fast machine: too short a span to
+        // say a rate, and none is said.)
+        match leg.kbps {
+            Some(kbps) => assert!(kbps > 1000, "{way}: {kbps} kbit/s over loopback"),
+            None => assert_eq!(leg.ms, 0, "{way}: no rate: {leg:?}"),
+        }
         assert!(leg.ms < 10_000, "{way}: {leg:?}");
     }
     wait("the test told", 10, || {

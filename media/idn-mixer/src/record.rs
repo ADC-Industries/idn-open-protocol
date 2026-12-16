@@ -3,14 +3,21 @@
 //! WAV file of its own, and a recording played back in place of the live inputs, so a
 //! mix can be made with no one on stage.
 //!
-//! Files are 32-bit float mono WAVs at the desk's rate, one folder a recording, with a
-//! `session.json` naming each track's channel and input. They are written on a thread of
+//! Files are mono WAVs at the desk's rate, 32-bit float or 24-bit PCM ([`Format`], fixed
+//! for a recording at its start), one folder a recording, with a `session.json` naming
+//! each track's channel and input, and the desk's settings at its start and its end
+//! ([`DESK`], [`DESK_END`], as a snapshot holds them). They are written on a thread of
 //! their own (the desk never waits for the disk), their headers brought up to date every
 //! two seconds, so a crash or a power cut leaves files that open, all but the last
-//! seconds. A file near 4 GB (about six hours) goes on in a second part. Playback reads
+//! seconds. A file near 4 GB (about six hours of float) goes on in a second part. While it
+//! records, the folder holds the library's growing mark (`recording.lock`). Playback reads
 //! these, or any folder of WAVs (16/24/32-bit PCM or 32-bit float, any number of
-//! channels: a console's own multitrack), its channels taken as desk inputs in order.
+//! channels: a console's own multitrack), its channels taken as desk inputs in order; a
+//! section of it loops at another speed, its pitch kept ([`Transport::Section`], by
+//! [`crate::stretch`]). A recording's markers: [`markers`]; its waveform data: [`peaks`];
+//! its mix moves: [`moves`].
 
+use crate::stretch::{SPEED_MAX, SPEED_MIN, Stretch};
 use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
 use idn_common::wav::WavWriter;
@@ -19,22 +26,91 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// The data a WAV file part holds, at most (4 GB less room for its header).
+pub mod markers;
+pub mod moves;
+pub mod moving;
+pub mod peaks;
+#[cfg(test)]
+mod section_tests;
+#[cfg(test)]
+mod setup_tests;
+
+/// The data a WAV file part holds, at most (4 GB less room for its header; a whole number
+/// of 3-byte and of 4-byte samples).
 const PART_BYTES: u64 = 0xFFFF_0000;
 /// The manifest in a recording's folder.
 pub const SESSION: &str = "session.json";
+/// The desk's settings as the recording started, as a snapshot holds them.
+pub const DESK: &str = "desk.json";
+/// The desk's settings as it stopped.
+pub const DESK_END: &str = "desk-end.json";
 
-/// A 32-bit float mono WAV being written, its header kept true as it grows.
+/// A mono WAV being written, its header kept true as it grows.
 type WavOut = WavWriter<BufWriter<File>>;
 
-fn wav_out(path: &Path, rate: u32) -> io::Result<WavOut> {
-    WavWriter::create(path, Pcm::F32, 1, rate)
+fn wav_out(path: &Path, rate: u32, format: Format) -> io::Result<WavOut> {
+    WavWriter::create(path, format.pcm(), 1, rate)
 }
+
+/// A recording's track format (§M.34): fixed for the recording at its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    /// 32-bit float: no clipping above full scale.
+    #[default]
+    Float32,
+    /// 24-bit PCM: three quarters of the size, what every editor opens.
+    Pcm24,
+}
+
+impl Format {
+    /// By its name in the desk's `record_format`.
+    pub fn of(name: &str) -> Option<Format> {
+        match name {
+            "float32" => Some(Format::Float32),
+            "pcm24" => Some(Format::Pcm24),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Float32 => "float32",
+            Format::Pcm24 => "pcm24",
+        }
+    }
+
+    fn pcm(self) -> Pcm {
+        match self {
+            Format::Float32 => Pcm::F32,
+            Format::Pcm24 => Pcm::I24,
+        }
+    }
+
+    /// Bytes a sample.
+    pub fn bytes(self) -> u64 {
+        self.pcm().bytes() as u64
+    }
+}
+
+/// A recording's set-up beyond its tracks: its format, the desk's name and its settings.
+#[derive(Debug, Clone, Default)]
+pub struct Setup {
+    pub format: Format,
+    /// The desk's name, in `session.json`.
+    pub desk: Option<String>,
+    /// The desk's settings now, as a snapshot holds them: written as [`DESK`].
+    pub settings: Option<Vec<u8>>,
+}
+
+/// Each track's peaks being written (`None`: none, or dropped at an error), with its file.
+type PeaksOut = Vec<Option<(PathBuf, peaks::PeaksWriter)>>;
+/// Each track's WAV being written: its first part's path, the writer, the part it is on.
+type TrackOuts = Vec<(PathBuf, WavOut, u32)>;
 
 /// A WAV being read: its format and where its samples start.
 pub struct WavIn {
@@ -178,17 +254,29 @@ pub struct Recorder {
     pub tracks: Vec<Track>,
     started: Instant,
     rate: u32,
+    format: Format,
     tx: Option<SyncSender<Vec<Vec<f32>>>>,
     /// Blocks' buffers the writer is done with, filled again by [`push`](Self::push): no
     /// allocation per block on the desk's clock.
     spare: Receiver<Vec<Vec<f32>>>,
     frames: Arc<AtomicU64>,
+    /// Frames handed to the writer (blocks dropped not counted): the sample the files are
+    /// at once it has written them, where a marker placed now goes.
+    queued: AtomicU64,
+    /// The site time of the first sample, ns ([`NO_TIME`]: none, or not yet).
+    site_start: Arc<AtomicI64>,
+    /// Its markers (§M.13).
+    pub markers: Arc<markers::Store>,
     dropped: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
     /// The writer ended (at an error): set before it lets go of the queues.
     ended: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// The writer, giving back the tracks' peaks to be finished.
+    thread: Option<std::thread::JoinHandle<PeaksOut>>,
 }
+
+/// No site time.
+const NO_TIME: i64 = i64::MIN;
 
 /// A file's name from a channel's: what a file system takes everywhere.
 fn file_safe(s: &str) -> String {
@@ -207,13 +295,26 @@ fn file_safe(s: &str) -> String {
 
 impl Recorder {
     /// Starts recording `tracks` at `rate`, in blocks of `block` frames, into a new folder
-    /// `name` (or the date and time) under `root`.
+    /// `name` (or the date and time) under `root`, as float with no desk settings.
     pub fn start(
         root: &Path,
         name: Option<&str>,
         tracks: Vec<Track>,
         rate: u32,
         block: usize,
+    ) -> io::Result<Recorder> {
+        Recorder::start_with(root, name, tracks, rate, block, &Setup::default())
+    }
+
+    /// [`Recorder::start`] as `setup` says. In this order: `session.json`, the growing
+    /// mark, the desk's settings, the track files.
+    pub fn start_with(
+        root: &Path,
+        name: Option<&str>,
+        tracks: Vec<Track>,
+        rate: u32,
+        block: usize,
+        setup: &Setup,
     ) -> io::Result<Recorder> {
         if tracks.is_empty() {
             return Err(idn_common::err::invalid_input("no channels to record"));
@@ -234,21 +335,46 @@ impl Recorder {
             .iter()
             .map(|t| format!("{:02} {}.wav", t.channel, file_safe(&t.name)))
             .collect();
-        let session = json!({
+        let mut session = json!({
             "rate": rate,
+            "format": setup.format.name(),
             "started": idn_open_protocol::localtime::now().stamp(),
+            "start_site_ns": null,
             "tracks": tracks.iter().zip(&files).map(|(t, f)| json!({
                 "channel": t.channel, "name": t.name, "input": t.input + 1, "file": f,
             })).collect::<Vec<_>>(),
         });
-        std::fs::write(
-            dir.join(SESSION),
-            serde_json::to_vec_pretty(&session).unwrap_or_default(),
-        )?;
-        let mut outs = Vec::new();
-        for f in &files {
-            outs.push((dir.join(f), wav_out(&dir.join(f), rate)?, 1u32));
+        if let Some(d) = &setup.desk {
+            session["desk"] = json!(d);
         }
+        idn_common::fsutil::write_atomic(
+            &dir.join(SESSION),
+            &serde_json::to_vec_pretty(&session).unwrap_or_default(),
+        )?;
+        // Growing from before its first track is made: the library leaves it alone.
+        idn_library::recording::mark_growing(&dir)?;
+        let made = Recorder::make_files(&dir, &files, rate, setup);
+        let (outs, peaks) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = idn_library::recording::clear_growing(&dir);
+                return Err(e);
+            }
+        };
+        // The site time of its first sample into `session.json`, by the writer once that
+        // sample is written (the desk's clock takes it, with the first block).
+        let site_start = Arc::new(AtomicI64::new(NO_TIME));
+        let note_start: Box<dyn FnOnce() + Send> = {
+            let (site, path, mut session) = (site_start.clone(), dir.join(SESSION), session);
+            Box::new(move || {
+                let ns = site.load(Ordering::Acquire);
+                if ns != NO_TIME {
+                    session["start_site_ns"] = json!(ns);
+                    let b = serde_json::to_vec_pretty(&session).unwrap_or_default();
+                    let _ = idn_common::fsutil::write_atomic(&path, &b);
+                }
+            })
+        };
         // 4 s of blocks waiting at most, whatever their size (the disk stalling that long
         // drops blocks, counted, rather than holding up the desk).
         let depth = (4 * rate as usize / block.max(1)).max(64);
@@ -267,18 +393,39 @@ impl Recorder {
         let frames = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
         let ended = Arc::new(AtomicBool::new(false));
-        let (fr, er, en) = (frames.clone(), error.clone(), ended.clone());
+        let (fr, er, en, format) = (frames.clone(), error.clone(), ended.clone(), setup.format);
         let thread = std::thread::Builder::new()
             .name("idn-mixer-record".into())
-            .spawn(move || write_loop(rx, back, outs, rate, &fr, &er, &en))?;
+            .spawn(move || {
+                let mut peaks = peaks;
+                let files = Files {
+                    outs,
+                    peaks: &mut peaks,
+                    rate,
+                    format,
+                };
+                write_loop(rx, back, files, &fr, &er, &en, Some(note_start));
+                peaks
+            });
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = idn_library::recording::clear_growing(&dir);
+                return Err(e);
+            }
+        };
         Ok(Recorder {
+            markers: Arc::new(markers::Store::new(dir.clone(), rate)),
             dir,
             tracks,
             started: Instant::now(),
             rate,
+            format: setup.format,
             tx: Some(tx),
             spare,
             frames,
+            queued: AtomicU64::new(0),
+            site_start,
             dropped: Arc::new(AtomicU64::new(0)),
             error,
             ended,
@@ -288,6 +435,12 @@ impl Recorder {
 
     /// This block of the desk's inputs: the recorded ones' samples queued for the writer.
     pub fn push(&self, inputs: &[Vec<f32>]) {
+        self.push_except(inputs, &[]);
+    }
+
+    /// [`Recorder::push`], silence written for the channels marked in `quiet` (by channel,
+    /// from 0): those for the musicians' ears only (§M.32) never reach a recording.
+    pub fn push_except(&self, inputs: &[Vec<f32>], quiet: &[bool]) {
         let Some(tx) = &self.tx else { return };
         // The writer gone (it stopped at an error): nothing more taken, filled or freed on
         // the clock (each block freed one of the spares it had given
@@ -306,15 +459,53 @@ impl Recorder {
             }
         };
         block.resize_with(self.tracks.len(), Vec::new);
+        let n = inputs.first().map_or(0, Vec::len);
         for (b, t) in block.iter_mut().zip(&self.tracks) {
             b.clear();
-            if let Some(v) = inputs.get(t.input) {
-                b.extend_from_slice(v);
+            match inputs.get(t.input) {
+                Some(_) if quiet.get(t.channel.wrapping_sub(1)) == Some(&true) => {
+                    b.resize(n, 0.0);
+                }
+                Some(v) => b.extend_from_slice(v),
+                None => {}
             }
         }
-        if let Err(TrySendError::Full(_)) = tx.try_send(block) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let n = block.first().map_or(0, Vec::len) as u64;
+        if self.queued.load(Ordering::Relaxed) == 0 {
+            // The first block: the site time of its first sample (now, less the block).
+            let ns = idn_open_protocol::node::clock::site_now().map(|t| {
+                let t = t - i128::from(n) * 1_000_000_000 / i128::from(self.rate.max(1));
+                t.clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64
+            });
+            self.site_start
+                .store(ns.unwrap_or(NO_TIME), Ordering::Release);
         }
+        match tx.try_send(block) {
+            Ok(()) => {
+                self.queued.fetch_add(n, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// The sample the recording is at: the frames handed to its writer (a marker placed
+    /// now goes here).
+    pub fn position(&self) -> u64 {
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// The site time of its first sample, ns (TAI since the PTP epoch): `None` when the
+    /// desk had no site clock then, or before it has a sample.
+    pub fn start_site_ns(&self) -> Option<i64> {
+        let ns = self.site_start.load(Ordering::Acquire);
+        (ns != NO_TIME).then_some(ns)
     }
 
     /// Where it is: its folder, length, size, blocks dropped and any error.
@@ -325,43 +516,134 @@ impl Recorder {
             "path": self.dir.to_string_lossy(),
             "seconds": frames as f64 / self.rate as f64,
             "running_s": self.started.elapsed().as_secs_f64(),
-            "bytes": frames * 4 * self.tracks.len() as u64,
+            "bytes": frames * self.format.bytes() * self.tracks.len() as u64,
+            "format": self.format.name(),
             "tracks": self.tracks.len(),
             "dropped_blocks": self.dropped.load(Ordering::Relaxed),
             "error": *self.error.lock_ok(),
+            "start_site_ns": self.start_site_ns(),
+            "markers": self.markers.markers(),
         })
     }
 
-    /// Finishes its files: the status at the end.
-    pub fn stop(mut self) -> Value {
-        self.finish();
-        self.status()
+    /// Finishes its files, its markers written into them: the status at the end.
+    pub fn stop(self) -> Value {
+        self.stop_with(None)
     }
 
-    fn finish(&mut self) {
-        self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+    /// Finishes it, in this order: its tracks, their markers, their peaks, `desk_end` (the
+    /// desk's settings now) as [`DESK_END`], and the growing mark let go last. The status
+    /// at the end.
+    pub fn stop_with(mut self, desk_end: Option<&[u8]>) -> Value {
+        let peaks = self.finish();
+        let mut st = self.status();
+        if let Err(e) = markers::finish(&self.markers) {
+            st["markers_error"] = json!(e.to_string());
         }
+        finish_peaks(peaks);
+        if let Some(b) = desk_end
+            && let Err(e) = idn_common::fsutil::write_atomic(&self.dir.join(DESK_END), b)
+        {
+            st["desk_error"] = json!(e.to_string());
+        }
+        if let Err(e) = idn_library::recording::clear_growing(&self.dir) {
+            st["lock_error"] = json!(e.to_string());
+        }
+        st
+    }
+
+    /// The writer ended, its files finished: the tracks' peaks it gives back.
+    fn finish(&mut self) -> PeaksOut {
+        self.tx = None;
+        self.thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default()
+    }
+
+    /// Its folder made ready: each track's file and peaks.
+    fn make_files(
+        dir: &Path,
+        files: &[String],
+        rate: u32,
+        setup: &Setup,
+    ) -> io::Result<(TrackOuts, PeaksOut)> {
+        if let Some(b) = &setup.settings {
+            idn_common::fsutil::write_atomic(&dir.join(DESK), b)?;
+        }
+        let mut outs = Vec::new();
+        let mut pk = Vec::new();
+        for f in files {
+            let path = dir.join(f);
+            outs.push((path.clone(), wav_out(&path, rate, setup.format)?, 1u32));
+            // (No peaks is no reason not to record: `peaks_make` makes them after.)
+            let p = peaks::path_for(&path);
+            pk.push(match peaks::PeaksWriter::create(&p, rate) {
+                Ok(w) => Some((p, w)),
+                Err(e) => {
+                    peaks_failed(&p, &e);
+                    None
+                }
+            });
+        }
+        Ok((outs, pk))
     }
 }
 
 impl Drop for Recorder {
+    /// Not stopped (its desk gone): its tracks and peaks finished, the growing mark let go.
     fn drop(&mut self) {
-        self.finish();
+        if self.thread.is_some() {
+            finish_peaks(self.finish());
+            let _ = idn_library::recording::clear_growing(&self.dir);
+        }
     }
 }
 
-/// The writer: blocks to their files, headers up to date every 2 s, a new part near 4 GB.
+/// A track's peaks given up: said once, the file taken away (`peaks_make` makes it later).
+fn peaks_failed(path: &Path, e: &io::Error) {
+    idn_open_protocol::log::log(&format!(
+        "mixer: recording: {}: no waveform data ({e})",
+        path.display()
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+/// The tracks' peaks finished, their lengths in their headers.
+fn finish_peaks(peaks: PeaksOut) {
+    for (p, w) in peaks.into_iter().flatten() {
+        if let Err(e) = w.finish() {
+            peaks_failed(&p, &e);
+        }
+    }
+}
+
+/// A recording's files as its writer has them: each track's WAV (its path, the part it
+/// is on), each track's peaks, their rate and format.
+struct Files<'a> {
+    outs: TrackOuts,
+    peaks: &'a mut PeaksOut,
+    rate: u32,
+    format: Format,
+}
+
+/// The writer: blocks to their files (and each track's peaks), headers up to date every
+/// 2 s, a new part near 4 GB; `first` once the first block is written.
 fn write_loop(
     rx: Receiver<Vec<Vec<f32>>>,
     back: SyncSender<Vec<Vec<f32>>>,
-    mut outs: Vec<(PathBuf, WavOut, u32)>,
-    rate: u32,
+    files: Files<'_>,
     frames: &AtomicU64,
     error: &Mutex<Option<String>>,
     ended: &AtomicBool,
+    mut first: Option<Box<dyn FnOnce() + Send>>,
 ) {
+    let Files {
+        mut outs,
+        peaks,
+        rate,
+        format,
+    } = files;
     let mut synced = Instant::now();
     let fail = |e: io::Error| *error.lock_ok() = Some(e.to_string());
     let mut stopped = false;
@@ -373,8 +655,9 @@ fn write_loop(
         };
         if let Some(block) = block {
             let n = block.first().map_or(0, Vec::len) as u64;
-            for ((path, w, part), samples) in outs.iter_mut().zip(&block) {
-                if w.data_bytes() + samples.len() as u64 * 4 > PART_BYTES {
+            let tracks = outs.iter_mut().zip(&block).zip(peaks.iter_mut());
+            for (((path, w, part), samples), pk) in tracks {
+                if w.data_bytes() + samples.len() as u64 * format.bytes() > PART_BYTES {
                     if let Err(e) = w.sync() {
                         fail(e);
                     }
@@ -384,7 +667,7 @@ fn write_loop(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let next = path.with_file_name(format!("{stem} part {part}.wav"));
-                    match wav_out(&next, rate) {
+                    match wav_out(&next, rate, format) {
                         Ok(n) => *w = n,
                         Err(e) => {
                             fail(e);
@@ -398,6 +681,13 @@ fn write_loop(
                     stopped = true;
                     break;
                 }
+                // (A peaks file that fails is dropped, never the recording.)
+                if let Some((p, pw)) = pk
+                    && let Err(e) = pw.push(samples)
+                {
+                    peaks_failed(p, &e);
+                    *pk = None;
+                }
             }
             if stopped {
                 // The recording ends at the first error (a full disk, a part that couldn't
@@ -410,6 +700,9 @@ fn write_loop(
             }
             frames.fetch_add(n, Ordering::Relaxed);
             let _ = back.try_send(block);
+            if let Some(f) = first.take() {
+                f();
+            }
         }
         if synced.elapsed() >= Duration::from_secs(2) {
             for (_, w, _) in &mut outs {
@@ -431,6 +724,14 @@ fn write_loop(
 
 /// The recordings under `root`, newest first: each folder's name, start, length, tracks.
 pub fn recordings(root: &Path) -> Vec<Value> {
+    recordings_by_time(root)
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect()
+}
+
+/// [`recordings`] with each folder's time, to be listed with another place's.
+pub fn recordings_by_time(root: &Path) -> Vec<(std::time::SystemTime, Value)> {
     let mut list: Vec<(std::time::SystemTime, Value)> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -442,15 +743,68 @@ pub fn recordings(root: &Path) -> Vec<Value> {
                 Ok(s) => (s.labels(), s.frames as f64 / s.rate.max(1) as f64),
                 Err(_) => return None,
             };
-            let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            // The site time of its first sample, when the desk had the site clock.
+            let start = std::fs::read(dir.join(SESSION))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .map_or(Value::Null, |v| v["start_site_ns"].clone());
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
             Some((
                 modified,
-                json!({"name": e.file_name().to_string_lossy(), "seconds": seconds, "tracks": tracks}),
+                json!({
+                    "name": e.file_name().to_string_lossy(),
+                    "seconds": seconds,
+                    "tracks": tracks,
+                    "start_site_ns": start,
+                    "markers": markers::listing(&dir),
+                    "peaks": has_peaks(&dir),
+                    "moves": dir.join(moves::FILE).is_file(),
+                }),
             ))
         })
         .collect();
     list.sort_by_key(|x| std::cmp::Reverse(x.0));
-    list.into_iter().map(|(_, v)| v).collect()
+    list
+}
+
+/// The tracks of the recording in `dir`, each with its number and its first file: by its
+/// `session.json`, each track's channel; else its WAV files by name, numbered from 1.
+pub fn track_files(dir: &Path) -> io::Result<Vec<(usize, PathBuf)>> {
+    if let Ok(b) = std::fs::read(dir.join(SESSION)) {
+        let v: Value = serde_json::from_slice(&b).map_err(idn_common::err::invalid_data)?;
+        let mut out = Vec::new();
+        for t in v["tracks"].as_array().into_iter().flatten() {
+            let file = t["file"].as_str().unwrap_or("");
+            // A file in the session's folder only.
+            if file.is_empty() || file.contains(['/', '\\', ':', '\0']) || file == ".." {
+                continue;
+            }
+            let n = t["channel"].as_u64().map_or(out.len() + 1, |n| n as usize);
+            out.push((n, dir.join(file)));
+        }
+        return Ok(out);
+    }
+    let mut wavs: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")))
+        .filter(|p| !later_part(p))
+        .collect();
+    wavs.sort();
+    Ok(wavs
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (i + 1, p))
+        .collect())
+}
+
+/// Whether every track of the recording in `dir` has its peaks file.
+pub fn has_peaks(dir: &Path) -> bool {
+    track_files(dir)
+        .is_ok_and(|t| !t.is_empty() && t.iter().all(|(_, f)| peaks::path_for(f).is_file()))
 }
 
 /// A block of a recording: each desk input it plays to, with its samples.
@@ -627,7 +981,7 @@ impl Session {
         v
     }
 
-    fn seek(&mut self, frame: u64) -> io::Result<()> {
+    pub(crate) fn seek(&mut self, frame: u64) -> io::Result<()> {
         for (w, _) in &mut self.files {
             w.seek(frame)?;
         }
@@ -636,7 +990,7 @@ impl Session {
 
     /// The next `n` frames, by desk input (`inputs` lists, each `n` long; silence past a
     /// file's end); `None` at the end.
-    fn read(&mut self, n: usize, inputs: usize) -> io::Result<Option<Block>> {
+    pub(crate) fn read(&mut self, n: usize, inputs: usize) -> io::Result<Option<Block>> {
         let mut any = false;
         let mut out = Vec::new();
         for (w, map) in &mut self.files {
@@ -659,9 +1013,23 @@ impl Session {
 pub enum Transport {
     Play,
     Pause,
-    /// To a time, seconds.
+    /// To a time, seconds (a section looped is let go when the time is out of it).
     Locate(f64),
     Loop(bool),
+    /// A section looped at a speed, its pitch kept: from where it plays when that is in
+    /// the section, else from its start. The same section again changes the speed alone.
+    Section(Section),
+    /// The section loop let go: on from where it is, at 1×.
+    Release,
+}
+
+/// A section of a recording looped: `from..to`, recording frames, at `speed` (0.5–1.5,
+/// pitch kept).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Section {
+    pub from: u64,
+    pub to: u64,
+    pub speed: f64,
 }
 
 struct PlayState {
@@ -677,16 +1045,23 @@ struct PlayState {
     underruns: u64,
     ended: bool,
     error: Option<String>,
+    /// The section looped (none: the recording as it is), and its changes counted: the
+    /// reader acts on each.
+    section: Option<Section>,
+    plan: u64,
 }
 
 /// A recording playing in place of the live inputs (virtual soundcheck): read ahead on a
 /// thread of its own, a block handed to the desk each tick.
 pub struct Soundcheck {
     pub name: String,
+    dir: PathBuf,
     labels: Vec<String>,
     pub inputs: Vec<usize>,
     rate: u32,
     frames: u64,
+    /// The stretcher's hop at the rate.
+    hop: usize,
     st: Arc<(Mutex<PlayState>, Condvar)>,
     stop: Arc<AtomicBool>,
     /// Blocks played, back to the reader to be freed there ([`Soundcheck::done`]).
@@ -701,9 +1076,217 @@ const AHEAD_SECS: usize = 2;
 /// wakes, which a block taken does).
 const USED_DEPTH: usize = 64;
 
+/// A crossfade at a section's turn, and where a change cuts what was read ahead, seconds.
+const FADE_SECS: f64 = 0.005;
+
+/// What was read ahead kept when the section loop changes while playing (the rest made
+/// again by the new plan), seconds; two blocks at least.
+const KEEP_SECS: f64 = 0.04;
+
+/// A section looped is this many of the stretcher's hops long at least.
+const SECTION_HOPS: usize = 4;
+
+/// Where playing goes on from at recording frame `at`: there, or the section's start
+/// when `at` is out of the section looped.
+fn start_in(section: Option<Section>, at: u64) -> u64 {
+    match section {
+        Some(s) if !(s.from..s.to).contains(&at) => s.from,
+        _ => at,
+    }
+}
+
+/// A crossfade's other side (the sound that would have gone on past a turn or a cut), by
+/// track, and how far it has gone.
+struct Fade {
+    tail: Vec<Vec<f32>>,
+    len: usize,
+    at: usize,
+}
+
+impl Fade {
+    /// `len` frames long; none under way.
+    fn new(len: usize) -> Fade {
+        Fade {
+            tail: Vec::new(),
+            len,
+            at: len,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.at = self.len;
+    }
+
+    /// Under way afresh from `tail` (`len` frames a track).
+    fn restart(&mut self, tail: Vec<Vec<f32>>) {
+        self.tail = tail;
+        self.at = 0;
+    }
+
+    /// Under way afresh from the blocks a cut dropped: their first frames.
+    fn restart_from_blocks(&mut self, tracks: usize, gone: &VecDeque<(u64, Block)>) {
+        let mut tail = vec![Vec::with_capacity(self.len); tracks];
+        for (_, b) in gone {
+            for (t, (_, v)) in tail.iter_mut().zip(b) {
+                let k = (self.len - t.len()).min(v.len());
+                t.extend_from_slice(&v[..k]);
+            }
+        }
+        for t in &mut tail {
+            t.resize(self.len, 0.0);
+        }
+        self.restart(tail);
+    }
+
+    /// Into frames `off..off + n` of `lanes` (the sound after the change, faded in), as
+    /// far as it still goes: the other side faded out under them.
+    fn mix<'a>(&mut self, lanes: impl Iterator<Item = &'a mut Vec<f32>>, off: usize, n: usize) {
+        let k = self.len.saturating_sub(self.at).min(n);
+        if k == 0 {
+            return;
+        }
+        let whole = (self.len + 1) as f32;
+        for (l, t) in lanes.zip(&self.tail) {
+            for i in 0..k {
+                let w = (self.at + i + 1) as f32 / whole;
+                l[off + i] = l[off + i] * w + t[self.at + i] * (1.0 - w);
+            }
+        }
+        self.at += k;
+    }
+}
+
+/// A section loop's stretcher: every track on its one timeline, from a place in the
+/// recording.
+struct Looper {
+    sx: Stretch,
+    /// The recording frame of the stretcher's input frame 0 (since its last reset).
+    base: u64,
+    /// The input fed, by track.
+    input: Vec<Vec<f32>>,
+}
+
+impl Looper {
+    fn new(tracks: usize, rate: u32) -> Looper {
+        Looper {
+            sx: Stretch::new(tracks, rate),
+            base: 0,
+            input: vec![Vec::new(); tracks],
+        }
+    }
+
+    /// The recording frame the next frame made plays (rounded down).
+    fn place(&self) -> u64 {
+        self.base + self.sx.position() as u64
+    }
+
+    /// Afresh at recording frame `at` (where the files are), at the section's speed.
+    fn start(&mut self, s: Section, at: u64) {
+        self.sx.set_speed(s.speed);
+        self.sx.reset();
+        self.base = at;
+    }
+
+    /// Up to `n` frames made into `out` (by track) from `off`, the stretcher given what
+    /// it asks for from the files (silence past their end): how many.
+    fn pull(
+        &mut self,
+        session: &mut Session,
+        inputs: usize,
+        out: &mut [Vec<f32>],
+        off: usize,
+        n: usize,
+    ) -> io::Result<usize> {
+        let want = self.sx.wanted(n);
+        let read = if want > 0 {
+            session.read(want, inputs)?
+        } else {
+            None
+        };
+        match read {
+            Some(b) => {
+                for (i, (_, v)) in self.input.iter_mut().zip(b) {
+                    *i = v;
+                }
+            }
+            None => {
+                for i in &mut self.input {
+                    i.clear();
+                    i.resize(want, 0.0);
+                }
+            }
+        }
+        let mut dst: Vec<&mut [f32]> = out.iter_mut().map(|o| &mut o[off..off + n]).collect();
+        Ok(self.sx.process(&self.input, &mut dst[..]))
+    }
+
+    /// The section loop's next `len` frames, by track, and the recording frame the first
+    /// plays. At the section's end it turns, sample-exact: on from its start, the sound
+    /// that would have gone on faded out under it.
+    fn render(
+        &mut self,
+        s: Section,
+        session: &mut Session,
+        inputs: usize,
+        len: usize,
+        fade: &mut Fade,
+    ) -> io::Result<(u64, Vec<Vec<f32>>)> {
+        let mut out = vec![vec![0f32; len]; self.input.len()];
+        let mut first = None;
+        let mut off = 0;
+        while off < len {
+            let end = s.to.saturating_sub(self.base) as f64;
+            let p = self.sx.position();
+            if p >= end {
+                self.turn(s, session, inputs, fade)?;
+                continue;
+            }
+            first.get_or_insert(self.base + p as u64);
+            // To the section's end at most: output frame `k` from here plays `p + k × speed`.
+            let n = (((end - p) / self.sx.speed()).ceil() as usize).clamp(1, len - off);
+            let got = self.pull(session, inputs, &mut out, off, n)?;
+            if got == 0 {
+                // (Not reached: it was given what it asked for.)
+                break;
+            }
+            fade.mix(out.iter_mut(), off, got);
+            off += got;
+        }
+        Ok((first.unwrap_or(s.from), out))
+    }
+
+    /// At the section's end: the next frames made (a crossfade's length) kept as the
+    /// fade's other side, and the stretcher started again at the section's start.
+    fn turn(
+        &mut self,
+        s: Section,
+        session: &mut Session,
+        inputs: usize,
+        fade: &mut Fade,
+    ) -> io::Result<()> {
+        let len = fade.len;
+        let mut tail = vec![vec![0f32; len]; self.input.len()];
+        let mut off = 0;
+        while off < len {
+            let got = self.pull(session, inputs, &mut tail, off, len - off)?;
+            if got == 0 {
+                break;
+            }
+            off += got;
+        }
+        // (A fade still under way goes on in it, as it would have been heard.)
+        fade.mix(tail.iter_mut(), 0, off);
+        fade.restart(tail);
+        session.seek(s.from)?;
+        self.start(s, s.from);
+        Ok(())
+    }
+}
+
 /// The soundcheck's reader: blocks read ahead into `st`'s queue, up to `ahead`; then (or
 /// at the end) it sleeps until the desk takes a block, a transport command comes, or
-/// `stop`.
+/// `stop`. Under a section loop the blocks are the stretcher's, every track on one
+/// timeline; a change to the loop cuts what was read ahead a few blocks on, crossfaded.
 fn read_ahead(
     mut session: Session,
     st: &(Mutex<PlayState>, Condvar),
@@ -717,6 +1300,24 @@ fn read_ahead(
     // Back at the start for a loop, nothing read since: a second end there means nothing
     // to play (a recording with no frames), ended rather than going round again at once.
     let mut wrapped = false;
+    // The desk input each of a block's tracks plays to, in its order.
+    let order: Vec<usize> = session
+        .files
+        .iter()
+        .flat_map(|(_, m)| m.iter().copied())
+        .filter(|&i| i < inputs)
+        .collect();
+    let tracks = order.len();
+    let rate = session.rate;
+    let keep = ((KEEP_SECS * f64::from(rate)) as usize)
+        .div_ceil(block.max(1))
+        .max(2);
+    let mut fade = Fade::new(((FADE_SECS * f64::from(rate)) as usize).max(1));
+    // The section loop played (none: the files as they are), the plan change last taken,
+    // and the stretcher (made at the first section).
+    let mut plan: Option<Section> = None;
+    let mut seen = 0;
+    let mut looper: Option<Looper> = None;
     loop {
         // The blocks the desk played, freed here (not on its clock thread).
         while used.try_recv().is_ok() {}
@@ -730,17 +1331,67 @@ fn read_ahead(
             // The blocks dropped and the files' seeks (up to one per track) outside the
             // lock: the desk's clock takes it each block.
             let gone = std::mem::take(&mut g.queue);
+            // The section loop as asked now (one the place is out of was let go).
+            (plan, seen) = (g.section, g.plan);
+            let to = start_in(plan, to);
             g.read_at = to;
             g.ended = false;
             wrapped = false;
+            fade.stop();
             drop(g);
             drop(gone);
             let r = session.seek(to);
+            if let Some(s) = plan {
+                looper
+                    .get_or_insert_with(|| Looper::new(tracks, rate))
+                    .start(s, to);
+            }
             let mut g = lock.lock_ok();
             if let Err(e) = r {
                 g.error = Some(e.to_string());
             }
             // Checked again from the top: another locate, or `stop`, may have come.
+            continue;
+        }
+        if g.plan != seen {
+            // The section loop changed: what was read ahead dropped but for the next few
+            // blocks (playing), and made again from there by the new plan, crossfaded.
+            seen = g.plan;
+            let kept = if g.playing {
+                keep.min(g.queue.len())
+            } else {
+                0
+            };
+            let gone = g.queue.split_off(kept);
+            let here = match (gone.front(), plan, looper.as_ref()) {
+                (Some(&(at, _)), _, _) => at,
+                (None, Some(_), Some(l)) => l.place(),
+                _ => g.read_at,
+            };
+            plan = g.section;
+            let to = start_in(plan, here);
+            g.read_at = to;
+            g.ended = false;
+            wrapped = false;
+            let playing = g.playing;
+            drop(g);
+            // (Paused, nothing heard is cut: no fade.)
+            if !playing {
+                fade.stop();
+            } else if !gone.is_empty() {
+                fade.restart_from_blocks(tracks, &gone);
+            }
+            drop(gone);
+            let r = session.seek(to);
+            if let Some(s) = plan {
+                looper
+                    .get_or_insert_with(|| Looper::new(tracks, rate))
+                    .start(s, to);
+            }
+            let mut g = lock.lock_ok();
+            if let Err(e) = r {
+                g.error = Some(e.to_string());
+            }
             continue;
         }
         if g.queue.len() >= ahead || g.ended {
@@ -751,10 +1402,34 @@ fn read_ahead(
         }
         let at = g.read_at;
         drop(g);
-        let r = session.read(block, inputs);
+        if let (Some(s), Some(l)) = (plan, looper.as_mut()) {
+            let r = l.render(s, &mut session, inputs, block, &mut fade);
+            let mut g = lock.lock_ok();
+            // A locate or a change meanwhile: the stretcher starts afresh for it.
+            if g.locate.is_some() || g.plan != seen {
+                continue;
+            }
+            match r {
+                Ok((pos, lanes)) => {
+                    g.queue
+                        .push_back((pos, order.iter().copied().zip(lanes).collect()));
+                    g.read_at = l.place();
+                }
+                Err(e) => {
+                    g.error = Some(e.to_string());
+                    g.ended = true;
+                }
+            }
+            continue;
+        }
+        let mut r = session.read(block, inputs);
+        if let Ok(Some(b)) = &mut r {
+            // (Just after a section loop was let go: the sound it played faded out.)
+            fade.mix(b.iter_mut().map(|(_, v)| v), 0, block);
+        }
         let mut g = lock.lock_ok();
         // A locate meanwhile: this block is from before it.
-        if g.locate.is_some() || g.read_at != at {
+        if g.locate.is_some() || g.read_at != at || g.plan != seen {
             continue;
         }
         match r {
@@ -770,7 +1445,7 @@ fn read_ahead(
                 drop(g);
                 let r = session.seek(0);
                 let mut g = lock.lock_ok();
-                if g.locate.is_some() || g.read_at != at {
+                if g.locate.is_some() || g.read_at != at || g.plan != seen {
                     continue;
                 }
                 match r {
@@ -827,6 +1502,8 @@ impl Soundcheck {
                 underruns: 0,
                 ended: false,
                 error: None,
+                section: None,
+                plan: 0,
             }),
             Condvar::new(),
         ));
@@ -842,15 +1519,39 @@ impl Soundcheck {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            dir: dir.to_owned(),
             labels,
             inputs: ins,
             rate,
             frames,
+            // (A stretcher of no tracks: its hop alone.)
+            hop: Stretch::new(0, rate).hop(),
             st,
             stop,
             used,
             thread: Some(thread),
         })
+    }
+
+    /// The recording's folder.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The recording's rate.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// The recording's length, frames.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// The shortest section [`Transport::Section`] should loop, frames: four of the
+    /// stretcher's hops.
+    pub fn section_min(&self) -> u64 {
+        (SECTION_HOPS * self.hop) as u64
     }
 
     /// A block [`Soundcheck::next`] gave, played: back to the reader, which frees it (the
@@ -881,6 +1582,10 @@ impl Soundcheck {
                 g.locate = Some(f);
                 g.played = f;
                 g.ended = false;
+                // Out of the section looped: let go (the reader takes it with the locate).
+                if g.section.is_some_and(|c| !(c.from..c.to).contains(&f)) {
+                    g.section = None;
+                }
             }
             Transport::Loop(on) => {
                 g.looped = on;
@@ -894,6 +1599,26 @@ impl Soundcheck {
                         // drop them, the last seconds never played.
                         g.ended = false;
                     }
+                }
+            }
+            Transport::Section(s) => {
+                let s = Section {
+                    to: s.to.min(self.frames),
+                    speed: if s.speed.is_nan() {
+                        1.0
+                    } else {
+                        s.speed.clamp(SPEED_MIN, SPEED_MAX)
+                    },
+                    ..s
+                };
+                if s.from < s.to && g.section != Some(s) {
+                    g.section = Some(s);
+                    g.plan += 1;
+                }
+            }
+            Transport::Release => {
+                if g.section.take().is_some() {
+                    g.plan += 1;
                 }
             }
         }
@@ -933,14 +1658,20 @@ impl Soundcheck {
 
     pub fn status(&self) -> Value {
         let g = self.st.0.lock_ok();
+        let secs = |f: u64| f as f64 / self.rate as f64;
         json!({
             "name": self.name,
             "tracks": self.labels,
             "inputs": self.inputs.iter().map(|i| i + 1).collect::<Vec<_>>(),
-            "seconds": self.frames as f64 / self.rate as f64,
-            "position": g.played as f64 / self.rate as f64,
+            "seconds": secs(self.frames),
+            "position": secs(g.played),
             "playing": g.playing,
             "loop": g.looped,
+            "section": g.section.map(|s| json!({
+                "from": secs(s.from),
+                "to": secs(s.to),
+                "speed": s.speed,
+            })),
             "ended": g.ended && g.queue.is_empty(),
             "underruns": g.underruns,
             "error": g.error,
@@ -970,14 +1701,14 @@ mod tests {
     fn a_track_in_parts_plays_as_one() {
         let dir = idn_common::testing::TempDir::new("mixer-parts");
         for (name, from) in [("01 Vox.wav", 0), ("01 Vox part 2.wav", 100)] {
-            let mut w = wav_out(&dir.join(name), 48_000).unwrap();
+            let mut w = wav_out(&dir.join(name), 48_000, Format::Float32).unwrap();
             let s: Vec<f32> = (from..from + 100).map(|i| i as f32 / 1000.0).collect();
             w.write(&s).unwrap();
             w.sync().unwrap();
         }
         // No session.json: one track (the part isn't a second one), 200 frames; a part
         // with no first part is a track of its own.
-        let mut w = wav_out(&dir.join("02 Bass part 2.wav"), 48_000).unwrap();
+        let mut w = wav_out(&dir.join("02 Bass part 2.wav"), 48_000, Format::Float32).unwrap();
         w.write(&[0.5; 50]).unwrap();
         w.sync().unwrap();
         let mut ses = Session::open(&dir).unwrap();
@@ -1087,7 +1818,7 @@ mod tests {
     #[test]
     fn an_empty_recording_ends_rather_than_spinning() {
         let root = dir("empty");
-        let mut w = wav_out(&root.join("01 Vox.wav"), 48_000).unwrap();
+        let mut w = wav_out(&root.join("01 Vox.wav"), 48_000, Format::Float32).unwrap();
         w.sync().unwrap();
         drop(w);
         let err = Soundcheck::open(&root, 96, 4, 48_000)
@@ -1107,6 +1838,8 @@ mod tests {
                 underruns: 0,
                 ended: false,
                 error: None,
+                section: None,
+                plan: 0,
             }),
             Condvar::new(),
         ));
@@ -1142,7 +1875,7 @@ mod tests {
     #[test]
     fn loop_on_at_the_end_keeps_what_is_read_ahead() {
         let root = dir("loop-end");
-        let mut w = wav_out(&root.join("01 Vox.wav"), 48_000).unwrap();
+        let mut w = wav_out(&root.join("01 Vox.wav"), 48_000, Format::Float32).unwrap();
         w.write(&[0.25; 400]).unwrap();
         w.sync().unwrap();
         drop(w);

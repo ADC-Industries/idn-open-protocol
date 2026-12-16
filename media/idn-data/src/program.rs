@@ -677,6 +677,11 @@ fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
             .library
             .previews(v)
             .map(|p| json!({"ok": true, "previews": p})),
+        // The library's sync size limit in MB, when given: {"mb"?} (0: none).
+        "lib_sync_max_mb" => app
+            .library
+            .sync_max_mb(v)
+            .map(|r| json!({"ok": true, "sync_max_mb": r["sync_max_mb"]})),
         "download_cancel" => dl.cancel(id()?).map(|()| json!({"ok": true})),
         "download_forget" => dl.forget(id()?).map(|()| json!({"ok": true})),
         "yt_dlp_update" => dl.tool().update().map(|()| json!({"ok": true})),

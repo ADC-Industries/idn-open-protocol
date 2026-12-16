@@ -12,7 +12,7 @@
 #
 # IDN_BUILD (default "napi") is the build's tag: give the release's TAG
 # (IDN_BUILD=TAG scripts/build-napi.sh) so scripts/release.sh takes the tarball;
-# scripts/package.sh --sidecar TAG runs it so.
+# scripts/package.sh --napi TAG runs it so.
 #
 # Out (NAPI_OUT, default target/napi):
 #   <VARIANT>/idn-site-manager.linux-<VARIANT>.node

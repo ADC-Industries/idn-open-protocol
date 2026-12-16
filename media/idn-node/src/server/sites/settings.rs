@@ -73,14 +73,13 @@ impl NodeCore {
             s.psk = r.psk;
             // The site's settings, then each service it switched (a message carries one
             // switch: each is a change of its own).
-            let changes = std::iter::once(crate::server::setting::change_from_message(
-                &r.as_message(),
-            ))
-            .chain(r.pushed_services().map(|(id, on)| Change {
-                service: Some((id, on)),
-                from_site: true,
-                ..Default::default()
-            }));
+            let changes =
+                std::iter::once(crate::server::setting::change_from_message(&r.as_message()))
+                    .chain(r.pushed_services().map(|(id, on)| Change {
+                        service: Some((id, on)),
+                        from_site: true,
+                        ..Default::default()
+                    }));
             for c in changes {
                 if let Err(e) = Prepared::new(c, &s).and_then(|p| apply_to(&mut s, &p).map(|_| ()))
                 {

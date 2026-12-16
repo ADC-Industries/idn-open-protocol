@@ -484,7 +484,7 @@ fn a_backup_input_takes_over_and_the_analyzer_listens() {
     // The analyzer: channel 1's sound, a 500 Hz peak.
     d.set_analyze(Some(0));
     let _ = run(&mut d, SCOPE / BLOCK + 1, input);
-    let spec = crate::dsp::spectrum(&d.scope(), rate(), 120);
+    let spec = crate::dsp::spectrum(&d.scope(), d.rate(), 120);
     let k = (0..120)
         .max_by(|&a, &b| spec[a].total_cmp(&spec[b]))
         .unwrap();

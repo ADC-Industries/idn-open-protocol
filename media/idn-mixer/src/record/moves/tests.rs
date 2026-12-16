@@ -1,0 +1,336 @@
+use super::*;
+use idn_common::testing::TempDir;
+
+fn keys(k: &[&str]) -> Keys {
+    k.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// A fader move of channel `ch` (from 0) at `at`.
+fn fader(at: u64, ch: usize, db: f64) -> Move {
+    Move {
+        at,
+        set: json!({"channels": {ch.to_string(): {"fader": db}}}),
+    }
+}
+
+/// The patch from `a` to `b`, applied to `a`, gives `b`; a fader move is one tiny leaf.
+#[test]
+fn a_change_patched_back_is_the_settings_after_it() {
+    let a = Settings::new(8);
+    type Change = fn(&mut Settings);
+    let changes: [(&str, Change); 5] = [
+        ("fader", |s| s.channels[3].fader = -6.0),
+        ("mute", |s| s.channels[0].mute = true),
+        ("eq band", |s| s.channels[1].eq[2].gain = 3.5),
+        ("send", |s| {
+            s.channels[2].sends[1].level = -12.0;
+            s.channels[2].sends[1].on = true;
+        }),
+        ("rename", |s| s.channels[4].name = "Pastor".into()),
+    ];
+    for (what, f) in changes {
+        let mut b = a.clone();
+        f(&mut b);
+        let p = change(&a, &b).unwrap_or_else(|| panic!("{what}: no patch"));
+        let mut v = serde_json::to_value(&a).unwrap();
+        apply(&mut v, &p);
+        let back: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(back, b, "{what}: {p}");
+    }
+    let mut b = a.clone();
+    b.channels[3].fader = -6.0;
+    assert_eq!(
+        change(&a, &b).unwrap(),
+        json!({"channels": {"3": {"fader": -6.0}}})
+    );
+    // Several at once: one patch.
+    b.channels[1].eq[2].gain = 3.5;
+    let mut v = serde_json::to_value(&a).unwrap();
+    apply(&mut v, &change(&a, &b).unwrap());
+    assert_eq!(serde_json::from_value::<Settings>(v).unwrap(), b);
+    assert_eq!(change(&a, &a), None);
+}
+
+/// What is not part of a mix makes no move: the X32, the headphones, solo.
+#[test]
+fn what_is_not_a_mix_makes_no_move() {
+    let a = Settings::new(4);
+    let mut b = a.clone();
+    b.x32.address = "10.0.0.9".into();
+    b.record_format = "pcm24".into();
+    b.monitor.fader = -20.0;
+    b.channels[0].solo = true;
+    b.aux[0].listen = true;
+    assert_eq!(change(&a, &b), None);
+}
+
+/// A plugin's state is never in a move: a mark where it changed, the rest as any change.
+#[test]
+fn a_plugins_state_is_a_mark() {
+    let mut a = Settings::new(2);
+    a.channels[1].inserts.push(Insert {
+        key: "clap:/x.clap#comp".into(),
+        name: "Comp".into(),
+        bypass: false,
+        state: "QUJD".repeat(1000).into(),
+    });
+    let mut b = a.clone();
+    b.channels[1].inserts[0].state = "REVG".repeat(1000).into();
+    assert_eq!(
+        change(&a, &b).unwrap(),
+        json!({"channels": {"1": {"inserts": {"0": {"plugin_state": true}}}}})
+    );
+    let mut c = a.clone();
+    c.channels[1].inserts[0].bypass = true;
+    assert_eq!(
+        change(&a, &c).unwrap(),
+        json!({"channels": {"1": {"inserts": {"0": {"bypass": true}}}}})
+    );
+    // Applied, the state is kept; the mark changes nothing.
+    let mut s = a.clone();
+    apply_to(&mut s, &[change(&a, &c).unwrap(), change(&a, &b).unwrap()]).unwrap();
+    assert!(s.channels[1].inserts[0].bypass);
+    assert_eq!(
+        s.channels[1].inserts[0].state,
+        a.channels[1].inserts[0].state
+    );
+    // A plugin added: whole, its state a mark.
+    let mut d = a.clone();
+    d.channels[0].inserts.push(Insert {
+        key: "clap:/y.clap#eq".into(),
+        state: "WFla".into(),
+        ..Default::default()
+    });
+    let p = change(&a, &d).unwrap();
+    assert_eq!(
+        p["channels"]["0"]["inserts"][0]["plugin_state"], true,
+        "{p}"
+    );
+    assert!(!p.to_string().contains("WFla"), "{p}");
+}
+
+/// A drag of moves every 5 ms: at most one move of that leaf in 10 ms, its last value
+/// written; another leaf goes at once.
+#[test]
+fn moves_are_coalesced() {
+    let rate = 48_000;
+    let window = u64::from(rate) * COALESCE_MS / 1000;
+    let mut c = Coalescer::new(rate);
+    let mut out = Vec::new();
+    for k in 0..=43u64 {
+        let at = k * 240;
+        out.extend(c.push(at, &fader(at, 0, -(k as f64)).set));
+    }
+    // (The last held back: 10 ms after the one at 10080 has not come yet.)
+    let mute = c.push(10_400, &json!({"channels": {"1": {"mute": true}}}));
+    assert_eq!(mute.len(), 1);
+    assert_eq!(mute[0].at, 10_400);
+    assert_eq!(mute[0].set, json!({"channels": {"1": {"mute": true}}}));
+    out.extend(mute);
+    let held = c.flush();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].at, 10_080 + window, "a window after the last");
+    out.extend(held);
+    let fades: Vec<(u64, f64)> = out
+        .iter()
+        .filter_map(|m| Some((m.at, m.set["channels"]["0"]["fader"].as_f64()?)))
+        .collect();
+    assert!(fades.len() <= 23, "{fades:?}");
+    assert!(fades.len() >= 18, "{fades:?}");
+    for w in fades.windows(2) {
+        assert!(w[1].0 >= w[0].0 + window, "{fades:?}");
+    }
+    assert_eq!(fades[0], (0, 0.0));
+    assert_eq!(fades.last().unwrap().1, -43.0, "the last value kept");
+    assert!(c.flush().is_empty());
+}
+
+/// The settings at a sample: the base and every move up to it, from a checkpoint or
+/// not; the moves between two samples.
+#[test]
+fn the_settings_at_a_time() {
+    let rate = 1000;
+    let base = serde_json::to_value(Settings::new(4)).unwrap();
+    let mut log = Log::new(rate);
+    // A fader move every 100 ms for 100 s, and a mute at 50 s.
+    log.add((1..=1000u64).map(|i| fader(i * 100, 0, -(i as f64) / 10.0)));
+    log.add([Move {
+        at: 50_000,
+        set: json!({"channels": {"2": {"mute": true}}}),
+    }]);
+    let p = Player::new(base.clone(), &log);
+    assert_eq!(p.len(), 1001);
+    assert!(!p.checkpoints.is_empty(), "checkpoints kept");
+    let by_hand = |t: u64| {
+        let mut v = base.clone();
+        for m in log.moves.iter().filter(|m| m.at <= t) {
+            apply(&mut v, &m.set);
+        }
+        v
+    };
+    for t in [0, 50, 100, 49_999, 50_000, 61_234, 99_999, 100_000, 500_000] {
+        assert_eq!(p.at(t), by_hand(t), "at {t}");
+    }
+    assert_eq!(p.at(0)["channels"][0]["fader"], 0.0);
+    assert_eq!(p.at(1_250)["channels"][0]["fader"], -1.2);
+    assert_eq!(p.at(50_000)["channels"][2]["mute"], true);
+    assert_eq!(p.at(49_999)["channels"][2]["mute"], false);
+    assert_eq!(p.due(100, 400).len(), 3);
+    assert_eq!(p.due(49_950, 50_000).len(), 2);
+    assert!(p.due(400, 400).is_empty());
+    assert!(p.automated(&keys(&["channels", "0", "fader"])));
+    assert!(
+        p.automated(&keys(&["channels", "0"])),
+        "a whole it is part of"
+    );
+    assert!(!p.automated(&keys(&["channels", "1", "fader"])));
+}
+
+/// A channel, a control on every channel, a control on one, a path from the top.
+#[test]
+fn what_a_selection_takes() {
+    let ch2 = Select {
+        channel: Some(2),
+        control: None,
+    };
+    assert!(ch2.matches(&keys(&["channels", "1", "fader"])));
+    assert!(ch2.matches(&keys(&["channels", "1", "eq", "2", "gain"])));
+    assert!(!ch2.matches(&keys(&["channels", "0", "fader"])));
+    assert!(!ch2.matches(&keys(&["main", "fader"])));
+    let faders = Select {
+        channel: None,
+        control: Some("fader".into()),
+    };
+    assert!(faders.matches(&keys(&["channels", "5", "fader"])));
+    assert!(!faders.matches(&keys(&["channels", "5", "mute"])));
+    let eq1 = Select {
+        channel: Some(1),
+        control: Some("eq".into()),
+    };
+    assert!(eq1.matches(&keys(&["channels", "0", "eq", "2", "gain"])));
+    assert!(!eq1.matches(&keys(&["channels", "1", "eq", "2", "gain"])));
+    let band = Select {
+        channel: Some(1),
+        control: Some("eq.2".into()),
+    };
+    assert!(
+        band.matches(&keys(&["channels", "0", "eq"])),
+        "the whole EQ"
+    );
+    assert!(!band.matches(&keys(&["channels", "0", "eq", "3", "gain"])));
+    let main = Select {
+        channel: None,
+        control: Some("main.fader".into()),
+    };
+    assert!(main.matches(&keys(&["main", "fader"])));
+    assert!(!main.matches(&keys(&["main", "mute"])));
+    assert!(Select::default().matches(&keys(&["anything"])));
+    let ignore = [ch2, faders];
+    let p = json!({"channels": {"0": {"fader": -3.0, "mute": true}, "1": {"pan": 0.5}}});
+    assert_eq!(
+        filter(&p, |k| !ignored(&ignore, k)),
+        Some(json!({"channels": {"0": {"mute": true}}}))
+    );
+}
+
+/// Moves made by hand over a log: the touched leaf's old moves between the touch's first
+/// and last change go, the others stay.
+#[test]
+fn a_touch_replaces_only_its_leaves_in_its_span() {
+    let rate = 1000;
+    let mut log = Log::new(rate);
+    log.add((0..=10u64).map(|s| fader(s * 1000, 0, -(s as f64))));
+    log.add([Move {
+        at: 5000,
+        set: json!({"channels": {"0": {"mute": true}}}),
+    }]);
+    let overlay = [
+        fader(3500, 0, -30.0),
+        fader(4000, 0, -31.0),
+        fader(6000, 0, -32.0),
+    ];
+    log.merge(&overlay);
+    let faders: Vec<(u64, f64)> = log
+        .moves
+        .iter()
+        .filter_map(|m| Some((m.at, m.set["channels"]["0"]["fader"].as_f64()?)))
+        .collect();
+    assert_eq!(
+        faders,
+        [
+            (0, 0.0),
+            (1000, -1.0),
+            (2000, -2.0),
+            (3000, -3.0),
+            (3500, -30.0),
+            (4000, -31.0),
+            (6000, -32.0),
+            (7000, -7.0),
+            (8000, -8.0),
+            (9000, -9.0),
+            (10_000, -10.0)
+        ]
+    );
+    // The mute at 5 s kept, alone in its move (the fader's leaf there taken out).
+    let at5: Vec<&Move> = log.moves.iter().filter(|m| m.at == 5000).collect();
+    assert_eq!(at5.len(), 1);
+    assert_eq!(at5[0].set, json!({"channels": {"0": {"mute": true}}}));
+}
+
+/// Moves appended line by line read back; a torn last line skipped, and the next move
+/// on a line of its own; a rewrite keeps the file before it.
+#[test]
+fn the_file_line_by_line() {
+    let dir = TempDir::new("mixer-moves-file");
+    assert_eq!(Log::load(dir.path(), 48_000).unwrap(), None);
+    let mut a = Appender::new(dir.path(), 48_000);
+    for m in [
+        fader(10, 0, -1.0),
+        fader(2000, 1, -2.0),
+        fader(4000, 0, -3.0),
+    ] {
+        a.put(&m).unwrap();
+    }
+    a.sync().unwrap();
+    let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    let head: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(head, json!({"at": 0, "rate": 48_000, "base": "desk.json"}));
+    assert_eq!(
+        serde_json::from_str::<Value>(lines[1]).unwrap(),
+        json!({"at": 10, "set": {"channels": {"0": {"fader": -1.0}}}})
+    );
+    let log = Log::load(dir.path(), 0).unwrap().unwrap();
+    assert_eq!((log.rate, log.base.as_str()), (48_000, "desk.json"));
+    assert_eq!(
+        log.moves,
+        [
+            fader(10, 0, -1.0),
+            fader(2000, 1, -2.0),
+            fader(4000, 0, -3.0)
+        ]
+    );
+    drop(a);
+    // Cut off mid-line.
+    let mut f = OpenOptions::new()
+        .append(true)
+        .open(dir.join(FILE))
+        .unwrap();
+    f.write_all(br#"{"at": 5000, "set": {"chan"#).unwrap();
+    drop(f);
+    assert_eq!(Log::load(dir.path(), 0).unwrap().unwrap().moves.len(), 3);
+    let mut a = Appender::new(dir.path(), 48_000);
+    a.put(&fader(6000, 2, -4.0)).unwrap();
+    a.sync().unwrap();
+    let log = Log::load(dir.path(), 0).unwrap().unwrap();
+    assert_eq!(log.moves.len(), 4);
+    assert_eq!(log.moves[3], fader(6000, 2, -4.0));
+    // Rewritten whole: the file before it kept beside it.
+    let before = std::fs::read(dir.join(FILE)).unwrap();
+    let mut l = log.clone();
+    l.remove(0, u64::MAX, |_| true);
+    l.save(dir.path()).unwrap();
+    assert_eq!(std::fs::read(dir.join(BACKUP)).unwrap(), before);
+    assert!(Log::load(dir.path(), 0).unwrap().unwrap().moves.is_empty());
+}

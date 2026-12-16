@@ -89,9 +89,9 @@ fn keep_open<T>(
 }
 
 impl Cards {
-    /// Opens the cards asked for; one that can't be opened says why in [`Cards::status`]
-    /// and is tried again. The desk's outputs play on what `out_lane` holds: the output
-    /// card's lane, set here as the card opens (again).
+    /// Opens the cards asked for, at the desk's `rate` (Hz); one that can't be opened says
+    /// why in [`Cards::status`] and is tried again. The desk's outputs play on what
+    /// `out_lane` holds: the output card's lane, set here as the card opens (again).
     pub fn start(
         input: Option<CardIn>,
         output: Option<CardOut>,
@@ -99,6 +99,7 @@ impl Cards {
         out_lane: CardOutLane,
         latency_ms: u32,
         block: usize,
+        rate: u32,
     ) -> Cards {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(json!({})));
@@ -121,13 +122,13 @@ impl Cards {
                     return None;
                 }
                 let (frames, at) = *c.0.lock_ok();
-                (at != 0).then_some((frames, at, crate::desk::rate_hz()))
+                (at != 0).then_some((frames, at, rate))
             }))
         } else if input.is_some() {
             let c = counted.clone();
             Some(Arc::new(move || {
                 let (frames, at) = *c.0.lock_ok();
-                (at != 0).then_some((frames, at, crate::desk::rate_hz()))
+                (at != 0).then_some((frames, at, rate))
             }))
         } else {
             None
@@ -148,7 +149,7 @@ impl Cards {
                         let cfg = CaptureConfig {
                             device: c.device.clone(),
                             channels: c.channels,
-                            sample_rate: crate::desk::rate_hz(),
+                            sample_rate: rate,
                             // The card's period the desk's block (128 frames
                             // whatever the block), each handed on as it comes.
                             block_ms: 0,
@@ -189,7 +190,7 @@ impl Cards {
                             latency_ms,
                             max_correction_ppm: 1000.0,
                             device_buffer: Some(block as u32),
-                            sample_rate: Some(crate::desk::rate_hz()),
+                            sample_rate: Some(rate),
                             channels: None,
                         })?;
                         let lane = Arc::new(p.lane());

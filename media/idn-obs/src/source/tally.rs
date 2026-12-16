@@ -2,6 +2,9 @@
 //! followed, and each source's program and preview tally worked out.
 
 use super::*;
+use idn_common::sync::LockOk as _;
+use idn_plugin_kit::TallyHandle;
+use std::sync::Mutex;
 
 /// A live IDN source for tally: its address (which source it is; never used to reach it)
 /// and a weak reference, made strong only for the moment of use (OBS may destroy a source
@@ -22,16 +25,17 @@ impl Drop for Registered {
 }
 
 /// Every live IDN source, for the frontend events to recompute tally.
-static SOURCES: Mutex<Vec<(Registered, Arc<Shared>)>> = Mutex::new(Vec::new());
+static SOURCES: Mutex<Vec<(Registered, TallyHandle)>> = Mutex::new(Vec::new());
 
-/// `source` listed for tally (a weak reference of its own taken).
-pub(super) fn tally_register(source: *mut ffi::obs_source_t, shared: Arc<Shared>) {
+/// `source` listed for tally with its receiving thread's `tally` (a weak reference of its
+/// own taken).
+pub(super) fn tally_register(source: *mut ffi::obs_source_t, tally: TallyHandle) {
     // SAFETY: our source, alive (`update` is called for a live source only).
     let weak = unsafe { ffi::obs_source_get_weak_source(source) };
     if !weak.is_null() {
         SOURCES
             .lock_ok()
-            .push((Registered { key: source, weak }, shared));
+            .push((Registered { key: source, weak }, tally));
     }
 }
 
@@ -82,7 +86,7 @@ unsafe extern "C" fn on_frontend_event(event: ffi::obs_frontend_event, _: *mut c
 pub(super) fn recompute_tally() {
     // Each source made strong under the list's lock (a destroyed one gives null: left
     // out), used after it, released at the end.
-    let list: Vec<(SourcePtr, Arc<Shared>)> = SOURCES
+    let list: Vec<(SourcePtr, TallyHandle)> = SOURCES
         .lock_ok()
         .iter()
         .filter_map(|(r, sh)| {
@@ -108,7 +112,7 @@ pub(super) fn recompute_tally() {
         } else {
             ffi::obs_scene_from_source(preview_scene)
         };
-        for (src, shared) in &list {
+        for (src, tally) in &list {
             let program = ffi::obs_source_active(src.0);
             let mut preview = false;
             if !scene.is_null() {
@@ -117,7 +121,10 @@ pub(super) fn recompute_tally() {
                     preview = !ffi::obs_scene_find_source_recursive(scene, name).is_null();
                 }
             }
-            shared.set_tally(program, preview && !program);
+            tally.set(Tally {
+                program,
+                preview: preview && !program,
+            });
         }
         if !preview_scene.is_null() {
             ffi::obs_source_release(preview_scene);

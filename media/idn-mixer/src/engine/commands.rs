@@ -95,6 +95,21 @@ impl Console {
                     .map(|_| ())
             }
             "record_stop" => self.record_stop().map(|_| ()),
+            // Markers (§M.13): placed while recording, or on any recording.
+            "record_marker" | "marker_add" | "marker_set" | "marker_delete" => {
+                self.marker_command(cmd, v, None).map(|_| ())
+            }
+            // A recording's desk settings, waveform data and place (§M.34).
+            "recording_desk" | "snapshot_from_recording" | "peaks_make" | "recording_move" => {
+                self.recording_command(cmd, v).map(|_| ())
+            }
+            // A recording's mix moves (§M.35); their playback, an offline desk's.
+            "moves" | "moves_set" | "moves_play" | "moves_record" | "moves_ignore" => {
+                self.moves_command(cmd, v).map(|_| ())
+            }
+            // Exports (§M.33), an offline desk's.
+            "render" => self.render(v).map(|_| ()),
+            "render_cancel" => self.render_cancel(v["id"].as_u64()),
             "soundcheck" => self.soundcheck(v["name"].as_str()),
             "soundcheck_transport" => {
                 use crate::record::Transport;
@@ -109,6 +124,17 @@ impl Console {
                     _ => Err("action: play, pause, locate or loop".into()),
                 }
             }
+            "soundcheck_loop" => self.soundcheck_loop(v),
+            // The track player (§M.32).
+            "player_load" => self.player_command(cmd, v),
+            "player_play" => self.player_command(cmd, v),
+            "player_pause" => self.player_command(cmd, v),
+            "player_stop" => self.player_command(cmd, v),
+            "player_next" => self.player_command(cmd, v),
+            "player_jump" => self.player_command(cmd, v),
+            "player_loop" => self.player_command(cmd, v),
+            "player_count_in" => self.player_command(cmd, v),
+            "player_patch" => self.player_command(cmd, v),
             "soundcheck_live" => match num("n") {
                 Some(n) => self.soundcheck_live(n, v["live"].as_bool().unwrap_or(true)),
                 None => Err("n: the channel, from 1".into()),
@@ -465,7 +491,8 @@ impl Console {
     }
 
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
-    /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`.
+    /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`,
+    /// `feedback`, `record_format`, `recordings_place`.
     /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
     /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
@@ -595,6 +622,21 @@ impl Console {
             // with the rest of the settings).
             if let Some(v) = patch.get("feedback") {
                 s.feedback = patched(&s.feedback, v)?;
+            }
+            // The recorder's track format and where new recordings go (§M.34).
+            if let Some(v) = patch.get("record_format") {
+                let f = v.as_str().unwrap_or("");
+                if !crate::desk::RECORD_FORMATS.contains(&f) {
+                    return Err("record_format: \"float32\" or \"pcm24\"".into());
+                }
+                s.record_format = f.to_owned();
+            }
+            if let Some(v) = patch.get("recordings_place") {
+                let p = v.as_str().unwrap_or("");
+                if !crate::desk::RECORDINGS_PLACES.contains(&p) {
+                    return Err("recordings_place: \"library\" or \"folder\"".into());
+                }
+                s.recordings_place = p.to_owned();
             }
             // The X32 whose preamps the desk controls (§M.23.1): "", "auto", an address.
             if let Some(a) = patch.get("x32").and_then(|x| x.get("address")) {
@@ -792,6 +834,8 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "clock",
     "iem_control",
     "iem_meter_hz",
+    "record_format",
+    "recordings_place",
 ];
 
 /// A `desk` patch without those keys given as null.

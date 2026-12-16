@@ -316,6 +316,7 @@ impl Index {
             p.seq = self.seq;
             p.trash_days = self.trash_days;
             p.previews = self.previews;
+            p.sync_max_mb = self.sync_max_mb;
             p.roots = self.roots.clone();
             p.sets = self.sets.clone();
             p.top_sets = self.top_sets.clone();

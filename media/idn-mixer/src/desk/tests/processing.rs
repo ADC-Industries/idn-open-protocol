@@ -228,7 +228,7 @@ fn switching_noise_suppression_doesnt_click() {
         }
         worst
     };
-    let per_second = (rate() as usize) / BLOCK;
+    let per_second = (d.rate() as usize) / BLOCK;
     let _settle = bend(&mut d, 0, per_second);
     let steady = bend(&mut d, per_second, per_second);
     assert!(steady > 0.0);
@@ -331,7 +331,7 @@ fn keyed_ducker_expander_hold_and_parallel_compression() {
             ..Default::default()
         };
         d.set(s, false);
-        let blocks = (0.1 * rate()) as usize / BLOCK;
+        let blocks = (0.1 * d.rate()) as usize / BLOCK;
         run(&mut d, 50, |b| vec![sine(500.0, 0.5, b * BLOCK)]);
         // Under the threshold (−40 dB), 100 ms on.
         let out = run(&mut d, blocks, |b| vec![sine(500.0, db(-40.0), b * BLOCK)]);

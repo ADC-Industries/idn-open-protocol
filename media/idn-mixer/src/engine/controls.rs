@@ -285,6 +285,12 @@ pub fn controls() -> Value {
         "about": "auto: the card, else site time, else its own; device: the transmitter clock_device names"});
     v["desk"]["iem_meter_hz"] = json!({"options": crate::iem::METER_HZ_ALLOWED,
         "default": crate::iem::METER_HZ, "unit": "Hz", "about": "meter messages a second to each phone that asks; 0: none"});
+    // The recorder's track format and where new recordings go (§M.34).
+    v["desk"]["record_format"] = json!({"options": crate::desk::RECORD_FORMATS,
+        "default": crate::desk::RECORD_FORMATS[0], "about": "from the next recording"});
+    v["desk"]["recordings_place"] = json!({"options": crate::desk::RECORDINGS_PLACES,
+        "default": crate::desk::RECORDINGS_PLACES[0],
+        "about": "library: the media library's Recordings when this machine has one, else the desk's folder"});
     // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
     v["bus"]["feedback"] = json!({"options": options(&[(json!("off"), "Off"), (json!("detect"), "Detect"), (json!("notch"), "Detect and notch")]),
         "default": "off", "about": "the aux buses are on detect on a new desk"});
@@ -306,6 +312,9 @@ pub fn controls() -> Value {
     });
     // In the IEM flow (§M.26), and an IEM mix's levels (`iem_mix`).
     v["channel"]["iem"] = json!({"options": [false, true], "default": false, "label": "IEM"});
+    // For the musicians' ears only (§M.32).
+    v["channel"]["iem_only"] =
+        json!({"options": [false, true], "default": false, "label": "IEM only"});
     v["iem_mix"] = json!({
         "master_db": level(0.0, f64::from(idn_iem::levels::LEVEL_MAX)),
         "level_db": level(0.0, f64::from(idn_iem::levels::LEVEL_MAX)),

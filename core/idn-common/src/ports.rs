@@ -75,6 +75,11 @@ pub const DISPLAY_LAN: u16 = 29223;
 pub const IEM: u16 = 29224;
 /// The same for the desk in a network-audio device's rings (R.33).
 pub const NET_DESK_IEM: u16 = 29225;
+/// The offline desk a Node starts on a recording (idn-mixer.md §M.33): its API
+/// (loopback), beside the machine's live desks.
+pub const OFFLINE_DESK: u16 = 29226;
+/// That desk's API on the network (HTTPS).
+pub const OFFLINE_DESK_LAN: u16 = 29227;
 
 /// Multicast, the proxy video (`vmclq`).
 pub const MCAST_PROXY: u16 = 29250;
@@ -131,6 +136,8 @@ pub const SERVICES: &[u16] = &[
     DISPLAY_LAN,
     IEM,
     NET_DESK_IEM,
+    OFFLINE_DESK,
+    OFFLINE_DESK_LAN,
 ];
 
 /// The media range this process uses: [`MEDIA_FIRST`]..=[`MEDIA_LAST`] unless an

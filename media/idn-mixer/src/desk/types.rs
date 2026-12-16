@@ -650,6 +650,11 @@ pub struct Channel {
     /// processing, before its fader and mute. A linked pair is marked as one (both sides).
     /// Taken from a snapshot only with its IEM mixes (`include_iem`).
     pub iem: bool,
+    /// For the musicians' ears only (a click, a guide): it reaches the IEM flow (and the
+    /// headphones by solo), never the main, aux, group, FX or stream buses (so never a
+    /// matrix mix either), talkback's buses or a multitrack recording. Kept with the desk,
+    /// not taken from snapshots.
+    pub iem_only: bool,
 }
 
 impl Default for Channel {
@@ -701,6 +706,7 @@ impl Default for Channel {
             follows: String::new(),
             safe: false,
             iem: false,
+            iem_only: false,
         }
     }
 }
@@ -939,6 +945,18 @@ pub struct Settings {
     /// Feedback detection's thresholds and notches (§M.31; each bus's `feedback` says
     /// whether it is watched). Kept with the desk, not taken from snapshots.
     pub feedback: crate::feedback::FeedbackSettings,
+    /// The track player's patch (§M.32): each stem role (lower case) to the desk channel
+    /// (from 1) it plays on; a stereo role on a linked pair's first channel. Kept with the
+    /// desk, not taken from snapshots.
+    pub player_patch: BTreeMap<String, usize>,
+    /// The recorder's track format (§M.34): one of [`RECORD_FORMATS`] (`"float32"` by
+    /// default, `"pcm24"`), fixed for a recording at its start. Kept with the desk, not
+    /// taken from snapshots.
+    pub record_format: String,
+    /// Where new recordings go (§M.34): `"library"` (the media library's recordings, when
+    /// this machine has a library; else as `"folder"`) or `"folder"` (the desk's
+    /// recordings folder). Kept with the desk, not taken from snapshots.
+    pub recordings_place: String,
 }
 
 /// A named output endpoint: some desk outputs published as their own

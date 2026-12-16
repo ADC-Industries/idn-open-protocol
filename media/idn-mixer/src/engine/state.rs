@@ -41,7 +41,7 @@ impl Console {
         // The delays the desk knows (§M.28.2), ms: its network lanes' (the longest, else
         // the configured latency), a block, its plugins, its noise suppression, its
         // longest output delay.
-        let ms_of = |samples: f64| (samples * 100_000.0 / f64::from(rate_hz())).round() / 100.0;
+        let ms_of = |samples: f64| (samples * 100_000.0 / f64::from(sh.rate)).round() / 100.0;
         let input_ms = sh
             .lanes
             .lock_ok()
@@ -52,7 +52,7 @@ impl Console {
         let block_ms = ms_of(sh.desk.lock_ok().block() as f64);
         let plugin_ms = ms_of(f64::from(sh.desk.lock_ok().plugin_latency()));
         let denoise_ms = if s.channels.iter().any(|c| c.denoise) {
-            ms_of(idn_dsp::denoise::latency(rate_hz()) as f64)
+            ms_of(idn_dsp::denoise::latency(sh.rate) as f64)
         } else {
             0.0
         };
@@ -159,6 +159,10 @@ impl Console {
         let problems = self.problems();
         // Feedback detection's rings and notches (§M.31), the desk let go.
         let feedback = json!(sh.feedback.lock_ok().view(&s));
+        // The track player (§M.32).
+        let player = self.player_state();
+        // Mix moves (§M.35).
+        let moves = self.moves_state();
         let st = DeskState {
             version: self.version(),
             name: sh.cfg.name.clone(),
@@ -178,7 +182,7 @@ impl Console {
             presets,
             plugins: json!({
                 "running": sh.plugins.running(),
-                "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(rate_hz()),
+                "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(sh.rate),
                 "errors": sh.plugins.errors(),
                 "restarts": plugin_restarts,
                 // What the host was in when it last crashed.
@@ -201,6 +205,10 @@ impl Console {
             }),
             record: json!(record),
             soundcheck: json!(soundcheck),
+            offline: sh.cfg.offline,
+            render: sh.cfg.offline.then(|| self.render_state()),
+            player,
+            moves,
             recordings_dir: self.recordings_dir().to_string_lossy().into_owned(),
             receivers: json!(sh.out.receivers()),
             listeners: self.listeners_state(),
@@ -208,7 +216,7 @@ impl Console {
             network_audio,
             block_ms: sh.block_us.load(Ordering::Relaxed) as f64 / 1000.0,
             block,
-            rate: crate::desk::rate_hz(),
+            rate: sh.rate,
             rate_fixed: sh
                 .cfg
                 .rate
@@ -310,11 +318,11 @@ impl Console {
         // −144 dB).
         if fresh {
             std::thread::sleep(Duration::from_secs_f64(
-                crate::desk::SCOPE as f64 / f64::from(rate_hz()) + 0.02,
+                crate::desk::SCOPE as f64 / f64::from(self.shared.rate) + 0.02,
             ));
         }
         let x = self.shared.desk.lock_ok().scope();
-        let bands: Vec<f32> = crate::dsp::spectrum(&x, rate(), 120)
+        let bands: Vec<f32> = crate::dsp::spectrum(&x, self.shared.rate as f32, 120)
             .into_iter()
             .map(|v| (v * 10.0).round() / 10.0)
             .collect();
@@ -461,6 +469,19 @@ pub struct DeskState {
     pub record: Value,
     /// The virtual soundcheck (§M.13).
     pub soundcheck: Value,
+    /// Whether this is an offline desk (§M.33): it plays recordings and makes exports,
+    /// and has no output on the network but the endpoints it was given.
+    pub offline: bool,
+    /// An offline desk's exports: the one under way, those waiting, the last one's end;
+    /// null on any other desk.
+    pub render: Option<Value>,
+    /// The track player (§M.32): its set list, where it is, its unpatched roles; null while
+    /// nothing is loaded.
+    pub player: Value,
+    /// Mix moves (§M.35): `{recording, count, play, record, ignore, dropped}` for the
+    /// recording being made (a live desk) or the one loaded (an offline desk); null with
+    /// neither.
+    pub moves: Value,
     pub recordings_dir: String,
     /// Receivers of the desk's output.
     pub receivers: Value,

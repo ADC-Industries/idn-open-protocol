@@ -73,7 +73,7 @@ impl Desk {
 
     /// Before a block: listen for the click on the test's input.
     pub(super) fn round_trip_listen(&mut self, input: &[Vec<f32>]) {
-        let give_up = (GIVE_UP_S * rate()) as usize / self.block.max(1);
+        let give_up = (GIVE_UP_S * self.rate()) as usize / self.block.max(1);
         let got = |i: usize| input.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
         self.round_trip = match std::mem::take(&mut self.round_trip) {
             // (Its output is silent meanwhile: what it still hears is something else.)

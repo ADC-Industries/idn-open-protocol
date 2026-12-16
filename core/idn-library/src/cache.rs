@@ -748,7 +748,11 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
                 .find(|id| {
                     !current(&st, id)
                         && retry_ok(&st, id)
-                        && st.catalog.as_ref().is_none_or(|cat| cat.item(id).is_some())
+                        // (A recording is a folder: read in place, never one file here.)
+                        && st.catalog.as_ref().is_none_or(|cat| {
+                            cat.item(id)
+                                .is_some_and(|it| it.kind != crate::recording::KIND)
+                        })
                 })
                 .cloned();
             pick.and_then(|id| {

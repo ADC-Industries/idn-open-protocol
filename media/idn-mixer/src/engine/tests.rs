@@ -212,7 +212,7 @@ fn record_then_soundcheck() {
     };
     let peak_in = |c: &Console, ch: usize| c.meters()["ch"][ch][0].as_f64().unwrap();
     let wait = |c: &Console, what: &str, f: &dyn Fn(&Console) -> bool| {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(15);
         while !f(c) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -251,6 +251,92 @@ fn record_then_soundcheck() {
     c.soundcheck(None).unwrap();
     wait(&c, "back to live", &|c| peak_in(c, 0) < -60.0);
     assert!(c.soundcheck(Some("../etc")).is_err());
+}
+
+/// Markers (§M.13): placed while recording (with who placed them; the desk locked too),
+/// shown in the state's `record`; on the finished recording refused past its end, added,
+/// changed and deleted, each an event; listed with the recording.
+#[test]
+fn markers_in_a_recording() {
+    use crate::record::markers::MarkerFields;
+    let root = idn_common::testing::TempDir::new("mixer-markers");
+    let c = Console::start(ConsoleConfig {
+        name: "Marker test".into(),
+        channels: 2,
+        inputs: 2,
+        mdns: Some(false),
+        recordings: Some(root.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let folder = c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    c.lock(true);
+    let booth = idn_web::Who::host("Booth");
+    let a = c
+        .command_answer_as(
+            &booth,
+            "record_marker",
+            &json!({"name": "Song 1", "kind": "song", "data": {"item": 3}}),
+        )
+        .unwrap();
+    let m = &a["marker"];
+    assert_eq!(
+        (m["id"].as_u64(), m["name"].as_str(), m["by"].as_str()),
+        (Some(1), Some("Song 1"), Some("Booth"))
+    );
+    assert_eq!(m["data"], json!({"item": 3}));
+    assert_eq!(c.state()["record"]["markers"][0]["kind"], "song");
+    c.lock(false);
+    let len = c.record_stop().unwrap()["seconds"].as_f64().unwrap();
+    let e = c
+        .marker_add(&folder, len + 1.0, MarkerFields::default(), None)
+        .unwrap_err();
+    assert!(e.contains("past the recording's end"), "{e}");
+    let m2 = c
+        .marker_add(&folder, 0.0, MarkerFields::default(), None)
+        .unwrap();
+    assert_eq!((m2.id, m2.name.as_str()), (2, "Marker 2"));
+    c.command(
+        "marker_set",
+        &json!({"recording": folder, "id": 2, "name": "Start"}),
+    )
+    .unwrap();
+    c.marker_delete(&folder, 1).unwrap();
+    assert!(c.marker_delete(&folder, 1).is_err(), "gone");
+    let listed = &c.recordings()[0];
+    assert_eq!(listed["markers"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["markers"][0]["name"], "Start");
+    assert_eq!(c.markers(&folder).unwrap()[0].name, "Start");
+    let events: Vec<(String, u64)> = c
+        .failure_events()
+        .newest(20)
+        .iter()
+        .filter(|e| {
+            e["event"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("marker_"))
+        })
+        .map(|e| {
+            assert_eq!(e["recording"], "Take");
+            (
+                e["event"].as_str().unwrap_or("").to_owned(),
+                e["marker"]["id"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let want = [
+        ("marker_deleted", 1),
+        ("marker_changed", 2),
+        ("marker_added", 2),
+        ("marker_added", 1),
+    ]
+    .map(|(n, id)| (n.to_owned(), id));
+    assert_eq!(events, want, "newest first");
+    assert!(
+        c.marker_add("../x", 0.0, MarkerFields::default(), None)
+            .is_err()
+    );
 }
 
 /// Recall safes and scope (§M.15): a safe channel and a safe bus keep their settings

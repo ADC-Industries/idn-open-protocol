@@ -8,9 +8,10 @@
 //! the IDN Node's: on this machine only (127.0.0.1), changes need the header
 //! `X-IDN-OBS: 1`, which no web page elsewhere can send.
 
-use crate::{ffi, log};
+use crate::{ffi, log, names};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::Output;
+use idn_plugin_kit::output_page;
 use idn_web::{Handler, Request, Response, serve};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString};
@@ -59,22 +60,14 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
 
-fn defaults() -> Value {
-    json!({
-        "enabled": false, "name": "OBS", "quality": 92, "encoding": "machine",
-        "preview_enabled": false, "preview_name": "OBS Preview",
-        "video_threads": 0, "use_node": true, "passphrase": "", "server": "", "trust_dir": "",
-    })
-}
-
-/// Where the settings are kept: `idn-output.json` in the plugin's OBS configuration.
+/// Where the settings are kept: [`names::CONFIG_FILE`] in the plugin's OBS configuration.
 fn config_file() -> Option<std::path::PathBuf> {
     // SAFETY: the module pointer OBS gave at load; the path OBS returns is copied, then
     // freed with `bfree` as it asks.
     unsafe {
         let p = ffi::obs_module_get_config_path(
             crate::obs_current_module(),
-            c"idn-output.json".as_ptr(),
+            names::CONFIG_FILE.as_ptr(),
         );
         if p.is_null() {
             return None;
@@ -118,32 +111,9 @@ pub(crate) fn note(preview: bool, live: Option<&Arc<Output>>, error: Option<Stri
     }
 }
 
-/// The settings an output is made with: the shared ones, its name and role.
-fn output_settings(settings: &Value, preview: bool) -> Value {
-    let mut o = settings.clone();
-    if let Some(m) = o.as_object_mut() {
-        if preview {
-            let name = m
-                .get("preview_name")
-                .cloned()
-                .unwrap_or(json!("OBS Preview"));
-            m.insert("name".into(), name);
-        }
-        for k in ["enabled", "preview_enabled", "preview_name"] {
-            m.remove(k);
-        }
-        m.insert(
-            "role".into(),
-            json!(if preview { "preview" } else { "program" }),
-        );
-    }
-    o
-}
-
 /// After the frontend exists: the settings, the page, the Tools menu entry, and the
 /// output started if it was on.
 pub(crate) fn start() {
-    let mut settings = defaults();
     // A damaged file is set aside (`idn-output.json.bad-SECS-PID-N`), never saved over.
     let saved = match config_file().map(|f| idn_common::fsutil::load_json::<Value>(&f)) {
         Some(Ok(v)) => v,
@@ -153,13 +123,7 @@ pub(crate) fn start() {
         }
         None => None,
     };
-    if let Some(saved) = saved
-        && let (Some(d), Some(o)) = (settings.as_object_mut(), saved.as_object())
-    {
-        for (k, v) in o {
-            d.insert(k.clone(), v.clone());
-        }
-    }
+    let settings = output_page::with_defaults(saved.as_ref());
     let listener = std::net::TcpListener::bind(("127.0.0.1", PORT))
         .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)));
     let url = match listener {
@@ -194,7 +158,7 @@ pub(crate) fn start() {
     // that live as long as the (pinned) library.
     unsafe {
         ffi::obs_frontend_add_tools_menu_item(
-            c"IDN Output…".as_ptr(),
+            names::MENU_ITEM.as_ptr(),
             Some(on_menu),
             std::ptr::null_mut(),
         );
@@ -262,7 +226,7 @@ fn start_output() {
     if s.output.is_some() {
         return;
     }
-    let settings = output_settings(&s.settings, false);
+    let settings = output_page::for_output(&s.settings, false);
     let Ok(text) = CString::new(settings.to_string()) else {
         return;
     };
@@ -272,8 +236,8 @@ fn start_output() {
     unsafe {
         let data = ffi::obs_data_create_from_json(text.as_ptr());
         let out = ffi::obs_output_create(
-            c"idn_output".as_ptr(),
-            c"IDN Output".as_ptr(),
+            names::OUTPUT_ID.as_ptr(),
+            names::OUTPUT_NAME.as_ptr(),
             data,
             std::ptr::null_mut(),
         );
@@ -340,7 +304,7 @@ fn start_preview() {
     if s.preview.is_some() {
         return;
     }
-    let settings = output_settings(&s.settings, true);
+    let settings = output_page::for_output(&s.settings, true);
     let Ok(text) = CString::new(settings.to_string()) else {
         return;
     };
@@ -362,8 +326,8 @@ fn start_preview() {
         }
         let data = ffi::obs_data_create_from_json(text.as_ptr());
         let out = ffi::obs_output_create(
-            c"idn_output".as_ptr(),
-            c"IDN Preview".as_ptr(),
+            names::OUTPUT_ID.as_ptr(),
+            names::PREVIEW_OUTPUT_NAME.as_ptr(),
             data,
             std::ptr::null_mut(),
         );
@@ -482,9 +446,7 @@ fn state() -> Value {
         return json!({});
     };
     let mut settings = s.settings.clone();
-    let has_pass = settings["passphrase"]
-        .as_str()
-        .is_some_and(|p| !p.is_empty());
+    let has_pass = output_page::has_passphrase(&settings);
     settings["passphrase"] = json!("");
     let (running, frames, dropped) = match &s.output {
         // SAFETY: the output stays ours while the state lock is held (`stop_output` takes
@@ -532,52 +494,28 @@ fn state() -> Value {
     })
 }
 
-/// The keys the page may set, and their kinds. Says whether the program's and the
+/// The page's change (checked by the kit), saved. Says whether the program's and the
 /// preview's outputs need starting again.
 fn patch(v: &Value) -> Result<(Value, bool, bool), String> {
     let mut st = STATE.lock_ok();
     let s = st.as_mut().ok_or("not ready")?;
     let before = s.settings.clone();
-    let obj = v.as_object().ok_or("a JSON object")?;
     // Into a copy, taken only once every key is right: a refused request changes nothing.
-    let mut next = s.settings.clone();
-    for (k, val) in obj {
-        let ok = match k.as_str() {
-            "enabled" | "use_node" | "preview_enabled" => val.is_boolean(),
-            "quality" => val.as_i64().is_some_and(|q| (50..=100).contains(&q)),
-            "video_threads" => val.as_i64().is_some_and(|t| (0..=64).contains(&t)),
-            "encoding" => val
-                .as_str()
-                .is_some_and(|e| ["machine", "auto", "offer", "cpu", "force"].contains(&e)),
-            "name" | "preview_name" => val
-                .as_str()
-                .is_some_and(|n| !n.trim().is_empty() && n.len() <= 100),
-            "passphrase" | "server" | "trust_dir" => val.is_string(),
-            _ => return Err(format!("no setting {k:?}")),
-        };
-        if !ok {
-            return Err(format!("{k}: not a valid value"));
-        }
-        next[k] = if k.ends_with("name") {
-            json!(val.as_str().unwrap_or("").trim())
-        } else {
-            val.clone()
-        };
-    }
+    let next = output_page::apply_patch(&s.settings, v)?;
     s.settings = next;
     save(&s.settings);
     // The passphrase cleared: gone from the disk too, with any copy of the file set aside
     // as damaged before.
-    let has = |v: &Value| v["passphrase"].as_str().is_some_and(|p| !p.is_empty());
-    if has(&before)
-        && !has(&s.settings)
+    if output_page::has_passphrase(&before)
+        && !output_page::has_passphrase(&s.settings)
         && let Some(f) = config_file()
     {
         idn_common::fsutil::remove_set_asides(&f);
     }
     // A running output takes new settings by starting again.
-    let changed =
-        |preview| output_settings(&before, preview) != output_settings(&s.settings, preview);
+    let changed = |preview| {
+        output_page::for_output(&before, preview) != output_page::for_output(&s.settings, preview)
+    };
     Ok((s.settings.clone(), changed(false), changed(true)))
 }
 

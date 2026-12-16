@@ -282,10 +282,16 @@ impl Console {
         Ok(())
     }
 
-    /// `endpoint_add {name, outputs: [desk outputs from 1]}` → its `id`.
+    /// `endpoint_add {name, outputs: [desk outputs from 1]}` → its `id`; or, in place of
+    /// `outputs`, `bus: "main" | n`: the main mix or mix bus n, on the desk outputs the
+    /// output patch has them on (two free ones patched to them when it has none).
     pub fn endpoint_add(&self, v: &Value) -> Result<String, String> {
         let name = endpoint_name(&v["name"])?;
-        let outputs = endpoint_outputs(&v["outputs"], self.shared.desk.lock_ok().io().1)?;
+        let bus = endpoint_bus(v.get("bus"))?;
+        let outputs = match bus {
+            Some(_) => Vec::new(),
+            None => endpoint_outputs(&v["outputs"], self.shared.desk.lock_ok().io().1)?,
+        };
         let mut id = String::new();
         self.edit_endpoints(|s| {
             if s.endpoints.len() >= MAX_ENDPOINTS {
@@ -303,10 +309,14 @@ impl Console {
                 n += 1;
             }
             id = format!("e{n}");
+            let outputs = match bus {
+                Some(j) => bus_outputs(s, j)?,
+                None => outputs.clone(),
+            };
             s.endpoints.push(crate::desk::Endpoint {
                 id: id.clone(),
                 name: name.clone(),
-                outputs: outputs.clone(),
+                outputs,
             });
             Ok(())
         })?;
@@ -314,7 +324,7 @@ impl Console {
         Ok(id)
     }
 
-    /// `endpoint {id, name?, outputs?}`.
+    /// `endpoint {id, name?, outputs? | bus?}` (`bus` as [`endpoint_add`](Self::endpoint_add)'s).
     pub fn endpoint(&self, v: &Value) -> Result<(), String> {
         let id = v["id"].as_str().ok_or("id: the endpoint")?.to_owned();
         let name = v.get("name").map(endpoint_name).transpose()?;
@@ -322,6 +332,7 @@ impl Console {
             Some(o) => Some(endpoint_outputs(o, self.shared.desk.lock_ok().io().1)?),
             None => None,
         };
+        let bus = endpoint_bus(v.get("bus"))?;
         self.edit_endpoints(|s| {
             if let Some(n) = &name
                 && s.endpoints
@@ -330,6 +341,10 @@ impl Console {
             {
                 return Err(format!("an endpoint is already named {n:?}"));
             }
+            let outs = match bus {
+                Some(j) if s.endpoints.iter().any(|e| e.id == id) => Some(bus_outputs(s, j)?),
+                _ => outs,
+            };
             let e = s
                 .endpoints
                 .iter_mut()
@@ -391,6 +406,41 @@ fn endpoint_name(v: &Value) -> Result<String, String> {
         ));
     }
     Ok(n.to_owned())
+}
+
+/// An endpoint's `bus` field: the first of the two bus channels it names (the output
+/// patch's `bus:J` numbers): `"main"` is 0, mix bus n is 2n. `None` when not given.
+fn endpoint_bus(v: Option<&Value>) -> Result<Option<usize>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "main" => Ok(Some(0)),
+        Some(n) => match n.as_u64() {
+            Some(n) if (1..=crate::desk::AUX as u64).contains(&n) => Ok(Some(2 * n as usize)),
+            _ => Err(format!("bus: \"main\", or 1 to {}", crate::desk::AUX)),
+        },
+    }
+}
+
+/// The two desk outputs (from 1) that carry bus channels `j` and `j + 1`: those the
+/// output patch has them on, else free outputs patched to them now.
+fn bus_outputs(s: &mut Settings, j: usize) -> Result<Vec<usize>, String> {
+    let mut out = Vec::with_capacity(2);
+    for bus in [j, j + 1] {
+        let tap = format!("bus:{bus}");
+        let at = match s.outputs.iter().position(|p| *p == tap) {
+            Some(o) => o,
+            None => {
+                let free =
+                    s.outputs.iter().position(String::is_empty).ok_or(
+                        "no free desk output to put the bus on (the output patch is full)",
+                    )?;
+                s.outputs[free] = tap;
+                free
+            }
+        };
+        out.push(at + 1);
+    }
+    Ok(out)
 }
 
 fn endpoint_outputs(v: &Value, outputs: usize) -> Result<Vec<usize>, String> {

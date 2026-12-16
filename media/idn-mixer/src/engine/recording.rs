@@ -1,6 +1,13 @@
-//! Recording the desk and soundcheck (play recordings back through the channels).
+//! Recording the desk and soundcheck (play recordings back through the channels). The
+//! recordings' places, the desk's settings kept with each, their waveform data and their
+//! moves: [`places`].
 
 use super::*;
+
+mod places;
+pub(super) use places::{Places, works_locked};
+#[cfg(test)]
+mod tests;
 
 /// Recording starts take turns on it; a rate restart holds it from its check to its end, so
 /// no recording starts in between (one started then was cut by the exit).
@@ -9,7 +16,8 @@ pub(super) static STARTING: Mutex<()> = Mutex::new(());
 impl Console {
     /// Starts a multitrack recording (§M.13) of `channels` (from 1; `None`: those on the
     /// desk), each channel's input as it comes, into a new folder (`name`, or the date and
-    /// time): the folder's name.
+    /// time) where [`Console::recordings_dir`] says, in the desk's `record_format`, with
+    /// the desk's settings (§M.34): the folder's name.
     pub fn record_start(
         &self,
         channels: Option<Vec<usize>>,
@@ -40,8 +48,10 @@ impl Console {
                 .collect(),
             None => (0..s.channels.len()).filter(|&i| active[i]).collect(),
         };
+        // (Not those for the musicians' ears only, §M.32.)
         let tracks: Vec<crate::record::Track> = chosen
             .into_iter()
+            .filter(|&i| !s.channels[s.lead_of(i)].iem_only)
             .filter_map(|i| {
                 let c = &s.channels[i];
                 let input = c.source.unwrap_or(i + 1).checked_sub(1)?;
@@ -55,10 +65,16 @@ impl Console {
         let root = self.recordings_dir();
         std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         let block = self.shared.desk.lock_ok().block();
+        // The desk's settings as it starts, kept with it (§M.34).
+        let setup = crate::record::Setup {
+            format: crate::record::Format::of(&s.record_format).unwrap_or_default(),
+            desk: Some(sh.cfg.name.clone()),
+            settings: Some(self.desk_file()?),
+        };
         // Busy from its files' making to the recorder held (a rate restart waits: a bug
         // run).
         let _busy = Busy::new(&self.shared.recording_busy);
-        let r = crate::record::Recorder::start(&root, name, tracks, rate_hz(), block)
+        let r = crate::record::Recorder::start_with(&root, name, tracks, sh.rate, block, &setup)
             .map_err(|e| e.to_string())?;
         let folder = r
             .dir
@@ -66,12 +82,19 @@ impl Console {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         *sh.recorder.lock_ok() = Some(r);
+        // Its mix moves written beside it (§M.35).
+        self.moves_recording(true);
         self.bump();
         Ok(folder)
     }
 
     /// Stops the recording, its files finished: how it went.
     pub fn record_stop(&self) -> Result<Value, String> {
+        if self.shared.recorder.lock_ok().is_none() {
+            return Err("not recording".into());
+        }
+        // The desk's settings as it stops (§M.34), taken while it still records.
+        let end = self.desk_file().ok();
         // Busy until its files are finished (before, taken out first, the desk could end
         // while its writer still wrote the last seconds and the headers).
         let _busy = Busy::new(&self.shared.recording_busy);
@@ -81,27 +104,10 @@ impl Console {
             .lock_ok()
             .take()
             .ok_or("not recording")?;
-        let st = r.stop();
+        self.moves_recording(false);
+        let st = r.stop_with(end.as_deref());
         self.bump();
         Ok(st)
-    }
-
-    /// Where recordings go (§M.13): the configured folder, else `recordings` in the desk's
-    /// state folder, else in the desk program's own folder (never the working directory: a
-    /// desk embedded without folders recorded wherever its host was started).
-    pub fn recordings_dir(&self) -> PathBuf {
-        let c = &self.shared.cfg;
-        c.recordings.clone().unwrap_or_else(|| {
-            c.state_dir
-                .clone()
-                .unwrap_or_else(|| idn_common::paths::program_dir("mixer"))
-                .join("recordings")
-        })
-    }
-
-    /// The recordings, newest first (§M.13).
-    pub fn recordings(&self) -> Vec<Value> {
-        crate::record::recordings(&self.recordings_dir())
     }
 
     /// Plays recording `name` in place of the live inputs (§M.13), paused at its start;
@@ -111,17 +117,19 @@ impl Console {
         let sc = match name {
             None => None,
             Some(n) => {
-                // (Nor `:`: on Windows "C:" named a drive's folder.)
-                if n.is_empty() || n.contains(['/', '\\', ':']) || n.starts_with('.') {
-                    return Err("a recording's folder name".into());
+                let dir = self.recording_dir(n)?;
+                self.not_moving(&dir)?;
+                // (Both would play in place of the same inputs.)
+                if sh.player.lock_ok().is_some() {
+                    return Err(super::player::BUSY_PLAYER.into());
                 }
                 let inputs = sh.desk.lock_ok().io().0;
                 Some(
                     crate::record::Soundcheck::open(
-                        &self.recordings_dir().join(n),
+                        &dir,
                         sh.desk.lock_ok().block(),
                         inputs,
-                        rate_hz(),
+                        sh.rate,
                     )
                     .map_err(|e| e.to_string())?,
                 )
@@ -131,6 +139,8 @@ impl Console {
         // the clock takes this lock every block.
         let old = std::mem::replace(&mut *sh.soundcheck.lock_ok(), sc);
         drop(old);
+        // An offline desk plays its mix moves (§M.35).
+        self.moves_source(name);
         self.bump();
         Ok(())
     }
@@ -173,6 +183,95 @@ impl Console {
             .transport(t);
         self.bump();
         Ok(())
+    }
+
+    /// The soundcheck's section loop (§M.13), `soundcheck_loop`'s body: `from` and `to`
+    /// (seconds from the recording's start, or `{"marker": id}`), `speed` (0.5–1.5;
+    /// absent: 1), `on` (false lets it go). The section is four of the stretcher's hops
+    /// long at least.
+    pub fn soundcheck_loop(&self, v: &Value) -> Result<(), String> {
+        use crate::record::{Section, Transport};
+        use crate::stretch::{SPEED_MAX, SPEED_MIN};
+        let sh = &self.shared;
+        let (dir, rate, frames, least) = {
+            let g = sh.soundcheck.lock_ok();
+            let sc = g.as_ref().ok_or("no soundcheck loaded")?;
+            (
+                sc.dir().to_owned(),
+                sc.rate(),
+                sc.frames(),
+                sc.section_min(),
+            )
+        };
+        let t = if v["on"].as_bool().unwrap_or(true) {
+            let speed = match &v["speed"] {
+                Value::Null => 1.0,
+                s => s
+                    .as_f64()
+                    .filter(|s| (SPEED_MIN..=SPEED_MAX).contains(s))
+                    .ok_or_else(|| format!("speed: {SPEED_MIN} to {SPEED_MAX}"))?,
+            };
+            // (The markers read with the soundcheck's lock let go: the clock takes it each
+            // block.)
+            let mut markers = None;
+            let from = section_end(&v["from"], "from", rate, &dir, &mut markers)?.min(frames);
+            let to = section_end(&v["to"], "to", rate, &dir, &mut markers)?.min(frames);
+            if from >= to {
+                return Err("from: before to".into());
+            }
+            if to - from < least {
+                return Err(format!(
+                    "the section is too short to loop: {} ms at least",
+                    (least * 1000).div_ceil(u64::from(rate.max(1)))
+                ));
+            }
+            Transport::Section(Section { from, to, speed })
+        } else {
+            Transport::Release
+        };
+        let g = sh.soundcheck.lock_ok();
+        g.as_ref()
+            .filter(|sc| sc.dir() == dir.as_path())
+            .ok_or("another soundcheck was loaded meanwhile")?
+            .transport(t);
+        drop(g);
+        self.bump();
+        Ok(())
+    }
+}
+
+/// A section's end, `key` of `soundcheck_loop`: seconds from the recording's start, or
+/// `{"marker": id}` (the markers of the recording in `dir` read into `markers` the first
+/// time); recording frames at `rate`.
+fn section_end(
+    v: &Value,
+    key: &str,
+    rate: u32,
+    dir: &std::path::Path,
+    markers: &mut Option<Vec<crate::record::markers::Marker>>,
+) -> Result<u64, String> {
+    let what = || format!("{key}: seconds from the recording's start, or {{\"marker\": id}}");
+    match v {
+        Value::Number(n) => match n.as_f64() {
+            Some(s) if s.is_finite() && s >= 0.0 => Ok((s * f64::from(rate)).round() as u64),
+            _ => Err(what()),
+        },
+        Value::Object(o) => {
+            let id = o.get("marker").and_then(Value::as_u64).ok_or_else(what)?;
+            if markers.is_none() {
+                let l = crate::record::markers::MarkerList::load(dir, rate)
+                    .map_err(|e| format!("{key}: {e}"))?;
+                *markers = Some(l.markers);
+            }
+            markers
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|m| u64::from(m.id) == id)
+                .map(|m| m.at_samples)
+                .ok_or_else(|| format!("{key}: no marker {id} in this recording"))
+        }
+        _ => Err(what()),
     }
 }
 

@@ -567,6 +567,11 @@ pub const ALL: &[Switch] = &[
         "The Node with the odbc feature: where libodbc is",
     ),
     s(
+        "IDN_OFFLINE_DESK_KEY",
+        Secret,
+        "the IDN Node: hands an offline desk it starts the key of that run (its API's password from the network)",
+    ),
+    s(
         "IDN_OSC_PUSH_MS",
         Value,
         "the IDN Mixer: the shortest time between two pushes of changes to an OSC subscriber, in ms (10-1000, default 50)",
@@ -577,9 +582,9 @@ pub const ALL: &[Switch] = &[
         "package.sh: 1 starts a run over instead of resuming the last one",
     ),
     s(
-        "IDN_PACKAGE_SIDECAR",
+        "IDN_PACKAGE_NAPI",
         Script,
-        "package.sh: builds the sidecar's container image and release assets too (on unless empty or off)",
+        "package.sh: builds the Node.js add-on's release file too, as --napi does (on unless empty or off)",
     ),
     s("IDN_PASSPHRASE", Secret, "the site's passphrase"),
     s(

@@ -245,11 +245,12 @@ fn a_desk_runs_every_block_size() {
     for bs in BLOCKS {
         let mut d = Desk::with_block(4, 4, OUTPUTS, bs);
         assert_eq!(d.block(), bs);
-        assert_eq!(d.rest_after, (10.0 * rate()) as u32 / bs as u32);
+        assert_eq!(d.rest_after, (10.0 * d.rate()) as u32 / bs as u32);
         let sine = |b: usize| {
             (0..bs)
                 .map(|i| {
-                    0.5 * (2.0 * std::f32::consts::PI * 1000.0 * (b * bs + i) as f32 / rate()).sin()
+                    0.5 * (2.0 * std::f32::consts::PI * 1000.0 * (b * bs + i) as f32 / DEFAULT_RATE)
+                        .sin()
                 })
                 .collect::<Vec<f32>>()
         };
@@ -304,7 +305,7 @@ fn a_mute_at_block_32_ramps_over_about_two_ms() {
 /// round: a 20 ms gap of silence, then a skip, on every channel).
 #[test]
 fn a_delay_change_has_no_gap_or_jump() {
-    let mut d = super::super::Delay::default();
+    let mut d = super::super::Delay::new(48_000);
     let mut block = [1.0f32; 64];
     for _ in 0..40 {
         block.fill(1.0);
@@ -321,7 +322,7 @@ fn a_delay_change_has_no_gap_or_jump() {
         }
     }
     // An impulse comes out the new length late once the fade is over.
-    let mut d = super::super::Delay::default();
+    let mut d = super::super::Delay::new(48_000);
     let mut x = vec![0.0f32; 4096];
     d.run(&mut x[..256], 100);
     x.fill(0.0);
@@ -364,12 +365,12 @@ fn a_delay_with_room_made_ahead_plays_the_same() {
             .position(|(x, y)| x.to_bits() != y.to_bits());
         assert_eq!(at, None, "the first sample that differs");
     };
-    let grown = play(&mut Delay::default(), None);
-    same(&grown, &play(&mut Delay::with_room(9000), None));
-    same(&grown, &play(&mut Delay::default(), Some(3)));
-    same(&grown, &play(&mut Delay::with_room(0), Some(6)));
+    let grown = play(&mut Delay::new(48_000), None);
+    same(&grown, &play(&mut Delay::with_room(48_000, 9000), None));
+    same(&grown, &play(&mut Delay::new(48_000), Some(3)));
+    same(&grown, &play(&mut Delay::with_room(48_000, 0), Some(6)));
     // Restarted: as a new one, in the same ring.
-    let mut d = Delay::with_room(9000);
+    let mut d = Delay::with_room(48_000, 9000);
     play(&mut d, None);
     let ring = (d.buf.as_ptr(), d.buf.len());
     d.restart();

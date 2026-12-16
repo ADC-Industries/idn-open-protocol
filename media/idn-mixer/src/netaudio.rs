@@ -21,27 +21,27 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Samples of `ms` milliseconds at the desk's rate (§N.40).
-fn ms(n: usize) -> usize {
-    crate::desk::rate_hz() as usize * n / 1000
+/// Samples of `n` milliseconds at the desk's rate `hz` (§N.40).
+fn ms(hz: u32, n: usize) -> usize {
+    hz as usize * n / 1000
 }
 /// How far behind the clock the block read ends: the device closes its rings up to the
 /// clock every millisecond; 2 ms covers that and a tick's lateness.
-fn margin() -> usize {
-    ms(2)
+fn margin(hz: u32) -> usize {
+    ms(hz, 2)
 }
 /// Room for a late tick ahead of the largest packet: 2 ms.
-fn late() -> usize {
-    ms(2)
+fn late(hz: u32) -> usize {
+    ms(hz, 2)
 }
 /// The smallest packet the lead is counted for (what such a device advertises).
 const PACKET: usize = 32;
 /// What a late block adds to the lead (1 ms), and the most it is added to (8 ms).
-fn step() -> usize {
-    ms(1)
+fn step(hz: u32) -> usize {
+    ms(hz, 1)
 }
-fn extra_most() -> usize {
-    8 * step()
+fn extra_most(hz: u32) -> usize {
+    8 * step(hz)
 }
 
 /// Whether a block written at `write_at` with the media clock at `now` came too late:
@@ -69,6 +69,8 @@ pub struct NetAudioConfig {
 pub struct NetAudio {
     cfg: NetAudioConfig,
     block: usize,
+    /// The desk's rate, Hz: the device's rings must run at it.
+    rate: u32,
     /// The desk's outputs.
     outputs: usize,
     rings: Option<Rings>,
@@ -90,8 +92,8 @@ pub struct NetAudio {
     /// block it comes down a step (one slow block kept it up for good).
     extra_since: Instant,
     state: &'static str,
-    /// The rings' descriptor last refused for its rate, and the desk's rate then.
-    refused: Option<(String, u32)>,
+    /// The rings' descriptor last refused for its rate.
+    refused: Option<String>,
 }
 
 /// How long without a late block before the added lead comes down a step (as a lane's
@@ -99,15 +101,16 @@ pub struct NetAudio {
 const EXTRA_DECAY: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl NetAudio {
-    /// For a desk of `block` samples a block and `outputs` outputs.
-    pub fn new(cfg: NetAudioConfig, block: usize, outputs: usize) -> NetAudio {
+    /// For a desk of `block` samples a block, `outputs` outputs, at `rate` Hz.
+    pub fn new(cfg: NetAudioConfig, block: usize, outputs: usize, rate: u32) -> NetAudio {
         NetAudio {
             cfg,
             block,
+            rate,
             outputs,
             rings: None,
             claim: Claim::default(),
-            place: Place::new(block, margin(), PACKET + late(), PACKET),
+            place: Place::new(block, margin(rate), PACKET + late(rate), PACKET),
             looked: None,
             beats: (0, Instant::now()),
             resyncs: 0,
@@ -129,7 +132,8 @@ impl NetAudio {
 
     /// This block's place in the rings, at site time `site_ns` (`None`: no usable site
     /// clock): `None` while the device isn't there.
-    pub fn tick(&mut self, site_ns: Option<i128>, rate: u32) -> Option<Tick> {
+    pub fn tick(&mut self, site_ns: Option<i128>) -> Option<Tick> {
+        let rate = self.rate;
         let now = Instant::now();
         // The device gone (stopped, or started again with new rings): its beat still for
         // half a second. Its rings are let go, and looked for again.
@@ -157,17 +161,13 @@ impl NetAudio {
             // Rings refused for their rate aren't opened again (a share request, a map
             // of up to 256 MB and its unmap, on this thread, five times a second; a bug
             // run) until the device makes new ones.
-            if self
-                .refused
-                .as_ref()
-                .is_some_and(|r| *r == (text.clone(), rate))
-            {
+            if self.refused.as_ref().is_some_and(|r| *r == text) {
                 return None;
             }
             let found = Rings::open(&text).ok()?;
             if found.rate() != rate {
                 self.state = "the device runs at another sample rate than the desk";
-                self.refused = Some((text, rate));
+                self.refused = Some(text);
                 return None;
             }
             self.beats = (found.device_beats(), now);
@@ -183,7 +183,7 @@ impl NetAudio {
             self.rings = Some(found);
             // Placed afresh with them: the old writing place would have silenced half a
             // ring behind the clock, on this thread, in one block.
-            self.place = Place::new(self.block, margin(), self.place.lead, self.place.packet);
+            self.place = Place::new(self.block, margin(rate), self.place.lead, self.place.packet);
         }
         let rings = self.rings.as_ref()?;
         let Some(site_ns) = site_ns else {
@@ -193,7 +193,7 @@ impl NetAudio {
         // The lead for the largest packet asked for so far: a new one moves the writing
         // only (the place started again, the reading too, a click).
         let packet = rings.packet().max(PACKET);
-        let lead = packet + late() + self.extra;
+        let lead = packet + late(rate) + self.extra;
         if lead != self.place.lead {
             self.place.set_lead(lead, packet);
         }
@@ -244,7 +244,8 @@ impl NetAudio {
     /// counting them (lab 515-A2). Counted here, and the desk writes a millisecond
     /// further ahead from then on (up to 8 ms more): the smallest lead this machine
     /// keeps without holes, found by measuring.
-    pub fn write(&mut self, t: &Tick, out: &[Vec<f32>], site_ns: Option<i128>, rate: u32) {
+    pub fn write(&mut self, t: &Tick, out: &[Vec<f32>], site_ns: Option<i128>) {
+        let rate = self.rate;
         let Some(rings) = &self.rings else { return };
         for (c, o) in out.iter().enumerate().take(self.claim.count) {
             rings.write(c, t.write_at, o);
@@ -258,22 +259,22 @@ impl NetAudio {
         {
             self.late_writes += 1;
             self.extra_since = Instant::now();
-            let extra = (self.extra + step()).min(extra_most());
+            let extra = (self.extra + step(rate)).min(extra_most(rate));
             if extra != self.extra {
                 self.extra = extra;
                 // Said as it moves (eight times at most): what the sound's way through
                 // the desk grew by, and why.
                 idn_open_protocol::log::log(&format!(
                     "mixer: network audio: a block reached the device late; writing {} ms further ahead from now on",
-                    extra / step()
+                    extra / step(rate)
                 ));
             }
         } else if self.extra > 0 && self.extra_since.elapsed() >= EXTRA_DECAY {
-            self.extra -= step().min(self.extra);
+            self.extra -= step(rate).min(self.extra);
             self.extra_since = Instant::now();
             idn_open_protocol::log::log(&format!(
                 "mixer: network audio: no late block for 10 minutes; writing {} ms ahead of the usual now",
-                self.extra / step()
+                self.extra / step(rate)
             ));
         }
     }
@@ -295,9 +296,9 @@ impl NetAudio {
             resyncs: self.resyncs,
             late: self.late,
             late_writes: self.late_writes,
-            read_behind: margin() + self.block,
+            read_behind: margin(self.rate) + self.block,
             lead: self.place.lead,
-            rate: crate::desk::rate_hz(),
+            rate: self.rate,
             rx_latency_ms: self
                 .rings
                 .as_ref()
@@ -380,6 +381,7 @@ mod tests {
             },
             block,
             3,
+            48_000,
         );
         let site = 1_794_000_000_000_000_000i128;
         let now = media_at(site, 48_000);
@@ -395,9 +397,9 @@ mod tests {
                 );
             }
         }
-        let t = net.tick(Some(site), 48_000).expect("the device is there");
-        assert_eq!(t.read_at, now - margin() - block);
-        assert_eq!(t.write_at, now + PACKET + late());
+        let t = net.tick(Some(site)).expect("the device is there");
+        assert_eq!(t.read_at, now - margin(48_000) - block);
+        assert_eq!(t.write_at, now + PACKET + late(48_000));
         // Onto desk channels 2 and 3 (first = 1), added to what was there.
         let mut planar = vec![vec![0.25f32; block]; 4];
         let mut scratch = vec![0f32; block];
@@ -413,7 +415,7 @@ mod tests {
         let far = dev.ring(false, 0).unwrap();
         far[(t.write_at + LEN / 2) & (LEN - 1)].store(77, Ordering::Relaxed);
         let out = vec![vec![0.5f32; block], vec![-0.5; block], vec![0.9; block]];
-        net.write(&t, &out, Some(site), 48_000);
+        net.write(&t, &out, Some(site));
         let tx =
             |c: usize, i: usize| dev.ring(false, c).unwrap()[i & (LEN - 1)].load(Ordering::Relaxed);
         assert_eq!(tx(0, t.write_at), idn_common::netrings::to_sample(0.5));
@@ -427,7 +429,7 @@ mod tests {
         assert_eq!(net.status()["state"], "running");
         // The next block follows on; a bigger packet asked for: further ahead, once.
         dev.beat_device();
-        let t2 = net.tick(Some(site + 1_333_333), 48_000).unwrap();
+        let t2 = net.tick(Some(site + 1_333_333)).unwrap();
         assert_eq!(
             (t2.read_at, t2.write_at, t2.resynced),
             (t.read_at + block, t.write_at + block, false)
@@ -437,12 +439,15 @@ mod tests {
         let lead_was = net.place.lead;
         dev.set_packet(256);
         dev.beat_device();
-        let t3 = net.tick(Some(site + 2_666_666), 48_000).unwrap();
+        let t3 = net.tick(Some(site + 2_666_666)).unwrap();
         assert!(!t3.resynced);
         assert_eq!(t3.read_at, t2.read_at + block);
-        assert_eq!(t3.write_at, t2.write_at + block + (256 + late() - lead_was));
+        assert_eq!(
+            t3.write_at,
+            t2.write_at + block + (256 + late(48_000) - lead_was)
+        );
         // No site clock: nothing this block.
-        assert!(net.tick(None, 48_000).is_none());
+        assert!(net.tick(None).is_none());
         assert_eq!(net.status()["state"], "no site clock");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -464,10 +469,11 @@ mod tests {
             },
             block,
             3,
+            48_000,
         );
         let site = 1_794_000_000_000_000_000i128;
         dev.beat_device();
-        let t = net.tick(Some(site), 48_000).unwrap();
+        let t = net.tick(Some(site)).unwrap();
         assert_eq!(dev.claim(), Some(Claim { first: 0, count: 2 }));
         assert_eq!(dev.desk_beats(), 0, "claimed before the first beat");
         // A route's sound the device wrote on channel 2 and 5, now and half a ring ahead.
@@ -480,7 +486,7 @@ mod tests {
         dev.ring(false, 1).unwrap()[(t.write_at + LEN / 2) & (LEN - 1)]
             .store(77, Ordering::Relaxed);
         let out = vec![vec![0.5f32; block], vec![-0.5; block], vec![0.9; block]];
-        net.write(&t, &out, Some(site), 48_000);
+        net.write(&t, &out, Some(site));
         let tx =
             |c: usize, i: usize| dev.ring(false, c).unwrap()[i & (LEN - 1)].load(Ordering::Relaxed);
         assert_eq!(tx(0, t.write_at), idn_common::netrings::to_sample(0.5));
@@ -514,34 +520,35 @@ mod tests {
             },
             64,
             1,
+            48_000,
         );
         let site = 1_794_000_000_000_000_000i128;
         let out = vec![vec![0.5f32; 64]];
         dev.beat_device();
-        let t = net.tick(Some(site), 48_000).unwrap();
+        let t = net.tick(Some(site)).unwrap();
         // Made in time: nothing changes.
-        net.write(&t, &out, Some(site + 500_000), 48_000);
+        net.write(&t, &out, Some(site + 500_000));
         assert_eq!(net.status()["late_writes"], 0);
-        assert_eq!(net.place.lead, PACKET + late());
+        assert_eq!(net.place.lead, PACKET + late(48_000));
         // The block took 3 ms: late, and from the next tick a millisecond further ahead.
         dev.beat_device();
-        let t = net.tick(Some(site + 1_333_333), 48_000).unwrap();
-        net.write(&t, &out, Some(site + 1_333_333 + 3_000_000), 48_000);
+        let t = net.tick(Some(site + 1_333_333)).unwrap();
+        net.write(&t, &out, Some(site + 1_333_333 + 3_000_000));
         assert_eq!(net.status()["late_writes"], 1);
         dev.beat_device();
-        net.tick(Some(site + 5_000_000), 48_000).unwrap();
-        assert_eq!(net.place.lead, PACKET + late() + step());
+        net.tick(Some(site + 5_000_000)).unwrap();
+        assert_eq!(net.place.lead, PACKET + late(48_000) + step(48_000));
         // Never past 8 ms more.
         for k in 0..20i128 {
             dev.beat_device();
             let s = site + 5_000_000 + (k + 1) * 1_333_333;
-            if let Some(t) = net.tick(Some(s), 48_000) {
-                net.write(&t, &out, Some(s + 20_000_000), 48_000);
+            if let Some(t) = net.tick(Some(s)) {
+                net.write(&t, &out, Some(s + 20_000_000));
             }
         }
         dev.beat_device();
-        net.tick(Some(site + 60_000_000), 48_000);
-        assert_eq!(net.place.lead, PACKET + late() + extra_most());
+        net.tick(Some(site + 60_000_000));
+        assert_eq!(net.place.lead, PACKET + late(48_000) + extra_most(48_000));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -555,8 +562,9 @@ mod tests {
             },
             64,
             2,
+            48_000,
         );
-        assert!(net.tick(Some(1_794_000_000_000_000_000), 48_000).is_none());
+        assert!(net.tick(Some(1_794_000_000_000_000_000)).is_none());
         assert_eq!(net.status()["state"], "waiting for the device");
         assert_eq!(net.status()["in"], 0);
     }

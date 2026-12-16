@@ -143,11 +143,10 @@ impl RecordCache {
         let mut r = c.record.clone();
         if with_ca && r.id.is_empty() {
             let ca_now = stamp(&dir.join("ca.crt"));
-            let known = c
-                .ca
-                .as_ref()
-                .filter(|(then, _)| unchanged(then, &ca_now))
-                .map(|(_, id)| id.clone());
+            let known =
+                c.ca.as_ref()
+                    .filter(|(then, _)| unchanged(then, &ca_now))
+                    .map(|(_, id)| id.clone());
             let id = match known {
                 Some(id) => id,
                 None => {

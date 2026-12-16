@@ -1,0 +1,445 @@
+//! The recordings' places and what is kept with each (§M.34). New recordings go in the
+//! media library's `Recordings` when this machine has a library and the desk's
+//! `recordings_place` is `"library"` (the default), else in the desk's recordings folder;
+//! a recording is found in either, the library's first. The desk's settings saved with
+//! each (`desk.json`, `desk-end.json`) are read back or saved as a snapshot; its tracks'
+//! peaks are read, or made for a recording that came without them; a finished recording
+//! moves between the two places. The background jobs' ends are events on the push
+//! channel: `peaks_done`, `peaks_failed`, `recording_moved`, `recording_move_failed`.
+
+use super::*;
+use crate::record::{self, peaks};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// A recording's saved desk settings read, at most (bytes; plugins' states included).
+const DESK_MAX: u64 = 256 << 20;
+/// The peaks' level when none is asked for (samples a pair).
+const PEAKS_LEVEL: u32 = peaks::LEVELS[1];
+
+/// The commands that run while the desk is locked: a recording's settings read, its
+/// waveform data made (neither changes the desk).
+pub(in crate::engine) fn works_locked(cmd: &str) -> bool {
+    matches!(cmd, "recording_desk" | "peaks_make")
+}
+
+/// The library's root, and the background jobs (one at a time each).
+pub(in crate::engine) struct Places {
+    /// The media library's root folder on this machine.
+    library: Mutex<Option<PathBuf>>,
+    /// The recording whose peaks are being made.
+    peaks_job: Arc<Mutex<Option<PathBuf>>>,
+    /// The folders of recordings being moved, both ends.
+    moving: Arc<Mutex<BTreeSet<PathBuf>>>,
+}
+
+impl Places {
+    pub(in crate::engine) fn new(library: Option<PathBuf>) -> Places {
+        Places {
+            library: Mutex::new(library),
+            peaks_job: Arc::default(),
+            moving: Arc::default(),
+        }
+    }
+}
+
+/// Runs its closure when dropped: a job's slot let go however the job ends.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+
+/// A recording's folder name: one folder in a place (nor `:`: on Windows "C:" named a
+/// drive's folder).
+fn name_ok(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) || name.starts_with('.') {
+        return Err("recording: a recording's folder name, as the recordings list it".into());
+    }
+    Ok(())
+}
+
+impl Console {
+    /// The media library's root folder on this machine set or replaced (§M.34; `None`:
+    /// none): new recordings go in its `Recordings` while the desk's `recordings_place` is
+    /// `"library"`.
+    pub fn use_library(&self, root: Option<PathBuf>) {
+        *self.shared.places.library.lock_ok() = root;
+        self.bump();
+    }
+
+    /// The media library's recordings folder, when this machine has a library.
+    pub fn library_recordings(&self) -> Option<PathBuf> {
+        self.shared
+            .places
+            .library
+            .lock_ok()
+            .as_ref()
+            .map(|r| r.join(idn_library::recording::FOLDER))
+    }
+
+    /// The desk's own recordings folder (§M.13): the configured one, else `recordings` in
+    /// its state folder, else in the desk program's own folder (never the working
+    /// directory: a desk embedded without folders recorded wherever its host was started).
+    pub fn folder_recordings(&self) -> PathBuf {
+        let c = &self.shared.cfg;
+        c.recordings.clone().unwrap_or_else(|| {
+            c.state_dir
+                .clone()
+                .unwrap_or_else(|| idn_common::paths::program_dir("mixer"))
+                .join("recordings")
+        })
+    }
+
+    /// Where new recordings go (§M.34): the library's recordings, with a library and
+    /// `recordings_place` `"library"`; else the desk's folder.
+    pub fn recordings_dir(&self) -> PathBuf {
+        let library = self.shared.desk.lock_ok().settings().recordings_place == "library";
+        match self.library_recordings() {
+            Some(l) if library => l,
+            _ => self.folder_recordings(),
+        }
+    }
+
+    /// The recordings' places, the library's first: each its name and folder.
+    fn recording_places(&self) -> Vec<(&'static str, PathBuf)> {
+        let folder = self.folder_recordings();
+        let mut v = Vec::new();
+        if let Some(l) = self.library_recordings().filter(|l| *l != folder) {
+            v.push(("library", l));
+        }
+        v.push(("folder", folder));
+        v
+    }
+
+    /// The recordings in both places, newest first (§M.13), each with its `place`
+    /// (`"library"` or `"folder"`) and whether it has its waveform data (`peaks`).
+    pub fn recordings(&self) -> Vec<Value> {
+        let mut all = Vec::new();
+        for (place, dir) in self.recording_places() {
+            for (t, mut v) in record::recordings_by_time(&dir) {
+                v["place"] = json!(place);
+                all.push((t, v));
+            }
+        }
+        all.sort_by_key(|x| std::cmp::Reverse(x.0));
+        all.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Recording `name`'s folder (its folder name, as the recordings list it), wherever it
+    /// is, the library's first.
+    pub(in crate::engine) fn recording_dir(&self, name: &str) -> Result<PathBuf, String> {
+        name_ok(name)?;
+        self.recording_places()
+            .into_iter()
+            .map(|(_, d)| d.join(name))
+            .find(|d| d.is_dir())
+            .ok_or_else(|| format!("no recording {name:?}"))
+    }
+
+    /// Refused while the recording in `dir` is being moved.
+    pub(in crate::engine) fn not_moving(&self, dir: &Path) -> Result<(), String> {
+        if self.shared.places.moving.lock_ok().contains(dir) {
+            return Err("the recording is being moved".into());
+        }
+        Ok(())
+    }
+
+    /// Whether the recording in `dir` is being made: by this desk, or (its growing mark)
+    /// by another.
+    fn being_recorded(&self, dir: &Path) -> bool {
+        self.shared
+            .recorder
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|r| r.dir.as_path() == dir)
+            || idn_library::recording::growing(dir)
+    }
+
+    /// The desk's settings now as a recording keeps them (`desk.json`, `desk-end.json`):
+    /// as a snapshot holds them, with the IEM mixes and marks.
+    pub(super) fn desk_file(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec_pretty(&self.snapshot_form()).map_err(|e| e.to_string())
+    }
+
+    /// Recording `recording`'s desk settings as it started (`end`: as it stopped), as a
+    /// snapshot holds them.
+    pub fn recording_desk(&self, recording: &str, end: bool) -> Result<Value, String> {
+        let dir = self.recording_dir(recording)?;
+        let (file, when) = if end {
+            (record::DESK_END, "as it stopped")
+        } else {
+            (record::DESK, "as it started")
+        };
+        let b = match idn_common::fsutil::read_capped(&dir.join(file), DESK_MAX) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("{recording:?} has no desk settings saved {when}"));
+            }
+            Err(e) => return Err(format!("{file}: {e}")),
+        };
+        serde_json::from_slice(&b).map_err(|e| format!("{file}: {e}"))
+    }
+
+    /// Recording `recording`'s desk settings (`end`: as it stopped) saved as snapshot
+    /// `name`, as `snapshot_save` saves (a name taken is saved over); its IEM mixes and
+    /// marks with `include_iem`.
+    pub fn snapshot_from_recording(
+        &self,
+        recording: &str,
+        name: &str,
+        end: bool,
+        include_iem: bool,
+    ) -> Result<(), String> {
+        let v = self.recording_desk(recording, end)?;
+        let s: Settings =
+            serde_json::from_value(v).map_err(|e| format!("its desk settings: {e}"))?;
+        let name = name.trim();
+        snapshots::check_new(&*self.shared.snapshots.lock_ok(), name, "snapshot")?;
+        let (n, outputs) = self.shared.desk.lock_ok().shape();
+        let s = snapshots::as_snapshot(s.normalised(n, outputs), include_iem);
+        self.shared.snapshots.lock_ok().insert(name.to_owned(), s);
+        self.save_snapshots()?;
+        self.changed();
+        Ok(())
+    }
+
+    /// Track `track`'s peaks (its number as the recording's `session.json` gives it: its
+    /// channel) in recording `recording`, from sample `from` to `to`, a pair every `level`
+    /// samples (default 4096): `{"rate", "level", "from", "frames", "growing", "min",
+    /// "max"}`. Read while it records too.
+    pub fn peaks(
+        &self,
+        recording: &str,
+        track: usize,
+        level: Option<u32>,
+        from: Option<u64>,
+        to: Option<u64>,
+    ) -> Result<Value, String> {
+        let dir = self.recording_dir(recording)?;
+        let files = record::track_files(&dir).map_err(|e| e.to_string())?;
+        let (_, file) = files
+            .into_iter()
+            .find(|(n, _)| *n == track)
+            .ok_or_else(|| format!("no track {track} in {recording:?}"))?;
+        let path = peaks::path_for(&file);
+        if !path.is_file() {
+            return Err("no peaks: peaks_make makes them".into());
+        }
+        let r = peaks::read(&path, level.unwrap_or(PEAKS_LEVEL), from.unwrap_or(0), to)
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "rate": r.rate,
+            "level": r.level,
+            "from": r.from,
+            "frames": r.frames,
+            "growing": r.growing,
+            "min": r.min,
+            "max": r.max,
+        }))
+    }
+
+    /// Makes the peaks of recording `recording`'s tracks that have none (one that came
+    /// without them), in the background: `peaks_done` or `peaks_failed` when it ends. One
+    /// at a time; refused for a recording being made (its peaks are written as it records).
+    pub fn peaks_make(&self, recording: &str) -> Result<(), String> {
+        let dir = self.recording_dir(recording)?;
+        if self.being_recorded(&dir) {
+            return Err("the recording is being made: its peaks are written as it records".into());
+        }
+        self.not_moving(&dir)?;
+        let tracks = record::track_files(&dir).map_err(|e| e.to_string())?;
+        if tracks.is_empty() {
+            return Err(format!("{recording:?} has no tracks"));
+        }
+        let job = self.shared.places.peaks_job.clone();
+        {
+            let mut j = job.lock_ok();
+            if j.is_some() {
+                return Err("busy: peaks are being made for another recording".into());
+            }
+            *j = Some(dir);
+        }
+        let (events, name) = (self.shared.events.clone(), recording.to_owned());
+        let slot = job.clone();
+        let spawned = std::thread::Builder::new()
+            .name("idn-mixer-peaks".into())
+            .spawn(move || {
+                let made = {
+                    let _done = OnDrop(|| *slot.lock_ok() = None);
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    tracks
+                        .iter()
+                        .map(|(_, f)| (f, peaks::path_for(f)))
+                        .filter(|(_, p)| !p.is_file())
+                        .try_for_each(|(f, p)| {
+                            peaks::make(f, &p, &cancel).map_err(|e| {
+                                let file = f.file_name().unwrap_or_default().to_string_lossy();
+                                format!("{file}: {e}")
+                            })
+                        })
+                };
+                events.put(match made {
+                    Ok(()) => idn_web::problems::event(
+                        "peaks_done",
+                        "info",
+                        &format!("Waveform data made for {name}"),
+                        json!({"recording": name}),
+                    ),
+                    Err(e) => idn_web::problems::event(
+                        "peaks_failed",
+                        "warning",
+                        &format!("Waveform data for {name} not made: {e}"),
+                        json!({"recording": name, "error": e}),
+                    ),
+                });
+            });
+        if let Err(e) = spawned {
+            *job.lock_ok() = None;
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Moves finished recording `recording` to `to` (`"library"` or `"folder"`), in the
+    /// background: `recording_moved` or `recording_move_failed` when it ends. Refused
+    /// while it records, plays in the soundcheck or has its peaks made, and when `to`
+    /// has a recording of that name.
+    pub fn recording_move(&self, recording: &str, to: &str) -> Result<(), String> {
+        name_ok(recording)?;
+        let library = || {
+            self.library_recordings()
+                .ok_or("this machine has no media library")
+        };
+        let (from_base, to_base) = match to {
+            "library" => (self.folder_recordings(), library()?),
+            "folder" => (library()?, self.folder_recordings()),
+            _ => return Err("to: \"library\" or \"folder\"".into()),
+        };
+        let (from, target) = (from_base.join(recording), to_base.join(recording));
+        if from == target || !from.is_dir() {
+            return Err(format!("no recording {recording:?} to move to the {to}"));
+        }
+        if target.exists() {
+            return Err(format!("the {to} has a recording {recording:?} already"));
+        }
+        if self.being_recorded(&from) {
+            return Err("the recording is being made (stop the recording first)".into());
+        }
+        let playing = self
+            .shared
+            .soundcheck
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|sc| sc.name == recording);
+        if playing {
+            return Err(
+                "the recording is loaded in the soundcheck (soundcheck with no name ends it)"
+                    .into(),
+            );
+        }
+        if self.shared.places.peaks_job.lock_ok().as_ref() == Some(&from) {
+            return Err("busy: its peaks are being made".into());
+        }
+        let moving = self.shared.places.moving.clone();
+        {
+            let mut m = moving.lock_ok();
+            if m.contains(&from) || m.contains(&target) {
+                return Err("busy: the recording is being moved".into());
+            }
+            m.insert(from.clone());
+            m.insert(target.clone());
+        }
+        let (events, name, to) = (
+            self.shared.events.clone(),
+            recording.to_owned(),
+            to.to_owned(),
+        );
+        let ends = (from.clone(), target.clone());
+        let slot = moving.clone();
+        let spawned = std::thread::Builder::new()
+            .name("idn-mixer-move".into())
+            .spawn(move || {
+                let moved = {
+                    let _done = OnDrop(|| {
+                        let mut m = slot.lock_ok();
+                        m.remove(&ends.0);
+                        m.remove(&ends.1);
+                    });
+                    record::moving::move_dir(&ends.0, &ends.1)
+                };
+                events.put(match moved {
+                    Ok(()) => idn_web::problems::event(
+                        "recording_moved",
+                        "info",
+                        &format!("{name} moved to the {to}"),
+                        json!({"recording": name, "to": to}),
+                    ),
+                    Err(e) => idn_web::problems::event(
+                        "recording_move_failed",
+                        "warning",
+                        &format!("{name} not moved to the {to}: {e}"),
+                        json!({"recording": name, "to": to, "error": e.to_string()}),
+                    ),
+                });
+            });
+        if let Err(e) = spawned {
+            let mut m = moving.lock_ok();
+            m.remove(&from);
+            m.remove(&target);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// A recording command by name and JSON body (`POST /api/v1/<cmd>`): its answer
+    /// (`{"desk"}` for `recording_desk`, else `{}`).
+    pub(in crate::engine) fn recording_command(
+        &self,
+        cmd: &str,
+        v: &Value,
+    ) -> Result<Value, String> {
+        let recording = v["recording"].as_str().unwrap_or("");
+        let end = v["end"].as_bool().unwrap_or(false);
+        match cmd {
+            "recording_desk" => self
+                .recording_desk(recording, end)
+                .map(|d| json!({ "desk": d })),
+            "snapshot_from_recording" => self
+                .snapshot_from_recording(
+                    recording,
+                    v["name"].as_str().unwrap_or(""),
+                    end,
+                    v["include_iem"].as_bool().unwrap_or(false),
+                )
+                .map(|()| json!({})),
+            "peaks_make" => self.peaks_make(recording).map(|()| json!({})),
+            "recording_move" => self
+                .recording_move(recording, v["to"].as_str().unwrap_or(""))
+                .map(|()| json!({})),
+            other => Err(format!("{other}: not a recording command")),
+        }
+    }
+
+    /// `recording_desk` run for `who`, answered with the settings and written in the
+    /// audit; `None` for another command.
+    pub(in crate::engine) fn recording_answer_as(
+        &self,
+        who: &idn_web::Who,
+        cmd: &str,
+        v: &Value,
+    ) -> Option<Result<Value, String>> {
+        if cmd != "recording_desk" {
+            return None;
+        }
+        let done = self
+            .permits(who, cmd, v)
+            .and_then(|()| typed::parse(cmd, v).map(|_| ()))
+            .and_then(|()| self.recording_command(cmd, v));
+        self.audit
+            .record(who, cmd, v, done.as_ref().err().map(String::as_str));
+        Some(done)
+    }
+}

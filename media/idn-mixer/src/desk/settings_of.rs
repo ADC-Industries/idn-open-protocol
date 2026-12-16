@@ -9,6 +9,10 @@ pub const HPF_DEFAULT: f32 = 80.0;
 pub const LPF_DEFAULT: f32 = 12_000.0;
 /// The clocks the desk may follow ([`Settings::clock`]).
 pub const CLOCKS: [&str; 5] = ["auto", "card", "site", "own", "device"];
+/// The recorder's track formats ([`Settings::record_format`]), the default first.
+pub const RECORD_FORMATS: [&str; 2] = ["float32", "pcm24"];
+/// The places new recordings go ([`Settings::recordings_place`]), the default first.
+pub const RECORDINGS_PLACES: [&str; 2] = ["library", "folder"];
 /// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
 /// characters.
 pub const MAX_CLOCK_DEVICE: usize = 256;
@@ -282,6 +286,9 @@ impl Settings {
             iem_meter_hz: crate::iem::METER_HZ,
             includes_iem: false,
             feedback: Default::default(),
+            player_patch: BTreeMap::new(),
+            record_format: RECORD_FORMATS[0].into(),
+            recordings_place: RECORDINGS_PLACES[0].into(),
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -464,6 +471,12 @@ impl Settings {
             || (self.clock == "device" && self.clock_device.is_empty())
         {
             self.clock = "auto".into();
+        }
+        if !RECORD_FORMATS.contains(&self.record_format.as_str()) {
+            self.record_format = RECORD_FORMATS[0].into();
+        }
+        if !RECORDINGS_PLACES.contains(&self.recordings_place.as_str()) {
+            self.recordings_place = RECORDINGS_PLACES[0].into();
         }
         for d in &mut self.dca {
             d.fader = fader(d.fader);

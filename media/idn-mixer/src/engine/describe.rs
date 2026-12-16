@@ -453,7 +453,7 @@ mod tests {
         let latency = |c: &Console| c.state()["latency_ms"].as_f64().unwrap();
         let block_ms = latency(&c);
         c.channel(2, &json!({"denoise": true})).unwrap();
-        let rate = crate::desk::rate_hz();
+        let rate = c.shared.rate;
         let nr = idn_dsp::denoise::latency(rate) as f64 * 1000.0 / f64::from(rate);
         // (Channel 2 on the desk once placed: every input counts as routed with no Node.)
         idn_common::testing::wait_for(

@@ -17,6 +17,7 @@ impl Desk {
     /// `take_keys`: the keys taken now (the block's first call: the second, for the
     /// inserts-first channels, keeps them as they were before any processing).
     pub(super) fn channel_dynamics(&mut self, active: &[bool], doing: &[bool], take_keys: bool) {
+        let rate = self.rate();
         let s = &self.settings;
         let n = s.channels.len();
         // The keys (§M.28): the channels another's gate or compressor listens to, as they
@@ -68,8 +69,8 @@ impl Desk {
                     if moving {
                         moving = glide(&mut st0.eq_now, &want);
                         st1.eq_now = st0.eq_now.clone();
-                        retune(&mut st0.eq, &st0.eq_now);
-                        retune(&mut st1.eq, &st1.eq_now);
+                        retune(&mut st0.eq, &st0.eq_now, rate);
+                        retune(&mut st1.eq, &st1.eq_now, rate);
                     }
                     if k == 0 {
                         for st in [&mut *st0, &mut *st1] {
@@ -83,13 +84,13 @@ impl Desk {
                     let mut y0 = st0.lpf.run(st0.hpf.run(x0[k]));
                     let mut y1 = st1.lpf.run(st1.hpf.run(x1[k]));
                     // Each stage switched on or off fades in or out over 2 ms.
-                    let gm = wet(&mut st0.dyn_mix[0], c.gate.on);
+                    let gm = wet(&mut st0.dyn_mix[0], c.gate.on, rate);
                     if gm > 0.0 {
                         let gt = &c.gate;
                         let g = if plain_gate {
                             let _ = st0.gate.gate(
                                 louder(y0, y1),
-                                rate(),
+                                rate,
                                 gt.threshold,
                                 gt.range,
                                 gt.attack,
@@ -99,13 +100,13 @@ impl Desk {
                         } else {
                             let key = st0.gate_key.run(
                                 key_of(gt.key, louder(y0, y1), k),
-                                rate(),
+                                rate,
                                 gt.key_hpf,
                                 gt.key_lpf,
                             );
                             st0.gate.gate_keyed(
                                 key,
-                                rate(),
+                                rate,
                                 gt.threshold,
                                 gt.range,
                                 gt.attack,
@@ -133,13 +134,13 @@ impl Desk {
                     }
                     post0[k] = y0;
                     post1[k] = y1;
-                    let cm = wet(&mut st0.dyn_mix[1], c.comp.on);
+                    let cm = wet(&mut st0.dyn_mix[1], c.comp.on, rate);
                     if cm > 0.0 {
                         let cp = &c.comp;
                         let g = if plain_comp {
                             let _ = st0.comp.compress(
                                 louder(y0, y1),
-                                rate(),
+                                rate,
                                 cp.threshold,
                                 cp.ratio,
                                 cp.attack,
@@ -150,13 +151,13 @@ impl Desk {
                         } else {
                             let key = st0.comp_key.run(
                                 key_of(cp.key, louder(y0, y1), k),
-                                rate(),
+                                rate,
                                 cp.key_hpf,
                                 0.0,
                             );
                             st0.comp.compress_keyed(
                                 key,
-                                rate(),
+                                rate,
                                 cp.threshold,
                                 cp.ratio,
                                 cp.attack,
@@ -174,16 +175,16 @@ impl Desk {
                         let d = &c.deesser;
                         y0 = st0
                             .deess
-                            .run(y0, rate(), d.freq, d.threshold, d.range, d.split);
+                            .run(y0, rate, d.freq, d.threshold, d.range, d.split);
                         y1 = st1
                             .deess
-                            .run(y1, rate(), d.freq, d.threshold, d.range, d.split);
+                            .run(y1, rate, d.freq, d.threshold, d.range, d.split);
                     }
-                    let lm = wet(&mut st0.dyn_mix[2], c.limiter.on);
+                    let lm = wet(&mut st0.dyn_mix[2], c.limiter.on, rate);
                     if lm > 0.0 {
                         let _ = st0.lim.limit(
                             louder(y0, y1),
-                            rate(),
+                            rate,
                             c.limiter.ceiling,
                             c.limiter.release,
                         );
@@ -237,7 +238,7 @@ impl Desk {
             for (k, v) in x.iter_mut().enumerate() {
                 if moving {
                     moving = glide(&mut st.eq_now, &want);
-                    retune(&mut st.eq, &st.eq_now);
+                    retune(&mut st.eq, &st.eq_now, rate);
                 }
                 if k == 0 {
                     for (f, b) in st.eq.iter_mut().zip(&st.eq_now) {
@@ -248,7 +249,7 @@ impl Desk {
                 }
                 let mut y = st.lpf.run(st.hpf.run(*v));
                 // Each stage switched on or off fades in or out over 2 ms.
-                let gm = wet(&mut st.dyn_mix[0], c.gate.on);
+                let gm = wet(&mut st.dyn_mix[0], c.gate.on, rate);
                 if gm > 0.0 {
                     let gt = &c.gate;
                     if plain_gate {
@@ -256,15 +257,15 @@ impl Desk {
                         // fifth of a busy desk's time with none of it used; profile 13.)
                         let p =
                             st.gate
-                                .gate(y, rate(), gt.threshold, gt.range, gt.attack, gt.release);
+                                .gate(y, rate, gt.threshold, gt.range, gt.attack, gt.release);
                         y += (p - y) * gm;
                     } else {
                         let key =
                             st.gate_key
-                                .run(key_of(gt.key, y, k), rate(), gt.key_hpf, gt.key_lpf);
+                                .run(key_of(gt.key, y, k), rate, gt.key_hpf, gt.key_lpf);
                         let g = st.gate.gate_keyed(
                             key,
-                            rate(),
+                            rate,
                             gt.threshold,
                             gt.range,
                             gt.attack,
@@ -283,14 +284,14 @@ impl Desk {
                     }
                 }
                 tap_post[k] = y;
-                let cm = wet(&mut st.dyn_mix[1], c.comp.on);
+                let cm = wet(&mut st.dyn_mix[1], c.comp.on, rate);
                 if cm > 0.0 {
                     let cp = &c.comp;
                     if plain_comp {
                         // (As it always was; see the gate.)
                         let p = st.comp.compress(
                             y,
-                            rate(),
+                            rate,
                             cp.threshold,
                             cp.ratio,
                             cp.attack,
@@ -299,12 +300,10 @@ impl Desk {
                         ) * makeup;
                         y += (p - y) * cm * comp_mix;
                     } else {
-                        let key = st
-                            .comp_key
-                            .run(key_of(cp.key, y, k), rate(), cp.key_hpf, 0.0);
+                        let key = st.comp_key.run(key_of(cp.key, y, k), rate, cp.key_hpf, 0.0);
                         let g = st.comp.compress_keyed(
                             key,
-                            rate(),
+                            rate,
                             cp.threshold,
                             cp.ratio,
                             cp.attack,
@@ -318,15 +317,11 @@ impl Desk {
                 }
                 if c.deesser.on {
                     let d = &c.deesser;
-                    y = st
-                        .deess
-                        .run(y, rate(), d.freq, d.threshold, d.range, d.split);
+                    y = st.deess.run(y, rate, d.freq, d.threshold, d.range, d.split);
                 }
-                let lm = wet(&mut st.dyn_mix[2], c.limiter.on);
+                let lm = wet(&mut st.dyn_mix[2], c.limiter.on, rate);
                 if lm > 0.0 {
-                    let p = st
-                        .lim
-                        .limit(y, rate(), c.limiter.ceiling, c.limiter.release);
+                    let p = st.lim.limit(y, rate, c.limiter.ceiling, c.limiter.release);
                     y += (p - y) * lm;
                 }
                 *v = y;

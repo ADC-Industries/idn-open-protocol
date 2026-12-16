@@ -4,21 +4,21 @@
 //! registration) and the panel.
 
 use crate::supervisor::BridgeState;
+use idn_common::fsutil::write_private;
 use idn_common::sync::LockOk as _;
 use idn_common::sync::RwLockOk as _;
-use idn_open_protocol::link::{Identity, LinkConfig};
 use idn_node_support::bridges::{
     Aes67Bridges, AppsSetting, AudioBridges, CaptionsSetting, CaptureBridges, DataSetting,
     ListenSetting, NetAudioSetting, OmtBridges, RoutersSetting, Runs, ServicesNow, ServicesOff,
     SiteLinkSetting, SiteManagerSetting,
 };
+use idn_open_protocol::link::{Identity, LinkConfig};
 use idn_open_protocol::node::routing::{
     RouteChange, RouteTable, labels_attr, parse_labels, routes_element,
 };
 use idn_open_protocol::node::video::VideoSettings;
 use idn_open_protocol::node::{MAJOR, is_certificate_verify_input, wire};
 use idn_open_protocol::secure::SiteKey;
-use idn_common::fsutil::write_private;
 use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::proto::{b64, unb64};
 use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
@@ -67,17 +67,18 @@ pub(crate) use status_parts::{AudioAppsNow, ServiceNow, SitesNow, StatusParts};
 mod config;
 mod elements;
 mod node_core;
+pub mod offline_desk;
+use config::installed_with_node;
 pub(crate) use config::same_path;
 pub use config::{
     Approval, Change, ClockSettings, LAN_PANEL_PORT, ProgramRule, Settings, SitesSetting,
 };
-use config::installed_with_node;
 use elements::*;
-use setting::{Commit, Prepared, apply_to};
+pub(crate) use setting::table::change_from_panel;
 /// The settings' table: `idn-node set`'s names and the panel's
 /// body as a change.
 pub use setting::table::cli_setting;
-pub(crate) use setting::table::change_from_panel;
+use setting::{Commit, Prepared, apply_to};
 pub use sites::{LinkConn, RememberedSite, SiteVia};
 
 /// The default panel port (§N.6).
@@ -364,6 +365,8 @@ pub struct NodeCore {
     problems_now: Mutex<BTreeMap<String, serde_json::Value>>,
     /// The media folder and the files to and from other machines (§N.25).
     media: Arc<crate::media::Media>,
+    /// The offline desk started on a recording here (§N.49).
+    offline: offline_desk::OfflineDesk,
     /// Linked computers (§N.32, idn-extensions.md §E.28).
     pairs: Arc<crate::pairs::Pairs>,
     /// This Node, weakly: what runs later (a link made) tells programs through it.

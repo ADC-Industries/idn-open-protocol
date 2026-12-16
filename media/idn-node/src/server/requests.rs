@@ -69,6 +69,8 @@ const REQUESTS: &[Request] = &[
     // The media folder's index changed by a program here (IDN Data: titles, moves,
     // deletes into the trash, uploads; §N.26).
     Request { name: "library", access: Approved, run: NodeCore::req_library },
+    // The offline desk on a recording, here or on a machine of the site (§N.49).
+    Request { name: "offline_desk", access: Approved, run: NodeCore::req_offline_desk },
     // The machine, its identity and its site.
     Request { name: "identity", access: Open, run: NodeCore::req_identity },
     Request { name: "clock", access: Open, run: NodeCore::req_clock },
@@ -745,6 +747,7 @@ mod tests {
             "log_file",
             "media_send",
             "notices",
+            "offline_desk",
             "pair_answer",
             "pair_confirm",
             "pair_remove",

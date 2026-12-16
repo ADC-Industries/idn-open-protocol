@@ -621,12 +621,15 @@ impl State {
                     self.dir.join(CLOUD_WORK),
                     p,
                     Arc::new(|j: &Job| {
-                        if j.name == idn_cloud::backup::LIBRARY_JOB {
-                            idn_cloud::backup::put_readable_index(
-                                &j.source,
-                                idn_library::index::readable_index(&j.source),
-                            );
+                        if j.name != idn_cloud::backup::LIBRARY_JOB {
+                            return Vec::new();
                         }
+                        idn_cloud::backup::put_readable_index(
+                            &j.source,
+                            idn_library::index::readable_index(&j.source),
+                        );
+                        // (Recordings being made: copied whole by a later run.)
+                        idn_library::recording::growing_excludes(&j.source)
                     }),
                 );
                 c.backup = Some((key, b));

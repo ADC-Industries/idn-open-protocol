@@ -20,9 +20,11 @@ README_CRATES=(idn-node idn-site-manager idn-audio idn-asio idn-switcher idn-mix
 # gives every program the library with it, and each grew by wgpu's 2 MB for nothing.
 GPU_CRATES=(idn-switcher idn-display idn-ffmpeg)
 GPU_FEATURES=idn-ffmpeg/gpu,idn-ffmpeg/sound
-# The OBS plugin: not in the release (an integrating application builds its own on
-# media/idn-obs, which links each system's own OBS and FFmpeg); left out of the builds.
-OBS_CRATES=(idn-obs idn-obs-loader)
+# The OBS plugin and the kit under it: not in the release (an integrating application
+# builds its own on media/idn-plugin-kit, with media/idn-obs as the example, linking each
+# system's own OBS and FFmpeg); left out of the builds (the kit turns on the library's
+# `gpu` feature, which would reach every program built in the same cargo run).
+OBS_CRATES=(idn-plugin-kit idn-obs idn-obs-loader)
 # The main Windows build's crates (hand-picked: the Linux build is the whole workspace
 # but the GPU and OBS crates).
 WINDOWS_CRATES=(idn-node idn-site-manager idn-open-protocol idn-ffmpeg

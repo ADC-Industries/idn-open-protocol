@@ -11,9 +11,10 @@
 #                                      Windows only, for a lab round on Windows: the Windows
 #                                      zip and a handoff of the Windows lab tools; no Linux
 #                                      build
-#   scripts/package.sh --sidecar TAG   also the sidecar image and the napi tarball as
-#                                      release assets (Docker; slow; or IDN_PACKAGE_SIDECAR=1;
-#                                      0/off/false/no: off)
+#   scripts/package.sh --napi TAG      also the napi tarball as a release asset (slow; or
+#                                      IDN_PACKAGE_NAPI=1; 0/off/false/no: off). The sidecar
+#                                      image is not built here: integrators build it from its
+#                                      Dockerfile (installer/docker/site-manager-sidecar)
 #   scripts/package.sh --android TAG   also the Android display library (AAR) as a release
 #                                      asset, and its test app in the handoff
 #                                      (scripts/build-android.sh; build-kit/android)
@@ -29,9 +30,7 @@
 #     idn-linux-x64-VER-TAG.zip           the Linux programs (built on Debian 12), FFmpeg's
 #                                         libraries, the plug-ins, sample units and rules
 #     idn-linux-x64-VER-TAG-symbols.zip   their debug symbols
-#     idn-site-manager-sidecar-VER-TAG.tar.gz + .digest   (--sidecar) `docker save | gzip`
-#                                         of the sidecar image, and its image id
-#     adc-industries-idn-site-manager-VER.tgz   (--sidecar) the napi tarball
+#     adc-industries-idn-site-manager-VER.tgz   (--napi) the napi tarball
 #                                         (scripts/build-napi.sh, built for TAG)
 #     idn-android-VER-TAG.aar             (--android) the Android display library
 #                                         (docs/ANDROID.md); its test app
@@ -65,22 +64,22 @@ source "$(dirname "$0")/lock.sh"
 heavy_lock package
 # Its capped builds stop when this script is gone (scripts/dev/capped.sh).
 export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
-LAB= SIDECAR=
-# IDN_PACKAGE_SIDECAR: on unless empty or 0/off/false/no (any case).
-case "$(printf '%s' "${IDN_PACKAGE_SIDECAR:-}" | tr '[:upper:]' '[:lower:]')" in
+LAB= NAPI_ON=
+# IDN_PACKAGE_NAPI: on unless empty or 0/off/false/no (any case).
+case "$(printf '%s' "${IDN_PACKAGE_NAPI:-}" | tr '[:upper:]' '[:lower:]')" in
   ""|0|off|false|no) ;;
-  *) SIDECAR=1 ;;
+  *) NAPI_ON=1 ;;
 esac
 while :; do
   case "${1:-}" in
     --lab) LAB=linux; shift ;;
     --lab-windows) LAB=windows; shift ;;
-    --sidecar) SIDECAR=1; shift ;;
+    --napi) NAPI_ON=1; shift ;;
     --android) ANDROID=1; shift ;;
     *) break ;;
   esac
 done
-TAG="${1:?usage: scripts/package.sh [--lab|--lab-windows] [--sidecar] [--android] TAG}"
+TAG="${1:?usage: scripts/package.sh [--lab|--lab-windows] [--napi] [--android] TAG}"
 # Letters and digits only: a '-' split the hash lists' names.
 case "$TAG" in *[!A-Za-z0-9]*|"") echo "TAG: letters and digits only (Alpha67)" >&2; exit 1 ;; esac
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
@@ -132,7 +131,7 @@ untracked_sums() {
     { [ -f "$f" ] && sha256sum -- "$f" 2>/dev/null; } || printf '%s\n' "$f"
   done
 }
-SOURCE="$(git rev-parse HEAD) $( { git diff HEAD; git status --porcelain --untracked-files=all; untracked_sums; } | sha256sum | cut -c1-16) lab=${LAB:-0} sidecar=${SIDECAR:-0} android=${ANDROID:-0}"
+SOURCE="$(git rev-parse HEAD) $( { git diff HEAD; git status --porcelain --untracked-files=all; untracked_sums; } | sha256sum | cut -c1-16) lab=${LAB:-0} napi=${NAPI_ON:-0} android=${ANDROID:-0}"
 if [ -z "${IDN_PACKAGE_FRESH:-}" ] && [ -f "$STATE/source" ] && [ "$(cat "$STATE/source")" = "$SOURCE" ]; then
   IDN_BUILD_DATE="$(cat "$STATE/date")"
   echo "package: taking up $TAG where it stopped (done: $(ls "$STATE/done" 2>/dev/null | tr '\n' ' '))"
@@ -415,26 +414,13 @@ if [ -z "$LAB" ] && [ -z "${IDN_NO_LINUX_TEST:-}" ] && todo test-linux; then
   done_step test-linux
 fi
 
-# The sidecar image (idn-site-manager-sidecar.md §SC.7) as an archive and its image id.
-if [ -n "$SIDECAR" ] && todo sidecar; then
-  DOCKER=$(command -v docker || command -v podman)
-  IMG="idn-site-manager-sidecar:$VT"
-  # Tagged latest too, which the compose file runs by default (IDN_SIDECAR_IMAGE): the
-  # archive loads as both.
-  "$DOCKER" build -q -f installer/docker/site-manager-sidecar/Dockerfile \
-    --build-arg IDN_BUILD="$TAG" --build-arg CARGO_BUILD_JOBS=8 -t "$IMG" \
-    -t idn-site-manager-sidecar:latest . >/dev/null
-  "$DOCKER" save "$IMG" idn-site-manager-sidecar:latest | gzip -n > "$OUT/idn-site-manager-sidecar-$VT.tar.gz"
-  "$DOCKER" image inspect --format '{{.Id}}' "$IMG" > "$OUT/idn-site-manager-sidecar-$VT.digest"
-  done_step sidecar
-fi
-# The napi binding's tarball for this tag, with the sidecar (both are for a Site Manager
-# integrator): built under this run's lock, then put beside the other assets.
-if [ -n "$SIDECAR" ] && todo napi; then
+# The napi binding's tarball for this tag (for a Site Manager integrator): built under
+# this run's lock, then put beside the other assets.
+if [ -n "$NAPI_ON" ] && todo napi; then
   IDN_BUILD="$TAG" IDN_HEAVY_LOCK_HELD=1 scripts/build-napi.sh
   done_step napi
 fi
-if [ -n "$SIDECAR" ]; then
+if [ -n "$NAPI_ON" ]; then
   NAPI="${NAPI_OUT:-$IMPL/target/napi}/adc-industries-idn-site-manager-$VER.tgz"
   [ "$(tar -xzOf "$NAPI" package/BUILD.txt 2>/dev/null)" = "$TAG" ] \
     || { echo "package: $NAPI isn't build $TAG" >&2; exit 1; }

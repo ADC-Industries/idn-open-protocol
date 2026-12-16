@@ -8,7 +8,8 @@
 //! to them), the items' titles, tags, kinds and programs' data, merges (as aliases),
 //! deletes, and holders' in-use marks (so a delete at one campus warns about a use at
 //! another). Items keep the same ids at every campus. Where a file sits is each campus's
-//! own: a new item comes in under a folder named after the top-level set.
+//! own: a new item comes in under a folder named after the top-level set. A recording
+//! (a desk's multitrack, [`crate::recording`]) never travels, in a synced set or not.
 //!
 //! The place, per synced set (named by the top-level set's id):
 //! - `SET/c/CAMPUS/NNNNNNNNNNNN`: a campus's changes, numbered batches (CBOR, as the
@@ -22,6 +23,11 @@
 //! `needs_choice` ([`SetSync::choose`]). Sets are merged instead (items and sets added and
 //! removed on both sides kept). An item's entry arrives before its bytes: it says "not
 //! here" (`away`) until they have come.
+//!
+//! The size limit ([`Index::sync_max_mb`]): a file over it travels as an entry only. The
+//! campus that has it sends its bytes to the place only when another campus asks for them
+//! (`wants` in that campus's `about`: the files it waits for that the place hasn't got);
+//! a campus fetches one over its own limit only when it is pinned or asked for there.
 
 use crate::META_DIR;
 use crate::index::{self, Entry, Index, Set};
@@ -46,6 +52,8 @@ const BATCH_MAX: usize = 2000;
 const BATCH_BYTES: usize = 1 << 20;
 /// The sync's own state, in the library's [`META_DIR`].
 const STATE_FILE: &str = "sync.json";
+/// At most this many files asked for in a campus's `about` at once (the rest after them).
+const MAX_WANTS: usize = 1000;
 /// Files on their way in, in the library's [`META_DIR`].
 const INCOMING_DIR: &str = "sync-incoming";
 /// What a change that came from another campus is said to be by (the trash's `by`).
@@ -262,6 +270,9 @@ struct Link {
     files: BTreeSet<String>,
     /// Items whose bytes are on their way in.
     fetch: BTreeMap<String, Fetch>,
+    /// Of those, the files (SHA-256s) the place hasn't got: asked for in this campus's
+    /// `about`, so the campus that has one sends it (one over its size limit too).
+    missing: BTreeSet<String>,
 }
 
 /// One holder's pins.
@@ -939,10 +950,20 @@ impl SetSync {
             let st = self.state.lock_ok();
             let mut ups = Vec::new();
             for (top, l) in st.links.iter().filter(|(_, l)| l.mode.sends()) {
+                let wants: BTreeSet<&str> = l
+                    .far
+                    .values()
+                    .flat_map(|a| a["wants"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .collect();
                 for id in link_items(&ix, &descendants(&ix, top)) {
                     let Some(e) = ix.items.get(&id) else { continue };
                     let Some(sha) = &e.sha256 else { continue };
                     if e.away || l.files.contains(sha) || l.fetch.contains_key(&id) {
+                        continue;
+                    }
+                    // (Over the size limit: sent only once another campus asks for it.)
+                    if ix.too_big_to_sync(e.size) && !wants.contains(sha.as_str()) {
                         continue;
                     }
                     if let Some(f) = ix.full(&e.path) {
@@ -996,8 +1017,18 @@ impl SetSync {
                 break;
             }
             let path = format!("{top}/f/{sha}");
-            // (Not sent yet by the campus that has it: tried again later.)
-            match place.exists(&path) {
+            // (Not sent yet by the campus that has it: asked for, and tried again later.)
+            let there = place.exists(&path);
+            if let Ok(&there) = there.as_ref()
+                && let Some(l) = self.state.lock_ok().links.get_mut(&top)
+            {
+                dirty |= if there {
+                    l.missing.remove(&sha)
+                } else {
+                    l.missing.insert(sha.clone())
+                };
+            }
+            match there {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
@@ -1103,13 +1134,14 @@ impl SetSync {
     }
 }
 
-/// The items kept here on-demand: those pinned (items, and the items of pinned sets and
-/// the sets under them) and asked for, with their attachments. `None`: not on-demand,
-/// every item kept.
+/// The items kept here on-demand ([`asked_ids`]). `None`: not on-demand, every item kept.
 fn kept_ids(ix: &Index, st: &State) -> Option<BTreeSet<String>> {
-    if !st.on_demand {
-        return None;
-    }
+    st.on_demand.then(|| asked_ids(ix, st))
+}
+
+/// The items pinned (items, and the items of pinned sets and the sets under them) and
+/// asked for, with their attachments: fetched whatever their size.
+fn asked_ids(ix: &Index, st: &State) -> BTreeSet<String> {
     let mut k: BTreeSet<String> = st.wanted.clone();
     for p in st.pins.values() {
         k.extend(p.ids.iter().map(|i| ix.resolve(i).to_owned()));
@@ -1122,7 +1154,7 @@ fn kept_ids(ix: &Index, st: &State) -> Option<BTreeSet<String>> {
         .flat_map(|i| ix.attachments_of(i).into_iter().map(|(a, _)| a))
         .collect();
     k.extend(att);
-    Some(k)
+    k
 }
 
 /// On-demand, files of synced items let go of until `enough` (each still listed, `away`,
@@ -1180,21 +1212,30 @@ fn let_go(ix: &mut Index, st: &State, enough: &dyn Fn() -> bool) -> usize {
 }
 
 /// The files to fetch made to fit what is kept: an item here only as an entry is fetched
-/// when kept, not when it isn't (one whose file is here keeps getting its new bytes).
-/// Whether anything changed.
+/// when kept and within the size limit (or pinned or asked for), not otherwise (one whose
+/// file is here keeps getting its new bytes). Whether anything changed.
 fn settle_fetches(ix: &Index, st: &mut State) -> bool {
     // (Asked for, then deleted or merged away: no longer asked for.)
     let before = st.wanted.len();
     st.wanted
         .retain(|id| ix.items.get(id).is_some_and(|e| e.away));
     let mut changed = st.wanted.len() != before;
-    let kept = kept_ids(ix, st);
-    let keeps = |id: &str| kept.as_ref().is_none_or(|k| k.contains(id));
+    let asked = asked_ids(ix, st);
+    let kept = st.on_demand.then_some(&asked);
+    let keeps = |id: &str| {
+        kept.is_none_or(|k| k.contains(id))
+            && (asked.contains(id) || ix.items.get(id).is_none_or(|e| !ix.too_big_to_sync(e.size)))
+    };
     for (top, l) in st.links.iter_mut() {
         let before = l.fetch.len();
         l.fetch
             .retain(|id, _| keeps(id) || ix.items.get(id).is_some_and(|e| !e.away));
         changed |= l.fetch.len() != before;
+        // (No longer waited for: no longer asked for.)
+        let shas: BTreeSet<&String> = l.fetch.values().map(|f| &f.sha256).collect();
+        let before = l.missing.len();
+        l.missing.retain(|s| shas.contains(s));
+        changed |= l.missing.len() != before;
         for id in link_items(ix, &descendants(ix, top)) {
             let Some(e) = ix.items.get(&id) else { continue };
             let Some(sha) = &e.sha256 else { continue };
@@ -1273,7 +1314,8 @@ impl crate::Library {
         Ok(r["count"].as_u64().unwrap_or(0) as usize)
     }
 
-    /// Items here only as entries (`not_local`) fetched now: how many are on their way.
+    /// Items here only as entries (`not_local`, `too_big` ones too) fetched now: how many
+    /// are on their way.
     pub fn fetch_here(&self, ids: &[String]) -> io::Result<usize> {
         let v = json!({ "ids": ids });
         let r = self.ask_json(crate::kinds::FETCH, v.to_string().as_bytes())?;
@@ -1416,8 +1458,14 @@ fn descendants(ix: &Index, top: &str) -> Vec<String> {
 }
 
 /// The items in sets `sets` (through their aliases; those in the trash left out), with
-/// the items attached to them.
+/// the items attached to them. Never a recording (nor, through it, what is attached to
+/// it): a recording stays at its campus ([`crate::recording`]).
 fn link_items(ix: &Index, sets: &[String]) -> BTreeSet<String> {
+    let travels = |id: &str| {
+        ix.items
+            .get(id)
+            .is_some_and(|e| e.kind != crate::recording::KIND)
+    };
     let mut out = BTreeSet::new();
     for s in sets {
         for id in ix
@@ -1427,10 +1475,12 @@ fn link_items(ix: &Index, sets: &[String]) -> BTreeSet<String> {
             .unwrap_or_default()
         {
             let id = ix.resolve(id);
-            if ix.items.contains_key(id) {
+            if travels(id) {
                 out.insert(id.to_owned());
                 for (a, _) in ix.attachments_of(id) {
-                    out.insert(a);
+                    if travels(&a) {
+                        out.insert(a);
+                    }
                 }
             }
         }
@@ -1514,7 +1564,13 @@ fn outgoing(ix: &Index, top: &str, l: &Link, st: &State) -> Out {
             (!ids.is_empty()).then(|| (h.clone(), json!(ids)))
         })
         .collect();
-    let about = json!({"name": st.name, "set": folder, "marks": marks});
+    let mut about = json!({"name": st.name, "set": folder, "marks": marks});
+    // Files this campus waits for that the place hasn't got: the campus that has one
+    // sends it.
+    let wants: Vec<&String> = l.missing.iter().take(MAX_WANTS).collect();
+    if !wants.is_empty() {
+        about["wants"] = json!(wants);
+    }
     let h = hash(&about);
     if h != l.told {
         out.about = Some((h, about));
@@ -1522,11 +1578,14 @@ fn outgoing(ix: &Index, top: &str, l: &Link, st: &State) -> Out {
     out
 }
 
-/// What the other campuses sent for one synced set: per campus, its changes in order,
-/// its last batch read, and what it says of itself.
+/// One campus's part of [`Incoming`]: its id, its changes in order, its last batch read,
+/// and what it says of itself.
+type FromCampus = (String, VecDeque<Value>, Option<u64>, Option<Value>);
+
+/// What the other campuses sent for one synced set.
 #[derive(Default)]
 struct Incoming {
-    campuses: Vec<(String, VecDeque<Value>, Option<u64>, Option<Value>)>,
+    campuses: Vec<FromCampus>,
 }
 
 /// Takes in what came for synced set `top`. A change made against a state this campus
@@ -1595,7 +1654,12 @@ fn take_one(
                 now["sha256"].is_null() || now["sha256"].as_str().is_some_and(index::is_sha);
             let att_ok = now["attached_to"].is_null()
                 || now["attached_to"].as_str().is_some_and(index::is_id);
-            if !sha_ok || !att_ok {
+            // (A recording never travels: one said to be, or one here, passed over.)
+            let rec = now["kind"] == crate::recording::KIND
+                || ix
+                    .get(&id)
+                    .is_some_and(|e| e.kind == crate::recording::KIND);
+            if !sha_ok || !att_ok || rec {
                 return Some(false);
             }
             let id = ix.resolve(&id).to_owned();
@@ -2125,7 +2189,7 @@ impl State {
                     json!({"mode": l.mode.name(), "next": l.next, "read": l.read,
                         "base": l.base, "sets": l.sets, "hist": l.hist, "choices": l.choices,
                         "far": l.far,
-                        "told": l.told, "files": l.files, "fetch": fetch}),
+                        "told": l.told, "files": l.files, "fetch": fetch, "missing": l.missing}),
                 )
             })
             .collect();
@@ -2177,6 +2241,12 @@ impl State {
                                 },
                             )
                         })
+                        .collect(),
+                    missing: l["missing"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.as_str().map(str::to_owned))
                         .collect(),
                 };
                 (t, link)
@@ -2399,6 +2469,92 @@ mod tests {
         assert!(ix.get(&other).is_some());
         assert_eq!(ix.sets[&private].name, "Private");
         assert_eq!(ix.sets[&private].items, vec![other.clone()]);
+    }
+
+    /// A recording in a synced set never leaves its campus, whatever the size limit: no
+    /// entry sent, none at the other campus, no bytes in the place, nothing to fetch; the
+    /// set's other items travel as ever, and one said to be a recording is passed over.
+    #[test]
+    fn a_recording_never_leaves_its_campus() {
+        let (la, lb, place) = (dir("rec-a"), dir("rec-b"), dir("rec-place"));
+        std::fs::write(la.join("Welcome.mp4"), b"welcome").unwrap();
+        crate::recording::fake(&la, "Sunday", 480);
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        let (w, r, top) = {
+            let mut ix = a.ix.lock_ok();
+            ix.set_sync_max_mb(0).unwrap();
+            let (w, r) = (id_of(&ix, "Welcome.mp4"), id_of(&ix, "Recordings/Sunday"));
+            assert_eq!(ix.get(&r).unwrap().kind, crate::recording::KIND);
+            let top = make_set(&mut ix, "Easter", &[&w, &r]);
+            (w, r, top)
+        };
+        b.ix.lock_ok().set_sync_max_mb(0).unwrap();
+        for c in [&a, &b] {
+            c.sync
+                .link(&c.ix.lock_ok(), &top, Some(Mode::Both))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            a.round();
+            b.round();
+        }
+        {
+            let ix = b.ix.lock_ok();
+            assert!(ix.get(&w).is_some_and(|e| !e.away));
+            assert!(ix.get(&r).is_none() && !ix.trash.contains_key(&r));
+            assert!(!ix.items.values().any(|e| e.kind == crate::recording::KIND));
+        }
+        // Asked for or pinned there: nothing to fetch.
+        assert_eq!(b.sync.fetch(&b.ix.lock_ok(), std::slice::from_ref(&r)), 0);
+        b.sync
+            .pins(
+                &b.ix.lock_ok(),
+                "show",
+                "add",
+                std::slice::from_ref(&r),
+                &[],
+            )
+            .unwrap();
+        b.round();
+        assert!(b.ix.lock_ok().get(&r).is_none());
+        // In the place: the other item's bytes alone, and no entry for it in any change.
+        let shas: Vec<String> = std::fs::read_dir(place.join(&top).join("f"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            shas,
+            [a.ix.lock_ok().get(&w).unwrap().sha256.clone().unwrap()]
+        );
+        let mut items = Vec::new();
+        for c in std::fs::read_dir(place.join(&top).join("c"))
+            .unwrap()
+            .flatten()
+        {
+            for f in std::fs::read_dir(c.path()).unwrap().flatten() {
+                let bytes = std::fs::read(f.path()).unwrap();
+                for rec in decode(&bytes)
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default()
+                {
+                    if rec["k"] == "item" {
+                        items.push(rec["id"].as_str().unwrap_or("").to_owned());
+                    }
+                }
+            }
+        }
+        assert!(items.contains(&w) && !items.contains(&r), "{items:?}");
+        // A recording a forged change says comes is not taken in.
+        let forged = json!([{"k": "item", "id": "00000000000000ab", "was": null,
+            "now": {"size": 4, "sha256": null, "title": "", "tags": [], "kind": "recording"},
+            "name": "Forged", "folder": "Easter"}]);
+        FolderPlace::new(&*place)
+            .put(&batch_path(&top, "e000000000000001", 0), &encode(&forged))
+            .unwrap();
+        b.round();
+        assert!(b.ix.lock_ok().get("00000000000000ab").is_none());
     }
 
     /// A set sent from one campus arrives at another with its items' ids, entries first
@@ -2710,7 +2866,7 @@ mod tests {
         let ix = b.ix.lock_ok();
         assert_eq!(
             b.sync
-                .pins(&ix, "show", "set", &[], &[sub.clone()])
+                .pins(&ix, "show", "set", &[], std::slice::from_ref(&sub))
                 .unwrap(),
             1
         );
@@ -2787,6 +2943,122 @@ mod tests {
         assert_eq!(let_go(&mut ix, &st, &|| false), 1);
         assert!(ix.get(&old).unwrap().away);
         assert!(!ix.get(&pinned).unwrap().away && !ix.get(&held).unwrap().away);
+    }
+
+    /// A file over the size limit travels as an entry only: not copied to the place nor to
+    /// the other campus on its own; asked for there, the campus that has it sends it. A
+    /// campus without a limit asks for every file it waits for.
+    #[test]
+    fn files_over_the_size_limit_travel_as_entries() {
+        let (la, lb, place) = (dir("big-a"), dir("big-b"), dir("big-place"));
+        std::fs::write(la.join("Small.mp4"), b"small").unwrap();
+        std::fs::write(la.join("Big.mp4"), vec![1u8; 3 << 19]).unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        for c in [&a, &b] {
+            c.ix.lock_ok().set_sync_max_mb(1).unwrap();
+        }
+        let (small, big, top) = {
+            let mut ix = a.ix.lock_ok();
+            let (small, big) = (id_of(&ix, "Small.mp4"), id_of(&ix, "Big.mp4"));
+            let top = make_set(&mut ix, "Shared", &[&small, &big]);
+            (small, big, top)
+        };
+        let sha = a.ix.lock_ok().get(&big).unwrap().sha256.clone().unwrap();
+        let in_place = |sha: &str| place.join(&top).join("f").join(sha).is_file();
+        a.sync
+            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .unwrap();
+        b.sync
+            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .unwrap();
+        for _ in 0..2 {
+            a.round();
+            b.round();
+        }
+        {
+            let ix = b.ix.lock_ok();
+            assert!(!ix.get(&small).unwrap().away);
+            let e = ix.get(&big).unwrap();
+            assert!(e.away && ix.too_big_to_sync(e.size));
+            assert_eq!(e.size, 3 << 19);
+            assert!(b.sync.item_state(&big).is_none(), "fetched on its own");
+            assert_eq!(b.sync.space(&ix)["not_local"], 1);
+        }
+        assert!(!in_place(&sha) && !lb.join("Shared/Big.mp4").exists());
+
+        // Asked for: the campus that has it sends it, then it comes.
+        assert_eq!(b.sync.fetch(&b.ix.lock_ok(), std::slice::from_ref(&big)), 1);
+        b.round();
+        assert!(!in_place(&sha));
+        a.round();
+        assert!(in_place(&sha));
+        b.round();
+        assert!(!b.ix.lock_ok().get(&big).unwrap().away);
+        assert_eq!(
+            std::fs::read(lb.join("Shared/Big.mp4")).unwrap().len(),
+            3 << 19
+        );
+        assert!(b.sync.state.lock_ok().links[&top].missing.is_empty());
+
+        // No limit at the campus that takes: it waits for the file, asks, and it comes.
+        b.ix.lock_ok().set_sync_max_mb(0).unwrap();
+        std::fs::write(la.join("Later.mp4"), vec![2u8; 3 << 19]).unwrap();
+        a.look();
+        let later = id_of(&a.ix.lock_ok(), "Later.mp4");
+        a.ix.lock_ok()
+            .sets
+            .get_mut(&top)
+            .unwrap()
+            .items
+            .push(later.clone());
+        a.round();
+        b.round();
+        assert_eq!(b.sync.item_state(&later).unwrap()["state"], "fetching");
+        a.round();
+        b.round();
+        assert!(!b.ix.lock_ok().get(&later).unwrap().away);
+    }
+
+    /// The limit is the taking campus's own: raised, the next pass copies what it now
+    /// allows; lowered, copies already made stay; 0 is none.
+    #[test]
+    fn the_size_limit_raised_lowered_and_none() {
+        let (la, lb, place) = (dir("lim-a"), dir("lim-b"), dir("lim-place"));
+        std::fs::write(la.join("Mid.mp4"), vec![1u8; 3 << 19]).unwrap();
+        std::fs::write(la.join("Large.mp4"), vec![2u8; 3 << 20]).unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        b.ix.lock_ok().set_sync_max_mb(1).unwrap();
+        let (mid, large, top) = {
+            let mut ix = a.ix.lock_ok();
+            let (mid, large) = (id_of(&ix, "Mid.mp4"), id_of(&ix, "Large.mp4"));
+            let top = make_set(&mut ix, "Shared", &[&mid, &large]);
+            (mid, large, top)
+        };
+        a.sync
+            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .unwrap();
+        b.sync
+            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .unwrap();
+        a.round();
+        b.round();
+        let away = |id: &str| b.ix.lock_ok().get(id).unwrap().away;
+        assert!(away(&mid) && away(&large));
+
+        b.ix.lock_ok().set_sync_max_mb(2).unwrap();
+        b.round();
+        assert!(!away(&mid) && away(&large));
+
+        b.ix.lock_ok().set_sync_max_mb(1).unwrap();
+        b.round();
+        assert!(!away(&mid) && lb.join("Shared/Mid.mp4").is_file());
+        assert!(b.sync.item_state(&mid).is_none());
+
+        b.ix.lock_ok().set_sync_max_mb(0).unwrap();
+        b.round();
+        assert!(!away(&mid) && !away(&large));
     }
 
     /// The state lasts through a restart; a set only taken that isn't here yet comes.

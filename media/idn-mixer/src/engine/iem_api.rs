@@ -93,7 +93,7 @@ impl Console {
     pub fn iem_description(&self) -> Value {
         let hub = &self.shared.iem;
         let (chans, layout) = self.iem_channels();
-        let rate = rate_hz();
+        let rate = self.shared.rate;
         let block = self.shared.desk.lock_ok().block();
         let block_ms = block as f64 * 1000.0 / f64::from(rate);
         // The resampler to 48 kHz: half its 128-tap filter and a block.

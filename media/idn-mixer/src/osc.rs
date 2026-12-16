@@ -267,7 +267,9 @@ pub const OSC_COMMANDS: &[&str] = &[
     "preamp",
     "record_start",
     "record_stop",
+    "record_marker",
     "soundcheck_transport",
+    "soundcheck_loop",
     "soundcheck_live",
 ];
 
@@ -333,6 +335,20 @@ pub fn command_for(msg: &Message, settings: &Value) -> Result<Option<(String, Va
         ["loudness_reset"] => return Ok(Some(("loudness_reset".into(), json!({})))),
         ["record", "start"] => return Ok(Some(("record_start".into(), json!({})))),
         ["record", "stop"] => return Ok(Some(("record_stop".into(), json!({})))),
+        // A marker in the recording being made (§M.13), named by a text argument; a
+        // button's release (0) does nothing.
+        ["record", "marker"] => {
+            if matches!(first, Some(Arg::Int(0)) | Some(Arg::Bool(false)))
+                || matches!(first, Some(Arg::Float(f)) if *f < 0.5)
+            {
+                return Ok(Some(("".into(), Value::Null)));
+            }
+            let body = match first {
+                Some(Arg::Str(name)) => json!({ "name": name }),
+                _ => json!({}),
+            };
+            return Ok(Some(("record_marker".into(), body)));
+        }
         // An operator's API command ([`OSC_COMMANDS`]), its body as JSON text.
         ["cmd"] => {
             let cmd = text()?;
@@ -1178,6 +1194,7 @@ mod tests {
             "snapshot_save",
             "record_start",
             "record_stop",
+            "record_marker",
             "send",
         ] {
             assert!(!cmd_err(c), "{c}");

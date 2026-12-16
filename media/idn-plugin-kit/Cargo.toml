@@ -1,0 +1,23 @@
+[package]
+name = "idn-plugin-kit"
+description = "The framework under a host application's IDN plugin: receiving and sending IDN video and sound, tally, settings and timestamps, with no host's API in it"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[dependencies]
+idn-common = { path = "../../core/idn-common" }
+# With `gpu`: pictures from a source on this machine's GPU handed to a host that draws
+# from GPU textures (§E.27), and SpeedHQ's inverse DCT on the GPU.
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] }
+# Compressed video (NDI|HX cameras, codec/1) decoded and encoded through FFmpeg.
+idn-ffmpeg = { path = "../../core/idn-ffmpeg", features = ["gpu"] }
+# SpeedHQ's inverse DCT on the GPU, the samples read back for the host.
+idn-shq-gpu = { path = "../../core/idn-shq-gpu" }
+# The plugin's one GPU device (MIT OR Apache-2.0).
+wgpu = "30.0.1"
+# The outputs' settings page model.
+serde_json = "1"

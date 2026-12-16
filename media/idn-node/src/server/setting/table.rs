@@ -1173,11 +1173,14 @@ mod tests {
     /// leaves the domain and makes the priority automatic; over 255 or not a number refused.
     #[test]
     fn the_panels_clock_numbers_are_0_to_255() {
-        let c = change_from_panel(&json!({"clock": {"domain": 7, "priority": "200"}}), false)
-            .unwrap();
-        assert_eq!((c.clock_domain, c.clock_priority), (Some(7), Some(Some(200))));
-        let c = change_from_panel(&json!({"clock": {"domain": "", "priority": null}}), false)
-            .unwrap();
+        let c =
+            change_from_panel(&json!({"clock": {"domain": 7, "priority": "200"}}), false).unwrap();
+        assert_eq!(
+            (c.clock_domain, c.clock_priority),
+            (Some(7), Some(Some(200)))
+        );
+        let c =
+            change_from_panel(&json!({"clock": {"domain": "", "priority": null}}), false).unwrap();
         assert_eq!((c.clock_domain, c.clock_priority), (None, Some(None)));
         for bad in [
             json!({"clock": {"domain": 256}}),

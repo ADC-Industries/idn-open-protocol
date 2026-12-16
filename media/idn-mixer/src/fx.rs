@@ -445,9 +445,10 @@ pub struct FxState {
 }
 
 impl FxState {
-    /// Whether it is worth running: an effect fed, or one still ringing.
-    pub fn running(&self, e: &Effect, fed: bool) -> bool {
-        e.kind != EffectKind::None && (fed || self.quiet < crate::desk::rate_hz() as usize * 2)
+    /// Whether it is worth running: an effect fed, or one still ringing (for 2 s at
+    /// `rate`).
+    pub fn running(&self, e: &Effect, fed: bool, rate: f32) -> bool {
+        e.kind != EffectKind::None && (fed || self.quiet < rate as usize * 2)
     }
 
     /// Makes (or drops) the unit for `e`'s kind now, off the clock thread: made in `run`,

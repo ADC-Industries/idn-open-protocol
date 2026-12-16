@@ -71,7 +71,8 @@ impl Desk {
         out: &mut [Vec<f32>],
         fetched: Option<Fetched>,
     ) {
-        let secs = self.block as f32 / rate();
+        let (hz, rate) = (self.hz, self.rate());
+        let secs = self.block as f32 / rate;
         // (A clone of the settings' Arc, so that the stages below can take `self`.)
         let settings = self.settings.clone();
         let s = &*settings;
@@ -99,7 +100,7 @@ impl Desk {
         let results = match (&plugins, self.sent) {
             (Some(p), true) => match fetched {
                 Some(f) if f.host == host_key(p) && f.seq == seq - 1 => f.results,
-                _ => p.take(seq - 1, plugin_wait(self.block)),
+                _ => p.take(seq - 1, plugin_wait(self.block, hz)),
             },
             _ => None,
         };
@@ -272,7 +273,11 @@ impl Desk {
         // Talkback: the talkback channel (after its processing, before its fader and
         // mute) to the chosen aux buses and the main bus, faded in and out over a block.
         let tb = &s.talkback;
-        let src = tb.channel.checked_sub(1).filter(|&c| c < n);
+        // (A channel for the musicians' ears only reaches no bus by talkback either.)
+        let src = tb
+            .channel
+            .checked_sub(1)
+            .filter(|&c| c < n && !s.channels[s.lead_of(c)].iem_only);
         let target = if tb.on && src.is_some() {
             db(tb.level)
         } else {
@@ -320,11 +325,11 @@ impl Desk {
         // The FX buses alike: their plugins (reverb, delay) in the same stage.
         for (k, f) in s.fx.iter().enumerate() {
             // Its built-in effect (§M.14), fed or still ringing out.
-            let ringing = self.fx[k].fx.running(&f.effect, fx_fed[k]);
+            let ringing = self.fx[k].fx.running(&f.effect, fx_fed[k], rate);
             if ringing {
                 let o = fx_out(k);
                 let (a, b) = self.buses.split_at_mut(o + 1);
-                self.fx[k].fx.run(&f.effect, rate(), &mut a[o], &mut b[0]);
+                self.fx[k].fx.run(&f.effect, rate, &mut a[o], &mut b[0]);
             }
             if fx_fed[k] || ringing {
                 bus_dynamics(f, &mut self.fx[k], fx_out(k), &mut self.buses);
@@ -726,7 +731,7 @@ impl Desk {
             // Its delay (§M.15), to the sample.
             let ms = s.output_delay.get(o).copied().unwrap_or(0.0);
             if let Some(d) = self.out_delay.get_mut(o) {
-                d.run(dst, (ms * rate() / 1000.0).round() as usize);
+                d.run(dst, (ms * rate / 1000.0).round() as usize);
             }
         }
         self.active_buf = active;
@@ -746,9 +751,10 @@ impl Desk {
         run: &[bool],
         any_denoise: bool,
     ) {
+        let (hz, rate) = (self.hz, self.rate());
         let s = &self.settings;
         let n = s.channels.len();
-        let secs = self.block as f32 / rate();
+        let secs = self.block as f32 / rate;
         let (ramp, quick) = (self.ramp.max(1) as f32, self.quick.max(1) as f32);
         for i in 0..n {
             // At rest in its bank (§M.24): silence through, its strip as it was; muted, its
@@ -804,7 +810,7 @@ impl Desk {
                 self.meters.channel_gr[i] = (0.0, 0.0, 0.0, 0.0);
                 self.on_b[i] = false;
                 let st = &mut self.strips[i];
-                st.fade_in = channel_fade();
+                st.fade_in = channel_fade(hz);
                 // Its delay lines start silent when it comes back, and what its suppressor
                 // still holds is waited out, as a strip waking afresh (they played the
                 // sound from when it was parked, at full level). Nothing
@@ -813,7 +819,7 @@ impl Desk {
                 st.nr_dry.restart();
                 if st.nr_on && st.denoise.is_some() {
                     st.nr_gain = 0.0;
-                    st.nr_wait = denoise_wait();
+                    st.nr_wait = denoise_wait(hz);
                 }
                 continue;
             }
@@ -846,7 +852,7 @@ impl Desk {
             // Coming on: its input faded in from silence (every tap and send after it).
             if st.fade_in > 0 {
                 for v in x.iter_mut() {
-                    let all = channel_fade().max(st.fade_in);
+                    let all = channel_fade(hz).max(st.fade_in);
                     let done = all - st.fade_in;
                     *v *= (done + 1) as f32 / all as f32;
                     st.fade_in = st.fade_in.saturating_sub(1);
@@ -865,7 +871,7 @@ impl Desk {
                 }
             } else {
                 let ramp = if st.taken { quick } else { ramp };
-                let steps = (x.len() as f32 * ramp).max(ramp_samples() as f32);
+                let steps = (x.len() as f32 * ramp).max(ramp_samples(hz) as f32);
                 let step = (trim - from) / steps;
                 let mut g = from;
                 for v in x.iter_mut() {
@@ -883,18 +889,18 @@ impl Desk {
             // The suppression switched once the channel has faded out.
             if st.nr_on != c.denoise && st.nr_gain <= 0.0 {
                 st.nr_on = c.denoise;
-                st.nr_wait = if st.nr_on { denoise_wait() } else { 0 };
+                st.nr_wait = if st.nr_on { denoise_wait(hz) } else { 0 };
             }
             let line_up = if any_denoise && !st.nr_on {
                 // The suppression's delay at the desk's rate (§N.40: converted to and from
                 // the network's 48 kHz at another).
-                idn_dsp::denoise::latency(rate_hz())
+                idn_dsp::denoise::latency(hz)
             } else {
                 0
             };
             st.delay.run(
                 x,
-                (c.delay.clamp(0.0, 250.0) * rate() / 1000.0) as usize + line_up,
+                (c.delay.clamp(0.0, 250.0) * rate / 1000.0) as usize + line_up,
             );
             // (Kept once made: dropped here, its memory was freed on the clock
             // thread.)
@@ -903,9 +909,9 @@ impl Desk {
                 // running, so a change of the amount blends at once; §M.28).
                 let dry = &mut self.nr_scratch[..x.len()];
                 dry.copy_from_slice(x);
-                st.nr_dry.run(dry, idn_dsp::denoise::latency(rate_hz()));
+                st.nr_dry.run(dry, idn_dsp::denoise::latency(hz));
                 st.denoise
-                    .get_or_insert_with(|| idn_dsp::denoise::RateDenoiser::new(rate_hz()))
+                    .get_or_insert_with(|| idn_dsp::denoise::RateDenoiser::new(hz))
                     .run(x);
                 let amount = (c.denoise_amount / 100.0).clamp(0.0, 1.0);
                 if amount < 1.0 {
@@ -916,7 +922,7 @@ impl Desk {
             }
             // The switch's fade: 5 ms out, then (after the wait) 5 ms in.
             if st.nr_on != c.denoise || st.nr_gain < 1.0 || st.nr_wait > 0 {
-                let step = 1.0 / (0.005 * rate());
+                let step = 1.0 / (0.005 * rate);
                 for v in x.iter_mut() {
                     if st.nr_on != c.denoise {
                         st.nr_gain = (st.nr_gain - step).max(0.0);

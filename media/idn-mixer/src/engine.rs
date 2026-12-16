@@ -5,7 +5,7 @@
 use crate::card::{CardIn, CardOut, Cards};
 use crate::desk::{
     BUS_STRIPS, BUTTONS, Bus, Button, Channel, ChannelPreset, DCA, Dca, Desk, Insert, MUTE_GROUPS,
-    MuteGroup, Settings, Talkback, bus_strip_name, named_bus, rate, rate_hz,
+    MuteGroup, Settings, Talkback, bus_strip_name, named_bus,
 };
 use crate::dsp::to_db;
 use crate::plugins::{self, Plugins};
@@ -51,7 +51,13 @@ mod endpoints;
 mod front;
 mod iem_api;
 mod iem_link;
+mod markers;
+mod moves;
+mod offline;
+pub use offline::OfflineConfig;
+mod player;
 mod recording;
+mod render;
 mod snapshots;
 mod startup;
 mod switcher_link;
@@ -109,6 +115,12 @@ pub struct ConsoleConfig {
     /// state directory (without one, in the desk program's folder,
     /// `idn_common::paths::program_dir("mixer")`).
     pub recordings: Option<PathBuf>,
+    /// The media library's root folder on this machine (§M.34): recordings go in its
+    /// `Recordings` by default ([`Console::use_library`] changes it later). `None`: none.
+    pub library: Option<PathBuf>,
+    /// The track player's tracks (§M.32), a folder each; `None`: `tracks` in the state
+    /// directory (without one, in the desk program's folder).
+    pub tracks: Option<PathBuf>,
     /// The X32 whose preamps the desk controls (`--x32`, §M.23.1): put in the desk's
     /// `x32` setting at the start (which the `desk` command changes later). `None`: as
     /// saved.
@@ -118,6 +130,14 @@ pub struct ConsoleConfig {
     /// What checks site-signed tokens (an embedder's own, or tests'); `None`: the Node's
     /// site membership, with a Node.
     pub token_check: Option<Arc<idn_web::TokenCheck>>,
+    /// An offline desk (§M.33; [`Console::start_offline`]): it plays recordings through
+    /// its channels and makes exports, and sends nothing to the network: no IDN output,
+    /// no endpoints, no IEM flow, no Node, no X32, no network-audio device. Its outputs
+    /// go to `card_out` at most.
+    pub offline: bool,
+    /// Where an offline desk's exports go, a folder each; `None`: `exports` in the state
+    /// directory (without one, in the desk program's folder).
+    pub exports: Option<PathBuf>,
 }
 
 impl Default for ConsoleConfig {
@@ -142,9 +162,13 @@ impl Default for ConsoleConfig {
             card_out: None,
             network_audio: None,
             recordings: None,
+            library: None,
+            tracks: None,
             x32: None,
             iem: Default::default(),
             token_check: None,
+            offline: false,
+            exports: None,
         }
     }
 }
@@ -158,6 +182,9 @@ type HostFeed = (Lane, Vec<(usize, u16)>);
 
 struct Shared {
     cfg: ConsoleConfig,
+    /// The desk's sample rate, Hz ([`Desk::rate_hz`]): chosen at the start, the same for
+    /// the Console's life.
+    rate: u32,
     desk: Mutex<Desk>,
     /// Changes of the settings take turns here, the desk itself held only to swap them in.
     /// Always taken before `desk`, never while it is held.
@@ -251,12 +278,18 @@ struct Shared {
     recorder: Mutex<Option<crate::record::Recorder>>,
     /// Recordings starting or finishing now (a rate restart waits for them).
     recording_busy: std::sync::atomic::AtomicUsize,
+    /// The recordings' places and their background jobs (§M.34).
+    places: recording::Places,
     /// `restart` asked for (§M.28): the saver starts the desk again.
     restart_wanted: AtomicBool,
     /// The last round-trip test's result (§M.28.2), for the state.
     round_trip_last: Mutex<Option<Value>>,
     soundcheck: Mutex<Option<crate::record::Soundcheck>>,
     live: Mutex<Vec<bool>>,
+    /// The track player (§M.32), while a set list is loaded. Never taken while `desk` is
+    /// held; a command runs on a copy taken out (it waits for the player's thread, and the
+    /// clock takes this lock every block).
+    player: Mutex<Option<Arc<crate::player::Player>>>,
     /// The X32 the desk controls over Ethernet (§M.23.1), while its setting names one.
     x32: Mutex<x32_link::Slot>,
     /// The IEM flow on the network and its phones (§M.26).
@@ -285,6 +318,10 @@ struct Shared {
     origin: Mutex<Vec<String>>,
     /// The named output endpoints' IDN outputs.
     endpoints: endpoints::Endpoints,
+    /// An offline desk's exports (§M.33): the one under way, those waiting.
+    render: render::Renders,
+    /// Mix moves (§M.35): written while the desk records, played back on an offline desk.
+    moves: moves::Moves,
     /// Feedback detection's analysis of the buses (§M.31), run by its own thread. Taken
     /// before `desk`, never while it is held.
     feedback: Mutex<crate::feedback::Watch>,
@@ -421,6 +458,11 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.clock_device = desk.clock_device.clone();
     s.iem_control = desk.iem_control;
     s.iem_meter_hz = desk.iem_meter_hz;
+    // The track player's patch too (§M.32).
+    s.player_patch = desk.player_patch.clone();
+    // The recorder's format and place too (§M.34).
+    (s.record_format, s.recordings_place) =
+        (desk.record_format.clone(), desk.recordings_place.clone());
     // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
     s.endpoints = desk.endpoints.clone();
     // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).
@@ -436,6 +478,8 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
     for (c, d) in s.channels.iter_mut().zip(&desk.channels) {
         c.shown = d.shown;
         c.safe = d.safe;
+        // (A snapshot never puts a click on the PA, §M.32.)
+        c.iem_only = d.iem_only;
     }
     // Feedback detection too (§M.31): which buses are watched and how, the desk's.
     s.feedback = desk.feedback;
@@ -555,6 +599,7 @@ fn recalled(snapshot: &Settings, desk: &Settings, scope: &SnapshotRecallScope) -
                     *o = Channel {
                         shown: o.shown,
                         safe: o.safe,
+                        iem_only: o.iem_only,
                         ..sc.clone()
                     }
                 }
@@ -619,12 +664,15 @@ fn recalled(snapshot: &Settings, desk: &Settings, scope: &SnapshotRecallScope) -
 /// Whether command `cmd` runs while the desk is locked (§M.11): the lock itself, and a
 /// musician's own IEM mix (§M.26: the phones keep working through a locked service),
 /// asking a device to identify itself and measuring the round trip (§M.28; neither
-/// changes the desk).
+/// changes the desk), and a recording's markers (§M.13: they change no sound).
 pub fn works_locked(cmd: &str) -> bool {
     matches!(
         cmd,
         "lock" | "iem_mix" | "identify_input" | "identify_receiver" | "latency_test"
-    )
+    ) || markers::is_marker_command(cmd)
+        || player::works_locked(cmd)
+        || recording::works_locked(cmd)
+        || moves::works_locked(cmd)
 }
 
 /// Settings without the plugins' saved states (they change by themselves), to compare.
@@ -655,6 +703,7 @@ impl Console {
     /// In steps (`engine/startup.rs`); the threads start in a fixed order (the clock, the
     /// plugins' watch, audio follows video, switchers' outputs, the X32, the IEM flow's).
     pub fn start(cfg: ConsoleConfig) -> io::Result<Console> {
+        let cfg = offline::quiet(cfg);
         let n = cfg.channels.clamp(1, 64);
         let inputs = cfg.inputs.clamp(1, 256);
         let outputs = cfg.outputs.clamp(1, 256);
@@ -663,11 +712,11 @@ impl Console {
             mdns: cfg.mdns,
             secure: cfg.secure.clone(),
             discovery_server: cfg.discovery_server.clone(),
-            ..Default::default()
+            ..offline::publisher(&cfg)
         })?;
         let out = startup::desk_output(&publisher, &cfg, &desk, outputs)?;
         let snapshots = startup::snapshots(&cfg, n, outputs);
-        let input = Mixer::new(rate_hz(), inputs as u16, &cfg.name);
+        let input = Mixer::new(desk.rate_hz(), inputs as u16, &cfg.name);
         let audit = idn_web::audit::Audit::for_engine(cfg.state_dir.as_deref());
         let tokens = startup::token_check(&cfg);
         let (iem, iem_ends) = iem_link::Hub::new(
@@ -681,8 +730,19 @@ impl Console {
         if let Some(n) = &cfg.node {
             events.log.to_node(n.clone());
         }
+        // (An offline desk's endpoints: on a publisher of their own, announced as usual.)
+        let endpoint_publisher = offline::endpoint_publisher(&cfg)?;
         let shared = startup::shared(
-            cfg, desk, block, out, snapshots, &input, iem, &audit, events, &publisher,
+            cfg,
+            desk,
+            block,
+            out,
+            snapshots,
+            &input,
+            iem,
+            &audit,
+            events,
+            endpoint_publisher.as_ref().unwrap_or(&publisher),
         );
         let cards = startup::cards(&shared, &input);
         // Where its outputs' sound comes from: this desk's buses (§A.16).
@@ -692,6 +752,8 @@ impl Console {
         // Its plugins, as saved.
         sync_plugins(&shared, false);
         let threads = startup::threads(&shared, &input)?;
+        // An offline desk's mix moves played back (§M.35).
+        moves::start(&shared);
         // (Weak: the desk's output must go before the publisher when the console drops.)
         let on_stop = {
             let shared = Arc::downgrade(&shared);
@@ -701,7 +763,12 @@ impl Console {
                 }
             })
         };
-        let iem_threads = iem_link::start(&shared, iem_ends)?;
+        // (An offline desk has no flow to phones: its hub has no port.)
+        let iem_threads = if shared.cfg.offline {
+            Vec::new()
+        } else {
+            iem_link::start(&shared, iem_ends)?
+        };
         Ok(Console {
             iem_threads,
             http_seq: Mutex::default(),
@@ -712,10 +779,10 @@ impl Console {
             _router: router,
             clock: Some(threads.clock),
             watch: Some(threads.watch),
-            follow: Some(threads.follow),
+            follow: threads.follow,
             switcher_outputs: threads.switcher_outputs,
-            x32_watch: Some(threads.x32_watch),
-            feedback: Some(threads.feedback),
+            x32_watch: threads.x32_watch,
+            feedback: threads.feedback,
             cards,
             _on_stop: on_stop,
         })
@@ -742,6 +809,9 @@ impl Console {
         } else if cmd == "iem_playing" {
             // (Whose phone it is matters: not a command of the desk's own.)
             self.iem_playing(who, v)
+        } else if markers::is_marker_command(cmd) {
+            // (Placed by them: a marker says who.)
+            self.marker_command(cmd, v, markers::by_of(who)).map(|_| ())
         } else if self.locked() && !works_locked(cmd) {
             Err("the desk is locked".to_owned())
         } else {
@@ -753,13 +823,29 @@ impl Console {
     }
 
     /// [`Console::command_as`] with the command's answer: `{"id"}` for `iem_mix_add` (the
-    /// new mix's), else `{}`.
+    /// new mix's), `{"marker"}` for a marker command (§M.13: the marker as it is now, or
+    /// as it was for `marker_delete`), `{"desk"}` for `recording_desk` (§M.34), a moves
+    /// command's (§M.35), else `{}`.
     pub fn command_answer_as(
         &self,
         who: &idn_web::Who,
         cmd: &str,
         v: &Value,
     ) -> Result<Value, String> {
+        if markers::is_marker_command(cmd) {
+            let done = self
+                .permits(who, cmd, v)
+                .and_then(|()| self.marker_command(cmd, v, markers::by_of(who)));
+            self.audit
+                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
+            return done.map(|m| json!({ "marker": m }));
+        }
+        if let Some(done) = self.recording_answer_as(who, cmd, v) {
+            return done;
+        }
+        if let Some(done) = self.moves_answer_as(who, cmd, v) {
+            return done;
+        }
         if cmd != "iem_mix_add" && cmd != "endpoint_add" && cmd != "latency_test" {
             return self.command_as(who, cmd, v).map(|()| json!({}));
         }
@@ -904,7 +990,7 @@ impl Console {
                     output: o,
                     input: i,
                 } if (o + 1, i + 1) == (output, input) => {
-                    let ms = samples as f64 * 1000.0 / f64::from(crate::desk::rate_hz());
+                    let ms = samples as f64 * 1000.0 / f64::from(self.shared.rate);
                     let r = json!({"ms": (ms * 100.0).round() / 100.0, "samples": samples,
                         "output": output, "input": input, "at": idn_common::epoch::now().as_secs()});
                     *self.shared.round_trip_last.lock_ok() = Some(r.clone());
@@ -989,6 +1075,10 @@ impl Drop for Console {
         for t in self.iem_threads.drain(..) {
             let _ = t.join();
         }
+        // An export under way stops with the desk.
+        self.shared.render.stop();
+        // The mix moves being written finished (§M.35).
+        self.moves_stop();
         // (Its client stops with it: the X32 forgets the subscription 10 s later.)
         self.shared.x32.lock_ok().client.take();
         // An embedder that drops the console without `shutdown::run_hooks` loses nothing.

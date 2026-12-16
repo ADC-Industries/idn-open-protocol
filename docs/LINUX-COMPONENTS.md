@@ -54,9 +54,10 @@ thumbnails or preview copies, and are looked at again once the programs are ther
 `idn-node` itself needs no FFmpeg.
 
 No OBS plugin is in the release: an application that offers one builds it on
-`media/idn-obs` against each system's own OBS and FFmpeg (`cargo build --release -p
-idn-obs`, media/idn-obs/README.md) and ships it under its own name (it is GPL, as it links
-OBS).
+`media/idn-plugin-kit` (the framework, MIT OR Apache-2.0, media/idn-plugin-kit/README.md),
+with `media/idn-obs` as the example, against each system's own OBS and FFmpeg (`cargo
+build --release -p idn-obs`, media/idn-obs/README.md), and ships it under its own name
+(it is GPL, as it links OBS).
 
 Licences as on Windows: IDN MIT OR Apache-2.0 (`NOTICE` for code built in, including
 IDN's modified statime 0.4.0, MIT OR Apache-2.0), FFmpeg LGPL-3.0-or-later (its licence

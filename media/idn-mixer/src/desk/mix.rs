@@ -13,7 +13,7 @@ impl Desk {
     pub(super) fn channel_mix(&mut self, active: &[bool], chain_tier: bool, ramp: f32, quick: f32) {
         let s = &self.settings;
         let n = s.channels.len();
-        let secs = self.block as f32 / rate();
+        let secs = self.block as f32 / self.rate();
         for i in 0..n {
             // (At rest in its bank: its gains kept for when it wakes.)
             if !active[i] && self.resting[i]
@@ -147,6 +147,11 @@ impl Desk {
                 let (l, r) = sd.pan.map_or((pl, pr), place);
                 want[MONITOR + 2 * GROUPS + 2 * FX] = g * l;
                 want[MONITOR + 2 * GROUPS + 2 * FX + 1] = g * r;
+            }
+            // For the musicians' ears only (§M.32): into none of the buses, faded out
+            // as any send turned off.
+            if c.iem_only {
+                want.fill(0.0);
             }
             for (j, (&w, prev)) in want.iter().zip(st.gains.iter_mut()).enumerate() {
                 // Nothing to this bus, now or last block: skipped (most of a channel's

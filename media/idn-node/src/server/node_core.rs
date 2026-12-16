@@ -96,6 +96,7 @@ impl NodeCore {
             status_json: Mutex::default(),
             remote_support: Mutex::default(),
             media: crate::media::Media::new(crate::media::media_dir(dir, false)),
+            offline: Default::default(),
             pin_lock: idn_web::PinLock::default(),
             search_now: AtomicBool::new(false),
             crash_kept: AtomicBool::new(false),
@@ -113,6 +114,11 @@ impl NodeCore {
             idn_web::TokenCheck::builder(idn_library::server::ADMIN_ENGINE)
                 .membership(move || weak.upgrade()?.enrollment())
                 .build()
+        });
+        // An offline desk asked for by a machine of the site (§N.49).
+        core.media.set_desk_requests({
+            let weak = Arc::downgrade(&core);
+            Arc::new(move |payload: &[u8]| weak.upgrade().map(|c| c.offline_desk_asked(payload)))
         });
         // A server set by hand with no slot: the site there, as setting it makes it.
         core.take_server_without_slot();

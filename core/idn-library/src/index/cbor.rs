@@ -125,7 +125,7 @@ fn head(out: &mut Vec<u8>, major: u8, n: u64) {
 
 /// The bytes of `s` when it is lowercase hex of an even length of 16 or more.
 fn hex_bytes(s: &str) -> Option<Vec<u8>> {
-    if s.len() < 16 || s.len() % 2 != 0 {
+    if s.len() < 16 || !s.len().is_multiple_of(2) {
         return None;
     }
     let digit = |c: u8| match c {

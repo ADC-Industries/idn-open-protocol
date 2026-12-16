@@ -376,7 +376,9 @@ desk.command("route", &json!({
   `{"group": N}`, `{"matrix": N}` or `{"fx": N}`, and an `op`: `add` (`key` from the plugin
   list, optional `name`, `at`), `remove` (`index`), `move` (`index`, `to`) or `bypass`
   (`index`, `on`). Places count from 0. `plugin_set` takes the same strip key with
-  `index`, `param` and `value`.
+  `index`, `param` and `value`; `plugin_window` takes it with `index` to open or close the
+  plugin's own window (`open`, absent: the other way round; `parent`: `x11:ID` or
+  `hwnd:ID`, the application's window to show it in).
 - FX buses: `to_main` sends the return into the main bus after its fader (on for a new
   desk's FX and group buses). `aux_sends` are the return's sends into aux 1–16, after its
   fader (16 places of `{on, level}`): an effect in a monitor mix.

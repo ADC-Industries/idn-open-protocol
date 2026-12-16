@@ -35,6 +35,144 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.32-Beta67] — 2026-12-15 (pre-release)
+
+Crates 0.4.32. Built on v0.4.31-Beta66: recording and studio work on the sound desk.
+Recordings keep markers, the desk's settings, waveform data and every desk change made
+while they were recorded (mix moves), and are items of the media library. A track player
+plays set lists of stems. An offline desk plays a recording through the desk again, on
+this machine or one a Node starts it on, and exports mixes, stems and tracks faster than
+real time as WAV, MP3, Opus or FLAC to a loudness target. The soundcheck loops a section
+at another speed with the pitch kept. The OBS plugin's host-neutral parts are a crate
+(`idn-plugin-kit`) with `idn-obs` as the example on it. The library's sync between
+campuses leaves files over a size limit to be fetched when asked for.
+
+### Added
+
+- **Soundcheck section loop:** `soundcheck_loop {from, to, speed, on}` loops a section of
+  the soundcheck's recording (seconds or `{"marker": id}`) at 0.5–1.5× with the pitch
+  kept, every track through one time-stretcher on one timeline. Turns are sample-exact
+  in recording time with a 5 ms crossfade; at 1× the recording passes bit-exact; the same
+  section sent again changes the speed, `on: false` lets it go (on at 1× past its end),
+  each heard within about 50 ms. The state's `soundcheck.position` stays in recording
+  time and `soundcheck.section` shows the loop. Hosted: `Console::soundcheck_loop`,
+  `Transport::Section` / `Transport::Release`; typed: `Command::SoundcheckLoop`.
+- **An offline desk on a chosen machine.** A Node starts the offline desk on a recording
+  as its own process and gives its address and a key for its API: `Handle::offline_desk`
+  / `Handle::offline_desk_on(machine, …)`, the Node request `<offline_desk json="…"
+  [to="MACHINE"]/>`, and `idn.desk.offline` between the site's machines. A recording the
+  machine doesn't hold is fetched from the site's library first. One per machine; ports
+  29226 (loopback) and 29227 (network). `idn mixer --offline` now keeps its own state
+  folder (`offline` in the desk's, or `--state DIR`) and, in a site, takes the site's
+  tokens on its network port.
+- **Offline desk:** a second desk that plays a recording through its channels on the
+  settings saved with it, for mixing a service again and for exports
+  (`Console::start_offline`, `idn mixer --offline <recording>`). At the recording's own
+  rate (each desk now has its own). It has no in-ear flow and no output of its own on
+  the network; endpoints are added to it on purpose, on the main mix or a mix bus
+  (`endpoint_add {name, bus}`), and nothing takes them in by itself.
+- **Exports:** `render` on an offline desk runs a range of a recording through the desk
+  faster than real time and writes the main mix, mix buses, stems and the tracks in one
+  pass, as WAV (float or 24-bit), MP3, Opus or FLAC, with a loudness target (one gain,
+  a limiter only where the true peak needs it), fades, tags and the markers as chapters.
+  `GET /api/v1/render`, `render_cancel`, events `render_done` / `render_failed`.
+- **Mix moves:** every change of the desk's settings while it records is written beside
+  the recording in `moves.jsonl` (one JSON merge patch a line, at its sample; at most one
+  line a control in 10 ms; synced about once a second). An offline desk plays them back
+  as the soundcheck plays and in exports (`moves_play`), leaves channels or controls to
+  the hand (`moves_ignore`), and writes changes made by hand into them (`moves_record`,
+  "touch"). `moves` reads them, `moves_set` adds or replaces them; the state's `moves`,
+  `GET /api/v1/recordings`' `"moves"`, event `moves_failed`. Hosted: `Console::{moves,
+  moves_set, moves_play, moves_record, moves_ignore, moves_state}`; typed:
+  `Command::{Moves, MovesSet, MovesPlay, MovesRecord, MovesIgnore}`; `record::moves`.
+- **Endpoints by bus:** `endpoint_add` / `endpoint` take `bus: "main" | n` in place of
+  `outputs`.
+
+- `media/idn-plugin-kit` (MIT OR Apache-2.0): the framework under a host application's
+  IDN plugin, with no host's API in it: `SourceSide` (receive a source, hand its pictures
+  and sound to the host's `SourceSink`, tally back), `OutputSide` (send what the host
+  renders, its clock mapped to IDN timestamps), `RoutedSide` (a routable receiver on the
+  IDN Node), the settings with their keys and defaults, and the network setup.
+  `media/idn-obs` is now a thin example on it (only libobs's calls, registration,
+  properties and OBS's structs turned into the kit's), which an application renames
+  (`names` in its `src/lib.rs`) and ships as its own. The IDN Source's HDR setting
+  that hands HDR frames to OBS is now saved as `host` (was `obs`).
+- Media library: a size limit on the sync between campuses, `sync_max_mb` (default
+  1024 MB, `0` no limit; administrators: `idn.library.settings`,
+  `Library::set_sync_max_mb`, IDN Data's `lib_sync_max_mb`; shown in `space`). A file
+  over it travels as an entry only: listed `not_local` with `too_big: true`
+  (`Item::too_big`) at the other campuses, and fetched there only when pinned or asked
+  for. Each campus applies its own limit to what it fetches by itself; the campus that
+  has such a file puts it in the shared place only when another campus asks for it
+  (idn-extensions.md §E.12.11.4).
+- Media library: a desk's multitrack recording in `Recordings/` (a folder with a
+  `session.json`) is one item of kind `recording`, its facts in `Item::recording` (rate,
+  tracks, length, size, format, markers, start, whether it is still being made); its
+  files are not items. Other machines of the campus read it with `Library::recording`,
+  `recording_files`, `recording_link` and `recording_fetch` (`idn.library.recording`,
+  `idn.library.recording_link`), never a path outside its folder. It is never synced
+  between campuses; it goes into the trash and back whole; while being made
+  (`idn_library::recording::mark_growing`, `recording.lock`) it can't be deleted or moved
+  and the cloud backup leaves it out of that copy (idn-extensions.md §E.12.11.5).
+- Sound desk: markers in multitrack recordings (idn-mixer.md §M.13). `record_marker`
+  places one while recording, exact to the sample (`ago_ms` for a late press);
+  `marker_add`, `marker_set` and `marker_delete` edit any recording's. Each marker has an
+  id that is never reused, a name, colour, kind, up to 1 KB of the caller's JSON and who
+  placed it. They are kept in `markers.json` (synced at each change) and written into the
+  track WAVs' `cue `/`labl` chunks, listed with `recordings` and the state's `record`, and
+  announced as `marker_added`/`marker_changed`/`marker_deleted` events. Hosted:
+  `Console::record_marker`, `marker_add`, `marker_set`, `marker_delete`, `markers`; typed:
+  `Command::RecordMarker` and the rest. Recordings also give `start_site_ns`, the site time
+  of their first sample.
+- Sound desk: a track player (idn-mixer.md §M.32). It plays a set list of tracks (a
+  folder of WAV stems and `track.json` with tempo, time signature and sections, in
+  `--tracks DIR`; another rate converted on load) onto the channels `player_patch` gives
+  each stem role, in place of their inputs: `player_load`, `player_play`, `player_pause`,
+  `player_stop`, `player_next` (no gap), `player_jump` (at the bar line or at once),
+  `player_loop` (sample-exact) and `player_count_in` (the desk's click). The state's
+  `player`, the push channel's `player` topic and the `player_track`, `player_section`,
+  `player_ended` and `player_failed` events follow it; `GET /api/v1/tracks` lists the
+  tracks. A channel's new `iem_only` feeds the IEM mixes only, never the main, groups,
+  auxes, effects, stream, matrix or a recording. The player and a soundcheck are one at a
+  time. Hosted: `Console::player_load` and the rest; typed: `Command::PlayerLoad` and the
+  rest.
+- Sound desk: recordings keep more (idn-mixer.md §M.34). The desk's settings as a
+  recording started and stopped are saved with it (`desk.json`, `desk-end.json`, as a
+  snapshot holds them): `recording_desk` reads them, `snapshot_from_recording` saves them
+  as a snapshot. Each track gets waveform data as it records (a `.peaks` file: min/max of
+  every 256 samples), read with `GET /api/v1/peaks` or `Console::peaks`; `peaks_make`
+  makes it for a recording without (`peaks_done`/`peaks_failed` events). Recordings can go
+  in the media library's `Recordings/` (`ConsoleConfig::library`, `--library DIR`, else the
+  Node's media folder when it is the site's library; `Console::use_library`), marked
+  growing while they record; `GET /api/v1/recordings` lists the library's and the desk
+  folder's, each with `place` and `peaks`, and `recording_move` moves a finished one
+  between them (`recording_moved`/`recording_move_failed`). Typed:
+  `Command::RecordingDesk`, `SnapshotFromRecording`, `PeaksMake`, `RecordingMove`.
+
+### Changed (breaking)
+
+- **Sound desk: the sample rate is each desk's own** (an offline desk runs at its
+  recording's rate beside a live desk at another). The crate's free functions `rate()`,
+  `rate_hz()` and `set_rate()` are gone: `Desk::rate()` / `rate_hz()`, and
+  `ConsoleConfig::rate` to choose it. For code that builds a `Desk` itself:
+  `Desk::with_block_rate`, `Loudness::at(rate)`, `Plugins::with_rate`; `NetAudio::new`
+  takes the rate, its `tick` and `write` no longer do.
+- **Media library: files over `sync_max_mb` (default 1024 MB) are no longer copied
+  between campuses by themselves** (see Added).
+- **Sound desk: `Transport` has the variants `Section` and `Release`, and `Command` the
+  new commands' variants:** a `match` on either needs a `_` arm.
+
+### Changed
+
+- Sound desk: the recorder's track format is the desk setting `record_format`,
+  `"float32"` (as before, the default) or `"pcm24"`; `session.json` says it.
+- Sound desk: new recordings go in the media library's `Recordings/` by default when the
+  desk knows a library (`recordings_place`: `"library"`, or `"folder"` for the desk's
+  recordings folder as before); without a library, the folder as before.
+
+- `scripts/package.sh --sidecar` is now `--napi` and builds only the napi tarball; the
+  sidecar image is no longer built by packaging.
+
 ## [v0.4.31-Beta66] — 2026-12-15 (pre-release)
 
 Crates 0.4.31. Built on v0.4.30-Beta65: the sound desk detects feedback on its buses

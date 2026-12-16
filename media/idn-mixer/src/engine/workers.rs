@@ -907,7 +907,7 @@ fn rate_wanted(sh: &Shared) -> u32 {
 /// (the recording's last two seconds were cut): it waits.
 fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
     let want = rate_wanted(sh);
-    if want == crate::desk::rate_hz() || *said == want {
+    if want == sh.rate || *said == want {
         return;
     }
     // Not while it records: it starts again once the recording ends. No recording starts
@@ -1041,8 +1041,10 @@ pub(super) fn change_settings(
         let d = sh.desk.lock_ok();
         (d.denoisers_needed(&s), d.fx_needed(&s))
     };
-    let made = crate::desk::Prepared::make(&s, outputs, nr, fx);
+    let made = crate::desk::Prepared::make(&s, outputs, sh.rate, nr, fx);
     let old = sh.desk.lock_ok().set_normalised_with(s, slow, made);
+    // To the mix moves' writer while it records (§M.35).
+    super::moves::changed(sh, &now);
     // Mirrored in this edit's turn: two edits racing can't leave it the older one's.
     sh.iem_meter_hz.store(iem_meter_hz, Ordering::Relaxed);
     drop(old);
@@ -1086,16 +1088,17 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     idn_common::rt::flush_denormals();
     let n = input.channels() as usize;
     let outputs = sh.desk.lock_ok().io().1;
-    // Samples a block (32 to 256), as the desk was made.
+    // Samples a block (32 to 256) and the rate, as the desk was made.
     let bs = sh.desk.lock_ok().block();
-    let period = Duration::from_micros(bs as u64 * 1_000_000 / u64::from(rate_hz()));
+    let hz = sh.rate;
+    let period = Duration::from_micros(bs as u64 * 1_000_000 / u64::from(hz));
     // When each block is due: its card, else site time, else its own timer (R.26); a
     // transmitter it receives when the engineer chose one.
     let mut pacer = idn_open_protocol::audio::pace::Pacer::new(
         "mixer: the desk's",
         "card",
         bs as u32,
-        rate_hz(),
+        hz,
         sh.card_time.lock_ok().clone(),
     );
     // What it follows from here (started again after a panic: what the run before
@@ -1117,6 +1120,8 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // more). Room for every input from the start: nothing allocated after.
     let mut live: Vec<bool> = sh.live.lock_ok().clone();
     live.reserve(sh.desk.lock_ok().io().0.max(n).saturating_sub(live.len()));
+    // The track player's part of each block (§M.32), its lists made here.
+    let mut player_feed = player::ClockFeed::new();
     // (Read once: a lookup in the environment every block or frame otherwise.)
     let crash_test = idn_common::switches::on("IDN_CLOCK_CRASH_TEST");
     // A network-audio device as the desk's sound card (R.33): its rings, block by block.
@@ -1124,7 +1129,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         .cfg
         .network_audio
         .clone()
-        .map(|c| crate::netaudio::NetAudio::new(c, bs, outputs));
+        .map(|c| crate::netaudio::NetAudio::new(c, bs, outputs, hz));
     let mut net_scratch = vec![0f32; bs];
     let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
@@ -1141,7 +1146,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // resampler, on this thread).
     // Blocks in hand: 10 ms or more of them at the desk's rate (4 of 128 and 15 of 32 at 48 kHz;
     // 480 was 5 ms at 96 kHz), whatever the block.
-    let depth = ((crate::desk::rate_hz() as usize / 100) / bs).max(4);
+    let depth = ((hz as usize / 100) / bs).max(4);
     // (Each block with its stamp: the site time it was due, 100 ns.)
     let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(2 * depth);
     let (to_clock, spare) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(2 * depth);
@@ -1159,16 +1164,21 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             .spawn(move || {
                 while let Ok((block, stamp)) = from_clock.recv() {
                     if let Some(card) = sh.card_out.lock_ok().as_ref() {
-                        card.push_all(rate_hz(), &block);
+                        card.push_all(hz, &block);
                     }
                     let _ =
                         to_clock.try_send((0..block.len()).map(|_| pool.take_silent(bs)).collect());
                     let block: Vec<_> = block.into_iter().map(|c| pool.share(c)).collect();
                     // Cut by the site clock: the clock marks say so (§C.3).
                     let paced_by_site = sh.paced_by_site.load(Ordering::Relaxed);
-                    sh.endpoints.send(&block, rate_hz(), paced_by_site, stamp);
+                    sh.endpoints.send(&block, hz, paced_by_site, stamp);
+                    // An offline desk has no output of its own on the network: its card,
+                    // and the endpoints it was given, only (§M.33).
+                    if sh.cfg.offline {
+                        continue;
+                    }
                     let _ = sh.out.send_audio(
-                        AudioBlock::shared(rate_hz(), block),
+                        AudioBlock::shared(hz, block),
                         AudioOptions {
                             paced_by_site,
                             // The moment the block was due, not the moment this thread
@@ -1185,7 +1195,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     };
     // Blocks in a row that started a period or more late, and how many make 100 ms.
     let mut behind = 0u32;
-    let behind_limit = (0.1 * rate()) as u32 / bs as u32;
+    let behind_limit = (0.1 * hz as f32) as u32 / bs as u32;
     while !sh.stop.load(Ordering::Relaxed) {
         // In 64 bits: `period * k as u32` wrapped after 2³² blocks (99 days), and the
         // clock then skipped ahead for ever, the desk silent.
@@ -1211,6 +1221,9 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                     clock_device = device.map(str::to_owned);
                 }
                 let prefer = match s.clock.as_str() {
+                    // An offline desk keeps no site's time: its card's, else its own.
+                    _ if sh.cfg.offline && sh.cfg.card_out.is_some() => Some(Source::Reference),
+                    _ if sh.cfg.offline => Some(Source::Own),
                     "card" => Some(Source::Reference),
                     "site" => Some(Source::Site),
                     "own" => Some(Source::Own),
@@ -1266,11 +1279,23 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             k += skip;
             continue;
         }
+        // An export has the desk (§M.33): its pass runs the blocks, not this clock.
+        if sh.render.parks_clock() {
+            sh.clock_beat.beat();
+            // Silence goes out meanwhile, block by block: the card stays fed, and a
+            // receiver of one of its endpoints doesn't count the source lost for the
+            // length of the pass. (A spare block is silent; none spare: none sent.)
+            if let Ok(silent) = spare.try_recv() {
+                let stamp = idn_open_protocol::api::timestamp_at(due_mono);
+                let _ = to_out.try_send((silent, stamp));
+            }
+            k += 1;
+            continue;
+        }
         let t0 = Instant::now();
         sh.clock_beat.beat();
         // For trying the restart (lab): one panic about 5 s in, with `IDN_CLOCK_CRASH_TEST`.
-        if crash_test && k >= 5 * u64::from(rate_hz()) / bs as u64 && sh.clock_beat.restarts() == 0
-        {
+        if crash_test && k >= 5 * u64::from(hz) / bs as u64 && sh.clock_beat.restarts() == 0 {
             panic!("IDN_CLOCK_CRASH_TEST: the desk's clock stops, as asked");
         }
         // Real-time and its blocks' own work more than their period for 100 ms (the desk
@@ -1299,13 +1324,16 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // The network's block from the device's rings, onto its channels (and where this
         // block's outputs go, below).
         let net_tick = net.as_mut().and_then(|na| {
-            let t = na.tick(idn_open_protocol::node::clock::site_now(), rate_hz())?;
+            let t = na.tick(idn_open_protocol::node::clock::site_now())?;
             na.read(&t, &mut planar, &mut net_scratch);
             Some(t)
         });
-        // Multitrack recording: the inputs as they came (§M.13).
+        // The track player's stems in place of their channels' inputs (§M.32).
+        player_feed.run(sh, &mut planar);
+        // Multitrack recording: the inputs as they came (§M.13), the player's stems
+        // included, but not the channels for the musicians' ears only.
         if let Some(r) = sh.recorder.lock_ok().as_ref() {
-            r.push(&planar);
+            r.push_except(&planar, player_feed.quiet());
         }
         // Virtual soundcheck: the recording in place of its inputs (silent while paused),
         // but for the ones kept live.
@@ -1366,12 +1394,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             drop(d);
         }
         if let (Some(n), Some(t)) = (&mut net, &net_tick) {
-            n.write(
-                t,
-                &out,
-                idn_open_protocol::node::clock::site_now(),
-                rate_hz(),
-            );
+            n.write(t, &out, idn_open_protocol::node::clock::site_now());
         }
         // (A spare block's buffers, else, rarely, new ones: the output thread behind.)
         let next = spare

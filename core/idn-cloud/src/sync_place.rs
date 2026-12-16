@@ -177,6 +177,9 @@ fn sync_key(plan: Option<&Plan>, syncs: bool) -> Option<String> {
     ))
 }
 
+/// A place given: what it was made from, its rclone, the library it was given to.
+type Given = (String, Arc<Rclone>, Weak<LibraryServer>);
+
 /// A library's sync place kept to the site's plan ([`SyncKeeper::follow`]): a
 /// [`SyncPlace`] in `<folder>/sync` of the plan's remote, through an rclone of its own
 /// (working folder [`SyncKeeper::new`]'s, the plan's speed), while there is a plan and the
@@ -186,7 +189,7 @@ fn sync_key(plan: Option<&Plan>, syncs: bool) -> Option<String> {
 pub struct SyncKeeper {
     work: PathBuf,
     /// The place given: what it was made from, its rclone, the library it was given to.
-    running: Mutex<Option<(String, Arc<Rclone>, Weak<LibraryServer>)>>,
+    running: Mutex<Option<Given>>,
     /// The last failure said (said once until another).
     said: Mutex<String>,
     /// What [`SyncKeeper::follow_soon`] was last asked to follow, not followed yet, and

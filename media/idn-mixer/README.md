@@ -50,7 +50,7 @@ card, instead.)
 
 **Plugins** run in the `idn-plugin-host` helper (`ConsoleConfig::plugin_host`, else the one
 beside your program, or `IDN_PLUGIN_HOST`); `plugin_list`, `insert`, `plugin_params`,
-`plugin_set` and `plugin_editor` drive them.
+`plugin_set`, `plugin_editor` and `plugin_window` drive them.
 
 ## In and out
 
@@ -111,7 +111,7 @@ idn-mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--
 ```
 
 The API is on `http://127.0.0.1:29214/api/v1/` (the push channel `GET /api/v1/events`);
-with a password (`echo … | idn-mixer --lan-password -`) also at
+with a password (`echo … | idn mixer --lan-password -`) also at
 `https://THIS-MACHINE:29215/` behind a login; on a machine in a site that port also takes
 the Site Manager's tokens without a password (spec idn-site-manager.md §SM.3.5; `--no-lan` keeps
 it closed). A `read` token reads; a `control` token does everything; a `bus:` token
@@ -203,6 +203,13 @@ crashes takes only itself down: the strips pass on dry, and the host starts agai
 the plugins as they were (states are kept about once a second, and in snapshots). Plugins
 add one block (2.67 ms by default) on channels and another on buses, only while there are any, plus the
 longest chain's own latency; every strip is delayed alike, so everything stays in line.
+
+A plugin's own window opens on the mixer's computer with `plugin_window` (`channel` or
+`bus`, `index`, `open` true or false, absent: the other way round, and `parent`): without
+`parent` the window is its own; with `parent`, as `x11:ID` or `hwnd:ID`, it is shown
+inside that window of the embedding application. Its knobs move the plugin as the
+panel's do, and the strip's saved state follows. Applications built on the engine call
+`Engine::plugin_editor` with the same fields.
 
 ## Groups, matrix mixes, talkback, sound cards, control surfaces
 
@@ -387,10 +394,25 @@ one):
 | `fx`, `bus`, `matrix` (effects, GEQ) | `{"fx": 1, "effect": {"kind": "reverb", "size": 0.8, "predelay": 30}}`; `{"bus": "main", "geq": {"on": true, "gains": [0, …, 3, …]}}` (§M.14) |
 | `record_start`, `record_stop` | `{"channels": [1, 2, 5] \| null, "name": "Sunday"}` (null: the channels on the desk); `GET /api/v1/recordings` lists them (§M.13) |
 | `soundcheck` | `{"name": "Sunday" \| null}`; `soundcheck_transport {"action": "play" \| "pause" \| "locate" \| "loop", "seconds": 90, "on": true}`; `soundcheck_live {"n": 3, "live": true}` |
+| `soundcheck_loop` | `{"from": 30.0 \| {"marker": 2}, "to": 45.5 \| {"marker": 3}, "speed": 0.75, "on": true}` (a section of the soundcheck's recording looped at 0.5–1.5× with the pitch kept, every track on one timeline; sample-exact turns with a 5 ms crossfade; the same section again changes the speed; `{"on": false}` lets it go, on at 1×; the state's `soundcheck.section`, and `position` in recording time; §M.13) |
+| `recording_desk`, `snapshot_from_recording` | `{"recording": "Sunday", "end": false}` (answers `{"desk": …}`, the settings as it started; `end`: as it stopped); `{"recording": "Sunday", "name": "As Sunday", "end": true, "include_iem": false}` saves them as a snapshot (§M.34) |
+| `peaks_make` | `{"recording": "Sunday"}` (its tracks' waveform data, in the background; `GET /api/v1/peaks?recording=Sunday&track=1&level=4096` reads it) |
+| `recording_move` | `{"recording": "Sunday", "to": "library" \| "folder"}` (a finished recording, in the background) |
+| `moves`, `moves_set` | `{"recording": "Sunday", "from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}` (answers `{"rate", "base", "moves": [{"at", "at_s", "set"}], "truncated"}`: the desk's changes while it recorded, from its `moves.jsonl`; works while locked); `{"recording": "Sunday", "changes": [{"at_s": 61.5, "set": {"channels": {"2": {"fader": -6.0}}}}], "replace": {"from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}}` (answers `{"count"}`; refused while it records; §M.35) |
+| `moves_play`, `moves_record`, `moves_ignore` | an offline desk's: `{"on": true}` plays the loaded recording's moves as the soundcheck plays and in exports (on when one is loaded); `{"on": true}` writes changes made by hand while it plays into them ("touch"; `false` writes them now); `{"channel": 3, "control": "fader", "on": true}` leaves a channel or a control to the hand (`{"on": false}`: all played again); the state's `moves` (§M.35) |
+| `render`, `render_cancel` | `{"recording": "Sunday", "from": {"marker": 1}, "to": 1800.0, "what": ["main", {"bus": 3}, "stems", "tracks"], "format": "wav" \| "mp3" \| "opus" \| "flac", "loudness": {"lufs": -16, "true_peak": -1}, "fades": {"in_s": 0.5, "out_s": 2}, "name": "Sunday sermon", "tags": {"title": "…"}, "chapters": true}` (an export, faster than real time, into a new folder of the exports folder; `GET /api/v1/render` tells its progress; events `render_done` / `render_failed`); `render_cancel {"id": 3}` (§M.33) |
+| `endpoint_add` on a mix | `{"name": "Remix", "bus": "main" \| 3}` (an IDN source of the main mix or a mix bus; how an offline desk is given an output on the network) |
+| `desk` (recordings) | `{"record_format": "float32" \| "pcm24", "recordings_place": "library" \| "folder"}` (§M.34) |
+| `player_load` | `{"tracks": ["Song A", "Song B"]}` (track folders in the tracks folder, `--tracks DIR`; `[]` unloads); `GET /api/v1/tracks` lists them; refused while a soundcheck is loaded (§M.32) |
+| `player_play`, `player_pause`, `player_stop`, `player_next` | `{"track": "Song B", "section": "Chorus"}` (both optional); `player_stop {"fade_s": 0.05}`; `player_next {}` starts the next track with no gap |
+| `player_jump`, `player_loop` | `{"section": "Bridge", "now": false}` (at the next bar line, or at once); `{"section": "Chorus", "on": true}` (the section playing when none is named) |
+| `player_count_in` | `{"bars": 2}` (the desk's click on the click role's channel, then play) |
+| `player_patch` | `{"role": "click", "channel": 2 \| null}` (kept with the desk); a channel for the ears only: `channel {"n": 2, "iem_only": true}` |
 | `copy_channel` | `{"from": 3, "n": 5}` (copies channel 3's processing to 5) |
 | `preset_save`, `preset_load` | `{"name": "Lead vocal", "n": 3}`; `preset_delete`: `{"name": …}` |
 | `insert` | `{"channel": 3 \| "bus": "main" \| 1–16 \| "stream" \| "headphones" \| "group": 1–8 \| "matrix": 1–8 \| "fx": 1–8, "op": "add", "key": "…"}`; `"op": "remove" \| "move" \| "bypass"` with `"index"` (and `"to"`, `"on"`) |
 | `plugin_set` | `{"channel": 3, "index": 0, "param": 7, "value": 0.5}` (or a bus, as `insert`) |
+| `plugin_window` | `{"channel": 3, "index": 0, "open": true, "parent": "x11:ID"}` (or a bus, as `insert`; `open` absent: the other way round; `parent`: `x11:ID` or `hwnd:ID`) |
 | `snapshot_save`, `snapshot_recall`, `snapshot_delete` | `{"name": "Sunday"}`; a recall can take `"scope": {"channels": [1, 2], "buses": false, "outputs": false}` (§M.15) |
 | `loudness_reset` | `{}` (the integrated loudness starts again) |
 | `bus`, `group`, `matrix`, `fx` (feedback) | `{"bus": 2, "feedback": "off" \| "detect" \| "notch"}` (§M.31) |
@@ -411,5 +433,4 @@ one core.
 
 ## Next
 
-A plugin's own window where the mixer runs in a desktop session (inside the embedding application).
 Up to 64 input channels already (`--channels 64`).

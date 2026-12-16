@@ -94,6 +94,8 @@ impl Engine for Console {
     fn topic_every(&self, name: &str) -> Option<Duration> {
         match name {
             "meters" => Some(Duration::from_millis(40)),
+            // The track player's place, ten times a second while it plays (§M.32).
+            "player" => Some(Duration::from_millis(100)),
             "iem_meters" => {
                 // (The desk's setting as mirrored: not the desk taken every tick per phone.)
                 let hz = self.shared.iem_meter_hz.load(Ordering::Relaxed);
@@ -109,6 +111,7 @@ impl Engine for Console {
     fn topic(&self, name: &str, who: &Who) -> Value {
         match name {
             "iem_meters" => self.iem_meters_for(who),
+            "player" => self.player_topic_for(who),
             _ => self.meters_for(who),
         }
     }
@@ -220,11 +223,31 @@ impl Engine for Console {
                 Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
                 Err(e) => Response::json_err("503 Service Unavailable", &e),
             },
-            // The recordings, newest first (§M.13).
+            // The track player's tracks (§M.32).
+            ("GET", "/api/v1/tracks") => {
+                Response::json(json!({"tracks": this.tracks()}).to_string())
+                    .with("Cache-Control", "no-store")
+            }
+            // The exports: the one under way, those waiting, the last one's end (§M.33).
+            ("GET", "/api/v1/render") => {
+                Response::json(this.render_state().to_string()).with("Cache-Control", "no-store")
+            }
+            // The recordings, newest first (§M.13), in both places (§M.34).
             ("GET", "/api/v1/recordings") => {
                 Response::json(json!({"recordings": this.recordings()}).to_string())
                     .with("Cache-Control", "no-store")
             }
+            // A recording's waveform data (§M.34): a track's peaks over a range.
+            ("GET", "/api/v1/peaks") => match peaks_args(r) {
+                Ok((rec, track, level, from, to)) => {
+                    match this.peaks(&rec, track, level, from, to) {
+                        Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
+                        Err(e) => Response::json_err("404 Not Found", &e)
+                            .with("Cache-Control", "no-store"),
+                    }
+                }
+                Err(e) => Response::json_err("400 Bad Request", &e),
+            },
             ("GET", "/api/v1/plugin_params") => {
                 let mut v = json!({"index": r.param("index").and_then(|i| i.parse::<u64>().ok())});
                 if let Some(n) = r.param("channel").and_then(|n| n.parse::<u64>().ok()) {
@@ -244,4 +267,30 @@ impl Engine for Console {
             _ => return None,
         })
     }
+}
+
+/// `GET /api/v1/peaks`'s query: `recording`, `track` (its channel number), and `level`,
+/// `from`, `to` (samples) when given.
+type PeaksArgs = (String, usize, Option<u32>, Option<u64>, Option<u64>);
+
+fn peaks_args(r: &Request) -> Result<PeaksArgs, String> {
+    let num = |k: &str| {
+        r.param(k)
+            .map(|v| v.parse::<u64>().map_err(|_| format!("{k}: a whole number")))
+            .transpose()
+    };
+    let recording = r
+        .param("recording")
+        .and_then(|v| idn_common::text::percent_decode(v, true))
+        .filter(|v| !v.is_empty())
+        .ok_or("recording: a recording's folder name")?;
+    let track = num("track")?.ok_or("track: the track's channel number")?;
+    let level = num("level")?.map(|l| u32::try_from(l).unwrap_or(u32::MAX));
+    Ok((
+        recording,
+        usize::try_from(track).unwrap_or(usize::MAX),
+        level,
+        num("from")?,
+        num("to")?,
+    ))
 }

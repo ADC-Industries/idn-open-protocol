@@ -13,6 +13,8 @@ idn-dsp = { path = "../../core/idn-dsp" }
 idn-common = { path = "../../core/idn-common" }
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-web = { path = "../../core/idn-web" }
+# Recordings in the media library: its folder and growing mark (§M.34).
+idn-library = { path = "../../core/idn-library" }
 # Plugins run in a helper process (§M.6).
 idn-plugin-host = { path = "../idn-plugin-host" }
 # The IEM flow's wire format and Opus coding (§M.26, idn-iem.md), shared with the phones.
@@ -29,6 +31,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The typed commands' JSON schema (`GET /api/v1/schema`).
 schemars = "1"
+# The player's time-stretcher's FFTs.
+realfft = "3.5"
 
 [dev-dependencies]
 # The push channel's test (a WebSocket client).

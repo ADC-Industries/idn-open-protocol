@@ -10,7 +10,7 @@ use crate::feedback::{Change, FeedbackView};
 
 /// Runs the rounds until the desk stops.
 pub(super) fn run(sh: &Arc<Shared>) {
-    let rate = rate_hz();
+    let rate = sh.rate;
     let hop = Duration::from_secs_f64(crate::feedback::hop(rate) as f64 / f64::from(rate));
     let mut next = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {

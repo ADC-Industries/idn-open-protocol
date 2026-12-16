@@ -225,7 +225,7 @@ fn the_round_trip_is_measured_through_a_loop() {
         let mut line: std::collections::VecDeque<f32> = vec![0.0; delay.unwrap_or(0)].into();
         let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
         let mut back = vec![0.0; BLOCK];
-        for b in 0..(3.0 * rate()) as usize / BLOCK {
+        for b in 0..(3.0 * d.rate()) as usize / BLOCK {
             let input = vec![
                 vec![0.0; BLOCK],
                 if noise {
@@ -280,7 +280,7 @@ fn a_second_round_trip_waits_for_the_first() {
         }
     ));
     let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
-    for _ in 0..(3.0 * rate()) as usize / BLOCK {
+    for _ in 0..(3.0 * d.rate()) as usize / BLOCK {
         d.process(&[vec![0.0; BLOCK], vec![0.0; BLOCK]], &mut out);
         if !d.round_trip_active() {
             break;
@@ -423,7 +423,7 @@ fn a_change_made_ahead_sounds_the_same() {
         let (n, outputs) = ahead.shape();
         let norm = s.clone().normalised(n, outputs);
         let (nr, fx) = (ahead.denoisers_needed(&norm), ahead.fx_needed(&norm));
-        let made = Prepared::make(&norm, outputs, nr, fx);
+        let made = Prepared::make(&norm, outputs, ahead.rate_hz(), nr, fx);
         assert_eq!(
             made.fx.len(),
             usize::from(round > 0),

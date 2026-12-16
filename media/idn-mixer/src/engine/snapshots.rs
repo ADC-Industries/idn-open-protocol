@@ -105,19 +105,19 @@ impl Console {
     pub fn snapshot_save_with(&self, name: &str, include_iem: bool) -> Result<(), String> {
         let name = name.trim();
         check_new(&*self.shared.snapshots.lock_ok(), name, "snapshot")?;
-        store_states(&self.shared, true);
-        let mut s = self.settings();
-        // The X32 is the desk's, not a snapshot's (§M.23.1).
-        s.x32 = Default::default();
-        s.includes_iem = include_iem;
-        if !include_iem {
-            s.iem_mixes.clear();
-        }
+        let s = as_snapshot(self.snapshot_form(), include_iem);
         self.shared.snapshots.lock_ok().insert(name.to_owned(), s);
         self.save_snapshots()?;
         self.set_snapshot(name);
         self.changed();
         Ok(())
+    }
+
+    /// The desk as a snapshot holds it, every plugin's state as it is now, the IEM mixes
+    /// and marks with it (a recording's `desk.json`, §M.34).
+    pub(super) fn snapshot_form(&self) -> Settings {
+        store_states(&self.shared, true);
+        as_snapshot(self.settings(), true)
     }
 
     /// Recalls snapshot `name` (gains move over 0.2 s).
@@ -248,11 +248,22 @@ impl Console {
             (c.input_b, c.use_b, c.failover) = (old.input_b, old.use_b, old.failover);
             (c.shown, c.link) = (old.shown, old.link);
             // Its IEM mark (the phones' flow) and recall safe are the desk's set-up, kept.
-            (c.iem, c.safe) = (old.iem, old.safe);
+            (c.iem, c.safe, c.iem_only) = (old.iem, old.safe, old.iem_only);
             s.channels[to] = c;
             Ok(())
         })
     }
+}
+
+/// Settings as a snapshot holds them: not the X32 (the desk's, §M.23.1); the IEM mixes
+/// and marks only with `include_iem` (§M.26).
+pub(super) fn as_snapshot(mut s: Settings, include_iem: bool) -> Settings {
+    s.x32 = Default::default();
+    s.includes_iem = include_iem;
+    if !include_iem {
+        s.iem_mixes.clear();
+    }
+    s
 }
 
 /// Channel `n`'s (from 1) index, or its pair's first's when it is a linked pair's second

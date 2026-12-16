@@ -1,23 +1,46 @@
-# idn-obs: OBS Studio plugin on the IDN Open Protocol
+# idn-obs: an example OBS Studio plugin on the IDN Open Protocol
 
-Status: **first version, 2026-10-23**, built against OBS Studio 32.1 (Ubuntu's
-`libobs-dev`) and checked in a headless OBS on the build machine: the IDN Source
-receives from `idn send` (listed as the sender's receiver, no skips), the IDN Output is
-found by `idn find` and received by `idn recv` at 30 fps with sound, 0 errors. Linux
-first. Awaits the lab (items 66–68).
+IDN ships no OBS plugin. An application that offers IDN in OBS Studio builds this plugin,
+renames it, and ships it under its own name and licence (GPL-2.0-or-later, as it links
+libobs). It is a thin layer: libobs's calls, the registration of its sources, output and
+settings page, their OBS properties, and OBS's structs turned into the types of
+[`idn-plugin-kit`](../idn-plugin-kit/README.md), which does everything else (receiving,
+sending, tally, settings, timestamps) under MIT OR Apache-2.0. A plugin for another
+host is built on the kit the same way.
+
+## Making it your own
+
+What OBS shows and saves is in one place, `pub mod names` in `src/lib.rs`:
+
+- `MODULE_NAME`, `MODULE_DESCRIPTION`: the module as OBS lists it;
+- `SOURCE_ID` / `SOURCE_NAME`, `SOURCE_GPU_ID` / `SOURCE_GPU_NAME`, `ROUTED_ID` /
+  `ROUTED_NAME`, `OUTPUT_ID` / `OUTPUT_NAME`, `PREVIEW_OUTPUT_NAME`: the types' ids (saved
+  in scene collections; two plugins with the same ids can't both load) and the names OBS
+  shows;
+- `MENU_ITEM`, `CONFIG_FILE`, `LOG_FORMAT`: the Tools menu entry, the settings page's
+  file, the log lines' prefix;
+- `HOST_NAME`, `APP_NAME`: the default receiver and output names ("OBS Camera 1") and
+  the program name the IDN Node is told.
+
+The library file takes the crate's name (`name` in `Cargo.toml`, `libidn_obs.so`,
+`idn_obs.dll`); on Windows the loader (`media/idn-obs-loader`) names the builds it loads
+(`BUILDS`), its data folder (`idn_obs`) and repeats the module name and description. The
+settings page's text (`src/panel/`) says "IDN Output" too.
 
 ## What it does
 
-- **IDN Source** (OBS source type `idn_source`): a source picker filled from the
-  finder (mDNS and the Discovery Server), video and audio from an IDN `Input` into
-  OBS, and OBS's program/preview state sent back as tally (`Input::set_tally`).
-- **IDN Output** (OBS output type `idn_output`): OBS's program (optionally preview as
-  a second output) as an IDN `Output`, converting what OBS renders (NV12, I420 or
-  BGRA) to what the sender takes (`VideoFrame::rgba`, or planar 4:2:2 through
-  `send_planes`), audio through `send_audio`.
+- **IDN Source** (`idn_source`): a source picker filled from the finder (mDNS and the
+  Discovery Server), video and audio from an IDN input into OBS, and OBS's
+  program/preview state sent back as tally.
+- **IDN Source (GPU)** (`idn_source_gpu`): the same, its pictures drawn by OBS from
+  textures shared with the plugin's GPU device (§E.27).
+- **IDN Routed Audio** (`idn_routed_audio`): a routable receiver on the IDN Node.
+- **IDN Output** (`idn_output`): OBS's program (optionally its preview as a second
+  output) as an IDN output; OBS converts what it renders to 4:2:2 planes and planar float
+  sound for it, and the kit sends them with OBS's timestamps mapped to IDN's.
 - **Settings** (OBS properties): source name / output name, passphrase or site trust
-  (Discovery Server + trust directory), transport choices (link, QUIC, TCP,
-  multicast), compressed video (`codec/1`) use and preference, low bandwidth.
+  (Discovery Server + trust directory) or the IDN Node's identity, compressed video
+  (`codec/1`) use and decoding, low bandwidth, HDR handling, video threads.
 
 ## Rules
 
@@ -25,14 +48,15 @@ first. Awaits the lab (items 66–68).
   `libobs` headers and docs.obsproject.com. Never from DistroAV (the OBS–NDI plugin)
   or any NDI SDK or NDI plugin source.
 - **Licence.** libobs is GPL-2.0-or-later, so this plugin as distributed is GPL; the
-  IDN Open Protocol library it links is MIT OR Apache-2.0 (compatible) and unchanged.
+  kit and the IDN Open Protocol library it links are MIT OR Apache-2.0 (compatible) and
+  unchanged.
 - **Timestamps.** OBS timestamps (nanoseconds, `os_gettime_ns` clock) are mapped to
   IDN timecodes and timestamps so that sound and picture leave together and arrive
-  together at NDI receivers (lab items 49/60: a file's audio ran 200 ms ahead when a
+  together at NDI receivers (in the lab, a file's audio ran 200 ms ahead when a
   decoder's latency went unaccounted). The plugin hands each frame to the library with
   the timecode derived from OBS's timestamp, not from arrival time.
-- **No library changes for OBS's sake** beyond what any host application needs; a C
-  ABI for other hosts is a separate, later item.
+- **No library changes for OBS's sake** beyond what any host application needs; what
+  is not OBS's own goes into the kit, not here.
 
 ## Install (Linux)
 
@@ -107,7 +131,7 @@ setting; `on`; `off`) for 4K at 50/60 fps. Builds before setup2 kept that as a c
 
 ## Compressed sources (NDI|HX, codec/1)
 
-The plugin links `idn-ffmpeg`, so an IDN Source decodes H.264/HEVC pictures (NDI|HX
+The plugin links `idn-ffmpeg` (through the kit), so an IDN Source decodes H.264/HEVC pictures (NDI|HX
 cameras and converters, and IDN senders that offer `codec/1`) through FFmpeg. On Linux
 that is the system's FFmpeg; on Windows the FFmpeg that OBS itself ships (in OBS's
 `bin/64bit`: FFmpeg 7.1, `avcodec-61.dll` and friends, for OBS 32; FFmpeg 8.1,
@@ -149,7 +173,7 @@ samples as the CPU decoder; else f32 (at most one step off). The source's settin
 
 The log says what it chose and why, for example `SpeedHQ decoded by the GPU (f64) (less
 CPU; the GPU (f64): 12.8 ms of CPU a picture, hold-back 15.0 ms; the CPU decoder: 15.1 ms
-…)`. Measured on a Radeon 680M at 2160p30 (lab 198): a grainy camera 15.1 → 12.8 ms of CPU
+…)`. Measured on a Radeon 680M at 2160p30: a grainy camera 15.1 → 12.8 ms of CPU
 a picture on the GPU; a test card 6.8 on the CPU against 7.9 on the GPU.
 `IDN_OBS_SHQ_GPU=0` or `1` overrides the setting (CPU, GPU); `IDN_GPU_IDCT=f32` or `f64`
 fixes the GPU's arithmetic. A picture too large for the GPU goes to the CPU alone; a GPU

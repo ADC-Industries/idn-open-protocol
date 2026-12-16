@@ -8,8 +8,8 @@ use super::*;
 use idn_open_protocol::node::routing::RoutedBlock;
 
 /// The desk as it was when it last ran (a restart lost everything but the snapshots),
-/// and its block size from it unless asked for one; the desk's rate set first, before
-/// anything is made for it. The desk and its block.
+/// and its block size from it unless asked for one; the desk made at its rate, chosen
+/// first. The desk and its block.
 pub(super) fn desk_as_saved(
     cfg: &ConsoleConfig,
     n: usize,
@@ -34,7 +34,7 @@ pub(super) fn desk_as_saved(
         .filter(valid)
         .or(saved.as_ref().map(|s| s.block).filter(valid))
         .unwrap_or_else(crate::desk::default_block);
-    // The rate, before anything is made for it: asked for, else the desk's own, else
+    // The rate, before the desk is made at it: asked for, else the desk's own, else
     // the machine's (from the command, else the Node), else 48 kHz (§N.40).
     let valid_rate = |r: &u32| idn_open_protocol::node::rate::valid(*r);
     let rate = cfg
@@ -47,11 +47,10 @@ pub(super) fn desk_as_saved(
             .as_ref()
             .map(|n| idn_open_protocol::node::rate::ask(n)))
         .unwrap_or(idn_open_protocol::node::rate::DEFAULT);
-    crate::desk::set_rate(rate);
     // The suppression's delay at this rate measured now, not on the clock thread the
     // first time a channel turns it on.
     let _ = idn_dsp::denoise::latency(rate);
-    let mut desk = Desk::with_block(n, inputs, outputs, block);
+    let mut desk = Desk::with_block_rate(n, inputs, outputs, block, rate);
     if let Some(mut saved) = saved {
         // The block it runs, also when the start asked for another.
         saved.block = block;
@@ -153,7 +152,9 @@ pub(super) fn shared(
     publisher: &Publisher,
 ) -> Arc<Shared> {
     let iem_meter_hz = desk.settings().iem_meter_hz;
+    let rate = desk.rate_hz();
     Arc::new(Shared {
+        rate,
         desk: Mutex::new(desk),
         editing: Mutex::new(()),
         version: idn_common::sync::Version::at(1),
@@ -180,7 +181,8 @@ pub(super) fn shared(
                 .clone()
                 .unwrap_or_else(idn_plugin_host::default_host_program),
         )
-        .with_block(block),
+        .with_block(block)
+        .with_rate(rate),
         syncing: Mutex::new(()),
         card_out: Arc::default(),
         card_time: Mutex::new(None),
@@ -216,10 +218,12 @@ pub(super) fn shared(
         afv: Mutex::default(),
         recorder: Mutex::new(None),
         recording_busy: std::sync::atomic::AtomicUsize::new(0),
+        places: recording::Places::new(cfg.library.clone()),
         restart_wanted: AtomicBool::new(false),
         round_trip_last: Mutex::new(None),
         soundcheck: Mutex::new(None),
         live: Mutex::new(Vec::new()),
+        player: Mutex::new(None),
         x32: Mutex::default(),
         iem,
         iem_meter_hz: std::sync::atomic::AtomicU32::new(iem_meter_hz),
@@ -232,7 +236,9 @@ pub(super) fn shared(
         cards_status: Mutex::new(None),
         origin: Mutex::new(Vec::new()),
         endpoints: endpoints::Endpoints::new(publisher.clone()),
-        feedback: Mutex::new(crate::feedback::Watch::new(rate_hz())),
+        render: Default::default(),
+        moves: Default::default(),
+        feedback: Mutex::new(crate::feedback::Watch::new(rate)),
         cfg,
     })
 }
@@ -249,6 +255,7 @@ pub(super) fn cards(shared: &Arc<Shared>, input: &Arc<Mixer>) -> Option<Cards> {
             shared.card_out.clone(),
             shared.cfg.latency_ms,
             block,
+            shared.rate,
         )
     });
     *shared.card_time.lock_ok() = cards.as_ref().and_then(|c| c.time.clone());
@@ -447,14 +454,16 @@ impl RoutedInputs {
 pub(super) struct Threads {
     pub(super) clock: std::thread::JoinHandle<()>,
     pub(super) watch: std::thread::JoinHandle<()>,
-    pub(super) follow: std::thread::JoinHandle<()>,
+    pub(super) follow: Option<std::thread::JoinHandle<()>>,
     pub(super) switcher_outputs: Option<std::thread::JoinHandle<()>>,
-    pub(super) x32_watch: std::thread::JoinHandle<()>,
-    pub(super) feedback: std::thread::JoinHandle<()>,
+    pub(super) x32_watch: Option<std::thread::JoinHandle<()>>,
+    pub(super) feedback: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Starts the desk's threads, in this order: the clock, the plugins' watch, audio follows
-/// video, switchers' outputs (with a Node), the X32, feedback detection.
+/// video, switchers' outputs (with a Node), the X32, feedback detection. An offline desk
+/// has the first two only: it follows no switcher, reaches no X32, and has no room to
+/// feed back in.
 pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Threads> {
     let clock = {
         let shared = shared.clone();
@@ -485,6 +494,16 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
             .name("idn-mixer-plugins".into())
             .spawn(move || watch_plugins(&shared))?
     };
+    if shared.cfg.offline {
+        return Ok(Threads {
+            clock,
+            watch,
+            follow: None,
+            switcher_outputs: None,
+            x32_watch: None,
+            feedback: None,
+        });
+    }
     let follow = {
         let shared = shared.clone();
         std::thread::Builder::new()
@@ -518,9 +537,9 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
     Ok(Threads {
         clock,
         watch,
-        follow,
+        follow: Some(follow),
         switcher_outputs,
-        x32_watch,
-        feedback,
+        x32_watch: Some(x32_watch),
+        feedback: Some(feedback),
     })
 }

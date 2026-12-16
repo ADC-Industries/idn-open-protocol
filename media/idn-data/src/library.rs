@@ -613,6 +613,10 @@ impl Library {
         let mut fresh: Vec<(String, Value)> = Vec::new();
         let ffmpeg = have_ffmpeg();
         for e in ix.items() {
+            // (A recording is a folder of tracks: its facts are the library's own.)
+            if e.kind == lib::recording::KIND {
+                continue;
+            }
             let k = known.get(&e.id).unwrap_or(&null);
             // (One looked at without FFmpeg's programs: again once they are there.)
             if k["size"].as_u64() == Some(e.size)
@@ -719,6 +723,7 @@ impl Library {
             .filter(|e| {
                 set.on
                     && !e.away
+                    && e.kind != lib::recording::KIND
                     && lib::kind_of(e.path.rsplit('/').next().unwrap_or(&e.path)) == Some("video")
             })
             .filter_map(|e| {
@@ -1011,6 +1016,13 @@ impl Library {
         self.keep(op)
     }
 
+    /// The library's sync size limit changed through the keeper (`{"mb"?}`, MB; 0: none;
+    /// none given: as it is): `{"sync_max_mb"}` now. A file over it isn't copied between
+    /// campuses unless asked for.
+    pub fn sync_max_mb(&self, v: &Value) -> Result<Value, String> {
+        self.keep(json!({"op": "sync_max_mb", "mb": v["mb"]}))
+    }
+
     /// Gives item `id` a title (empty: its file's name) and tags: the item now.
     pub fn set_item(&self, id: &str, title: &str, tags: &[String]) -> Result<Value, String> {
         self.keep(json!({"op": "set", "id": id, "title": title, "tags": tags}))
@@ -1178,6 +1190,10 @@ mod tests {
             Arc::new(move |v: &Value| s.local(v))
         };
         let l = Library::new(dir.to_path_buf(), dl.clone(), Some(keeper));
+        // The sync's size limit: as it is, changed, refused out of bounds.
+        assert_eq!(l.sync_max_mb(&json!({})).unwrap()["sync_max_mb"], 1024);
+        assert_eq!(l.sync_max_mb(&json!({"mb": 0})).unwrap()["sync_max_mb"], 0);
+        assert!(l.sync_max_mb(&json!({"mb": "big"})).is_err());
         // An upload in two pieces.
         assert_eq!(
             l.upload("Sunday", "Welcome.mp4", 0, b"abc", false).unwrap(),

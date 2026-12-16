@@ -27,6 +27,7 @@ pub mod filekinds;
 pub mod index;
 pub mod merge;
 pub mod proxy;
+pub mod recording;
 pub mod server;
 pub mod sets;
 pub mod stream;
@@ -102,8 +103,8 @@ pub mod kinds {
     /// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count"}`.
     pub const MARKS: &str = "idn.library.marks";
     /// `{}` → `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
-    /// "trash_days", "keep_free", "sync": {"on_demand", "synced", "local", "not_local",
-    /// "pinned"}}`.
+    /// "trash_days", "keep_free", "previews", "sync_max_mb", "sync": {"on_demand",
+    /// "synced", "local", "not_local", "pinned"}}`.
     pub const SPACE: &str = "idn.library.space";
     /// `{}` → the sync of chosen sets between campuses (`{"campus", "name",
     /// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "campuses",
@@ -122,10 +123,11 @@ pub mod kinds {
     /// items and sets `holder` keeps on this library's machine when it syncs on-demand
     /// (fetched ahead; a pinned set's items and the sets under it).
     pub const PINS: &str = "idn.library.pins";
-    /// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`) fetched now.
+    /// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`, `too_big` ones
+    /// too) fetched now.
     pub const FETCH: &str = "idn.library.fetch";
-    /// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}}` → the space and
-    /// settings.
+    /// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}, "sync_max_mb"?}` → the
+    /// space and settings.
     pub const SETTINGS: &str = "idn.library.settings";
     /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{"share": NAME, "write"?,
     /// "all_files"?}` / `{}` → `{"roots": {NAME: path}, "shares": {NAME: {"path", "write",
@@ -176,6 +178,13 @@ pub mod kinds {
     /// `id` had (an item its title, tags, kind and programs' data; a set its name, items,
     /// rights and holder). What it replaces is kept as a version in turn.
     pub const REPLACED_RESTORE: &str = "idn.library.replaced_restore";
+    // Recordings (a desk's multitrack, one item a folder; [`crate::recording`]).
+    /// `{"id"}` → `{"id", "path", "recording", "files": [{"file", "bytes"}]}`: a
+    /// recording's facts (as the catalog's item has them) and its files.
+    pub const RECORDING: &str = "idn.library.recording";
+    /// `{"id", "file"}` → `{"url", "expires", "size"}`: a link to play one file of a
+    /// recording (its path in the recording, as [`RECORDING`] lists it), as [`LINK`]'s.
+    pub const RECORDING_LINK: &str = "idn.library.recording_link";
 }
 
 /// What an item is, by its file's ending.
@@ -247,7 +256,8 @@ pub struct Item {
     pub sha256: Option<String>,
     /// What it is called (its file's name without the ending, unless given).
     pub title: String,
-    /// `video`, `picture`, `sound`, `font`, `document`, `subtitle`, `package` or `other`.
+    /// `video`, `picture`, `sound`, `font`, `document`, `subtitle`, `package`, `other`,
+    /// or `recording` (a desk's multitrack: a folder in `Recordings/`).
     pub kind: String,
     /// The item it goes with, and its role there (`subtitle`), if attached.
     pub attached_to: Option<String>,
@@ -275,6 +285,9 @@ pub struct Item {
     /// Its file isn't on the library's machine (yet): an item another campus shares whose
     /// bytes haven't come. Said as `"state": "not_local"` (else `"local"`).
     pub away: bool,
+    /// Not here and over this library's sync size limit (`sync_max_mb`): its file is
+    /// fetched only when pinned or asked for, never on its own.
+    pub too_big: bool,
     /// Seconds (video and sound), when known.
     pub duration: Option<f64>,
     /// The picture's width in pixels, when known.
@@ -293,6 +306,11 @@ pub struct Item {
     pub thumb: bool,
     /// Its preview copy, for a video ([`Library::proxy_link`]); `None` when none is known.
     pub proxy: Option<Proxy>,
+    /// A recording's facts ([`recording::facts`] without the markers list): its rate,
+    /// tracks, length, size, format, how many markers, start and whether it is still
+    /// being made (the markers themselves: [`Library::recording`]). `None` for any other
+    /// item.
+    pub recording: Option<Value>,
 }
 
 impl Item {
@@ -308,6 +326,7 @@ impl Item {
             "title": self.title, "kind": self.kind, "folder": self.folder,
             "size": self.size, "modified": self.modified, "used": self.used,
             "state": if self.away { "not_local" } else { "local" },
+            "too_big": self.too_big,
             "duration": self.duration,
             "width": self.width, "height": self.height, "codec": self.codec,
             "alpha": self.alpha, "audio_tracks": self.audio_tracks,
@@ -315,6 +334,7 @@ impl Item {
             "attached_to": self.attached_to, "role": self.role,
             "attachments": self.attachments_json(), "data": self.data, "rev": self.rev,
             "aliases": self.aliases, "font": self.font_json(),
+            "recording": self.recording,
         })
     }
 
@@ -381,6 +401,7 @@ impl Item {
             modified: v["modified"].as_u64().unwrap_or(0),
             used: v["used"].as_u64().unwrap_or(0),
             away: v["state"] == "not_local",
+            too_big: v["too_big"] == true,
             duration: v["duration"].as_f64(),
             width: v["width"].as_u64().map(|x| x as u32),
             height: v["height"].as_u64().map(|x| x as u32),
@@ -397,6 +418,7 @@ impl Item {
                 .unwrap_or_default(),
             thumb: v["thumb"].as_bool().unwrap_or(false),
             proxy: Proxy::from_json(&v["proxy"]),
+            recording: v["recording"].is_object().then(|| v["recording"].clone()),
         })
     }
 }
@@ -477,6 +499,7 @@ impl Catalog {
                 if it.away { "not_local" } else { "local" },
                 false,
             );
+            put(&mut out, "too_big", &it.too_big, false);
             put(&mut out, "duration", &it.duration, false);
             put(&mut out, "width", &it.width, false);
             put(&mut out, "height", &it.height, false);
@@ -493,6 +516,7 @@ impl Catalog {
             put(&mut out, "rev", &it.rev, false);
             put(&mut out, "aliases", &it.aliases, false);
             put(&mut out, "font", &it.font_json(), false);
+            put(&mut out, "recording", &it.recording, false);
             out.push(b'}');
         }
         out.extend_from_slice(b"]}");
@@ -1307,8 +1331,9 @@ impl Library {
     }
 
     /// The library's size, its disk's free and total bytes, the trash's days, the preview
-    /// copies' settings: `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
-    /// "trash_days", "keep_free", "previews": {"on", "height", "kbps"}}`.
+    /// copies' settings, the sync's size limit: `{"library_bytes", "free_bytes",
+    /// "total_bytes", "items", "trash", "trash_days", "keep_free", "previews": {"on",
+    /// "height", "kbps"}, "sync_max_mb", "sync"}`.
     pub fn space(&self) -> io::Result<Value> {
         self.ask_json(kinds::SPACE, b"{}")
     }
@@ -1382,12 +1407,21 @@ impl Library {
         self.ask_admin(kinds::SETTINGS, json!({ "previews": p }))
     }
 
+    /// The sync's size limit in MB (1 MB = 1 MiB; default 1024; 0: none, else up to
+    /// 1 048 576): a file bigger than this isn't copied to or from other campuses on its
+    /// own, only when pinned or asked for ([`fetch_here`](Self::fetch_here)) there. Copies
+    /// already made stay; a higher limit copies what it now allows at the next pass.
+    /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
+    pub fn set_sync_max_mb(&self, mb: u64) -> io::Result<()> {
+        self.ask_admin(kinds::SETTINGS, json!({ "sync_max_mb": mb }))
+    }
+
     /// The site token this library's changes to its folders and settings carry
     /// ([`add_root`](Self::add_root), [`remove_root`](Self::remove_root),
-    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews)): one
-    /// for the IDN Node engine (`node`) with `control`, which the Site Manager gives a
-    /// signed-in administrator (`POST /api/v1/token`). `None` takes it away. Everything
-    /// else needs none.
+    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews),
+    /// [`set_sync_max_mb`](Self::set_sync_max_mb)): one for the IDN Node engine (`node`)
+    /// with `control`, which the Site Manager gives a signed-in administrator (`POST
+    /// /api/v1/token`). `None` takes it away. Everything else needs none.
     pub fn set_admin_token(&self, token: Option<&str>) {
         *self.admin_token.lock_ok() = token.map(str::to_owned);
     }
@@ -1490,6 +1524,50 @@ impl Library {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("no link"))
+    }
+
+    /// Recording `id`'s facts as the catalog's item has them ([`Item::recording`]), with
+    /// its files: `{"id", "path", "recording", "files": [{"file", "bytes"}]}`.
+    pub fn recording(&self, id: &str) -> io::Result<Value> {
+        self.ask_json(kinds::RECORDING, json!({ "id": id }).to_string().as_bytes())
+    }
+
+    /// Recording `id`'s files, by their path in it, with their bytes (the desk's tracks,
+    /// `session.json`, `markers.json`…).
+    pub fn recording_files(&self, id: &str) -> io::Result<Vec<(String, u64)>> {
+        let v = self.recording(id)?;
+        Ok(v["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| Some((f["file"].as_str()?.to_owned(), f["bytes"].as_u64()?)))
+            .collect())
+    }
+
+    /// A link to play file `file` of recording `id` (its path in the recording, as
+    /// [`recording_files`](Self::recording_files) lists it) straight off the library,
+    /// with byte ranges as [`link`](Self::link)'s, good for [`LINK_LIFE`].
+    pub fn recording_link(&self, id: &str, file: &str) -> io::Result<String> {
+        let v = self.ask_json(
+            kinds::RECORDING_LINK,
+            json!({"id": id, "file": file}).to_string().as_bytes(),
+        )?;
+        v["url"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("no link"))
+    }
+
+    /// Fetches file `file` of recording `id` to the file `to`, as [`fetch`](Self::fetch)
+    /// does an item's (resumed, checked).
+    pub fn recording_fetch(
+        &self,
+        id: &str,
+        file: &str,
+        to: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<()> {
+        self.fetch(&format!("{id}/{file}"), to, progress)
     }
 
     /// Asks the library's machine to download `url` (a preset, `1080p`, or a format id:
@@ -1820,6 +1898,53 @@ mod tests {
         lib.fetch(&video, &base.join("copy.mp4"), &mut |_, _| {})
             .unwrap();
         assert!(lib.item(&video).unwrap().used > 0);
+        drop(lib);
+        drop(server);
+    }
+
+    /// A recording read from another machine: its facts, its files, one file fetched by
+    /// its path in it, never one outside it.
+    #[test]
+    fn a_recording_read_from_another_machine() {
+        let base = idn_common::testing::TempDir::new("lib-client-recording");
+        let dir = base.join("library");
+        let rec = recording::fake(&dir, "Sunday", 4800);
+        std::fs::write(dir.join("Notes.pdf"), b"%PDF notes").unwrap();
+        let server = server::LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let lib = Library::over(served(&server), Duration::from_secs(5)).unwrap();
+        let c = lib.catalog_of(&[recording::KIND]).unwrap();
+        assert_eq!(c.items.len(), 1);
+        let (id, facts) = (c.items[0].id.clone(), c.items[0].recording.clone().unwrap());
+        assert_eq!(
+            (facts["rate"].as_u64(), facts["format"].as_str()),
+            (Some(48_000), Some("float32"))
+        );
+        assert_eq!(lib.item(&id).unwrap().recording, Some(facts));
+        assert_eq!(
+            lib.recording(&id).unwrap()["recording"]["tracks"][1]["name"],
+            "Keys"
+        );
+        let vox = std::fs::read(rec.join("01 Vox.wav")).unwrap();
+        let files = lib.recording_files(&id).unwrap();
+        assert!(files.contains(&("01 Vox.wav".to_owned(), vox.len() as u64)));
+        assert!(files.iter().any(|(f, _)| f == recording::SESSION));
+        let to = base.join("copy/01 Vox.wav");
+        lib.recording_fetch(&id, "01 Vox.wav", &to, &mut |_, _| {})
+            .unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), vox);
+        for bad in ["../Notes.pdf", "/etc/passwd", "nothing.wav"] {
+            let to = base.join("bad");
+            assert!(
+                lib.recording_fetch(&id, bad, &to, &mut |_, _| {}).is_err(),
+                "{bad}"
+            );
+        }
+        let pdf = server.id_of("Notes.pdf").unwrap();
+        assert!(lib.recording(&pdf).is_err());
+        assert!(
+            lib.recording_fetch(&pdf, "x", &base.join("bad"), &mut |_, _| {})
+                .is_err()
+        );
         drop(lib);
         drop(server);
     }

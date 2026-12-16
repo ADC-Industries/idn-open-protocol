@@ -111,7 +111,10 @@ pub(crate) fn entry_item(
         rev: e.rev,
         aliases: ix.aliases_of(&e.id),
         font: e.font.clone(),
-        title: if e.title.is_empty() {
+        // (A recording's folder name has no ending to leave off.)
+        title: if e.title.is_empty() && e.kind == crate::recording::KIND {
+            name.to_owned()
+        } else if e.title.is_empty() {
             name.rsplit_once('.').map_or(name, |(s, _)| s).to_owned()
         } else {
             e.title.clone()
@@ -121,6 +124,7 @@ pub(crate) fn entry_item(
         modified: e.mtime,
         used: e.used,
         away: e.away,
+        too_big: e.away && ix.too_big_to_sync(e.size),
         tags: e.tags.clone(),
         ..Default::default()
     };
@@ -134,6 +138,15 @@ pub(crate) fn entry_item(
         it.audio_tracks = it
             .audio_tracks
             .or(f["audio_tracks"].as_u64().map(|x| x as u32));
+    }
+    // A recording's facts, read from its folder (again only once it changed).
+    if e.kind == crate::recording::KIND
+        && !e.away
+        && let Some(dir) = ix.full(&e.path)
+    {
+        let r = crate::recording::listing(&dir, e.size, e.mtime);
+        it.duration = r["seconds"].as_f64();
+        it.recording = Some(r);
     }
     Some(it)
 }
@@ -715,7 +728,8 @@ impl LibraryServer {
         json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
             "items": ix.items().count(), "trash": ix.trash().len(),
             "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
-            "previews": ix.previews().to_json(), "sync": self.sync.space(&ix)})
+            "previews": ix.previews().to_json(), "sync_max_mb": ix.sync_max_mb(),
+            "sync": self.sync.space(&ix)})
     }
 
     /// Whether `size` more bytes fit (leaving [`KEEP_FREE`]).
@@ -922,7 +936,9 @@ impl LibraryServer {
     ///   the library (the item already there when it has the same SHA-256) → `{"id",
     ///   "path"}`;
     /// - `previews` `{on?, height?, kbps?}`: the preview copies' settings changed (none
-    ///   given: as they are) → `{"on", "height", "kbps"}`.
+    ///   given: as they are) → `{"on", "height", "kbps"}`;
+    /// - `sync_max_mb` `{mb?}`: the sync's size limit changed (none given: as it is) →
+    ///   `{"sync_max_mb"}`.
     ///
     /// (`rev`: the item's revision the change was made against, refused with
     /// [`index::changed_elsewhere`] when it changed since, unless `overwrite`.)
@@ -963,6 +979,12 @@ impl LibraryServer {
                 })
             }
             "previews" => self.set_previews(v),
+            "sync_max_mb" => {
+                if let Some(mb) = sync_max_of(&v["mb"])? {
+                    self.set_sync_max_mb(mb)?;
+                }
+                Ok(json!({"sync_max_mb": self.index.lock_ok().sync_max_mb()}))
+            }
             "import" => {
                 // (Only a file in the uploads folder: the keeper may run as another user,
                 // and would otherwise move any file it can read into the library.)
@@ -984,7 +1006,7 @@ impl LibraryServer {
                 .extended(&Caller::local(v), &format!("idn.library.{other}"), v)
                 .unwrap_or_else(|| {
                     Err(format!(
-                        "op {other:?}: rescan, set, move, delete, import, previews or a library request's name (sets, merge…)"
+                        "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb or a library request's name (sets, merge…)"
                     ))
                 }),
         }
@@ -1149,6 +1171,15 @@ impl LibraryServer {
         Ok(ix.previews().to_json())
     }
 
+    /// The sync's size limit in MB (0: none, else 1 to [`index::SYNC_MAX_MB_MOST`]): a file
+    /// bigger than this isn't copied here or sent from here on its own ([`crate::sync`]).
+    pub fn set_sync_max_mb(&self, mb: u64) -> Result<(), String> {
+        let mut ix = self.index.lock_ok();
+        ix.set_sync_max_mb(mb)?;
+        self.saved(&ix);
+        Ok(())
+    }
+
     /// An upload offered by machine `from`: its token, once the name, folder and size are
     /// good and it fits.
     fn upload_offer(&self, from: &Peer, v: &Value) -> Result<Value, String> {
@@ -1295,7 +1326,8 @@ impl LibraryServer {
             || v["remove"].is_string()
             || v["share"].is_string()
             || !v["trash_days"].is_null()
-            || !v["previews"].is_null())
+            || !v["previews"].is_null()
+            || !v["sync_max_mb"].is_null())
         {
             return Ok(());
         }
@@ -1356,6 +1388,7 @@ impl LibraryServer {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
                 self.item_json(&id).ok_or_else(|| "no such item".to_owned())
             }
+            kinds::RECORDING => self.recording(v["id"].as_str().unwrap_or("")),
             kinds::CHANGES => {
                 let (ch, next, missed) = self.changes(
                     v["since"].as_u64().unwrap_or(0),
@@ -1507,14 +1540,17 @@ impl LibraryServer {
             }
             kinds::SETTINGS => self
                 .admin_for(&v)
-                // (Both checked before either is changed.)
+                // (All checked before any is changed: the trash's days by being set first.)
                 .and_then(|()| {
                     let now = self.index.lock_ok().previews();
                     now.with(&v["previews"]).map(drop)
                 })
-                .and_then(|()| match v["trash_days"].as_u64() {
-                    Some(d) => self.set_trash_days(d),
-                    None => Ok(()),
+                .and_then(|()| sync_max_of(&v["sync_max_mb"]))
+                .and_then(|mb| {
+                    if let Some(d) = v["trash_days"].as_u64() {
+                        self.set_trash_days(d)?;
+                    }
+                    mb.map_or(Ok(()), |mb| self.set_sync_max_mb(mb))
                 })
                 .and_then(|()| match &v["previews"] {
                     Value::Null => Ok(()),
@@ -1597,9 +1633,49 @@ impl LibraryServer {
     /// its last use kept ([`note_used`](Self::note_used)).
     pub fn file(&self, id: &str) -> Option<PathBuf> {
         let id = id.strip_prefix(FILE_PREFIX)?;
+        // A recording's file: `lib:<id>/<its path in the recording>`.
+        if let Some((item, rel)) = id.split_once('/') {
+            let path = self.recording_file(item, rel).ok()?;
+            self.note_used(item);
+            return Some(path);
+        }
         let path = self.path_of(id)?;
         self.note_used(id);
         Some(path)
+    }
+
+    /// Recording `id` ([`crate::recording`]) as [`kinds::RECORDING`] answers it: `{"id",
+    /// "path", "recording", "files": [{"file", "bytes"}]}`, its facts in full (the
+    /// catalog's item's and its `markers`) and its files by their path in it.
+    pub fn recording(&self, id: &str) -> Result<Value, String> {
+        let dir = self.recording_dir(id)?;
+        let it = self.item(id).ok_or("no such item")?;
+        let files: Vec<Value> = crate::recording::files(&dir)
+            .into_iter()
+            .map(|(f, b)| json!({"file": f, "bytes": b}))
+            .collect();
+        let facts = crate::recording::facts(&dir);
+        Ok(json!({"id": it.id, "path": it.path, "recording": facts, "files": files}))
+    }
+
+    /// File `file` of recording `id` (its path in the recording, as
+    /// [`recording`](Self::recording) lists it): never one outside its folder.
+    pub fn recording_file(&self, id: &str, file: &str) -> Result<PathBuf, String> {
+        let dir = self.recording_dir(id)?;
+        crate::recording::file_in(&dir, file)
+            .ok_or_else(|| format!("no file {file:?} in the recording"))
+    }
+
+    /// Recording `id`'s folder.
+    pub fn recording_dir(&self, id: &str) -> Result<PathBuf, String> {
+        let ix = self.index.lock_ok();
+        let e = ix.get(id).ok_or("no such item")?;
+        if e.kind != crate::recording::KIND {
+            return Err("not a recording".into());
+        }
+        ix.full(&e.path)
+            .filter(|d| d.is_dir())
+            .ok_or_else(|| "the recording's folder isn't there now".into())
     }
 
     /// Item `id` used now (fetched, or a link made to play it): kept as its last use
@@ -1817,6 +1893,24 @@ pub(crate) fn event_json(c: &index::Change) -> Value {
     v
 }
 
+/// A request's sync size limit (`sync_max_mb`): `None` when not given; an error out of
+/// bounds.
+fn sync_max_of(v: &Value) -> Result<Option<u64>, String> {
+    match v {
+        Value::Null => Ok(None),
+        v => v
+            .as_u64()
+            .filter(|mb| *mb <= index::SYNC_MAX_MB_MOST)
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "sync_max_mb: 0 (no limit) or 1 to {}",
+                    index::SYNC_MAX_MB_MOST
+                )
+            }),
+    }
+}
+
 /// Sync's work ([`crate::sync`]): the index's changes sent within
 /// [`SEND_AFTER`](crate::sync::SEND_AFTER) and the place looked at every
 /// [`LOOK_EVERY`](crate::sync::LOOK_EVERY) (`files` false), or the files' bytes moved
@@ -2006,14 +2100,20 @@ mod tests {
         std::fs::rename(dir.join("sub/clip.mp4"), base.join("clip.mp4")).unwrap();
         s.rescan();
         let (c, at2, missed) = s.changes(at, Duration::ZERO);
-        let kinds: Vec<_> = c.iter().map(|c| (c.kind, c.id.clone())).collect();
+        // (The background's reading of the file's details may tell `changed` too.)
+        let told = |c: &[index::Change]| -> Vec<_> {
+            c.iter()
+                .filter(|c| c.kind != "changed")
+                .map(|c| (c.kind, c.id.clone()))
+                .collect()
+        };
+        let kinds = told(&c);
         assert!(!missed);
         assert_eq!(kinds, vec![("removed", id.clone())], "gone");
         std::fs::rename(base.join("clip.mp4"), dir.join("sub/clip.mp4")).unwrap();
         s.rescan();
         let (c, _, _) = s.changes(at2, Duration::ZERO);
-        let kinds: Vec<_> = c.iter().map(|c| (c.kind, c.id.clone())).collect();
-        assert_eq!(kinds, vec![("added", id.clone())], "back");
+        assert_eq!(told(&c), vec![("added", id.clone())], "back");
         assert!(s.path_of(&id).is_some());
     }
 
@@ -2169,6 +2269,28 @@ mod tests {
             json!({"on": false, "height": 540, "kbps": 900})
         );
         assert!(!s.index.lock_ok().previews().on);
+        // The sync's size limit: administrators only over the site, the program beside the
+        // keeper too; refused out of bounds, and not changed by a request refused in part;
+        // shown in the space.
+        for bad in [
+            json!({"sync_max_mb": 5}),
+            json!({"sync_max_mb": index::SYNC_MAX_MB_MOST + 1, "token": admin}),
+            json!({"sync_max_mb": 5, "trash_days": 0, "token": admin}),
+        ] {
+            assert!(matches!(ask(kinds::SETTINGS, bad), Some(Reply::Error(_))));
+        }
+        assert_eq!(s.space()["sync_max_mb"], index::SYNC_MAX_MB);
+        let Some(Reply::Ok(b)) = ask(kinds::SETTINGS, json!({"sync_max_mb": 0, "token": admin}))
+        else {
+            panic!("sync_max_mb refused")
+        };
+        let sp: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(sp["sync_max_mb"], 0);
+        assert_eq!(
+            s.local(&json!({"op": "sync_max_mb", "mb": 5})).unwrap(),
+            json!({"sync_max_mb": 5})
+        );
+        assert!(s.local(&json!({"op": "sync_max_mb", "mb": -1})).is_err());
         // A place past the newest (another index, or this one started again): at once.
         let (t, newest) = (Instant::now(), s.index.lock_ok().seq());
         let (_, next, missed) = s.changes(newest + 50, Duration::from_secs(5));
@@ -2179,6 +2301,18 @@ mod tests {
         let e = s.import(&base.join("Clip.mp4"), "", false).unwrap();
         assert!(!base.join("Clip.mp4").exists() && dir.join("Clip.mp4").is_file());
         assert_eq!(e.path, "Clip.mp4");
+        // Here only as an entry and over the sync's size limit (5 MB by now): too big.
+        let ix = s.index.lock_ok();
+        let mut en = ix.get(&e.id).unwrap().clone();
+        (en.away, en.size) = (true, 6 << 20);
+        let (meta, facts) = (BTreeMap::new(), BTreeMap::new());
+        let it = entry_item(&ix, &en, &meta, &facts).unwrap();
+        assert!(it.too_big && it.to_json()["too_big"] == true);
+        en.size = 5 << 20;
+        assert!(!entry_item(&ix, &en, &meta, &facts).unwrap().too_big);
+        (en.away, en.size) = (false, 6 << 20);
+        assert!(!entry_item(&ix, &en, &meta, &facts).unwrap().too_big);
+        drop(ix);
         drop(s);
     }
 

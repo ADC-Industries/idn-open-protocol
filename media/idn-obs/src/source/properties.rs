@@ -1,23 +1,15 @@
 //! The source's settings page: its defaults and its properties.
 
 use super::*;
+use idn_plugin_kit::keys::{
+    ADDRESS, CODEC, DECODER, HDR, LOW_BANDWIDTH, PARALLEL, RECEIVER, SDR_WHITE, SHQ, SOURCE, TIMING,
+};
+use std::ffi::CString;
+use std::time::Duration;
 
 pub(super) unsafe extern "C" fn get_defaults(settings: *mut ffi::obs_data_t) {
-    // SAFETY: settings OBS gives for the call; NUL-ended names and values.
-    unsafe {
-        ffi::obs_data_set_default_bool(settings, S_LOW.as_ptr(), false);
-        ffi::obs_data_set_default_string(settings, S_TIMING.as_ptr(), c"auto".as_ptr());
-        ffi::obs_data_set_default_string(settings, S_CODEC.as_ptr(), c"allow".as_ptr());
-        ffi::obs_data_set_default_string(settings, S_PARALLEL.as_ptr(), c"machine".as_ptr());
-        ffi::obs_data_set_default_string(settings, S_DECODER.as_ptr(), c"machine".as_ptr());
-        ffi::obs_data_set_default_string(settings, S_SHQ.as_ptr(), c"auto".as_ptr());
-        ffi::obs_data_set_default_int(settings, crate::S_THREADS.as_ptr(), 0);
-        crate::net_settings::defaults(settings);
-        ffi::obs_data_set_default_string(settings, S_HDR.as_ptr(), c"plugin".as_ptr());
-        // A Windows desktop in HDR mode shows SDR content at its "SDR content brightness",
-        // 80 nits on the laptops seen so far; a screen capture of it is PQ-coded at that.
-        ffi::obs_data_set_default_int(settings, S_SDR_WHITE.as_ptr(), 80);
-    }
+    // SAFETY: settings OBS gives for the call.
+    unsafe { crate::set_defaults(settings, &SourceSettings::defaults()) };
 }
 
 pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_properties_t {
@@ -27,41 +19,38 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         let props = ffi::obs_properties_create();
         let list = ffi::obs_properties_add_list(
             props,
-            S_SOURCE.as_ptr(),
+            SOURCE.as_ptr(),
             c"Source (found on the network)".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
         );
         ffi::obs_property_list_add_string(list, c"(none)".as_ptr(), c"".as_ptr());
         // A one-second look at the network when the properties open.
-        let opts = idn_open_protocol::discovery::BrowseOptions::default();
-        if let Ok(found) = idn_open_protocol::discovery::browse(Duration::from_secs(1), &opts) {
-            for s in found {
-                if let Ok(name) = CString::new(s.name.clone()) {
-                    ffi::obs_property_list_add_string(list, name.as_ptr(), name.as_ptr());
-                }
+        for found in idn_plugin_kit::find_sources(Duration::from_secs(1)) {
+            if let Ok(name) = CString::new(found) {
+                ffi::obs_property_list_add_string(list, name.as_ptr(), name.as_ptr());
             }
         }
         ffi::obs_properties_add_text(
             props,
-            S_ADDRESS.as_ptr(),
+            ADDRESS.as_ptr(),
             c"Or an address (host:port, or \"HOST (name)\")".as_ptr(),
             ffi::obs_text_type_OBS_TEXT_DEFAULT,
         );
         ffi::obs_properties_add_text(
             props,
-            S_RECEIVER.as_ptr(),
+            RECEIVER.as_ptr(),
             c"Receiver name (shown to the sender; default: OBS + this source's name)".as_ptr(),
             ffi::obs_text_type_OBS_TEXT_DEFAULT,
         );
         ffi::obs_properties_add_bool(
             props,
-            S_LOW.as_ptr(),
+            LOW_BANDWIDTH.as_ptr(),
             c"Low bandwidth (preview quality)".as_ptr(),
         );
         let timing = ffi::obs_properties_add_list(
             props,
-            S_TIMING.as_ptr(),
+            TIMING.as_ptr(),
             c"Timing".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
@@ -81,7 +70,7 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         }
         let codec = ffi::obs_properties_add_list(
             props,
-            S_CODEC.as_ptr(),
+            CODEC.as_ptr(),
             c"Compressed video from IDN senders (H.264/HEVC)".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
@@ -103,7 +92,7 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         );
         let dec = ffi::obs_properties_add_list(
             props,
-            S_DECODER.as_ptr(),
+            DECODER.as_ptr(),
             c"Decoding of H.264/HEVC".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
@@ -121,7 +110,7 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         }
         let shq = ffi::obs_properties_add_list(
             props,
-            S_SHQ.as_ptr(),
+            SHQ.as_ptr(),
             c"Decoding of SpeedHQ (IDN, NDI-Compatible full bandwidth)".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
@@ -141,7 +130,7 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         }
         let par = ffi::obs_properties_add_list(
             props,
-            S_PARALLEL.as_ptr(),
+            PARALLEL.as_ptr(),
             c"Decode two pictures at once (4K at 50/60 fps)".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
@@ -159,7 +148,7 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         crate::add_threads_property(props);
         let hdr = ffi::obs_properties_add_list(
             props,
-            S_HDR.as_ptr(),
+            HDR.as_ptr(),
             c"HDR sources (PQ/HLG, e.g. a Windows HDR desktop)".as_ptr(),
             ffi::obs_combo_type_OBS_COMBO_TYPE_LIST,
             ffi::obs_combo_format_OBS_COMBO_FORMAT_STRING,
@@ -172,20 +161,17 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
         ffi::obs_property_list_add_string(
             hdr,
             c"Hand to OBS as HDR (OBS tone-maps with its SDR White Level)".as_ptr(),
-            c"obs".as_ptr(),
+            c"host".as_ptr(),
         );
         ffi::obs_properties_add_int(
             props,
-            S_SDR_WHITE.as_ptr(),
+            SDR_WHITE.as_ptr(),
             c"SDR white of HDR sources (nits; Windows HDR desktops: often 80, the \"SDR content brightness\" setting)".as_ptr(),
             50,
             1000,
             1,
         );
-        crate::net_settings::add_properties(
-            props,
-            c"Site passphrase (encryption, IDN sources)",
-        );
+        crate::net_settings::add_properties(props, c"Site passphrase (encryption, IDN sources)");
         props
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::desk::{
     BLOCK, BUS_STRIPS, Insert, Inserts, MAIN_CHAIN, PluginState, Settings, bus_strip,
-    bus_strip_name, chain_strip, channel_chain, named_bus, rate,
+    bus_strip_name, chain_strip, channel_chain, named_bus,
 };
 use idn_common::sync::LockOk as _;
 use idn_plugin_host::Host;
@@ -265,8 +265,10 @@ pub struct Plugins {
     dirty: Arc<Mutex<BTreeSet<(u32, usize)>>>,
     /// Plugins whose own window is open (§M.10).
     windows: Arc<Mutex<BTreeSet<(u32, usize)>>>,
-    /// Samples a block, as the desk runs (its chains are built for it).
+    /// Samples a block, and the sample rate in Hz, as the desk runs (its chains are built
+    /// for them).
     block: usize,
+    rate: u32,
     pub(crate) restarts: Mutex<u64>,
     /// Chains that failed to build, with what they were (their signature) and why: not
     /// tried again until they change. Every desk edit loaded a refused or crashing plugin
@@ -360,6 +362,7 @@ impl Plugins {
             windows: Arc::default(),
             restarts: Mutex::new(0),
             block: BLOCK,
+            rate: idn_open_protocol::node::rate::DEFAULT,
             failed: Mutex::new(BTreeMap::new()),
             crashes: Mutex::new(std::collections::VecDeque::new()),
             given_up: Mutex::new(None),
@@ -373,6 +376,12 @@ impl Plugins {
     /// For a desk running `block` samples a block.
     pub fn with_block(mut self, block: usize) -> Plugins {
         self.block = block;
+        self
+    }
+
+    /// For a desk running at `hz` (48 kHz unless said).
+    pub fn with_rate(mut self, hz: u32) -> Plugins {
+        self.rate = hz;
         self
     }
 
@@ -865,7 +874,7 @@ impl Plugins {
             .collect();
         let r = h
             .request(
-                json!({"cmd": "chain", "chain": id, "channels": channels, "rate": rate(), "block": self.block, "plugins": plugins}),
+                json!({"cmd": "chain", "chain": id, "channels": channels, "rate": self.rate as f32, "block": self.block, "plugins": plugins}),
                 BUILD,
             )
             .inspect_err(|_| {

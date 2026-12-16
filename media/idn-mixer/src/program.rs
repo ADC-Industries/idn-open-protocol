@@ -20,7 +20,9 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
                  [--x32 ADDRESS|auto]
                  [--network-audio DEVICE [--network-audio-first CH] [--network-audio-outputs N]]
                  [--osc PORT] [--osc-allow IP,IP…]
-                 [--recordings DIR] [--iem-port N | --no-iem-net] [--iem-interface IPV4]
+                 [--recordings DIR] [--library DIR] [--tracks DIR] [--iem-port N | --no-iem-net] [--iem-interface IPV4]
+       idn-mixer --offline RECORDING-FOLDER [--state DIR] [--exports DIR] [--card-out DEVICE]
+                 [--port N] [--lan-port N] [--name NAME] [--block N]
 
   A mixing desk on the IDN routing matrix: the routable receiver NAME (default \"Mixer\")
   on this machine's IDN Node with --inputs desk inputs (default 64), patched to N
@@ -64,8 +66,19 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   surface on the MIDI ports whose names contain MIDI-PORT (see --list-midi).
   --osc: OSC control on UDP PORT (all interfaces; no password, so a trusted network or
   --osc-allow the only senders listened to).
-  --recordings: where multitrack recordings go (default: recordings in the state
+  --recordings: the desk's own folder for multitrack recordings (default: recordings in
+  the state directory).
+  --library: the media library's root folder on this machine (default: the IDN Node's
+  media folder when it is the site's library); recordings go in its Recordings unless
+  the desk's recordings_place is \"folder\".
+  --tracks: the track player's tracks, a folder each (default: tracks in the state
   directory).
+  --offline: an offline desk on a recording's folder: it plays the recording through its
+  channels on the settings saved with it, and makes exports (--exports: their folder;
+  default: exports in its state folder). It takes no inputs and sends nothing to the
+  network but the output endpoints it is given. Its own state folder (--state; default:
+  offline in the desk's), and its own ports beside a live desk (API 29226, network
+  29227). In a site, its network port takes the site's tokens.
   --iem-port: the UDP port phones take the IEM flow on (§M.26; default 29224, the
   network desk's 29225; taken, another free one, as GET /api/v1/iem says); --no-iem-net:
   no Opus flow for phones (the IEM source for wired listeners stays).
@@ -95,6 +108,11 @@ fn state_dir(network: bool) -> std::path::PathBuf {
     if network { root.join("network") } else { root }
 }
 
+/// The offline desk's own state folder (§M.33): never a live desk's.
+fn offline_state_dir() -> std::path::PathBuf {
+    idn_common::paths::program_dir("mixer").join("offline")
+}
+
 /// What the command line asked for (the desk's own settings in `cfg`, the program's
 /// beside them).
 struct Args {
@@ -104,6 +122,10 @@ struct Args {
     /// The API's port on this machine.
     port: u16,
     use_node: bool,
+    /// The recording's folder an offline desk starts on (`--offline`).
+    offline: Option<std::path::PathBuf>,
+    /// The state folder given (`--state`).
+    state: Option<std::path::PathBuf>,
     lan_password: Option<String>,
     lan_port: u16,
     no_lan: bool,
@@ -123,6 +145,8 @@ fn parse_args() -> Option<Args> {
         channels_given: false,
         port: idn_common::ports::DESK,
         use_node: true,
+        offline: None,
+        state: None,
         lan_password: None,
         lan_port: idn_common::ports::DESK_LAN,
         no_lan: false,
@@ -172,6 +196,16 @@ fn parse_args() -> Option<Args> {
             }
             "--no-node" => a.use_node = false,
             "--recordings" => cfg.recordings = Some(it.value::<String>(&arg).into()),
+            "--library" => cfg.library = Some(it.value::<String>(&arg).into()),
+            "--tracks" => cfg.tracks = Some(it.value::<String>(&arg).into()),
+            // An offline desk on a recording's folder (§M.33): no Node, nothing sent.
+            "--offline" => {
+                a.offline = Some(it.value::<String>(&arg).into());
+                a.use_node = false;
+                a.no_iem = true;
+            }
+            "--state" => a.state = Some(it.value::<String>(&arg).into()),
+            "--exports" => cfg.exports = Some(it.value::<String>(&arg).into()),
             "--iem-port" => a.iem_port = Some(it.value(&arg)),
             "--no-iem-net" => a.no_iem = true,
             "--iem-interface" => cfg.iem.interface = Some(it.value(&arg)),
@@ -289,6 +323,15 @@ fn parse_args() -> Option<Args> {
         }
     }
     one_clock(&a.cfg);
+    // An offline desk beside a live one: ports of its own unless given.
+    if a.offline.is_some() {
+        if a.port == idn_common::ports::DESK {
+            a.port = idn_common::ports::OFFLINE_DESK;
+        }
+        if a.lan_port == idn_common::ports::DESK_LAN {
+            a.lan_port = idn_common::ports::OFFLINE_DESK_LAN;
+        }
+    }
     Some(a)
 }
 
@@ -370,7 +413,24 @@ fn complete_config(a: &mut Args) {
             Err(e) => eprintln!("idn-mixer: no IDN Node ({e}): no inputs from the routing matrix"),
         }
     }
-    cfg.state_dir = Some(state_dir(cfg.network_audio.is_some()));
+    cfg.state_dir = Some(match (&a.state, a.offline.is_some()) {
+        (Some(d), _) => d.clone(),
+        (None, true) => offline_state_dir(),
+        (None, false) => state_dir(cfg.network_audio.is_some()),
+    });
+    // An offline desk in a site: its API takes the site's tokens and its endpoints are
+    // encrypted as the site's, both asked of the Node; nothing else of the Node's is
+    // used (no inputs, no receiver, no registration).
+    if a.offline.is_some()
+        && let Ok(n) = idn_open_protocol::node::Node::connect("idn-mixer")
+    {
+        cfg.secure = Some(n.secure_config());
+        cfg.token_check = Some(
+            web::TokenCheck::builder("desk")
+                .membership(move || Some(n.enrollment().clone()))
+                .build(),
+        );
+    }
     // The channel count set from the desk (`channel_count`, §M.28), unless given here.
     if !a.channels_given
         && let Some(n) = cfg
@@ -395,6 +455,37 @@ fn complete_config(a: &mut Args) {
     // The network desk's recordings where they were (its own folder is for its setup).
     if cfg.network_audio.is_some() && cfg.recordings.is_none() {
         cfg.recordings = Some(state_dir(false).join("recordings"));
+    }
+    // The media library (§M.34): given, else the Node's media folder when it is the
+    // site's library. (Asked, not in the Node's command: a new one restarted the desk.)
+    if cfg.library.is_none() {
+        cfg.library = cfg.node.as_deref().and_then(node_library);
+    }
+}
+
+/// The Node's media folder, when it is the site's library and this program can write
+/// recordings in it (the Node may run as another user).
+fn node_library(n: &idn_open_protocol::node::Node) -> Option<std::path::PathBuf> {
+    let r = n
+        .request(idn_open_protocol::xml::Element::new("media"))
+        .ok()?;
+    if r.name != "media" || r.attr("library") != Some("true") {
+        return None;
+    }
+    let root = std::path::PathBuf::from(r.attr("dir").filter(|d| !d.is_empty())?);
+    let dir = root.join(idn_library::recording::FOLDER);
+    let probe = dir.join(".idn-mixer-probe");
+    let ok = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&probe, b""));
+    let _ = std::fs::remove_file(&probe);
+    match ok {
+        Ok(()) => Some(root),
+        Err(e) => {
+            eprintln!(
+                "idn-mixer: the library's {}: {e}: recordings go in the desk's folder",
+                dir.display()
+            );
+            None
+        }
     }
 }
 
@@ -532,9 +623,28 @@ pub fn main() {
         surface,
         osc,
         osc_allow,
+        offline,
         ..
     } = args;
-    let console = Arc::new(Console::start(cfg.clone()).unwrap_or_else(|e| {
+    let started = match offline {
+        Some(recording) => Console::start_offline(crate::engine::OfflineConfig {
+            // (Its own default name, unless one was given.)
+            name: (cfg.name != ConsoleConfig::default().name).then(|| cfg.name.clone()),
+            recording,
+            settings: None,
+            state_dir: cfg.state_dir.clone(),
+            card_out: cfg.card_out.clone(),
+            exports: cfg.exports.clone(),
+            plugin_host: cfg.plugin_host.clone(),
+            block: cfg.block,
+            token_check: cfg.token_check.clone(),
+            secure: cfg.secure.clone(),
+            mdns: cfg.mdns,
+            discovery_server: cfg.discovery_server.clone(),
+        }),
+        None => Console::start(cfg.clone()),
+    };
+    let console = Arc::new(started.unwrap_or_else(|e| {
         eprintln!("idn-mixer: {e}");
         std::process::exit(1)
     }));
@@ -574,7 +684,9 @@ pub fn main() {
             Arc::new(move |r: Request| api.lan_request(r))
         };
         web::lan::start_when(
-            &state_dir(cfg.network_audio.is_some()),
+            &cfg.state_dir
+                .clone()
+                .unwrap_or_else(|| state_dir(cfg.network_audio.is_some())),
             "IDN Mixer",
             lan_port,
             stop.clone(),

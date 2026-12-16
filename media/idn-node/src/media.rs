@@ -243,7 +243,13 @@ pub struct Media {
     /// Checks an administrator's site token for the library's folder and settings changes
     /// (§N.26), given to each index opened.
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
+    /// Answers a request for this machine's offline desk (§N.49); `None` from it: the
+    /// Node is ending.
+    desk: Mutex<Option<DeskRequests>>,
 }
+
+/// What answers a request for the machine's offline desk, given its payload.
+pub type DeskRequests = Arc<dyn Fn(&[u8]) -> Option<Reply> + Send + Sync>;
 
 impl Media {
     pub fn new(dir: PathBuf) -> Arc<Media> {
@@ -259,6 +265,7 @@ impl Media {
             link_stop: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
             admins: Mutex::new(None),
+            desk: Mutex::new(None),
         })
     }
 
@@ -305,6 +312,11 @@ impl Media {
             s.set_admin_check(check.clone());
         }
         *self.admins.lock_ok() = Some(check);
+    }
+
+    /// What answers the site's requests for this machine's offline desk (§N.49).
+    pub fn set_desk_requests(&self, answer: DeskRequests) {
+        *self.desk.lock_ok() = Some(answer);
     }
 
     /// The library on or off, the machine's name and the address links name (§N.26).
@@ -414,9 +426,15 @@ impl Media {
                 _ => return not_found(),
             }
         };
-        let ctype = match lib::kind_of(&path.to_string_lossy()) {
-            Some("picture") => "image/jpeg",
-            Some("sound") => "audio/mpeg",
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let ctype = match (ext.as_deref(), lib::kind_of(&path.to_string_lossy())) {
+            // (A recording's tracks and its own files.)
+            (Some("wav"), _) => "audio/wav",
+            (Some("json"), _) => "application/json",
+            (_, Some("picture")) => "image/jpeg",
+            (_, Some("sound")) => "audio/mpeg",
             _ => "video/mp4",
         };
         // (The same byte ranges as IDN Data's preview copies.)
@@ -637,8 +655,13 @@ impl FileSink for Counting {
 }
 
 impl Handler for Media {
-    /// The library's requests (§N.26): only with the library on.
+    /// The library's requests (§N.26), only with the library on; and the offline desk's.
     fn on_request(&self, from: &Peer, kind: &str, payload: Vec<u8>) -> Reply {
+        // The machine's offline desk (§N.49): with or without the library here.
+        if kind == crate::server::offline_desk::KIND {
+            let answer = self.desk.lock_ok().clone();
+            return answer.and_then(|a| a(&payload)).unwrap_or(Reply::Unknown);
+        }
         if !self.library() || !kind.starts_with("idn.library.") {
             return Reply::Unknown;
         }
@@ -690,6 +713,22 @@ impl Handler for Media {
                 }
                 None => Err("no such item".into()),
             },
+            // One file of a recording (a folder: no link of its own), by its path in it.
+            kinds::RECORDING_LINK => {
+                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+                let (id, file) = (
+                    v["id"].as_str().unwrap_or(""),
+                    v["file"].as_str().unwrap_or(""),
+                );
+                server.recording_file(id, file).and_then(|p| {
+                    server.note_used(id);
+                    let size = std::fs::metadata(&p).map_or(0, |m| m.len());
+                    self.link(file, p).map(|mut v| {
+                        v["size"] = json!(size);
+                        v.to_string().into_bytes()
+                    })
+                })
+            }
             kinds::DOWNLOAD => self
                 .request_download(from, &payload)
                 .map(|v| v.to_string().into_bytes()),

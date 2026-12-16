@@ -1,0 +1,763 @@
+//! Multitrack recordings in the library (idn-extensions.md §E.12.11.5): a desk writes each
+//! recording as a folder of its own under the library's [`FOLDER`], with a [`SESSION`]
+//! manifest (its rate, start and tracks), a mono WAV a track (`NN Name.wav`, and
+//! `NN Name part 2.wav`… past about six hours) and its markers ([`MARKERS`]).
+//!
+//! Such a folder is one item of kind [`KIND`]: its size the folder's total, its time its
+//! newest file's, so a change to any file reads its facts again ([`facts`]). The files in
+//! it are not items of their own and are never probed, thumbnailed or given preview
+//! copies. A recording is never synced between campuses; it is in the cloud backup with
+//! the rest of the library, except while it is being written ([`growing`]). Elsewhere in
+//! the library a `session.json` means nothing.
+//!
+//! While it records, the desk keeps [`LOCK`] in the folder ([`mark_growing`],
+//! [`clear_growing`]): the item is `growing`, and it can't be deleted, moved or left out
+//! of the backup's next pass. A lock left by a desk that stopped is let go of by itself:
+//! older than [`STALE`] in a folder where no file changed for as long.
+
+use idn_common::sync::LockOk as _;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+/// The library's top-level folder of recordings: each folder directly in it that holds a
+/// [`SESSION`] is a recording.
+pub const FOLDER: &str = "Recordings";
+/// A recording's manifest: `{"rate", "started", "start_site_ns", "desk"?, "tracks":
+/// [{"channel", "name", "input", "file"}]}`.
+pub const SESSION: &str = "session.json";
+/// A recording's markers, beside its manifest: `{"rate", "next_id", "markers": [...]}`.
+pub const MARKERS: &str = "markers.json";
+/// Kept in a recording's folder while the desk writes it.
+pub const LOCK: &str = "recording.lock";
+/// A recording's item kind.
+pub const KIND: &str = "recording";
+/// A [`LOCK`] this old, in a folder where no file changed for as long, was left by a desk
+/// that stopped: the recording isn't growing.
+pub const STALE: Duration = Duration::from_secs(60);
+/// What a change to a recording still being written is refused with.
+pub const GROWING: &str = "a recording still being made (stop the recording first)";
+
+/// The manifest read, at most (bytes).
+const SESSION_MAX: u64 = 1 << 20;
+/// The markers read, at most (bytes): the desk's most markers, each with the most data.
+const MARKERS_MAX: u64 = 16 << 20;
+/// Tracks read from a manifest, at most.
+const TRACKS_MAX: usize = 1024;
+/// Parts of one track looked for, at most.
+const PARTS_MAX: u32 = 1000;
+/// Folders inside a recording looked into, at most this deep.
+const DEPTH_MAX: usize = 8;
+/// Recordings whose facts are kept in memory, at most.
+const KNOWN_MAX: usize = 4096;
+
+/// Whether library path `path` has a recording's place: a folder directly in [`FOLDER`].
+pub fn item_path(path: &str) -> bool {
+    path.strip_prefix(FOLDER)
+        .and_then(|r| r.strip_prefix('/'))
+        .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// Whether the folder `dir` is a recording (it holds a [`SESSION`]).
+pub fn is_recording(dir: &Path) -> bool {
+    dir.join(SESSION).is_file()
+}
+
+/// The recording in `dir` is being written from now ([`LOCK`] made). The desk calls this
+/// as it starts, before the first track is written.
+pub fn mark_growing(dir: &Path) -> io::Result<()> {
+    std::fs::write(
+        dir.join(LOCK),
+        json!({"since": idn_common::epoch::secs()}).to_string(),
+    )
+}
+
+/// The recording in `dir` is written whole ([`LOCK`] removed; none there is fine). The
+/// desk calls this once its files are finished.
+pub fn clear_growing(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(LOCK)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the recording in `dir` is still being written: its [`LOCK`] is there and
+/// either newer than [`STALE`] or in a folder where a file changed within it.
+pub fn growing(dir: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(dir.join(LOCK)) else {
+        return false;
+    };
+    let now = SystemTime::now();
+    // (A time ahead of this clock counts as now.)
+    let fresh = |t: io::Result<SystemTime>| {
+        t.is_ok_and(|t| now.duration_since(t).map_or(true, |age| age < STALE))
+    };
+    if fresh(m.modified()) {
+        return true;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.metadata()
+                .is_ok_and(|m| m.is_file() && fresh(m.modified()))
+        })
+}
+
+/// The recording in `dir` in full: `{"rate", "tracks": [{"channel", "name", "input",
+/// "file", "files", "bytes"}], "seconds", "bytes", "format", "markers", "marker_count",
+/// "start", "start_site_ns", "growing", "desk"}`. The catalog's item has all of it but
+/// `markers` ([`listing`]).
+///
+/// `files` are a track's file and its later parts, `bytes` theirs; `seconds` the longest
+/// track's, from the WAV headers (no sound read); `bytes` at the top the whole folder's;
+/// `format` its tracks' (`float32`, `pcm24`, `pcm16` or `pcm32`; `null` when none could
+/// be read); `markers` the list `markers.json` holds, as it is, `marker_count` how many;
+/// `start` the desk's local
+/// time it started, `start_site_ns` its first sample's site time (`null`: none); `desk`
+/// the desk's name when the manifest gives one.
+pub fn facts(dir: &Path) -> Value {
+    let mut v = facts_kept(dir);
+    v["growing"] = json!(growing(dir));
+    v
+}
+
+/// [`facts`] but `growing` (which changes with time alone).
+fn facts_kept(dir: &Path) -> Value {
+    let read = |name: &str, max: u64| -> Value {
+        idn_common::fsutil::read_capped(&dir.join(name), max)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null)
+    };
+    let session = read(SESSION, SESSION_MAX);
+    let markers = match read(MARKERS, MARKERS_MAX)
+        .get_mut("markers")
+        .map(Value::take)
+    {
+        Some(Value::Array(m)) => Value::Array(m),
+        _ => json!([]),
+    };
+    let mut rate = session["rate"]
+        .as_u64()
+        .and_then(|r| u32::try_from(r).ok())
+        .unwrap_or(0);
+    let mut format: Option<&'static str> = None;
+    let mut longest = 0u64;
+    let mut tracks = Vec::new();
+    for t in session["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(TRACKS_MAX)
+    {
+        let file = t["file"].as_str().filter(|f| plain(f));
+        let (mut files, mut bytes, mut frames) = (Vec::new(), 0u64, 0u64);
+        for p in file.map(|f| parts(dir, f)).unwrap_or_default() {
+            let path = dir.join(&p);
+            bytes += std::fs::metadata(&path).map_or(0, |m| m.len());
+            if let Some(h) = wav_head(&path) {
+                format = format.or(Some(h.format));
+                frames += h.data / h.frame.max(1);
+                if rate == 0 {
+                    rate = h.rate;
+                }
+            }
+            files.push(p);
+        }
+        longest = longest.max(frames);
+        tracks.push(
+            json!({"channel": t["channel"], "name": t["name"], "input": t["input"],
+            "file": file, "files": files, "bytes": bytes}),
+        );
+    }
+    let seconds = if rate == 0 {
+        0.0
+    } else {
+        longest as f64 / f64::from(rate)
+    };
+    let marker_count = markers.as_array().map_or(0, Vec::len);
+    json!({
+        "rate": rate, "tracks": tracks, "seconds": seconds,
+        "bytes": stat(dir).map_or(0, |(b, _)| b), "format": format, "markers": markers,
+        "marker_count": marker_count,
+        "start": session["started"], "start_site_ns": session["start_site_ns"],
+        "desk": session["desk"].as_str(),
+    })
+}
+
+/// Facts read, by recording folder, with the folder's size and time they were read for.
+static KNOWN: Mutex<BTreeMap<PathBuf, (u64, u64, Value)>> = Mutex::new(BTreeMap::new());
+
+/// The recording in `dir` as the catalog lists it (an item's `recording`): [`facts`]
+/// without the `markers` list (a long one in every listing would weigh on each catalog
+/// answer; `marker_count` says how many). Its folder's size and time now `size` and
+/// `mtime`: read again only once those changed.
+pub(crate) fn listing(dir: &Path, size: u64, mtime: u64) -> Value {
+    let kept = KNOWN
+        .lock_ok()
+        .get(dir)
+        .filter(|(s, m, _)| (*s, *m) == (size, mtime))
+        .map(|(_, _, v)| v.clone());
+    let mut v = kept.unwrap_or_else(|| {
+        let mut v = facts_kept(dir);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("markers");
+        }
+        let mut k = KNOWN.lock_ok();
+        if k.len() >= KNOWN_MAX {
+            k.clear();
+        }
+        k.insert(dir.to_owned(), (size, mtime, v.clone()));
+        v
+    });
+    v["growing"] = json!(growing(dir));
+    v
+}
+
+/// The files of the recording in `dir`, by their path in it (`/` between folders) with
+/// their bytes, in order: every file but its [`LOCK`] and those the library never shows
+/// (hidden, temp files).
+pub fn files(dir: &Path) -> Vec<(String, u64)> {
+    fn list(at: &Path, prefix: &str, depth: usize, out: &mut Vec<(String, u64)>) {
+        for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !crate::filekinds::shown_name(&name) || (prefix.is_empty() && name == LOCK) {
+                continue;
+            }
+            // (Links not followed: what is listed is what can be fetched.)
+            let Ok(t) = e.file_type() else { continue };
+            let rel = format!("{prefix}{name}");
+            if t.is_dir() && depth < DEPTH_MAX {
+                list(&e.path(), &format!("{rel}/"), depth + 1, out);
+            } else if t.is_file()
+                && let Ok(m) = e.metadata()
+            {
+                out.push((rel, m.len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    list(dir, "", 0, &mut out);
+    out.sort();
+    out
+}
+
+/// The file at path `rel` inside the recording in `dir` ([`files`]' names), as it is on
+/// the disk: `None` for a path that isn't a plain one inside (`..`, absolute, hidden), for
+/// one that leads out of the folder through a link, for its [`LOCK`], and for no file.
+pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
+    if !crate::safe_name(rel) || rel == LOCK {
+        return None;
+    }
+    let real = dir.join(rel).canonicalize().ok()?;
+    let base = dir.canonicalize().ok()?;
+    (real.starts_with(&base) && real.is_file()).then_some(real)
+}
+
+/// The backup's rules (rclone's filter rules, from the library's folder `library`) for
+/// the recordings being written now: each such folder in [`FOLDER`] left out of this
+/// copy, to be copied whole by a later one. Asked before each copy of the library.
+pub fn growing_excludes(library: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(library.join(FOLDER))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && growing(&e.path()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            format!("/{FOLDER}/{}/**", glob_escaped(&name))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A name as a filter rule matches it alone: rclone's special characters escaped.
+fn glob_escaped(name: &str) -> String {
+    let mut s = String::with_capacity(name.len());
+    for c in name.chars() {
+        if "\\*?[]{}".contains(c) {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s
+}
+
+/// The folder `dir`'s bytes and newest file's time (Unix seconds), its folders' too;
+/// links not followed. An error only when the folder itself can't be listed.
+pub(crate) fn stat(dir: &Path) -> io::Result<(u64, u64)> {
+    let (mut bytes, mut newest) = (0u64, 0u64);
+    let mut todo = vec![(dir.to_owned(), 0usize)];
+    let mut top = true;
+    while let Some((at, depth)) = todo.pop() {
+        let rd = match std::fs::read_dir(&at) {
+            Ok(rd) => rd,
+            Err(e) if top => return Err(e),
+            Err(_) => continue,
+        };
+        top = false;
+        // (A file gone between the listing and its look, a temp file renamed: passed over.)
+        for e in rd.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() && depth < DEPTH_MAX {
+                todo.push((e.path(), depth + 1));
+            } else if t.is_file()
+                && let Ok(m) = e.metadata()
+            {
+                bytes += m.len();
+                newest = newest.max(crate::index::mtime_of(&m));
+            }
+        }
+    }
+    Ok((bytes, newest))
+}
+
+/// Whether `f` is a plain file name: no folder, nothing that leads out.
+fn plain(f: &str) -> bool {
+    !f.is_empty() && f != "." && f != ".." && !f.contains(['/', '\\', '\0'])
+}
+
+/// A track's file `file` and the later parts the desk wrote after it (`STEM part 2.wav`,
+/// `part 3`…), those there.
+fn parts(dir: &Path, file: &str) -> Vec<String> {
+    let mut out = vec![file.to_owned()];
+    let stem = file
+        .len()
+        .checked_sub(4)
+        .filter(|&n| file.is_char_boundary(n) && file[n..].eq_ignore_ascii_case(".wav"))
+        .map_or(file, |n| &file[..n]);
+    for n in 2..=PARTS_MAX {
+        let next = format!("{stem} part {n}.wav");
+        if !dir.join(&next).is_file() {
+            break;
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// What a WAV's header says.
+struct WavHead {
+    /// `float32`, `pcm24`, `pcm16` or `pcm32`.
+    format: &'static str,
+    rate: u32,
+    /// Bytes a frame.
+    frame: u64,
+    /// Bytes of sound: as its header says, or to the file's end when the header doesn't
+    /// say (still being written, or cut short).
+    data: u64,
+}
+
+/// The header of the WAV at `path` (its chunks up to the sound, no sound read); `None`
+/// when it isn't a WAV of one of those formats.
+fn wav_head(path: &Path) -> Option<WavHead> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len();
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    let (mut fmt, mut at) = (None, 12u64);
+    // (A WAV of ours has three chunks before its sound; another program's a few more.)
+    for _ in 0..64 {
+        let mut ch = [0u8; 8];
+        f.read_exact(&mut ch).ok()?;
+        let len = u64::from(u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]));
+        at += 8;
+        match &ch[..4] {
+            b"fmt " => {
+                if !(16..=1024).contains(&len) {
+                    return None;
+                }
+                let mut b = vec![0u8; len as usize];
+                f.read_exact(&mut b).ok()?;
+                let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+                let mut tag = u16_at(0);
+                // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes.
+                if tag == 0xFFFE && b.len() >= 26 {
+                    tag = u16_at(24);
+                }
+                let rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                fmt = Some((tag, u16_at(2), rate, u16_at(14)));
+            }
+            b"data" => {
+                let (tag, channels, rate, bits) = fmt?;
+                let format = match (tag, bits) {
+                    (3, 32) => "float32",
+                    (1, 24) => "pcm24",
+                    (1, 16) => "pcm16",
+                    (1, 32) => "pcm32",
+                    _ => return None,
+                };
+                let left = size.saturating_sub(at);
+                let data = if len == 0 || len == 0xFFFF_FFFF || len > left {
+                    left
+                } else {
+                    len
+                };
+                return Some(WavHead {
+                    format,
+                    rate,
+                    frame: u64::from(channels.max(1)) * u64::from(bits) / 8,
+                    data,
+                });
+            }
+            _ => {}
+        }
+        at += len + len % 2;
+        f.seek(SeekFrom::Start(at)).ok()?;
+    }
+    None
+}
+
+/// A small recording for tests: `Recordings/NAME/` in the library at `lib`, two 48 kHz
+/// float tracks (`01 Vox.wav` of `frames` frames, `02 Keys.wav` of half that, in two
+/// parts) and two markers. Its folder.
+#[cfg(test)]
+pub(crate) fn fake(lib: &Path, name: &str, frames: u64) -> PathBuf {
+    use idn_common::pcm::Pcm;
+    let dir = lib.join(FOLDER).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = |file: &str, frames: u64| {
+        let data = frames * 4;
+        let mut b = idn_common::wav::header(Pcm::F32, 1, 48_000, data);
+        b.resize(b.len() + data as usize, 0);
+        std::fs::write(dir.join(file), b).unwrap();
+    };
+    wav("01 Vox.wav", frames);
+    wav("02 Keys.wav", frames / 4);
+    wav("02 Keys part 2.wav", frames / 4);
+    let session = json!({
+        "rate": 48_000, "started": "2026-12-13 10:30:00", "start_site_ns": 1_234_567_890,
+        "desk": "Main desk",
+        "tracks": [
+            {"channel": 1, "name": "Vox", "input": 1, "file": "01 Vox.wav"},
+            {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
+        ],
+    });
+    std::fs::write(dir.join(SESSION), session.to_string()).unwrap();
+    let markers = json!({"rate": 48_000, "next_id": 3, "markers": [
+        {"id": 1, "at_samples": 0, "at_s": 0.0, "name": "Start"},
+        {"id": 2, "at_samples": 4800, "at_s": 0.1, "name": "Song", "kind": "song"},
+    ]});
+    std::fs::write(dir.join(MARKERS), markers.to_string()).unwrap();
+    dir
+}
+
+/// Every file in `dir` (its folders' too) made `ago` older.
+#[cfg(test)]
+pub(crate) fn age(dir: &Path, ago: Duration) {
+    let t = SystemTime::now() - ago;
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.file_type().unwrap().is_dir() {
+            age(&e.path(), ago);
+        } else {
+            let f = std::fs::File::options().write(true).open(e.path()).unwrap();
+            f.set_modified(t).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recordings_facts_from_its_files() {
+        let lib = idn_common::testing::TempDir::new("lib-rec-facts");
+        let dir = fake(&lib, "Sunday", 9600);
+        let v = facts(&dir);
+        assert_eq!(v["rate"], 48_000);
+        assert_eq!(v["format"], "float32");
+        // The longest track's length; the parts of a track counted together.
+        assert_eq!(v["seconds"], 0.2);
+        assert_eq!(v["tracks"][0]["files"], json!(["01 Vox.wav"]));
+        assert_eq!(
+            v["tracks"][1]["files"],
+            json!(["02 Keys.wav", "02 Keys part 2.wav"])
+        );
+        assert_eq!(v["tracks"][1]["name"], "Keys");
+        let wavs: u64 = ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"]
+            .iter()
+            .map(|f| std::fs::metadata(dir.join(f)).unwrap().len())
+            .sum();
+        assert_eq!(
+            v["tracks"][0]["bytes"].as_u64().unwrap() + v["tracks"][1]["bytes"].as_u64().unwrap(),
+            wavs
+        );
+        assert_eq!(v["bytes"], stat(&dir).unwrap().0);
+        assert_eq!(v["markers"].as_array().unwrap().len(), 2);
+        assert_eq!(v["markers"][1]["kind"], "song");
+        assert_eq!(v["marker_count"], 2);
+        // The catalog's copy: the count without the list.
+        let (size, mtime) = stat(&dir).unwrap();
+        let l = listing(&dir, size, mtime);
+        assert_eq!(l["marker_count"], 2);
+        assert!(l.get("markers").is_none());
+        assert_eq!(l["seconds"], v["seconds"]);
+        assert_eq!(
+            (&v["start"], &v["start_site_ns"], &v["desk"]),
+            (
+                &json!("2026-12-13 10:30:00"),
+                &json!(1_234_567_890),
+                &json!("Main desk")
+            )
+        );
+        assert_eq!(v["growing"], false);
+        // A header that doesn't say its length yet (being written): to the file's end.
+        let mut b = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+        let at = b.len() - 9600 * 4 - 4;
+        b[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 4800 * 4]);
+        std::fs::write(dir.join("01 Vox.wav"), b).unwrap();
+        assert_eq!(facts(&dir)["seconds"], 0.3);
+        // 24-bit tracks.
+        let mut b = idn_common::wav::header(idn_common::pcm::Pcm::I24, 1, 48_000, 6);
+        b.extend_from_slice(&[0u8; 6]);
+        let d2 = fake(&lib, "Pcm", 10);
+        for f in ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"] {
+            std::fs::write(d2.join(f), &b).unwrap();
+        }
+        assert_eq!(facts(&d2)["format"], "pcm24");
+    }
+
+    #[test]
+    fn growing_while_locked_and_not_once_the_lock_is_stale() {
+        let lib = idn_common::testing::TempDir::new("lib-rec-growing");
+        let dir = fake(&lib, "Live", 480);
+        assert!(!growing(&dir));
+        mark_growing(&dir).unwrap();
+        assert!(growing(&dir));
+        assert_eq!(
+            growing_excludes(&lib),
+            vec!["/Recordings/Live/**".to_owned()]
+        );
+        // An old lock while the tracks are still written: growing.
+        age(&dir, Duration::from_secs(120));
+        std::fs::write(dir.join("01 Vox.wav"), b"more").unwrap();
+        assert!(growing(&dir));
+        // An old lock and nothing written for a minute: left by a desk that stopped.
+        age(&dir, Duration::from_secs(120));
+        assert!(!growing(&dir));
+        assert!(growing_excludes(&lib).is_empty());
+        mark_growing(&dir).unwrap();
+        clear_growing(&dir).unwrap();
+        clear_growing(&dir).unwrap();
+        assert!(!growing(&dir));
+        // A name with the filter's special characters matches only itself.
+        let odd = fake(&lib, "Take [1] {a}", 48);
+        mark_growing(&odd).unwrap();
+        assert_eq!(
+            growing_excludes(&lib),
+            vec![r"/Recordings/Take \[1\] \{a\}/**".to_owned()]
+        );
+    }
+
+    #[test]
+    fn files_inside_only() {
+        let lib = idn_common::testing::TempDir::new("lib-rec-files");
+        let dir = fake(&lib, "Sunday", 48);
+        mark_growing(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("peaks")).unwrap();
+        std::fs::write(dir.join("peaks/01.dat"), b"pk").unwrap();
+        std::fs::write(dir.join(".hidden"), b"x").unwrap();
+        std::fs::write(lib.join("secret.txt"), b"secret").unwrap();
+        let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
+        assert_eq!(
+            names,
+            [
+                "01 Vox.wav",
+                "02 Keys part 2.wav",
+                "02 Keys.wav",
+                "markers.json",
+                "peaks/01.dat",
+                "session.json"
+            ]
+        );
+        assert!(file_in(&dir, "01 Vox.wav").is_some());
+        assert!(file_in(&dir, "peaks/01.dat").is_some());
+        for bad in [
+            "../../secret.txt",
+            "peaks/../../../secret.txt",
+            "/etc/passwd",
+            "",
+            ".hidden",
+            LOCK,
+            "peaks",
+            "nothing.wav",
+        ] {
+            assert!(file_in(&dir, bad).is_none(), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(lib.join("secret.txt"), dir.join("out.wav")).unwrap();
+            std::os::unix::fs::symlink(dir.join("01 Vox.wav"), dir.join("in.wav")).unwrap();
+            assert!(file_in(&dir, "out.wav").is_none());
+            assert!(file_in(&dir, "in.wav").is_some());
+            assert!(!files(&dir).iter().any(|(f, _)| f == "out.wav"));
+        }
+    }
+
+    /// A recording in the library: one item of its own kind, the files in it none; its
+    /// facts read again when it changes; refused changes while it is being made; into the
+    /// trash and back as a whole folder; its files read by path, never one outside it.
+    #[test]
+    fn one_item_a_recording() {
+        let base = idn_common::testing::TempDir::new("lib-rec-item");
+        let lib = base.join("library");
+        let dir = fake(&lib, "Sunday 12.13", 9600);
+        // A `session.json` elsewhere is a file; a folder in Recordings without one is a
+        // folder.
+        std::fs::create_dir_all(lib.join("Other")).unwrap();
+        std::fs::write(lib.join("Other/session.json"), b"{}").unwrap();
+        std::fs::create_dir_all(lib.join("Recordings/Loose")).unwrap();
+        std::fs::write(lib.join("Recordings/Loose/01 Bass.wav"), b"RIFF").unwrap();
+        std::fs::write(base.join("secret.txt"), b"secret").unwrap();
+        let s = crate::server::LibraryServer::open(&lib, "SERVER").unwrap();
+        let c = s.catalog();
+        let mut paths: Vec<&str> = c.items.iter().map(|i| i.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "Other/session.json",
+                "Recordings/Loose/01 Bass.wav",
+                "Recordings/Sunday 12.13"
+            ]
+        );
+        assert!(c.folders.contains(&"Recordings/Loose".to_owned()));
+        assert!(!c.folders.iter().any(|f| f.starts_with("Recordings/Sunday")));
+        let it = c.items.iter().find(|i| i.kind == KIND).unwrap().clone();
+        assert_eq!(
+            (it.path.as_str(), it.folder.as_str(), it.title.as_str()),
+            ("Recordings/Sunday 12.13", "Recordings", "Sunday 12.13")
+        );
+        assert_eq!((it.size, it.duration), (stat(&dir).unwrap().0, Some(0.2)));
+        assert!(it.sha256.is_none());
+        let r = it.recording.clone().unwrap();
+        assert_eq!(
+            (r["rate"].as_u64(), r["bytes"].as_u64()),
+            (Some(48_000), Some(it.size))
+        );
+        assert_eq!(r["tracks"].as_array().unwrap().len(), 2);
+        assert_eq!(r["growing"], false);
+        assert_eq!(crate::Catalog::from_json(&c.to_json()).unwrap(), c);
+        let text: Value = serde_json::from_slice(&c.to_json_text()).unwrap();
+        assert_eq!(text, c.to_json());
+        let id = it.id.clone();
+        // Never hashed (a folder), never probed.
+        assert!(!s.index.lock_ok().unhashed().iter().any(|(i, _)| *i == id));
+
+        // A file more in it: the same item, its facts read again.
+        std::fs::write(dir.join("03 Click.wav"), b"click").unwrap();
+        let c = s.catalog();
+        let it = c.item(&id).unwrap();
+        assert_eq!(it.size, stat(&dir).unwrap().0);
+        assert_eq!(
+            it.recording.as_ref().unwrap()["bytes"].as_u64(),
+            Some(it.size)
+        );
+
+        // While it is being made: not deleted or moved.
+        mark_growing(&dir).unwrap();
+        s.rescan();
+        assert_eq!(s.item(&id).unwrap().recording.unwrap()["growing"], true);
+        assert_eq!(s.delete(&id, "test", None).unwrap_err(), GROWING);
+        assert_eq!(s.delete(&id, "test", Some(&id)).unwrap_err(), GROWING);
+        assert_eq!(s.move_item(&id, "Recordings", None).unwrap_err(), GROWING);
+        clear_growing(&dir).unwrap();
+        // It stays in Recordings; nothing goes into its folder.
+        assert!(
+            s.move_item(&id, "Archive", None)
+                .unwrap_err()
+                .contains("stays in Recordings/")
+        );
+        assert_eq!(
+            s.move_item(&id, "Recordings", None).unwrap().path,
+            "Recordings/Sunday 12.13"
+        );
+        let other = s.id_of("Other/session.json").unwrap();
+        for into in ["Recordings/Sunday 12.13", "Recordings/Sunday 12.13/sub"] {
+            assert!(
+                s.move_item(&other, into, None)
+                    .unwrap_err()
+                    .contains("inside a recording"),
+                "{into}"
+            );
+        }
+
+        // Its files by their path in it; nothing outside it, nor its lock.
+        let v = s.recording(&id).unwrap();
+        assert_eq!(v["path"], "Recordings/Sunday 12.13");
+        assert_eq!(v["recording"]["tracks"][0]["name"], "Vox");
+        let names: Vec<&str> = v["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["file"].as_str())
+            .collect();
+        assert!(names.contains(&"01 Vox.wav") && names.contains(&"03 Click.wav"));
+        assert!(s.recording(&other).is_err());
+        let vox = dir.join("01 Vox.wav").canonicalize().unwrap();
+        assert_eq!(s.recording_file(&id, "01 Vox.wav").unwrap(), vox);
+        assert_eq!(s.file(&format!("lib:{id}/01 Vox.wav")), Some(vox));
+        mark_growing(&dir).unwrap();
+        for bad in [
+            "../../secret.txt",
+            "../Loose/01 Bass.wav",
+            "/etc/passwd",
+            "..",
+            LOCK,
+        ] {
+            assert!(s.recording_file(&id, bad).is_err(), "{bad}");
+            assert!(s.file(&format!("lib:{id}/{bad}")).is_none(), "{bad}");
+        }
+        clear_growing(&dir).unwrap();
+        // The recording itself is no one file.
+        assert!(s.file(&format!("lib:{id}")).is_none());
+
+        // Into the trash as a whole folder, and back with its id.
+        s.delete(&id, "test", None).unwrap();
+        assert!(!dir.exists() && s.item(&id).is_none());
+        assert!(
+            !s.catalog()
+                .items
+                .iter()
+                .any(|i| i.path.starts_with("Recordings/Sunday"))
+        );
+        let back = s.restore(&id).unwrap();
+        assert_eq!(
+            (back.path.as_str(), back.kind.as_str()),
+            ("Recordings/Sunday 12.13", KIND)
+        );
+        assert!(dir.join(SESSION).is_file() && dir.join("01 Vox.wav").is_file());
+        let c = s.catalog();
+        assert_eq!(c.items.iter().filter(|i| i.kind == KIND).count(), 1);
+        assert_eq!(
+            c.item(&id).unwrap().recording.as_ref().unwrap()["seconds"],
+            0.2
+        );
+        drop(s);
+    }
+
+    #[test]
+    fn a_recordings_place() {
+        assert!(item_path("Recordings/Sunday"));
+        for not in [
+            "Recordings",
+            "Recordings/",
+            "Recordings/Sunday/01 Vox.wav",
+            "Sunday/Recordings/x",
+            "RecordingsX/y",
+        ] {
+            assert!(!item_path(not), "{not}");
+        }
+    }
+}

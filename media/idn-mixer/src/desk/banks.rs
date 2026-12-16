@@ -91,6 +91,7 @@ impl Desk {
             };
         }
         let s = self.settings.clone();
+        let hz = self.hz;
         let talk = s.talkback.channel.checked_sub(1);
         for bank in (0..n).step_by(BANK) {
             let chans = bank..(bank + BANK).min(n);
@@ -123,14 +124,14 @@ impl Desk {
                     // rest, would let the first moment through): afresh, faded in.
                     // (In place: its lists and delay lines kept, nothing made or freed here.)
                     let st = &mut self.strips[i];
-                    st.start_afresh(&s.channels[s.lead_of(i)]);
-                    st.fade_in = channel_fade();
+                    st.start_afresh(&s.channels[s.lead_of(i)], hz);
+                    st.fade_in = channel_fade(hz);
                     // Its suppressor kept, not made again on the clock thread (
                     // two sinc converters and the suppressor's state a channel, in
                     // one block); what it still holds is waited out, silent.
                     if st.nr_on && st.denoise.is_some() {
                         st.nr_gain = 0.0;
-                        st.nr_wait = denoise_wait();
+                        st.nr_wait = denoise_wait(hz);
                     }
                 }
                 if !rests {

@@ -647,7 +647,7 @@ pub(super) fn look(sh: &Shared) -> Look {
     l.late_blocks = sh.late.load(Ordering::Relaxed);
     l.slow_blocks = sh.slow_blocks.load(Ordering::Relaxed);
     l.block_ms = sh.block_us.load(Ordering::Relaxed) as f64 / 1000.0;
-    l.period_ms = sh.desk.lock_ok().block() as f64 * 1000.0 / f64::from(rate_hz());
+    l.period_ms = sh.desk.lock_ok().block() as f64 * 1000.0 / f64::from(sh.rate);
     l
 }
 

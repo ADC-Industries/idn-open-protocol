@@ -1,9 +1,14 @@
-//! OBS Studio plugin on the IDN Open Protocol: IDN sources (the network into OBS) and
-//! IDN outputs (OBS's program out to the network). Built against the installed OBS's
-//! public plugin API (see `build.rs`); design and status in `README.md`.
+//! An example OBS Studio plugin on the IDN Open Protocol: IDN sources (the network into
+//! OBS) and IDN outputs (OBS's program out to the network). Built against the installed
+//! OBS's public plugin API (see `build.rs`); design and status in `README.md`.
 //!
-//! The plugin as distributed is GPL (it links libobs); the library it uses stays
-//! MIT OR Apache-2.0.
+//! Only OBS's side is here: libobs's calls, the registration of the sources, the output
+//! and the settings page, their properties, and OBS's structs turned into the kit's
+//! types and back. Everything else is `idn-plugin-kit`. An application ships this
+//! plugin under its own name: [`names`] holds what it renames.
+//!
+//! The plugin as distributed is GPL (it links libobs); the kit and the library it uses
+//! stay MIT OR Apache-2.0.
 
 #![allow(
     non_upper_case_globals,
@@ -12,23 +17,61 @@
     dead_code
 )]
 
-use idn_common::sync::LockOk as _;
+use idn_plugin_kit as kit;
 
 /// libobs's C API, generated at build time from the installed headers.
 pub mod ffi {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+mod convert;
 mod gpu_view;
 mod net_settings;
 mod output;
 mod panel;
 mod routed;
-mod shq_choice;
 mod source;
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
+
+/// What an application changes when it ships this plugin under its own name: what OBS
+/// lists it as, the ids its sources and output are saved under in scene collections (two
+/// plugins with the same ids can't both load), and what OBS shows for them. The library
+/// file's name is the crate's (`[lib]` in `Cargo.toml`, and the Windows loader's
+/// `BUILDS`).
+pub mod names {
+    use std::ffi::CStr;
+
+    /// OBS's list of modules.
+    pub const MODULE_NAME: &CStr = c"IDN Open Protocol";
+    pub const MODULE_DESCRIPTION: &CStr =
+        c"IDN sources and outputs (NDI-Compatible network video) on the IDN Open Protocol";
+    /// The source: its id and its name in OBS's list of sources.
+    pub const SOURCE_ID: &CStr = c"idn_source";
+    pub const SOURCE_NAME: &CStr = c"IDN Source";
+    /// The source drawn from GPU textures (§E.27).
+    pub const SOURCE_GPU_ID: &CStr = c"idn_source_gpu";
+    pub const SOURCE_GPU_NAME: &CStr = c"IDN Source (GPU)";
+    /// The routed receiver.
+    pub const ROUTED_ID: &CStr = c"idn_routed_audio";
+    pub const ROUTED_NAME: &CStr = c"IDN Routed Audio";
+    /// The output, and the names the settings page gives its program and preview outputs.
+    pub const OUTPUT_ID: &CStr = c"idn_output";
+    pub const OUTPUT_NAME: &CStr = c"IDN Output";
+    pub const PREVIEW_OUTPUT_NAME: &CStr = c"IDN Preview";
+    /// The settings page's entry in OBS's Tools menu.
+    pub const MENU_ITEM: &CStr = c"IDN Output…";
+    /// The settings page's file in the plugin's OBS configuration.
+    pub const CONFIG_FILE: &CStr = c"idn-output.json";
+    /// The plugin's lines in OBS's log: a prefix, then the line (one `%s`, nothing else
+    /// with a `%`).
+    pub const LOG_FORMAT: &CStr = c"[idn-obs] %s";
+    /// The host's short name in names and log lines ("OBS Camera 1"), and the program's
+    /// name the IDN Node is told.
+    pub const HOST_NAME: &str = "OBS";
+    pub const APP_NAME: &str = "OBS Studio";
+}
 
 /// What `OBS_DECLARE_MODULE()` expands to, written out: OBS hands the module its
 /// pointer and asks the API version it was built for.
@@ -57,22 +100,28 @@ pub extern "C" fn obs_module_ver() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_name() -> *const c_char {
-    c"IDN Open Protocol".as_ptr()
+    names::MODULE_NAME.as_ptr()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_description() -> *const c_char {
-    c"IDN sources and outputs (NDI-Compatible network video) on the IDN Open Protocol".as_ptr()
+    names::MODULE_DESCRIPTION.as_ptr()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_load() -> bool {
     idn_open_protocol::log::set_logger(library_log);
+    kit::init(kit::Host {
+        name: names::HOST_NAME,
+        app: names::APP_NAME,
+        log: kit_log,
+        clock_ns: obs_clock_ns,
+    });
     // Another copy of this plugin loaded first (an old one left in a system folder): its
     // sources are the ones OBS uses, and two copies' threads crashed OBS at exit. This one
     // stays off and says where it is.
     // SAFETY: a NUL-ended id; a plain libobs call during module load.
-    if !unsafe { ffi::obs_source_get_display_name(c"idn_source".as_ptr()) }.is_null() {
+    if !unsafe { ffi::obs_source_get_display_name(names::SOURCE_ID.as_ptr()) }.is_null() {
         log(
             ffi::LOG_WARNING,
             &format!(
@@ -198,6 +247,21 @@ fn library_log(msg: &str) {
     log(ffi::LOG_INFO, &format!("idn: {msg}"));
 }
 
+/// The kit's log lines, into OBS's log.
+fn kit_log(level: kit::Level, msg: &str) {
+    let level = match level {
+        kit::Level::Info => ffi::LOG_INFO,
+        kit::Level::Warning => ffi::LOG_WARNING,
+    };
+    log(level, msg);
+}
+
+/// OBS's clock (`os_gettime_ns`, monotonic): what its frames and sound are stamped with.
+fn obs_clock_ns() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { ffi::os_gettime_ns() }
+}
+
 /// One line into OBS's log (`blog`), with the text passed as an argument so that '%'
 /// in it is harmless.
 pub(crate) fn log(level: u32, msg: &str) {
@@ -208,7 +272,7 @@ pub(crate) fn log(level: u32, msg: &str) {
         return;
     };
     // SAFETY: one "%s" in the format and one NUL-ended string for it.
-    unsafe { ffi::blog(level as c_int, c"[idn-obs] %s".as_ptr(), c.as_ptr()) };
+    unsafe { ffi::blog(level as c_int, names::LOG_FORMAT.as_ptr(), c.as_ptr()) };
 }
 
 /// A string setting, owned.
@@ -222,158 +286,56 @@ pub(crate) unsafe fn setting_str(settings: *mut ffi::obs_data_t, name: &CStr) ->
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
-/// A non-empty string setting, or `None`.
-pub(crate) unsafe fn setting_opt(settings: *mut ffi::obs_data_t, name: &CStr) -> Option<String> {
-    // SAFETY: the caller's settings, as `setting_str` asks.
-    let s = unsafe { setting_str(settings, name) };
-    (!s.trim().is_empty()).then(|| s.trim().to_owned())
+/// OBS's settings of one source or output, read by the kit.
+pub(crate) struct ObsSettings(*mut ffi::obs_data_t);
+
+impl ObsSettings {
+    /// # Safety
+    /// `settings` is OBS's, live for as long as this value.
+    pub(crate) unsafe fn new(settings: *mut ffi::obs_data_t) -> Self {
+        ObsSettings(settings)
+    }
 }
 
-/// This machine's name, for IDN names ("HOST (name)").
-/// The encryption settings shared by the source and the output: a passphrase
-/// (`secure/1`) and/or site trust through a Discovery Server and a trust directory
-/// (`secure/2`). `None` when neither is set.
-/// The machine's IDN Node, connected once per OBS process (spec/extensions/idn-node.md
-/// §N.5); asked again on each use until one answers.
-pub(crate) fn node() -> Option<std::sync::Arc<idn_open_protocol::node::Node>> {
-    static NODE: std::sync::Mutex<Option<std::sync::Arc<idn_open_protocol::node::Node>>> =
-        std::sync::Mutex::new(None);
-    let mut h = NODE.lock_ok();
-    if h.is_none() {
-        match idn_open_protocol::node::Node::connect("OBS Studio") {
-            Ok(x) => {
-                log(
-                    ffi::LOG_INFO,
-                    &format!(
-                        "IDN Node: using {}'s site identity ({:?})",
-                        x.device_name(),
-                        x.enrollment().state()
-                    ),
-                );
-                *h = Some(std::sync::Arc::new(x));
+impl kit::SettingsRead for ObsSettings {
+    fn string(&self, key: &CStr) -> String {
+        // SAFETY: live settings (`new`'s contract).
+        unsafe { setting_str(self.0, key) }
+    }
+
+    fn bool(&self, key: &CStr) -> bool {
+        // SAFETY: live settings (`new`'s contract); a NUL-ended key.
+        unsafe { ffi::obs_data_get_bool(self.0, key.as_ptr()) }
+    }
+
+    fn int(&self, key: &CStr) -> i64 {
+        // SAFETY: live settings (`new`'s contract); a NUL-ended key.
+        unsafe { ffi::obs_data_get_int(self.0, key.as_ptr()) }
+    }
+}
+
+/// Records the kit's `defaults` as OBS's defaults in `settings`.
+///
+/// # Safety
+/// `settings` is OBS's, live for the call.
+pub(crate) unsafe fn set_defaults(
+    settings: *mut ffi::obs_data_t,
+    defaults: &[(&CStr, kit::Value)],
+) {
+    for (key, value) in defaults {
+        // SAFETY: the caller's settings; NUL-ended keys and values, which OBS copies.
+        unsafe {
+            match value {
+                kit::Value::Bool(b) => ffi::obs_data_set_default_bool(settings, key.as_ptr(), *b),
+                kit::Value::Int(i) => ffi::obs_data_set_default_int(settings, key.as_ptr(), *i),
+                kit::Value::Str(s) => {
+                    let s = CString::new(s.as_str()).unwrap_or_default();
+                    ffi::obs_data_set_default_string(settings, key.as_ptr(), s.as_ptr());
+                }
             }
-            Err(e) => log(ffi::LOG_INFO, &format!("IDN Node: not used ({e})")),
-        }
-    }
-    h.clone()
-}
-
-/// What a source or output connects with: encryption, the `link/1` identity and the
-/// Discovery Server; from the IDN Node when `use_node` and one runs, else from the fields.
-pub(crate) struct NetConfig {
-    pub secure: Option<idn_open_protocol::secure::SecureConfig>,
-    pub link: Option<idn_open_protocol::link::LinkConfig>,
-    pub server: Option<String>,
-}
-
-/// What `net` (a source's or output's settings) connects with, as `name` in `role`.
-pub(crate) fn net_config(
-    net: &net_settings::NetSettings,
-    name: &str,
-    role: idn_open_protocol::trust::DeviceRole,
-) -> NetConfig {
-    let server = net.server.as_deref();
-    if net.use_node && let Some(h) = node() {
-        let node_server = h
-            .status()
-            .ok()
-            .and_then(|s| s.attr("server").map(str::to_owned))
-            .filter(|s| !s.is_empty());
-        return NetConfig {
-            secure: Some(h.secure_config()),
-            link: Some(h.link_config()),
-            server: server.map(str::to_owned).or(node_server),
-        };
-    }
-    NetConfig {
-        secure: secure_config(
-            net.passphrase.as_deref(),
-            server,
-            net.trust_dir.as_deref(),
-            name,
-            role,
-        ),
-        link: None,
-        server: server.map(str::to_owned),
-    }
-}
-
-pub(crate) fn secure_config(
-    passphrase: Option<&str>,
-    server: Option<&str>,
-    trust_dir: Option<&str>,
-    name: &str,
-    role: idn_open_protocol::trust::DeviceRole,
-) -> Option<idn_open_protocol::secure::SecureConfig> {
-    use idn_open_protocol::secure::SecureConfig;
-    if let (Some(dir), Some(server)) = (trust_dir, server) {
-        match idn_open_protocol::trust::Enrollment::start(
-            idn_open_protocol::trust::EnrollmentConfig {
-                discovery_server: server.to_owned(),
-                state_dir: dir.into(),
-                name: name.to_owned(),
-                role,
-                passphrase: passphrase.map(str::to_owned),
-            },
-        ) {
-            Ok(e) => return Some(SecureConfig::with_site(e)),
-            Err(e) => log(
-                ffi::LOG_WARNING,
-                &format!("site trust: {e}; using the passphrase only"),
-            ),
-        }
-    }
-    let p = passphrase?;
-    match SecureConfig::new(p) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            log(
-                ffi::LOG_WARNING,
-                &format!("passphrase: {e}; not encrypting"),
-            );
-            None
         }
     }
 }
-
-/// Translates OBS's clock (`os_gettime_ns`, monotonic) to IDN's timestamps (100 ns
-/// since the Unix epoch) by the two clocks' relation, read side by side, so that a
-/// frame's timestamp is the time it was rendered or captured, in wall-clock terms,
-/// whatever the pipeline's delay before it reaches the plugin. Picture and sound are
-/// translated alike, so they leave with the relation OBS gave them (pinning the first
-/// frame to its arrival time put every timestamp 80 ms ahead).
-pub(crate) struct ClockMap {
-    /// wall (100 ns) − monotonic (100 ns), refreshed now and then (the clocks drift).
-    offset: i64,
-    measured: std::time::Instant,
-}
-
-impl ClockMap {
-    pub(crate) fn new() -> Self {
-        ClockMap {
-            offset: Self::measure(),
-            measured: std::time::Instant::now(),
-        }
-    }
-
-    fn measure() -> i64 {
-        // SAFETY: no arguments.
-        let mono = unsafe { ffi::os_gettime_ns() } as i64 / 100;
-        idn_open_protocol::api::timestamp_now() - mono
-    }
-
-    pub(crate) fn map(&mut self, obs_ns: u64) -> i64 {
-        if self.measured.elapsed() > std::time::Duration::from_secs(10) {
-            self.offset = Self::measure();
-            self.measured = std::time::Instant::now();
-        }
-        (obs_ns / 100) as i64 + self.offset
-    }
-}
-
-/// The video threads setting, on sources and outputs alike: the library has one pool
-/// for the whole process.
-pub(crate) const S_THREADS: &CStr = c"video_threads";
 
 /// Adds the video threads setting to a properties page.
 pub(crate) unsafe fn add_threads_property(props: *mut ffi::obs_properties_t) {
@@ -385,62 +347,8 @@ pub(crate) unsafe fn add_threads_property(props: *mut ffi::obs_properties_t) {
     let label = std::ffi::CString::new(label).unwrap_or_default();
     // SAFETY: the caller's properties page; NUL-ended strings that outlive the call.
     unsafe {
-        ffi::obs_properties_add_int(props, S_THREADS.as_ptr(), label.as_ptr(), 0, 64, 1);
+        ffi::obs_properties_add_int(props, kit::keys::THREADS.as_ptr(), label.as_ptr(), 0, 64, 1);
     }
-}
-
-/// Sets the library's pool from a source's or output's video threads (0 leaves it).
-pub(crate) fn apply_threads(n: usize) {
-    if n > 0 && n != idn_open_protocol::worker_threads() {
-        idn_open_protocol::set_worker_threads(n);
-        log(ffi::LOG_INFO, &format!("video threads: {n}"));
-    }
-}
-
-/// The longest wait between tries to open a source's input (`IDN_INPUT_OPEN_RETRY_S`,
-/// seconds, at least 1; default 30).
-pub(crate) fn input_retry_max() -> std::time::Duration {
-    let s = idn_common::switches::value("IDN_INPUT_OPEN_RETRY_S")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(30);
-    std::time::Duration::from_secs(s.max(1))
-}
-
-/// FFmpeg, probed once: decodes NDI|HX and `codec/1` pictures for the sources and
-/// encodes for the outputs. No VA-API device is looked for off Linux.
-pub(crate) fn ffmpeg() -> std::sync::Arc<idn_ffmpeg::Ffmpeg> {
-    static FF: std::sync::OnceLock<std::sync::Arc<idn_ffmpeg::Ffmpeg>> = std::sync::OnceLock::new();
-    FF.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        let ff = idn_ffmpeg::Ffmpeg::probe();
-        #[cfg(not(target_os = "linux"))]
-        let ff = idn_ffmpeg::Ffmpeg::probe_device(None);
-        std::sync::Arc::new(ff)
-    })
-    .clone()
-}
-
-/// [`ffmpeg`] decoding as `choice` (one handle per choice, made once).
-pub(crate) fn ffmpeg_decoding(
-    choice: Option<idn_ffmpeg::DecoderChoice>,
-) -> std::sync::Arc<idn_ffmpeg::Ffmpeg> {
-    use idn_ffmpeg::DecoderChoice as D;
-    // No choice: the probed FFmpeg, which takes the machine's setting at each decoder.
-    let Some(choice) = choice else {
-        return ffmpeg();
-    };
-    static BY: std::sync::OnceLock<[std::sync::Arc<idn_ffmpeg::Ffmpeg>; 3]> =
-        std::sync::OnceLock::new();
-    let all = BY.get_or_init(|| {
-        let ff = ffmpeg();
-        [D::Auto, D::Gpu, D::Software].map(|c| std::sync::Arc::new(ff.with_decoder(c)))
-    });
-    all[match choice {
-        D::Auto => 0,
-        D::Gpu => 1,
-        D::Software => 2,
-    }]
-    .clone()
 }
 
 /// A `void*` from `Box::into_raw`, back to a reference.

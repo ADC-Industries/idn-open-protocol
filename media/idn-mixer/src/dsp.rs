@@ -659,8 +659,9 @@ pub struct Loudness {
 /// The integrated meter's bins: −70 to +5 LUFS in 0.05 LU.
 const GATE_BINS: usize = 1500;
 
-impl Default for Loudness {
-    fn default() -> Self {
+impl Loudness {
+    /// A meter for sound at `rate` Hz.
+    pub fn at(rate: u32) -> Loudness {
         Loudness {
             z: [[[0.0; 4]; 2]; 2],
             acc: 0.0,
@@ -668,8 +669,8 @@ impl Default for Loudness {
             // (Room for its 30 from the start: none made while it runs.)
             blocks: std::collections::VecDeque::with_capacity(32),
             gates: vec![(0, 0.0); GATE_BINS],
-            k: k_weight(crate::desk::rate_hz()),
-            block: (crate::desk::rate_hz() / 10) as usize,
+            k: k_weight(rate),
+            block: (rate / 10) as usize,
         }
     }
 }
@@ -826,7 +827,7 @@ mod loudness_tests {
     /// integrated too; a long quiet stretch below the relative gate doesn't pull it down.
     #[test]
     fn integrated_loudness_gates() {
-        let mut m = Loudness::default();
+        let mut m = Loudness::at(48_000);
         let amp = 10f32.powf(-23.0 / 20.0);
         let tone = |m: &mut Loudness, secs: usize, a: f32| {
             for b in 0..secs * 500 {
@@ -990,7 +991,7 @@ mod tests {
 
     #[test]
     fn loudness_reads_the_reference_tone() {
-        let mut l = Loudness::default();
+        let mut l = Loudness::at(48_000);
         let a = db(-23.0);
         let x: Vec<f32> = (0..48000 * 4)
             .map(|i| a * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin())

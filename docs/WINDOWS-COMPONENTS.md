@@ -256,9 +256,11 @@ virtual camera, which `idn-display` creates.
 ## 9. Plugins other programs load
 
 **OBS Studio**: no OBS plugin is in the release. An application that offers one builds it
-on `media/idn-obs` (an IDN Source and an IDN Output for OBS, with `media/idn-obs-loader`,
-which loads the build that fits the running OBS's FFmpeg) and ships it under its own name
-and licence: a plugin linking OBS is GPL-2.0-or-later. Its read-me says how to build it.
+on `media/idn-plugin-kit` (the framework, MIT OR Apache-2.0, with no host's API in it),
+with `media/idn-obs` as the example (an IDN Source and an IDN Output for OBS, with
+`media/idn-obs-loader`, which loads the build that fits the running OBS's FFmpeg), and
+ships it under its own name and licence: a plugin linking OBS is GPL-2.0-or-later. Their
+read-mes say how to build and rename it.
 OBS plugins go in `<OBS>\obs-plugins\64bit\` (and their own files in
 `<OBS>\data\obs-plugins\NAME\`); `<OBS>` is the folder OBS's installer records
 (`HKLM\SOFTWARE\OBS Studio`, default value), else `%ProgramFiles%\obs-studio`. OBS must

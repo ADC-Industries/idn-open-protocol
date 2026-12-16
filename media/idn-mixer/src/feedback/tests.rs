@@ -348,7 +348,7 @@ fn play(
     level: impl Fn(f64) -> f32,
     changes: &mut Vec<(usize, Change)>,
 ) -> f32 {
-    let rate = crate::desk::rate_hz();
+    let rate = d.rate_hz();
     let per_hop = hop(rate) / BLOCK;
     let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
     let mut peak = 0f32;
@@ -400,9 +400,9 @@ fn desk_on_aux(mode: FeedbackMode, notch_db: f32) -> Desk {
 /// depth (its level on the bus's output down by about that), and clearing lifts it.
 #[test]
 fn a_desk_bus_ring_is_notched_by_its_depth_and_cleared() {
-    let rate = crate::desk::rate_hz();
-    let blocks_s = rate as usize / BLOCK;
     let mut d = desk_on_aux(FeedbackMode::Notch, 12.0);
+    let rate = d.rate_hz();
+    let blocks_s = rate as usize / BLOCK;
     let mut w = Watch::new(rate);
     // Grows 20 dB a second from −50 dBFS, held at −10 from 2 s.
     let level = |t: f64| (-50.0 + 20.0 * t as f32).min(-10.0);
@@ -469,9 +469,9 @@ fn a_desk_bus_ring_is_notched_by_its_depth_and_cleared() {
 /// lets its notches go.
 #[test]
 fn a_bus_turned_off_ends_its_rings_and_notches() {
-    let rate = crate::desk::rate_hz();
-    let blocks_s = rate as usize / BLOCK;
     let mut d = desk_on_aux(FeedbackMode::Notch, 9.0);
+    let rate = d.rate_hz();
+    let blocks_s = rate as usize / BLOCK;
     let mut w = Watch::new(rate);
     let level = |t: f64| (-50.0 + 20.0 * t as f32).min(-10.0);
     let (mut at, mut changes) = (0, Vec::new());

@@ -11,11 +11,11 @@
 #   snapshot are their owner's alone). A bind mount instead: chown it to 10001 first.
 # - UDP 29206 is published for the link's QUIC upgrade; nothing depends on it.
 #
-# The image: docker build -f installer/docker/site-manager-sidecar/Dockerfile -t idn-site-manager-sidecar .
-# or from a release's archive: docker load < idn-site-manager-sidecar-VER-TAG.tar.gz, which
-# loads it as idn-site-manager-sidecar:VER-TAG and :latest (check it against the release's
-# .digest file: docker image inspect --format '{{.Id}}'). It is never pulled from a
-# registry; IDN_SIDECAR_IMAGE=idn-site-manager-sidecar:VER-TAG pins a build.
+# The image is built, not released: from the repository's root,
+#   docker build -f installer/docker/site-manager-sidecar/Dockerfile \
+#     --build-arg IDN_BUILD=TAG -t idn-site-manager-sidecar:VER-TAG -t idn-site-manager-sidecar:latest .
+# (IDN_BUILD is the build tag shown in the programs; it defaults to "docker".) It is never
+# pulled from a registry; IDN_SIDECAR_IMAGE=idn-site-manager-sidecar:VER-TAG pins a build.
 services:
   idn-endpoint:
     image: ${IDN_SIDECAR_IMAGE:-idn-site-manager-sidecar:latest}

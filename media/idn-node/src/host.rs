@@ -758,6 +758,31 @@ impl Handle {
         self.set_settings(&serde_json::json!({ "name": name }))
     }
 
+    /// This machine's offline desk (idn-mixer.md §M.33): a desk on a recording, started
+    /// by the Node as its own process, stopped, or told. `ask`: `{"recording": NAME |
+    /// library item id | "path": FOLDER, "start": true, "card_out"?, "block"?, "name"?}`
+    /// starts it, `{"start": false}` stops it, `{}` tells how it is. The answer:
+    /// `{"state": "none" | "fetching" | "running" | "failed", …}`; running: its API's
+    /// `port` on this machine, and `lan_port`, `address` and `key` for another machine
+    /// (the key is that run's password for `POST /api/v1/login`; the site's desk tokens
+    /// are taken too). One per machine. (A program hosting the desk itself has
+    /// `Console::start_offline` instead: no process.)
+    pub fn offline_desk(&self, ask: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.core.offline_desk(ask, true)
+    }
+
+    /// As [`offline_desk`](Self::offline_desk), on machine `machine` of the site (its
+    /// name or fingerprint): that machine's Node starts, stops or tells its own. A
+    /// recording it doesn't hold is fetched from the site's library first (`state:
+    /// "fetching"` with `done` and `size` bytes: ask again).
+    pub fn offline_desk_on(
+        &self,
+        machine: &str,
+        ask: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.core.offline_desk_on(machine, ask)
+    }
+
     /// The Node itself (its internal interface: not a stable API).
     #[doc(hidden)]
     pub fn core(&self) -> &Arc<NodeCore> {

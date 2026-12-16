@@ -432,8 +432,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
             // Site Manager answers while the link is up.
             let by_link = core.link_only_site(&core.settings())
                 && core.link_now().is_some_and(|l| l.connected);
-            let enrolled_off =
-                st == "enrolled" && id.attr("connected") != Some("true") && !by_link;
+            let enrolled_off = st == "enrolled" && id.attr("connected") != Some("true") && !by_link;
             match (enrolled_off, unreachable_since) {
                 (true, None) => unreachable_since = Some(Instant::now()),
                 (false, Some(_)) => unreachable_since = None,

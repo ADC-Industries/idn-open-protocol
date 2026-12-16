@@ -36,6 +36,8 @@ impl Handler for App {
             "test.echo" => Reply::Ok([from.kind.as_bytes(), b":", &payload].concat()),
             "test.fail" => Reply::Error("it broke".into()),
             "test.deny" => Reply::Refused,
+            // (Of the protocol's own prefix, the application's to answer.)
+            "idn.desk.offline" | "idn.library.test" | "idn.other" => Reply::Ok(b"app".to_vec()),
             "test.slow" => {
                 std::thread::sleep(Duration::from_millis(1500));
                 Reply::Ok(Vec::new())
@@ -135,6 +137,16 @@ fn messages_requests_and_status_between_enrolled_devices() {
         a.request(&fp, "test.other", b"", t).unwrap(),
         Reply::Unknown
     );
+    // The protocol's own prefix: the library's and the offline desk's types reach the
+    // application, any other of it is unknown whatever the application would say.
+    for kind in ["idn.desk.offline", "idn.library.test"] {
+        assert_eq!(
+            a.request(&fp, kind, b"", t).unwrap(),
+            Reply::Ok(b"app".to_vec()),
+            "{kind}"
+        );
+    }
+    assert_eq!(a.request(&fp, "idn.other", b"", t).unwrap(), Reply::Unknown);
     assert!(
         a.request(&fp, "Bad Type", b"", t).is_err(),
         "checked before sending"
@@ -531,7 +543,11 @@ fn over_tcp_where_udp_is_blocked() {
     sees_tcp(&a, &fb);
     sees(&b, &fa);
     // The directory says B listens on TCP too (`tcp="1"`).
-    let d = a.devices().into_iter().find(|d| d.fingerprint == fb).unwrap();
+    let d = a
+        .devices()
+        .into_iter()
+        .find(|d| d.fingerprint == fb)
+        .unwrap();
     assert!(d.tcp, "{d:?}");
 
     // A message.
@@ -649,14 +665,24 @@ fn a_slow_answer_keeps_a_live_connection() {
         .unwrap();
         sees(&a, &fb);
         let t = Duration::from_secs(5);
-        assert!(matches!(a.request(&fb, "test.echo", b"", t), Ok(Reply::Ok(_))));
+        assert!(matches!(
+            a.request(&fb, "test.echo", b"", t),
+            Ok(Reply::Ok(_))
+        ));
         let before = a.transports(&fb);
         let e = a
             .request(&fb, "test.slow", b"", Duration::from_millis(300))
             .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
-        assert_eq!(a.transports(&fb), before, "tcp_only {tcp_only}: still connected");
-        assert!(matches!(a.request(&fb, "test.echo", b"", t), Ok(Reply::Ok(_))));
+        assert_eq!(
+            a.transports(&fb),
+            before,
+            "tcp_only {tcp_only}: still connected"
+        );
+        assert!(matches!(
+            a.request(&fb, "test.echo", b"", t),
+            Ok(Reply::Ok(_))
+        ));
         drop(a);
     }
     drop(b);
@@ -796,7 +822,10 @@ fn over_tcp_both_ways_at_once() {
         });
         let end = std::time::Instant::now() + Duration::from_secs(60);
         while !fetch.is_finished() {
-            assert!(std::time::Instant::now() < end, "round {round}: the fetch hangs");
+            assert!(
+                std::time::Instant::now() < end,
+                "round {round}: the fetch hangs"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         if let Err(e) = calls.join().unwrap() {
@@ -847,9 +876,17 @@ fn tcp_off_means_no_listener_and_no_fallback() {
     let (fa, fb) = (ea.fingerprint(), eb.fingerprint());
     sees(&a, &fb);
     sees(&b, &fa);
-    let d = a.devices().into_iter().find(|d| d.fingerprint == fb).unwrap();
+    let d = a
+        .devices()
+        .into_iter()
+        .find(|d| d.fingerprint == fb)
+        .unwrap();
     assert!(!d.tcp, "not announced: {d:?}");
-    let d = b.devices().into_iter().find(|d| d.fingerprint == fa).unwrap();
+    let d = b
+        .devices()
+        .into_iter()
+        .find(|d| d.fingerprint == fa)
+        .unwrap();
     assert!(d.tcp, "A's is: {d:?}");
     let t = Duration::from_secs(5);
     // A reaches out over TCP only: B can't be reached.

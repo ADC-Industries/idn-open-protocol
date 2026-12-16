@@ -4,16 +4,16 @@
 
 use super::*;
 
-pub(super) fn eq_filters(bands: &[Band; EQ_BANDS]) -> [Filter; EQ_BANDS] {
+pub(super) fn eq_filters(bands: &[Band; EQ_BANDS], rate: f32) -> [Filter; EQ_BANDS] {
     std::array::from_fn(|i| {
         let b = &bands[i];
-        Filter::new(b.shape, rate(), b.freq, b.gain, b.q)
+        Filter::new(b.shape, rate, b.freq, b.gain, b.q)
     })
 }
 
-pub(super) fn retune(f: &mut [Filter; EQ_BANDS], bands: &[Band; EQ_BANDS]) {
+pub(super) fn retune(f: &mut [Filter; EQ_BANDS], bands: &[Band; EQ_BANDS], rate: f32) {
     for (f, b) in f.iter_mut().zip(bands) {
-        f.retune(b.shape, rate(), b.freq, b.gain, b.q);
+        f.retune(b.shape, rate, b.freq, b.gain, b.q);
     }
 }
 
@@ -91,20 +91,21 @@ pub(super) fn glide(now: &mut [Band; EQ_BANDS], want: &[Band; EQ_BANDS]) -> bool
 
 /// A bus's EQ, compressor and limiter on its two channels (`l`, `l + 1`), stereo-linked.
 pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [Vec<f32>]) {
+    let rate = st.rate;
     let (a, b) = buses.split_at_mut(l + 1);
     let (left, right) = (&mut a[l], &mut b[0]);
     // The feedback notches (§M.31), apart from the EQ: narrow cuts at the rings found
     // (nothing done while none cuts).
-    st.notch.run(rate(), left, right);
+    st.notch.run(rate, left, right);
     // The graphic EQ (§M.14): filters only, so before or after the EQ alike.
-    st.geq.run(&bus.geq, rate(), left, right);
+    st.geq.run(&bus.geq, rate, left, right);
     let want = effective(&bus.eq, bus.eq_on);
     let mut moving = st.eq_now != want;
     for k in 0..left.len() {
         if moving {
             moving = glide(&mut st.eq_now, &want);
             for side in &mut st.eq {
-                retune(side, &st.eq_now);
+                retune(side, &st.eq_now, rate);
             }
         }
         if k == 0 {
@@ -123,13 +124,13 @@ pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [
             }
         }
         // Switched on or off: faded over 2 ms (+6 dB of makeup came and went at once).
-        let cm = wet(&mut st.dyn_mix[0], bus.comp.on);
+        let cm = wet(&mut st.dyn_mix[0], bus.comp.on, rate);
         if cm > 0.0 {
             // Linked: the louder side drives both.
             let m = if x.abs() >= y.abs() { x } else { y };
             let _ = st.comp.compress(
                 m,
-                rate(),
+                rate,
                 bus.comp.threshold,
                 bus.comp.ratio,
                 bus.comp.attack,
@@ -140,12 +141,12 @@ pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [
             x *= g;
             y *= g;
         }
-        let lm = wet(&mut st.dyn_mix[1], bus.limiter.on);
+        let lm = wet(&mut st.dyn_mix[1], bus.limiter.on, rate);
         if lm > 0.0 {
             let m = if x.abs() >= y.abs() { x } else { y };
             let _ = st
                 .lim
-                .limit(m, rate(), bus.limiter.ceiling, bus.limiter.release);
+                .limit(m, rate, bus.limiter.ceiling, bus.limiter.release);
             let g = 1.0 + (st.lim.gain() - 1.0) * lm;
             x *= g;
             y *= g;
@@ -187,11 +188,11 @@ pub(super) fn bus_fader(
 }
 
 /// A stage's share of the signal (0 off, 1 on) one sample on toward `on`: a stage
-/// switched on or off fades over [`ramp_samples`]. The share now.
+/// switched on or off fades over [`ramp_samples`] (at the desk's `rate`). The share now.
 #[inline(always)]
-pub(super) fn wet(mix: &mut f32, on: bool) -> f32 {
+pub(super) fn wet(mix: &mut f32, on: bool, rate: f32) -> f32 {
     // 2 ms at the desk's rate.
-    let step = 500.0 / super::rate();
+    let step = 500.0 / rate;
     *mix = if on {
         (*mix + step).min(1.0)
     } else {
@@ -201,10 +202,10 @@ pub(super) fn wet(mix: &mut f32, on: bool) -> f32 {
 }
 
 /// The fewest samples a gain change (a fader, a mute) is spread over: 2 ms at the desk's
-/// rate (it was 96 samples, 1 ms at 96 kHz). Within one block, a change at
+/// rate `hz` (it was 96 samples, 1 ms at 96 kHz). Within one block, a change at
 /// 32 samples took 0.67 ms and clicked.
-pub(super) fn ramp_samples() -> usize {
-    (super::rate_hz() / 500) as usize
+pub(super) fn ramp_samples(hz: u32) -> usize {
+    (hz / 500) as usize
 }
 
 /// The bus strips of the three bus stages (§M.11), in their order: the groups and FX
@@ -246,8 +247,8 @@ pub(super) fn stage_room(stage: &mut Stage, strips: usize, block: usize, most: u
         stage.prev = vec![vec![0.0; block]; slots];
     }
     if stage.dry.len() != slots {
-        stage.dry.resize(slots, Delay::default());
-        stage.delay.resize(slots, Delay::default());
+        stage.dry.resize(slots, Delay::new(stage.hz));
+        stage.delay.resize(slots, Delay::new(stage.hz));
     }
     for d in stage.dry.iter_mut().chain(&mut stage.delay) {
         d.reserve(most);
@@ -290,8 +291,8 @@ pub(super) fn run_stage<'r>(
         stage.prev = vec![vec![0.0; block]; slots];
     }
     if stage.dry.len() != slots {
-        stage.dry.resize(slots, Delay::default());
-        stage.delay.resize(slots, Delay::default());
+        stage.dry.resize(slots, Delay::new(stage.hz));
+        stage.delay.resize(slots, Delay::new(stage.hz));
     }
     for (si, &k) in strips.iter().enumerate() {
         let (id, first) = bus_strip(k);

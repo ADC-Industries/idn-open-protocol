@@ -47,6 +47,12 @@ pub const GONE_KEPT_MAX: usize = 10_000;
 /// How long a deleted item stays in the trash, unless the library says otherwise
 /// ([`Index::set_trash_days`], 1–365).
 pub const TRASH_DAYS: u64 = 30;
+/// The sync's size limit, unless the library says otherwise (MB, 1 MB = 1 MiB;
+/// [`Index::set_sync_max_mb`]): a file bigger than this isn't copied to other campuses
+/// on its own ([`crate::sync`]).
+pub const SYNC_MAX_MB: u64 = 1024;
+/// The largest size limit the sync takes (1 TB); 0 is none.
+pub const SYNC_MAX_MB_MOST: u64 = 1 << 20;
 
 /// One item as the index keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -274,6 +280,8 @@ pub struct Index {
     pub(crate) trash_days: u64,
     /// The preview copies' settings (kept in the file only when not the defaults).
     pub(crate) previews: crate::proxy::Previews,
+    /// The sync's size limit in MB (`None`: [`SYNC_MAX_MB`]; 0: none).
+    pub(crate) sync_max_mb: Option<u64>,
     /// Items whose files a look found gone, with when (Unix seconds), oldest first: one
     /// whose file comes back is that item again ([`GONE_KEPT_S`]).
     pub(crate) gone: VecDeque<(Entry, u64)>,
@@ -663,6 +671,9 @@ impl Index {
         if self.previews != crate::proxy::Previews::default() {
             v["previews"] = self.previews.to_json();
         }
+        if let Some(mb) = self.sync_max_mb {
+            v["sync_max_mb"] = json!(mb);
+        }
         v
     }
 
@@ -673,6 +684,9 @@ impl Index {
         self.previews = crate::proxy::Previews::default()
             .with(&v["previews"])
             .unwrap_or_default();
+        self.sync_max_mb = v["sync_max_mb"]
+            .as_u64()
+            .filter(|mb| *mb <= SYNC_MAX_MB_MOST);
         self.roots = v["roots"]
             .as_object()
             .into_iter()
@@ -974,6 +988,7 @@ impl Index {
         let Look {
             mut found,
             folders,
+            recordings,
             unreachable,
         } = look;
         self.folders = folders;
@@ -991,7 +1006,27 @@ impl Index {
                 found.insert(e.path.clone(), (e.size, e.mtime));
             }
         }
-        let here = |ix: &Index, path: &str| ix.full(path).is_some_and(|f| f.is_file());
+        let here = |ix: &Index, path: &str| {
+            ix.full(path).is_some_and(|f| {
+                f.is_file()
+                    || (crate::recording::item_path(path) && crate::recording::is_recording(&f))
+            })
+        };
+        // An item's new kind, when the look found it another: a recording is one by its
+        // place and its folder alone. (One out of reach: as it was.)
+        let kind_now = |path: &str, kind: &str| -> Option<String> {
+            let rec = recordings.contains(path);
+            if rec == (kind == crate::recording::KIND)
+                || unreachable.iter().any(|u| out_of_reach(path, u))
+            {
+                return None;
+            }
+            Some(if rec {
+                crate::recording::KIND.to_owned()
+            } else {
+                kind_for(path)
+            })
+        };
         let mut changed = false;
         let now = idn_common::epoch::secs();
         self.let_go_of_gone(now);
@@ -1016,6 +1051,16 @@ impl Index {
             // (By the path lookup kept with the items: a map of every item was made here
             // at each rescan.)
             let id = self.paths.get(&path).and_then(|ids| ids.first()).cloned();
+            // (A file where a recording was, or the other way: its kind as found now.)
+            if let Some(id) = &id
+                && let Some(k) = self.items.get(id).and_then(|e| kind_now(&path, &e.kind))
+            {
+                if let Some(e) = self.items.get_mut(id) {
+                    e.kind = k;
+                }
+                self.note("changed", id);
+                changed = true;
+            }
             if let Some(e) = id.and_then(|id| self.items.get_mut(&id)) {
                 // (Its file come: here now.)
                 if e.away {
@@ -1056,19 +1101,29 @@ impl Index {
                 .filter(|v| !v.is_empty())
                 .map(|v| v.remove(0));
             if let Some(mut e) = moved {
+                if let Some(k) = kind_now(&path, &e.kind) {
+                    e.kind = k;
+                }
                 e.path = path;
                 let id = e.id.clone();
                 self.put(e);
                 self.note("changed", &id);
             } else if let Some(mut e) = self.back_from_gone(&path, size, mtime) {
                 // An item a look found gone before: its file back (its old place first).
+                if let Some(k) = kind_now(&path, &e.kind) {
+                    e.kind = k;
+                }
                 e.path = path;
                 let id = e.id.clone();
                 self.put(e);
                 self.note("added", &id);
             } else {
                 let id = new_id();
-                self.put(Entry::new(id.clone(), path, size, mtime));
+                let mut e = Entry::new(id.clone(), path, size, mtime);
+                if let Some(k) = kind_now(&e.path, &e.kind) {
+                    e.kind = k;
+                }
+                self.put(e);
                 if self.fresh.len() < GONE_KEPT_MAX {
                     self.fresh.insert(id.clone());
                 }
@@ -1140,11 +1195,11 @@ impl Index {
         (self.dir.clone(), self.roots.clone())
     }
 
-    /// Items still without a SHA-256: (id, path).
+    /// Items still without a SHA-256: (id, path). Not recordings: a folder has none.
     pub fn unhashed(&self) -> Vec<(String, String)> {
         self.items
             .values()
-            .filter(|e| e.sha256.is_none() && !e.away)
+            .filter(|e| e.sha256.is_none() && !e.away && e.kind != crate::recording::KIND)
             .map(|e| (e.id.clone(), e.path.clone()))
             .collect()
     }
@@ -1229,7 +1284,9 @@ impl Index {
     /// folder with its write switch on; made if missing), its id kept: "NAME (2)" beside
     /// one of the same name. Refused while anyone holds it in use (a link playing it reads
     /// its old place) unless `confirm` types back its file's name or id, and for an item of
-    /// an indexed folder read-only to the library. Its entry now.
+    /// an indexed folder read-only to the library. A recording stays in `Recordings/`
+    /// (elsewhere it would be a folder of files), and isn't moved while being made. Its
+    /// entry now.
     pub fn move_to(
         &mut self,
         id: &str,
@@ -1241,6 +1298,15 @@ impl Index {
         let e = self.items.get(id).cloned().ok_or("no such item")?;
         if !self.may_write(&e.path) {
             return Err(READ_ONLY_SHARE.to_owned() + ": move it there");
+        }
+        if e.kind == crate::recording::KIND {
+            self.not_growing(&e)?;
+            if folder != crate::recording::FOLDER {
+                return Err(format!(
+                    "a recording stays in {}/ (elsewhere it would be a folder of files)",
+                    crate::recording::FOLDER
+                ));
+            }
         }
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         let holders = self.holders(id);
@@ -1356,13 +1422,34 @@ impl Index {
         }
     }
 
+    /// Refused for entry `e`, a recording still being made ([`crate::recording::growing`]).
+    pub(crate) fn not_growing(&self, e: &Entry) -> Result<(), String> {
+        let growing = e.kind == crate::recording::KIND
+            && self
+                .full(&e.path)
+                .is_some_and(|d| crate::recording::growing(&d));
+        if growing {
+            return Err(crate::recording::GROWING.into());
+        }
+        Ok(())
+    }
+
     /// Where folder `folder` is (its place on disk, its library path): the library's own
-    /// (made safe), or `@NAME/…` in an indexed folder with its write switch on.
+    /// (made safe), or `@NAME/…` in an indexed folder with its write switch on. Never in a
+    /// recording's folder (its files are the recording's own).
     pub(crate) fn folder_place(&self, folder: &str) -> Result<(PathBuf, String), String> {
         use super::server::{FOLDER_RULE, safe_folder};
         let folder = folder.trim_start_matches('/');
         let Some(rest) = folder.strip_prefix('@') else {
             let f = safe_folder(folder).ok_or(FOLDER_RULE)?;
+            // (A recording is a folder directly in `Recordings/`: that one, or one in it.)
+            let mut parts = f.splitn(3, '/');
+            if parts.next() == Some(crate::recording::FOLDER)
+                && let Some(n) = parts.next()
+                && crate::recording::is_recording(&self.dir.join(crate::recording::FOLDER).join(n))
+            {
+                return Err("folder: inside a recording (its files are its own)".into());
+            }
             return Ok((self.dir.join(&f), f));
         };
         let (n, sub) = rest.split_once('/').unwrap_or((rest, ""));
@@ -1466,6 +1553,30 @@ impl Index {
         Ok(())
     }
 
+    /// The sync's size limit in MB (1 MB = 1 MiB; 0: none): a file bigger than this isn't
+    /// copied to other campuses on its own, only when asked for there ([`crate::sync`]).
+    pub fn sync_max_mb(&self) -> u64 {
+        self.sync_max_mb.unwrap_or(SYNC_MAX_MB)
+    }
+
+    /// Sets the sync's size limit (0: none, else 1 to [`SYNC_MAX_MB_MOST`] MB). Copies
+    /// already made stay; a higher one lets the next pass copy what it now allows.
+    pub fn set_sync_max_mb(&mut self, mb: u64) -> Result<(), String> {
+        if mb > SYNC_MAX_MB_MOST {
+            return Err(format!(
+                "sync_max_mb: 0 (no limit) or 1 to {SYNC_MAX_MB_MOST}"
+            ));
+        }
+        self.sync_max_mb = Some(mb);
+        Ok(())
+    }
+
+    /// Whether a file of `size` bytes is over the sync's size limit.
+    pub fn too_big_to_sync(&self, size: u64) -> bool {
+        let mb = self.sync_max_mb();
+        mb != 0 && size > mb.saturating_mul(1 << 20)
+    }
+
     /// The preview copies' settings ([`crate::proxy`]).
     pub fn previews(&self) -> crate::proxy::Previews {
         self.previews
@@ -1534,6 +1645,7 @@ impl Index {
         if !self.may_write(&e.path) {
             return Err(READ_ONLY_SHARE.to_owned() + ": delete it there");
         }
+        self.not_growing(&e)?;
         let into = self.trash_dir_of(&e.path).join(id);
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
@@ -1640,6 +1752,8 @@ pub struct Look {
     found: BTreeMap<String, (u64, u64)>,
     /// The library's folders.
     folders: Vec<String>,
+    /// The recordings among `found`: folders, each one item ([`crate::recording`]).
+    recordings: BTreeSet<String>,
     /// What was out of reach: a folder as `FOLDER/` (an indexed one `@NAME/`; the
     /// library's own as an empty path), a file as its path ([`out_of_reach`]).
     unreachable: Vec<String>,
@@ -1671,7 +1785,7 @@ pub fn look(dir: &Path, roots: &BTreeMap<String, Root>) -> Option<Look> {
         dir,
         dir,
         &mut l.found,
-        Some(&mut l.folders),
+        Some((&mut l.folders, &mut l.recordings)),
         "",
         &mut l.unreachable,
         crate::filekinds::OWN_FOLDER_ALL_FILES,
@@ -1790,7 +1904,9 @@ pub(crate) fn mtime_of(m: &std::fs::Metadata) -> u64 {
 
 /// The library's files under `at` (shown names only; not the metadata folder; media only
 /// unless `all_files`, [`crate::filekinds::taken`]): path → (size, time); its folders
-/// into `folders` when given. (Links are not followed.)
+/// and its recordings into `own` when given (the library's own folder: a recording, a
+/// folder in `Recordings/` with a `session.json`, is one entry with its folder's bytes
+/// and newest time, nothing in it looked at). (Links are not followed.)
 /// What can't be read now goes into `unreachable`, each path after `prefix` ([`Look`]):
 /// a folder that failed to list was taken as empty, and every item in it removed with
 /// its id, for a share's error of a moment.
@@ -1798,7 +1914,7 @@ fn walk(
     root: &Path,
     at: &Path,
     out: &mut BTreeMap<String, (u64, u64)>,
-    mut folders: Option<&mut Vec<String>>,
+    mut own: Option<(&mut Vec<String>, &mut BTreeSet<String>)>,
     prefix: &str,
     unreachable: &mut Vec<String>,
     all_files: bool,
@@ -1830,16 +1946,26 @@ fn walk(
             continue;
         };
         if m.is_dir() {
-            if let Some(f) = folders.as_deref_mut()
+            if let Some((f, recs)) = own.as_mut()
                 && let Some(p) = rel(root, &e.path())
             {
+                if crate::recording::item_path(&p) && crate::recording::is_recording(&e.path()) {
+                    match crate::recording::stat(&e.path()) {
+                        Ok(st) => {
+                            out.insert(p.clone(), st);
+                        }
+                        Err(_) => unreachable.push(p.clone()),
+                    }
+                    recs.insert(p);
+                    continue;
+                }
                 f.push(p);
             }
             walk(
                 root,
                 &e.path(),
                 out,
-                folders.as_deref_mut(),
+                own.as_mut().map(|(f, r)| (&mut **f, &mut **r)),
                 prefix,
                 unreachable,
                 all_files,
@@ -2311,6 +2437,16 @@ mod tests {
         ix.save().unwrap();
         let p = Index::open(&d).previews();
         assert_eq!((p.on, p.height, p.kbps), (true, 720, 2500));
+        // The sync's size limit: 1 GB unless set, 0 none, refused past the most; kept.
+        assert_eq!(ix.sync_max_mb(), SYNC_MAX_MB);
+        assert!(ix.too_big_to_sync((SYNC_MAX_MB << 20) + 1));
+        assert!(!ix.too_big_to_sync(SYNC_MAX_MB << 20));
+        assert!(ix.set_sync_max_mb(SYNC_MAX_MB_MOST + 1).is_err());
+        ix.set_sync_max_mb(0).unwrap();
+        assert!(!ix.too_big_to_sync(u64::MAX));
+        ix.set_sync_max_mb(5).unwrap();
+        ix.save().unwrap();
+        assert_eq!(Index::open(&d).sync_max_mb(), 5);
         // The library's folder out of reach (a drive not mounted yet): its items kept.
         let away = d.with_extension("away");
         std::fs::rename(&d, &away).unwrap();

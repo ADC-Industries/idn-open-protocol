@@ -298,6 +298,10 @@ fn set_kind(ix: &mut Index, id: &str, kind: &str, names: Option<FontNames>) -> R
         .find(|k| **k == kind)
         .ok_or_else(|| format!("kind: one of {}", KINDS.join(", ")))?;
     let e = ix.items.get_mut(id).ok_or("no such item")?;
+    // (A recording is one by its folder: never said to be another kind.)
+    if e.kind == crate::recording::KIND {
+        return Err("a recording's kind is its own".into());
+    }
     let font = if kind == "font" {
         names.or_else(|| e.font.clone())
     } else {

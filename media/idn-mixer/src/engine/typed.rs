@@ -199,6 +199,153 @@ pub enum Command {
     },
     /// Stops the multitrack recording.
     RecordStop {},
+    /// Places a marker in the recording being made, at the sample it is at now; works while locked. Answered with the marker.
+    RecordMarker {
+        /// Its name; absent or empty: "Marker N".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Its colour in panels (free text, e.g. `#rrggbb`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+        /// What it marks, free text (song, sermon, note).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// The caller's own JSON, kept as given (at most 1 KB serialized).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+        /// Placed this many milliseconds earlier (a press that came late; not before the start); absent: 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ago_ms: Option<u64>,
+    },
+    /// Adds a marker to a recording (a finished one, or the one being made); works while locked. Answered with the marker.
+    MarkerAdd {
+        /// The recording's folder name.
+        recording: String,
+        /// Its place: seconds from the recording's start (not past its end).
+        at: f64,
+        /// Its name; absent or empty: "Marker N".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Its colour in panels (free text, e.g. `#rrggbb`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+        /// What it marks, free text (song, sermon, note).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// The caller's own JSON, kept as given (at most 1 KB serialized).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+    },
+    /// Changes a recording's marker (only the keys given change); works while locked. Answered with the marker.
+    MarkerSet {
+        /// The recording's folder name.
+        recording: String,
+        /// The marker's id.
+        id: u32,
+        /// Its name; empty: "Marker N" again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Its colour; empty: none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+        /// What it marks; empty: nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        /// The caller's own JSON (at most 1 KB serialized); null clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+        /// Its new place: seconds from the recording's start (not past its end).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
+    },
+    /// Deletes a recording's marker (its id is not used again); works while locked. Answered with the marker as it was.
+    MarkerDelete {
+        /// The recording's folder name.
+        recording: String,
+        /// The marker's id.
+        id: u32,
+    },
+    /// A recording's saved desk settings (as a snapshot holds them): as it started, or as it stopped; works while locked. Answered with `{"desk": settings}`.
+    RecordingDesk {
+        /// The recording's folder name.
+        recording: String,
+        /// As it stopped (`desk-end.json`); absent: false, as it started (`desk.json`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<bool>,
+    },
+    /// Saves a recording's desk settings as a snapshot (as `snapshot_save` does: a name taken is saved over).
+    SnapshotFromRecording {
+        /// The recording's folder name.
+        recording: String,
+        /// The snapshot's name.
+        name: String,
+        /// As it stopped; absent: false, as it started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<bool>,
+        /// It holds the recording's IEM mixes and marks too; absent: false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_iem: Option<bool>,
+    },
+    /// Makes a recording's waveform data (its tracks' peaks files) where it has none, in the background (events `peaks_done`, `peaks_failed`); one at a time; refused for the recording being made. Works while locked.
+    PeaksMake {
+        /// The recording's folder name.
+        recording: String,
+    },
+    /// Moves a finished recording between the library and the desk's recordings folder, in the background (events `recording_moved`, `recording_move_failed`); refused while it records or plays, or when the other place has that name.
+    RecordingMove {
+        /// The recording's folder name.
+        recording: String,
+        /// Where to: `"library"` or `"folder"`.
+        to: String,
+    },
+    /// A recording's mix moves (the desk's changes while it recorded), in a span and of a channel and/or a control; works while locked. Answered with `{"rate", "base", "moves": [{"at", "at_s", "set"}], "truncated"}` (at most 5000 moves).
+    Moves {
+        /// The recording's folder name.
+        recording: String,
+        /// The span's start, seconds from the recording's start; absent: its start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<f64>,
+        /// The span's end (in it), seconds; absent: the end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<f64>,
+        /// A channel's moves only, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<usize>,
+        /// A control's moves only: its keys in a channel's settings by dots (`fader`, `mute`, `eq`, `sends.2.level`), on every channel without `channel` (and that path from the top: `main.fader`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
+    },
+    /// Adds mix moves to a recording, after taking out those `replace` names (the file rewritten whole, the one before kept as `moves.jsonl.bak`); refused while it is being recorded. Answered with `{"count"}`: its moves now.
+    MovesSet {
+        /// The recording's folder name.
+        recording: String,
+        /// The moves to add: each `{"at": samples | "at_s": seconds, "set": merge patch}`.
+        changes: Vec<crate::record::moves::MoveChange>,
+        /// The moves taken out first: `{"from", "to"}` (seconds, both in) and `channel`, `control` as `moves` takes them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<crate::record::moves::MovesSpan>,
+    },
+    /// An offline desk plays the loaded recording's mix moves as the soundcheck plays and in its exports, or not (on when a recording is loaded).
+    MovesPlay {
+        /// On.
+        on: bool,
+    },
+    /// An offline desk writes changes made by hand while the soundcheck plays into the loaded recording's mix moves ("touch"), or stops and writes them now.
+    MovesRecord {
+        /// On.
+        on: bool,
+    },
+    /// An offline desk's playback of the mix moves leaves a channel, or a control (on a channel or on all), to the hand, or plays it again.
+    MovesIgnore {
+        /// The channel, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<usize>,
+        /// The control: its keys in a channel's settings by dots (`fader`, `mute`, `eq`, `sends`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control: Option<String>,
+        /// Left to the hand; false: played again (with neither `channel` nor `control`: everything).
+        on: bool,
+    },
     /// Plays a recording back into the channels (virtual soundcheck), or stops that.
     Soundcheck {
         /// The recording's folder name; absent: stops the soundcheck.
@@ -207,6 +354,113 @@ pub enum Command {
     },
     /// The soundcheck playback's transport.
     SoundcheckTransport(Transport),
+    /// Loops a section of the soundcheck's recording at a speed with its pitch kept (every track on one timeline), from where it plays when that is in the section, else from its start; sent again with the same section, changes the speed. `on: false` lets it go: playback goes on from where it is at 1×.
+    SoundcheckLoop {
+        /// Where the section starts: seconds from the recording's start, or `{"marker": id}`; needed unless `on` is false.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        from: Value,
+        /// Where it ends (the turn): seconds, or `{"marker": id}`; needed unless `on` is false.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        to: Value,
+        /// The speed, 0.5 to 1.5; absent: 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<f64>,
+        /// Looping; false lets it go; absent: true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+    },
+    /// Asks an offline desk for an export of a recording: its range run through the desk faster than real time and written as files in a new folder of the exports folder; `render_done` or `render_failed` tells its end, `GET /api/v1/render` its progress. One at a time; more wait their turn.
+    Render {
+        /// The recording's folder name; absent: the one the soundcheck has loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording: Option<String>,
+        /// Where the range starts: seconds, or `{"marker": id}`; absent: the start.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        from: Value,
+        /// Where the range ends: seconds, or `{"marker": id}`; absent: the end.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        to: Value,
+        /// What to make, one or a list of: `"main"`, `{"bus": n}`, `"stems"` (every channel the recording feeds, after its processing and fader), `"tracks"` (the recorded tracks, cut); absent: `"main"`.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        what: Value,
+        /// `"wav"` (32-bit float), `"mp3"`, `"opus"` or `"flac"`, or `{"type", "bits"?: 24 | 32, "kbps"?}`; absent: `"wav"`.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        format: Value,
+        /// A loudness target for the mixes: `{"lufs": -16, "true_peak": -1}`; absent: levels as they are.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        loudness: Value,
+        /// Fades at the range's ends: `{"in_s", "out_s"}`, seconds.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        fades: Value,
+        /// The export's folder name; absent: the recording's and the range.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Tags for MP3, Opus and FLAC, by name (`title`, `artist`, `album`, `date`, …).
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        tags: Value,
+        /// The markers in the range as chapters of the mixes; absent: on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chapters: Option<bool>,
+    },
+    /// Gives up an export: the one with this id (waiting or under way), or the one under way.
+    RenderCancel {
+        /// The export's id (`render`'s answer); absent: the one under way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+    },
+    /// Loads a set list into the track player (folders of the desk's tracks folder, in order), cued at the first track's start; an empty list unloads it. Refused while a soundcheck is loaded; works while locked.
+    PlayerLoad {
+        /// The tracks' folder names, in order.
+        tracks: Vec<String>,
+    },
+    /// Plays the track player: from where it is, or from a track's start and/or a section (while playing: at once, crossfaded); works while locked.
+    PlayerPlay {
+        /// The track's folder (or name) in the set list; absent: the one it is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track: Option<String>,
+        /// The section's name (of several, the first from where it is); absent: the track's start, or where it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<String>,
+    },
+    /// Pauses the track player where it is (a few ms' fade); works while locked.
+    PlayerPause {},
+    /// Stops the track player with a fade, back to the track's start; works while locked.
+    PlayerStop {
+        /// The fade, seconds (0 to 30); absent: 0.05.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fade_s: Option<f64>,
+    },
+    /// The set list's next track: at once with no gap while playing (crossfaded), else cued; works while locked.
+    PlayerNext {},
+    /// To a section of the track playing: at the end of the bar (by its tempo and time signature), or at once; stopped or paused: cued there. Works while locked.
+    PlayerJump {
+        /// The section's name (of several, the first from where it is).
+        section: String,
+        /// At once (a few ms' crossfade) rather than at the end of the bar; absent: false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        now: Option<bool>,
+    },
+    /// Loops a section until released, then plays on from its end; works while locked.
+    PlayerLoop {
+        /// The section's name; absent: the one playing (another is reached as a jump is).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<String>,
+        /// Looping; false releases it.
+        on: bool,
+    },
+    /// Counts in by the desk's click (on the click role's channel, at the track's tempo), then plays; refused for a track with its own count-in. Works while locked.
+    PlayerCountIn {
+        /// Bars, 1 to 8.
+        bars: u32,
+    },
+    /// Patches a stem role onto a desk channel (a stereo role onto a linked pair's first), or off it; kept with the desk, not in snapshots.
+    PlayerPatch {
+        /// The role (click, guide, drums…; any case).
+        role: String,
+        /// The channel, from 1; absent or null: unpatched.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<usize>,
+    },
     /// Takes one channel live (its input) or back to the soundcheck playback.
     SoundcheckLive {
         /// The channel, from 1.
@@ -270,6 +524,12 @@ pub enum Command {
         /// Feedback detection's thresholds and notches (§M.31; only the keys given change); kept with the desk, not in snapshots. Each bus's `feedback` (off, detect, notch) is a bus setting.
         #[serde(skip_serializing_if = "Option::is_none")]
         feedback: Option<FeedbackPatch>,
+        /// The recorder's track format: `"float32"` (the default) or `"pcm24"`, from the next recording; kept with the desk, not in snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_format: Option<String>,
+        /// Where new recordings go: `"library"` (the default; the media library's recordings when this machine has one, else the folder) or `"folder"`; kept with the desk, not in snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recordings_place: Option<String>,
     },
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {
@@ -333,7 +593,7 @@ pub enum Command {
         /// The channel copied onto, from 1.
         n: usize,
     },
-    /// Changes an input channel by a merge patch (keys: name, color, source, input_b, use_b, failover, shown, trim, polarity, delay, hpf, lpf, hpf_on, lpf_on, hpf_last, lpf_last, hpf_slope, lpf_slope, gate, eq_on, eq, comp, deesser, limiter, denoise, denoise_amount, mute, fader (dB), pan, link, solo, sends, fx_sends, stream, inserts, insert_point, dca, main, groups, mute_groups, automix, automix_weight, follows, safe, iem). `hpf_on`/`lpf_on` switch a filter at its last frequency. A linked pair's second channel keeps its name, source, input_b, use_b and failover; the rest goes to the pair's first, whose settings it is given. Only an odd-numbered channel takes link: true.
+    /// Changes an input channel by a merge patch (keys: name, color, source, input_b, use_b, failover, shown, trim, polarity, delay, hpf, lpf, hpf_on, lpf_on, hpf_last, lpf_last, hpf_slope, lpf_slope, gate, eq_on, eq, comp, deesser, limiter, denoise, denoise_amount, mute, fader (dB), pan, link, solo, sends, fx_sends, stream, inserts, insert_point, dca, main, groups, mute_groups, automix, automix_weight, follows, safe, iem, iem_only). `hpf_on`/`lpf_on` switch a filter at its last frequency. A linked pair's second channel keeps its name, source, input_b, use_b and failover; the rest goes to the pair's first, whose settings it is given. Only an odd-numbered channel takes link: true.
     Channel {
         /// The channel, from 1.
         n: usize,

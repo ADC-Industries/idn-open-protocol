@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The `idn.` request types that are the application's to answer: the site's media
+/// library's (§E.12.11), and the machine's offline desk's (idn-node.md §N.49). Every
+/// other `idn.` type is this protocol's own.
+const APPLICATION_IDN: [&str; 2] = ["idn.library.", "idn.desk."];
+
 pub(super) fn check_type(kind: &str) -> io::Result<()> {
     let ok = !kind.is_empty()
         && kind.len() <= MAX_TYPE
@@ -156,8 +161,9 @@ pub(super) async fn on_bi(
             let (status, body) = match kind.as_str() {
                 "idn.status" => (ST_OK, ch.status_xml().into_bytes()),
                 "idn.file.push" => on_push(&ch, &peer, &payload, conn).await,
-                // The site's media library's requests (§E.12.11) are the application's.
-                k if k.starts_with("idn.") && !k.starts_with("idn.library.") => {
+                // The site's media library's requests (§E.12.11) and the machine's
+                // offline desk's (idn-node.md §N.49) are the application's.
+                k if k.starts_with("idn.") && !APPLICATION_IDN.iter().any(|p| k.starts_with(p)) => {
                     (ST_UNKNOWN, Vec::new())
                 }
                 _ => {
@@ -369,7 +375,12 @@ async fn serve_file(
     // that stopped reading doesn't keep it (§E.12.8).
     let stall = ch.stall;
     let reply = file_element(&info).to_xml();
-    within(stall, "answering the fetch", write_reply(send, status, reply.as_bytes())).await?;
+    within(
+        stall,
+        "answering the fetch",
+        write_reply(send, status, reply.as_bytes()),
+    )
+    .await?;
     let f = blocking(move || -> io::Result<std::fs::File> {
         let mut f = f;
         f.seek(io::SeekFrom::Start(from))?;
@@ -410,9 +421,13 @@ async fn serve_file(
     // §E.12.5); a stop before means it didn't take it all. (A fetcher from before that
     // let the stream go once it had its bytes shows here as stopped: the receiving
     // machine's own transfer state is the one to trust.)
-    within(stall, "the file's end acknowledged", taken(send, rs, &peer.name))
-        .await
-        .map(|_| info.size)
+    within(
+        stall,
+        "the file's end acknowledged",
+        taken(send, rs, &peer.name),
+    )
+    .await
+    .map(|_| info.size)
 }
 
 pub(super) async fn fetch_into(

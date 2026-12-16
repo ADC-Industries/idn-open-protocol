@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(Index::load(&d).unwrap().seq, 8);
         let back = Index::load(&d).unwrap();
         assert!(
-            back.get("00000000000000b2").is_some() && back.items.get("00000000000000a1").is_none()
+            back.get("00000000000000b2").is_some() && !back.items.contains_key("00000000000000a1")
         );
         assert_eq!(
             back.get("00000000000000a1").map(|e| e.id.as_str()),

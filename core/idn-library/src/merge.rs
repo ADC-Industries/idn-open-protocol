@@ -175,10 +175,17 @@ fn new_id() -> String {
 }
 
 /// Moves the file `from` to `to`: renamed, or (another disk: an indexed share) copied with
-/// its time kept and the original removed then.
+/// its time kept and the original removed then. A folder (a recording) the same, whole.
 pub(crate) fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
+    }
+    if std::fs::symlink_metadata(from)?.is_dir() {
+        if let Err(e) = copy_dir(from, to) {
+            let _ = std::fs::remove_dir_all(to);
+            return Err(e);
+        }
+        return std::fs::remove_dir_all(from);
     }
     let m = std::fs::metadata(from)?;
     std::fs::copy(from, to)?;
@@ -190,6 +197,27 @@ pub(crate) fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     if let Err(e) = std::fs::remove_file(from) {
         let _ = std::fs::remove_file(to);
         return Err(e);
+    }
+    Ok(())
+}
+
+/// The folder `from` copied to `to` (made), its files' times kept; links not followed.
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let t = e.file_type()?;
+        if t.is_dir() {
+            copy_dir(&src, &dst)?;
+        } else if t.is_file() {
+            std::fs::copy(&src, &dst)?;
+            if let Ok(at) = e.metadata().and_then(|m| m.modified())
+                && let Ok(f) = std::fs::File::options().write(true).open(&dst)
+            {
+                let _ = f.set_modified(at);
+            }
+        }
     }
     Ok(())
 }
@@ -404,7 +432,7 @@ impl Index {
         prefer_holder: Option<&str>,
         kinds: Option<&[String]>,
     ) -> Value {
-        let wanted = |e: &Entry| kinds.is_none_or(|k| k.iter().any(|x| *x == e.kind));
+        let wanted = |e: &Entry| kinds.is_none_or(|k| k.contains(&e.kind));
         let in_sets = self.sets_by_item();
         let sets_of = |id: &str| in_sets.get(id).cloned().unwrap_or_default();
         let preferred = |id: &str| {
@@ -417,7 +445,7 @@ impl Index {
             let items: Vec<&Entry> = self.shas[sha]
                 .iter()
                 .filter_map(|id| self.items.get(id))
-                .filter(|e| wanted(*e))
+                .filter(|e| wanted(e))
                 .collect();
             if items.len() < 2 {
                 continue;
@@ -447,7 +475,7 @@ impl Index {
         let unhashed = self
             .items
             .values()
-            .filter(|e| e.sha256.is_none() && wanted(*e))
+            .filter(|e| e.sha256.is_none() && e.kind != crate::recording::KIND && wanted(e))
             .count();
         json!({"groups": groups, "unhashed": unhashed})
     }
@@ -472,6 +500,9 @@ impl Index {
         };
         if d.id == k.id {
             return Some("the item kept".into());
+        }
+        if d.kind == crate::recording::KIND || k.kind == crate::recording::KIND {
+            return Some("a recording isn't merged".into());
         }
         let (Some(a), Some(b)) = (&k.sha256, &d.sha256) else {
             return Some("its SHA-256 isn't worked out yet: try again shortly".into());
@@ -1155,12 +1186,12 @@ mod tests {
             json!({"keep": a, "drop": [b], "by": "Ann", "holder": "show"}),
         )
         .unwrap();
-        assert_eq!(ids(&r["merged"]), [b.clone()]);
+        assert_eq!(ids(&r["merged"]), std::slice::from_ref(&b));
         assert!(r["refused"].as_array().unwrap().is_empty());
         // A lookup by the dropped id answers the kept item, its file too.
         let it = s.item(&b).unwrap();
         assert_eq!(it.id, a);
-        assert_eq!(it.aliases, [b.clone()]);
+        assert_eq!(it.aliases, std::slice::from_ref(&b));
         assert_eq!(s.path_of(&b).unwrap(), dir.join("a.mp4"));
         // Tags added, the title kept; the data kept.
         assert_eq!(it.title, "Welcome");
@@ -1173,8 +1204,8 @@ mod tests {
         );
         assert_eq!(set_items(&s, "5e70000000000002"), (vec![a.clone()], 1));
         // Marks moved, once a holder.
-        assert_eq!(s.marked("show"), [a.clone()]);
-        assert_eq!(s.marked("planner"), [a.clone()]);
+        assert_eq!(s.marked("show"), std::slice::from_ref(&a));
+        assert_eq!(s.marked("planner"), std::slice::from_ref(&a));
         // Its file in the trash under its id, with what it had.
         assert!(!dir.join("Sunday/b.mp4").exists());
         assert!(
@@ -1251,7 +1282,7 @@ mod tests {
         let mut show = vec![a.clone(), b.clone()];
         show.sort();
         assert_eq!(s.marked("show"), show);
-        assert_eq!(s.marked("planner"), [a.clone()]);
+        assert_eq!(s.marked("planner"), std::slice::from_ref(&a));
         let (ch, _, _) = s.changes(seq, Duration::ZERO);
         assert_eq!(ch[0].kind, "unmerged");
         assert_eq!(ch[0].detail, Some(json!({"from": a})));
@@ -1265,7 +1296,7 @@ mod tests {
             json!({"keep": a, "drop": [b], "by": "Ann", "confirm": true}),
         )
         .unwrap();
-        assert_eq!(ids(&r["merged"]), [b.clone()]);
+        assert_eq!(ids(&r["merged"]), std::slice::from_ref(&b));
         let r = ask(&s, &admin(), kinds::RESTORE, json!({"id": b, "as": "new"})).unwrap();
         let new = r["id"].as_str().unwrap().to_owned();
         assert_ne!(new, b);
@@ -1314,7 +1345,7 @@ mod tests {
         let r = s
             .merge(&admin(), &a, std::slice::from_ref(&b), "Ann", None, false)
             .unwrap();
-        assert_eq!(ids(&r["merged"]), [b.clone()]);
+        assert_eq!(ids(&r["merged"]), std::slice::from_ref(&b));
         let mut atts: Vec<(String, String)> = s
             .item(&a)
             .unwrap()

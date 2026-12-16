@@ -683,8 +683,116 @@ recording (the program's `--recordings DIR`, default `recordings` in its state f
 crash-safe to the last two seconds. `record_stop` ends it; `GET /api/v1/recordings` lists
 them. `soundcheck {"name": "Sunday" | null}` plays a recording in place of the live
 inputs, `soundcheck_transport {"action": "play" | "pause" | "locate" | "loop", "seconds",
-"on"}` moves it, and `soundcheck_live {"n", "live": true}` keeps a channel live. Details:
-`media/idn-mixer/README.md`.
+"on"}` moves it, and `soundcheck_live {"n", "live": true}` keeps a channel live.
+`soundcheck_loop {"from": 30, "to": {"marker": 4}, "speed": 0.75}` loops a section
+(seconds or markers) at 0.5–1.5× with the pitch kept, every track on one timeline, until
+`{"on": false}` lets it go; the state's `soundcheck.position` stays in recording time and
+`soundcheck.section` shows the loop. Details: `media/idn-mixer/README.md`.
+
+**Markers in a recording** (spec §M.13). `record_marker {"name", "color", "kind", "data",
+"ago_ms"}` (all optional) places a marker in the recording being made, at the sample it
+is at now, less `ago_ms` for a press that came late. `marker_add {"recording", "at"
+(seconds), "name", "color", "kind", "data"}`, `marker_set {"recording", "id", …, "at"}`
+(only the keys given change; `""` clears a colour or kind, `"data": null` the data) and
+`marker_delete {"recording", "id"}` work on any recording; a place past a finished
+recording's end is refused. A marker is `{id, at_samples, at_s, name, color, kind, data,
+by}`: `id` never changes and is never used again in that recording, no name gives
+"Marker N", `data` is your own JSON (at most 1 KB), `by` the caller's name. Each command
+answers `{"marker": …}` and is an event on the push channel: `marker_added`,
+`marker_changed`, `marker_deleted` with `recording` and `marker`. They work while the desk
+is locked. `GET /api/v1/recordings` gives each recording's `markers` and `start_site_ns`
+(the site time of its first sample, ns; null without a site clock); the state's `record`
+gives the current recording's. Markers are in `markers.json` beside `session.json`
+(synced at each change: they survive a crash), and at the stop and after each change to a
+finished recording in each track WAV's `cue ` and `LIST`/`adtl` `labl` chunks, which
+other audio editors show. Hosted: `Console::record_marker`, `marker_add`, `marker_set`,
+`marker_delete`, `markers`; typed: `Command::RecordMarker`, `MarkerAdd`, `MarkerSet`,
+`MarkerDelete`.
+
+**Track player** (spec §M.32). Plays prepared stems (click, guide, band parts) onto desk
+channels in place of their inputs. A track is a folder of WAV stems plus `track.json`
+(`name`, `tempo_bpm`, `time_signature`, `count_in` `"own" | "desk"`, `stems [{file, role,
+name, channels}]`, `sections [{name, at, kind, color}]`) in the tracks folder (`--tracks
+DIR`, default `tracks` in the state folder); `GET /api/v1/tracks` lists them. Another rate
+is converted on load. `player_patch {"role", "channel": n | null}` puts a stem role on a
+channel (kept with the desk); `player_load {"tracks": ["Song A", "Song B"]}` loads a set
+list (`[]` unloads), then `player_play {"track", "section"}`, `player_pause`, `player_stop
+{"fade_s"}`, `player_next` (no gap), `player_jump {"section", "now"}` (at the bar line, or
+at once), `player_loop {"section", "on"}` (sample-exact) and `player_count_in {"bars"}`
+(the desk's click on the click role's channel). The player and a soundcheck are one at a
+time. A channel's `iem_only: true` feeds the IEM mixes only: never main, groups, auxes,
+fx, stream, matrix or a recording (for the click and guide). The state's `player` gives
+the set, position, section, loop, queued jump, `unpatched` roles and `underruns`; the push
+channel's `player` topic sends the position about ten times a second while playing;
+events `player_track`, `player_section`, `player_ended`, `player_failed`. Hosted:
+`Console::player_load`, `player_play`, … `player_patch`, `player_state`, `tracks`; typed:
+`Command::PlayerLoad` … `PlayerPatch`.
+
+**Offline desk and exports** (idn-mixer.md §M.33). `Console::start_offline(OfflineConfig
+{ recording, state_dir, card_out, exports, .. })` (or `idn mixer --offline <recording's
+folder>`) starts a second desk on a recording: at the recording's rate, on the settings
+saved with it (`desk.json`), the recording loaded in the soundcheck player. It takes every
+desk command. It has no Node, no in-ear flow, no X32, and no output of its own on the
+network; give it one with `endpoint_add {name, bus: "main" | n}`, which makes an ordinary
+IDN source of that mix (nothing takes it in by itself). `render {recording?, from?, to?,
+what, format, loudness?, fades?, name?, tags?, chapters?}` (`Console::render`,
+`Command::Render`) makes an export in a new folder of the exports folder, faster than real
+time: `what` is one or a list of `"main"`, `{"bus": n}`, `"stems"`, `"tracks"`; `format`
+`"wav"`, `"mp3"`, `"opus"`, `"flac"` (the last three need the `ffmpeg` program in IDN's
+programs folder); `from`/`to` are seconds or `{"marker": id}`. Progress: `GET
+/api/v1/render` or `Console::render_state()`; end: events `render_done` / `render_failed`;
+`render_cancel {id?}` gives one up. A plugin the machine doesn't have passes sound through
+and is listed in a `plugins_missing` event.
+
+**Mix moves** (idn-mixer.md §M.35). While a desk records, every change of its settings
+is written beside the recording in `moves.jsonl`: a first line `{"at": 0, "rate", "base":
+"desk.json"}`, then one `{"at": SAMPLE, "set": PATCH}` a change, `PATCH` a JSON merge patch
+of the settings with only what changed (an array's elements by their index from 0:
+`{"channels": {"2": {"fader": -6.0}}}`), no plugin states and nothing kept with the desk.
+`moves {recording, from?, to?, channel?, control?}` (`Console::moves`) reads them;
+`moves_set {recording, changes: [{"at" | "at_s", "set"}], replace?}` (`Console::moves_set`)
+adds or replaces them, refused while that recording is being made. An offline desk plays
+the loaded recording's moves as the soundcheck plays and in its exports (`moves_play
+{on}`, on by default); `moves_ignore {channel?, control?, on}` leaves a channel or a
+control to the hand; `moves_record {on}` writes changes made by hand while it plays into
+the recording's moves, replacing the old moves of each control touched over the time it
+was touched. The state's `moves` says what is loaded; `GET /api/v1/recordings` entries
+say `"moves": true` when a recording has them; failures are `moves_failed` events.
+
+**An offline desk on a chosen machine** (idn-node.md §N.49). A program that doesn't host
+the desk asks a Node to start one as a process: `Handle::offline_desk(&json!({"recording":
+NAME_OR_ITEM_ID, "start": true}))` on this machine, `Handle::offline_desk_on(machine, …)`
+on another machine of the site (through the Node's connection: `<offline_desk json="…"
+[to="MACHINE"]/>`). The answer is `{"state": "none" | "fetching" | "running" | "failed",
+…}`; running, it has the API's `port` on that machine, and `address`, `lan_port` and `key`
+for reaching it from another: `https://ADDRESS:LAN_PORT/api/v1/…` with a site token for
+the desk, or logged in with the key (`POST /api/v1/login {"password": KEY}`). A recording
+the machine doesn't hold is fetched from the site's library first (`fetching`, with `done`
+and `size` bytes; ask again). `{"start": false}` stops it; `{}` tells how it is. One per
+machine. That machine needs the `idn` program in IDN's programs folder (and `idn-plugin-host`
+for plugins, `ffmpeg` for MP3, Opus and FLAC exports). Its exports go in the media
+folder's `Exports`. Started beside a live desk it runs all the same, says `beside_live`,
+and the Node raises `offline_desk_beside_live`.
+
+**Recordings: format, desk settings, waveform data, place** (spec §M.34). The desk's
+`record_format` is `"float32"` (default) or `"pcm24"`, fixed for a recording at its start
+(`session.json`'s `format`). Each recording keeps the desk's settings as it started and as
+it stopped (`desk.json`, `desk-end.json`, as a snapshot holds them): `recording_desk
+{"recording", "end"}` answers `{"desk": …}`, `snapshot_from_recording {"recording",
+"name", "end", "include_iem"}` saves them as a snapshot. Each track has a peaks file
+(`NN Name.peaks`: min/max of every 256 samples, 8-bit), written as it records;
+`GET /api/v1/peaks?recording=NAME&track=N&level=4096&from=S&to=S` → `{"rate", "level",
+"from", "frames", "growing", "min", "max"}` (404 when missing; `peaks_make {"recording"}`
+makes them in the background: `peaks_done` / `peaks_failed`). With a media library
+(`ConsoleConfig::library`, `--library DIR`, else the Node's media folder when it is the
+site's library; `Console::use_library`) new recordings go in its `Recordings/` while
+`recordings_place` is `"library"` (default; `"folder"`: the desk's recordings folder),
+marked growing (`recording.lock`) while they record. `GET /api/v1/recordings` lists both
+places, each entry with `place` and `peaks`; `recording_move {"recording", "to": "library"
+| "folder"}` moves a finished one (`recording_moved` / `recording_move_failed`). Hosted:
+`Console::recording_desk`, `snapshot_from_recording`, `peaks`, `peaks_make`,
+`recording_move`, `use_library`; typed: `Command::RecordingDesk`, `SnapshotFromRecording`,
+`PeaksMake`, `RecordingMove`.
 
 **Who listens to each output.** The state's `listeners`: `{"desk": [...], "<endpoint id>":
 [...]}`, the desk's own output and each endpoint's, every receiver connected as `{name,
@@ -897,6 +1005,35 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     a program hosting a library itself gives a place with
     `LibraryServer::set_sync_place(Some(place))` (`idn_cloud::SyncPlace`);
     the `Place` trait and `FolderPlace` are public in `idn_library::sync`.
+  - Sync size limit: `Library::set_sync_max_mb(mb)` (administrators;
+    `idn.library.settings {"sync_max_mb"}`; MB, 1 MB = 1 MiB; default 1024, `0` no
+    limit, at most 1 048 576), shown in `space()` as `sync_max_mb`. A file over it still
+    travels as an entry: other campuses list it `not_local` with `"too_big": true`
+    (`Item::too_big`), and only its bytes stay put. Each campus applies its own limit to
+    what it fetches by itself; a pin or `fetch_here(ids)` fetches a `too_big` item
+    anyway (the campus that has it puts it in the shared place when asked, which takes
+    a sync pass or two). A campus puts a file over its own limit in the shared place
+    only when another campus asks for it. Lowering the limit deletes no copy already
+    made; raising it copies what it now allows at the next pass.
+  - Recordings (idn-extensions.md §E.12.11.5): a folder directly in the library's
+    `Recordings/` that holds a `session.json` (a desk's multitrack) is one item of kind
+    `recording`, its path the folder's, its size the folder's total; the files in it are
+    not items. `Item::recording` holds its facts (`rate`, `tracks` with each track's
+    `files` and `bytes`, `seconds`, `bytes`, `format`, `marker_count`, `start`,
+    `start_site_ns`, `growing`, `desk`); its `duration` is its `seconds`. The markers
+    themselves come with `Library::recording(id)` (its `recording.markers`), not with
+    every listing. From another
+    machine of the campus: `Library::recording(id)` (facts and files),
+    `recording_files(id)` (each file's path in it and bytes), `recording_link(id, file)`
+    (a link with byte ranges, as `link`'s) and `recording_fetch(id, file, to, progress)`
+    (file id `lib:ID/FILE`). A path out of the folder (`..`, absolute, a link leading
+    out) is refused. A recording is never synced between campuses (no entry, no bytes,
+    whatever the size limit or its sets) and can't be merged. It goes into the trash
+    and back as a whole folder; it stays in `Recordings/` (a move elsewhere is refused);
+    nothing is moved or uploaded into its folder. While the desk writes it
+    (`idn_library::recording::mark_growing(dir)` / `clear_growing(dir)`, the file
+    `recording.lock`; stale after a minute with no file written) it is `growing`: delete
+    and move are refused and the cloud backup leaves it out of that copy.
   - Show boxes use `Library::find(member)` and `library::cache::Cache`.
     `Cache::pins(holder, "set"|"add"|"remove", ids)` pins items per holder (an item stays
     while any holder pins it; at most 10,000 per holder and 64 holders; `pin(ids)` is
@@ -1631,7 +1768,9 @@ membership of the test's own. Several sites run side by side in one process.
   `lib_item`/`lib_move`/`lib_delete` take those ids; `GET proxy?id=` (and `HEAD`) is the
   item's preview copy (`video/mp4`) with byte ranges: `206` with `Content-Range`, at most
   8 MiB an answer, `416` for a range past its end, `404` when it has none;
-  `lib_previews {on?, height?, kbps?}` → `{ok, previews}` changes the copies' settings; `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
+  `lib_previews {on?, height?, kbps?}` → `{ok, previews}` changes the copies' settings;
+  `lib_sync_max_mb {mb?}` → `{ok, sync_max_mb}` the library's sync size limit (MB, `0`
+  no limit; none given: as it is); `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
   refused while a program holds it in use unless `confirm` types back its file's name
   or id (`overridden` names the holders); `lib_move {id, folder, confirm?}` keeps the id
   and answers `{id, path}`; `lib_item` answers the item. Changes need the Node (without

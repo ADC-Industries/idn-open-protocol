@@ -2,6 +2,7 @@ use super::*;
 use crate::dsp::to_db;
 use idn_common::sync::LockOk as _;
 
+mod iem_only;
 mod inserts;
 mod levels;
 mod processing;
@@ -10,7 +11,9 @@ mod routing;
 
 fn sine(freq: f32, amp: f32, start: usize) -> Vec<f32> {
     (0..BLOCK)
-        .map(|i| amp * (2.0 * std::f32::consts::PI * freq * (start + i) as f32 / rate()).sin())
+        .map(|i| {
+            amp * (2.0 * std::f32::consts::PI * freq * (start + i) as f32 / DEFAULT_RATE).sin()
+        })
         .collect()
 }
 

@@ -2,8 +2,9 @@ IDN Open Protocol
 Copyright (c) 2026 ADC Industries
 
 IDN's own code is licensed under the MIT License or the Apache License 2.0, at your
-option (LICENSE-MIT, LICENSE-APACHE), except the OBS plugin (media/idn-obs,
-media/idn-obs-loader), which is GPL-2.0-or-later.
+option (LICENSE-MIT, LICENSE-APACHE), except the example OBS plugin (media/idn-obs,
+media/idn-obs-loader), which is GPL-2.0-or-later. The kit it is built on
+(media/idn-plugin-kit) is MIT OR Apache-2.0.
 
 This repository also contains third-party code and data, each under its own licence.
 The licence files stay in each folder named below.

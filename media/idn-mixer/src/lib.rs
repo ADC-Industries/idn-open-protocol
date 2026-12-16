@@ -15,9 +15,12 @@ pub mod iem;
 pub mod netaudio;
 pub mod osc;
 
+pub mod player;
 pub mod plugins;
 pub mod program;
 pub mod record;
+pub mod render;
+pub mod stretch;
 pub mod surface;
 pub mod switchers;
 pub mod x32;
