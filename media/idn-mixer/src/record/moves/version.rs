@@ -203,6 +203,9 @@ pub struct Version {
     pub rate: u32,
     /// In order of their samples (those at one sample in the file's order).
     pub lines: Vec<VersionLine>,
+    /// The edit list whose timeline its samples are on (§M.37): made with that list
+    /// open. `None`: in recording time.
+    pub edit: Option<String>,
 }
 
 impl Version {
@@ -211,6 +214,7 @@ impl Version {
             name: name.to_owned(),
             rate,
             lines: Vec::new(),
+            edit: None,
         }
     }
 
@@ -245,6 +249,7 @@ impl Version {
                 && let Some(r) = l["rate"].as_u64().and_then(|r| u32::try_from(r).ok())
             {
                 v.rate = r;
+                v.edit = l["edit"].as_str().map(str::to_owned);
             }
         }
         v.sort();
@@ -268,8 +273,11 @@ impl Version {
 
     /// As the file holds it.
     pub fn text(&self) -> String {
-        let mut t =
-            json!({"at": 0, "rate": self.rate, "base": FILE, "version": self.name}).to_string();
+        let mut head = json!({"at": 0, "rate": self.rate, "base": FILE, "version": self.name});
+        if let Some(e) = &self.edit {
+            head["edit"] = json!(e);
+        }
+        let mut t = head.to_string();
         t.push('\n');
         for l in &self.lines {
             t.push_str(&l.json().to_string());
@@ -428,6 +436,72 @@ impl Version {
                 .into_iter()
                 .map(|(at, paths)| VersionLine::Release { at, paths }),
         );
+    }
+
+    /// Its lines moved as a ripple of an edit list moved the sound on its timeline
+    /// (§M.37): those from sample `from` on by `by`; a ripple that closes a span (`by`
+    /// below 0) takes those in it to where it was cut (`from + by`). Only the controls
+    /// `moves` names go (a set by its leaves, a release by its paths): a line of those and
+    /// others is split in two, the others' part staying. Nothing goes before 0. Whether
+    /// any line moved.
+    pub fn rippled(&mut self, from: u64, by: i64, moves: impl Fn(&[String]) -> bool) -> bool {
+        if by == 0 {
+            return false;
+        }
+        let cut = from.saturating_add_signed(by.min(0));
+        let place = |at: u64| {
+            if at >= from {
+                Some(at.saturating_add_signed(by))
+            } else if at >= cut {
+                Some(cut)
+            } else {
+                None
+            }
+        };
+        let mut moved = false;
+        let mut out = Vec::with_capacity(self.lines.len());
+        for l in std::mem::take(&mut self.lines) {
+            let Some(to) = place(l.at()).filter(|t| *t != l.at()) else {
+                out.push(l);
+                continue;
+            };
+            match l {
+                VersionLine::Set { at, set } => {
+                    let (go, stay): (Vec<_>, Vec<_>) =
+                        leaves(&set).into_iter().partition(|(k, _)| moves(k));
+                    if go.is_empty() {
+                        out.push(VersionLine::Set { at, set });
+                    } else if stay.is_empty() {
+                        moved = true;
+                        out.push(VersionLine::Set { at: to, set });
+                    } else {
+                        moved = true;
+                        out.push(VersionLine::Set {
+                            at,
+                            set: from_leaves(stay),
+                        });
+                        out.push(VersionLine::Set {
+                            at: to,
+                            set: from_leaves(go),
+                        });
+                    }
+                }
+                VersionLine::Release { at, paths } => {
+                    let (go, stay): (Vec<Keys>, Vec<Keys>) =
+                        paths.into_iter().partition(|p| moves(p));
+                    if !stay.is_empty() {
+                        out.push(VersionLine::Release { at, paths: stay });
+                    }
+                    if !go.is_empty() {
+                        moved = true;
+                        out.push(VersionLine::Release { at: to, paths: go });
+                    }
+                }
+            }
+        }
+        self.lines = out;
+        self.sort();
+        moved
     }
 
     /// The moves to play: `recorded` with this version over them. A leaf the version
@@ -672,6 +746,75 @@ mod tests {
             json!({"fader": -2.0, "mute": false})
         );
         assert_eq!(p.at(300)["channels"][0]["fader"], json!(-3.0));
+    }
+
+    /// A ripple of an edit list moves the lines from its place on; one that closes a span
+    /// takes the lines in it to the cut, and nothing before 0; one of some controls only
+    /// moves their part of a line, a release by its paths.
+    #[test]
+    fn a_ripple_moves_the_lines_after_it() {
+        let mut all = Version::new("a", 48_000);
+        all.add([
+            VersionLine::Set {
+                at: 50,
+                set: fader(0, 0, -1.0).set,
+            },
+            VersionLine::Set {
+                at: 150,
+                set: fader(0, 0, -2.0).set,
+            },
+            VersionLine::Set {
+                at: 250,
+                set: json!({"channels": {"0": {"fader": -3.0}, "1": {"fader": -4.0}}}),
+            },
+            VersionLine::Release {
+                at: 300,
+                paths: vec![keys_of("channels.0.fader"), keys_of("channels.1.fader")],
+            },
+        ]);
+        let ats = |v: &Version| v.lines.iter().map(VersionLine::at).collect::<Vec<u64>>();
+        // Every control: the 100 samples before 200 cut away, then opened again.
+        let mut v = all.clone();
+        assert!(v.rippled(200, -100, |_| true));
+        assert_eq!(ats(&v), [50, 100, 150, 200]);
+        assert!(v.rippled(100, 100, |_| true));
+        assert_eq!(ats(&v), [50, 200, 250, 300]);
+        assert!(!v.rippled(400, 50, |_| true), "nothing from there on");
+        assert!(!v.rippled(100, 0, |_| true));
+        // Not before 0.
+        let mut v = all.clone();
+        assert!(v.rippled(100, -500, |_| true));
+        assert_eq!(ats(&v), [0, 0, 0, 0]);
+        // Channel 1's controls only.
+        let mut v = all.clone();
+        assert!(v.rippled(200, 1000, |k| k.get(1).is_some_and(|n| n == "1")));
+        assert_eq!(
+            v.lines,
+            [
+                all.lines[0].clone(),
+                all.lines[1].clone(),
+                VersionLine::Set {
+                    at: 250,
+                    set: json!({"channels": {"0": {"fader": -3.0}}})
+                },
+                VersionLine::Release {
+                    at: 300,
+                    paths: vec![keys_of("channels.0.fader")]
+                },
+                VersionLine::Set {
+                    at: 1250,
+                    set: json!({"channels": {"1": {"fader": -4.0}}})
+                },
+                VersionLine::Release {
+                    at: 1300,
+                    paths: vec![keys_of("channels.1.fader")]
+                },
+            ]
+        );
+        assert!(
+            !all.clone()
+                .rippled(200, 1000, |k| k.first().is_some_and(|t| t == "main"))
+        );
     }
 
     #[test]

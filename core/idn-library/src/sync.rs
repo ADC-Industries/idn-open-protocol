@@ -1447,10 +1447,41 @@ fn item_json(e: &Entry) -> Value {
     v
 }
 
-/// What sync takes along of a set.
+/// What sync takes along of a set: with its entries and folders (by id; an entry
+/// without its `rev`, which is each campus's own count) and its layout, where it has any.
 fn set_json(s: &Set) -> Value {
-    json!({"name": s.name, "parent": s.parent, "holder": s.holder, "items": s.items,
-        "children": s.children, "rights": s.rights.as_ref().map(index::Rights::to_json)})
+    let mut v = json!({"name": s.name, "parent": s.parent, "holder": s.holder, "items": s.items,
+        "children": s.children, "rights": s.rights.as_ref().map(index::Rights::to_json)});
+    if s.entries.is_empty() && s.folders.is_empty() {
+        // (Only media items: their order is the layout, as before there were layouts.)
+        return v;
+    }
+    let entries: Map<String, Value> = s
+        .entries
+        .iter()
+        .map(|(id, e)| (id.clone(), entry_json(e)))
+        .collect();
+    let folders: Map<String, Value> = s
+        .folders
+        .iter()
+        .map(|(id, f)| (id.clone(), f.to_json()))
+        .collect();
+    v["entries"] = Value::Object(entries);
+    v["folders"] = Value::Object(folders);
+    v["layout"] = json!(s.layout);
+    v["layout_at"] = json!(s.layout_at);
+    v
+}
+
+/// What sync takes along of a set's entry: as the API answers it, without what is each
+/// campus's own (its `rev`, whether its item is missing here).
+fn entry_json(e: &index::SetEntry) -> Value {
+    let mut v = e.to_json();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("rev");
+        m.remove("missing");
+    }
+    v
 }
 
 /// Top-level set `top` and every set under it, the top first.
@@ -1476,11 +1507,12 @@ fn link_items(ix: &Index, sets: &[String]) -> BTreeSet<String> {
     let travels = |id: &str| ix.items.get(id).is_some_and(|e| !e.local_only());
     let mut out = BTreeSet::new();
     for s in sets {
-        for id in ix
-            .sets
-            .get(s)
-            .map(|s| s.items.as_slice())
-            .unwrap_or_default()
+        let Some(set) = ix.sets.get(s) else { continue };
+        // (Its media items, and the items its entries have as their content.)
+        for id in set
+            .items
+            .iter()
+            .chain(set.entries.values().filter_map(|e| e.item.as_ref()))
         {
             let id = ix.resolve(id);
             if travels(id) {
@@ -1758,6 +1790,8 @@ fn take_one(
                 return Some(false);
             }
             let was = r["was"].as_str();
+            // (Whether this campus made a layout of its own since both last agreed.)
+            let mut own_layout = false;
             let taken = match &mine {
                 // Changed here since (sent or not): merged from where both started, what
                 // each side added and removed kept. The same at both campuses: the one
@@ -1768,6 +1802,7 @@ fn take_one(
                     let anc = was
                         .and_then(|w| l.hist.get(&id)?.iter().find(|h| hash(h) == w).cloned())
                         .unwrap_or_else(|| common(m, now));
+                    own_layout = !m["layout"].is_null() && lists(&anc) != lists(m);
                     if me < from {
                         merge_sets(&anc, now, m)
                     } else {
@@ -1780,6 +1815,27 @@ fn take_one(
             // never sends it on as deleted.)
             if mine.as_ref() != Some(&taken) && !put_set(ix, &id, &taken, top) {
                 return Some(false);
+            }
+            // A layout made here since both agreed, and the other campus's newer one
+            // held: said, so whoever made the one here can be told.
+            if let Some(m) = &mine
+                && own_layout
+                && taken["layout_at"] != m["layout_at"]
+                && lists(&taken) != lists(m)
+            {
+                let campus = l
+                    .far
+                    .get(from)
+                    .and_then(|a| a["name"].as_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(from);
+                let rev = ix.sets.get(&id).map_or(0, |s| s.rev);
+                ix.note_with(
+                    "set_changed",
+                    &id,
+                    Some(json!({"what": "layout", "rev": rev,
+                        "replaced": {"at": m["layout_at"], "by": {"campus": campus}}})),
+                );
             }
             // (Agreed as theirs: what the merge added is sent on against it.)
             l.sets.insert(id, now.clone());
@@ -2026,6 +2082,7 @@ fn put_set(ix: &mut Index, id: &str, v: &Value, top: &str) -> bool {
         return false;
     }
     let rev = ix.sets.get(id).map_or(0, |s| s.rev) + 1;
+    let old = ix.sets.get(id).cloned();
     let parent = if id == top {
         None
     } else {
@@ -2039,7 +2096,54 @@ fn put_set(ix: &mut Index, id: &str, v: &Value, top: &str) -> bool {
     let deep = parent
         .as_deref()
         .is_some_and(|p| ix.set_depth(p) + 1 > index::MAX_SET_DEPTH);
-    if items.len() > index::MAX_SET_ITEMS || deep {
+    let entries: BTreeMap<String, index::SetEntry> = v["entries"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| index::is_id(k))
+        .filter_map(|(k, e)| {
+            let mut e = index::SetEntry::from_json(e)?;
+            e.id.clone_from(k);
+            // (Its count here: on from what it was when it differs.)
+            let was = ix.sets.get(id).and_then(|s| s.entries.get(k));
+            e.rev = match was {
+                Some(w) if entry_json(w) == entry_json(&e) => w.rev,
+                Some(w) => w.rev + 1,
+                None => 1,
+            };
+            Some((k.clone(), e))
+        })
+        .collect();
+    let folders: BTreeMap<String, index::SetFolder> = v["folders"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| index::is_id(k))
+        .filter_map(|(k, f)| {
+            let mut f = index::SetFolder::from_json(f)?;
+            f.id.clone_from(k);
+            Some((k.clone(), f))
+        })
+        .collect();
+    let layout: BTreeMap<String, Vec<String>> = v["layout"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.is_empty() || index::is_id(k))
+        .map(|(k, l)| {
+            let ids = l
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().filter(|i| index::is_id(i)).map(str::to_owned))
+                .collect();
+            (k.clone(), ids)
+        })
+        .collect();
+    if items.len() + entries.len() > index::MAX_SET_ITEMS
+        || folders.len() > index::MAX_SET_FOLDERS
+        || deep
+    {
         idn_open_protocol::log::log(&format!(
             "library: sync: set {id} not taken in: more than {} items or {} levels deep",
             index::MAX_SET_ITEMS,
@@ -2058,8 +2162,41 @@ fn put_set(ix: &mut Index, id: &str, v: &Value, top: &str) -> bool {
             children: strings("children"),
             rights: index::Rights::from_json(&v["rights"]),
             rev,
+            entries,
+            folders,
+            layout,
+            // (A set of media items alone has no layout of its own to be newer.)
+            layout_at: v["layout_at"].as_u64().unwrap_or(0),
+            layout_by: old.as_ref().and_then(|o| o.layout_by.clone()),
         },
     );
+    if let Some(s) = ix.sets.get_mut(id) {
+        // (Whatever the place gave: every item, entry and folder once in the layout; a
+        // layout given holds the items' order too.)
+        if !v["layout"].is_null() {
+            s.items_follow_layout();
+        }
+        s.settle();
+    }
+    // Entries that came in beside one changed here too: said, for whoever picks.
+    let conflicts: Vec<String> = ix.sets.get(id).map_or(Vec::new(), |s| {
+        s.entries
+            .values()
+            .filter(|e| {
+                e.conflict_of.is_some()
+                    && old.as_ref().is_none_or(|o| !o.entries.contains_key(&e.id))
+            })
+            .map(|e| e.id.clone())
+            .collect()
+    });
+    if !conflicts.is_empty() {
+        ix.note_with(
+            "set_changed",
+            id,
+            Some(json!({"what": "entries", "rev": rev, "added": conflicts,
+                "conflicts": conflicts})),
+        );
+    }
     if parent.is_none() && !ix.top_sets.iter().any(|t| t == id) {
         ix.top_sets.push(id.to_owned());
     }
@@ -2073,10 +2210,11 @@ fn put_set(ix: &mut Index, id: &str, v: &Value, top: &str) -> bool {
 /// `top`'s sync never agreed (one added here).
 fn used_here(ix: &Index, top: &str, l: &Link, id: &str) -> bool {
     ix.holders(id).iter().any(|h| !h.contains('@'))
-        || ix
-            .sets
-            .values()
-            .any(|s| s.items.iter().any(|i| i == id) && !under_top(ix, top, &s.id))
+        || ix.sets.values().any(|s| {
+            (s.items.iter().any(|i| i == id)
+                || s.entries.values().any(|e| e.item.as_deref() == Some(id)))
+                && !under_top(ix, top, &s.id)
+        })
         || ix
             .items
             .values()
@@ -2149,7 +2287,180 @@ fn common(a: &Value, b: &Value) -> Value {
             out[k] = Value::Null;
         }
     }
+    // Entries and folders: those both have alike. The layout: what both have in a list.
+    for k in ["entries", "folders"] {
+        let both: Map<String, Value> = b[k]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(id, x)| a[k].get(id.as_str()) == Some(*x))
+            .map(|(id, x)| (id.clone(), x.clone()))
+            .collect();
+        if !a[k].is_null() || !b[k].is_null() {
+            out[k] = Value::Object(both);
+        }
+    }
+    if !b["layout"].is_null() {
+        let mine = placed(a);
+        let mut layout = lists(b);
+        for l in layout.values_mut() {
+            l.retain(|x| mine.contains(x));
+        }
+        out["layout"] = json!(layout);
+        out["layout_at"] = json!(0);
+    }
     out
+}
+
+/// A set's layout as sync carries it: its lists by folder (`""`: its top). One without
+/// (media items alone): its items as its top's list.
+fn lists(v: &Value) -> BTreeMap<String, Vec<String>> {
+    let ids = |l: &Value| -> Vec<String> {
+        l.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    match v["layout"].as_object() {
+        Some(m) => m.iter().map(|(k, l)| (k.clone(), ids(l))).collect(),
+        None => [(String::new(), ids(&v["items"]))].into(),
+    }
+}
+
+/// Every id a set's layout places.
+fn placed(v: &Value) -> BTreeSet<String> {
+    lists(v).into_values().flatten().collect()
+}
+
+/// The folder (`""`: the top) whose list of `layout` holds `id`.
+fn list_of<'a>(layout: &'a BTreeMap<String, Vec<String>>, id: &str) -> Option<&'a str> {
+    layout
+        .iter()
+        .find(|(_, l)| l.iter().any(|x| x == id))
+        .map(|(k, _)| k.as_str())
+}
+
+/// The entries of `mine` and `theirs` as one, from where both started (`base`): one that
+/// only one side changed, added or took away is as that side has it. One both changed,
+/// each its own way, is kept twice: `theirs` under its id, `mine` beside it under an id
+/// made from both (the same at every campus), saying whose second it is (`conflict_of`).
+/// One a side took away and the other changed stays, as changed. The merged entries, and
+/// the seconds made (each with the entry it stands beside).
+fn merge_entries(
+    base: &Value,
+    mine: &Value,
+    theirs: &Value,
+) -> (Map<String, Value>, Vec<(String, String)>) {
+    use sha2::{Digest, Sha256};
+    let ids: BTreeSet<&String> = [base, mine, theirs]
+        .iter()
+        .filter_map(|v| v["entries"].as_object())
+        .flat_map(|m| m.keys())
+        .collect();
+    let mut out = Map::new();
+    let mut seconds = Vec::new();
+    for id in ids {
+        let of = |v: &Value| v["entries"].get(id.as_str()).cloned();
+        let (b, m, t) = (of(base), of(mine), of(theirs));
+        let one = if m == b || m == t {
+            t
+        } else if t == b {
+            m
+        } else {
+            match (m, t) {
+                (Some(m), Some(t)) => {
+                    let second = idn_common::hex::hex(
+                        &Sha256::digest(format!("{id}{}", canonical(&m)).as_bytes())[..8],
+                    );
+                    let mut m = m;
+                    m["id"] = json!(second);
+                    m["conflict_of"] = json!(id);
+                    out.insert(second.clone(), m);
+                    seconds.push((second, id.clone()));
+                    Some(t)
+                }
+                (m, t) => m.or(t),
+            }
+        };
+        if let Some(e) = one {
+            out.insert(id.clone(), e);
+        }
+    }
+    (out, seconds)
+}
+
+/// The layout and folders of `mine` and `theirs` as one: the newest whole (`layout_at`;
+/// `theirs` when they are as new), and what the older side made since `base` that the
+/// newest doesn't place put at the end of the folder it was made in, or of the top when
+/// the newest has no such folder; a folder only the older side has is kept, at the end
+/// of its parent, when it holds any of those. Into `out` (`folders`, `layout`,
+/// `layout_at`).
+fn merge_layout(out: &mut Value, base: &Value, mine: &Value, theirs: &Value) {
+    let at = |v: &Value| v["layout_at"].as_u64().unwrap_or(0);
+    let (new, old) = if at(mine) > at(theirs) {
+        (mine, theirs)
+    } else {
+        (theirs, mine)
+    };
+    let mut layout = lists(new);
+    let mut folders: Map<String, Value> = new["folders"].as_object().cloned().unwrap_or_default();
+    let was = placed(base);
+    let now: BTreeSet<String> = layout.values().flatten().cloned().collect();
+    let old_lists = lists(old);
+    let old_folder = |id: &str| old["folders"].get(id).filter(|f| f.is_object());
+    // What the older side placed since, and the newest places nowhere.
+    let made: Vec<(&String, &String)> = old_lists
+        .iter()
+        .flat_map(|(f, l)| l.iter().map(move |x| (f, x)))
+        .filter(|(_, x)| !was.contains(*x) && !now.contains(*x))
+        .collect();
+    // The older side's own folders that hold any of it (and those they are in).
+    let mut kept: Vec<String> = Vec::new();
+    for (f, x) in &made {
+        if old_folder(x).is_some() {
+            continue;
+        }
+        let mut at = f.as_str();
+        while !at.is_empty() && !folders.contains_key(at) && !kept.iter().any(|k| k == at) {
+            // (One both had, that the newest took away, stays away.)
+            if old_folder(at).is_none() || was.contains(at) || kept.len() > index::MAX_SET_FOLDERS {
+                break;
+            }
+            kept.push(at.to_owned());
+            at = list_of(&old_lists, at).unwrap_or("");
+        }
+    }
+    for f in kept.iter().rev() {
+        let parent = list_of(&old_lists, f)
+            .filter(|p| p.is_empty() || folders.contains_key(*p))
+            .unwrap_or("")
+            .to_owned();
+        let mut folder = old_folder(f).cloned().unwrap_or_default();
+        folder["parent"] = if parent.is_empty() {
+            Value::Null
+        } else {
+            json!(parent)
+        };
+        folders.insert(f.clone(), folder);
+        layout.entry(parent).or_default().push(f.clone());
+        layout.entry(f.clone()).or_default();
+    }
+    for (f, x) in made {
+        if old_folder(x).is_some() {
+            // (A folder of the older side's with nothing new in it goes with its layout.)
+            continue;
+        }
+        let to = if f.is_empty() || folders.contains_key(f.as_str()) {
+            f.clone()
+        } else {
+            String::new()
+        };
+        layout.entry(to).or_default().push(x.clone());
+    }
+    out["folders"] = Value::Object(folders);
+    out["layout"] = json!(layout);
+    out["layout_at"] = json!(at(new));
 }
 
 /// Set `theirs` with what this campus changed since `base` (`mine`): its name and place
@@ -2177,6 +2488,43 @@ fn merge_sets(base: &Value, mine: &Value, theirs: &Value) -> Value {
             }
         }
         out[k] = json!(t);
+    }
+    if [base, mine, theirs]
+        .iter()
+        .all(|v| v["entries"].is_null() && v["folders"].is_null())
+    {
+        // (Media items alone, on every side: as sets always merged.)
+        return out;
+    }
+    let (entries, seconds) = merge_entries(base, mine, theirs);
+    out["entries"] = Value::Object(entries);
+    merge_layout(&mut out, base, mine, theirs);
+    // An entry kept twice: its second right after it, wherever it stands.
+    if let Some(layout) = out["layout"].as_object_mut() {
+        for (second, of) in seconds {
+            for l in layout.values_mut().filter_map(Value::as_array_mut) {
+                l.retain(|x| x.as_str() != Some(&second));
+            }
+            let at = layout
+                .values_mut()
+                .filter_map(Value::as_array_mut)
+                .find_map(|l| {
+                    let i = l.iter().position(|x| x.as_str() == Some(&of))?;
+                    Some((l, i))
+                });
+            match at {
+                Some((l, i)) => l.insert(i + 1, json!(second)),
+                None => {
+                    if let Some(top) = layout
+                        .entry(String::new())
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                    {
+                        top.push(json!(second));
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -3203,5 +3551,332 @@ mod tests {
         assert_eq!(st["name"], "South");
         assert_eq!(st["sets"][0]["mode"], "take");
         assert_eq!(st["sets"][0]["campuses"][0]["name"], "North");
+    }
+
+    const E1: &str = "00000000000000e1";
+    const E2: &str = "00000000000000e2";
+    const E3: &str = "00000000000000e3";
+    const F1: &str = "00000000000000f1";
+    const F2: &str = "00000000000000f2";
+    const M1: &str = "0000000000000a01";
+
+    fn entry(id: &str, name: &str) -> Value {
+        json!({"id": id, "kind": "playlist", "name": name})
+    }
+
+    /// A set as sync carries it: entries, folders and a layout.
+    fn rich(entries: &[Value], folders: &[(&str, &str)], layout: Value, at: u64) -> Value {
+        let e: Map<String, Value> = entries
+            .iter()
+            .map(|e| (e["id"].as_str().unwrap().to_owned(), e.clone()))
+            .collect();
+        let f: Map<String, Value> = folders
+            .iter()
+            .map(|(id, name)| {
+                (
+                    (*id).to_owned(),
+                    json!({"id": id, "name": name, "parent": null}),
+                )
+            })
+            .collect();
+        json!({"name": "Sunday", "parent": null, "holder": null, "items": [M1],
+            "children": [], "rights": null, "entries": e, "folders": f, "layout": layout,
+            "layout_at": at})
+    }
+
+    /// An entry only one campus changed is as that campus has it; one both changed is
+    /// kept twice, the second right after the first and saying whose second it is, the
+    /// same whichever campus merges; one a campus took away that the other changed stays.
+    #[test]
+    fn entries_changed_at_two_campuses_are_both_kept() {
+        let base = rich(
+            &[entry(E1, "One"), entry(E2, "Two"), entry(E3, "Three")],
+            &[],
+            json!({"": [E1, M1, E2, E3]}),
+            10,
+        );
+        let mine = rich(
+            &[
+                entry(E1, "One here"),
+                entry(E2, "Two here"),
+                entry(E3, "Three"),
+            ],
+            &[],
+            json!({"": [E1, M1, E2, E3]}),
+            10,
+        );
+        let theirs = rich(
+            &[entry(E1, "One"), entry(E2, "Two there")],
+            &[],
+            json!({"": [E1, M1, E2]}),
+            10,
+        );
+        let got = merge_sets(&base, &mine, &theirs);
+        // Changed here only: as here. Taken away there, untouched here: gone.
+        assert_eq!(got["entries"][E1]["name"], "One here");
+        assert!(got["entries"].get(E3).is_none());
+        // Changed at both: theirs under its id, this one's as its second.
+        assert_eq!(got["entries"][E2]["name"], "Two there");
+        let second = got["entries"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, e)| e["conflict_of"] == E2)
+            .map(|(id, e)| (id.clone(), e.clone()))
+            .expect("the second");
+        assert_eq!(second.1["name"], "Two here");
+        assert_eq!(second.1["id"], second.0.as_str());
+        assert!(index::is_id(&second.0));
+        assert_eq!(got["layout"][""], json!([E1, M1, E2, second.0]));
+        // The same second at the campus that merges the other way round, and taken a
+        // second time nothing more is made.
+        let (again, _) = merge_entries(&base, &mine, &theirs);
+        assert!(again.contains_key(&second.0));
+        assert_eq!(merge_sets(&got, &got, &got)["entries"], got["entries"]);
+        // Taken away here, changed there: stays as changed.
+        let gone_here = rich(&[entry(E1, "One")], &[], json!({"": [E1, M1]}), 10);
+        let got = merge_sets(&base, &gone_here, &theirs);
+        assert_eq!(got["entries"][E2]["name"], "Two there");
+        assert!(
+            got["entries"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|e| e["conflict_of"].is_null())
+        );
+    }
+
+    /// The newest layout holds whole; what the older side made since is put at the end
+    /// of its folder, or of the top when the newest has no such folder, and a folder
+    /// only the older side has is kept when it holds any of it.
+    #[test]
+    fn the_newest_layout_holds_and_nothing_made_is_lost() {
+        let base = rich(
+            &[entry(E1, "One"), entry(E2, "Two")],
+            &[(F1, "Songs")],
+            json!({"": [F1, M1], F1: [E1, E2]}),
+            10,
+        );
+        // Here, later: the folder's order turned round, the item moved into it.
+        let mine = rich(
+            &[entry(E1, "One"), entry(E2, "Two")],
+            &[(F1, "Songs")],
+            json!({"": [F1], F1: [E2, E1, M1]}),
+            30,
+        );
+        // There, earlier: a new entry in the folder, and a new folder with one in it.
+        let theirs = rich(
+            &[entry(E1, "One"), entry(E2, "Two"), entry(E3, "Three")],
+            &[(F1, "Songs"), (F2, "Readings")],
+            json!({"": [M1, F1, F2], F1: [E1, E2], F2: [E3]}),
+            20,
+        );
+        let got = merge_sets(&base, &mine, &theirs);
+        assert_eq!(got["layout_at"], 30);
+        assert_eq!(got["layout"][F1], json!([E2, E1, M1]));
+        assert_eq!(got["layout"][""], json!([F1, F2]));
+        assert_eq!(got["layout"][F2], json!([E3]));
+        assert_eq!(got["folders"][F2]["name"], "Readings");
+        assert!(got["entries"].get(E3).is_some());
+        // The other way round (theirs the newest): the same holds.
+        let got = merge_sets(&base, &theirs, &mine);
+        assert_eq!(got["layout"][F1], json!([E2, E1, M1]));
+        assert_eq!(got["layout"][F2], json!([E3]));
+        // Made in a folder the newest took away: at the end of the top.
+        let no_folder = rich(
+            &[entry(E1, "One"), entry(E2, "Two")],
+            &[],
+            json!({"": [M1, E1, E2]}),
+            40,
+        );
+        let into_folder = rich(
+            &[entry(E1, "One"), entry(E2, "Two"), entry(E3, "Three")],
+            &[(F1, "Songs")],
+            json!({"": [F1, M1], F1: [E1, E2, E3]}),
+            20,
+        );
+        let got = merge_sets(&base, &no_folder, &into_folder);
+        assert_eq!(got["layout"], json!({"": [M1, E1, E2, E3]}));
+        assert_eq!(got["folders"], json!({}));
+        // A set of media items alone merges as it always did: no layout made for it.
+        let plain = |items: Value| {
+            json!({"name": "P", "parent": null, "holder": null,
+            "items": items, "children": [], "rights": null})
+        };
+        let got = merge_sets(
+            &plain(json!([M1])),
+            &plain(json!([M1, E1])),
+            &plain(json!([M1])),
+        );
+        assert_eq!(got, plain(json!([M1, E1])));
+    }
+
+    /// A set's entries, folders and layout travel with it, an entry's item as an item
+    /// of the set does; an entry changed at both campuses is kept twice at both, the
+    /// same; the newest layout holds at both, what the other campus made put at its end,
+    /// and the campus whose layout was dropped is told.
+    #[test]
+    fn entries_folders_and_layout_between_campuses() {
+        let (la, lb, place) = (dir("rich-a"), dir("rich-b"), dir("rich-place"));
+        std::fs::write(la.join("Loop.mp4"), b"loop").unwrap();
+        std::fs::write(la.join("Deck.bin"), b"a presentation").unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        let entry = |id: &str, name: &str, item: Option<&str>| index::SetEntry {
+            id: id.to_owned(),
+            kind: "presentation".to_owned(),
+            name: name.to_owned(),
+            item: item.map(str::to_owned),
+            rev: 1,
+            ..Default::default()
+        };
+        let (l, deck, top) = {
+            let mut ix = a.ix.lock_ok();
+            let l = id_of(&ix, "Loop.mp4");
+            let deck = id_of(&ix, "Deck.bin");
+            let top = make_set(&mut ix, "Sunday", &[&l]);
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.entries
+                .insert(E1.into(), entry(E1, "Welcome", Some(&deck)));
+            s.entries.insert(E2.into(), entry(E2, "Songs", None));
+            s.folders.insert(
+                F1.into(),
+                index::SetFolder {
+                    id: F1.into(),
+                    name: "First half".into(),
+                    parent: None,
+                },
+            );
+            s.layout = [
+                (String::new(), vec![F1.to_owned(), l.clone()]),
+                (F1.to_owned(), vec![E1.to_owned(), E2.to_owned()]),
+            ]
+            .into();
+            s.layout_at = 100;
+            s.settle();
+            (l, deck, top)
+        };
+        for c in [&a, &b] {
+            c.sync
+                .link(&c.ix.lock_ok(), &top, Some(Mode::Both))
+                .unwrap();
+        }
+        let rounds = || {
+            for _ in 0..3 {
+                a.round();
+                b.round();
+            }
+        };
+        rounds();
+        {
+            let ix = b.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert_eq!(s.entries[E1].name, "Welcome");
+            assert_eq!(s.entries[E1].item.as_deref(), Some(deck.as_str()));
+            assert_eq!(s.folders[F1].name, "First half");
+            assert_eq!(s.layout[""], [F1.to_owned(), l.clone()]);
+            assert_eq!(s.layout[F1], [E1, E2]);
+            assert_eq!(s.items, std::slice::from_ref(&l));
+            // The entry's content came as an item of the set does.
+            assert!(ix.get(&deck).is_some());
+        }
+        assert_eq!(
+            std::fs::read(lb.join("Sunday/Deck.bin")).unwrap(),
+            b"a presentation"
+        );
+        // Nothing more to say on either side: the sets are agreed.
+        let agreed = |c: &Campus| set_json(&c.ix.lock_ok().sets[&top]);
+        assert_eq!(agreed(&a), agreed(&b));
+
+        // The same entry renamed at both, each its own way.
+        a.ix.lock_ok()
+            .sets
+            .get_mut(&top)
+            .unwrap()
+            .entries
+            .get_mut(E1)
+            .unwrap()
+            .name = "Welcome (north)".into();
+        b.ix.lock_ok()
+            .sets
+            .get_mut(&top)
+            .unwrap()
+            .entries
+            .get_mut(E1)
+            .unwrap()
+            .name = "Welcome (south)".into();
+        rounds();
+        assert_eq!(agreed(&a), agreed(&b));
+        let second = {
+            let ix = a.ix.lock_ok();
+            let s = &ix.sets[&top];
+            let second = s
+                .entries
+                .values()
+                .find(|e| e.conflict_of.as_deref() == Some(E1))
+                .expect("kept twice")
+                .clone();
+            let names = [s.entries[E1].name.as_str(), second.name.as_str()];
+            assert!(names.contains(&"Welcome (north)") && names.contains(&"Welcome (south)"));
+            // Right after the first, in its folder.
+            assert_eq!(s.layout[F1], [E1, second.id.as_str(), E2]);
+            second.id
+        };
+        // Said at each campus, for whoever picks.
+        for c in [&a, &b] {
+            let (changes, _, _) = c.ix.lock_ok().changes(0);
+            assert!(
+                changes.iter().any(|x| x
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d["conflicts"] == json!([second]))),
+                "no conflict said"
+            );
+        }
+
+        // South turns the folder's order round; North, earlier, adds an entry to it.
+        {
+            let mut ix = a.ix.lock_ok();
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.entries.insert(E3.into(), entry(E3, "Reading", None));
+            s.layout.get_mut(F1).unwrap().insert(0, E3.to_owned());
+            s.layout_at = 200;
+            s.settle();
+        }
+        {
+            let mut ix = b.ix.lock_ok();
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.layout.get_mut(F1).unwrap().reverse();
+            s.layout_at = 300;
+            s.settle();
+        }
+        rounds();
+        assert_eq!(agreed(&a), agreed(&b));
+        {
+            let ix = a.ix.lock_ok();
+            let s = &ix.sets[&top];
+            // South's order whole, North's new entry at the folder's end.
+            assert_eq!(s.layout[F1], [E2, second.as_str(), E1, E3]);
+            assert_eq!(s.layout_at, 300);
+            // North, whose order was dropped, is told whose holds.
+            let (changes, _, _) = ix.changes(0);
+            let told = changes
+                .iter()
+                .filter_map(|x| x.detail.as_ref())
+                .find(|d| d["what"] == "layout" && !d["replaced"].is_null())
+                .expect("the dropped layout said");
+            assert_eq!(
+                told["replaced"],
+                json!({"at": 200, "by": {"campus": "South"}})
+            );
+        }
+        // South's own layout held: nothing dropped there.
+        let (changes, _, _) = b.ix.lock_ok().changes(0);
+        assert!(
+            !changes
+                .iter()
+                .filter_map(|x| x.detail.as_ref())
+                .any(|d| !d["replaced"].is_null())
+        );
     }
 }

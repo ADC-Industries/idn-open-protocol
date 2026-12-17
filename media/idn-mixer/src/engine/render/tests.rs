@@ -248,6 +248,7 @@ fn exports_refused() {
         // (This desk has no media library to store it in.)
         (json!({"store": "library"}), "no media library"),
         (json!({"store": "elsewhere"}), "store"),
+        (json!({"library": true}), "library: use store"),
     ] {
         let e = c.render(&ask).unwrap_err();
         assert!(e.contains(word), "{ask}: {e}");

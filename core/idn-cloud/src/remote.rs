@@ -83,6 +83,37 @@ impl Remote {
         }
     }
 
+    /// `text` (an error about it) without its secrets: each of them, wherever it stands
+    /// (as it is, or as its connection string quotes it), is [`crate::rc::HIDDEN`]; then
+    /// [`crate::rc::hidden`]. For an error that repeats a key on its own, as a store's
+    /// answer may.
+    pub fn hide(&self, text: &str) -> String {
+        let secrets: Vec<String> = match self {
+            Remote::Folder { .. } => Vec::new(),
+            // (Whatever its connection string names as one.)
+            Remote::Rclone { fs } => crate::rc::secrets_in(fs),
+            Remote::S3 {
+                access_key,
+                secret_key,
+                ..
+            } => vec![secret_key.clone(), access_key.clone()],
+            Remote::Drive {
+                token,
+                client_secret,
+                ..
+            } => vec![token.clone(), client_secret.clone()],
+        };
+        let mut t = text.to_owned();
+        for s in &secrets {
+            // (Short ones are left: taking every "ab" out of a text hides nothing.)
+            if s.chars().count() >= 6 {
+                t = t.replace(&quoted(s), crate::rc::HIDDEN);
+                t = t.replace(s.as_str(), crate::rc::HIDDEN);
+            }
+        }
+        crate::rc::hidden(&t)
+    }
+
     /// The place `sub` (`library/current`) in it, as rclone takes it.
     pub fn fs(&self, sub: &str) -> String {
         match self {
@@ -244,6 +275,44 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_about_a_remote_shows_no_key_of_it() {
+        let r = Remote::S3 {
+            provider: "Minio".into(),
+            endpoint: String::new(),
+            region: String::new(),
+            access_key: "AKIDEXAMPLE1".into(),
+            secret_key: "wJalr/K7MDENG,bPx".into(),
+            bucket: "b".into(),
+            path: String::new(),
+        };
+        let e = format!(
+            "{}: AccessDenied (AWSAccessKeyId AKIDEXAMPLE1, wJalr/K7MDENG,bPx)",
+            r.fs("x")
+        );
+        let h = r.hide(&e);
+        assert!(!h.contains("AKIDEXAMPLE1") && !h.contains("K7MDENG"), "{h}");
+        assert!(h.contains("AccessDenied") && h.contains(":b/x"), "{h}");
+        // A free connection string's keys, standing alone in a store's answer.
+        let r = Remote::Rclone {
+            fs: ":s3,provider=Other,access_key_id=GK31c2f218a2e44f48,secret_access_key=b0b1b2b3:b"
+                .into(),
+        };
+        let h = r.hide(
+            "CreateBucket: AccessDenied: Forbidden: Access key GK31c2f218a2e44f48 is not \
+             allowed to create buckets",
+        );
+        assert_eq!(
+            h,
+            "CreateBucket: AccessDenied: Forbidden: Access key *** is not allowed to create \
+             buckets"
+        );
+        assert_eq!(
+            Remote::Folder { path: "/a".into() }.hide("no such folder /a"),
+            "no such folder /a"
+        );
+    }
 
     #[test]
     fn places_as_rclone_takes_them() {

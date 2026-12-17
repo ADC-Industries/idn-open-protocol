@@ -13,6 +13,18 @@ pub const CLOCKS: [&str; 5] = ["auto", "card", "site", "own", "device"];
 pub const RECORD_FORMATS: [&str; 2] = ["float32", "pcm24"];
 /// The places new recordings go ([`Settings::recordings_place`]), the default first.
 pub const RECORDINGS_PLACES: [&str; 2] = ["library", "folder"];
+/// The most steps an edit list's history keeps ([`Settings::edit_history_max`]).
+pub const EDIT_HISTORY_MAX: usize = 10_000;
+/// The longest fade a cut edge of an edit list is played with
+/// ([`Settings::edit_cut_fade_ms`]), milliseconds.
+pub const EDIT_CUT_FADE_MAX: u64 = 50;
+/// How long a sender to the OSC port is remembered after its last message by default
+/// ([`Settings::osc_client_keep_s`]), seconds.
+pub const OSC_CLIENT_KEEP_S: u64 = 300;
+/// The shortest [`Settings::osc_client_keep_s`], seconds.
+pub const OSC_CLIENT_KEEP_MIN: u64 = 10;
+/// The longest [`Settings::osc_client_keep_s`], seconds (a day).
+pub const OSC_CLIENT_KEEP_MAX: u64 = 86_400;
 /// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
 /// characters.
 pub const MAX_CLOCK_DEVICE: usize = 256;
@@ -289,6 +301,9 @@ impl Settings {
             player_patch: BTreeMap::new(),
             record_format: RECORD_FORMATS[0].into(),
             recordings_place: RECORDINGS_PLACES[0].into(),
+            edit_history_max: crate::record::edit::history::STEPS_DEFAULT,
+            edit_cut_fade_ms: crate::record::edit::play::CUT_FADE_MS,
+            osc_client_keep_s: OSC_CLIENT_KEEP_S,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -478,6 +493,11 @@ impl Settings {
         if !RECORDINGS_PLACES.contains(&self.recordings_place.as_str()) {
             self.recordings_place = RECORDINGS_PLACES[0].into();
         }
+        self.edit_history_max = self.edit_history_max.clamp(1, EDIT_HISTORY_MAX);
+        self.edit_cut_fade_ms = self.edit_cut_fade_ms.min(EDIT_CUT_FADE_MAX);
+        self.osc_client_keep_s = self
+            .osc_client_keep_s
+            .clamp(OSC_CLIENT_KEEP_MIN, OSC_CLIENT_KEEP_MAX);
         for d in &mut self.dca {
             d.fader = fader(d.fader);
             colour(&mut d.color);

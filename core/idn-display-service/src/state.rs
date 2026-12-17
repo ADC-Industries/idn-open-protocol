@@ -153,17 +153,7 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
         ),
         "recovered" => ("ok", format!("{screen}: {feed} is back")),
         "tv" => ("info", crate::tv::tv_words(screen, f)),
-        "tv_asked" => (
-            "info",
-            format!(
-                "{screen}: the TV asked {}",
-                match f["ask"].as_str() {
-                    Some("input") => "on, to this input",
-                    Some("standby") => "to standby",
-                    _ => "on",
-                }
-            ),
-        ),
+        "tv_asked" => ("info", crate::tv::tv_asked_words(screen, f)),
         "format" => ("info", format!("{screen}: {feed} changed its format")),
         "decoder_trouble" => (
             "warning",

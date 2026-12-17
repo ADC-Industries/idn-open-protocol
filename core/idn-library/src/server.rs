@@ -2317,11 +2317,11 @@ impl LibraryServer {
     }
 
     /// [`kinds::RECORDING_PUT`] from machine `from`: its payload the JSON `{"id", "file",
-    /// "token"?}`, a line end, then the file's bytes. Only a mix version's file of at
-    /// most [`crate::recording::PUT_MAX`] bytes is taken ([`crate::recording::put`]); a
-    /// read-only token's caller is refused. `{"id", "file", "bytes"}`. With `"remove":
-    /// true` (and no bytes) that file is taken out of the recording instead: `{"id",
-    /// "file", "removed"}`.
+    /// "token"?}`, a line end, then the file's bytes. Only a mix version's or an edit
+    /// list's file of at most [`crate::recording::PUT_MAX`] bytes is taken
+    /// ([`crate::recording::put`]); a read-only token's caller is refused. `{"id",
+    /// "file", "bytes"}`. With `"remove": true` (and no bytes) that file is taken out of
+    /// the recording instead: `{"id", "file", "removed"}`.
     pub fn recording_put(&self, from: &Peer, payload: &[u8]) -> Result<Value, String> {
         let at = payload
             .iter()
@@ -2339,7 +2339,7 @@ impl LibraryServer {
             return Err("a read-only token doesn't change a recording".into());
         }
         let dir = self.recording_dir(id)?;
-        // (`"remove": true`: the version taken out of the recording.)
+        // (`"remove": true`: the file taken out of the recording.)
         if v["remove"] == true {
             let removed = crate::recording::take_out(&dir, file)?;
             return Ok(json!({"id": id, "file": file, "removed": removed}));

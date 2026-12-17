@@ -110,6 +110,16 @@ impl Console {
             }
             // A recording's mix versions (§M.36).
             "mix_open" | "mix_delete" | "mix_store" => self.moves_command(cmd, v).map(|_| ()),
+            // An offline desk's edit lists (§M.37).
+            "edit" | "edit_open" | "edit_get" | "edit_history" | "edit_store" => {
+                self.edit_command(cmd, v, None).map(|_| ())
+            }
+            "edit_undo" | "edit_redo" | "edit_copy" | "edit_rename" | "edit_delete" => {
+                self.edit_command(cmd, v, None).map(|_| ())
+            }
+            // Who is on the desk's OSC port (§M.38): a read, its answer
+            // `command_answer_as`'s ([`Console::osc_clients`]).
+            "osc_clients" => Ok(()),
             // Exports (§M.33), an offline desk's.
             "render" => self.render(v).map(|_| ()),
             "render_cancel" => self.render_cancel(v["id"].as_u64()),
@@ -508,7 +518,8 @@ impl Console {
 
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
     /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`,
-    /// `feedback`, `record_format`, `recordings_place`.
+    /// `feedback`, `record_format`, `recordings_place`, `edit_history_max`,
+    /// `edit_cut_fade_ms`, `osc_client_keep_s`.
     /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
     /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
@@ -654,6 +665,37 @@ impl Console {
                 }
                 s.recordings_place = p.to_owned();
             }
+            // The steps an edit list's history keeps (§M.37), from the next list opened.
+            if let Some(v) = patch.get("edit_history_max") {
+                s.edit_history_max = v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| (1..=crate::desk::EDIT_HISTORY_MAX).contains(n))
+                    .ok_or_else(|| {
+                        format!("edit_history_max: 1 to {}", crate::desk::EDIT_HISTORY_MAX)
+                    })?;
+            }
+            // The fade an edit list's cut edge is played and exported with (§M.37).
+            if let Some(v) = patch.get("edit_cut_fade_ms") {
+                s.edit_cut_fade_ms = v
+                    .as_u64()
+                    .filter(|n| *n <= crate::desk::EDIT_CUT_FADE_MAX)
+                    .ok_or_else(|| {
+                        format!("edit_cut_fade_ms: 0 to {}", crate::desk::EDIT_CUT_FADE_MAX)
+                    })?;
+            }
+            // How long the OSC port remembers a sender after its last message (§M.38).
+            if let Some(v) = patch.get("osc_client_keep_s") {
+                use crate::desk::{OSC_CLIENT_KEEP_MAX, OSC_CLIENT_KEEP_MIN};
+                s.osc_client_keep_s = v
+                    .as_u64()
+                    .filter(|n| (OSC_CLIENT_KEEP_MIN..=OSC_CLIENT_KEEP_MAX).contains(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "osc_client_keep_s: {OSC_CLIENT_KEEP_MIN} to {OSC_CLIENT_KEEP_MAX} seconds"
+                        )
+                    })?;
+            }
             // The X32 whose preamps the desk controls (§M.23.1): "", "auto", an address.
             if let Some(a) = patch.get("x32").and_then(|x| x.get("address")) {
                 let a = a.as_str().ok_or("x32 address: text")?.trim();
@@ -663,7 +705,12 @@ impl Console {
                 s.x32.address = a.to_owned();
             }
             Ok(())
-        })
+        })?;
+        // (The list open is heard with the new cut fade from the next blocks.)
+        if patch.get("edit_cut_fade_ms").is_some() {
+            self.edit_plays(&[]);
+        }
+        Ok(())
     }
 
     /// Changes DCA group `k` (1–16) by a merge patch (`{"fader": -6}`, `{"mute": true}`).
@@ -852,6 +899,9 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "iem_meter_hz",
     "record_format",
     "recordings_place",
+    "edit_history_max",
+    "edit_cut_fade_ms",
+    "osc_client_keep_s",
 ];
 
 /// A `desk` patch without those keys given as null.

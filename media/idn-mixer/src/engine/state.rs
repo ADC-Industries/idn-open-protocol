@@ -163,6 +163,10 @@ impl Console {
         let player = self.player_state();
         // Mix moves (§M.35).
         let moves = self.moves_state();
+        // The edit list open (§M.37).
+        let edit = self.edit_state();
+        // Who is on the OSC port (§M.38): counts only.
+        let osc = self.osc_state();
         let st = DeskState {
             version: self.version(),
             name: sh.cfg.name.clone(),
@@ -209,6 +213,8 @@ impl Console {
             render: sh.cfg.offline.then(|| self.render_state()),
             player,
             moves,
+            edit,
+            osc,
             recordings_dir: self.recordings_dir().to_string_lossy().into_owned(),
             receivers: json!(sh.out.receivers()),
             listeners: self.listeners_state(),
@@ -482,6 +488,16 @@ pub struct DeskState {
     /// recording being made (a live desk) or the one loaded (an offline desk); null with
     /// neither.
     pub moves: Value,
+    /// An offline desk's edit list open on the loaded recording (§M.37): `{name, rev,
+    /// seconds, can_undo, can_redo, undo, redo, store}` (`undo`, `redo`: the descriptions
+    /// of the steps an undo or a redo would do now; `store`: `"local"` or `"library"`);
+    /// null with none.
+    pub edit: Value,
+    /// Who is on the desk's OSC port (§M.38): `{port, clients, subscribers}`, the port
+    /// (null with OSC off), the senders remembered and the subscribers, counted. It
+    /// changes as a sender comes or goes or a subscription starts or ends, never for a
+    /// message; `osc_clients` lists them.
+    pub osc: Value,
     pub recordings_dir: String,
     /// Receivers of the desk's output.
     pub receivers: Value,

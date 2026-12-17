@@ -651,6 +651,7 @@ fn run(
                     j.done_night != key && j.retry.is_none_or(|t| t <= Instant::now())
                 };
                 for js in st.jobs.iter_mut().filter(|j| due_now(j)) {
+                    let why = plan.remote.hide(&why);
                     failed(js, &why, now_round.is_some(), still.as_deref(), &key);
                 }
                 continue;
@@ -723,7 +724,7 @@ fn run(
             Err(Fail::Failed(e)) => {
                 failed(
                     js,
-                    &e.to_string(),
+                    &plan.remote.hide(&e.to_string()),
                     now_round.is_some(),
                     still.as_deref(),
                     &key,
@@ -902,9 +903,9 @@ fn copy(
             return if s["success"] == true {
                 Ok(())
             } else {
-                Err(Fail::Failed(io::Error::other(
-                    s["error"].as_str().unwrap_or("failed").to_owned(),
-                )))
+                Err(Fail::Failed(io::Error::other(crate::rc::hidden(
+                    s["error"].as_str().unwrap_or("failed"),
+                ))))
             };
         }
         let out_of_hours = !run_now

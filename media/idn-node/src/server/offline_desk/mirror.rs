@@ -1,6 +1,7 @@
 //! The offline desk's copy of a recording kept on another machine (idn-node.md §N.49): a
 //! **mirror** the Node keeps in its state folder while the desk plays it. The small files
-//! first (`session.json`, `desk.json`, `markers.json`, `moves.jsonl`, mix versions), then
+//! first (`session.json`, `desk.json`, `markers.json`, `moves.jsonl`, mix versions, edit
+//! lists and their histories), then
 //! every track in step, [`STEP`] of each in turn by byte ranges, so all tracks reach the
 //! same place together; waveform data last. The folder carries the growing mark
 //! ([`recording::LOCK`]) while the mirror isn't whole, so the desk follows it
@@ -19,9 +20,13 @@
 //! [`MISSING_WAIT`] once the others are ready (not at all for a finished recording): the
 //! desk then starts without it, and [`Progress::missing`] names it.
 //!
-//! The mix versions stored with the recording on the mirror go back to the library's
-//! copy ([`Puts`]); those the desk keeps on this machine only are in its own state
-//! folder, never here. The mirror is built around a [`Source`], the site's library in use
+//! The files the desk makes in a recording ([`recording::desk_file`]: mix versions, clip
+//! edit lists and their histories) are taken from the source once and never replaced
+//! here; those stored with the recording on the mirror go back to the library's copy
+//! ([`Puts`]), one taken away here is taken out of it, one the source lists no more is
+//! dropped here; those the desk keeps on this machine only are in its own state folder,
+//! never here. An edit list's lock ([`recording::edit_lock`]) is this machine's own: never
+//! taken, never sent. The mirror is built around a [`Source`], the site's library in use
 //! ([`LibrarySource`]).
 
 use idn_common::sync::LockOk as _;
@@ -41,10 +46,12 @@ pub(super) const STEP: u64 = 4 << 20;
 pub(super) const START_AFTER_S: u64 = 10;
 /// How often a recording still being made is asked for its files again.
 pub(super) const POLL: Duration = Duration::from_secs(1);
-/// How often, at most, the mix versions changed on a mirror are sent back to the library.
+/// How often, at most, the desk's files (mix versions, edit lists) changed on a mirror are
+/// sent back to the library.
 pub(super) const PUT_EVERY: Duration = Duration::from_secs(10);
-/// How often a finished recording is asked for its files again, for its mix versions
-/// only: those stored in the library, or taken out of it, from another machine since.
+/// How often a finished recording is asked for its files again, for the desk's files only
+/// (mix versions, edit lists): those stored in the library, or taken out of it, from
+/// another machine since.
 pub(super) const VERSIONS_EVERY: Duration = Duration::from_secs(5);
 /// The bytes at the start of a track or waveform file taken again once the recording is
 /// finished: its header, which its desk writes last.
@@ -119,15 +126,20 @@ enum Kind {
     Waveform,
 }
 
-fn kind_of(file: &str) -> Kind {
+/// What `file` is to the mirror; `None`: never taken (an edit list's lock, held by a desk
+/// on the source's machine).
+fn kind_of(file: &str) -> Option<Kind> {
+    if recording::edit_lock(file) {
+        return None;
+    }
     let lower = file.to_ascii_lowercase();
-    if lower.ends_with(".wav") {
+    Some(if lower.ends_with(".wav") {
         Kind::Track
     } else if lower.ends_with(".peaks") {
         Kind::Waveform
     } else {
         Kind::Small
-    }
+    })
 }
 
 /// A file of the source as the mirror knows it.
@@ -140,9 +152,9 @@ struct Have {
     here: u64,
     /// A small file: the source's bytes and time it was last taken at.
     taken: Option<(u64, Option<u64>)>,
-    /// A mix version that was here once: never fetched again (one taken away here, kept
-    /// on this machine only or deleted, is taken out of the library's copy, not brought
-    /// back).
+    /// A desk's file (mix version, edit list) that was here once: never fetched again
+    /// (one taken away here, kept on this machine only or deleted, is taken out of the
+    /// library's copy, not brought back).
     had: bool,
 }
 
@@ -164,10 +176,10 @@ pub(super) struct Mirror<S: Source> {
     /// did for [`GONE_AFTER`] (taken as finished).
     changed: Instant,
     gone: bool,
-    /// Mix versions the source listed and lists no more (taken away there), until
+    /// Desk's files the source listed and lists no more (taken away there), until
     /// [`take_dropped`](Self::take_dropped).
     dropped: Vec<String>,
-    /// The mix versions seen in the folder here at any look: one of them the source
+    /// The desk's files seen in the folder here at any look: one of them the source
     /// lists later is not fetched (it was taken away here).
     seen_here: BTreeSet<String>,
 }
@@ -198,7 +210,7 @@ impl<S: Source> Mirror<S> {
         self.src.finished() || self.gone
     }
 
-    /// The source, for what else is asked of it (the mix versions sent back).
+    /// The source, for what else is asked of it (the desk's files sent back).
     pub fn source(&self) -> &S {
         &self.src
     }
@@ -209,20 +221,20 @@ impl<S: Source> Mirror<S> {
         self.progress.whole.load(Ordering::Relaxed)
     }
 
-    /// The mix versions the source listed and lists no more since this was last asked:
-    /// taken away at the library (kept on another machine only, or deleted), so no longer
-    /// the recording's here either ([`Puts::dropped`]).
+    /// The desk's files (mix versions, edit lists) the source listed and lists no more
+    /// since this was last asked: taken away at the library (kept on another machine
+    /// only, or deleted), so no longer the recording's here either ([`Puts::dropped`]).
     pub fn take_dropped(&mut self) -> Vec<String> {
         std::mem::take(&mut self.dropped)
     }
 
-    /// The mix versions the source listed at its last look, and of those the ones taken
-    /// from it by this mirror.
-    pub fn versions_listed(&self) -> (Vec<String>, Vec<String>) {
+    /// The desk's files (mix versions, edit lists) the source listed at its last look,
+    /// and of those the ones taken from it by this mirror.
+    pub fn desk_files_listed(&self) -> (Vec<String>, Vec<String>) {
         let of = |taken: bool| {
             self.files
                 .iter()
-                .filter(|(f, h)| recording::mix_file(f) && (!taken || h.taken.is_some()))
+                .filter(|(f, h)| recording::desk_file(f) && (!taken || h.taken.is_some()))
                 .map(|(f, _)| f.clone())
                 .collect()
         };
@@ -231,8 +243,8 @@ impl<S: Source> Mirror<S> {
 
     /// The folder made and marked, the source listed, its small files taken. What is here
     /// from an earlier mirror is kept: a track goes on from its bytes here (started again
-    /// when it is longer here than at the source); a mix version here is never replaced
-    /// by the source's (it is the desk's own on this machine).
+    /// when it is longer here than at the source); a mix version or edit list here is
+    /// never replaced by the source's (it is the desk's own on this machine).
     pub fn begin(&mut self) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
         self.mark()?;
@@ -255,7 +267,7 @@ impl<S: Source> Mirror<S> {
     /// the mirror whole. Whether there is more to take now (false: wait for the source).
     pub fn step(&mut self) -> Result<bool, String> {
         if self.finished() && self.looked.is_none_or(|t| t.elapsed() >= VERSIONS_EVERY) {
-            self.versions_look()?;
+            self.desk_files_look()?;
         }
         if self.whole() {
             return Ok(false);
@@ -375,7 +387,7 @@ impl<S: Source> Mirror<S> {
         self.files.iter().all(|(f, h)| match h.kind {
             Kind::Small => {
                 h.taken.is_some()
-                    || (recording::mix_file(f) && (h.had || self.dir.join(f).is_file()))
+                    || (recording::desk_file(f) && (h.had || self.dir.join(f).is_file()))
             }
             _ => h.here >= h.there,
         })
@@ -393,9 +405,9 @@ impl<S: Source> Mirror<S> {
     }
 
     /// The source's files listed: new ones noted (a track's or waveform file's bytes here
-    /// counted as taken), sizes and times kept; a track longer here than at the source is
-    /// started again. A recording still being made there of which nothing changed for
-    /// [`GONE_AFTER`] is taken as finished.
+    /// counted as taken), sizes and times kept, an edit list's lock passed over; a track
+    /// longer here than at the source is started again. A recording still being made
+    /// there of which nothing changed for [`GONE_AFTER`] is taken as finished.
     fn look(&mut self) -> Result<(), String> {
         let list = self.src.files()?;
         self.looked = Some(Instant::now());
@@ -405,9 +417,11 @@ impl<S: Source> Mirror<S> {
             if !lib::safe_name(&r.file) || r.file == recording::LOCK {
                 return Err(format!("the library names a file {:?}: not taken", r.file));
             }
+            let Some(kind) = kind_of(&r.file) else {
+                continue;
+            };
             let path = self.dir.join(&r.file);
             let h = self.files.entry(r.file.clone()).or_insert_with(|| {
-                let kind = kind_of(&r.file);
                 let here = match kind {
                     Kind::Small => 0,
                     _ => std::fs::metadata(&path).map_or(0, |m| m.len()),
@@ -444,13 +458,13 @@ impl<S: Source> Mirror<S> {
         Ok(())
     }
 
-    /// The mix versions this mirror knows that the source's `list` no longer has: forgotten
-    /// and noted as dropped. Whether there was one.
+    /// The desk's files this mirror knows that the source's `list` no longer has:
+    /// forgotten and noted as dropped. Whether there was one.
     fn drop_unlisted(&mut self, list: &[Remote]) -> bool {
         let gone: Vec<String> = self
             .files
             .keys()
-            .filter(|f| recording::mix_file(f) && !list.iter().any(|r| r.file == **f))
+            .filter(|f| recording::desk_file(f) && !list.iter().any(|r| r.file == **f))
             .cloned()
             .collect();
         for f in &gone {
@@ -462,15 +476,16 @@ impl<S: Source> Mirror<S> {
         any
     }
 
-    /// A finished recording's files listed for its mix versions only: one the source
-    /// lists no more is noted as dropped, a new one is taken (when none of that name was
-    /// here). Its tracks are as they were when it finished, and are not looked at.
-    fn versions_look(&mut self) -> Result<(), String> {
+    /// A finished recording's files listed for the desk's files only (mix versions, edit
+    /// lists): one the source lists no more is noted as dropped, a new one is taken (when
+    /// none of that name was here). Its tracks are as they were when it finished, and are
+    /// not looked at.
+    fn desk_files_look(&mut self) -> Result<(), String> {
         let list = self.src.files()?;
         self.looked = Some(Instant::now());
         self.drop_unlisted(&list);
         for r in list {
-            if recording::mix_file(&r.file) && !self.files.contains_key(&r.file) {
+            if recording::desk_file(&r.file) && !self.files.contains_key(&r.file) {
                 self.files.insert(
                     r.file,
                     Have {
@@ -487,14 +502,14 @@ impl<S: Source> Mirror<S> {
         self.small()
     }
 
-    /// Small files new or changed at the source taken whole (a mix version here kept).
+    /// Small files new or changed at the source taken whole (a desk's file here kept).
     fn small(&mut self) -> Result<(), String> {
         // (One just dropped is still here until the caller has dealt with it.)
-        let here = versions(&self.dir).into_keys();
+        let here = desk_files(&self.dir).into_keys();
         self.seen_here
             .extend(here.filter(|f| !self.dropped.contains(f)));
         for (f, h) in &mut self.files {
-            if recording::mix_file(f) && (h.taken.is_some() || self.seen_here.contains(f)) {
+            if recording::desk_file(f) && (h.taken.is_some() || self.seen_here.contains(f)) {
                 h.had = true;
             }
         }
@@ -722,18 +737,19 @@ pub(super) fn enough(here: u64, w: &WavLayout, rate: u64) -> bool {
     here >= w.data_at + rate * START_AFTER_S * w.frame
 }
 
-/// The mix versions stored with the recording on a mirror (the desk's own, made or moved
-/// here by its operator), sent back to the library's copy when they change (§N.49): at
-/// most every [`PUT_EVERY`], and once more when the desk stops.
+/// The desk's files stored with the recording on a mirror (its mix versions, edit lists
+/// and their histories, made or moved here by its operator), sent back to the library's
+/// copy when they change (§N.49): at most every [`PUT_EVERY`], and once more when the desk
+/// stops.
 pub(super) struct Puts {
-    /// Each version's bytes and time when it was last sent (or found here). Kept in
+    /// Each file's bytes and time when it was last sent (or found here). Kept in
     /// [`SENT`] in the mirror's folder, so a later mirror of the recording knows them.
     sent: BTreeMap<String, (u64, u128)>,
     last: Option<Instant>,
 }
 
-/// The file in a mirror's folder that keeps which mix versions there are as the library
-/// has them (each one's bytes and time when it was last sent or taken).
+/// The file in a mirror's folder that keeps which of the desk's files there are as the
+/// library has them (each one's bytes and time when it was last sent or taken).
 const SENT: &str = ".versions-sent.json";
 
 /// Sends one file to the library: its name and bytes; `None`: the file was taken away
@@ -741,10 +757,10 @@ const SENT: &str = ".versions-sent.json";
 pub type PutFile<'a> = dyn FnMut(&str, Option<&[u8]>) -> Result<(), String> + 'a;
 
 impl Puts {
-    /// The versions in `dir` now count as sent: those taken from the library.
+    /// The desk's files in `dir` now count as sent: those taken from the library.
     pub fn new(dir: &Path) -> Puts {
         let p = Puts {
-            sent: versions(dir),
+            sent: desk_files(dir),
             last: None,
         };
         p.keep(dir);
@@ -752,8 +768,8 @@ impl Puts {
     }
 
     /// As [`new`](Self::new) for a mirror begun again in a folder it was in before:
-    /// what an earlier mirror kept is gone on from. `listed`: the versions the library
-    /// has now, `taken`: those just taken from it. One that was in step with the
+    /// what an earlier mirror kept is gone on from. `listed`: the desk's files the
+    /// library has now, `taken`: those just taken from it. One that was in step with the
     /// library and that the library has no more was taken away there meanwhile, and is
     /// removed here ([`dropped`](Self::dropped)); one made, changed or taken away here
     /// since is sent at the next [`send`](Self::send).
@@ -764,7 +780,7 @@ impl Puts {
         let Some(kept) = kept else {
             return Puts::new(dir);
         };
-        let now = versions(dir);
+        let now = desk_files(dir);
         let mut p = Puts {
             sent: kept
                 .into_iter()
@@ -808,7 +824,7 @@ impl Puts {
         self.last.is_none_or(|t| t.elapsed() >= PUT_EVERY)
     }
 
-    /// Versions the library lists no more (taken away there): each one here as it was
+    /// Desk's files the library lists no more (taken away there): each one here as it was
     /// last sent or taken is removed here too, with its `.bak`, and nothing is sent for
     /// it. One changed here since is kept, and goes back to the library as this
     /// machine's at the next [`send`](Self::send).
@@ -816,7 +832,7 @@ impl Puts {
         if files.is_empty() {
             return;
         }
-        let now = versions(dir);
+        let now = desk_files(dir);
         for f in files {
             match (now.get(f), self.sent.get(f)) {
                 (Some(here), Some(sent)) if here == sent => {
@@ -833,13 +849,13 @@ impl Puts {
         self.keep(dir);
     }
 
-    /// The versions in `dir` changed since they were last sent, each sent by `put` (its
+    /// The desk's files in `dir` changed since they were last sent, each sent by `put` (its
     /// file's name and bytes). How many went; the last error when any didn't (those are
     /// tried again next time).
     pub fn send(&mut self, dir: &Path, put: &mut PutFile<'_>) -> Result<usize, String> {
         self.last = Some(Instant::now());
         let (mut sent, mut failed) = (0, None);
-        let now = versions(dir);
+        let now = desk_files(dir);
         // One that was here and is gone (kept on this machine only from now, or
         // deleted): out of the library's copy too. Only while the recording's folder
         // itself is here (a mirror being removed takes nothing out of the library).
@@ -866,6 +882,7 @@ impl Puts {
             }
             let r = std::fs::read(dir.join(&file))
                 .map_err(|e| format!("{file}: {e}"))
+                .map(|b| fitting(&file, b))
                 .and_then(|b| recording::put_ok(&file, b.len() as u64).map(|()| b))
                 .and_then(|b| put(&file, Some(&b)));
             match r {
@@ -883,8 +900,21 @@ impl Puts {
     }
 }
 
-/// The mix versions in `dir`, each with its bytes and modification time (nanoseconds).
-fn versions(dir: &Path) -> BTreeMap<String, (u64, u128)> {
+/// A desk's file as it is sent: an edit list's history over what a recording takes
+/// ([`recording::PUT_MAX`]) as its newest steps that fit (the whole of it stays here);
+/// every other file as it is.
+fn fitting(file: &str, bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() as u64 <= recording::PUT_MAX || !file.ends_with(recording::EDIT_UNDO_SUFFIX) {
+        return bytes;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    recording::edit_history_newest(&text, recording::PUT_MAX as usize).into_bytes()
+}
+
+/// The desk's files in `dir` ([`recording::desk_file`]: mix versions, edit lists and their
+/// histories; never an edit list's lock), each with its bytes and modification time
+/// (nanoseconds).
+fn desk_files(dir: &Path) -> BTreeMap<String, (u64, u128)> {
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -897,7 +927,7 @@ fn versions(dir: &Path) -> BTreeMap<String, (u64, u128)> {
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_nanos());
-            recording::mix_file(&name).then_some((name, (m.len(), t)))
+            recording::desk_file(&name).then_some((name, (m.len(), t)))
         })
         .collect()
 }
@@ -926,7 +956,8 @@ impl LibrarySource {
         }
     }
 
-    /// File `file` (a mix version) put into the library's copy of the recording.
+    /// File `file` (a mix version, an edit list or its history) put into the library's
+    /// copy of the recording; `None`: taken out of it.
     pub fn put(&self, file: &str, bytes: Option<&[u8]>) -> Result<(), String> {
         match bytes {
             Some(b) => self.library.recording_put(&self.id, file, b),
@@ -1511,7 +1542,7 @@ mod tests {
         std::fs::write(dir.join("mix.mine.jsonl"), b"made here").unwrap();
         let mut m = mirror(&dir, &src);
         m.begin().unwrap();
-        let (listed, taken) = m.versions_listed();
+        let (listed, taken) = m.desk_files_listed();
         assert_eq!(listed, ["mix.podcast.jsonl"]);
         let mut puts = Puts::resume(&dir, &listed, &taken);
         assert!(!dir.join("mix.radio.jsonl").exists());
@@ -1600,19 +1631,190 @@ mod tests {
         assert_eq!(back, [("mix.kept.jsonl".to_owned(), false)]);
     }
 
+    /// An edit list stored in the library travels as a mix version does: taken with its
+    /// history, kept here once here, dropped here when the library has it no more. Its
+    /// lock is never taken.
+    #[test]
+    fn edit_lists_and_their_histories_are_taken_but_never_a_lock() {
+        let d = idn_common::testing::TempDir::new("idn-node-mirror-edits");
+        let src = Shared::default();
+        src.put("01 Vox.wav", &wav(480, 480, 1), 1);
+        src.put(recording::SESSION, &session(&["01 Vox.wav"]), 1);
+        src.put("edit.cut.json", b"{\"edit\": \"cut\"}", 1);
+        src.put("edit.cut.undo.jsonl", b"{\"rev\": 1}\n", 1);
+        // (A source that lists one: a desk there has the list open.)
+        src.put("edit.cut.lock", b"", 1);
+        src.finish();
+        let dir = d.join("Sunday");
+        let mut m = mirror(&dir, &src);
+        m.begin().unwrap();
+        settle(&mut m);
+        assert!(m.whole());
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.json")).unwrap(),
+            b"{\"edit\": \"cut\"}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.undo.jsonl")).unwrap(),
+            b"{\"rev\": 1}\n"
+        );
+        assert!(!dir.join("edit.cut.lock").exists());
+        assert!(!src.reads().iter().any(|(f, _, _)| f.ends_with(".lock")));
+        let (listed, taken) = m.desk_files_listed();
+        assert_eq!(listed, ["edit.cut.json", "edit.cut.undo.jsonl"]);
+        assert_eq!(taken, listed);
+        let p = &m.progress;
+        assert_eq!(
+            p.done.load(Ordering::Relaxed),
+            p.size.load(Ordering::Relaxed)
+        );
+        let mut puts = Puts::resume(&dir, &listed, &taken);
+        // Changed at the library from another machine: the one here is kept.
+        src.put("edit.cut.json", b"{\"edit\": \"cut\", \"theirs\": true}", 2);
+        m.look_now();
+        m.step().unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.json")).unwrap(),
+            b"{\"edit\": \"cut\"}"
+        );
+        // A new one stored there is taken.
+        src.put("edit.radio.json", b"{\"edit\": \"radio\"}", 2);
+        m.look_now();
+        m.step().unwrap();
+        assert!(dir.join("edit.radio.json").is_file());
+        // Taken out of the library with its history: gone here too, nothing sent for it.
+        // The lock of the desk here is left alone.
+        std::fs::write(dir.join("edit.cut.lock"), b"").unwrap();
+        {
+            let mut f = src.0.lock().unwrap();
+            f.files.remove("edit.cut.json");
+            f.files.remove("edit.cut.undo.jsonl");
+        }
+        m.look_now();
+        m.step().unwrap();
+        let dropped = m.take_dropped();
+        assert_eq!(dropped, ["edit.cut.json", "edit.cut.undo.jsonl"]);
+        puts.dropped(&dir, &dropped);
+        assert!(!dir.join("edit.cut.json").exists());
+        assert!(!dir.join("edit.cut.undo.jsonl").exists());
+        assert!(dir.join("edit.cut.lock").is_file());
+        let mut sent: Vec<String> = Vec::new();
+        let mut note = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+            sent.push(format!("{f} {}", b.is_some()));
+            Ok(())
+        };
+        puts.send(&dir, &mut note).unwrap();
+        assert!(!sent.iter().any(|s| s.starts_with("edit.cut")), "{sent:?}");
+        assert!(m.whole());
+    }
+
+    /// An edit list's history over what a recording takes goes as its newest steps; a
+    /// mix version, or a history that fits, as it is.
+    #[test]
+    fn a_history_too_long_is_sent_as_its_newest_steps() {
+        use idn_mixer::record::edit::history::{Delta, History, Step};
+        let d = idn_common::testing::TempDir::new("idn-node-mirror-edit-long");
+        let mut h = History::new(100);
+        let long = "x".repeat(1 << 20);
+        for i in 0..20 {
+            h.push(Step::new(
+                &format!("{i} {long}"),
+                1,
+                Delta::default(),
+                Vec::new(),
+            ));
+        }
+        h.save(d.path(), "cut").unwrap();
+        let file = "edit.cut.undo.jsonl";
+        let bytes = std::fs::read(d.path().join(file)).unwrap();
+        assert!(bytes.len() as u64 > recording::PUT_MAX);
+        let sent = fitting(file, bytes.clone());
+        assert!(recording::put_ok(file, sent.len() as u64).is_ok());
+        let got = History::parse(&String::from_utf8(sent).unwrap(), 100).json();
+        let steps = got["steps"].as_array().unwrap();
+        assert!((10..20).contains(&steps.len()), "{} steps", steps.len());
+        assert!(
+            steps.last().unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("19 ")
+        );
+        assert_eq!(got["position"], steps.len());
+        // Another file of that size is not touched (and is refused as before).
+        assert_eq!(fitting("mix.big.jsonl", bytes.clone()).len(), bytes.len());
+        assert_eq!(fitting(file, b"short".to_vec()), b"short");
+    }
+
+    /// An edit list made or changed on the mirror, and its history, go back to the
+    /// library; one deleted here is taken out there; a lock never goes.
+    #[test]
+    fn edit_lists_made_changed_or_deleted_here_go_back() {
+        let d = idn_common::testing::TempDir::new("idn-node-mirror-edit-puts");
+        let dir = d.join("Sunday");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(recording::SESSION), b"{}").unwrap();
+        std::fs::write(dir.join("edit.taken.json"), b"from the library").unwrap();
+        std::fs::write(dir.join("edit.taken.undo.jsonl"), b"its history").unwrap();
+        let mut puts = Puts::new(&dir);
+        let mut got: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        let mut put = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+            got.push((f.to_owned(), b.map(<[u8]>::to_vec)));
+            Ok(())
+        };
+        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        // Made here, open on the desk here (its lock beside it): the list and its history
+        // sent, the lock not.
+        std::fs::write(dir.join("edit.mine.json"), b"{\"rev\": 1}").unwrap();
+        std::fs::write(dir.join("edit.mine.undo.jsonl"), b"step 1\n").unwrap();
+        std::fs::write(dir.join("edit.mine.lock"), b"").unwrap();
+        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
+        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        // Changed here: sent again.
+        std::fs::write(dir.join("edit.mine.json"), b"{\"rev\": 22}").unwrap();
+        std::fs::write(dir.join("edit.mine.undo.jsonl"), b"step 1\nstep 2\n").unwrap();
+        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
+        // Deleted here with its history: taken out of the library's copy, once.
+        std::fs::remove_file(dir.join("edit.taken.json")).unwrap();
+        std::fs::remove_file(dir.join("edit.taken.undo.jsonl")).unwrap();
+        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
+        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        let mut names: Vec<String> = got
+            .iter()
+            .map(|(f, b)| format!("{f} {}", b.is_some()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "edit.mine.json true",
+                "edit.mine.json true",
+                "edit.mine.undo.jsonl true",
+                "edit.mine.undo.jsonl true",
+                "edit.taken.json false",
+                "edit.taken.undo.jsonl false",
+            ]
+        );
+        assert!(got.contains(&("edit.mine.json".to_owned(), Some(b"{\"rev\": 22}".to_vec()))));
+        assert!(!got.iter().any(|(f, _)| f.ends_with(".lock")));
+    }
+
     #[test]
     fn what_a_file_is_to_the_mirror() {
-        assert_eq!(kind_of("01 Vox.wav"), Kind::Track);
-        assert_eq!(kind_of("02 Keys part 2.WAV"), Kind::Track);
-        assert_eq!(kind_of("01 Vox.peaks"), Kind::Waveform);
+        assert_eq!(kind_of("01 Vox.wav"), Some(Kind::Track));
+        assert_eq!(kind_of("02 Keys part 2.WAV"), Some(Kind::Track));
+        assert_eq!(kind_of("01 Vox.peaks"), Some(Kind::Waveform));
         for small in [
             "session.json",
             "desk.json",
             "markers.json",
             "moves.jsonl",
             "mix.a.jsonl",
+            "edit.a.json",
+            "edit.a.undo.jsonl",
         ] {
-            assert_eq!(kind_of(small), Kind::Small, "{small}");
+            assert_eq!(kind_of(small), Some(Kind::Small), "{small}");
         }
+        // An edit list's lock is its machine's own: never taken.
+        assert_eq!(kind_of("edit.a.lock"), None);
     }
 }

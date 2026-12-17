@@ -290,6 +290,9 @@ fn write(queue: &wgpu::Queue, tex: &wgpu::Texture, data: &[u8], (w, h): (u32, u3
     )
 }
 
+/// A thumbnail read back: its width, height and pixels.
+pub type ThumbPixels = (u32, u32, Vec<u8>);
+
 impl Renderer {
     /// On `surface` (made from `instance`), `width × height` pixels. A real GPU first,
     /// else a software one (a machine without a GPU still shows something).
@@ -885,7 +888,7 @@ impl Renderer {
 
     /// Thumbnail `t` ([`Renderer::thumbnail`]) if it is back from the GPU (its RGBA and
     /// size), or why not; `None` while it is still on its way. Doesn't wait.
-    pub fn thumbnail_read(&self, t: &ThumbRead) -> Option<Result<(u32, u32, Vec<u8>), String>> {
+    pub fn thumbnail_read(&self, t: &ThumbRead) -> Option<Result<ThumbPixels, String>> {
         let _ = self.device.poll(wgpu::PollType::Poll);
         match t.done.try_recv() {
             Ok(true) => {}

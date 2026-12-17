@@ -34,6 +34,7 @@ pub mod controls;
 pub mod describe;
 mod feedback;
 mod network_routing;
+mod osc_link;
 mod problems;
 pub mod scoped;
 mod state;
@@ -47,6 +48,7 @@ type SiteOrigins =
 type RingSubs = Vec<Option<(String, String)>>;
 
 mod console_plugins;
+mod edit;
 mod endpoints;
 mod front;
 mod iem_api;
@@ -328,9 +330,13 @@ struct Shared {
     render: render::Renders,
     /// Mix moves (§M.35): written while the desk records, played back on an offline desk.
     moves: moves::Moves,
+    /// An offline desk's edit list open on the loaded recording (§M.37).
+    edits: edit::Edits,
     /// Feedback detection's analysis of the buses (§M.31), run by its own thread. Taken
     /// before `desk`, never while it is held.
     feedback: Mutex<crate::feedback::Watch>,
+    /// The OSC port serving the desk, while one does (§M.38: who is on it).
+    osc: crate::osc::Port,
 }
 
 /// The switcher as audio follows video hears it (§M.12).
@@ -471,6 +477,11 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
     // The recorder's format and place too (§M.34).
     (s.record_format, s.recordings_place) =
         (desk.record_format.clone(), desk.recordings_place.clone());
+    // The edit lists' history kept (§M.37).
+    s.edit_history_max = desk.edit_history_max;
+    s.edit_cut_fade_ms = desk.edit_cut_fade_ms;
+    // How long the OSC port remembers a sender (§M.38).
+    s.osc_client_keep_s = desk.osc_client_keep_s;
     // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
     s.endpoints = desk.endpoints.clone();
     // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).
@@ -672,15 +683,22 @@ fn recalled(snapshot: &Settings, desk: &Settings, scope: &SnapshotRecallScope) -
 /// Whether command `cmd` runs while the desk is locked (§M.11): the lock itself, and a
 /// musician's own IEM mix (§M.26: the phones keep working through a locked service),
 /// asking a device to identify itself and measuring the round trip (§M.28; neither
-/// changes the desk), and a recording's markers (§M.13: they change no sound).
+/// changes the desk), a recording's markers (§M.13: they change no sound), and who is
+/// on the OSC port (§M.38: a read).
 pub fn works_locked(cmd: &str) -> bool {
     matches!(
         cmd,
-        "lock" | "iem_mix" | "identify_input" | "identify_receiver" | "latency_test"
+        "lock"
+            | "iem_mix"
+            | "identify_input"
+            | "identify_receiver"
+            | "latency_test"
+            | "osc_clients"
     ) || markers::is_marker_command(cmd)
         || player::works_locked(cmd)
         || recording::works_locked(cmd)
         || moves::works_locked(cmd)
+        || edit::works_locked(cmd)
 }
 
 /// Settings without the plugins' saved states (they change by themselves), to compare.
@@ -823,6 +841,9 @@ impl Console {
             self.marker_command(cmd, v, markers::by_of(who)).map(|_| ())
         } else if self.locked() && !works_locked(cmd) {
             Err("the desk is locked".to_owned())
+        } else if edit::is_edit_command(cmd) {
+            // (Done by them: an edit's event says who.)
+            self.edit_command(cmd, v, markers::by_of(who)).map(|_| ())
         } else {
             self.command(cmd, v)
         };
@@ -834,7 +855,8 @@ impl Console {
     /// [`Console::command_as`] with the command's answer: `{"id"}` for `iem_mix_add` (the
     /// new mix's), `{"marker"}` for a marker command (§M.13: the marker as it is now, or
     /// as it was for `marker_delete`), `{"desk"}` for `recording_desk` (§M.34), a moves
-    /// command's (§M.35), else `{}`.
+    /// command's (§M.35), an edit command's (§M.37), who is on the OSC port for
+    /// `osc_clients` (§M.38), else `{}`.
     pub fn command_answer_as(
         &self,
         who: &idn_web::Who,
@@ -853,6 +875,16 @@ impl Console {
             return done;
         }
         if let Some(done) = self.moves_answer_as(who, cmd, v) {
+            return done;
+        }
+        if let Some(done) = self.edit_answer_as(who, cmd, v) {
+            return done;
+        }
+        if cmd == "osc_clients" {
+            // (A read: answered while locked too.)
+            let done = self.permits(who, cmd, v).map(|()| self.osc_clients());
+            self.audit
+                .record(who, cmd, v, done.as_ref().err().map(String::as_str));
             return done;
         }
         if cmd != "iem_mix_add" && cmd != "endpoint_add" && cmd != "latency_test" {
@@ -1091,6 +1123,8 @@ impl Drop for Console {
         self.shared.render.stop();
         // The mix moves being written finished (§M.35).
         self.moves_stop();
+        // The edit list open let go: another desk may open it (§M.37).
+        edit::let_go(&self.shared);
         // (Its client stops with it: the X32 forgets the subscription 10 s later.)
         self.shared.x32.lock_ok().client.take();
         // An embedder that drops the console without `shutdown::run_hooks` loses nothing.

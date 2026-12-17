@@ -147,8 +147,10 @@ impl Console {
         // the clock takes this lock every block.
         let old = std::mem::replace(&mut *sh.soundcheck.lock_ok(), sc);
         drop(old);
-        // An offline desk plays its mix moves (§M.35).
+        // An offline desk plays its mix moves (§M.35); an edit list open on another
+        // recording is closed (§M.37).
         self.moves_source(name);
+        self.edit_source();
         self.bump();
         Ok(())
     }

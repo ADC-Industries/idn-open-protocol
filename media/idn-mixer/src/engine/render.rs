@@ -10,9 +10,15 @@
 //! and the pass reads each block from the recording's files itself, so a slow disk or a
 //! slow plugin makes the pass slower, never the export wrong (no block is ever silence
 //! for want of time).
+//!
+//! An export is made as edited (§M.37): through the edit list open on the recording, or
+//! another named, as it was when the export was asked for (a later edit doesn't change
+//! it); `from`, `to` and the chapters are then on the list's timeline.
 
+use super::edit::{EditAsked, Through};
 use super::{Console, Shared};
 use crate::record::Session;
+use crate::record::edit::{Lane as EditLane, Lengths};
 use crate::record::markers::{Marker, MarkerList};
 use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
 use crate::render::{Pos, Spec, Store, What, plain_name, to_plain_name};
@@ -46,14 +52,24 @@ struct Job {
     /// The folder its own is made in: the exports folder, or the library's `Exports/`.
     root: PathBuf,
     spec: Spec,
+    /// The edit list it is made through, as it was when asked for; `None`: as recorded.
+    edit: Option<Through>,
 }
 
 impl Job {
     fn json(&self) -> Value {
-        json!({"id": self.id, "recording": self.recording,
+        let mut v = json!({"id": self.id, "recording": self.recording,
             "what": self.spec.what.iter().map(|w| w.json()).collect::<Vec<_>>(),
-            "format": self.spec.format.json()})
+            "format": self.spec.format.json()});
+        edit_fields(&mut v, self.edit.as_ref());
+        v
     }
+}
+
+/// `edit` (the list's name; null: as recorded) and `edit_rev` (its revision) in `v`.
+fn edit_fields(v: &mut Value, edit: Option<&Through>) {
+    v["edit"] = json!(edit.map(|t| &t.list.edit));
+    v["edit_rev"] = json!(edit.map(|t| t.list.rev));
 }
 
 #[derive(Default)]
@@ -165,13 +181,26 @@ impl Console {
     /// `render_failed` tells its end. On an offline desk only. `store`: `"local"`, a new
     /// folder of the exports folder (refused when that folder is in the media library);
     /// `"library"`, a new folder of the library's `Exports/` (the end's `library` says
-    /// where), refused at once when the desk has no library.
+    /// where), refused at once when the desk has no library. `edit` (§M.37): absent, made
+    /// through the edit list open on the recording (when one is; else as recorded);
+    /// `false`, as recorded; a name, through that list of the recording (refused when it
+    /// has none). The list is taken as it is now. Answered `{"id", "edit", "edit_rev"}`.
     pub fn render(&self, v: &Value) -> Result<Value, String> {
         let sh = &self.shared;
         if !sh.cfg.offline {
             return Err("exports are an offline desk's (start one on the recording)".into());
         }
+        // (Where an export goes is `store`'s to say.)
+        if !v["library"].is_null() {
+            return Err("library: use store (\"library\" or \"local\")".into());
+        }
         let spec = Spec::from_json(v)?;
+        let asked = match &v["edit"] {
+            Value::Null => EditAsked::Open,
+            Value::Bool(false) => EditAsked::Recorded,
+            Value::String(n) => EditAsked::Named(n),
+            _ => return Err("edit: an edit list's name, or false (as recorded)".into()),
+        };
         let recording = match v["recording"].as_str() {
             Some(n) => n.to_owned(),
             None => sh
@@ -190,12 +219,16 @@ impl Console {
         // Every file there and readable now: an export never renders a missing part as
         // silence. (A track the manifest names whose file isn't there is left out of it,
         // and said: `missing`.)
-        let s = Session::open_now(&dir).map_err(|e| format!("{recording}: {e}"))?;
+        let mut s = Session::open_now(&dir).map_err(|e| format!("{recording}: {e}"))?;
         if s.rate != sh.rate {
             return Err(format!(
                 "{recording} is at {} Hz and this desk at {} Hz",
                 s.rate, sh.rate
             ));
+        }
+        let edit = self.edit_through(&dir, &recording, asked)?;
+        if let Some(t) = &edit {
+            s.set_plan(Some(t.plan.clone()));
         }
         // A recording still being made (§M.36): refused at once when nothing of the range
         // is there yet (the pass holds it to what is there as it starts).
@@ -203,7 +236,8 @@ impl Console {
             let markers = MarkerList::load(&dir, s.rate)
                 .map(|l| l.markers)
                 .unwrap_or_default();
-            range(&spec, s.frames, s.rate, &markers, &recording).map_err(|e| {
+            let shown = placed(&markers, edit.as_ref(), &s.ground());
+            range(&spec, s.frames, s.rate, &markers, &shown, &recording).map_err(|e| {
                 format!(
                     "{e}: {recording} is being made, {:.1} s of it there so far",
                     s.frames as f64 / f64::from(s.rate.max(1))
@@ -230,12 +264,15 @@ impl Console {
         }
         g.next_id += 1;
         let id = g.next_id;
+        let mut answer = json!({"id": id});
+        edit_fields(&mut answer, edit.as_ref());
         g.queue.push_back(Job {
             id,
             recording,
             dir,
             root,
             spec,
+            edit,
         });
         if g.thread.as_ref().is_none_or(|t| t.is_finished()) {
             let sh = sh.clone();
@@ -247,7 +284,7 @@ impl Console {
         }
         drop(g);
         self.bump();
-        Ok(json!({"id": id}))
+        Ok(answer)
     }
 
     /// Gives up export `id` (waiting or under way); `None`: the one under way.
@@ -533,24 +570,80 @@ fn fresh_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
     Err(format!("{name}: too many exports of that name"))
 }
 
-/// The range `spec` asks for, frames, in a recording `len` frames long at `rate` with
-/// `markers`: `from` and `to` held to its length; refused when nothing is in it.
+/// A marker as an export goes by it: what `from` and `to` name it by (`None`: nothing),
+/// its place in what is exported (frames from its start), its name.
+struct Placed {
+    pos: Option<Pos>,
+    at: u64,
+    name: String,
+}
+
+/// A recording's `markers` as an export's range and chapters go by them, in the order of
+/// their places: as recorded; through an edit list (on what is recorded, `g`), the
+/// list's timeline markers and the recorded ones where they show on its timeline (one in
+/// a part cut away not at all; one in a part used twice twice).
+fn placed(markers: &[Marker], edit: Option<&Through>, g: &Lengths) -> Vec<Placed> {
+    let recorded = |m: &Marker, at: u64| Placed {
+        pos: Some(Pos::Marker(u64::from(m.id))),
+        at,
+        name: m.name.clone(),
+    };
+    let mut v: Vec<Placed> = match edit {
+        None => markers.iter().map(|m| recorded(m, m.at_samples)).collect(),
+        Some(t) => {
+            let mut v: Vec<Placed> = markers
+                .iter()
+                .flat_map(|m| {
+                    t.list
+                        .places_of(EditLane::All, m.at_samples, g)
+                        .into_iter()
+                        .map(move |(_, at)| recorded(m, at))
+                })
+                .collect();
+            v.extend(t.list.markers.iter().map(|m| {
+                Placed {
+                    pos: m
+                        .id
+                        .strip_prefix('m')
+                        .and_then(|n| n.parse().ok())
+                        .map(Pos::Timeline),
+                    at: m.at,
+                    name: m.name.clone(),
+                }
+            }));
+            v
+        }
+    };
+    v.sort_by_key(|p| p.at);
+    v
+}
+
+/// The range `spec` asks for, frames, in a recording (or an edit list's timeline) `len`
+/// frames long at `rate`, its markers where they are (`shown`, of the recording's
+/// `markers`): `from` and `to` held to its length; refused when nothing is in it.
 fn range(
     spec: &Spec,
     len: u64,
     rate: u32,
     markers: &[Marker],
+    shown: &[Placed],
     recording: &str,
 ) -> Result<(u64, u64), String> {
+    let find = |p: Pos| shown.iter().find(|m| m.pos == Some(p)).map(|m| m.at);
     let at = |p: Option<Pos>, or: u64| -> Result<u64, String> {
         Ok(match p {
             None => or,
             Some(Pos::Seconds(s)) => (s * f64::from(rate)).round() as u64,
-            Some(Pos::Marker(id)) => markers
-                .iter()
-                .find(|m| u64::from(m.id) == id)
-                .map(|m| m.at_samples)
-                .ok_or_else(|| format!("no marker {id} in {recording}"))?,
+            Some(p @ Pos::Marker(id)) => find(p).ok_or_else(|| {
+                if markers.iter().any(|m| u64::from(m.id) == id) {
+                    format!("marker {id} of {recording} is cut away by the edit list")
+                } else {
+                    format!("no marker {id} in {recording}")
+                }
+            })?,
+            Some(p @ Pos::Timeline(n)) => {
+                find(p).ok_or_else(|| format!("no marker m{n} on the edit list's timeline"))?
+            }
         }
         .min(len))
     };
@@ -568,18 +661,23 @@ fn range(
 fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
     let spec = &job.spec;
     let mut session = Session::open_now(&job.dir).map_err(|e| format!("{}: {e}", job.recording))?;
+    // (Through the list, its places and its length are the timeline's.)
+    if let Some(t) = &job.edit {
+        session.set_plan(Some(t.plan.clone()));
+    }
     let rate = session.rate;
     let markers = MarkerList::load(&job.dir, rate)
         .map(|l| l.markers)
         .unwrap_or_default();
-    let (a, b) = range(spec, session.frames, rate, &markers, &job.recording)?;
+    let shown = placed(&markers, job.edit.as_ref(), &session.ground());
+    let (a, b) = range(spec, session.frames, rate, &markers, &shown, &job.recording)?;
     let frames = b - a;
     let chapters: Vec<Chapter> = if spec.chapters {
-        markers
+        shown
             .iter()
-            .filter(|m| (a..b).contains(&m.at_samples))
+            .filter(|m| (a..b).contains(&m.at))
             .map(|m| Chapter {
-                at_s: (m.at_samples - a) as f64 / f64::from(rate),
+                at_s: (m.at - a) as f64 / f64::from(rate),
                 name: m.name.clone(),
             })
             .collect()
@@ -587,13 +685,17 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
         Vec::new()
     };
     let name = spec.name.clone().unwrap_or_else(|| {
+        // (Through a list: its name too.)
+        let of = match &job.edit {
+            Some(t) => format!("{} {}", job.recording, t.list.edit),
+            None => job.recording.clone(),
+        };
         // (A recording being made: never named as if whole.)
         if (a, b) == (0, session.frames) && !session.following() {
-            to_plain_name(&job.recording)
+            to_plain_name(&of)
         } else {
             to_plain_name(&format!(
-                "{} {}-{}",
-                job.recording,
+                "{of} {}-{}",
                 name_time(a, rate),
                 name_time(b, rate)
             ))
@@ -638,6 +740,7 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
             "chapters": chapters.iter().map(|c| json!({"at_s": c.at_s, "name": c.name}))
                 .collect::<Vec<_>>(),
         });
+        edit_fields(&mut v, job.edit.as_ref());
         if !missing.is_empty() {
             v["missing"] = json!(missing);
         }

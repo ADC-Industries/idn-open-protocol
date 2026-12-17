@@ -13,6 +13,11 @@
 //! and `…/invert` are the X32 preamp behind channel N (§M.23.1: the `preamp` command, not
 //! a desk setting; `invert` is the X32 polarity, on the X32's own channel strip).
 //!
+//! Who is on the port (§M.38): each sender listened to, from its first message until
+//! the desk's `osc_client_keep_s` after its last (or while it subscribes), and the
+//! senders refused, the 16 heard last; `osc_clients` lists them, the state's `osc` counts
+//! them, and `osc_client` events say who joined, left, subscribed or unsubscribed.
+//!
 //! [`decode`] and [`encode`] are the wire format (tested on their own); [`Osc`] serves a
 //! [`Console`] on a UDP port.
 
@@ -23,7 +28,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub use idn_open_protocol::osc::{Arg, Message, PACKET, decode, encode, packets};
@@ -437,6 +442,8 @@ struct Subscriber {
 struct Shared {
     console: Arc<Console>,
     socket: UdpSocket,
+    /// The UDP port it listens on.
+    port: u16,
     /// The senders listened to; empty: any on this network ([`listened_to`]).
     allow: Vec<IpAddr>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -446,6 +453,9 @@ struct Shared {
     cached: Mutex<Option<(u64, Arc<Value>)>>,
     /// What each sender address has been answered lately.
     answered: Mutex<Answered>,
+    /// Who is on the port (§M.38). Taken after `subscribers` when both are, never
+    /// before.
+    book: Mutex<Book>,
 }
 
 /// Subscribers at most (each new one is sent the whole desk).
@@ -491,6 +501,93 @@ impl Answered {
         }
         *b = (left - bytes as f64, now);
         true
+    }
+
+    /// Whether `ip`'s budget holds what is sent to it back now (spent, and not back yet).
+    fn holding(&self, ip: IpAddr, now: Instant) -> bool {
+        self.0.get(&ip).is_some_and(|&(left, at)| {
+            left + now.saturating_duration_since(at).as_secs_f64() * ANSWER_BYTES_PER_S <= 0.0
+        })
+    }
+}
+
+/// Senders remembered at once at most (§M.38); past it, the one heard longest ago that
+/// isn't subscribing is forgotten for a new one.
+const MAX_CLIENTS: usize = 64;
+/// Refused senders remembered: the ones heard last.
+const MAX_REFUSED: usize = 16;
+
+/// A sender the desk took messages from (its address and port).
+#[derive(Debug, Clone)]
+struct Client {
+    /// Its first and its last message, Unix ms.
+    first_heard: u64,
+    last_heard: u64,
+    /// Its last message, for the keep time.
+    heard_at: Instant,
+    messages: u64,
+    /// The address pattern of its last message (`/ch/3/fader`; never its arguments).
+    last: String,
+}
+
+/// A sender whose messages were not taken (not on the allow list, or not on this
+/// network): when last heard, and how many.
+#[derive(Debug, Clone)]
+struct Refused {
+    last_heard: u64,
+    heard_at: Instant,
+    messages: u64,
+}
+
+/// Who is on the port (§M.38): nothing kept across a restart.
+#[derive(Default)]
+struct Book {
+    clients: BTreeMap<SocketAddr, Client>,
+    /// By address alone, the one heard last first.
+    refused: Vec<(IpAddr, Refused)>,
+}
+
+/// Seconds, to a tenth.
+fn tenths(d: Duration) -> f64 {
+    (d.as_secs_f64() * 10.0).round() / 10.0
+}
+
+/// The desk's handle on the OSC port serving it, while one does (§M.38): who is on it,
+/// for `osc_clients` and the state. (Not held: the port holds the desk.)
+#[derive(Default)]
+pub(crate) struct Port(Mutex<Option<Weak<Shared>>>);
+
+impl Port {
+    fn attach(&self, sh: &Arc<Shared>) {
+        *self.0.lock_ok() = Some(Arc::downgrade(sh));
+    }
+
+    /// Let go, unless another port has been attached since.
+    fn detach(&self, sh: &Arc<Shared>) {
+        let mut g = self.0.lock_ok();
+        if g.as_ref().is_some_and(|w| w.as_ptr() == Arc::as_ptr(sh)) {
+            *g = None;
+        }
+    }
+
+    fn serving(&self) -> Option<Arc<Shared>> {
+        self.0.lock_ok().as_ref().and_then(Weak::upgrade)
+    }
+
+    /// `osc_clients`' answer.
+    pub(crate) fn clients(&self) -> Value {
+        match self.serving() {
+            Some(sh) => sh.clients_json(Instant::now()),
+            None => json!({"port": null, "clients": [], "refused": []}),
+        }
+    }
+
+    /// The state's `osc`: `{"port", "clients", "subscribers"}`.
+    pub(crate) fn counts(&self) -> Value {
+        match self.serving() {
+            Some(sh) => sh.counts(),
+            None => json!({"port": null, "clients": 0, "subscribers": 0}),
+        }
     }
 }
 
@@ -647,6 +744,216 @@ fn listened_to(allow: &[IpAddr], ip: IpAddr) -> bool {
 }
 
 impl Shared {
+    fn new(console: Arc<Console>, socket: UdpSocket, port: u16, allow: Vec<IpAddr>) -> Shared {
+        Shared {
+            console,
+            socket,
+            port,
+            allow,
+            subscribers: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            cached: Mutex::new(None),
+            answered: Mutex::new(Answered::default()),
+            book: Mutex::new(Book::default()),
+        }
+    }
+
+    /// The subscribers now.
+    fn subscribing(&self) -> Vec<SocketAddr> {
+        self.subscribers.lock_ok().iter().map(|s| s.to).collect()
+    }
+
+    /// A message taken from `from` at `now` (`addr`: its address pattern; `None`: a packet
+    /// that couldn't be read): counted; a new sender listed (`joined`), the one heard
+    /// longest ago and not subscribing forgotten for it when the list is full (`left`).
+    /// The state moves only for one come or gone.
+    fn heard(&self, from: SocketAddr, addr: Option<&str>, now: Instant) {
+        let ms = idn_common::epoch::millis();
+        {
+            let mut b = self.book.lock_ok();
+            if let Some(c) = b.clients.get_mut(&from) {
+                c.last_heard = ms;
+                c.heard_at = now;
+                c.messages += 1;
+                if let Some(a) = addr {
+                    c.last.clear();
+                    c.last.push_str(a);
+                }
+                return;
+            }
+        }
+        // (The subscribers read with the book let go: they are taken first.)
+        let subscribing = self.subscribing();
+        let (joined, gone) = {
+            let mut b = self.book.lock_ok();
+            let mut gone = None;
+            if b.clients.len() >= MAX_CLIENTS {
+                let oldest = b
+                    .clients
+                    .iter()
+                    .filter(|(a, _)| !subscribing.contains(*a))
+                    .min_by_key(|(_, c)| c.heard_at)
+                    .map(|(a, _)| *a);
+                let Some(a) = oldest else { return };
+                gone = b.clients.remove(&a).map(|c| (a, c));
+            }
+            let c = Client {
+                first_heard: ms,
+                last_heard: ms,
+                heard_at: now,
+                messages: 1,
+                last: addr.unwrap_or("").to_owned(),
+            };
+            b.clients.insert(from, c.clone());
+            (c, gone)
+        };
+        if let Some((a, c)) = gone {
+            self.say("left", a, &c, now);
+        }
+        self.say("joined", from, &joined, now);
+        self.console.touch();
+    }
+
+    /// A packet from `ip` not taken (not on the allow list, or not on this network):
+    /// remembered among the refused, the ones heard last.
+    fn refused(&self, ip: IpAddr, now: Instant) {
+        let mut b = self.book.lock_ok();
+        let i = b.refused.iter().position(|(a, _)| *a == ip);
+        let before = i.map_or(0, |i| b.refused.remove(i).1.messages);
+        b.refused.insert(
+            0,
+            (
+                ip,
+                Refused {
+                    last_heard: idn_common::epoch::millis(),
+                    heard_at: now,
+                    messages: before + 1,
+                },
+            ),
+        );
+        b.refused.truncate(MAX_REFUSED);
+    }
+
+    /// What time does (§M.38): subscriptions not renewed end (`unsubscribed`), then the
+    /// senders not heard for `keep` that don't subscribe are forgotten (`left`).
+    fn sweep(&self, now: Instant, keep: Duration) {
+        let ended: Vec<SocketAddr> = {
+            let mut subs = self.subscribers.lock_ok();
+            let ended = subs
+                .iter()
+                .filter(|s| s.until <= now)
+                .map(|s| s.to)
+                .collect();
+            subs.retain(|s| s.until > now);
+            ended
+        };
+        let subscribing = self.subscribing();
+        let (ended, gone) = {
+            let mut b = self.book.lock_ok();
+            let ended: Vec<(SocketAddr, Client)> = ended
+                .into_iter()
+                .filter_map(|a| Some((a, b.clients.get(&a)?.clone())))
+                .collect();
+            let stale: Vec<SocketAddr> = b
+                .clients
+                .iter()
+                .filter(|(a, c)| {
+                    !subscribing.contains(*a) && now.saturating_duration_since(c.heard_at) >= keep
+                })
+                .map(|(a, _)| *a)
+                .collect();
+            let gone: Vec<(SocketAddr, Client)> = stale
+                .into_iter()
+                .filter_map(|a| Some((a, b.clients.remove(&a)?)))
+                .collect();
+            (ended, gone)
+        };
+        for (a, c) in &ended {
+            self.say("unsubscribed", *a, c, now);
+        }
+        for (a, c) in &gone {
+            self.say("left", *a, c, now);
+        }
+        if !ended.is_empty() || !gone.is_empty() {
+            self.console.touch();
+        }
+    }
+
+    /// A sender as `osc_clients` lists it, at `now`.
+    fn client_json(&self, to: SocketAddr, c: &Client, now: Instant) -> Value {
+        let sub = self
+            .subscribers
+            .lock_ok()
+            .iter()
+            .find(|s| s.to == to && s.until > now)
+            .map(|s| (s.meters, s.until));
+        let held = self.answered.lock_ok().holding(to.ip(), now);
+        json!({
+            "address": to.ip().to_string(),
+            "port": to.port(),
+            "first_heard": c.first_heard,
+            "last_heard": c.last_heard,
+            "ago_s": tenths(now.saturating_duration_since(c.heard_at)),
+            "messages": c.messages,
+            "last": c.last,
+            "subscriber": sub.is_some(),
+            "meters": sub.is_some_and(|s| s.0),
+            "subscribed_for_s": sub.map(|s| tenths(s.1.saturating_duration_since(now))),
+            "held": held,
+        })
+    }
+
+    /// `osc_client {what, …the sender as listed}` on the desk's push channels.
+    fn say(&self, what: &str, to: SocketAddr, c: &Client, now: Instant) {
+        let mut v = self.client_json(to, c, now);
+        v["what"] = json!(what);
+        let text = format!("OSC sender {to} {what}");
+        self.console
+            .failure_events()
+            .put(idn_web::problems::event("osc_client", "info", &text, v));
+    }
+
+    /// The sender `to` as listed now, said as `what` (when it is listed).
+    fn say_of(&self, what: &str, to: SocketAddr, now: Instant) {
+        let c = self.book.lock_ok().clients.get(&to).cloned();
+        if let Some(c) = c {
+            self.say(what, to, &c, now);
+        }
+    }
+
+    /// `osc_clients`' answer at `now`.
+    fn clients_json(&self, now: Instant) -> Value {
+        let (clients, refused) = {
+            let b = self.book.lock_ok();
+            let clients: Vec<(SocketAddr, Client)> =
+                b.clients.iter().map(|(a, c)| (*a, c.clone())).collect();
+            (clients, b.refused.clone())
+        };
+        json!({
+            "port": self.port,
+            "clients": clients
+                .iter()
+                .map(|(a, c)| self.client_json(*a, c, now))
+                .collect::<Vec<_>>(),
+            "refused": refused
+                .iter()
+                .map(|(ip, r)| json!({
+                    "address": ip.to_string(),
+                    "last_heard": r.last_heard,
+                    "ago_s": tenths(now.saturating_duration_since(r.heard_at)),
+                    "messages": r.messages,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// The state's `osc`.
+    fn counts(&self) -> Value {
+        let subscribers = self.subscribers.lock_ok().len();
+        let clients = self.book.lock_ok().clients.len();
+        json!({"port": self.port, "clients": clients, "subscribers": subscribers})
+    }
+
     /// Messages to `to` within its address's budget (`ANSWER_BYTES_PER_S`): answers and
     /// pushes to subscribers alike, so a subscription from a forged address can't make
     /// the desk flood it either. Whether they were sent.
@@ -733,6 +1040,10 @@ impl Shared {
                     welcome,
                 });
                 drop(subs);
+                if fresh {
+                    self.say_of("subscribed", from, Instant::now());
+                    self.console.touch();
+                }
                 if let Some(all) = all
                     && !self.send(from, &all, Instant::now())
                 {
@@ -746,7 +1057,16 @@ impl Shared {
                 return;
             }
             "/unsubscribe" => {
-                self.subscribers.lock_ok().retain(|s| s.to != from);
+                let was = {
+                    let mut subs = self.subscribers.lock_ok();
+                    let n = subs.len();
+                    subs.retain(|s| s.to != from);
+                    subs.len() != n
+                };
+                if was {
+                    self.say_of("unsubscribed", from, Instant::now());
+                    self.console.touch();
+                }
                 return;
             }
             _ => {}
@@ -815,8 +1135,16 @@ fn push_loop(sh: &Shared) {
     let mut pusher = Pusher::default();
     let mut pushed_at: Option<Instant> = None;
     let mut meters_at = Instant::now();
+    let mut swept_at: Option<Instant> = None;
     while !sh.stop.load(Ordering::Relaxed) {
         version = sh.console.wait_change(version, Duration::from_millis(100));
+        // Subscriptions run out, senders forgotten (§M.38): looked at ten times a second
+        // at most.
+        if swept_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            let now = Instant::now();
+            swept_at = Some(now);
+            sh.sweep(now, sh.console.osc_client_keep());
+        }
         // A change sooner than the push interval after the last push waits for it, with
         // whatever else changes meanwhile.
         if let Some(at) = pushed_at {
@@ -827,16 +1155,18 @@ fn push_loop(sh: &Shared) {
             }
         }
         let subs: Vec<(SocketAddr, bool)> = {
-            let mut s = sh.subscribers.lock_ok();
+            let mut list = sh.subscribers.lock_ok();
             let now = Instant::now();
-            s.retain(|s| s.until > now);
+            // (One run out since the last sweep is let go, and said, at the next.)
+            let on = list.iter_mut().filter(|s| s.until > now);
             // New subscribers: the desk each was sent, for its first changes.
-            for s in s.iter_mut() {
+            on.map(|s| {
                 if let Some((settings, preamps)) = s.welcome.take() {
                     pusher.welcome(s.to, settings, preamps);
                 }
-            }
-            s.iter().map(|s| (s.to, s.meters)).collect()
+                (s.to, s.meters)
+            })
+            .collect()
         };
         if subs.is_empty() {
             pusher.clear();
@@ -886,15 +1216,7 @@ impl Osc {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .map_err(|e| e.to_string())?;
         let port = socket.local_addr().map_err(|e| e.to_string())?.port();
-        let shared = Arc::new(Shared {
-            console,
-            socket,
-            allow,
-            subscribers: Mutex::new(Vec::new()),
-            stop: AtomicBool::new(false),
-            cached: Mutex::new(None),
-            answered: Mutex::new(Answered::default()),
-        });
+        let shared = Arc::new(Shared::new(console, socket, port, allow));
         let rx = {
             let sh = shared.clone();
             std::thread::Builder::new()
@@ -906,11 +1228,16 @@ impl Osc {
                             continue;
                         };
                         if !listened_to(&sh.allow, from.ip()) {
+                            sh.refused(from.ip(), Instant::now());
                             continue;
                         }
                         match decode(&buf[..n]) {
-                            Ok(msgs) => msgs.iter().for_each(|m| sh.handle(m, from)),
+                            Ok(msgs) => msgs.iter().for_each(|m| {
+                                sh.heard(from, Some(m.addr.as_str()), Instant::now());
+                                sh.handle(m, from);
+                            }),
                             Err(e) => {
+                                sh.heard(from, None, Instant::now());
                                 sh.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
                             }
                         }
@@ -926,6 +1253,9 @@ impl Osc {
                 .spawn(move || push_loop(&sh))
                 .map_err(|e| e.to_string())?
         };
+        // Who is on it, for the desk (§M.38).
+        shared.console.osc_port().attach(&shared);
+        shared.console.touch();
         Ok(Osc {
             shared,
             threads: vec![rx, tx],
@@ -945,6 +1275,8 @@ impl Drop for Osc {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        self.shared.console.osc_port().detach(&self.shared);
+        self.shared.console.touch();
     }
 }
 
@@ -1306,5 +1638,229 @@ mod tests {
         };
         assert_eq!(ch.args.len(), 8);
         drop(osc);
+    }
+
+    /// The `osc_client` events said on the desk, oldest first: (what, address, port).
+    fn client_events(console: &Console) -> Vec<(String, String, u64)> {
+        let mut all = console.failure_events().newest(500);
+        all.reverse();
+        all.iter()
+            .filter(|e| e["event"] == "osc_client")
+            .map(|e| {
+                (
+                    e["what"].as_str().unwrap_or("").to_owned(),
+                    e["address"].as_str().unwrap_or("").to_owned(),
+                    e["port"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    /// Who is on the port (§M.38): a sender listed with its last address and its count,
+    /// a subscriber with its meters and what is left of its subscription, a sender
+    /// forgotten the keep time after its last message; each come, gone, subscribed and
+    /// unsubscribed said, and the state's counts moved with them. With OSC off, nothing;
+    /// a sender not on the allow list is among the refused, not the clients.
+    #[test]
+    fn who_is_on_the_port() {
+        let cfg = crate::engine::ConsoleConfig {
+            name: "OSC clients test".into(),
+            channels: 4,
+            mdns: Some(false),
+            ..Default::default()
+        };
+        let console = Arc::new(Console::start(cfg).unwrap());
+        let off = json!({"port": null, "clients": [], "refused": []});
+        assert_eq!(console.osc_clients(), off);
+        assert_eq!(
+            console.state()["osc"],
+            json!({"port": null, "clients": 0, "subscribers": 0})
+        );
+        // The keep time is a desk setting, 10 s to a day.
+        assert!(
+            console
+                .desk(&json!({"osc_client_keep_s": 5}))
+                .unwrap_err()
+                .starts_with("osc_client_keep_s:")
+        );
+        console.desk(&json!({"osc_client_keep_s": 60})).unwrap();
+        let keep = console.osc_client_keep();
+        assert_eq!(keep, Duration::from_secs(60));
+        let osc = Osc::start(console.clone(), 0, vec![]).unwrap();
+        let tablet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let me = tablet.local_addr().unwrap();
+        let to = ("127.0.0.1", osc.port());
+        let send = |m: Message| tablet.send_to(&encode(&m), to).unwrap();
+        let until = |what: &str, ok: &dyn Fn(&Value) -> bool| -> Value {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let l = console.osc_clients();
+                if ok(&l) {
+                    return l;
+                }
+                assert!(Instant::now() < deadline, "{what}: {l}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let counts = |clients: u64, subscribers: u64| json!({"port": osc.port(), "clients": clients, "subscribers": subscribers});
+        assert_eq!(console.state()["osc"], counts(0, 0));
+        // Two queries: listed once, with the last one's address and both counted.
+        let v0 = console.version();
+        send(Message::new("/ch/1/mute", vec![]));
+        send(Message::new("/ch/2/fader", vec![]));
+        let l = until("two messages", &|l: &Value| {
+            l["clients"][0]["messages"] == 2
+        });
+        assert_eq!(l["port"], osc.port());
+        assert_eq!(l["clients"].as_array().unwrap().len(), 1, "{l}");
+        let c = &l["clients"][0];
+        assert_eq!(c["address"], "127.0.0.1");
+        assert_eq!(c["port"], me.port());
+        assert_eq!(c["last"], "/ch/2/fader");
+        assert_eq!(c["subscriber"], false);
+        assert_eq!(c["meters"], false);
+        assert_eq!(c["subscribed_for_s"], Value::Null);
+        assert_eq!(c["held"], false);
+        assert!(c["first_heard"].as_u64().unwrap() <= c["last_heard"].as_u64().unwrap());
+        assert!(c["ago_s"].as_f64().unwrap() >= 0.0);
+        assert!(console.version() > v0, "a sender come moves the state");
+        assert_eq!(console.state()["osc"], counts(1, 0));
+        // A subscriber, with the meters.
+        send(Message::new("/subscribe", vec![Arg::Str("meters".into())]));
+        let l = until("subscribed", &|l: &Value| {
+            l["clients"][0]["subscriber"] == true
+        });
+        let c = &l["clients"][0];
+        assert_eq!(c["meters"], true);
+        assert_eq!(c["last"], "/subscribe");
+        let left = c["subscribed_for_s"].as_f64().unwrap();
+        assert!(left > 0.0 && left <= SUBSCRIPTION.as_secs_f64(), "{left}");
+        assert_eq!(console.state()["osc"], counts(1, 1));
+        // Unsubscribed: still a sender.
+        send(Message::new("/unsubscribe", vec![]));
+        let l = until("unsubscribed", &|l: &Value| {
+            l["clients"][0]["subscriber"] == false
+        });
+        assert_eq!(l["clients"][0]["messages"], 4);
+        assert_eq!(l["clients"][0]["last"], "/unsubscribe");
+        assert_eq!(console.state()["osc"], counts(1, 0));
+        // Not forgotten before the keep time after its last message; forgotten then.
+        osc.shared
+            .sweep(Instant::now() + keep - Duration::from_secs(5), keep);
+        assert_eq!(
+            console.osc_clients()["clients"].as_array().unwrap().len(),
+            1
+        );
+        osc.shared.sweep(Instant::now() + keep, keep);
+        assert_eq!(console.osc_clients()["clients"], json!([]));
+        assert_eq!(console.state()["osc"], counts(0, 0));
+        let said: Vec<(String, String, u64)> = ["joined", "subscribed", "unsubscribed", "left"]
+            .iter()
+            .map(|w| {
+                (
+                    (*w).to_owned(),
+                    "127.0.0.1".to_owned(),
+                    u64::from(me.port()),
+                )
+            })
+            .collect();
+        assert_eq!(client_events(&console), said);
+        // Stopped: nothing.
+        drop(osc);
+        assert_eq!(console.osc_clients(), off);
+        assert_eq!(console.state()["osc"]["port"], Value::Null);
+        // A sender not on the allow list: refused, not a client, and nothing changed.
+        let osc = Osc::start(console.clone(), 0, vec!["10.9.9.9".parse().unwrap()]).unwrap();
+        let to = ("127.0.0.1", osc.port());
+        for _ in 0..2 {
+            let m = Message::new("/ch/1/mute", vec![Arg::Int(1)]);
+            tablet.send_to(&encode(&m), to).unwrap();
+        }
+        let l = until("refused", &|l: &Value| l["refused"][0]["messages"] == 2);
+        assert_eq!(l["refused"][0]["address"], "127.0.0.1");
+        assert!(l["refused"][0]["last_heard"].as_u64().unwrap() > 0);
+        assert_eq!(l["clients"], json!([]));
+        assert!(!console.settings().channels[0].mute);
+        drop(osc);
+    }
+
+    /// At most 64 senders: a new one forgets the one heard longest ago that isn't
+    /// subscribing. A sender is forgotten the keep time after its last message unless it
+    /// subscribes; a subscription not renewed ends (`unsubscribed`), and with nothing
+    /// heard for the keep time the sender goes too (`left`). The refused: the 16 heard
+    /// last, the newest first.
+    #[test]
+    fn senders_are_forgotten_oldest_first_and_after_the_keep_time() {
+        let cfg = crate::engine::ConsoleConfig {
+            name: "OSC book test".into(),
+            channels: 4,
+            mdns: Some(false),
+            ..Default::default()
+        };
+        let console = Arc::new(Console::start(cfg).unwrap());
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sh = Shared::new(console.clone(), socket, 0, vec![]);
+        let t = Instant::now();
+        let at = |i: u8| SocketAddr::from(([192, 168, 7, i], 9000));
+        let ms = |n: u64| Duration::from_millis(n);
+        let keep = Duration::from_secs(60);
+        let listed = |a: SocketAddr| sh.book.lock_ok().clients.contains_key(&a);
+        // The first heard subscribes.
+        sh.heard(at(0), Some("/subscribe"), t);
+        sh.subscribers.lock_ok().push(Subscriber {
+            to: at(0),
+            until: t + keep * 2,
+            meters: false,
+            welcome: None,
+        });
+        for i in 1..64u8 {
+            sh.heard(at(i), Some("/ch/1/fader"), t + ms(u64::from(i)));
+        }
+        assert_eq!(sh.counts()["clients"], 64);
+        assert_eq!(sh.counts()["subscribers"], 1);
+        // One more: the one heard longest ago that isn't subscribing goes for it.
+        sh.heard(at(64), Some("/ch/2/mute"), t + ms(100));
+        assert_eq!(sh.counts()["clients"], 64);
+        assert!(listed(at(0)) && !listed(at(1)) && listed(at(2)) && listed(at(64)));
+        // Heard again: counted, not listed twice.
+        sh.heard(at(64), Some("/ch/3/mute"), t + ms(200));
+        let c = sh.book.lock_ok().clients[&at(64)].clone();
+        assert_eq!((c.messages, c.last.as_str()), (2, "/ch/3/mute"));
+        // Not yet the keep time after anyone's last message: all kept.
+        sh.sweep(t + keep - Duration::from_secs(1), keep);
+        assert_eq!(sh.counts()["clients"], 64);
+        // The keep time after the last one's: all forgotten but the subscriber.
+        sh.sweep(t + keep + ms(200), keep);
+        assert_eq!(sh.counts()["clients"], 1);
+        assert!(listed(at(0)));
+        // Its subscription not renewed, nothing heard for the keep time: it goes too.
+        sh.sweep(t + keep * 2, keep);
+        assert_eq!(
+            sh.counts(),
+            json!({"port": 0, "clients": 0, "subscribers": 0})
+        );
+        let said = client_events(&console);
+        let what = |w: &str| said.iter().filter(|e| e.0 == w).count();
+        assert_eq!((what("joined"), what("left")), (65, 65));
+        assert_eq!(said[64].0, "left");
+        assert_eq!(said[64].1, "192.168.7.1");
+        let n = said.len();
+        assert_eq!(said[n - 2].0, "unsubscribed");
+        assert_eq!(said[n - 1].0, "left");
+        assert_eq!(said[n - 1].1, "192.168.7.0");
+        // The refused: the 16 heard last, the newest first, each counted.
+        for i in 0..20u8 {
+            sh.refused(IpAddr::from([8, 8, 8, i]), t);
+        }
+        sh.refused(IpAddr::from([8, 8, 8, 5]), t + ms(10));
+        let l = sh.clients_json(t + Duration::from_secs(2));
+        let refused = l["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), MAX_REFUSED);
+        assert_eq!(refused[0]["address"], "8.8.8.5");
+        assert_eq!(refused[0]["messages"], 2);
+        assert_eq!(refused[0]["ago_s"], 2.0);
+        assert_eq!(refused[1]["address"], "8.8.8.19");
+        assert!(!refused.iter().any(|r| r["address"] == "8.8.8.3"));
+        assert_eq!(l["clients"], json!([]));
     }
 }

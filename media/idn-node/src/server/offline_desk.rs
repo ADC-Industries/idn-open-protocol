@@ -707,7 +707,7 @@ fn keep_mirror(
     m.begin()?;
     // (Fresh while the mirror goes on, whatever its reads take: the desk follows it.)
     let _marked = mirror::KeepMarked::start(&dir, progress.clone());
-    let (listed, taken) = m.versions_listed();
+    let (listed, taken) = m.desk_files_listed();
     let mut puts = mirror::Puts::resume(&dir, &listed, &taken);
     let pause = || {
         let until = Instant::now() + mirror::POLL;
@@ -735,7 +735,7 @@ fn keep_mirror(
         let mut put = |f: &str, b: Option<&[u8]>| m.source().put(f, b);
         if let Err(x) = puts.send(&dir, &mut put) {
             log(&format!(
-                "offline desk on {name:?}: a mix version not sent back: {x}"
+                "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
             ));
         }
     };
@@ -755,7 +755,8 @@ fn keep_mirror(
                 false
             }
         };
-        // (A version taken away at the library is no longer the recording's here.)
+        // (A version or edit list taken away at the library is no longer the recording's
+        // here.)
         puts.dropped(&dir, &m.take_dropped());
         if puts.due() {
             send(&mut puts, &m);
@@ -764,7 +765,8 @@ fn keep_mirror(
             pause();
         }
     }
-    // The desk stopped: its versions stored in the library, as it left them.
+    // The desk stopped: its versions and edit lists stored in the library, as it left
+    // them.
     send(&mut puts, &m);
     Ok(())
 }

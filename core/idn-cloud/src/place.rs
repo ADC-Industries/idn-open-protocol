@@ -478,7 +478,7 @@ pub(crate) fn job_result(method: &str, s: &Value) -> io::Result<Value> {
     if s["success"] == true {
         return Ok(s["output"].clone());
     }
-    let why = s["error"].as_str().unwrap_or("failed");
+    let why = &crate::rc::hidden(s["error"].as_str().unwrap_or("failed"));
     let kind = if !crate::rc::refused(why)
         && (why.contains("object not found") || why.contains("directory not found"))
     {

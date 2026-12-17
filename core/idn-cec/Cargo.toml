@@ -1,0 +1,13 @@
+[package]
+name = "idn-cec"
+description = "A TV over HDMI-CEC for a host program: on, its input, standby, its power, its volume (Linux's CEC framework)"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Nothing of IDN's own: a host takes it without the rest.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

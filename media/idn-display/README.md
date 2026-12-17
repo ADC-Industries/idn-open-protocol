@@ -51,6 +51,14 @@ idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir DIR] [--
   level), what to show when the feed goes (the last picture, then the site's logo after
   5 s by default) and a video wall's tile with its bezels; `identify` shows a screen's
   number and name; `GET /api/v1/thumbnail?screen=1` is a JPEG of what it shows.
+- `tv` drives the TV behind a screen over HDMI-CEC (Linux with a CEC adapter; the
+  service's user in the `video` group): `{"screen": 1, "power": "on", "input": true}`
+  turns it on to this computer, `"power": "standby"` sends it to standby, `"volume":
+  "up"` (or `"down"`) with `"steps": 1`–`20` presses the remote's volume key, `"mute":
+  true`, `false` or `"toggle"`. The state's `tv` says its power, and its `volume` and
+  `muted` where the TV says them (many TVs don't, or only while their own speakers
+  play); no volume can be set to a number. The screen's `cec` setting picks the adapter
+  (`auto`, `off`, or `/dev/cec0`).
 - Each screen given a feed (or identify) runs its own `idn-display --commands --screen
   NAME`, told what to show as JSON lines on its standard input; it starts again within
   3 s if it stops. The feeds and settings are kept by screen name in `screens.json` in

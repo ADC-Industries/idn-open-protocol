@@ -85,6 +85,14 @@ const KEYS: &[&str] = &[
     "was",
     // Items whose file isn't here.
     "away",
+    // Entries and folders in sets.
+    "entries",
+    "folders",
+    "layout",
+    "layout_at",
+    "layout_by",
+    "conflict_of",
+    "user",
 ];
 
 /// How deep lists and maps may nest (well above what programs' data may nest, its own

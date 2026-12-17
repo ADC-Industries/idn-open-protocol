@@ -1,7 +1,7 @@
 # Hosting IDN in your own program
 
 This page is for a program that runs parts of IDN inside its own process: the Site
-Manager, the mixing desk, or the IDN Node. It covers how each starts and stops, what its
+Manager, the mixing desk, or the IDN Node (and, on its own, a TV over HDMI-CEC). It covers how each starts and stops, what its
 handle offers, backups, remote access, and which calls block.
 
 | Part | Crate | Entry point |
@@ -9,6 +9,7 @@ handle offers, backups, remote access, and which calls block.
 | Site Manager | `idn-site-manager` | `idn_site_manager::host::start(Config, say) -> io::Result<Handle>` |
 | Mixing desk | `idn-mixer` | `idn_mixer::Console::start(ConsoleConfig) -> io::Result<Console>` |
 | IDN Node | `idn-node` | `idn_node::host::start(Config) -> io::Result<Handle>` |
+| A TV over HDMI-CEC | `idn-cec` | `idn_cec::Tv::open(Which) -> Result<Tv, String>` |
 
 The HTTP APIs, the push channels and every command body are in
 [MEDIA-API.md](MEDIA-API.md). The protocol library itself (outputs, inputs, discovery) is
@@ -446,7 +447,28 @@ with `spawn_blocking`. Until the link has started they answer `NotConnected`. Se
 `media/idn-node/examples/hosted_link.rs` and MEDIA-API.md, "Embedding the Node in a
 product".
 
-## 4. Shared notes
+## 4. A TV over HDMI-CEC
+
+`idn-cec` (`core/idn-cec`, nothing else of IDN's) turns the TV on the computer's HDMI
+output on, to this computer's input, to standby, and its volume up and down, without the
+display service (whose `tv` command is the same over its API).
+
+- `idn_cec::adapters()`: the computer's adapters, `{device, name, connector,
+  physical_address, claimed}` each (nothing claimed by asking).
+- `Tv::open(Which::Auto | Which::Connector("HDMI-A-1") | Which::Device(path))`, or
+  `Tv::open_as(which, "NAME")` (the name the TV shows for this computer, 14 characters at
+  most; an adapter set up by another program is used as it is).
+- `tv.on(input)`, `tv.standby()`, `tv.power()`, `tv.volume_up(steps)` and
+  `tv.volume_down(steps)` (the remote's key, 1–20 times), `tv.mute(Some(true | false) |
+  None)` (`None`: changed over), `tv.audio()` (`{volume: Option<u8>, muted}`; many TVs
+  don't say, or only while their own speakers play), `tv.watch(every, f)` (the power and
+  sound asked on a thread of its own, `f` called on a change). Each call blocks until the
+  TV took the message (a TV that doesn't answer holds it about a second); errors are text.
+- Linux only (the kernel's CEC framework, `/dev/cecN`; the program's user in the `video`
+  group). On Windows, macOS and Android every call answers `idn_cec::NO_CEC` ("no
+  HDMI-CEC on this machine") and `adapters()` is empty, so your program needs no `cfg`.
+
+## 5. Shared notes
 
 **Environment.** Every variable IDN reads is listed, with what it does, in
 `core/idn-common/src/switches.rs`. They are read from your process's environment, so set

@@ -114,13 +114,24 @@ pub enum Command {
     /// The API on the network on or off (kept); on this machine it stays open.
     Lan { on: bool },
     /// The screen's TV over HDMI-CEC: `power` on or to standby, and with `input` the TV
-    /// switched to this machine (turned on first). Answered once the TV took the message.
+    /// switched to this machine (turned on first); its `volume` up or down by the remote's
+    /// key, `steps` times; `mute`. At least one; several are asked in that order. Answered
+    /// once the TV took the messages.
     Tv {
         screen: ScreenRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         power: Option<TvPowerAsk>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<TvVolumeAsk>,
+        /// How many times the volume key is pressed: 1 (the default) to 20; only with
+        /// `volume`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u32>,
+        /// Muted (`true`), unmuted (`false`), or changed over (`"toggle"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mute: Option<TvMuteAsk>,
     },
 }
 
@@ -130,6 +141,41 @@ pub enum Command {
 pub enum TvPowerAsk {
     On,
     Standby,
+}
+
+/// The way a `tv` command moves the volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TvVolumeAsk {
+    Up,
+    Down,
+}
+
+/// The mute a `tv` command asks for: `true`, `false` or `"toggle"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum TvMuteAsk {
+    /// Muted or unmuted (the TV is asked first: one that doesn't say takes only `toggle`).
+    Set(bool),
+    /// Changed over, whatever it is.
+    Toggle(TvToggle),
+}
+
+/// `"toggle"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TvToggle {
+    Toggle,
+}
+
+impl TvMuteAsk {
+    /// The mute wanted; `None`: changed over.
+    pub fn muted(self) -> Option<bool> {
+        match self {
+            TvMuteAsk::Set(m) => Some(m),
+            TvMuteAsk::Toggle(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -211,15 +257,45 @@ mod tests {
             Command::Tv {
                 screen: ScreenRef::Number(1),
                 power: Some(TvPowerAsk::On),
-                input: Some(true)
+                input: Some(true),
+                volume: None,
+                steps: None,
+                mute: None,
             }
         );
-        assert!(
-            serde_json::from_value::<Command>(
-                json!({"cmd": "tv", "body": {"screen": 1, "power": "off"}})
-            )
-            .is_err()
-        );
+        // The volume and the mute: `true`, `false` or `"toggle"`, and back as given.
+        let tv = |body| serde_json::from_value::<Command>(json!({"cmd": "tv", "body": body}));
+        for (mute, want) in [
+            (json!(true), TvMuteAsk::Set(true)),
+            (json!(false), TvMuteAsk::Set(false)),
+            (json!("toggle"), TvMuteAsk::Toggle(TvToggle::Toggle)),
+        ] {
+            let c = tv(json!({"screen": 2, "volume": "down", "steps": 4, "mute": mute})).unwrap();
+            assert_eq!(
+                c,
+                Command::Tv {
+                    screen: ScreenRef::Number(2),
+                    power: None,
+                    input: None,
+                    volume: Some(TvVolumeAsk::Down),
+                    steps: Some(4),
+                    mute: Some(want),
+                }
+            );
+            assert_eq!(c.body()["mute"], mute);
+            assert_eq!(c.body()["volume"], "down");
+        }
+        assert_eq!(TvMuteAsk::Toggle(TvToggle::Toggle).muted(), None);
+        assert_eq!(TvMuteAsk::Set(false).muted(), Some(false));
+        for bad in [
+            json!({"screen": 1, "power": "off"}),
+            json!({"screen": 1, "volume": "loud"}),
+            json!({"screen": 1, "volume": 30}),
+            json!({"screen": 1, "mute": "on"}),
+            json!({"screen": 1, "volume": "up", "steps": -1}),
+        ] {
+            assert!(tv(bad.clone()).is_err(), "{bad}");
+        }
         let sc = schema().to_string();
         for name in [
             "feed",
@@ -230,6 +306,10 @@ mod tests {
             "bezel_mm",
             "tv",
             "standby",
+            "volume",
+            "steps",
+            "mute",
+            "toggle",
         ] {
             assert!(sc.contains(name), "{name} in the schema");
         }

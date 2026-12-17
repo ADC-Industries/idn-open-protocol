@@ -752,4 +752,102 @@ mod tests {
         assert_eq!(back.items, ix.items);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A set's entries, folders and layout go to the journal and the snapshot and come
+    /// back as they were; a set kept before them (no such fields) comes back with its
+    /// items its whole layout.
+    #[test]
+    fn a_sets_entries_folders_and_layout_come_back() {
+        use crate::index::{SetEntry, SetFolder};
+        let d = dir("set-parts");
+        let mut ix = Index::load(&d).unwrap();
+        ix.put(entry("00000000000000a1", "x.mp4"));
+        ix.put(entry("00000000000000b2", "y.pptx"));
+        ix.save().unwrap();
+        let (sid, e1, e2, f1) = (
+            "5e70000000000001",
+            "e000000000000001",
+            "e000000000000002",
+            "f000000000000001",
+        );
+        let mut s = Set {
+            id: sid.into(),
+            name: "Sunday".into(),
+            items: vec!["00000000000000a1".into()],
+            rev: 4,
+            ..Default::default()
+        };
+        s.entries.insert(
+            e1.into(),
+            SetEntry {
+                id: e1.into(),
+                kind: "presentation".into(),
+                name: "Welcome".into(),
+                item: Some("00000000000000b2".into()),
+                data: Some(json!({"slides": [1, 2, {"#1": "x"}], "deadbeefdeadbeef": null})),
+                rev: 3,
+                conflict_of: None,
+            },
+        );
+        s.entries.insert(
+            e2.into(),
+            SetEntry {
+                id: e2.into(),
+                kind: "playlist".into(),
+                name: "Songs".into(),
+                rev: 1,
+                conflict_of: Some(e1.into()),
+                ..Default::default()
+            },
+        );
+        s.folders.insert(
+            f1.into(),
+            SetFolder {
+                id: f1.into(),
+                name: "Music".into(),
+                parent: None,
+            },
+        );
+        s.layout.insert(String::new(), vec![e1.into(), f1.into()]);
+        s.layout
+            .insert(f1.into(), vec!["00000000000000a1".into(), e2.into()]);
+        s.layout_at = 1_765_000_000_123;
+        s.layout_by = Some(json!({"holder": "show-app", "user": "ann"}));
+        s.settle();
+        ix.sets.insert(sid.into(), s.clone());
+        ix.top_sets.push(sid.into());
+        ix.save().unwrap();
+        assert!(records(&ix).iter().any(|r| r["set"]["id"] == sid));
+        let back = Index::load(&d).unwrap();
+        assert_eq!(back.sets[sid], s);
+        assert_eq!(back.sets[sid].folders[f1].parent, None);
+        // Folded into the snapshot: the same.
+        back.save_whole().unwrap();
+        assert_eq!(Index::load(&d).unwrap().sets[sid], s);
+
+        // A set as kept before entries and folders, in the journal.
+        let old = "5e70000000000002";
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(journal_path(&ix))
+            .or_else(|_| {
+                std::fs::write(journal_path(&ix), JOURNAL_MAGIC)?;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(journal_path(&ix))
+            })
+            .unwrap();
+        f.write_all(&frame(&json!({"set": {"id": old, "name": "Old",
+            "items": ["00000000000000b2", "00000000000000a1"], "children": [], "rev": 2}})))
+            .unwrap();
+        drop(f);
+        let back = Index::load(&d).unwrap();
+        let o = &back.sets[old];
+        assert_eq!(o.items, ["00000000000000b2", "00000000000000a1"]);
+        assert!(o.entries.is_empty() && o.folders.is_empty());
+        assert_eq!(o.layout, BTreeMap::from([(String::new(), o.items.clone())]));
+        assert_eq!(o.layout_at, 0);
+        assert_eq!(back.sets[sid], s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

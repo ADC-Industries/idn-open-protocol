@@ -35,6 +35,9 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod edit;
+#[cfg(test)]
+mod edited_tests;
 pub mod markers;
 pub mod moves;
 pub mod moving;
@@ -871,6 +874,7 @@ pub fn recordings_by_time(root: &Path) -> Vec<(std::time::SystemTime, Value)> {
                     "peaks": has_peaks(&dir),
                     "moves": dir.join(moves::FILE).is_file(),
                     "mixes": moves::listing(&dir, None),
+                    "edits": edit::listing(&dir, None),
                 }),
             ))
         })
@@ -1058,6 +1062,84 @@ struct TrackIn {
     path: PathBuf,
     parts: Option<Parts>,
     map: Vec<usize>,
+    /// The frame its file is at, when it is read by an edit list's regions (`None`: not
+    /// known, sought before the next read).
+    next: Option<u64>,
+    /// Its number: the manifest's `channel` (as its waveform data and its exports have
+    /// it), else its place in the folder from 1. An edit list's lanes go by it.
+    number: u32,
+}
+
+/// A time-stretched region of an edit list being played (§M.37): its stretcher, where
+/// on the timeline its next frame goes, and the frame of the recording it is fed next.
+struct Runner {
+    sx: Stretch,
+    next: Option<u64>,
+    src: u64,
+    input: Vec<Vec<f32>>,
+    made: Vec<Vec<f32>>,
+}
+
+impl Runner {
+    fn new(channels: usize, rate: u32) -> Runner {
+        Runner {
+            sx: Stretch::new(channels, rate),
+            next: None,
+            src: 0,
+            input: vec![Vec::new(); channels],
+            made: vec![Vec::new(); channels],
+        }
+    }
+
+    /// The stretched sound for the `k` timeline frames from `a` (a list a channel): on
+    /// from where it was when `a` is where it stopped, else afresh at `ratio`, from
+    /// frame `first` of what it is fed. `fetch(from, into)` gives that from frame `from`
+    /// on (added into `into`, which is silence); it is fed up to frame `last`, silence
+    /// after.
+    fn pull(
+        &mut self,
+        a: u64,
+        k: usize,
+        ratio: f64,
+        first: u64,
+        last: u64,
+        fetch: &mut edit::play::Fetch<'_>,
+    ) -> io::Result<&[Vec<f32>]> {
+        if self.next != Some(a) {
+            self.sx.set_speed(ratio);
+            self.sx.reset();
+            self.src = first;
+        }
+        for m in &mut self.made {
+            m.clear();
+            m.resize(k, 0.0);
+        }
+        let mut off = 0;
+        while off < k {
+            let want = self.sx.wanted(k - off);
+            for i in &mut self.input {
+                i.clear();
+                i.resize(want, 0.0);
+            }
+            if want > 0 && self.src < last {
+                fetch(self.src, &mut self.input)?;
+                let keep = (last - self.src).min(want as u64) as usize;
+                for i in &mut self.input {
+                    i[keep..].fill(0.0);
+                }
+            }
+            self.src += want as u64;
+            let mut dst: Vec<&mut [f32]> = self.made.iter_mut().map(|m| &mut m[off..]).collect();
+            let got = self.sx.process(&self.input, &mut dst[..]);
+            if got == 0 && want == 0 {
+                // (Not reached: it was given what it asked for.)
+                break;
+            }
+            off += got;
+        }
+        self.next = Some(a + k as u64);
+        Ok(&self.made)
+    }
 }
 
 /// A recording to play: its files, which desk input each channel goes to, its length.
@@ -1065,7 +1147,15 @@ pub struct Session {
     files: Vec<TrackIn>,
     labels: Vec<String>,
     pub rate: u32,
+    /// Its length: the recording's, or with an edit list ([`Session::set_plan`]) the
+    /// timeline's.
     pub frames: u64,
+    /// The recording's own length.
+    recorded: u64,
+    /// The edit list it is read through (§M.37): places are then the timeline's.
+    plan: Option<Arc<edit::play::Plan>>,
+    /// The stretchers of the list's time-stretched regions being played, by region.
+    stretched: std::collections::HashMap<String, Runner>,
     /// The frame the files are at (read up to): where a track whose file comes later is
     /// taken from.
     at: u64,
@@ -1116,6 +1206,11 @@ impl Session {
                     path,
                     parts,
                     map: (input..input + ch).collect(),
+                    next: None,
+                    number: t["channel"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(files.len() as u32 + 1),
                 });
             }
         } else {
@@ -1147,6 +1242,8 @@ impl Session {
                     path: p,
                     parts: Some(w),
                     map: (next..next + ch).collect(),
+                    next: None,
+                    number: files.len() as u32 + 1,
                 });
                 next += ch;
             }
@@ -1161,6 +1258,15 @@ impl Session {
         if rates.iter().any(|&r| r != rate) {
             return Err(idn_common::err::invalid_data("its files' rates differ"));
         }
+        // (Two tracks of one number: by their order instead.)
+        let mut numbers: Vec<u32> = files.iter().map(|t| t.number).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        if numbers.len() != files.len() {
+            for (i, t) in files.iter_mut().enumerate() {
+                t.number = i as u32 + 1;
+            }
+        }
         if left_unfinished(dir) {
             for w in files.iter_mut().filter_map(|t| t.parts.as_mut()) {
                 w.look(false, true);
@@ -1171,13 +1277,100 @@ impl Session {
             labels,
             rate,
             frames: 0,
+            recorded: 0,
+            plan: None,
+            stretched: std::collections::HashMap::new(),
             at: 0,
             follow: None,
             whole: None,
         };
         let frames = s.lengths().max();
-        s.frames = frames.unwrap_or(0);
+        s.recorded = frames.unwrap_or(0);
+        s.frames = s.recorded;
         Ok(s)
+    }
+
+    /// The recording's own length, frames (with an edit list too).
+    pub fn recorded(&self) -> u64 {
+        self.recorded
+    }
+
+    /// Its tracks, by the number an edit list's lanes have them by (the manifest's
+    /// `channel`; without one, from 1 in the folder's order), each with the frames it holds now: while the recording is
+    /// followed what every track has, else the track's own (0: its file isn't there).
+    pub fn lanes(&self) -> Vec<(u32, u64)> {
+        (0..self.files.len())
+            .map(|i| (self.files[i].number, self.lane_len(i)))
+            .collect()
+    }
+
+    /// What is recorded, as an edit list's operations need to know it (no zero
+    /// crossings: [`edit::Ground::zero`] answers none).
+    pub fn ground(&self) -> edit::Lengths {
+        edit::Lengths {
+            tracks: self.lanes().into_iter().collect(),
+            frames: Some(self.recorded),
+            growing: self.follow.is_some(),
+        }
+    }
+
+    fn lane_len(&self, track: usize) -> u64 {
+        if self.follow.is_some() {
+            return self.recorded;
+        }
+        self.files[track].parts.as_ref().map_or(0, |p| p.frames)
+    }
+
+    fn lane_len_of(&self, lane: edit::Lane) -> u64 {
+        match lane {
+            edit::Lane::All => self.recorded,
+            edit::Lane::Track(n) => self
+                .files
+                .iter()
+                .position(|t| t.number == n)
+                .map_or(0, |i| self.lane_len(i)),
+        }
+    }
+
+    /// Read through an edit list from now on (`None`: as recorded): [`Session::seek`]
+    /// and [`Session::read`] are then on the list's timeline, and `frames` its length.
+    /// The place it is at stays, as a place on the new timeline.
+    pub fn set_plan(&mut self, plan: Option<Arc<edit::play::Plan>>) {
+        self.plan = plan;
+        self.stretched.clear();
+        for t in &mut self.files {
+            t.next = None;
+        }
+        self.measure();
+    }
+
+    /// Its length: the timeline's with an edit list, else the recording's.
+    fn measure(&mut self) {
+        self.frames = match &self.plan {
+            Some(p) => p.frames(|lane| self.lane_len_of(lane)),
+            None => self.recorded,
+        };
+    }
+
+    /// A track's samples of the recording from frame `from`, into `into` (a list a
+    /// channel, filled; silence past the file's end and for a file that isn't there).
+    fn fetch(t: &mut TrackIn, from: u64, into: &mut [Vec<f32>]) -> io::Result<()> {
+        let Some(p) = &mut t.parts else {
+            return Ok(());
+        };
+        let n = into.first().map_or(0, Vec::len);
+        if t.next != Some(from) {
+            p.seek(from)?;
+        }
+        for c in into.iter_mut() {
+            c.clear();
+        }
+        let got = p.read(n, into);
+        for c in into.iter_mut() {
+            c.resize(n, 0.0);
+        }
+        t.next = got.as_ref().ok().map(|g| from + *g as u64);
+        got.map(|_| ())
     }
 
     /// The lengths of the tracks there.
@@ -1241,7 +1434,7 @@ impl Session {
         } else {
             self.lengths().max()
         };
-        self.frames = frames.unwrap_or(0);
+        self.recorded = frames.unwrap_or(0);
         // (A copy still being fetched of a finished recording says how long it will be.)
         self.whole = idn_library::recording::whole_seconds(dir)
             .filter(|_| growing)
@@ -1249,6 +1442,7 @@ impl Session {
         if !growing {
             self.follow = None;
         }
+        self.measure();
     }
 
     /// Every track's label (`Name → In N`), those whose files aren't there too.
@@ -1311,16 +1505,162 @@ impl Session {
     }
 
     pub(crate) fn seek(&mut self, frame: u64) -> io::Result<()> {
+        self.at = frame;
+        // (Through an edit list each region's read finds its own place in the files.)
+        if self.plan.is_some() {
+            return Ok(());
+        }
         for w in self.files.iter_mut().filter_map(|t| t.parts.as_mut()) {
             w.seek(frame)?;
         }
-        self.at = frame;
         Ok(())
+    }
+
+    /// [`Session::read`] through the edit list: each track's lane over the next `n`
+    /// frames of the timeline. A time-stretched region goes through a stretcher of its
+    /// own; a span stretched on every lane together through one for all its tracks.
+    fn read_edited(
+        &mut self,
+        plan: &edit::play::Plan,
+        n: usize,
+        inputs: usize,
+    ) -> io::Result<Option<Block>> {
+        let any = self.at < self.frames;
+        let (at, rate) = (self.at, self.rate);
+        let lens: Vec<u64> = (0..self.files.len()).map(|i| self.lane_len(i)).collect();
+        let (files, runners) = (&mut self.files, &mut self.stretched);
+        let mut all: Vec<Vec<Vec<f32>>> = files
+            .iter()
+            .map(|t| vec![vec![0f32; n]; t.map.len()])
+            .collect();
+        let mut scratch = Vec::new();
+        // The stretchers used in this block: the others are let go.
+        let mut live: Vec<&str> = Vec::new();
+        for (i, t) in files.iter_mut().enumerate().filter(|_| any) {
+            let (len, chans) = (lens[i], &mut all[i]);
+            let lane = edit::Lane::Track(t.number);
+            plan.lane_into(lane, len, at, chans, &mut scratch, &mut |from, into| {
+                Session::fetch(t, from, into)
+            })?;
+            for p in plan.touching(lane, at, n as u64, len) {
+                let (a, b) = (p.at.max(at), p.end_now(len).min(at + n as u64));
+                if !p.stretched || p.group.is_some() || p.gain == 0.0 || a >= b {
+                    continue;
+                }
+                live.push(&p.id);
+                let r = runners
+                    .entry(p.id.clone())
+                    .or_insert_with(|| Runner::new(chans.len(), rate));
+                let source = p.source.unwrap_or(0);
+                let ratio = source as f64 / (p.end_now(len) - p.at).max(1) as f64;
+                let (first, last) = (p.source_at(a, len), p.start + source);
+                let made = r.pull(
+                    a,
+                    (b - a) as usize,
+                    ratio,
+                    first,
+                    last,
+                    &mut |from, into| Session::fetch(t, from, into),
+                )?;
+                let off = (a - at) as usize;
+                for (o, m) in chans.iter_mut().zip(made) {
+                    for (k, (x, y)) in o[off..].iter_mut().zip(m).enumerate() {
+                        *x += *y * p.gain_now(a + k as u64, len);
+                    }
+                }
+            }
+        }
+        for (gi, g) in plan.groups().iter().enumerate().filter(|_| any) {
+            let (a, b) = (g.at.max(at), g.end.min(at + n as u64));
+            if a >= b {
+                continue;
+            }
+            // The tracks with regions in the group, each with them.
+            let members: Vec<(usize, Vec<&edit::play::Piece>)> = files
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let lane = plan.lane(edit::Lane::Track(t.number));
+                    let of = |p: &&edit::play::Piece| p.group.is_some_and(|(x, _)| x == gi);
+                    (i, lane.iter().filter(of).collect::<Vec<_>>())
+                })
+                .filter(|(_, p)| !p.is_empty())
+                .collect();
+            let channels: usize = members.iter().map(|(i, _)| files[*i].map.len()).sum();
+            if channels == 0 {
+                continue;
+            }
+            live.push(&g.id);
+            let r = runners
+                .entry(g.id.clone())
+                .or_insert_with(|| Runner::new(channels, rate));
+            if r.sx.channels() != channels {
+                *r = Runner::new(channels, rate);
+            }
+            let len = (g.end - g.at).max(1);
+            let ratio = g.source as f64 / len as f64;
+            let first =
+                u64::try_from(u128::from(a - g.at) * u128::from(g.source) / u128::from(len))
+                    .unwrap_or(u64::MAX);
+            // (What the stretcher is fed: the group as it was before the stretch, every
+            // region's own recording at its place in it.)
+            let mut feed = |from: u64, into: &mut [Vec<f32>]| -> io::Result<()> {
+                let want = into.first().map_or(0, Vec::len) as u64;
+                let mut c0 = 0;
+                for (i, pieces) in &members {
+                    let ch = files[*i].map.len();
+                    for p in pieces {
+                        let (before, src) = (p.group.map_or(0, |g| g.1), p.source.unwrap_or(0));
+                        let (x, y) = (before.max(from), (before + src).min(from + want));
+                        if x >= y {
+                            continue;
+                        }
+                        let mut part = vec![vec![0f32; (y - x) as usize]; ch];
+                        Session::fetch(&mut files[*i], p.start + (x - before), &mut part)?;
+                        for (c, v) in part.iter().enumerate() {
+                            let o = &mut into[c0 + c][(x - from) as usize..(y - from) as usize];
+                            for (o, v) in o.iter_mut().zip(v) {
+                                *o += *v;
+                            }
+                        }
+                    }
+                    c0 += ch;
+                }
+                Ok(())
+            };
+            let made = r.pull(a, (b - a) as usize, ratio, first, g.source, &mut feed)?;
+            let off = (a - at) as usize;
+            let mut c0 = 0;
+            for (i, pieces) in &members {
+                for o in all[*i].iter_mut() {
+                    for (k, (x, y)) in o[off..].iter_mut().zip(&made[c0]).enumerate() {
+                        let t = a + k as u64;
+                        let p = pieces.iter().find(|p| p.at <= t && t < p.end_now(lens[*i]));
+                        *x += *y * p.map_or(0.0, |p| p.gain_now(t, lens[*i]));
+                    }
+                    c0 += 1;
+                }
+            }
+        }
+        runners.retain(|id, _| live.contains(&id.as_str()));
+        let mut out = Vec::new();
+        for (t, mut chans) in files.iter().zip(all) {
+            for (c, &input) in t.map.iter().enumerate() {
+                if input < inputs {
+                    out.push((input, std::mem::take(&mut chans[c])));
+                }
+            }
+        }
+        self.at += n as u64;
+        Ok(any.then_some(out))
     }
 
     /// The next `n` frames, by desk input (`inputs` lists, each `n` long; silence past a
     /// file's end, and for a track whose file isn't there); `None` at the end.
     pub(crate) fn read(&mut self, n: usize, inputs: usize) -> io::Result<Option<Block>> {
+        if let Some(plan) = self.plan.clone() {
+            return self.read_edited(&plan, n, inputs);
+        }
         let mut any = false;
         let mut out = Vec::new();
         for t in &mut self.files {
@@ -1394,6 +1734,25 @@ struct PlayState {
     /// The files of the tracks its manifest names that aren't there (silent until they
     /// come, while it is followed).
     missing: Vec<String>,
+    /// The edit list it plays through (§M.37), its changes counted (the reader takes
+    /// each), and what the last change moved along the timeline (from a place on, by so
+    /// many frames): the place played goes with the sound.
+    edit: Option<Arc<edit::play::Plan>>,
+    edits: u64,
+    moved: Vec<(u64, i64)>,
+}
+
+/// A place on the timeline after `moved` (each: everything from a place on, by so many
+/// frames; a place in a part closed up waits at the cut).
+fn moved_to(moved: &[(u64, i64)], mut at: u64) -> u64 {
+    for &(from, by) in moved {
+        if at >= from {
+            at = at.saturating_add_signed(by);
+        } else if by < 0 && at >= from.saturating_sub(by.unsigned_abs()) {
+            at = from.saturating_sub(by.unsigned_abs());
+        }
+    }
+    at
 }
 
 /// A recording playing in place of the live inputs (virtual soundcheck): read ahead on a
@@ -1661,6 +2020,8 @@ fn read_ahead(
     let mut plan: Option<Section> = None;
     let mut seen = 0;
     let mut looper: Option<Looper> = None;
+    // The edit list's change last taken.
+    let mut edits = 0;
     // A recording being made: when it was last looked at, and the wait until the next look.
     let mut looked = Instant::now();
     // A place asked for past what is there: the files are taken there when they reach it.
@@ -1695,12 +2056,21 @@ fn read_ahead(
                 g.at_end = false;
             }
         }
+        if g.edits != edits {
+            // The edit list changed: read through the new one from here on. What was
+            // read ahead is made again as for a section loop's change (below).
+            edits = g.edits;
+            session.set_plan(g.edit.clone());
+            g.frames = session.frames;
+        }
         if let Some(to) = g.locate.take() {
             // The blocks dropped and the files' seeks (up to one per track) outside the
             // lock: the desk's clock takes it each block.
             let gone = std::mem::take(&mut g.queue);
             // The section loop as asked now (one the place is out of was let go).
             (plan, seen) = (g.section, g.plan);
+            // (A place asked for is on the timeline as it is now.)
+            g.moved.clear();
             let to = start_in(plan, to);
             g.read_at = to;
             g.ended = false;
@@ -1740,6 +2110,13 @@ fn read_ahead(
                 (None, Some(_), Some(l)) => l.place(),
                 _ => g.read_at,
             };
+            // (An edit moved what plays there: the place goes with the sound.)
+            let moved = std::mem::take(&mut g.moved);
+            let here = moved_to(&moved, here);
+            for (at, _) in g.queue.iter_mut() {
+                *at = moved_to(&moved, *at);
+            }
+            g.played = moved_to(&moved, g.played);
             plan = g.section;
             let to = start_in(plan, here);
             g.read_at = to;
@@ -1911,6 +2288,9 @@ impl Soundcheck {
                 following: session.following(),
                 at_end: false,
                 missing: session.missing(),
+                edit: None,
+                edits: 0,
+                moved: Vec::new(),
             }),
             Condvar::new(),
         ));
@@ -1958,6 +2338,29 @@ impl Soundcheck {
     /// look finds it no longer being made ([`being_made`]).
     pub fn following(&self) -> bool {
         self.st.0.lock_ok().following
+    }
+
+    /// Played through an edit list from now on (`None`: as recorded): places and the
+    /// length are then the list's timeline's. While playing, the change is heard within
+    /// what is kept of the read-ahead (a few blocks), crossfaded; the place stays, but
+    /// for `moved` (what the change moved along the timeline: from a place on, by so
+    /// many frames), which the place goes with.
+    pub fn set_plan(&self, plan: Option<Arc<edit::play::Plan>>, moved: &[(u64, i64)]) {
+        let (lock, cv) = &*self.st;
+        let mut g = lock.lock_ok();
+        g.edit = plan;
+        g.edits += 1;
+        g.plan += 1;
+        g.moved.extend_from_slice(moved);
+        // (The section looped is a span of the timeline as it was: let go.)
+        g.section = None;
+        drop(g);
+        cv.notify_all();
+    }
+
+    /// The edit list it plays through.
+    pub fn plan(&self) -> Option<Arc<edit::play::Plan>> {
+        self.st.0.lock_ok().edit.clone()
     }
 
     /// The shortest section [`Transport::Section`] should loop, frames: four of the
@@ -2265,6 +2668,9 @@ mod tests {
                 following: false,
                 at_end: false,
                 missing: Vec::new(),
+                edit: None,
+                edits: 0,
+                moved: Vec::new(),
             }),
             Condvar::new(),
         ));

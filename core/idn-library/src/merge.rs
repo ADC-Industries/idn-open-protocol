@@ -277,8 +277,8 @@ impl LibraryServer {
 
     /// Gives the item or set version `id` is of back what the version had: an item its
     /// title, tags, kind and programs' data (not its place or file); a set its name,
-    /// items, rights (while it is a top-level set) and holder (not its place in the
-    /// tree). Refused when it is no longer there, or `who` may not change it as for any
+    /// items, entries, folders, layout, rights (while it is a top-level set) and holder
+    /// (not its place in the tree). Refused when it is no longer there, or `who` may not change it as for any
     /// change to it (a viewer never; an owned set only with its `holder`, or by an
     /// administrator), or it changed since `seen`. What it replaces is kept as a version in
     /// turn; the version given back is no longer kept. The item or set now; on the feed
@@ -412,11 +412,16 @@ impl Index {
         }
     }
 
-    /// Each item's sets (by id, in the sets' order; an alias listed as its item).
+    /// Each item's sets (by id, in the sets' order; an alias listed as its item): those it
+    /// is in, and those where it is an entry's content.
     fn sets_by_item(&self) -> BTreeMap<String, Vec<String>> {
         let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for s in self.sets.values() {
-            for i in &s.items {
+            for i in s
+                .items
+                .iter()
+                .chain(s.entries.values().filter_map(|e| e.item.as_ref()))
+            {
                 let v = m.entry(self.resolve(i).to_owned()).or_default();
                 if !v.contains(&s.id) {
                     v.push(s.id.clone());
@@ -599,35 +604,65 @@ impl Index {
         let followers = self.aliases_of(drop);
         self.take(drop);
         self.put_alias(drop, keep);
-        // Its places in sets: the kept item there instead (once).
+        // Its places in sets: the kept item there instead (once), in the same folder; the
+        // entries whose content it is: the kept item theirs.
         let in_sets: Vec<String> = self
             .sets
             .values()
-            .filter(|s| s.items.iter().any(|i| i == drop))
+            .filter(|s| {
+                s.items.iter().any(|i| i == drop)
+                    || s.entries.values().any(|e| e.item.as_deref() == Some(drop))
+            })
             .map(|s| s.id.clone())
             .collect();
-        let mut places = Vec::new();
+        let (mut places, mut entry_places) = (Vec::new(), Vec::new());
         for sid in in_sets {
             let Some(s) = self.sets.get_mut(&sid) else {
                 continue;
             };
-            let Some(pos) = s.items.iter().position(|i| i == drop) else {
-                continue;
-            };
-            let had_keep = s.items.iter().any(|i| i == keep);
-            if !had_keep {
-                s.items[pos] = keep.to_owned();
+            let mut items_told = None;
+            if let Some(pos) = s.items.iter().position(|i| i == drop) {
+                let had_keep = s.items.iter().any(|i| i == keep);
+                let folder = s.list_of(drop).unwrap_or("").to_owned();
+                if !had_keep {
+                    s.items[pos] = keep.to_owned();
+                    for i in s.layout.values_mut().flatten() {
+                        if *i == drop {
+                            *i = keep.to_owned();
+                        }
+                    }
+                }
+                s.items.retain(|i| i != drop);
+                // (Where it was: its place among the set's items, and its folder.)
+                let mut place = vec![json!(sid), json!(pos)];
+                if !folder.is_empty() {
+                    place.push(json!(folder));
+                }
+                places.push(Value::Array(place));
+                items_told = Some(if had_keep { vec![] } else { vec![keep] });
             }
-            s.items.retain(|i| i != drop);
+            let mut moved = Vec::new();
+            for e in s.entries.values_mut() {
+                if e.item.as_deref() == Some(drop) {
+                    e.item = Some(keep.to_owned());
+                    e.rev += 1;
+                    moved.push(e.id.clone());
+                    entry_places.push(json!([sid, e.id]));
+                }
+            }
+            s.settle();
             s.rev += 1;
             let rev = s.rev;
-            let added: Vec<&str> = if had_keep { vec![] } else { vec![keep] };
-            places.push(json!([sid, pos]));
-            self.note_with(
-                "set_changed",
-                &sid,
-                Some(json!({"what": "items", "rev": rev, "added": added, "removed": [drop]})),
-            );
+            if let Some(added) = items_told {
+                self.note_with(
+                    "set_changed",
+                    &sid,
+                    Some(json!({"what": "items", "rev": rev, "added": added, "removed": [drop]})),
+                );
+            }
+            if !moved.is_empty() {
+                self.set_tell_entries(&sid, rev, &[], &[], &moved);
+            }
         }
         // Holders' marks: on the kept item (once a holder).
         let mut holders = Vec::new();
@@ -689,6 +724,9 @@ impl Index {
         }
         // Into the trash under its id, with what it had (what an unmerge puts back).
         let mut had = json!({"into": keep, "sets": places, "holders": holders});
+        if !entry_places.is_empty() {
+            had["entries"] = json!(entry_places);
+        }
         if !repointed.is_empty() {
             had["attachments"] = json!(repointed);
         }
@@ -832,13 +870,18 @@ impl Index {
             let Some(s) = self.sets.get_mut(sid) else {
                 continue;
             };
-            if s.items.contains(&id) || s.items.len() >= MAX_SET_ITEMS {
+            if s.items.contains(&id) || s.items.len() + s.entries.len() >= MAX_SET_ITEMS {
                 continue;
             }
             let at = usize::try_from(pos)
                 .unwrap_or(usize::MAX)
                 .min(s.items.len());
             s.items.insert(at, id.clone());
+            // (Back in its folder while that is still there; else at the set's top.)
+            if let Some(f) = p[2].as_str().filter(|f| s.folders.contains_key(*f)) {
+                s.layout.entry(f.to_owned()).or_default().push(id.clone());
+            }
+            s.settle();
             s.rev += 1;
             let rev = s.rev;
             self.note_with(
@@ -846,6 +889,40 @@ impl Index {
                 sid,
                 Some(json!({"what": "items", "rev": rev, "added": [id], "removed": []})),
             );
+        }
+        // The entries whose content it was, while still the item it went into.
+        let mut entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for p in had["entries"].as_array().into_iter().flatten() {
+            if let (Some(sid), Some(eid)) = (p[0].as_str(), p[1].as_str()) {
+                entries
+                    .entry(sid.to_owned())
+                    .or_default()
+                    .push(eid.to_owned());
+            }
+        }
+        let into_now = self.resolve(&from).to_owned();
+        for (sid, eids) in entries {
+            let Some(s) = self.sets.get_mut(&sid) else {
+                continue;
+            };
+            let mut back = Vec::new();
+            for eid in eids {
+                if let Some(e) = s.entries.get_mut(&eid)
+                    && e.item
+                        .as_deref()
+                        .is_some_and(|i| i == from || i == into_now)
+                {
+                    e.item = Some(id.clone());
+                    e.rev += 1;
+                    back.push(eid);
+                }
+            }
+            if back.is_empty() {
+                continue;
+            }
+            s.rev += 1;
+            let rev = s.rev;
+            self.set_tell_entries(&sid, rev, &[], &[], &back);
         }
         for h in strings(&had["holders"]) {
             if let Some(ids) = self.marks.get_mut(&h)
@@ -1713,6 +1790,115 @@ mod tests {
         s.close().unwrap();
         let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
         assert_eq!(s.item(&a).unwrap().used, now);
+        drop(s);
+    }
+
+    /// An item that is a set entry's content: named in its `sets` among the copies; merged,
+    /// the entry's item is the kept one and the dropped one's place in a folder of the set
+    /// is the kept one's; unmerged, both come back (the entry's item and the folder).
+    #[test]
+    fn a_set_entrys_item_follows_a_merge_and_an_unmerge() {
+        let base = idn_common::testing::TempDir::new("lib-merge-entries");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mp4"), b"the same bytes").unwrap();
+        std::fs::write(dir.join("b.mp4"), b"the same bytes").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        hash_all(&s);
+        let a = s.id_of("a.mp4").unwrap();
+        let b = s.id_of("b.mp4").unwrap();
+        let sets = |kind: &str, v: Value| {
+            crate::sets::request(&s, &admin(), kind, &v)
+                .expect("a sets request")
+                .unwrap()
+        };
+        let set = sets(kinds::SET_MAKE, json!({"name": "Service"}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let f = sets(kinds::SET_FOLDER_MAKE, json!({"set": set, "name": "Songs"}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        sets(
+            kinds::SET_ITEMS,
+            json!({"id": set, "how": "add", "ids": [b], "folder": f}),
+        );
+        let e = sets(
+            kinds::SET_ENTRY_MAKE,
+            json!({"set": set, "kind": "show", "name": "Welcome", "item": b, "folder": f}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let other = sets(kinds::SET_MAKE, json!({"name": "Other"}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        sets(
+            kinds::SET_ENTRY_MAKE,
+            json!({"set": other, "kind": "show", "name": "Intro", "item": a}),
+        );
+        // Its sets: those it is in, and those where it is an entry's content.
+        let d = ask(&s, &admin(), kinds::DUPLICATES, json!({})).unwrap();
+        let sets_of = |id: &str| {
+            d["groups"][0]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == json!(id))
+                .map(|i| ids(&i["sets"]))
+                .unwrap()
+        };
+        assert_eq!(sets_of(&a), std::slice::from_ref(&other));
+        assert_eq!(sets_of(&b), std::slice::from_ref(&set));
+
+        let r = ask(
+            &s,
+            &admin(),
+            kinds::MERGE,
+            json!({"keep": a, "drop": [b], "by": "Ann"}),
+        )
+        .unwrap();
+        assert_eq!(ids(&r["merged"]), std::slice::from_ref(&b));
+        let now = sets(kinds::SETS, json!({ "id": set }));
+        assert_eq!(now["entries"][0]["item"], json!(a));
+        assert_eq!(now["layout"][f.as_str()], json!([a, e]));
+        assert_eq!(ids(&now["items"]), std::slice::from_ref(&a));
+        {
+            let ix = s.index.lock_ok();
+            let m = ix.trash[&b].merged.clone().unwrap();
+            assert_eq!(m["sets"], json!([[set, 0, f]]));
+            assert_eq!(m["entries"], json!([[set, e]]));
+            assert_eq!(ix.sets[&set].entries[&e].item.as_deref(), Some(a.as_str()));
+        }
+        let told = |s: &LibraryServer| -> Vec<Value> {
+            s.index
+                .lock_ok()
+                .changes(0)
+                .0
+                .iter()
+                .filter(|c| c.kind == "set_changed" && c.id == set)
+                .map(crate::server::event_json)
+                .collect()
+        };
+        let last = told(&s).last().unwrap().clone();
+        assert_eq!(
+            (&last["what"], ids(&last["changed"])),
+            (&json!("entries"), vec![e.clone()])
+        );
+
+        // Unmerged: its folder and its entry back.
+        s.restore_as(&b, Some("unmerge")).unwrap();
+        let now = sets(kinds::SETS, json!({ "id": set }));
+        assert_eq!(now["entries"][0]["item"], json!(b));
+        assert_eq!(now["layout"][f.as_str()], json!([b, e, a]));
+        assert_eq!(ids(&now["items"]), [b.clone(), a.clone()]);
+        let last = told(&s).last().unwrap().clone();
+        assert_eq!(
+            (&last["what"], ids(&last["changed"])),
+            (&json!("entries"), vec![e.clone()])
+        );
         drop(s);
     }
 }

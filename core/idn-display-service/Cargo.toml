@@ -13,6 +13,8 @@ idn-open-protocol = { path = "../idn-open-protocol" }
 idn-web = { path = "../idn-web" }
 idn-common = { path = "../idn-common" }
 idn-display-proto = { path = "../idn-display-proto" }
+# The HDMI-CEC library's limits and words, so the TV command and the library say the same.
+idn-cec = { path = "../idn-cec" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"

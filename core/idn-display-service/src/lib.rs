@@ -25,8 +25,8 @@ pub fn is_picture(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
 }
 
-pub use tv::{NO_CEC, TV_EVERY, TvAsk, TvAt, TvPower, TvView};
-pub use typed::{Command, ScreenRef, TvPowerAsk};
+pub use tv::{NO_CEC, TV_EVERY, TV_STEPS_MOST, TvAsk, TvAt, TvAudio, TvPower, TvSeen, TvView};
+pub use typed::{Command, ScreenRef, TvMuteAsk, TvPowerAsk, TvToggle, TvVolumeAsk};
 
 use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{
@@ -88,13 +88,24 @@ pub trait Driver: Send + Sync {
     fn sound_cards(&self) -> Option<Vec<Value>> {
         None
     }
-    /// Asks a screen's TV over HDMI-CEC (§D.8.11); `None`: no HDMI-CEC on this machine.
+    /// Asks a screen's TV over HDMI-CEC (§D.8.11) on, to this input, or to standby;
+    /// `None`: no HDMI-CEC on this machine.
     fn tv(&self, _at: &TvAt, _ask: TvAsk) -> Option<Result<(), String>> {
         None
     }
-    /// A screen's TV's power as it says it; `None`: no HDMI-CEC for this screen (none on
-    /// the machine, or none on its connector).
-    fn tv_power(&self, _at: &TvAt) -> Option<Result<TvPower, String>> {
+    /// A screen's TV's volume `steps` up (or down), the remote's key (§D.8.12); `None`: no
+    /// HDMI-CEC on this machine.
+    fn tv_volume(&self, _at: &TvAt, _up: bool, _steps: u32) -> Option<Result<(), String>> {
+        None
+    }
+    /// A screen's TV muted, unmuted, or (`None`) its mute changed over; `None`: no
+    /// HDMI-CEC on this machine.
+    fn tv_mute(&self, _at: &TvAt, _muted: Option<bool>) -> Option<Result<(), String>> {
+        None
+    }
+    /// A screen's TV's power and sound as it says them; `None`: no HDMI-CEC for this screen
+    /// (none on the machine, or none on its connector).
+    fn tv_seen(&self, _at: &TvAt) -> Option<TvSeen> {
         None
     }
 }

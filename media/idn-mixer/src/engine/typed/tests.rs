@@ -235,6 +235,42 @@ fn samples() -> Vec<Command> {
             to: "library".into(),
             replace: Some(false),
         },
+        Command::Edit {
+            ops: vec![json!({"op": "split", "at_s": 12.5, "lanes": "all", "snap": "zero"})],
+            description: Some("Cut the welcome".into()),
+            rev: Some(41),
+            gesture: None,
+        },
+        Command::EditOpen {
+            name: Some("podcast".into()),
+        },
+        Command::EditGet {
+            name: None,
+            lanes: json!(["all", 2]),
+            from: None,
+            to: None,
+            from_s: Some(60.0),
+            to_s: Some(90.0),
+        },
+        Command::EditUndo { steps: Some(2) },
+        Command::EditRedo { steps: None },
+        Command::EditHistory {},
+        Command::EditCopy {
+            from: "podcast".into(),
+            to: "short".into(),
+        },
+        Command::EditRename {
+            from: "short".into(),
+            to: "clip".into(),
+        },
+        Command::EditDelete {
+            name: "clip".into(),
+        },
+        Command::EditStore {
+            name: "podcast".into(),
+            to: "library".into(),
+            replace: None,
+        },
         Command::MovesPlay { on: true },
         Command::MovesRecord { on: false },
         Command::MovesIgnore {
@@ -267,6 +303,7 @@ fn samples() -> Vec<Command> {
             tags: json!({"title": "Sunday"}),
             chapters: Some(true),
             store: Some("library".into()),
+            edit: json!("podcast"),
         },
         Command::RenderCancel { id: None },
         Command::PlayerLoad {
@@ -324,6 +361,9 @@ fn samples() -> Vec<Command> {
             }),
             record_format: Some("pcm24".into()),
             recordings_place: Some("folder".into()),
+            edit_history_max: Some(200),
+            edit_cut_fade_ms: Some(10),
+            osc_client_keep_s: Some(600),
         },
         Command::Preamp {
             n: 1,
@@ -340,6 +380,7 @@ fn samples() -> Vec<Command> {
             output: 1,
             input: 1,
         },
+        Command::OscClients {},
         Command::ChannelReset { n: 3 },
         Command::CopyChannel { from: 1, n: 2 },
         Command::Channel { n: 1, patch: p() },
@@ -600,6 +641,9 @@ fn typed_round_trips() {
                 feedback: None,
                 record_format: None,
                 recordings_place: None,
+                edit_history_max: None,
+                edit_cut_fade_ms: None,
+                osc_client_keep_s: None,
             },
             json!({"automix": true, "block": 64, "rate": 96000, "output_delay": [null, 5.0]}),
         ),

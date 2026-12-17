@@ -45,6 +45,8 @@ zune-jpeg = "0.5"
 drm = "0.15.0"
 # The virtual camera's device calls (v4l2loopback).
 libc = "0.2"
+# The screens' TVs over HDMI-CEC (§D.8.11): Linux's adapters only.
+idn-cec = { path = "../../core/idn-cec" }
 wgpu = { version = "30.0.1", features = ["drm"] }
 
 # IDN Camera on Windows 11 (§D.5): the virtual camera, and the shared memory its media

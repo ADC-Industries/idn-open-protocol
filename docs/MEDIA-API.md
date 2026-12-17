@@ -183,6 +183,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | desk | `overloaded` | part `dsp`, block_ms, period_ms, dsp_load_pct, late_blocks, slow_blocks (`over`) |
 | desk | `iem_phone_dropped` | mix, peer, client, user, reason (`timeout`, `token`), error (why the token no longer holds; null for `timeout`) |
 | desk | `feedback` | bus, strip, name, hz, level_db, notch_db (null in `detect` mode); `over` (a ring gone, or cleared): bus, strip, name, hz |
+| desk | `osc_client` | what (`joined`, `left`, `subscribed`, `unsubscribed`) and the sender as `osc_clients` lists it (`info`; §4) |
 | listening | `listener_dropped` | channel, peer, reason (on the Node's channel and log) |
 | Node | `join_denied`, `revoked`, `join_code_expired`, `join_code_burned`, `site_error` | error |
 | Node | `join_code_wrong` | tries_left (again at each wrong try) |
@@ -487,8 +488,8 @@ program around it (`idn mixer`) adds HTTP. HTTP `GET`: `state`, `schema`, `meter
 reductions], `out[j]` = [peak, RMS], `bus_gr`, `lufs` [M, S, I]), `spectrum?channel`,
 `plugins`, `plugin_levels`, `plugin_params`, `routing`, `routing/levels`, `recordings`,
 `controls`, `feedback`, `events`. Commands: `GET /api/v1/schema`. Locked (`lock`), only `lock`,
-`iem_mix`, `latency_test`, `identify_input` and `identify_receiver` are taken (identify
-without a tone: a tone is refused while locked).
+`iem_mix`, `latency_test`, `osc_clients`, `identify_input` and `identify_receiver` are
+taken (identify without a tone: a tone is refused while locked).
 
 State, for drawing the desk without knowing its layout:
 - `strips`: every strip in order (channels, main, aux 1–16, groups, matrices, FX,
@@ -545,6 +546,29 @@ desk's card (`--card-in x32`):
   - `invert` is the **X32 polarity**: it acts on the X32's own channel strip, not on what
     the desk receives over USB. The channel's own `polarity` changes the desk's sound.
 - **OSC**: `/ch/N/preamp/gain|phantom|invert`.
+
+Who is on the desk's OSC port (spec §M.38; `--osc PORT`), for a panel's "is my
+controller connected?":
+- **A client** is a sender's address and port the desk took a message from. It is
+  remembered from its first message until `osc_client_keep_s` after its last (a desk
+  setting: `desk {"osc_client_keep_s": 300}`, 10–86400 s, 300 by default; kept with the
+  desk, not in snapshots), or while it subscribes. At most 64 at once: the one heard
+  longest ago and not subscribing is forgotten first. Nothing is kept across a restart.
+- **Command** `osc_clients {}` (works while locked) answers `{"port", "clients":
+  [{"address", "port", "first_heard", "last_heard", "ago_s", "messages", "last",
+  "subscriber", "meters", "subscribed_for_s", "held"}], "refused": [{"address",
+  "last_heard", "ago_s", "messages"}]}`. Times in Unix ms, `ago_s` and
+  `subscribed_for_s` (what is left of its subscription; null when not subscribing) in
+  seconds. `last` is the address pattern of its last message (`/ch/3/fader`, never its
+  arguments); `held`: its address's send budget is holding answers or changes back.
+  `refused`: the 16 senders heard last whose messages were not taken (not on
+  `--osc-allow`, or not on this network). With OSC off: `{"port": null, "clients": [],
+  "refused": []}`. Library: `Console::osc_clients()`.
+- **State** `osc {port, clients, subscribers}` (counts; `port` null with OSC off). It
+  changes only when a client comes or goes or a subscription starts or ends, never for a
+  message.
+- **Event** `osc_client {what, …the client as listed}`: `joined`, `left` (forgotten),
+  `subscribed`, `unsubscribed` (asked, or not renewed).
 
 Channel patches: `hpf_on` / `lpf_on` switch a filter at its last frequency (`hpf_last`,
 `lpf_last`; first 80 Hz / 12 kHz). A linked pair's second channel keeps its name, inputs
@@ -769,7 +793,8 @@ library's: find them by path in its catalog once its look has taken them in); `f
 the folder on the disk either way. Refused at once, nothing made: `"library"` on a desk
 with no media library (`OfflineConfig::library`, `idn mixer --offline … --library DIR`),
 and `"local"` when the exports folder lies inside the library (give the desk an exports
-folder outside it: local means this machine only). A track the recording's `session.json` names whose file isn't there is left
+folder outside it: local means this machine only), and a `"library"` field (`library:
+use store`: `store` says where). A track the recording's `session.json` names whose file isn't there is left
 out of an export (no stem or track of silence for it) and named in the end's `missing`. A plugin the
 machine doesn't have passes sound through and is listed in a `plugins_missing` event.
 
@@ -859,6 +884,116 @@ still being made always mixes a version (`follow` when none is named: local, unl
 the operator stored it with the recording). Renaming or
 deleting a recording of the desk's own folder takes its local versions with it.
 
+**Clip editing** (idn-mixer.md §M.37). An offline desk cuts, moves and fades the loaded
+recording through an **edit list**, a file `edit.NAME.json` (`NAME` as a mix version's)
+that says which part of which track plays where on the timeline (samples at the
+recording's rate from 0); the recorded files are never changed. With a list open the
+soundcheck plays the timeline (place, `soundcheck.seconds`, locate and loops on it; an edit
+is heard within a few blocks), `render` exports through it and the waveform data can be
+read on it (below). **Not yet in this build:** a time-stretched region is silent (its
+peaks are the recorded ones spread over its length).
+The recorded mix moves follow the sound: a channel's own controls go with its track's regions, the others (main, buses, groups) with the cut lane's; a mix version made with a list open is on that list's timeline (its first line says `edit`).
+Such a version moves with the sound when a ripple moves it, after each step, undo and
+redo, wherever it is kept: a ripple of every lane (`"all"`, or a cut-lane region's)
+moves every line from its place on (the lines in a span it closes go to the cut, none
+before 0); a ripple of track lanes moves only the controls of those tracks' channels (a
+line of others too is split). A version in recording time is left as it is.
+A track's channel hears, at each timeline place, its lane's region there with the
+region's gain and fades (silence where none is); an edge with no fade of its own is
+played with a short one so a cut doesn't click (the desk setting `edit_cut_fade_ms`, 5 by
+default, 0–50; not where the next region goes on exactly where this one stops). A list has a **lane**
+for each recorded track (by its number: the manifest's `channel`, as `peaks` has it) and the cut lane `"all"` (no sound: the timeline's map to recording time
+for what belongs to no one track); a lane holds **regions** (`{"id", "lane", "in", "out",
+"at", "gain_db"?, "mute"?, "name"?, "colour"?, "fade_in"?, "fade_out"?, "speed"?,
+"markers"?}`: `in`/`out` in the lane's recording, `out: null` growing with a recording
+still being made, `at` on the timeline). A new list holds one region a lane, the whole of
+it. Lists are kept as mix versions are: a new one on this machine only (the machine's
+versions folder, `versions/RECORDING/edit.NAME.json`, its history beside it as
+`edit.NAME.undo.jsonl`), one kept with the recording (its folder) opened there; a name in
+both places is the local one. Nothing goes to the library by itself: `edit_store` moves a
+list. **One desk edits a list:** the desk that has a list open holds it (an advisory lock
+on `edit.NAME.lock` beside it, let go when the list is closed, another is opened, another
+recording is loaded or the desk stops; a desk killed holds nothing): another desk of the
+machine is refused `edit_open`, `edit_rename`, `edit_delete` and `edit_store` of it
+meanwhile ("the edit list NAME is open on another desk of this machine"). Commands, all
+an offline desk's on its loaded recording (a live desk refuses them; with no recording
+loaded they are refused):
+
+- `edit_open {name}` (`Console::edit_open`, `OfflineConfig::edit`, `idn mixer --offline DIR
+  --edit NAME`): opens a list, made if the recording has none of that name; `{}` or
+  `{"name": null}`: none, the recording as recorded. Event `edit_opened {name}`. Loading
+  another recording closes it (`edit_opened {name: null}`). A list opened while the
+  recording was being made has its open-ended regions closed at what was recorded when
+  the recording finishes (saved, no step of the history, its `rev` the same).
+- `edit {ops: [OP, …], description?, rev?, gesture?}` (`Console::edit_ops`): the ops all
+  done or none, one step of the history. With `rev`, refused when the list's is another:
+  the refusal's text is `stale (the list's rev is N)`, over HTTP a `409 Conflict` (the
+  client reads the list again). Commands that follow each other with one `gesture` (a drag's id,
+  1–40 characters) are one step, each in place of the one before; another command, an
+  undo or `edit_open` ends it. The answer: `{"rev", "changed": [ID], "removed": [ID],
+  "added": [ID], "markers", "places", "description"}`. Places are samples on the
+  timeline, or seconds with `_s` after their name (`at_s`, `from_s`). The ops (each
+  `{"op": NAME, …}`): `split {at, lanes, snap?: "zero", snap_ms?, snap_lane?}`, `trim
+  {region, start?, end?, ripple?, snap?}`, `slip {region, by}`, `stretch {region, speed |
+  length | end, ripple?}` (0.5–1.5, pitch kept), `move {region, at | by, ripple?}`, `delete
+  {region, ripple?}` or `delete {from, to, lanes, ripple?}`, `duplicate {region, at,
+  ripple?}`, `insert {lane, in, out, at, ripple?}`, `set {region, gain_db?, mute?, name?,
+  colour?, fade_in?, fade_out?}` (a fade `{"len", "curve": "linear" | "power" | "s"}`),
+  `crossfade {left, right, len, curve?}`, `marker_add {at, name, colour?}`, `marker_set
+  {marker, at?, name?, colour?}`, `marker_delete {marker}`, `region_marker_add {region, at,
+  name}`, `region_marker_set {region, marker, at?, name?}`, `region_marker_delete {region,
+  marker}`. A region placed or moved over another trims what is underneath (the only
+  overlap is a crossfade); `ripple: true` closes or opens the gap on the same lanes,
+  `"all"` on every lane; a region of the cut lane given to `trim`, `move`, `delete` or
+  `duplicate` means its span on every lane. Limits: 20 000 regions and 2 000 markers a
+  list, 32 lists a recording.
+- `edit_undo {steps?}`, `edit_redo {steps?}` (`Console::edit_undo`, `edit_redo`): answered
+  as a step; each moves `rev` on. `edit_history` (`{"steps": [{n, description, at_ms,
+  ops}], "position"}`). The history keeps the desk's `edit_history_max` steps (a `desk`
+  setting, 500 by default, 1–10000, from the next list opened).
+- `edit_get {name?, lanes?, from? | from_s?, to? | to_s?}` (`Console::edit_get`): the list
+  open, or another read where it is kept (not opened), or its regions of `lanes` (a list of
+  `"all"` and track numbers) that touch a span: `{"edit", "rate", "rev", "frames",
+  "regions", "markers", "store"}`. `edit_get` and `edit_history` work while the desk is
+  locked.
+- `edit_copy {from, to}` (the copy made on this machine, without the history),
+  `edit_rename {from, to}` (where it is kept, its history with it; the one open goes on
+  under the new name), `edit_delete {name}` (refused for the one open).
+- `edit_store {name, to: "library" | "local", replace?}` (`Console::edit_store`): moves a
+  list with its history between this machine and the recording, as `mix_store` moves a
+  version (the one in the other place is the one moved; written whole there, then
+  removed where it was; refused over one of that name there unless `"replace": true`,
+  the one replaced kept as `.bak`; already there, nothing to do; refused while the
+  recording is being moved). The one open goes on from its new place (its `store` in the
+  state). Event `edit_stored {recording, name, store}`.
+
+The state's `edit`: `{name, rev, seconds, can_undo, can_redo, undo, redo, store}` (`undo`,
+`redo`: the descriptions of the steps an undo or a redo would do now, for a menu's words;
+`store`: `"local"` or `"library"`), null with none open. Events on the push channel:
+`edit_changed {edit, rev, changed, removed, added, markers, description, by}` (ids only;
+`by`: the caller's name when known) after each step, undo and redo, and `edit_opened
+{name}`. `GET /api/v1/recordings` lists each recording's `"edits": [{"name", "store"}]`.
+
+Exports and waveform data through a list:
+
+- `render {…, edit?}`: absent, made through the list open on the recording (when one is;
+  else as recorded); `false`, as recorded; `"NAME"`, through that list of the recording
+  (this machine's first, then the recording's folder; refused when it has none). The list
+  is taken as it is when the export is asked for: a later edit doesn't change it. `from`,
+  `to` and the chapters are on the timeline: a recorded marker shows where its part of
+  the recording is placed (not at all when cut away, twice when used twice), the list's
+  timeline markers are chapters too, and `{"marker": "mN"}` names one of them in `from`
+  or `to` (`{"marker": N}` a recorded one, refused at the end when it is cut away).
+  `tracks` exports each lane as edited (silence in its gaps). The answer (`{"id",
+  "edit", "edit_rev"}`), the state's exports, `render_done` and `export.json` say
+  `"edit"` (null: as recorded) and `"edit_rev"`.
+- `GET /api/v1/peaks?recording=NAME&track=N&edit=LIST&level=…&from=…&to=…`
+  (`Console::peaks(…, Some("LIST"))`): the track's waveform data on that list's timeline
+  (`from`, `to` and `frames` on it), made from the recorded peaks by region with the gain
+  and fades applied, overlapping regions (a crossfade) added up, silence in gaps; accurate
+  to a pair, nothing written. The answer adds `"edit"` and `"edit_rev"`; 404 when the
+  recording has no list of that name.
+
 **An offline desk on a chosen machine** (idn-node.md §N.49). A program that doesn't host
 the desk asks a Node to start one as a process: `Handle::offline_desk(&json!({"recording":
 NAME_OR_ITEM_ID, "start": true}))` on this machine, `Handle::offline_desk_on(machine, …)`
@@ -890,7 +1025,8 @@ it stopped (`desk.json`, `desk-end.json`, as a snapshot holds them): `recording_
 "name", "end", "include_iem"}` saves them as a snapshot. Each track has a peaks file
 (`NN Name.peaks`: min/max of every 256 samples, 8-bit), written as it records;
 `GET /api/v1/peaks?recording=NAME&track=N&level=4096&from=S&to=S` → `{"rate", "level",
-"from", "frames", "growing", "min", "max"}` (404 when missing; `peaks_make {"recording"}`
+"from", "frames", "growing", "min", "max"}` (`&edit=LIST`: on an edit list's timeline,
+§M.37 above; 404 when missing; `peaks_make {"recording"}`
 makes them in the background: `peaks_done` / `peaks_failed`). With a media library
 (`ConsoleConfig::library`, `--library DIR`, else the Node's media folder when it is the
 site's library; `Console::use_library`) new recordings go in its `Recordings/` while
@@ -1111,6 +1247,35 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     back. Each item says when it was last fetched or played (`Item::used`; also in
     `duplicates`) and whether its file is on the library's machine (`"state": "local"`
     or `"not_local"`).
+  - Entries and folders in a set (idn-extensions.md §E.12.11.6), for a program that
+    keeps presentations, playlists and the like in the library: an entry is `{"id",
+    "kind", "name", "item"?, "data"?, "rev"}` (`kind` your word, 1–32 of `a-z 0-9 -`;
+    `item` the library item that is its content, uploaded as any file; `data` your JSON,
+    8 KB, 16 deep); folders `{"id", "name", "parent"?}` (8 deep, 2 000 in a set). A set
+    answers `entries`, `folders`, `layout` (`{"": [ids], FOLDER: [ids]}`: every entry,
+    folder and media item in one list) and `layout_at` (Unix ms); its `items` stay the
+    media items, in layout order. Entries and media items together: at most 50 000 in a
+    set. `Library::set_entry_make(set, kind, name, {"item", "data", "folder", "at"})`,
+    `set_entry_change(set, id, {"rev", "overwrite", "name", "kind", "item", "data"})`
+    (`null` takes `item` or `data` away; a stale `rev` is `changed_elsewhere` with the
+    entry as it is now), `set_entry_delete(set, ids, holder)` (the items stay),
+    `set_folder_make(set, name, {"parent", "at"})`, `set_folder_change(set, id, name,
+    holder)`, `set_folder_delete(set, id, with_contents, holder)` (by default what is in
+    it moves up a level, in its place), `set_layout(set, {"move": [ids], "to", "at"?})`
+    or `set_layout(set, {"folder", "order": [ids]})` (no `rev`: the last one holds; send
+    the `layout_at` you saw and a layout made since comes back as `"replaced": {"at",
+    "by"}`, so you can tell the person) and `set_entries(set, kinds, folder)`; requests
+    `idn.library.set_entry_make`, `set_entry_change`, `set_entry_delete`,
+    `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout` and
+    `set_entries`, each with `"set"` and `"holder"?` (rights and holder as for the set's
+    other changes). `idn.library.sets {"id", "kinds"}` answers only entries of those
+    kinds (and `entries_all`); `set_items` takes `"folder"` for where `add` puts new items.
+    An entry whose item is in the trash answers `"missing": true`; a merged item's
+    entries follow the kept item; the item's `sets` (in `duplicates`) name the sets where
+    it is an entry's content. Feed: `set_changed {"what": "entries", "added", "removed",
+    "changed", "conflicts"?}` and `{"what": "layout", "replaced"?}`. A set kept by an
+    overwrite keeps its entries, folders and layout, and `replaced_restore` gives them
+    back.
   - The index is kept as `.library/index.cbor` plus a journal `.library/index.log`
     (CBOR); an index from an earlier release is brought over at the next save, the old
     one kept as `index.json.old`. `idn-node library dump FOLDER` prints it as readable
@@ -2041,9 +2206,12 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
   identify, adapter, status: {state, showing, reason, attempts, gave_up, for_s},
   stats, settings, label, feed_by, feed_at, test_pattern, dropped_last_min, modes, tv}],
   problems, sound_cards, lan: {on, available}}`.
-  - `tv`: the screen's TV over HDMI-CEC, `{power, error?}` (`power`: `on`, `standby`,
-    `turning_on`, `turning_off`, or null when it didn't answer), asked every 10 s;
-    missing where no HDMI-CEC adapter is the screen's (see `tv` below).
+  - `tv`: the screen's TV over HDMI-CEC, `{power, volume?, muted?, error?}` (`power`:
+    `on`, `standby`, `turning_on`, `turning_off`, or null when it didn't answer;
+    `volume` 0–100 and `muted` only where the TV says them: many TVs answer only while
+    their own speakers play, some never, and that is not an error), asked every 10 s
+    and 2 s after a `tv` command; missing where no HDMI-CEC adapter is the screen's (see
+    `tv` below).
   - `label`: the screen's name for people (`label`); `feed_by` / `feed_at`: who set the
     feed (as the audit says them) and when. `modes`: `[{width, height, refresh_hz}]` the
     screen offers. `dropped_last_min`: pictures dropped over the last minute.
@@ -2121,13 +2289,26 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     event `restarted`.
   - `lan {on}`: the API on the network on or off (kept across restarts); off, the
     network port answers 503; on this computer it stays open.
-  - `tv {screen, power?, input?}`: the screen's TV over HDMI-CEC. `power`: `on` or
-    `standby`; `input: true` turns it on and switches it to this computer. Answered
-    `{screen, asked}` once the TV took the message; 400 with why otherwise (no HDMI-CEC
-    on this computer, none for the screen, no TV on the output, the TV not answering).
-    Linux only, with a CEC adapter (a graphics card's own or a USB one; the service's
-    user in the `video` group); an adapter with no address takes one as a player named
-    `IDN Display`. Windows and macOS have none; Android leaves HDMI-CEC to system apps.
+  - `tv {screen, power?, input?, volume?, steps?, mute?}`: the screen's TV over
+    HDMI-CEC. `power`: `on` or `standby`; `input: true` turns it on and switches it to
+    this computer. `volume`: `up` or `down`, the remote's volume key pressed `steps`
+    times (1–20, default 1; only with `volume`); `mute`: `true`, `false` or `"toggle"`
+    (the remote's mute key; for `true` or `false` the TV is asked first and the key
+    pressed only when it differs, so a TV that doesn't say whether it is muted takes
+    only `"toggle"`). At least one of them; `standby` with `input`, `volume` or `mute`
+    is refused (a TV in standby takes no keys). Several are asked in order: power and
+    input, then the volume, then the mute; the first the TV didn't take ends it.
+    Answered `{screen, asked?, volume?, steps?, mute?}` (`asked`: `on`, `input` or
+    `standby`, when a power or input was given) once the TV took the messages; 400 with
+    why otherwise (no HDMI-CEC on this computer, none for the screen, no TV on the
+    output, the TV not answering, it doesn't say whether it is muted). There is no
+    volume set to a number (HDMI-CEC 1.4 has no such message): step it and read the
+    state's `volume`. The keys go to the TV; one that plays through a sound bar or
+    receiver passes them on. Linux only, with a CEC adapter (a graphics card's own or a
+    USB one; the service's user in the `video` group); an adapter with no address takes
+    one as a player named `IDN Display`. Windows and macOS have none; Android leaves
+    HDMI-CEC to system apps. A program of your own on the TV's computer can do the same
+    without the service: the `idn-cec` library (docs/HOSTING.md).
 - **Push channel** (`GET /api/v1/events`): `{"type": "state", …}` on every change (not
   the figures); typed events `{"type": "event", "event", "screen", "at", …}`:
   - `lost {feed, reason}`; `reconnecting {feed, attempt, reason}` for each new attempt;
@@ -2136,8 +2317,10 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     feed's size or frame rate changed, each `{size, frame_rate}`); `routed {feed, to}`;
   - `screens {added, removed}`; `stopped {error}` (the screen's process ended; started
     again after 3 s).
-  - `tv {power, was}` (the TV's power changed); `tv_asked {ask}` (`on`, `input` or
-    `standby`, after a `tv` command).
+  - `tv {power?, was?, volume?, muted?}`: the TV's power, volume or mute changed from
+    one known value to another, with the fields that changed (`power` and `was`
+    together); `tv_asked {ask?, volume?, steps?, mute?}` after a `tv` command (`ask`:
+    `on`, `input` or `standby`).
 
   After `{"subscribe": ["stats"]}`: `{"type": "stats", "screens": [{id, stats, for_s}]}`
   each second; `["audit"]` as the other engines.

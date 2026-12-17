@@ -291,6 +291,33 @@ pub fn controls() -> Value {
     v["desk"]["recordings_place"] = json!({"options": crate::desk::RECORDINGS_PLACES,
         "default": crate::desk::RECORDINGS_PLACES[0],
         "about": "library: the media library's Recordings when this machine has one, else the desk's folder"});
+    // The steps an edit list's history keeps (§M.37).
+    v["desk"]["edit_history_max"] = ctl(
+        1.0,
+        crate::desk::EDIT_HISTORY_MAX as f64,
+        1.0,
+        crate::record::edit::history::STEPS_DEFAULT as f64,
+        "steps",
+        "lin",
+    );
+    // The fade an edit list's cut edge is played with (§M.37).
+    v["desk"]["edit_cut_fade_ms"] = ctl(
+        0.0,
+        crate::desk::EDIT_CUT_FADE_MAX as f64,
+        1.0,
+        crate::record::edit::play::CUT_FADE_MS as f64,
+        "ms",
+        "lin",
+    );
+    // How long the OSC port remembers a sender after its last message (§M.38).
+    v["desk"]["osc_client_keep_s"] = ctl(
+        crate::desk::OSC_CLIENT_KEEP_MIN as f64,
+        crate::desk::OSC_CLIENT_KEEP_MAX as f64,
+        1.0,
+        crate::desk::OSC_CLIENT_KEEP_S as f64,
+        "s",
+        "lin",
+    );
     // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
     v["bus"]["feedback"] = json!({"options": options(&[(json!("off"), "Off"), (json!("detect"), "Detect"), (json!("notch"), "Detect and notch")]),
         "default": "off", "about": "the aux buses are on detect on a new desk"});

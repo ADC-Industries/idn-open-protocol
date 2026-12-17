@@ -14,24 +14,35 @@ pub mod finish;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pos {
     Seconds(f64),
+    /// A recorded marker, by its id.
     Marker(u64),
+    /// A marker of an edit list's timeline (§M.37), by the number of its id (`"m5"`: 5).
+    Timeline(u64),
 }
 
 impl Pos {
-    /// From a request's value: a number of seconds, or `{"marker": id}`.
+    /// From a request's value: a number of seconds, or `{"marker": id}` (a recorded
+    /// marker's number, or an edit list's timeline marker's `"mN"`).
     fn of(v: &Value, key: &str) -> Result<Option<Pos>, String> {
+        let bad = || format!("{key}: seconds, or {{\"marker\": id}}");
         match v {
             Value::Null => Ok(None),
             Value::Number(n) => match n.as_f64() {
                 Some(s) if s.is_finite() && s >= 0.0 => Ok(Some(Pos::Seconds(s))),
                 _ => Err(format!("{key}: seconds from the start, 0 or more")),
             },
-            Value::Object(o) => o
-                .get("marker")
-                .and_then(Value::as_u64)
-                .map(|id| Some(Pos::Marker(id)))
-                .ok_or_else(|| format!("{key}: seconds, or {{\"marker\": id}}")),
-            _ => Err(format!("{key}: seconds, or {{\"marker\": id}}")),
+            Value::Object(o) => match o.get("marker") {
+                Some(Value::Number(n)) => {
+                    n.as_u64().map(|id| Some(Pos::Marker(id))).ok_or_else(bad)
+                }
+                Some(Value::String(s)) => s
+                    .strip_prefix('m')
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map(|n| Some(Pos::Timeline(n)))
+                    .ok_or_else(bad),
+                _ => Err(bad()),
+            },
+            _ => Err(bad()),
         }
     }
 }

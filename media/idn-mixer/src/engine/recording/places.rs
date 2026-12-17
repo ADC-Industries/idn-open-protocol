@@ -122,7 +122,7 @@ impl Console {
     /// The recordings in both places, newest first (§M.13), each with its `place`
     /// (`"library"` or `"folder"`), whether it has its waveform data (`peaks`), and its
     /// mix versions (`mixes`: `{"name", "store"}`, those with it and this desk's local
-    /// ones, §M.36).
+    /// ones, §M.36) and its edit lists (`edits`, the same, §M.37).
     pub fn recordings(&self) -> Vec<Value> {
         let mut all = Vec::new();
         for (place, dir) in self.recording_places() {
@@ -132,6 +132,8 @@ impl Console {
                     let local = self.local_versions(&name);
                     let mixes = record::moves::listing(&dir.join(&name), Some(local.as_path()));
                     v["mixes"] = json!(mixes);
+                    let edits = record::edit::listing(&dir.join(&name), Some(local.as_path()));
+                    v["edits"] = json!(edits);
                 }
                 all.push((t, v));
             }
@@ -249,7 +251,11 @@ impl Console {
     /// samples (default 4096): `{"rate", "level", "from", "frames", "growing", "min",
     /// "max"}`. Read while it records too; `frames` what its pairs cover until its desk
     /// finishes it (all that was written, when that desk stopped before it finished),
-    /// `growing` while the recording is being made ([`record::being_made`]).
+    /// `growing` while the recording is being made ([`record::being_made`]). With `edit`
+    /// (§M.37), on the timeline of the recording's edit list of that name: made from the
+    /// recorded peaks by region, with their gain and fades (nothing written; `frames` the
+    /// timeline's length; also `"edit"` and `"edit_rev"`); refused when the recording has
+    /// no list of that name.
     pub fn peaks(
         &self,
         recording: &str,
@@ -257,6 +263,7 @@ impl Console {
         level: Option<u32>,
         from: Option<u64>,
         to: Option<u64>,
+        edit: Option<&str>,
     ) -> Result<Value, String> {
         let dir = self.recording_dir(recording)?;
         let files = record::track_files(&dir).map_err(|e| e.to_string())?;
@@ -268,6 +275,9 @@ impl Console {
         if !path.is_file() {
             return Err("no peaks: peaks_make makes them".into());
         }
+        if let Some(name) = edit {
+            return self.peaks_edited(&dir, recording, track, &path, (level, from, to), name);
+        }
         let r = peaks::read(&path, level.unwrap_or(PEAKS_LEVEL), from.unwrap_or(0), to)
             .map_err(|e| e.to_string())?;
         Ok(json!({
@@ -278,6 +288,67 @@ impl Console {
             "growing": r.growing && record::being_made(&dir),
             "min": r.min,
             "max": r.max,
+        }))
+    }
+
+    /// [`Console::peaks`] on the timeline of the edit list `name` of the recording in
+    /// `dir`, of the track `track` whose recorded peaks are in `path`.
+    fn peaks_edited(
+        &self,
+        dir: &Path,
+        recording: &str,
+        track: usize,
+        path: &Path,
+        (level, from, to): (Option<u32>, Option<u64>, Option<u64>),
+        name: &str,
+    ) -> Result<Value, String> {
+        use crate::engine::edit::EditAsked;
+        use crate::record::edit::{Lane, peaks::lane_peaks};
+        let through = self
+            .edit_through(dir, recording, EditAsked::Named(name))?
+            .ok_or_else(|| format!("edit: {recording} has no edit list {name}"))?;
+        let mut s = record::Session::open_now(dir).map_err(|e| format!("{recording}: {e}"))?;
+        let number = u32::try_from(track).map_err(|_| format!("no track {track}"))?;
+        let n = s
+            .lanes()
+            .into_iter()
+            .find(|(k, _)| *k == number)
+            .map_or(0, |(_, n)| n);
+        s.set_plan(Some(through.plan.clone()));
+        let frames = s.frames;
+        // (As the recorded peaks are read: a multiple of theirs, from a multiple of it.)
+        let base = u64::from(peaks::BASE);
+        let level = u64::from(level.unwrap_or(PEAKS_LEVEL))
+            .max(base)
+            .div_ceil(base)
+            * base;
+        let from = from.unwrap_or(0) / level * level;
+        let end = to.map_or(frames, |t| t.min(frames));
+        let pairs = usize::try_from(end.div_ceil(level).saturating_sub(from / level))
+            .unwrap_or(peaks::PAIRS_MAX)
+            .min(peaks::PAIRS_MAX);
+        let level32 = u32::try_from(level).map_err(|_| "level: too large".to_owned())?;
+        let (min, max) = lane_peaks(
+            &through.plan,
+            Lane::Track(number),
+            n,
+            frames,
+            level,
+            from,
+            pairs,
+            &mut |a, b| peaks::read(path, level32, a, Some(b)),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "rate": s.rate,
+            "level": level,
+            "from": from,
+            "frames": frames,
+            "growing": record::being_made(dir),
+            "min": min,
+            "max": max,
+            "edit": through.list.edit,
+            "edit_rev": through.list.rev,
         }))
     }
 

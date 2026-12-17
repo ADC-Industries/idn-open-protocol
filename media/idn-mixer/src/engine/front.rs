@@ -66,8 +66,15 @@ impl Engine for Console {
             return Err(Refusal::new("423 Locked", "the desk is locked"));
         }
         // (`iem_mix_add`, `endpoint_add` answer with the new one's id; `latency_test`
-        // with its measurement.)
-        self.command_answer_as(who, cmd, body).map_err(Into::into)
+        // with its measurement. An edit list's step on a stale `rev` is a conflict, §M.37:
+        // the client reads the list again.)
+        self.command_answer_as(who, cmd, body).map_err(|e| {
+            if cmd == "edit" && e.starts_with("stale (") {
+                Refusal::new("409 Conflict", e)
+            } else {
+                e.into()
+            }
+        })
     }
 
     /// The typed failure events (§M.27): not to a bus's or an IEM mix's token (they are
@@ -239,8 +246,8 @@ impl Engine for Console {
             }
             // A recording's waveform data (§M.34): a track's peaks over a range.
             ("GET", "/api/v1/peaks") => match peaks_args(r) {
-                Ok((rec, track, level, from, to)) => {
-                    match this.peaks(&rec, track, level, from, to) {
+                Ok((rec, track, level, from, to, edit)) => {
+                    match this.peaks(&rec, track, level, from, to, edit.as_deref()) {
                         Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
                         Err(e) => Response::json_err("404 Not Found", &e)
                             .with("Cache-Control", "no-store"),
@@ -270,8 +277,15 @@ impl Engine for Console {
 }
 
 /// `GET /api/v1/peaks`'s query: `recording`, `track` (its channel number), and `level`,
-/// `from`, `to` (samples) when given.
-type PeaksArgs = (String, usize, Option<u32>, Option<u64>, Option<u64>);
+/// `from`, `to` (samples) and `edit` (an edit list's name: on its timeline) when given.
+type PeaksArgs = (
+    String,
+    usize,
+    Option<u32>,
+    Option<u64>,
+    Option<u64>,
+    Option<String>,
+);
 
 fn peaks_args(r: &Request) -> Result<PeaksArgs, String> {
     let num = |k: &str| {
@@ -286,11 +300,20 @@ fn peaks_args(r: &Request) -> Result<PeaksArgs, String> {
         .ok_or("recording: a recording's folder name")?;
     let track = num("track")?.ok_or("track: the track's channel number")?;
     let level = num("level")?.map(|l| u32::try_from(l).unwrap_or(u32::MAX));
+    let edit = match r.param("edit") {
+        None => None,
+        Some(v) => Some(
+            idn_common::text::percent_decode(v, true)
+                .filter(|v| !v.is_empty())
+                .ok_or("edit: an edit list's name")?,
+        ),
+    };
     Ok((
         recording,
         usize::try_from(track).unwrap_or(usize::MAX),
         level,
         num("from")?,
         num("to")?,
+        edit,
     ))
 }

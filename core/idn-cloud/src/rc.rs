@@ -13,11 +13,13 @@
 //! said it listens on that port ([`serving_line`]); while it does, the port is its own.
 
 use idn_common::supervisor::{ChildSpec, Event, Keeper};
+use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a start waits for rclone to answer.
@@ -34,7 +36,16 @@ pub struct Rclone {
     serving: Arc<AtomicBool>,
     auth: String,
     work: PathBuf,
+    /// The secrets in what it was given (the remotes' connection strings): hidden
+    /// wherever they stand in what it says.
+    secrets: Mutex<BTreeSet<String>>,
 }
+
+/// A secret shorter than this isn't looked for on its own in an error (it would hide
+/// ordinary words).
+const SECRET_LEAST: usize = 6;
+/// At most this many secrets are remembered (remotes change rarely).
+const SECRETS_MOST: usize = 64;
 
 /// Whether `limit` is a speed as rclone writes it (`5M`, `500k`, `1M:off`), or empty (none).
 pub fn limit_ok(limit: &str) -> bool {
@@ -104,6 +115,7 @@ impl Rclone {
             serving,
             auth: format!("Basic {}", idn_common::text::base64(format!("idn:{pass}"))),
             work: work.to_owned(),
+            secrets: Mutex::new(BTreeSet::new()),
         };
         let end = Instant::now() + START_WAIT;
         loop {
@@ -157,6 +169,7 @@ impl Rclone {
                 format!("rclone {method}: rclone isn't listening on its port"),
             ));
         }
+        self.learn(params);
         let url = format!("http://127.0.0.1:{}/{method}", self.port);
         let headers = [
             ("Authorization".to_owned(), self.auth.clone()),
@@ -170,8 +183,30 @@ impl Rclone {
             Some(body.as_bytes()),
             false,
             CALL_WAIT,
-        )?;
-        let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+        )
+        .map_err(|e| {
+            // (rclone holds its answer while it tries to reach the remote.)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "rclone {method}: no answer within {} s (the remote can't be reached: \
+                         check its address and the network)",
+                        CALL_WAIT.as_secs()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
+        let mut v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+        // (A finished job's error, asked for later than the job was given its remote.)
+        if let Some(e) = v.get_mut("error").filter(|e| e.is_string()) {
+            *e = Value::String(self.hide(e.as_str().unwrap_or("")));
+        }
         if status != 200 {
             let why = v["error"]
                 .as_str()
@@ -185,6 +220,40 @@ impl Rclone {
             return Err(io::Error::new(kind, format!("rclone {method}: {why}")));
         }
         Ok(v)
+    }
+
+    /// The secrets in `params` (in any text of it) remembered.
+    fn learn(&self, params: &Value) {
+        match params {
+            Value::String(t) => {
+                let found = secrets_in(t);
+                if !found.is_empty() {
+                    let mut known = self.secrets.lock_ok();
+                    for s in found {
+                        if s.chars().count() >= SECRET_LEAST && known.len() < SECRETS_MOST {
+                            known.insert(s);
+                        }
+                    }
+                }
+            }
+            Value::Array(l) => l.iter().for_each(|v| self.learn(v)),
+            Value::Object(m) => m.values().for_each(|v| self.learn(v)),
+            _ => {}
+        }
+    }
+
+    /// `text` (something rclone said) with no secret of what it was given, wherever one
+    /// stands, and none after a name that names one ([`hidden`]).
+    pub fn hide(&self, text: &str) -> String {
+        let mut t = text.to_owned();
+        // (The longest first: one secret may be the start of another.)
+        let known = self.secrets.lock_ok();
+        let mut all: Vec<&String> = known.iter().collect();
+        all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for s in all {
+            t = t.replace(s.as_str(), HIDDEN);
+        }
+        hidden(&t)
     }
 
     /// Stops it and waits for its end.
@@ -212,6 +281,119 @@ fn not_found(status: u16, why: &str) -> bool {
         && (status == 404
             || why.contains("object not found")
             || why.contains("directory not found"))
+}
+
+/// What stands for a secret taken out of a text.
+pub const HIDDEN: &str = "***";
+
+/// Whether `name` (a connection string's or a JSON map's) names something secret: a key,
+/// a secret, a token or a password.
+fn secret_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["secret", "token", "password", "credential", "sas_url"]
+        .iter()
+        .any(|w| n.contains(w))
+        || ["key", "key_id", "pass"].iter().any(|w| n.ends_with(w))
+}
+
+/// `text` (an error of rclone's) with no secret in it: the value after every name that
+/// names one ([`secret_name`]) is [`HIDDEN`], in a connection string (`name=value` up to
+/// the next `,` or `:`, or quoted with `'`) and in JSON (`"name": "value"`). rclone is
+/// given a remote as a connection string, and a sign-in as JSON: an error that repeats
+/// either must not show its keys to whoever reads the error.
+pub fn hidden(text: &str) -> String {
+    scan(text).0
+}
+
+/// The secrets a text (a connection string given to rclone) holds: the value after every
+/// name that names one, as it is (its quotes off). An error may repeat one on its own,
+/// as a store's answer does an access key ("access key AKID… is not allowed"): what
+/// rclone was given is hidden in what it says ([`Rclone::call`]).
+pub fn secrets_in(text: &str) -> Vec<String> {
+    scan(text).1
+}
+
+/// `text` with each secret's value [`HIDDEN`], and those values.
+fn scan(text: &str) -> (String, Vec<String>) {
+    let mut found = Vec::new();
+    let c: Vec<char> = text.chars().collect();
+    let word = |x: char| x.is_ascii_alphanumeric() || x == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < c.len() {
+        if !word(c[i]) {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < c.len() && word(c[i]) {
+            i += 1;
+        }
+        let name: String = c[from..i].iter().collect();
+        out.push_str(&name);
+        if !secret_name(&name) {
+            continue;
+        }
+        // What follows the name: `=`, or (a JSON name, in quotes) `":`.
+        let mut j = i;
+        let in_quotes = from > 0 && c[from - 1] == '"' && c.get(j) == Some(&'"');
+        if in_quotes {
+            j += 1;
+        }
+        while c.get(j).is_some_and(|x| *x == ' ') {
+            j += 1;
+        }
+        match c.get(j) {
+            Some('=') => {}
+            Some(':') if in_quotes => {}
+            _ => continue,
+        }
+        j += 1;
+        while c.get(j).is_some_and(|x| *x == ' ') {
+            j += 1;
+        }
+        // The value: quoted (`'` doubled inside a connection string's, `\` before a
+        // quote in JSON's), or up to what ends a plain one.
+        let end = match c.get(j) {
+            Some(q @ ('\'' | '"')) => {
+                let mut k = j + 1;
+                let end = loop {
+                    match c.get(k) {
+                        None => break k,
+                        Some('\\') if *q == '"' => k += 2,
+                        Some(x) if x == q && *q == '\'' && c.get(k + 1) == Some(q) => k += 2,
+                        Some(x) if x == q => break k + 1,
+                        Some(_) => k += 1,
+                    }
+                };
+                end.min(c.len())
+            }
+            _ => {
+                let mut k = j;
+                while c.get(k).is_some_and(|x| {
+                    !(x.is_whitespace() || matches!(x, ',' | ':' | '"' | '\'' | '}' | '&'))
+                }) {
+                    k += 1;
+                }
+                k
+            }
+        };
+        out.extend(&c[i..j]);
+        out.push_str(HIDDEN);
+        let value: String = c[j..end].iter().collect();
+        found.push(match value.chars().next() {
+            Some('\'') if value.len() >= 2 && value.ends_with('\'') => {
+                value[1..value.len() - 1].replace("''", "'")
+            }
+            Some('"') if value.len() >= 2 && value.ends_with('"') => {
+                value[1..value.len() - 1].replace("\\\"", "\"")
+            }
+            _ => value,
+        });
+        i = end;
+    }
+    (out, found)
 }
 
 /// Whether rclone's error says the remote refused the sign-in or the access (an S3 store's
@@ -263,6 +445,48 @@ fn free_port() -> io::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error that repeats the remote it was given, or a sign-in, shows no key.
+    #[test]
+    fn an_error_shows_no_secret() {
+        let e = "failed to make \":s3,provider=Minio,access_key_id=AKIDEXAMPLE,\
+                 secret_access_key='s,e:c''r',endpoint='http://10.0.0.5:9000':bucket/x\": no route";
+        let h = hidden(e);
+        assert_eq!(
+            h,
+            "failed to make \":s3,provider=Minio,access_key_id=***,\
+             secret_access_key=***,endpoint='http://10.0.0.5:9000':bucket/x\": no route"
+        );
+        let h = hidden(
+            r#"bad token {"access_token":"ya29.a","refresh_token": "1//0g\"x","expiry":"2026"} here"#,
+        );
+        assert_eq!(
+            h,
+            r#"bad token {"access_token":***,"refresh_token": ***,"expiry":"2026"} here"#
+        );
+        assert_eq!(
+            hidden(":drive,client_id=id,client_secret=abc,token='{\"access_token\":\"t\"}':IDN"),
+            ":drive,client_id=id,client_secret=***,token=***:IDN"
+        );
+        // What names no secret, or gives none, stays.
+        for same in [
+            "object not found",
+            "invalid token: unexpected end",
+            "the key is missing",
+            "status code: 403, request id: 17A=",
+            "",
+        ] {
+            assert_eq!(hidden(same), same);
+        }
+        // The secrets themselves, their quotes off.
+        assert_eq!(
+            secrets_in(e),
+            ["AKIDEXAMPLE".to_owned(), "s,e:c'r".to_owned()]
+        );
+        assert!(secrets_in("object not found").is_empty());
+        // An unfinished quote hides the rest.
+        assert_eq!(hidden("secret_access_key='abc"), "secret_access_key=***");
+    }
 
     #[test]
     fn what_counts_as_not_there() {

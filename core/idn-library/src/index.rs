@@ -130,6 +130,54 @@ pub struct Set {
     pub rights: Option<Rights>,
     /// Goes up with every change to it.
     pub rev: u64,
+    /// What it holds beside media items, by id: a program's presentations, playlists and
+    /// the like ([`SetEntry`]).
+    pub entries: BTreeMap<String, SetEntry>,
+    /// Its folders, by id ([`SetFolder`]): they belong to it and are not sets.
+    pub folders: BTreeMap<String, SetFolder>,
+    /// One ordered list per folder ("" the set's top): the ids of its entries, folders
+    /// and media items, each in exactly one list ([`Set::settle`]). `items` is the media
+    /// items in this order, each folder walked where it stands.
+    pub layout: BTreeMap<String, Vec<String>>,
+    /// When the layout last changed (Unix ms; 0 never).
+    pub layout_at: u64,
+    /// Who made that change: `{"holder"?, "user"?}` at this site, `{"campus"}` from
+    /// another.
+    pub layout_by: Option<Value>,
+}
+
+/// An entry in a set: a program's own thing (a presentation, a playlist), with a name,
+/// the program's word for what it is, its content as a library item (optional) and a
+/// small block of the program's JSON (optional). The library never reads `kind` or `data`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetEntry {
+    /// Its lasting id (16 hex digits).
+    pub id: String,
+    /// What it is, in the program's words: 1 to [`MAX_SET_ENTRY_KIND`] of `a-z`, `0-9`
+    /// and `-` (`presentation`).
+    pub kind: String,
+    /// 1 to [`MAX_SET_ENTRY_NAME`] characters.
+    pub name: String,
+    /// The library item that is its content.
+    pub item: Option<String>,
+    /// The program's own JSON (the limits of programs' data on an item: [`MAX_DATA`]
+    /// bytes, [`MAX_DATA_DEPTH`] deep).
+    pub data: Option<Value>,
+    /// Goes up with every change to it.
+    pub rev: u64,
+    /// The entry this one was changed beside at the same time (two campuses): both kept
+    /// until either changes or goes.
+    pub conflict_of: Option<String>,
+}
+
+/// A folder in a set: a name, and the folder it is in (`None`: the set's top).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetFolder {
+    /// Its lasting id (16 hex digits).
+    pub id: String,
+    /// 1 to [`MAX_SET_ENTRY_NAME`] characters.
+    pub name: String,
+    pub parent: Option<String>,
 }
 
 /// Who may see and change a top-level set: roles (`admin`, `operator`, `viewer`) and user
@@ -165,8 +213,16 @@ pub const MAX_DATA_HOLDERS: usize = 32;
 pub const MAX_SETS: usize = 10_000;
 /// Sets at most this many levels deep.
 pub const MAX_SET_DEPTH: usize = 16;
-/// At most this many items in one set.
+/// At most this many items in one set (its media items and its entries together).
 pub const MAX_SET_ITEMS: usize = 50_000;
+/// At most this many folders in one set…
+pub const MAX_SET_FOLDERS: usize = 2_000;
+/// …nested at most this deep (a folder at the set's top: 1).
+pub const MAX_SET_FOLDER_DEPTH: usize = 8;
+/// An entry's or a set folder's name: at most this many characters.
+pub const MAX_SET_ENTRY_NAME: usize = 200;
+/// An entry's kind: at most this many characters.
+pub const MAX_SET_ENTRY_KIND: usize = 32;
 
 /// The start of a refusal for a change sent against an older revision: then a space and
 /// the thing as it is now, as JSON ([`changed_elsewhere`]).
@@ -525,28 +581,329 @@ impl Rights {
     }
 }
 
+/// The ids of JSON array `v` (others left out).
+fn ids_of(v: &Value) -> Vec<String> {
+    strings(v).into_iter().filter(|i| is_id(i)).collect()
+}
+
+/// Field `k` of `v` as an id (`None` when it is missing or not one).
+fn id_field(v: &Value, k: &str) -> Option<String> {
+    v[k].as_str().filter(|i| is_id(i)).map(str::to_owned)
+}
+
+impl SetEntry {
+    /// As the library answers and keeps it: `{"id", "kind", "name", "item"?, "data"?,
+    /// "rev", "conflict_of"?}`.
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({"id": self.id, "kind": self.kind, "name": self.name, "rev": self.rev});
+        if let Some(i) = &self.item {
+            v["item"] = json!(i);
+        }
+        if let Some(d) = &self.data {
+            v["data"] = d.clone();
+        }
+        if let Some(c) = &self.conflict_of {
+            v["conflict_of"] = json!(c);
+        }
+        v
+    }
+
+    /// As kept (`None`: no id). An `item` or `conflict_of` that isn't an id is left out.
+    pub fn from_json(v: &Value) -> Option<SetEntry> {
+        Some(SetEntry {
+            id: id_field(v, "id")?,
+            kind: v["kind"].as_str().unwrap_or("").to_owned(),
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            item: id_field(v, "item"),
+            data: v.get("data").filter(|d| !d.is_null()).cloned(),
+            rev: v["rev"].as_u64().unwrap_or(0),
+            conflict_of: id_field(v, "conflict_of"),
+        })
+    }
+}
+
+impl SetFolder {
+    /// As the library answers and keeps it: `{"id", "name", "parent"?}`.
+    pub fn to_json(&self) -> Value {
+        let mut v = json!({"id": self.id, "name": self.name});
+        if let Some(p) = &self.parent {
+            v["parent"] = json!(p);
+        }
+        v
+    }
+
+    /// As kept (`None`: no id).
+    pub fn from_json(v: &Value) -> Option<SetFolder> {
+        Some(SetFolder {
+            id: id_field(v, "id")?,
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            parent: id_field(v, "parent"),
+        })
+    }
+}
+
+/// The ids `media` says are media items in `layout`, from list `key` on, each folder's
+/// list walked where the folder stands (each folder once).
+fn walk_layout(
+    layout: &BTreeMap<String, Vec<String>>,
+    key: &str,
+    media: &dyn Fn(&str) -> bool,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for id in layout.get(key).into_iter().flatten() {
+        if media(id) {
+            out.push(id.clone());
+        } else if layout.contains_key(id) && seen.insert(id.clone()) {
+            walk_layout(layout, id, media, seen, out);
+        }
+    }
+}
+
 impl Set {
     /// As the library answers and keeps it (the items as kept: the answers list them as
     /// they are now).
     pub fn to_json(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "parent": self.parent, "holder": self.holder,
-            "items": self.items, "children": self.children,
-            "rights": self.rights.as_ref().map(Rights::to_json), "rev": self.rev})
+        let mut v = json!({"id": self.id, "name": self.name, "parent": self.parent,
+            "holder": self.holder, "items": self.items, "children": self.children,
+            "rights": self.rights.as_ref().map(Rights::to_json), "rev": self.rev,
+            "entries": self.entries.values().map(SetEntry::to_json).collect::<Vec<_>>(),
+            "folders": self.folders.values().map(SetFolder::to_json).collect::<Vec<_>>(),
+            "layout": self.layout, "layout_at": self.layout_at});
+        if let Some(b) = &self.layout_by {
+            v["layout_by"] = b.clone();
+        }
+        v
     }
 
+    /// As kept or answered (one kept before entries and folders: its items its whole
+    /// layout).
     pub fn from_json(v: &Value) -> Option<Set> {
-        let ids =
-            |v: &Value| -> Vec<String> { strings(v).into_iter().filter(|i| is_id(i)).collect() };
-        Some(Set {
+        let mut s = Set {
             id: v["id"].as_str().filter(|i| is_id(i))?.to_owned(),
             name: v["name"].as_str().unwrap_or("").to_owned(),
             parent: v["parent"].as_str().filter(|i| is_id(i)).map(str::to_owned),
             holder: v["holder"].as_str().map(str::to_owned),
-            items: ids(&v["items"]),
-            children: ids(&v["children"]),
+            items: ids_of(&v["items"]),
+            children: ids_of(&v["children"]),
             rights: Rights::from_json(&v["rights"]),
             rev: v["rev"].as_u64().unwrap_or(0),
-        })
+            entries: v["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(SetEntry::from_json)
+                .map(|e| (e.id.clone(), e))
+                .collect(),
+            folders: v["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(SetFolder::from_json)
+                .map(|f| (f.id.clone(), f))
+                .collect(),
+            layout: v["layout"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| k.is_empty() || is_id(k))
+                .map(|(k, l)| (k.clone(), ids_of(l)))
+                .collect(),
+            layout_at: v["layout_at"].as_u64().unwrap_or(0),
+            layout_by: v.get("layout_by").filter(|b| b.is_object()).cloned(),
+        };
+        s.settle();
+        Some(s)
+    }
+
+    /// Puts right what always holds, after any change to the set (made here, read from a
+    /// file, or brought by the sync):
+    /// - every entry, folder and media item of the set is in exactly one layout list (the
+    ///   first place it is met, walking from the top); ids the set doesn't have are
+    ///   dropped; the list of a folder no longer there is added to the end of the top;
+    ///   a folder in no list (or only in a loop of folders) goes to the end of the top
+    ///   with its own list; an entry or media item in no list too;
+    /// - a folder's `parent` is the folder whose list holds it (the layout is the truth);
+    /// - the media items inside each list are in the order `items` has them (a change to
+    ///   `items` reorders them in place; a change to the layout calls
+    ///   [`items_follow_layout`](Self::items_follow_layout) first, so its order holds);
+    /// - `items` is the media items in layout order, each folder walked where it stands.
+    ///
+    /// A set with no entries and no folders: its layout is `{"": items}`.
+    pub(crate) fn settle(&mut self) {
+        let mut once = BTreeSet::new();
+        self.items.retain(|i| once.insert(i.clone()));
+        let place: HashMap<String, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(n, i)| (i.clone(), n))
+            .collect();
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        {
+            let (entries, folders) = (&self.entries, &self.folders);
+            let known = |id: &str| {
+                entries.contains_key(id) || folders.contains_key(id) || place.contains_key(id)
+            };
+            let mut lists = std::mem::take(&mut self.layout);
+            let mut placed: BTreeSet<String> = BTreeSet::new();
+            let mut todo = vec![String::new()];
+            loop {
+                // (Depth-first from what is placed: each folder's list walked once, after
+                // the folder found its place, so the folders form a tree.)
+                while let Some(key) = todo.pop() {
+                    let kept: Vec<String> = lists
+                        .remove(&key)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|id| known(id) && placed.insert(id.clone()))
+                        .collect();
+                    todo.extend(kept.iter().filter(|i| folders.contains_key(*i)).cloned());
+                    out.entry(key).or_default().extend(kept);
+                }
+                // What the lists of folders no longer there hold: to the top.
+                let mut more = Vec::new();
+                let orphans: Vec<String> = lists
+                    .keys()
+                    .filter(|k| !folders.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for k in orphans {
+                    for id in lists.remove(&k).unwrap_or_default() {
+                        if known(&id) && placed.insert(id.clone()) {
+                            more.push(id);
+                        }
+                    }
+                }
+                // A folder in no list walked: one at a time, one no other such folder
+                // holds first, so what it holds stays in it.
+                if more.is_empty() {
+                    let held: BTreeSet<&String> = lists.values().flatten().collect();
+                    let loose: Vec<String> = folders
+                        .keys()
+                        .filter(|f| !placed.contains(*f))
+                        .cloned()
+                        .collect();
+                    let pick = loose
+                        .iter()
+                        .find(|f| !held.contains(f))
+                        .or(loose.first())
+                        .cloned();
+                    if let Some(f) = pick {
+                        placed.insert(f.clone());
+                        more.push(f);
+                    }
+                }
+                if more.is_empty() {
+                    break;
+                }
+                todo.extend(more.iter().filter(|i| folders.contains_key(*i)).cloned());
+                out.entry(String::new()).or_default().extend(more);
+            }
+            // Entries and media items in no list: at the end of the top.
+            let mut tail: Vec<String> = Vec::new();
+            for id in entries.keys().chain(self.items.iter()) {
+                if placed.insert(id.clone()) {
+                    tail.push(id.clone());
+                }
+            }
+            out.entry(String::new()).or_default().extend(tail);
+        }
+        for (k, list) in &out {
+            for id in list {
+                if let Some(f) = self.folders.get_mut(id) {
+                    f.parent = (!k.is_empty()).then(|| k.clone());
+                }
+            }
+        }
+        // The media items in each list in the order `items` has them, in their places.
+        for list in out.values_mut() {
+            let slots: Vec<usize> = (0..list.len())
+                .filter(|n| place.contains_key(&list[*n]))
+                .collect();
+            let mut media: Vec<String> = slots.iter().map(|n| list[*n].clone()).collect();
+            media.sort_by_key(|i| place[i]);
+            for (n, m) in slots.into_iter().zip(media) {
+                list[n] = m;
+            }
+        }
+        let mut items = Vec::with_capacity(self.items.len());
+        walk_layout(
+            &out,
+            "",
+            &|i| place.contains_key(i),
+            &mut BTreeSet::new(),
+            &mut items,
+        );
+        self.layout = out;
+        self.items = items;
+    }
+
+    /// `items` put in the layout's order (each folder walked where it stands), any in no
+    /// list kept after them: what a change to the layout calls before
+    /// [`settle`](Self::settle), so that its order holds over the items' old one.
+    pub(crate) fn items_follow_layout(&mut self) {
+        let mine: BTreeSet<&str> = self.items.iter().map(String::as_str).collect();
+        let mut now = Vec::with_capacity(self.items.len());
+        walk_layout(
+            &self.layout,
+            "",
+            &|i| mine.contains(i),
+            &mut BTreeSet::new(),
+            &mut now,
+        );
+        let walked: BTreeSet<&str> = now.iter().map(String::as_str).collect();
+        let rest: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| !walked.contains(i.as_str()))
+            .cloned()
+            .collect();
+        now.extend(rest);
+        self.items = now;
+    }
+
+    /// The list (folder id, "" the top) that holds `id`.
+    pub(crate) fn list_of(&self, id: &str) -> Option<&str> {
+        self.layout
+            .iter()
+            .find(|(_, l)| l.iter().any(|x| x == id))
+            .map(|(k, _)| k.as_str())
+    }
+
+    /// How deep folder `id` is (a folder at the top: 1; the top itself, "": 0).
+    pub(crate) fn folder_depth(&self, id: &str) -> usize {
+        let (mut n, mut at) = (0, Some(id));
+        while let Some(f) = at
+            .filter(|f| !f.is_empty())
+            .and_then(|f| self.folders.get(f))
+        {
+            n += 1;
+            if n > self.folders.len() {
+                break;
+            }
+            at = f.parent.as_deref();
+        }
+        n
+    }
+
+    /// Folder `id` and every folder in it (at any depth), with each one's level (`id`: 1).
+    pub(crate) fn folder_branch(&self, id: &str) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![(id.to_owned(), 1)];
+        while let Some((f, level)) = todo.pop() {
+            if !seen.insert(f.clone()) {
+                continue;
+            }
+            for x in self.layout.get(&f).into_iter().flatten().rev() {
+                if self.folders.contains_key(x) {
+                    todo.push((x.clone(), level + 1));
+                }
+            }
+            out.push((f, level));
+        }
+        out
     }
 }
 
@@ -2621,5 +2978,106 @@ mod tests {
         let ix2 = Index::open(&d);
         assert_eq!(ix2.by_path("Sunday/a.mp4").unwrap().id, a.id);
         check(&ix2);
+    }
+
+    /// A set's layout holds each of its entries, folders and media items once, whatever it
+    /// was given: unknown ids and second places dropped, a gone folder's list and a loop of
+    /// folders brought to the top, parents taken from the lists; the media items in each
+    /// list follow `items`, and `items` is the layout's walk.
+    #[test]
+    fn a_sets_layout_holds_each_of_its_ids_once() {
+        let id = |n: u32| format!("{n:016x}");
+        let ids = |ns: &[u32]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+        // Media items alone: the layout is the items.
+        let mut s = Set {
+            id: id(1),
+            items: ids(&[10, 11, 12, 10]),
+            ..Default::default()
+        };
+        s.settle();
+        assert_eq!(s.items, ids(&[10, 11, 12]));
+        assert_eq!(s.layout, BTreeMap::from([(String::new(), s.items.clone())]));
+
+        for e in [20, 21] {
+            s.entries.insert(
+                id(e),
+                SetEntry {
+                    id: id(e),
+                    kind: "show".into(),
+                    name: "x".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        for f in [30, 31, 32] {
+            s.folders.insert(
+                id(f),
+                SetFolder {
+                    id: id(f),
+                    name: "f".into(),
+                    parent: Some(id(32)),
+                },
+            );
+        }
+        s.layout = BTreeMap::from([
+            (String::new(), ids(&[20, 30, 99, 10])),
+            (id(30), ids(&[11, 20])),
+            // (A folder no longer there.)
+            (id(40), ids(&[21, 12])),
+            // (A loop: each in the other.)
+            (id(31), ids(&[32])),
+            (id(32), ids(&[31])),
+        ]);
+        s.settle();
+        assert_eq!(s.layout[""], ids(&[20, 30, 10, 21, 12, 31]));
+        assert_eq!(s.layout[&id(30)], ids(&[11]));
+        assert_eq!(s.layout[&id(31)], ids(&[32]));
+        assert!(s.layout[&id(32)].is_empty());
+        assert!(!s.layout.contains_key(&id(40)));
+        assert_eq!(s.folders[&id(30)].parent, None);
+        assert_eq!(s.folders[&id(31)].parent, None);
+        assert_eq!(s.folders[&id(32)].parent, Some(id(31)));
+        assert_eq!(s.items, ids(&[11, 10, 12]));
+        let all: Vec<&String> = s.layout.values().flatten().collect();
+        let once: BTreeSet<&String> = all.iter().copied().collect();
+        assert_eq!(all.len(), once.len());
+        assert_eq!(all.len(), 2 + 3 + 3);
+
+        // A new order of the items: the media items reorder in their places.
+        s.items = ids(&[12, 10, 11]);
+        s.settle();
+        assert_eq!(s.layout[""], ids(&[20, 30, 12, 21, 10, 31]));
+        assert_eq!(s.items, ids(&[11, 12, 10]));
+        // A new layout: the items follow it.
+        s.layout
+            .insert(String::new(), ids(&[10, 20, 30, 12, 21, 31]));
+        s.items_follow_layout();
+        s.settle();
+        assert_eq!(s.items, ids(&[10, 11, 12]));
+        assert_eq!(s.layout[""], ids(&[10, 20, 30, 12, 21, 31]));
+        // An item gone from `items` leaves the layout; one new goes to the top's end.
+        s.items = ids(&[10, 11, 13]);
+        s.settle();
+        assert_eq!(s.layout[""], ids(&[10, 20, 30, 21, 31, 13]));
+        assert_eq!(s.items, ids(&[10, 11, 13]));
+        // A folder deep in levels: its depth and branch.
+        assert_eq!((s.folder_depth(""), s.folder_depth(&id(32))), (0, 2));
+        assert_eq!(s.folder_branch(&id(31)), vec![(id(31), 1), (id(32), 2)]);
+        assert_eq!(s.list_of(&id(32)), Some(id(31).as_str()));
+
+        // As kept and read back: the same.
+        assert_eq!(Set::from_json(&s.to_json()).as_ref(), Some(&s));
+        // A set kept before entries and folders: its items its whole layout.
+        let old = json!({"id": id(2), "name": "Old", "parent": null, "holder": null,
+            "items": ids(&[11, 10]), "children": [], "rights": null, "rev": 3});
+        let o = Set::from_json(&old).unwrap();
+        assert_eq!(o.layout, BTreeMap::from([(String::new(), ids(&[11, 10]))]));
+        assert!(o.entries.is_empty() && o.folders.is_empty() && o.layout_by.is_none());
+        let mut back = o.to_json();
+        assert_eq!(back["layout"], json!({"": ids(&[11, 10])}));
+        for k in ["entries", "folders", "layout", "layout_at"] {
+            back.as_object_mut().unwrap().remove(k);
+        }
+        assert_eq!(back, old);
     }
 }

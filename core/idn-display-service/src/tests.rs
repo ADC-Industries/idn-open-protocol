@@ -17,9 +17,18 @@ struct Shared {
     /// Screens taken out of the listing (unplugged).
     unplugged: std::collections::BTreeSet<String>,
     /// The TVs by screen (`None`: no HDMI-CEC on the machine; a screen missing: none on
-    /// its connector), and what they were asked.
+    /// its connector), their sound where they say it, and what they were asked.
     tvs: Option<BTreeMap<String, Result<TvPower, String>>>,
-    tv_asked: Vec<(TvAt, TvAsk)>,
+    tv_audio: BTreeMap<String, TvAudio>,
+    tv_asked: Vec<(TvAt, Asked)>,
+}
+
+/// One ask of a fake TV.
+#[derive(Debug, Clone, PartialEq)]
+enum Asked {
+    Power(TvAsk),
+    Volume { up: bool, steps: u32 },
+    Mute(Option<bool>),
 }
 
 struct Fake {
@@ -62,27 +71,58 @@ impl Driver for Fake {
     }
 
     fn tv(&self, at: &TvAt, ask: TvAsk) -> Option<Result<(), String>> {
-        let tv = self.tv_of(at)?;
-        self.shared.lock_ok().tv_asked.push((at.clone(), ask));
-        Some(match tv {
-            None => Err("no HDMI-CEC adapter on its connector".into()),
-            Some(Err(e)) => Err(e),
-            Some(Ok(_)) => {
-                let p = if ask == TvAsk::Standby {
-                    TvPower::Standby
-                } else {
-                    TvPower::On
-                };
-                if let Some(t) = self.shared.lock_ok().tvs.as_mut() {
-                    t.insert(at.screen.clone(), Ok(p));
-                }
-                Ok(())
+        self.ask_tv(at, Asked::Power(ask), |g| {
+            let p = if ask == TvAsk::Standby {
+                TvPower::Standby
+            } else {
+                TvPower::On
+            };
+            if let Some(t) = g.tvs.as_mut() {
+                t.insert(at.screen.clone(), Ok(p));
             }
+            Ok(())
         })
     }
 
-    fn tv_power(&self, at: &TvAt) -> Option<Result<TvPower, String>> {
-        self.tv_of(at)?
+    fn tv_volume(&self, at: &TvAt, up: bool, steps: u32) -> Option<Result<(), String>> {
+        self.ask_tv(at, Asked::Volume { up, steps }, |g| {
+            if let Some(a) = g.tv_audio.get_mut(&at.screen)
+                && let Some(v) = a.volume.as_mut()
+            {
+                *v = if up {
+                    (*v as u32 + steps).min(100) as u8
+                } else {
+                    (*v as u32).saturating_sub(steps) as u8
+                };
+            }
+            Ok(())
+        })
+    }
+
+    fn tv_mute(&self, at: &TvAt, muted: Option<bool>) -> Option<Result<(), String>> {
+        self.ask_tv(at, Asked::Mute(muted), |g| {
+            match (g.tv_audio.get_mut(&at.screen), muted) {
+                (Some(a), Some(m)) => a.muted = m,
+                (Some(a), None) => a.muted = !a.muted,
+                // (As the library answers a TV that doesn't say it.)
+                (None, Some(_)) => {
+                    return Err("this TV doesn't say whether it is muted: only changing it \
+                                over works on it"
+                        .into());
+                }
+                (None, None) => {}
+            }
+            Ok(())
+        })
+    }
+
+    fn tv_seen(&self, at: &TvAt) -> Option<TvSeen> {
+        let power = self.tv_of(at)??;
+        let audio = power
+            .is_ok()
+            .then(|| self.shared.lock_ok().tv_audio.get(&at.screen).copied())
+            .flatten();
+        Some(TvSeen { power, audio })
     }
 }
 
@@ -90,6 +130,23 @@ impl Fake {
     fn tv_of(&self, at: &TvAt) -> Option<Option<Result<TvPower, String>>> {
         let g = self.shared.lock_ok();
         Some(g.tvs.as_ref()?.get(&at.screen).cloned())
+    }
+
+    /// `ask` kept and, where the screen's TV is there, `then` done to it.
+    fn ask_tv(
+        &self,
+        at: &TvAt,
+        ask: Asked,
+        then: impl FnOnce(&mut Shared) -> Result<(), String>,
+    ) -> Option<Result<(), String>> {
+        let tv = self.tv_of(at)?;
+        let mut g = self.shared.lock_ok();
+        g.tv_asked.push((at.clone(), ask));
+        Some(match tv {
+            None => Err("no HDMI-CEC adapter on its connector".into()),
+            Some(Err(e)) => Err(e),
+            Some(Ok(_)) => then(&mut g),
+        })
     }
 }
 
@@ -1319,8 +1376,8 @@ fn tvs_over_hdmi_cec() {
         let g = shared.lock_ok();
         let (at, ask) = g.tv_asked.last().unwrap();
         assert_eq!(
-            (at.screen.as_str(), at.cec.as_str(), *ask),
-            ("HDMI-A-1", "", TvAsk::Input)
+            (at.screen.as_str(), at.cec.as_str(), ask),
+            ("HDMI-A-1", "", &Asked::Power(TvAsk::Input))
         );
         assert!(!at.only_screen);
     }
@@ -1408,5 +1465,233 @@ fn tvs_over_hdmi_cec() {
     assert_eq!(
         (tv["power"].clone(), tv["error"].as_str()),
         (Value::Null, Some("/dev/cec0: no such device"))
+    );
+}
+
+/// The TV's volume and mute: the command's checks, its asks in order, the answer and the
+/// event; the state's volume and mute where the TV says them, and their changes as events.
+#[test]
+fn tv_volume_and_mute_over_hdmi_cec() {
+    let d = dir("tv-volume");
+    let (svc, shared, _, _) = service(&d);
+    // (The TVs asked by this test alone: the service's own asker stopped.)
+    svc.stop();
+    svc.tend();
+    // A TV on the second screen, on, not saying its sound: only its power in the state,
+    // and no error.
+    shared.lock_ok().tvs = Some([("HDMI-A-1".to_owned(), Ok(TvPower::On))].into());
+    svc.poll_tv();
+    assert_eq!(svc.state()["screens"][1]["tv"], json!({"power": "on"}));
+    let asks = |n: usize| -> Vec<Asked> {
+        let g = shared.lock_ok();
+        g.tv_asked[g.tv_asked.len() - n..]
+            .iter()
+            .map(|(_, a)| a.clone())
+            .collect()
+    };
+    // Up three steps: the answer and the event say what was asked; no `asked` without a
+    // power or input.
+    let r = post(&svc, "tv", json!({"screen": 2, "volume": "up", "steps": 3}));
+    assert_eq!(r.status, "200 OK");
+    let b = body(&r);
+    assert_eq!(
+        (&b["screen"], &b["volume"], &b["steps"]),
+        (&json!("HDMI-A-1"), &json!("up"), &json!(3))
+    );
+    assert!(b.get("asked").is_none() && b.get("mute").is_none());
+    assert_eq!(asks(1), [Asked::Volume { up: true, steps: 3 }]);
+    // Down: one step by default.
+    let r = post(&svc, "tv", json!({"screen": "HDMI-A-1", "volume": "down"}));
+    assert_eq!(body(&r)["steps"], 1);
+    assert_eq!(
+        asks(1),
+        [Asked::Volume {
+            up: false,
+            steps: 1
+        }]
+    );
+    let (ev, _) = svc.events_since(0);
+    let e = ev.iter().rfind(|e| e["event"] == "tv_asked").unwrap();
+    assert_eq!((&e["volume"], &e["steps"]), (&json!("down"), &json!(1)));
+    assert!(e.get("ask").is_none());
+    assert_eq!(e["text"], "HDMI-A-1: the TV asked its volume down 1 step");
+    // Refused, nothing asked: steps out of range, steps without volume, volume or mute
+    // with standby, nothing given, a number for the volume.
+    let before = shared.lock_ok().tv_asked.len();
+    for (b, says) in [
+        (json!({"screen": 2, "volume": "up", "steps": 0}), "1 to 20"),
+        (json!({"screen": 2, "volume": "up", "steps": 21}), "1 to 20"),
+        (json!({"screen": 2, "steps": 2}), "with volume"),
+        (
+            json!({"screen": 2, "steps": 2, "mute": true}),
+            "with volume",
+        ),
+        (
+            json!({"screen": 2, "power": "standby", "volume": "down"}),
+            "standby",
+        ),
+        (
+            json!({"screen": 2, "power": "standby", "mute": true}),
+            "standby",
+        ),
+        (json!({"screen": 2, "input": false}), "volume"),
+        (json!({"screen": 2, "volume": 30}), "tv"),
+    ] {
+        let r = post(&svc, "tv", b.clone());
+        assert!(r.status.starts_with("400"), "{b}");
+        assert!(
+            body(&r)["error"].as_str().unwrap().contains(says),
+            "{b}: {}",
+            body(&r)
+        );
+    }
+    assert_eq!(shared.lock_ok().tv_asked.len(), before);
+    // The mute: true, false, "toggle"; a TV that doesn't say whether it is muted takes
+    // only the toggle, and the library's words come back as the 400's.
+    let r = post(&svc, "tv", json!({"screen": 2, "mute": "toggle"}));
+    assert_eq!((r.status, &body(&r)["mute"]), ("200 OK", &json!("toggle")));
+    assert_eq!(asks(1), [Asked::Mute(None)]);
+    let r = post(&svc, "tv", json!({"screen": 2, "mute": true}));
+    assert!(r.status.starts_with("400"));
+    assert_eq!(
+        body(&r)["error"],
+        "HDMI-A-1: this TV doesn't say whether it is muted: only changing it over works on it"
+    );
+    // One that says its sound: in the state.
+    shared.lock_ok().tv_audio.insert(
+        "HDMI-A-1".into(),
+        TvAudio {
+            volume: Some(20),
+            muted: false,
+        },
+    );
+    svc.poll_tv();
+    assert_eq!(
+        svc.state()["screens"][1]["tv"],
+        json!({"power": "on", "volume": 20, "muted": false})
+    );
+    let r = post(&svc, "tv", json!({"screen": 2, "mute": true}));
+    assert_eq!(body(&r)["mute"], true);
+    assert_eq!(asks(1), [Asked::Mute(Some(true))]);
+    post(&svc, "tv", json!({"screen": 2, "mute": false}));
+    assert_eq!(asks(1), [Asked::Mute(Some(false))]);
+    // All at once: the power and input first, then the volume, then the mute.
+    let r = post(
+        &svc,
+        "tv",
+        json!({"screen": 2, "mute": true, "volume": "up", "steps": 10, "input": true, "power": "on"}),
+    );
+    assert_eq!(r.status, "200 OK");
+    let b = body(&r);
+    assert_eq!(
+        (&b["asked"], &b["volume"], &b["steps"], &b["mute"]),
+        (&json!("input"), &json!("up"), &json!(10), &json!(true))
+    );
+    assert_eq!(
+        asks(3),
+        [
+            Asked::Power(TvAsk::Input),
+            Asked::Volume {
+                up: true,
+                steps: 10
+            },
+            Asked::Mute(Some(true)),
+        ]
+    );
+    let (ev, _) = svc.events_since(0);
+    let e = ev.iter().rfind(|e| e["event"] == "tv_asked").unwrap();
+    assert_eq!(e["ask"], "input");
+    assert_eq!(
+        e["text"],
+        "HDMI-A-1: the TV asked on, to this input, then its volume up 10 steps, then to mute"
+    );
+    // The changes are a `tv` event with the fields that changed.
+    let (_, seq) = svc.events_since(0);
+    svc.poll_tv();
+    assert_eq!(
+        svc.state()["screens"][1]["tv"],
+        json!({"power": "on", "volume": 30, "muted": true})
+    );
+    let (ev, _) = svc.events_since(seq);
+    let tv: Vec<&Value> = ev.iter().filter(|e| e["event"] == "tv").collect();
+    assert_eq!(tv.len(), 1);
+    assert_eq!(
+        (&tv[0]["volume"], &tv[0]["muted"]),
+        (&json!(30), &json!(true))
+    );
+    assert!(tv[0].get("power").is_none() && tv[0].get("was").is_none());
+    assert_eq!(
+        tv[0]["text"],
+        "HDMI-A-1: the TV's volume is 30, it is muted"
+    );
+    // The volume alone, then the mute alone.
+    let (_, seq) = svc.events_since(0);
+    post(
+        &svc,
+        "tv",
+        json!({"screen": 2, "volume": "down", "steps": 5}),
+    );
+    svc.poll_tv();
+    post(&svc, "tv", json!({"screen": 2, "mute": false}));
+    svc.poll_tv();
+    let (ev, _) = svc.events_since(seq);
+    let words: Vec<&str> = ev
+        .iter()
+        .filter(|e| e["event"] == "tv")
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            "HDMI-A-1: the TV's volume is 25",
+            "HDMI-A-1: the TV is unmuted"
+        ]
+    );
+    // A TV that stops saying its sound: the fields go, no event, no error.
+    let (_, seq) = svc.events_since(0);
+    shared.lock_ok().tv_audio.clear();
+    svc.poll_tv();
+    assert_eq!(svc.state()["screens"][1]["tv"], json!({"power": "on"}));
+    let (ev, _) = svc.events_since(seq);
+    assert!(!ev.iter().any(|e| e["event"] == "tv"));
+    // The power and the sound changed together: one event with both.
+    shared.lock_ok().tv_audio.insert(
+        "HDMI-A-1".into(),
+        TvAudio {
+            volume: Some(40),
+            muted: false,
+        },
+    );
+    svc.poll_tv();
+    let (_, seq) = svc.events_since(0);
+    {
+        let mut g = shared.lock_ok();
+        g.tvs = Some([("HDMI-A-1".to_owned(), Ok(TvPower::TurningOff))].into());
+        g.tv_audio.get_mut("HDMI-A-1").unwrap().volume = Some(41);
+    }
+    svc.poll_tv();
+    let (ev, _) = svc.events_since(seq);
+    let e = ev.iter().find(|e| e["event"] == "tv").unwrap();
+    assert_eq!(
+        (&e["power"], &e["was"], &e["volume"]),
+        (&json!("turning_off"), &json!("on"), &json!(41))
+    );
+    assert!(e.get("muted").is_none());
+    assert_eq!(
+        e["text"],
+        "HDMI-A-1: the TV is going to standby, its volume is 41"
+    );
+    // A TV that doesn't answer: its sound isn't asked.
+    shared.lock_ok().tvs = Some(
+        [(
+            "HDMI-A-1".to_owned(),
+            Err("the TV didn't answer in time".to_owned()),
+        )]
+        .into(),
+    );
+    svc.poll_tv();
+    assert_eq!(
+        svc.state()["screens"][1]["tv"],
+        json!({"power": null, "error": "the TV didn't answer in time"})
     );
 }

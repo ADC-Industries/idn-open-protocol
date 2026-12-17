@@ -98,8 +98,10 @@ for c in "-p idn-ffmpeg --features gpu,sound --bins --examples" "-p idn-switcher
   # shellcheck disable=SC2086
   units CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 cargo build "${WIN[@]}" $c
 done
+# (Without the Node binding, whose build for Windows wants Node's own library, and the
+# Android library, which is not for Windows.)
 units CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll \
-  cargo clippy "${WIN[@]}" --workspace --all-targets
+  cargo clippy "${WIN[@]}" --workspace --exclude idn-site-manager-napi --exclude idn-android --all-targets
 sort -u -o "$keep" "$keep"
 # A build that failed lists only part of what it uses: then nothing is removed.
 [ "$failed" = 0 ] || delete=

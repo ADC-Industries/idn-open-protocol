@@ -172,7 +172,7 @@ fn peaks_of_a_recording() {
     let end = Instant::now() + Duration::from_secs(10);
     let growing = loop {
         // (Flushed about once a second's worth.)
-        if let Ok(p) = c.peaks(&t, 1, None, None, None)
+        if let Ok(p) = c.peaks(&t, 1, None, None, None, None)
             && p["frames"].as_u64() > Some(0)
         {
             break p;
@@ -182,7 +182,7 @@ fn peaks_of_a_recording() {
     };
     assert_eq!(growing["growing"], true);
     c.record_stop().unwrap();
-    let p = c.peaks(&t, 1, None, None, None).unwrap();
+    let p = c.peaks(&t, 1, None, None, None, None).unwrap();
     let frames = p["frames"].as_u64().unwrap();
     assert!(frames >= 1000);
     assert_eq!(
@@ -193,21 +193,26 @@ fn peaks_of_a_recording() {
         p["min"].as_array().unwrap().len() as u64,
         frames.div_ceil(4096)
     );
-    let r = c.peaks(&t, 2, Some(256), Some(300), Some(1000)).unwrap();
+    let r = c
+        .peaks(&t, 2, Some(256), Some(300), Some(1000), None)
+        .unwrap();
     assert_eq!((&r["level"], &r["from"]), (&json!(256), &json!(256)));
     assert_eq!(r["max"].as_array().unwrap().len(), 3);
-    assert!(c.peaks(&t, 9, None, None, None).is_err(), "no track 9");
+    assert!(
+        c.peaks(&t, 9, None, None, None, None).is_err(),
+        "no track 9"
+    );
     assert_eq!(c.recordings()[0]["peaks"], true);
     // Gone: said, and made again as they were.
     let files = crate::record::track_files(&folder.join(&t)).unwrap();
     for (_, f) in &files {
         std::fs::remove_file(crate::record::peaks::path_for(f)).unwrap();
     }
-    let e = c.peaks(&t, 1, None, None, None).unwrap_err();
+    let e = c.peaks(&t, 1, None, None, None, None).unwrap_err();
     assert!(e.contains("peaks_make"), "{e}");
     c.peaks_make(&t).unwrap();
     wait_event(&c, "peaks_done", &t, 1);
-    assert_eq!(c.peaks(&t, 1, None, None, None).unwrap(), p);
+    assert_eq!(c.peaks(&t, 1, None, None, None, None).unwrap(), p);
     // A folder of other WAVs: numbered by name, made in the background.
     let other = folder.join("Imported");
     std::fs::create_dir_all(&other).unwrap();
@@ -232,7 +237,9 @@ fn peaks_of_a_recording() {
     c.peaks_make("Imported").unwrap();
     wait_event(&c, "peaks_done", "Imported", 1);
     assert_eq!(listed("Imported")["peaks"], true);
-    let b = c.peaks("Imported", 2, Some(65_536), None, None).unwrap();
+    let b = c
+        .peaks("Imported", 2, Some(65_536), None, None, None)
+        .unwrap();
     assert_eq!((&b["frames"], &b["max"]), (&json!(9600), &json!([32])));
     assert!(c.peaks_make("Nope").is_err());
 }
@@ -265,7 +272,7 @@ fn recordings_move_between_places() {
     assert!(in_lib.join(&t).join(crate::record::SESSION).is_file());
     assert_eq!(place_of(&c, &t), json!("library"));
     assert!(
-        c.peaks(&t, 1, None, None, None).is_ok(),
+        c.peaks(&t, 1, None, None, None, None).is_ok(),
         "its peaks went with it"
     );
     let live = c.record_start(Some(vec![1, 2]), Some("Live")).unwrap();

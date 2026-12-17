@@ -238,7 +238,9 @@ pub(super) fn shared(
         endpoints: endpoints::Endpoints::new(publisher.clone()),
         render: Default::default(),
         moves: Default::default(),
+        edits: Default::default(),
         feedback: Mutex::new(crate::feedback::Watch::new(rate)),
+        osc: Default::default(),
         cfg,
     })
 }

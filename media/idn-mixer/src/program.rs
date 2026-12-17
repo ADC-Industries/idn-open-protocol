@@ -22,7 +22,7 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
                  [--osc PORT] [--osc-allow IP,IP…]
                  [--recordings DIR] [--library DIR] [--tracks DIR] [--iem-port N | --no-iem-net] [--iem-interface IPV4]
        idn-mixer --offline RECORDING-FOLDER [--state DIR] [--exports DIR] [--library DIR]
-                 [--card-out DEVICE] [--mix NAME] [--port N] [--lan-port N] [--name NAME] [--block N]
+                 [--card-out DEVICE] [--mix NAME] [--edit NAME] [--port N] [--lan-port N] [--name NAME] [--block N]
 
   A mixing desk on the IDN routing matrix: the routable receiver NAME (default \"Mixer\")
   on this machine's IDN Node with --inputs desk inputs (default 64), patched to N
@@ -80,7 +80,9 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   asked). --mix: the mix version it opens (its
   own mix over the recording's moves: where the recording has it, else a new one kept on
   this machine only, in its state folder; a recording still being made is always mixed
-  in one, \"follow\" when none is named). It takes no inputs and sends nothing to the
+  in one, \"follow\" when none is named). --edit: the edit list it opens (§M.37: cuts,
+  moves and fades of the recording, its files never changed; where the recording has it,
+  else a new one kept on this machine only). It takes no inputs and sends nothing to the
   network but the output endpoints it is given. Its own state folder (--state; default:
   offline in the desk's), and its own ports beside a live desk (API 29226, network
   29227). In a site, its network port takes the site's tokens.
@@ -133,6 +135,8 @@ struct Args {
     state: Option<std::path::PathBuf>,
     /// An offline desk's mix version (`--mix`).
     mix: Option<String>,
+    /// An offline desk's edit list (`--edit`).
+    edit: Option<String>,
     lan_password: Option<String>,
     lan_port: u16,
     no_lan: bool,
@@ -155,6 +159,7 @@ fn parse_args() -> Option<Args> {
         offline: None,
         state: None,
         mix: None,
+        edit: None,
         lan_password: None,
         lan_port: idn_common::ports::DESK_LAN,
         no_lan: false,
@@ -214,6 +219,7 @@ fn parse_args() -> Option<Args> {
             }
             "--state" => a.state = Some(it.value::<String>(&arg).into()),
             "--mix" => a.mix = Some(it.value::<String>(&arg)),
+            "--edit" => a.edit = Some(it.value::<String>(&arg)),
             "--exports" => cfg.exports = Some(it.value::<String>(&arg).into()),
             "--iem-port" => a.iem_port = Some(it.value(&arg)),
             "--no-iem-net" => a.no_iem = true,
@@ -639,6 +645,7 @@ pub fn main() {
         osc_allow,
         offline,
         mix,
+        edit,
         ..
     } = args;
     let started = match offline {
@@ -659,6 +666,7 @@ pub fn main() {
             mdns: cfg.mdns,
             discovery_server: cfg.discovery_server.clone(),
             mix,
+            edit,
         }),
         None => Console::start(cfg.clone()),
     };

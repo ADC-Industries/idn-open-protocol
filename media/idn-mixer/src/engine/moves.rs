@@ -397,11 +397,26 @@ fn load_player(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
         }
         Err(e) => return Err(format!("{file}: {e}")),
     };
-    let log = match version {
-        Some(v) => v.at_rate(sh.rate).over(&base, &log),
-        None => log,
+    // With an edit list open (§M.37) the moves are placed on its timeline: the recorded
+    // ones through its lanes; a version made with that list open is on the timeline
+    // already, any other is read through the lanes as the recorded moves are.
+    let warp = crate::record::edit::warp::warp;
+    let list = super::edit::open_on_dir(sh, dir);
+    let log = match (version.map(|v| v.at_rate(sh.rate)), &list) {
+        (Some(v), Some((l, g))) if v.edit.as_deref() == Some(l.edit.as_str()) => {
+            v.over(&base, &warp(&base, &log, l, g))
+        }
+        (Some(v), Some((l, g))) => warp(&base, &v.over(&base, &log), l, g),
+        (Some(v), None) => v.over(&base, &log),
+        (None, Some((l, g))) => warp(&base, &log, l, g),
+        (None, None) => log,
     };
     Ok(Some(Player::new(base, &log)))
+}
+
+/// The moves played back are read again (an edit list changed where they fall).
+pub(super) fn placed_again(sh: &Shared) {
+    sh.moves.generation.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The size of the recorded moves' file in `dir` (0: none).
@@ -485,7 +500,7 @@ fn version_target(sh: &Shared, dir: &Path, name: &str) -> Store {
 }
 
 /// How a store is said in an answer.
-fn stored(store: Store) -> &'static str {
+pub(super) fn stored(store: Store) -> &'static str {
     match store {
         Store::Local => "locally (on this machine only)",
         Store::Library => "with the recording (library)",
@@ -713,15 +728,61 @@ fn version_edit(
     dir: &Path,
     name: &str,
     rate: u32,
+    edit: Option<String>,
     f: impl FnOnce(&mut Version) -> Result<(), String>,
 ) -> Result<usize, String> {
     let mut v = Version::load(dir, name, rate)
         .map_err(|e| format!("mix version {name}: {e}"))?
         .unwrap_or_else(|| Version::new(name, rate));
+    // (A version with nothing in it yet is on the timeline of the list open now.)
+    if v.lines.is_empty() {
+        v.edit = edit;
+    }
     f(&mut v)?;
     v.save(dir)
         .map_err(|e| format!("the mix version couldn't be saved: {e}"))?;
     Ok(v.lines.len())
+}
+
+/// The mix versions of the recording in `dir` on the timeline of its edit list `edit`
+/// (made with that list open, §M.37), in both places they are kept, changed by `f`
+/// (whether it changed one) and written whole, in turn with every other writer of them
+/// ([`EDITS`]); `rate`: the recording's, for a version whose file doesn't say. The
+/// playback reads them again when one changed. A failure is `moves_failed`.
+pub(super) fn versions_on_list(
+    sh: &Shared,
+    dir: &Path,
+    edit: &str,
+    rate: u32,
+    f: impl Fn(&mut Version) -> bool,
+) {
+    let _turn = EDITS.lock_ok();
+    let mut any = false;
+    for store in [Store::Local, Store::Library] {
+        let at = store_dir(sh, dir, store);
+        for name in mv::versions(&at) {
+            let done = match Version::load(&at, &name, rate) {
+                Ok(Some(mut v)) if v.edit.as_deref() == Some(edit) => {
+                    if f(&mut v) {
+                        v.save(&at)
+                            .map(|()| true)
+                            .map_err(|e| format!("mix version {name} couldn't be saved: {e}"))
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Ok(_) => Ok(false),
+                Err(e) => Err(format!("mix version {name}: {e}")),
+            };
+            match done {
+                Ok(changed) => any |= changed,
+                Err(e) => failed(&sh.events, &name_of(dir), &e),
+            }
+        }
+    }
+    if any {
+        placed_again(sh);
+    }
 }
 
 impl Console {
@@ -944,7 +1005,8 @@ impl Console {
         let rate = self.moves_rate(dir);
         let _turn = EDITS.lock_ok();
         let at = store_dir(&self.shared, dir, version_target(&self.shared, dir, name));
-        let n = version_edit(&at, name, rate, f)?;
+        let edit = super::edit::open_on_dir(&self.shared, dir).map(|(l, _)| l.edit);
+        let n = version_edit(&at, name, rate, edit, f)?;
         self.shared.moves.generation.fetch_add(1, Ordering::AcqRel);
         self.bump();
         Ok(n)
@@ -1356,7 +1418,8 @@ impl Console {
                 let until = soundcheck_at(&sh).unwrap_or(0);
                 let _turn = EDITS.lock_ok();
                 let at = store_dir(&sh, &dir, version_target(&sh, &dir, &n));
-                version_edit(&at, &n, rate, |v| {
+                let edit = super::edit::open_on_dir(&sh, &dir).map(|(l, _)| l.edit);
+                version_edit(&at, &n, rate, edit, |v| {
                     v.merge(kept, until);
                     Ok(())
                 })

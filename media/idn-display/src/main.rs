@@ -7,6 +7,7 @@
 //! host starts.
 
 use idn_common::sync::LockOk as _;
+#[cfg(target_os = "linux")]
 mod cec;
 mod commands;
 mod control;

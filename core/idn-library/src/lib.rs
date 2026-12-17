@@ -34,7 +34,7 @@ pub mod sets;
 pub mod stream;
 pub mod sync;
 
-pub use index::{FontNames, Replaced, Rights, Set};
+pub use index::{FontNames, Replaced, Rights, Set, SetEntry, SetFolder};
 pub use merge::Rev;
 pub use proxy::{Previews, Proxy, proxy_file};
 pub use server::Caller;
@@ -155,18 +155,41 @@ pub mod kinds {
     /// id kept (an item held in use only with its name or id typed back).
     pub const MOVE: &str = "idn.library.move";
     // Sets, duplicates and merges, attachments, programs' data, fonts.
-    /// `{}` → `{"sets": [set…], "top": [ids]}`; `{"id"}` → one set.
+    /// `{}` → `{"sets": [set…], "top": [ids]}`; `{"id"}` → one set. `"kinds"`: only
+    /// the entries of those kinds (and `"entries_all"`, how many it has).
     pub const SETS: &str = "idn.library.sets";
     /// `{"name", "parent"?, "holder"?, "rights"?, "at"?}` → the set.
     pub const SET_MAKE: &str = "idn.library.set_make";
     /// `{"id", "holder"?, "rev"?, "overwrite"?, "name"?, "parent"?, "at"?, "rights"?,
     /// "new_holder"?}` → the set.
     pub const SET_CHANGE: &str = "idn.library.set_change";
-    /// `{"id", "holder"?, "rev"?, "how": "set"|"add"|"remove"|"move", "ids", "at"?}` →
-    /// the set.
+    /// `{"id", "holder"?, "rev"?, "how": "set"|"add"|"remove"|"move", "ids", "at"?,
+    /// "folder"?}` → the set (`folder`: where `add` puts new ones; else the set's top).
     pub const SET_ITEMS: &str = "idn.library.set_items";
     /// `{"id", "holder"?, "with_children"?}` → `{"deleted": [ids]}`.
     pub const SET_DELETE: &str = "idn.library.set_delete";
+    // What a set holds beside media items: entries and folders (each request takes the
+    // set as `"set"`, and `"holder"?`).
+    /// `{"set", "kinds"?, "folder"?}` → `{"entries": [entry…]}`: in layout order (of those
+    /// kinds; only those directly in that folder, "" the set's top).
+    pub const SET_ENTRIES: &str = "idn.library.set_entries";
+    /// `{"set", "kind", "name", "item"?, "data"?, "folder"?, "at"?}` → the entry.
+    pub const SET_ENTRY_MAKE: &str = "idn.library.set_entry_make";
+    /// `{"set", "id", "rev"?, "overwrite"?, "name"?, "kind"?, "item"?, "data"?}` → the
+    /// entry (`item` or `data` `null`: taken away).
+    pub const SET_ENTRY_CHANGE: &str = "idn.library.set_entry_change";
+    /// `{"set", "ids"}` → `{"deleted": [ids]}` (their items stay in the library).
+    pub const SET_ENTRY_DELETE: &str = "idn.library.set_entry_delete";
+    /// `{"set", "name", "parent"?, "at"?}` → the folder.
+    pub const SET_FOLDER_MAKE: &str = "idn.library.set_folder_make";
+    /// `{"set", "id", "name"}` → the folder.
+    pub const SET_FOLDER_CHANGE: &str = "idn.library.set_folder_change";
+    /// `{"set", "id", "with_contents"?}` → `{"deleted": [ids], "removed": [ids]}`.
+    pub const SET_FOLDER_DELETE: &str = "idn.library.set_folder_delete";
+    /// `{"set", "move": [ids], "to", "at"?, "layout_at"?}` or `{"set", "folder", "order":
+    /// [ids], "layout_at"?}` → the set, with `"replaced": {"at", "by"}` when it replaced
+    /// a layout made since `layout_at`.
+    pub const SET_LAYOUT: &str = "idn.library.set_layout";
     /// `{"prefer_holder"?, "kinds"?}` → `{"groups": [{"sha256", "suggest", "items"}],
     /// "unhashed"}`.
     pub const DUPLICATES: &str = "idn.library.duplicates";
@@ -190,7 +213,8 @@ pub mod kinds {
     pub const REPLACED: &str = "idn.library.replaced";
     /// `{"id", "rev"?, "holder"?}` → the item or set as it is now, given back what version
     /// `id` had (an item its title, tags, kind and programs' data; a set its name, items,
-    /// rights and holder). What it replaces is kept as a version in turn.
+    /// entries, folders, layout, rights and holder). What it replaces is kept as a version
+    /// in turn.
     pub const REPLACED_RESTORE: &str = "idn.library.replaced_restore";
     // Recordings (a desk's multitrack, one item a folder; [`crate::recording`]).
     /// `{"id"}` → `{"id", "path", "recording", "files": [{"file", "bytes"}]}`: a
@@ -1623,14 +1647,16 @@ impl Library {
     }
 
     /// Puts file `file` with `bytes` into recording `id`: only a mix version's file
-    /// (`mix.NAME.jsonl`, [`recording::mix_file`]) of at most [`recording::PUT_MAX`]
-    /// bytes; it replaces one of that name whole.
+    /// (`mix.NAME.jsonl`, [`recording::mix_file`]) or an edit list's or its history's
+    /// ([`recording::edit_file`]) of at most [`recording::PUT_MAX`] bytes; it replaces
+    /// one of that name whole.
     pub fn recording_put(&self, id: &str, file: &str, bytes: &[u8]) -> io::Result<()> {
         self.recording_change(id, file, Some(bytes))
     }
 
-    /// Takes the mix version `file` out of recording `id` at the library (one stored in
-    /// the library that its operator now keeps on a machine only, or deleted).
+    /// Takes the mix version or edit list file `file` out of recording `id` at the
+    /// library (one stored in the library that its operator now keeps on a machine only,
+    /// or deleted).
     pub fn recording_take_out(&self, id: &str, file: &str) -> io::Result<()> {
         self.recording_change(id, file, None)
     }

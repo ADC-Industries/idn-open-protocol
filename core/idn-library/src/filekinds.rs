@@ -251,17 +251,8 @@ pub(crate) fn request(
             let Some(data) = v.get("data") else {
                 return Some(Err("data: JSON (null removes the holder's)".into()));
             };
-            if data.to_string().len() > index::MAX_DATA {
-                return Some(Err(format!(
-                    "data: at most {} bytes as JSON",
-                    index::MAX_DATA
-                )));
-            }
-            if depth(data) > index::MAX_DATA_DEPTH {
-                return Some(Err(format!(
-                    "data: lists and maps nested at most {} deep",
-                    index::MAX_DATA_DEPTH
-                )));
+            if let Err(e) = data_check(data) {
+                return Some(Err(e));
             }
             change(lib, v, Some(by.as_str()), |ix, id| {
                 put_data(ix, id, holder, data)
@@ -389,6 +380,22 @@ fn detach(ix: &mut Index, id: &str) -> Result<(), String> {
     ix.note("changed", id);
     if ix.items.contains_key(&main) {
         ix.note("changed", &main);
+    }
+    Ok(())
+}
+
+/// Whether `data` fits as a program's data (on an item, or a set's entry): at most
+/// [`index::MAX_DATA`] bytes as JSON, lists and maps nested at most
+/// [`index::MAX_DATA_DEPTH`] deep.
+pub(crate) fn data_check(data: &Value) -> Result<(), String> {
+    if data.to_string().len() > index::MAX_DATA {
+        return Err(format!("data: at most {} bytes as JSON", index::MAX_DATA));
+    }
+    if depth(data) > index::MAX_DATA_DEPTH {
+        return Err(format!(
+            "data: lists and maps nested at most {} deep",
+            index::MAX_DATA_DEPTH
+        ));
     }
     Ok(())
 }

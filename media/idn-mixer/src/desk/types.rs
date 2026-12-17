@@ -959,6 +959,18 @@ pub struct Settings {
     /// this machine has a library; else as `"folder"`) or `"folder"` (the desk's
     /// recordings folder). Kept with the desk, not taken from snapshots.
     pub recordings_place: String,
+    /// The steps an edit list's history keeps (§M.37; 1 to [`EDIT_HISTORY_MAX`], 500 by
+    /// default; older ones fall off), from the next list opened. Kept with the desk, not
+    /// taken from snapshots.
+    pub edit_history_max: usize,
+    /// The fade an edit list's cut edge with no fade of its own is played and exported
+    /// with (§M.37; 0 to [`EDIT_CUT_FADE_MAX`] ms, 5 by default), so a cut doesn't
+    /// click. Kept with the desk, not taken from snapshots.
+    pub edit_cut_fade_ms: u64,
+    /// How long the OSC port remembers a sender after its last message (§M.38;
+    /// [`OSC_CLIENT_KEEP_MIN`] to [`OSC_CLIENT_KEEP_MAX`] s, 300 by default), unless it
+    /// subscribes. Kept with the desk, not taken from snapshots.
+    pub osc_client_keep_s: u64,
 }
 
 /// A named output endpoint: some desk outputs published as their own

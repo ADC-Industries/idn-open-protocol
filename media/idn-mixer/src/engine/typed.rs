@@ -382,6 +382,90 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<bool>,
     },
+    /// One step of the edit list open on an offline desk's loaded recording (§M.37): its ops all done or none, one step of the history. Answered with `{"rev", "changed", "removed", "added", "markers", "places", "description"}` (the new `rev`, and the regions the step changed, removed and made by id); event `edit_changed`. Refused with a stale `rev` ("stale (the list's rev is N)").
+    Edit {
+        /// The ops in order, each `{"op": NAME, …}`: `split`, `trim`, `slip`, `stretch`, `move`, `delete`, `duplicate`, `insert`, `set`, `crossfade`, `marker_add`, `marker_set`, `marker_delete`, `region_marker_add`, `region_marker_set`, `region_marker_delete`; places in samples on the timeline, or in seconds with `_s` after their name (`at_s`).
+        ops: Vec<Value>,
+        /// The step's description in the history; absent: made from its ops.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// The list's `rev` the client has; another is refused. Absent: not checked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
+        /// A drag's id (1 to 40 characters): commands that follow each other with the same one are one step of the history, each in place of the one before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture: Option<String>,
+    },
+    /// An offline desk opens an edit list of the loaded recording: one it has where it is kept (this machine first, then the recording's folder), else a new one made on this machine only. Refused while another desk of the machine has that list open. Without `name`: none, the recording as recorded. Event `edit_opened {name}`.
+    EditOpen {
+        /// The list's name: 1 to 40 letters, digits, `-` or `_`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// An edit list of the loaded recording, or its regions in a span; works while locked. Answered with `{"edit", "rate", "rev", "frames", "regions", "markers", "store"}`.
+    EditGet {
+        /// Another list than the one open, read where it is kept (not opened); absent: the one open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Only these lanes' regions: a list of `"all"` (the cut lane) and track numbers; absent or `"all"`: every lane.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        lanes: Value,
+        /// The span's start on the timeline, samples (or `from_s`, seconds); absent: its start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u64>,
+        /// The span's end, samples (or `to_s`, seconds); absent: its end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<u64>,
+        /// The span's start, seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_s: Option<f64>,
+        /// The span's end, seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_s: Option<f64>,
+    },
+    /// Turns back the last steps of the edit list open; answered as `edit` is (event `edit_changed`).
+    EditUndo {
+        /// How many; absent: 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<usize>,
+    },
+    /// Does again the last steps turned back; answered as `edit` is (event `edit_changed`).
+    EditRedo {
+        /// How many; absent: 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<usize>,
+    },
+    /// The history of the edit list open; works while locked. Answered with `{"steps": [{"n", "description", "at_ms", "ops"}], "position"}`.
+    EditHistory {},
+    /// Copies an edit list of the loaded recording (the copy made on this machine only, without the history).
+    EditCopy {
+        /// The list's name.
+        from: String,
+        /// The copy's name; refused when the recording has a list of that name.
+        to: String,
+    },
+    /// Renames an edit list of the loaded recording where it is kept, its history with it.
+    EditRename {
+        /// The list's name.
+        from: String,
+        /// Its new name; refused when the recording has a list of that name.
+        to: String,
+    },
+    /// Deletes an edit list of the loaded recording where it is kept, with its history; not the one open (here, or on another desk of the machine).
+    EditDelete {
+        /// The list's name.
+        name: String,
+    },
+    /// Moves an edit list of the loaded recording, its history with it, between this machine (`"local"`) and the recording (`"library"`): written whole there, then removed where it was. Refused over a list of that name already there unless `replace`, and for a list another desk of the machine has open. The list open goes on from its new place. Event `edit_stored {recording, name, store}`.
+    EditStore {
+        /// The list's name.
+        name: String,
+        /// Where to: `"library"` or `"local"`.
+        to: String,
+        /// Over a list of that name already there (kept as its `.bak`); absent: false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<bool>,
+    },
     /// An offline desk plays the loaded recording's mix moves as the soundcheck plays and in its exports, or not (on when a recording is loaded).
     MovesPlay {
         /// On.
@@ -461,6 +545,9 @@ pub enum Command {
         /// Where the files go: `"local"`, a new folder of the desk's exports folder, on this machine only (refused when that folder is in the media library); `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) as new items that stay on this campus, the end's `library` saying where (`{"folder", "items": [{"what", "file", "path"}]}`), refused when the desk has no library. Absent: `"local"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         store: Option<String>,
+        /// The edit list it is made through (§M.37): absent, the one open on the recording (when one is; else as recorded); `false`, as recorded; a name, that list of the recording (refused when it has none). `from`, `to` and the chapters are then on the list's timeline.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        edit: Value,
     },
     /// Gives up an export: the one with this id (waiting or under way), or the one under way.
     RenderCancel {
@@ -590,6 +677,15 @@ pub enum Command {
         /// Where new recordings go: `"library"` (the default; the media library's recordings when this machine has one, else the folder) or `"folder"`; kept with the desk, not in snapshots.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recordings_place: Option<String>,
+        /// The steps an edit list's history keeps, 1 to 10000 (500 by default), from the next list opened; kept with the desk, not in snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit_history_max: Option<usize>,
+        /// The fade an edit list's cut edge with no fade of its own is played and exported with, 0 to 50 ms (5 by default), so a cut doesn't click; kept with the desk, not in snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit_cut_fade_ms: Option<u64>,
+        /// How long the OSC port remembers a sender after its last message, 10 to 86400 s (300 by default), unless it subscribes; kept with the desk, not in snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        osc_client_keep_s: Option<u64>,
     },
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {
@@ -640,6 +736,8 @@ pub enum Command {
         /// A desk input, from 1.
         input: usize,
     },
+    /// Who is on the desk's OSC port (§M.38): the senders it listens to and the subscribers, each with when it was first and last heard, its messages and its last address; and the senders refused, the 16 heard last. Works while locked. Answered with `{"port", "clients": [{"address", "port", "first_heard", "last_heard", "ago_s", "messages", "last", "subscriber", "meters", "subscribed_for_s", "held"}], "refused": [{"address", "last_heard", "ago_s", "messages"}]}` (`port` null and the lists empty with OSC off).
+    OscClients {},
     /// A channel as on a fresh desk (processing, levels, sends, groups), its name,
     /// colour, inputs, failover, place on the desk and link kept.
     ChannelReset {

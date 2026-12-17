@@ -11,9 +11,12 @@ impl Service {
             screen,
             power,
             input,
+            volume,
+            steps,
+            mute,
         } = &c
         {
-            return self.tv_command(screen, *power, *input);
+            return self.tv_command(screen, *power, *input, *volume, *steps, *mute);
         }
         let mut g = self.inner.lock_ok();
         match c {

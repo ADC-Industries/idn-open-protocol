@@ -89,6 +89,8 @@ pub const LIBRARY_EXCLUDE: &[&str] = &[
     "*.tmp",
     "*.crdownload",
     "*.ytdl",
+    // (A desk's hold on an open edit list of a recording: empty, and held while open.)
+    "/Recordings/*/edit.*.lock",
 ];
 
 /// What is said when rclone isn't where IDN puts it.

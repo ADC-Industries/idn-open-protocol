@@ -35,6 +35,119 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.34-Beta69] — 2026-12-17 (pre-release)
+
+Crates 0.4.34. Built on v0.4.33-Beta68. Clip editing: an offline desk keeps edit lists of
+a recording (the recorded files never changed) with undo through restarts, plays, draws
+and exports through them, stretches time with the pitch kept, and stores them on its
+machine or in the library. A desk lists who is on its OSC port. A TV over HDMI-CEC is a
+library crate of its own, with volume and mute. Library sets hold a program's entries
+and folders. One security fix: a cloud backup's error could show a remote's access key.
+
+### Security
+
+- **A cloud backup's error could show the remote's access key ID** (never its secret
+  key): a store's answer that repeats it ("access key … is not allowed to create
+  buckets", for a missing bucket) went as it was into a copy's `last_error`, the
+  `cloud_backup_failed` event, a check of the backup and the log. Every error that
+  comes back from rclone now has the keys of the remotes rclone was given replaced by
+  `***` wherever they stand, and the value after any name that names a key, secret,
+  token or password in a repeated connection string or sign-in.
+
+### Added
+
+- **Clip editing:** an offline desk keeps an edit list of the loaded
+  recording (`edit.NAME.json`: which part of which track plays where, the recorded files
+  never changed), with its history through restarts. Commands `edit {ops, description?,
+  rev?, gesture?}` (split, trim, slip, stretch, move, delete, duplicate, insert, set,
+  crossfade, timeline and region markers; all done or none; a stale `rev` refused; a
+  drag sent as it moves is one undo step), `edit_open`, `edit_get`, `edit_undo`,
+  `edit_redo`, `edit_history`, `edit_copy`, `edit_rename`, `edit_delete`
+  (`Console::edit_ops`, `edit_open`, …; `Command::Edit`, `EditOpen`, …). A new list is
+  kept on this machine only, beside the local mix versions; one kept with the recording
+  opens there. The state's `edit`, events `edit_changed` and `edit_opened`, each
+  recording's `"edits"` in `GET /api/v1/recordings`, `OfflineConfig::edit` and `idn mixer
+  --offline DIR --edit NAME`, and the desk setting `edit_history_max` (500 steps by
+  default).
+- **Clip editing heard and exported:** with a list open the soundcheck plays its timeline
+  (place, length, locate and loops on it), a cut edge with no fade of its own played with
+  a short fade (desk setting `edit_cut_fade_ms`, 5 ms by default, 0 to 50). `render`
+  exports through the list open (`"edit": false`: as recorded; `"edit": "NAME"`: another
+  list), taken as it is when asked for; `from`, `to` and the chapters on the timeline
+  (recorded markers where they show, the list's timeline markers, `{"marker": "mN"}`),
+  `tracks` each lane as edited; the answer and `export.json` say `edit` and `edit_rev`.
+  `GET /api/v1/peaks?…&edit=NAME` (`Console::peaks`' new `edit` argument) answers the
+  timeline's waveform data from the recorded peaks, nothing written. Recorded mix moves follow the sound (a channel's
+  controls with its track's regions, the others with the cut lane's); a mix version made
+  with a list open is on that list's timeline.
+- **Time stretch:** `{"op": "stretch", "region", "speed" | "length" | "end"}`, speed 0.5
+  to 1.5 with the pitch kept (IDN's own stretcher). A track's stretched region plays
+  through a stretcher of its own; one of the cut lane stretches every track through one
+  stretcher, so the tracks stay in step. Gains and fades come after the stretcher; a
+  stretched region is at least 43 ms long.
+- **Edit lists stored in the library or locally:** `edit_store {name, to: "library" |
+  "local", replace?}` (`Console::edit_store`, `Command::EditStore`) moves a list with its
+  history between this machine and the recording, as `mix_store` moves a mix version
+  (refused over one of that name there unless `replace`, the one replaced kept as
+  `.bak`); the one open goes on from its new place. Event `edit_stored {recording, name,
+  store}`. Nothing goes to the library by itself.
+- **One desk edits a list:** a list open is held by its desk (an advisory lock on
+  `edit.NAME.lock` beside it, let go with the list or the desk; a desk killed holds
+  nothing); another desk of the machine is refused `edit_open`, `edit_rename`,
+  `edit_delete` and `edit_store` of it meanwhile.
+- **Edit lists on another machine's offline desk:** the Node's mirror of a library
+  recording takes its library-stored lists and their histories, and sends back those made,
+  changed or taken away there, as it does mix versions; `idn.library.recording_put` takes
+  `edit.NAME.json` and `edit.NAME.undo.jsonl` (`recording::edit_file`); a list's lock is
+  never listed, read, taken or sent (`recording::edit_lock`). A history over what a
+  recording takes (16 MB) is sent as its newest steps that fit; the whole of it stays on
+  the machine that made it. A desk's hold on an open list (`edit.NAME.lock`) is left out
+  of cloud backups. A renamed list's mix versions follow it.
+- **Who is on a desk's OSC port:** `osc_clients {}` (hosted: `Console::osc_clients()`)
+  lists each sender the desk listens to (address, port, first and last heard, messages,
+  its last address, subscriber, meters, what is left of its subscription, held) and the
+  16 refused senders heard last; the desk's state gains `osc {port, clients,
+  subscribers}`; event `osc_client` (`joined`, `left`, `subscribed`, `unsubscribed`); desk
+  setting `osc_client_keep_s` (300 by default, 10–86 400).
+- **`idn-cec`, a library crate** (`core/idn-cec`): a TV over HDMI-CEC for a host program
+  as for the display. `adapters()`, `Tv::open` / `open_as`, `on`, `standby`, `power`,
+  `volume_up` / `volume_down` (the remote's key, 1–20 steps), `mute` (true, false or the
+  other of what it is), `audio`, `watch`. Linux's CEC framework; elsewhere every call
+  answers "no HDMI-CEC on this machine". The display's own code moved into it.
+- **TV volume on the display service:** the `tv` command takes `volume: "up" | "down"`
+  with `steps` (1–20) and `mute: true | false | "toggle"`, beside or without `power` and
+  `input`; a screen's `tv` in the state shows `volume` and `muted` where the TV says
+  them, and the `tv` event their changes. HDMI-CEC sets no volume to a number, and many
+  TVs don't say their volume or mute.
+- **Mix versions ripple with the list:** after each step, undo and redo, a ripple moves
+  the lines of the mix versions on that list's timeline, in both places they are kept
+  (every line from its place on for a ripple of every lane, the lines in a span it closes
+  to the cut; a channel's own controls only for a ripple of its track's lane).
+- A list opened while its recording was being made has its open-ended regions closed at
+  what was recorded when the recording finishes (saved; no step of the history).
+
+- **Sets hold entries and folders** (a program's presentations, playlists): an entry is
+  `{id, kind, name, item?, data?, rev}` (`kind` and `data` the program's own; `item` the
+  library item that is its content), folders belong to their set (8 deep, 2 000), and a
+  layout keeps one ordered list per folder and one for the top, of entries, folders and
+  media items alike. `idn.library.set_entries`, `set_entry_make` / `change` / `delete`,
+  `set_folder_make` / `change` / `delete`, `set_layout` (`move`, or a list's whole
+  `order`); `set_items` takes `folder`; `sets {"kinds"}` filters entries; typed on
+  `Library` under the same names. Merges, the trash and kept versions carry them. Feed:
+  `set_changed` `entries` (with `conflicts`) and `layout` (with `replaced {at, by}` when
+  a newer layout from elsewhere was replaced, or held over this campus's own). Between
+  campuses: an entry changed at both is kept twice (`conflict_of`) until either is
+  changed or deleted; the newest layout holds whole, and what the other campus made
+  meanwhile is put at the end of its folder. A set of media items alone syncs as before.
+- A cloud backup that can't reach its remote says so ("no answer within … s (the remote
+  can't be reached: check its address and the network)") in place of the system's bare
+  error.
+
+### Changed
+
+- `render {"library": …}`, a field no longer read and until now passed over in silence,
+  is refused ("library: use store"): `store` says where an export goes.
+
 ## [v0.4.33-Beta68] — 2026-12-16 (pre-release)
 
 Crates 0.4.33. Built on v0.4.32-Beta67. An offline desk follows a recording while it is

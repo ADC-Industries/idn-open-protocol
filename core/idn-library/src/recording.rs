@@ -46,8 +46,18 @@ pub const GROWING: &str = "a recording still being made (stop the recording firs
 /// The most bytes a file put into a recording ([`put`]) may have: 16 MB (the request that
 /// carries it, its head too, stays within the site channel's payload).
 pub const PUT_MAX: u64 = 16_000_000;
-/// A mix version's name, at most (characters).
+/// A mix version's name, at most (characters); an edit list's too.
 const MIX_NAME_MAX: usize = 40;
+/// A clip edit list's file in a recording starts so (idn-mixer.md §M.37): `edit.NAME.json`
+/// the list, `edit.NAME.undo.jsonl` its history, `edit.NAME.lock` its lock. The desk's
+/// own names for them (idn-mixer's `record::edit`) are made of these.
+pub const EDIT_PREFIX: &str = "edit.";
+/// An edit list's file ends so.
+pub const EDIT_SUFFIX: &str = ".json";
+/// Its history's file ends so.
+pub const EDIT_UNDO_SUFFIX: &str = ".undo.jsonl";
+/// Its lock's file ends so.
+pub const EDIT_LOCK_SUFFIX: &str = ".lock";
 
 /// The manifest read, at most (bytes).
 const SESSION_MAX: u64 = 1 << 20;
@@ -462,13 +472,15 @@ pub(crate) fn listing(dir: &Path, size: u64, mtime: u64) -> Value {
 }
 
 /// The files of the recording in `dir`, by their path in it (`/` between folders) with
-/// their bytes, in order: every file but its [`LOCK`] and those the library never shows
-/// (hidden, temp files).
+/// their bytes, in order: every file but its [`LOCK`], its edit lists' locks
+/// ([`edit_lock`]) and those the library never shows (hidden, temp files).
 pub fn files(dir: &Path) -> Vec<(String, u64)> {
     fn list(at: &Path, prefix: &str, depth: usize, out: &mut Vec<(String, u64)>) {
         for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !crate::filekinds::shown_name(&name) || (prefix.is_empty() && name == LOCK) {
+            if !crate::filekinds::shown_name(&name)
+                || (prefix.is_empty() && (name == LOCK || edit_lock(&name)))
+            {
                 continue;
             }
             // (Links not followed: what is listed is what can be fetched.)
@@ -491,9 +503,10 @@ pub fn files(dir: &Path) -> Vec<(String, u64)> {
 
 /// The file at path `rel` inside the recording in `dir` ([`files`]' names), as it is on
 /// the disk: `None` for a path that isn't a plain one inside (`..`, absolute, hidden), for
-/// one that leads out of the folder through a link, for its [`LOCK`], and for no file.
+/// one that leads out of the folder through a link, for its [`LOCK`] and its edit lists'
+/// locks ([`edit_lock`]), and for no file.
 pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
-    if !crate::safe_name(rel) || rel == LOCK {
+    if !crate::safe_name(rel) || rel == LOCK || edit_lock(rel) {
         return None;
     }
     let real = dir.join(rel).canonicalize().ok()?;
@@ -501,11 +514,11 @@ pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
     (real.starts_with(&base) && real.is_file()).then_some(real)
 }
 
-/// Whether `file` is a mix version's file (idn-mixer.md §M.36): `mix.NAME.jsonl` directly
-/// in the recording, `NAME` 1–40 of `A–Z a–z 0–9 - _`.
-pub fn mix_file(file: &str) -> bool {
-    file.strip_prefix("mix.")
-        .and_then(|r| r.strip_suffix(".jsonl"))
+/// Whether `file` is `prefix`, a mix version's or an edit list's name (1–40 of `A–Z a–z
+/// 0–9 - _`), then `suffix`.
+fn named(file: &str, prefix: &str, suffix: &str) -> bool {
+    file.strip_prefix(prefix)
+        .and_then(|r| r.strip_suffix(suffix))
         .is_some_and(|n| {
             (1..=MIX_NAME_MAX).contains(&n.len())
                 && n.bytes()
@@ -513,12 +526,87 @@ pub fn mix_file(file: &str) -> bool {
         })
 }
 
+/// Whether `file` is a mix version's file (idn-mixer.md §M.36): `mix.NAME.jsonl` directly
+/// in the recording, `NAME` 1–40 of `A–Z a–z 0–9 - _`.
+pub fn mix_file(file: &str) -> bool {
+    named(file, "mix.", ".jsonl")
+}
+
+/// Whether `file` is a clip edit list's file or its history's (idn-mixer.md §M.37):
+/// `edit.NAME.json` or `edit.NAME.undo.jsonl` directly in the recording, `NAME` as a mix
+/// version's ([`EDIT_PREFIX`]).
+pub fn edit_file(file: &str) -> bool {
+    named(file, EDIT_PREFIX, EDIT_SUFFIX) || named(file, EDIT_PREFIX, EDIT_UNDO_SUFFIX)
+}
+
+/// Whether `file` is an edit list's lock (`edit.NAME.lock`): held by the desk that has the
+/// list open, on its own machine only, so never listed, read, put or taken out.
+pub fn edit_lock(file: &str) -> bool {
+    named(file, EDIT_PREFIX, EDIT_LOCK_SUFFIX)
+}
+
+/// Whether `file` is one a desk makes in a recording and puts into it from another
+/// machine: a mix version's ([`mix_file`]), an edit list's or its history's
+/// ([`edit_file`]).
+pub fn desk_file(file: &str) -> bool {
+    mix_file(file) || edit_file(file)
+}
+
+/// The newest of an edit list's history file's `text` in at most `most` bytes, a history
+/// of its own: the oldest steps left out until it fits (all of it when it fits as it
+/// is). The file is lines of JSON, read in order: `{"step": …}` adds a step after the
+/// place in the history (those after it dropped), `{"replace": …}` puts one in the last
+/// step's stead, `{"position": N}` is the place (how many steps are done); a torn line
+/// is skipped. For a copy sent where a file's size is limited ([`PUT_MAX`]).
+pub fn edit_history_newest(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_owned();
+    }
+    let mut steps: Vec<String> = Vec::new();
+    let mut position = 0usize;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(p) = v["position"].as_u64() {
+            position = usize::try_from(p).unwrap_or(usize::MAX).min(steps.len());
+        } else if !v["step"].is_null() {
+            steps.truncate(position);
+            steps.push(json!({"step": v["step"]}).to_string());
+            position = steps.len();
+        } else if !v["replace"].is_null() {
+            steps.truncate(position);
+            steps.pop();
+            steps.push(json!({"step": v["replace"]}).to_string());
+            position = steps.len();
+        }
+    }
+    let place = |p: usize| format!("{}\n", json!({"position": p}));
+    let mut left = most.saturating_sub(place(position).len());
+    let mut kept = 0;
+    for s in steps.iter().rev() {
+        if s.len() + 1 > left {
+            break;
+        }
+        left -= s.len() + 1;
+        kept += 1;
+    }
+    let gone = steps.len() - kept;
+    let mut out = String::new();
+    for s in &steps[gone..] {
+        out.push_str(s);
+        out.push('\n');
+    }
+    out.push_str(&place(position.saturating_sub(gone)));
+    out
+}
+
 /// Whether a file `file` of `bytes` bytes may be put into a recording ([`put`]): why not
 /// when it may not.
 pub fn put_ok(file: &str, bytes: u64) -> Result<(), String> {
-    if !mix_file(file) {
+    if !desk_file(file) {
         return Err(format!(
-            "file: only a mix version's file is taken into a recording (mix.NAME.jsonl, NAME 1–{MIX_NAME_MAX} of A–Z a–z 0–9 - _), not {file:?}"
+            "file: only a mix version's or an edit list's file is taken into a recording (mix.NAME.jsonl, edit.NAME.json, edit.NAME.undo.jsonl; NAME 1–{MIX_NAME_MAX} of A–Z a–z 0–9 - _), not {file:?}"
         ));
     }
     if bytes > PUT_MAX {
@@ -529,9 +617,9 @@ pub fn put_ok(file: &str, bytes: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Puts file `file` with `bytes` into the recording in `dir`: only a mix version's
-/// ([`put_ok`]), written whole (a temporary file beside it renamed over it), so a desk
-/// reading it never reads half of one. One of that name is replaced.
+/// Puts file `file` with `bytes` into the recording in `dir`: only a mix version's or an
+/// edit list's ([`put_ok`]), written whole (a temporary file beside it renamed over it),
+/// so a desk reading it never reads half of one. One of that name is replaced.
 pub fn put(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
     put_ok(file, bytes.len() as u64)?;
     if !is_recording(dir) {
@@ -540,8 +628,8 @@ pub fn put(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
     idn_common::fsutil::write_atomic(&dir.join(file), bytes).map_err(|e| format!("{file}: {e}"))
 }
 
-/// Takes file `file` out of the recording in `dir`: only a mix version's ([`put_ok`]'s
-/// names). Whether it was there.
+/// Takes file `file` out of the recording in `dir`: only a mix version's or an edit
+/// list's ([`put_ok`]'s names). Whether it was there.
 pub fn take_out(dir: &Path, file: &str) -> Result<bool, String> {
     put_ok(file, 0)?;
     if !is_recording(dir) {
@@ -1042,10 +1130,10 @@ mod tests {
         drop(s);
     }
 
-    /// Only a mix version's file is put into a recording, whole, and never one too big or
-    /// outside it.
+    /// Only a mix version's file (or an edit list's) is put into a recording, whole, and
+    /// never one too big or outside it.
     #[test]
-    fn only_mix_versions_are_put_into_a_recording() {
+    fn only_mix_versions_and_edit_lists_are_put_into_a_recording() {
         let lib = idn_common::testing::TempDir::new("lib-rec-put");
         let dir = fake(&lib, "Sunday", 48);
         let longest = format!("mix.{}.jsonl", "a".repeat(MIX_NAME_MAX));
@@ -1102,6 +1190,53 @@ mod tests {
         let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
         assert!(names.contains(&"mix.follow.jsonl".to_owned()));
         assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    }
+
+    /// An edit list's file and its history's are put into a recording and taken out of
+    /// it as a mix version's are; its lock never is, and is never listed or read.
+    #[test]
+    fn edit_lists_are_put_and_taken_out_but_never_their_locks() {
+        let lib = idn_common::testing::TempDir::new("lib-rec-edit");
+        let dir = fake(&lib, "Sunday", 48);
+        for ok in [
+            "edit.cut.json",
+            "edit.cut.undo.jsonl",
+            "edit.Radio_2-b.json",
+        ] {
+            assert!(edit_file(ok) && desk_file(ok) && !edit_lock(ok), "{ok}");
+            put(&dir, ok, b"{}").unwrap();
+            assert_eq!(std::fs::read(dir.join(ok)).unwrap(), b"{}");
+        }
+        for bad in [
+            "edit.cut.lock",
+            "edit.cut.json.bak",
+            "edit..json",
+            "edit.a.b.json",
+            "edit.cut.undo.json",
+            "sub/edit.cut.json",
+            "Edit.cut.json",
+        ] {
+            assert!(!edit_file(bad), "{bad}");
+            assert!(put(&dir, bad, b"x").is_err(), "{bad}");
+            assert!(take_out(&dir, bad).is_err(), "{bad}");
+        }
+        assert!(edit_lock("edit.cut.lock") && !desk_file("edit.cut.lock"));
+        // A lock held there by a desk of the library's machine: not listed, not read, not
+        // taken out.
+        std::fs::write(dir.join("edit.cut.lock"), b"").unwrap();
+        let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
+        assert!(names.contains(&"edit.cut.json".to_owned()));
+        assert!(names.contains(&"edit.cut.undo.jsonl".to_owned()));
+        assert!(!names.iter().any(|n| n.ends_with(".lock")), "{names:?}");
+        assert!(file_in(&dir, "edit.cut.lock").is_none());
+        assert!(file_in(&dir, "edit.cut.json").is_some());
+        assert!(dir.join("edit.cut.lock").is_file());
+        // Taken out: the list and its history, each once.
+        assert_eq!(take_out(&dir, "edit.cut.json"), Ok(true));
+        assert_eq!(take_out(&dir, "edit.cut.undo.jsonl"), Ok(true));
+        assert_eq!(take_out(&dir, "edit.cut.json"), Ok(false));
+        assert!(!dir.join("edit.cut.json").exists() && !dir.join("edit.cut.undo.jsonl").exists());
+        assert!(dir.join("edit.Radio_2-b.json").is_file());
     }
 
     /// The sizes a WAV's header says: RIFF, the float `fact`'s sample count (none for

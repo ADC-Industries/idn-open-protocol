@@ -64,6 +64,9 @@ pub struct OfflineConfig {
     /// made locally, on this machine only); `None`: the recorded moves, or `follow` for a
     /// recording still being made.
     pub mix: Option<String>,
+    /// The edit list it opens on the recording (§M.37), where the recording has it (one
+    /// it hasn't is made locally, on this machine only); `None`: none, as recorded.
+    pub edit: Option<String>,
 }
 
 /// `cfg` with everything that reaches the network taken out, for an offline desk; as it
@@ -220,6 +223,11 @@ impl Console {
                 .map_err(|e| bad(format!("mix: {e}")))?;
         }
         c.soundcheck(Some(&name)).map_err(bad)?;
+        // (On the recording loaded.)
+        if let Some(list) = o.edit.as_deref() {
+            c.edit_open(Some(list))
+                .map_err(|e| bad(format!("edit: {e}")))?;
+        }
         Ok(c)
     }
 
@@ -275,7 +283,7 @@ fn stamp_of(p: &Path) -> Option<(SystemTime, u64)> {
 /// [`LOOK_EVERY`] until the desk stops: the recording desk's markers read again when
 /// their file changes (`marker_added`, `marker_changed`, `marker_deleted` for those new,
 /// changed or gone), and `recording_finished {recording, seconds}` once it is followed no
-/// more.
+/// more; an edit list opened while it was being made closed at its end.
 pub(super) fn watch_following(sh: &Arc<Shared>) {
     let mut seen: Option<Followed> = None;
     while idn_open_protocol::audio::pace::sleep_unless_stopped(LOOK_EVERY, &sh.stop) {
@@ -298,6 +306,11 @@ fn look_again(sh: &Shared, seen: &mut Option<Followed>) {
         *seen = None;
         return;
     };
+    if !following {
+        // (An edit list opened while it was being made: closed at its end, also when the
+        // soundcheck found it finished before this watch first looked.)
+        super::edit::finished(sh);
+    }
     if seen.as_ref().is_none_or(|f| f.dir != dir) {
         // Newly loaded: its markers as they are now (none of them told again).
         let stamp = stamp_of(&dir.join(markers::FILE));
