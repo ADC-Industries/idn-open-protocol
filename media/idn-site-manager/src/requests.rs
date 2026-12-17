@@ -283,22 +283,21 @@ impl State {
                 Response::json(crate::settings::schema().to_string())
             }
             ("GET", "/api/v1/machine_settings") => {
+                // Its report on the trust connection, else asked over the link.
                 let fp = r.param("fingerprint").unwrap_or_default();
                 match self
                     .authority
-                    .node_reports()
-                    .into_iter()
-                    .find(|n| n.fingerprint == fp)
+                    .node_report_now(fp, crate::settings::REPORT_OVER_LINK_WAIT)
                 {
-                    Some(n) => Response::json(
+                    Ok(n) => Response::json(
                         serde_json::Value::Object(crate::settings::values_of(&n.report))
                             .to_string(),
                     )
                     .with("Cache-Control", "no-store"),
-                    None => Response::json_err(
-                        "404 Not Found",
-                        "that machine isn't reporting now (offline, or no IDN Node)",
-                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+                        Response::json_err("404 Not Found", &e.to_string())
+                    }
+                    Err(e) => Response::json_err("502 Bad Gateway", &e.to_string()),
                 }
             }
             // The network's Dante-compatible devices as each machine's idn-aoip read them

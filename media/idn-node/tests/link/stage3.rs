@@ -1077,3 +1077,99 @@ fn a_node_message_from_a_device_that_is_not_a_node_is_dropped() {
     e.close();
     h.rt.shutdown_timeout(Duration::from_secs(2));
 }
+
+/// A machine on the link alone (no trust connection): the Site Manager reads its Node's
+/// report there, the one its settings are read from, as it sets them there; a machine
+/// not on the link is offline; a link store with no Node says so.
+#[test]
+fn a_machine_on_the_link_alone_has_its_report_read_there() {
+    use idn_node::link::sites::{Joined, LinkSite, SiteStore, Standalone};
+    use idn_open_protocol::xml::Element;
+    struct Reporting(Standalone, bool);
+    impl SiteStore for Reporting {
+        fn key(&self) -> &idn_open_protocol::trust::pki::KeyFile {
+            self.0.key()
+        }
+        fn active(&self) -> Option<LinkSite> {
+            self.0.active()
+        }
+        fn join(&self, j: &Joined) -> std::io::Result<String> {
+            self.0.join(j)
+        }
+        fn keep_crl(&self, slot: &str, der: &[u8]) {
+            self.0.keep_crl(slot, der)
+        }
+        fn leave(&self) -> std::io::Result<()> {
+            self.0.leave()
+        }
+        fn node_report(&self) -> Option<Element> {
+            self.1.then(|| {
+                Element::new(idn_open_protocol::node::report::ELEMENT)
+                    .with_attr("name", "Booth")
+                    .with_attr("lan_panel", "false")
+            })
+        }
+    }
+    let d = dir("link-report");
+    let h = hub(&d);
+    let start = |name: &str, node: bool| {
+        let state = d.join(name);
+        let n = LinkClient::start(LinkConfig {
+            state_dir: state.clone(),
+            name: name.into(),
+            version: "test".into(),
+            sites: Some(std::sync::Arc::new(Reporting(
+                Standalone::open(&state).unwrap(),
+                node,
+            ))),
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        n.enrol(
+            &h.sm
+                .mint_token(None, BTreeMap::new(), Duration::from_secs(60))
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        wait("online", 20, || n.status().connected);
+        let sup = Supervisor::start(n.clone(), state);
+        let cmds = idn_node::link::modules::dispatch(&n, sup);
+        (n, cmds)
+    };
+    let (booth, _booth_cmds) = start("Booth", true);
+    let (bare, _bare_cmds) = start("Bare", false);
+    let fp = |name: &str| {
+        h.sm.machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .fingerprint
+    };
+    let a = h.sm.authority();
+    assert!(!a.node_online(&fp("Booth")), "no trust connection");
+    // (From this thread, outside the link's runtime, as the Site Manager's API asks.)
+    let r = a
+        .node_report_now(&fp("Booth"), Duration::from_secs(5))
+        .expect("its report over the link");
+    assert_eq!(r.fingerprint, fp("Booth"));
+    assert_eq!(r.report.attr("name"), Some("Booth"));
+    assert_eq!(r.address, None);
+    // Not on the link (nor on the LAN): offline, at once.
+    let at = std::time::Instant::now();
+    let e = a
+        .node_report_now(&"0".repeat(64), Duration::from_secs(5))
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
+    assert!(at.elapsed() < Duration::from_secs(2));
+    // A link with no Node around it: refused with why.
+    let e = a
+        .node_report_now(&fp("Bare"), Duration::from_secs(5))
+        .unwrap_err();
+    assert!(e.to_string().contains("needs the IDN Node"), "{e}");
+    booth.stop();
+    bare.stop();
+    h.rt.shutdown_timeout(Duration::from_secs(2));
+}

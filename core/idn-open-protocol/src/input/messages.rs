@@ -338,8 +338,8 @@ impl Worker {
         }
     }
 
-    /// The channel list and the size, sent again when they changed while the session
-    /// started.
+    /// The channel list, the size and the picture rate, sent again when they changed
+    /// while the session started.
     fn requests_changed_while_starting(&mut self) {
         // A channel list changed while the session started (§E.21.1).
         if !self.ext.names().is_empty() && self.cfg.audio_channels != self.channels_requested {
@@ -369,6 +369,14 @@ impl Worker {
                 );
             }
             self.size_requested = self.cfg.max_size;
+        }
+        // A picture rate changed while the session started.
+        if !self.ext.names().is_empty() && self.cfg.picture_every != self.every_requested {
+            let xml = super::worker::every_xml(self.cfg.picture_every);
+            if let Some(s) = self.conns.get_mut(&self.active) {
+                let _ = send_text(s, kind::CONTROL, &xml);
+            }
+            self.every_requested = self.cfg.picture_every;
         }
     }
 

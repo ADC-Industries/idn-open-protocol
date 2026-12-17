@@ -560,7 +560,14 @@ impl LastSeen {
                     .and_then(|u| u.attr("state"))
                     .filter(|s| matches!(*s, "downloading" | "staged" | "installing"))
                     .map(str::to_owned);
-                let update_managed_by = rep.and_then(crate::updates::managed_by_of);
+                // (On the link alone: the carrier its hello or `node/carrier` last said.)
+                let update_managed_by = match rep {
+                    Some(r) => crate::updates::managed_by_of(r),
+                    None => side
+                        .and_then(|l| l.record["carrier"].as_str())
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned),
+                };
                 let attention = roll["attention"]
                     .as_array()
                     .into_iter()

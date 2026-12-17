@@ -9,9 +9,21 @@ pub trait NodeLink: Send + Sync {
     /// Sends `msg` (an `idn_node_set` of settings) to the Node `fingerprint` over the link
     /// and waits up to `timeout` for its answer (`idn_node_set_result`: `ok`, `error`).
     /// `NotConnected` when it isn't on the link either.
-    fn node_set(&self, fingerprint: &str, msg: &Element, timeout: Duration)
-    -> io::Result<Element>;
+    fn node_set(&self, fingerprint: &str, msg: &Element, timeout: Duration) -> io::Result<Element>;
+
+    /// Asks the Node `fingerprint` over the link for its report (the `idn_node_report` its
+    /// trust connection sends, idn-node.md §N.11.2) and waits up to `timeout` for it.
+    /// `NotConnected` when it isn't on the link.
+    fn node_report(&self, _fingerprint: &str, _timeout: Duration) -> io::Result<Element> {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "no report over the link",
+        ))
+    }
 }
+
+/// What a read of a Node that reports neither way is told.
+const NOT_REPORTING: &str = "that machine isn't reporting now (offline, or no IDN Node)";
 
 /// The `idn_node_set` carrying `settings`.
 fn settings_message(settings: &[(&str, &str)]) -> Element {
@@ -35,6 +47,47 @@ impl Authority {
                 address: *address,
             })
             .collect()
+    }
+
+    /// The IDN Node `fingerprint`'s report now: its latest on the trust connection when it
+    /// is on one, else asked over the site's link ([`Authority::set_node_link`]) and waited
+    /// for up to `timeout` (its `age` then zero, no `address`). `NotConnected` when it
+    /// reports neither way.
+    pub fn node_report_now(&self, fingerprint: &str, timeout: Duration) -> io::Result<NodeReport> {
+        let lan = self
+            .node_reports()
+            .into_iter()
+            .filter(|n| n.fingerprint == fingerprint)
+            .min_by_key(|n| n.age);
+        if let Some(r) = lan {
+            return Ok(r);
+        }
+        let offline = || io::Error::new(io::ErrorKind::NotConnected, NOT_REPORTING);
+        if self.closing() {
+            return Err(offline());
+        }
+        let Some(link) = self.0.node_link.lock_ok().clone() else {
+            return Err(offline());
+        };
+        let report = link.node_report(fingerprint, timeout).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotConnected {
+                offline()
+            } else {
+                e
+            }
+        })?;
+        if report.name != idn_open_protocol::node::report::ELEMENT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the machine's answer isn't its report",
+            ));
+        }
+        Ok(NodeReport {
+            fingerprint: fingerprint.to_owned(),
+            report,
+            age: Duration::ZERO,
+            address: None,
+        })
     }
 
     /// Whether the IDN Node `fingerprint` is on its trust connection now (it has sent a

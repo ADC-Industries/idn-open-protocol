@@ -1211,6 +1211,7 @@ mod tests {
                 data: Some(json!({"slides": [1, 2, {"#1": "x"}], "deadbeefdeadbeef": null})),
                 rev: 3,
                 conflict_of: None,
+                conflict_by: None,
                 chosen_at: 1_765_000_000_200,
             },
         );
@@ -1222,6 +1223,7 @@ mod tests {
                 name: "Songs".into(),
                 rev: 1,
                 conflict_of: Some(e1.into()),
+                conflict_by: Some("00000000000000c1".into()),
                 ..Default::default()
             },
         );

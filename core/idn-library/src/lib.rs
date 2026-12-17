@@ -128,14 +128,20 @@ pub mod kinds {
     /// "error"?}` from a library a program serves itself that makes its thumbnails.
     pub const SPACE: &str = "idn.library.space";
     /// `{}` → the sync of chosen sets between campuses (`{"campus", "name",
-    /// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "campuses",
-    /// "fetching", "failed", "needs_choice"}]}`); `{"set", "mode": "both"|"publish"|
-    /// "take"|"off"}` syncs a top-level set or stops; `{"name"?, "index_in_hours"?,
-    /// "folder"?, "on_demand"?}` its options (administrators).
+    /// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "last_pass",
+    /// "campuses": [{"id", "name", "last_seen", "last_news"}], "fetching", "failed",
+    /// "needs_choice"}]}`; times in Unix ms: `last_pass` when this campus last finished a
+    /// pass of the set, `last_news` when something new from that campus was last read
+    /// here, both by this campus's clock; `last_seen` when that campus was last at the
+    /// place, by its own clock, written at most every 15 minutes); `{"set", "mode":
+    /// "both"|"publish"|"take"|"off"}` syncs a top-level set or stops; `{"name"?,
+    /// "index_in_hours"?, "folder"?, "on_demand"?}` its options (administrators).
     pub const SYNC: &str = "idn.library.sync";
-    /// `{}` → `{"sets": [{"set", "name", "campuses"}], "place"}`: the synced sets in the
-    /// place, to choose one to take. `place` false: no place yet (a library that syncs
-    /// nothing yet is given the site's cloud remote within a minute of asking: ask again).
+    /// `{}` → `{"sets": [{"set", "name", "campuses": [{"id", "name", "here"?}]}],
+    /// "place"}`: the synced sets in the place, to choose one to take (a campus's `name`
+    /// `null` until it has said it; this campus `"here": true`). `place` false: no place
+    /// yet (a library that syncs nothing yet is given the site's cloud remote within a
+    /// minute of asking: ask again).
     pub const SYNC_PLACE: &str = "idn.library.sync_place";
     /// `{"set"}` → `{"left": [{"id", "what": "item"|"set"|"entry", "name", "at"}]}`: what
     /// this campus deleted in a synced set while deletes stay local, and the other
@@ -151,6 +157,12 @@ pub mod kinds {
     /// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`, `too_big` ones
     /// too) fetched now.
     pub const FETCH: &str = "idn.library.fetch";
+    /// `{"ids"?, "set"?}` → `{"files", "bytes", "kept"}`: files of synced items let go of
+    /// on this library's machine when it syncs on-demand (still listed, fetched again when
+    /// pinned or asked for); `set` a synced set or one under it; neither given, every
+    /// synced item. Never a pinned, asked for, held, not-in-the-place or arriving one
+    /// (`kept`: those of the scope still here).
+    pub const SYNC_LET_GO: &str = "idn.library.sync_let_go";
     /// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}, "sync_max_mb"?}` → the
     /// space and settings.
     pub const SETTINGS: &str = "idn.library.settings";
@@ -200,8 +212,9 @@ pub mod kinds {
     /// `"with_items": true` also `"trashed"`: the items no entry and no set holds then, put
     /// into the trash (`"kept": [{"id", "why"}]` those refused).
     pub const SET_ENTRY_DELETE: &str = "idn.library.set_entry_delete";
-    /// `{"set", "id", "take": "theirs"|"mine"}` → the entry: one of two entries kept
+    /// `{"set", "id", "take": "first"|"second"}` → the entry: one of two entries kept
     /// twice (`id` either) chosen, under the first's id; the other kept as a version.
+    /// (`"theirs"` is the first, `"mine"` the second.)
     pub const SET_ENTRY_CHOOSE: &str = "idn.library.set_entry_choose";
     /// `{"set", "name", "parent"?, "data"?, "at"?}` → the folder.
     pub const SET_FOLDER_MAKE: &str = "idn.library.set_folder_make";
@@ -1198,8 +1211,9 @@ impl Library {
     /// A push cut part way (a connection lost, a stall) is sent again after a short wait,
     /// from the bytes the library already holds, up to
     /// [`set_upload_retries`](Self::set_upload_retries) times. The same file put into the
-    /// same folder again later (within 15 minutes of the cut) also goes on from there. A
-    /// refusal is not tried again.
+    /// same folder again later (within 15 minutes of the cut or stall) also goes on from
+    /// there; nothing is kept through a restart of the library. A refusal is not tried
+    /// again.
     pub fn upload(
         &self,
         path: &Path,
@@ -1234,10 +1248,17 @@ impl Library {
         );
         let tries = self.upload_retries.load(Ordering::Relaxed);
         let mut cuts = 0;
-        // After a cut: a wait, then once more (the error itself once the tries are used).
+        // After a cut: a wait, then once more (the error itself once the tries are used,
+        // saying how to go on from what the library holds).
         let mut again = |e: io::Error| -> io::Result<()> {
             if cuts >= tries {
-                return Err(e);
+                let mins = server::UPLOAD_IDLE.as_secs() / 60;
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e} (the bytes sent are kept for {mins} minutes: upload again to go on)"
+                    ),
+                ));
             }
             std::thread::sleep(retry_wait(cuts));
             cuts += 1;
@@ -1329,7 +1350,7 @@ impl Library {
             }
             if done != last {
                 (last, quiet) = (done, Instant::now());
-            } else if quiet.elapsed() > Duration::from_secs(60) {
+            } else if quiet.elapsed() > server::UPLOAD_STALLED {
                 let e = io::Error::new(
                     io::ErrorKind::TimedOut,
                     "the upload made no progress for a minute",

@@ -11,6 +11,8 @@
 //! - [`Backup`]: the nightly copy of some folders to a remote, in the hours it may run,
 //!   at the speed it may take, each machine's in folders of its own; files deleted or
 //!   replaced here kept in the remote's dated `removed` folder for a number of days.
+//! - [`Speed`]: a plan's speed shared by the backup's copy and the library's sync on one
+//!   machine (together within it; a change holds for transfers under way).
 //! - [`drive`]: a Google Drive sign-in from a page whose browser isn't on this machine
 //!   (the address Google sends the browser to, pasted back).
 //! - [`Place`]: a shared place in a remote, files put, got, listed, uploaded and
@@ -26,6 +28,7 @@ pub mod place;
 pub mod rc;
 pub mod remote;
 pub mod sealed;
+pub mod speed;
 pub mod sync_place;
 pub mod verify;
 
@@ -34,6 +37,7 @@ pub use place::{Entry, Place};
 pub use rc::Rclone;
 pub use remote::Remote;
 pub use sealed::Sealed;
+pub use speed::Speed;
 pub use sync_place::{SyncKeeper, SyncPlace};
 
 use std::io;
@@ -69,8 +73,10 @@ pub const PINNED: &[(&str, &str)] = &[
 pub const LINK_CLOUD: &str = "idn.cloud";
 
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):
-/// its trash, uploads arriving, files the sync is still fetching from another campus,
-/// versions waiting for a choice, rclone's own files and this machine's key; anywhere,
+/// its trash, uploads arriving (sent to it, or put in its uploads folder by a program on
+/// its machine for an import: `idn_library::server::UPLOADS_DIR`), files the sync is
+/// still fetching from another campus, versions waiting for a choice, rclone's own files
+/// and this machine's key; anywhere,
 /// files still being written (a send from another machine, a download, a preview copy
 /// being made: the endings the library doesn't list as items).
 ///
@@ -80,6 +86,7 @@ pub const LINK_CLOUD: &str = "idn.cloud";
 pub const LIBRARY_EXCLUDE: &[&str] = &[
     "/.library/trash/**",
     "/.library/incoming/**",
+    "/.library/uploads/**",
     "/.library/sync-incoming/**",
     "/.library/versions/**",
     "/.library/cloud/**",
@@ -173,6 +180,18 @@ mod tests {
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_librarys_copy_leaves_out_what_is_on_its_way() {
+        let rule = |dir: &str| format!("/{}/{dir}/**", idn_library::META_DIR);
+        for dir in [
+            idn_library::server::UPLOADS_DIR,
+            idn_library::index::TRASH_DIR,
+            "incoming",
+        ] {
+            assert!(LIBRARY_EXCLUDE.contains(&rule(dir).as_str()), "{dir}");
+        }
     }
 
     #[test]

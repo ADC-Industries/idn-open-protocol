@@ -15,19 +15,20 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.35-Beta70`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.36-Beta71`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
-Each tag carries IDN's components as release assets: `idn-windows-x64-VER-TAG.zip` and
-`idn-linux-x64-VER-TAG.zip` (every program and plug-in, with their debug symbols in
-separate zips), the napi binding's tarball, the Android libraries (AARs), and
-`SHA256SUMS` over them (the Site Manager sidecar's container image is built from
-`installer/docker/site-manager-sidecar/Dockerfile`, not shipped); the release notes say which have been
-lab-checked. IDN has no installers or packages of its own: your installer carries the
-components, as
+IDN is libraries: your application links the crates from the tagged source and builds the
+few programs it carries itself. A tag's release assets are the napi binding's tarball
+(`adc-industries-idn-site-manager-VER.tgz`), the two Android libraries
+(`idn-android-VER-TAG.aar`, `idn-iem-VER-TAG.aar`) and `SHA256SUMS` over them (the Site
+Manager sidecar's container image is built from
+`installer/docker/site-manager-sidecar/Dockerfile`, not shipped); the release notes say
+which have been lab-checked. IDN has no installers or packages of its own: your installer
+carries the programs you built, as
 [WINDOWS-COMPONENTS.md](WINDOWS-COMPONENTS.md) and
-[LINUX-COMPONENTS.md](LINUX-COMPONENTS.md) say. Tags don't move; `main` does, and may break at any commit between releases. [../CHANGELOG.md](../CHANGELOG.md) lists breaking changes and the rules the API
+[LINUX-COMPONENTS.md](LINUX-COMPONENTS.md) say (each has the build commands). Tags don't move; `main` does, and may break at any commit between releases. [../CHANGELOG.md](../CHANGELOG.md) lists breaking changes and the rules the API
 follows: types you only read (`OutputStats`, `TappedFrame`, the `SendError` enum) are
 `#[non_exhaustive]` — match them with a trailing `..` — and config structs are built from
 `Default`/`::new` (`PublisherConfig { .., ..Default::default() }`, `OutputConfig::new`), so
@@ -834,13 +835,13 @@ the host's own package or image and are run by the IDN Node, a system service. I
 package, image or appliance of its own; the box around the components is the host's.
 
 **Components** (amd64; built on Debian 12, they run on Debian 12, Ubuntu 24.04 and 26.04):
-the release's `idn-linux-x64-VER-TAG.zip` (made by `scripts/package.sh TAG` into
-`Releases/VER-TAG`) has the Node (the service `idn-node` and its helper `idn-session`), the
+the programs you build from the tagged source (the commands are in
+[LINUX-COMPONENTS.md](LINUX-COMPONENTS.md)) are: the Node (the service `idn-node` and its helper `idn-session`), the
 `idn` command and its tools, the switcher, the mixing desk, the network-audio device
 `idn-aoip` (below), the Site Manager (`idn-site-manager`, for a site's server),
-`idn-release` (signs the host's own releases, for its build machine), the CLAP/VST3 plug-ins and the ASIO driver for cwASIO hosts, FFmpeg 8.1 (LGPL) bundled, and
-`DEPENDS.txt`, the Debian packages your package should depend on. All MIT OR Apache-2.0
-(FFmpeg: LGPL). [LINUX-COMPONENTS.md](LINUX-COMPONENTS.md) says where each goes and what
+`idn-release` (signs the host's own releases, for its build machine), the CLAP/VST3 plug-ins and the ASIO driver for cwASIO hosts; FFmpeg 8.1 (LGPL) goes beside
+them, and the guide lists the Debian packages your package should depend on. All MIT OR
+Apache-2.0 (FFmpeg: LGPL). [LINUX-COMPONENTS.md](LINUX-COMPONENTS.md) says where each goes and what
 `idn-node service install` writes; the Site Manager also runs as a container
 (`installer/docker/site-manager`).
 

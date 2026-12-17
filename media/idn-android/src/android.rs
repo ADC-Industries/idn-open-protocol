@@ -5,6 +5,7 @@
 //! for Surface output), from the next keyframe after the turn changes.
 
 use crate::clock;
+use crate::keepup::DecoderLoad;
 // (`DECODE_AHEAD`: how long before its moment a synced access unit goes to the decoder,
 // the player's one value, also told to the wall's sync as its decode allowance.)
 use crate::player::{AudioOut, DECODE_AHEAD, VideoOut};
@@ -74,6 +75,8 @@ struct Open {
     size: (u32, u32),
     /// The turn it was configured with (clockwise degrees).
     rotation: u16,
+    /// The decoder's name (`c2.vendor.hevc.decoder`).
+    name: String,
     /// Access units in the decoder, in decode order: their presentation time (µs, as
     /// queued) and the moment they should be on screen (monotonic ns), if synced. Output
     /// comes in presentation order (B-pictures): each is found by its exact time.
@@ -105,6 +108,12 @@ struct Inner {
     shown: u64,
     dropped: u64,
     errors: u64,
+    /// Of `dropped`, pictures whose moment had passed; and times the access units
+    /// waiting overflowed (the decoder can't keep up).
+    late: u64,
+    overflows: u64,
+    /// The name of the decoder last opened.
+    name: Option<String>,
     /// The size the decoder says it puts out, cropped (it may differ from the header's).
     out_size: Option<(u32, u32)>,
     /// A picture went to the screen since the player last asked (`poll`).
@@ -233,11 +242,13 @@ fn open(window: &NativeWindow, which: Codec, size: (u32, u32), rotation: u16) ->
         .configure(&f, Some(window), MediaCodecDirection::Decoder)
         .map_err(io::Error::other)?;
     codec.start().map_err(io::Error::other)?;
+    let name = name.to_string();
     Ok(Open {
         codec,
         which,
         size,
         rotation,
+        name,
         pending: VecDeque::new(),
     })
 }
@@ -289,7 +300,10 @@ impl Inner {
                 self.open = None;
                 let (codec, size) = (w.codec, w.size);
                 match open(&window, codec, size, self.rotation) {
-                    Ok(o) => self.open = Some(o),
+                    Ok(o) => {
+                        self.name = Some(o.name.clone());
+                        self.open = Some(o);
+                    }
                     Err(e) => {
                         self.waiting.pop_front();
                         self.errors += 1;
@@ -340,6 +354,7 @@ impl Inner {
                     let r = match at {
                         Some(ns) if ns < now - LATE_NS => {
                             self.dropped += 1;
+                            self.late += 1;
                             o.codec.release_output_buffer(b, false)
                         }
                         Some(ns) => {
@@ -398,6 +413,7 @@ impl VideoOut for Video {
             let n = g.waiting.len() as u64;
             g.waiting.clear();
             g.dropped += n;
+            g.overflows += 1;
             if !v.keyframe {
                 g.need_key = true;
                 g.dropped += 1;
@@ -453,6 +469,19 @@ impl VideoOut for Video {
     fn counts(&self) -> (u64, u64, u64) {
         let g = self.0.lock_ok();
         (g.shown, g.dropped, g.errors)
+    }
+
+    fn load(&self) -> DecoderLoad {
+        let g = self.0.lock_ok();
+        DecoderLoad {
+            late: g.late,
+            overflows: g.overflows,
+            waiting: g.waiting.len() as u64,
+        }
+    }
+
+    fn decoder_name(&self) -> Option<String> {
+        self.0.lock_ok().name.clone()
     }
 }
 

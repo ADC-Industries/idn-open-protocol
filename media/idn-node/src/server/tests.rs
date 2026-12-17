@@ -488,7 +488,7 @@ fn a_link_node_set_from_a_site_switched_away_from_is_not_applied() {
     let r = core.apply_link_node_set(&set, &old);
     assert_eq!(r.attr("ok"), Some("false"), "{}", r.to_xml());
     assert_eq!(core.settings().name, "Before");
-    assert!(core.record(&new).pushed.get("name").is_none());
+    assert!(!core.record(&new).pushed.contains_key("name"));
     let cfg = Element::new("idn_node_set").with_attr(super::sites::SITE_SETTINGS, "{}");
     let r = core.apply_link_node_set(&cfg, &old);
     assert_eq!(r.attr("ok"), Some("false"), "{}", r.to_xml());
@@ -1010,6 +1010,15 @@ fn the_certificate_of_the_site_manager_run_beside_it_makes_its_site_active() {
     core.settle_site();
     assert_eq!(core.record(&restored).server, "192.0.2.5:6060");
     assert_eq!(core.record(&first).server, "192.0.2.5:5959");
+    // This machine runs its active site there (its Node's own Site Manager off): not
+    // left, not switched away from, no token join elsewhere.
+    assert!(!core.settings().sitemanager.on);
+    let e = core.leave_site().unwrap_err();
+    assert!(e.contains("Site Manager"), "{e}");
+    let e = core.switch_site(&first, false).unwrap_err();
+    assert!(e.contains("Site Manager"), "{e}");
+    assert!(core.may_join_by_token().is_err());
+    assert_eq!(core.settings().site, Some(restored.clone()));
     // Told none: nothing taken.
     core.set_own_site_manager(None);
     issue("first");

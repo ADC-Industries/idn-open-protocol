@@ -506,6 +506,64 @@ impl From<index::Stamped> for LayoutTold {
     }
 }
 
+impl LayoutTold {
+    /// Whether it tells nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.moved.is_empty()
+            && self.ordered.is_empty()
+            && self.folders_added.is_empty()
+            && self.folders_changed.is_empty()
+            && self.folders_removed.is_empty()
+            && self.replaced.is_none()
+    }
+}
+
+/// What set `was` becoming `now` tells of its layout, as the changes made here tell it:
+/// the things put in another list, the lists whose order (of the things in them before
+/// and now) changed, as [`Set::stamp_since`] finds them, and the folders made, changed
+/// (name or data) and deleted. Nothing is stamped (a set taken in from another campus
+/// brings its own times).
+pub(crate) fn layout_between(was: &Set, now: &Set) -> LayoutTold {
+    let list_was: HashMap<&str, &str> = was
+        .layout
+        .iter()
+        .flat_map(|(k, l)| l.iter().map(move |i| (i.as_str(), k.as_str())))
+        .collect();
+    let mut told = LayoutTold::default();
+    for (k, l) in &now.layout {
+        for id in l {
+            if list_was.get(id.as_str()).is_some_and(|w| *w != k.as_str()) {
+                told.moved.push(id.clone());
+            }
+        }
+        if let Some(w) = was.layout.get(k) {
+            let in_now: HashSet<&str> = l.iter().map(String::as_str).collect();
+            let in_was: HashSet<&str> = w.iter().map(String::as_str).collect();
+            let a = w.iter().filter(|i| in_now.contains(i.as_str()));
+            let b = l.iter().filter(|i| in_was.contains(i.as_str()));
+            if a.ne(b) {
+                told.ordered.push(k.clone());
+            }
+        }
+    }
+    for (f, n) in &now.folders {
+        match was.folders.get(f) {
+            None => told.folders_added.push(f.clone()),
+            Some(w) if w.name != n.name || w.data != n.data => {
+                told.folders_changed.push(f.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    told.folders_removed = was
+        .folders
+        .keys()
+        .filter(|f| !now.folders.contains_key(*f))
+        .cloned()
+        .collect();
+    told
+}
+
 /// Entries of set `s` whose `conflict_of` is one of `ids`: their pairing ended (a
 /// change, their `rev` raised). Their ids.
 fn end_conflicts(s: &mut Set, ids: &BTreeSet<String>) -> Vec<String> {
@@ -513,6 +571,7 @@ fn end_conflicts(s: &mut Set, ids: &BTreeSet<String>) -> Vec<String> {
     for e in s.entries.values_mut() {
         if e.conflict_of.as_ref().is_some_and(|c| ids.contains(c)) {
             e.conflict_of = None;
+            e.conflict_by = None;
             e.rev += 1;
             ended.push(e.id.clone());
         }
@@ -714,6 +773,13 @@ impl Index {
         v
     }
 
+    /// Campus `c` (its sync id) as answered: `{"campus", "name"}`, `name` `null` until
+    /// it has said it.
+    pub(crate) fn campus_json(&self, c: &str) -> Value {
+        let name = self.campus_names.get(c).cloned().unwrap_or(Value::Null);
+        json!({"campus": c, "name": name})
+    }
+
     /// Entry `e` of set `s` as answered ([`entry_json`](Self::entry_json)), with the
     /// folder it is in (`"folder"`, "" the top).
     pub(crate) fn entry_in(&self, s: &Set, e: &SetEntry) -> Value {
@@ -728,11 +794,15 @@ impl Index {
     }
 
     /// Entry `e` as answered: its item through its aliases, `"missing": true` when that
-    /// item isn't in the library now (in the trash, or gone).
+    /// item isn't in the library now (in the trash, or gone); the second of two kept
+    /// twice with `"conflict_by": {"campus", "name"}` when that is known.
     pub(crate) fn entry_json(&self, e: &SetEntry) -> Value {
         let mut v = e.to_json();
         if let Some(g) = self.far_gone.get(&e.id) {
             v["gone_at"] = g.clone();
+        }
+        if let Some(c) = &e.conflict_by {
+            v["conflict_by"] = self.campus_json(c);
         }
         if let Some(i) = &e.item {
             let now = self.resolve(i);
@@ -1299,8 +1369,9 @@ impl Index {
     /// Tells set `id`'s entries changed (at revision `rev`) on the feed: `{"what":
     /// "entries", "rev", "added", "removed", "changed"}` (`added` and `changed` as `[{"id",
     /// "rev"}]`), and `"conflicts"`: those added or changed that are the second of two
-    /// entries changed at once (`[{"id", "conflict_of"}]`), when there are any. In parts
-    /// of at most [`MAX_SET_EVENT_IDS`] ids ([`set_tell_parts`](Self::set_tell_parts)).
+    /// entries changed at once (`[{"id", "conflict_of", "conflict_by"?}]`), when there are
+    /// any. In parts of at most [`MAX_SET_EVENT_IDS`] ids
+    /// ([`set_tell_parts`](Self::set_tell_parts)).
     pub(crate) fn set_tell_entries(
         &mut self,
         id: &str,
@@ -1344,8 +1415,13 @@ impl Index {
                 .flat_map(|k| p[*k].as_array().into_iter().flatten())
                 .filter_map(|x| {
                     let e = x["id"].as_str()?;
-                    let c = s?.entries.get(e)?.conflict_of.as_ref()?;
-                    Some(json!({"id": e, "conflict_of": c}))
+                    let n = s?.entries.get(e)?;
+                    let c = n.conflict_of.as_ref()?;
+                    let mut v = json!({"id": e, "conflict_of": c});
+                    if let Some(by) = &n.conflict_by {
+                        v["conflict_by"] = self.campus_json(by);
+                    }
+                    Some(v)
                 })
                 .collect();
             if !conflicts.is_empty() {
@@ -1601,6 +1677,7 @@ impl Index {
             n.data = entry_data_of(v)?;
         }
         n.conflict_of = None;
+        n.conflict_by = None;
         let paired = s
             .entries
             .values()
@@ -2010,9 +2087,10 @@ impl Index {
 
     /// `set_entry_choose {set, holder?, id, take}` → the entry. Of two entries kept twice
     /// (the first, and the second whose `conflict_of` names it; `id` either), `take`
-    /// `"theirs"` keeps the first's content, `"mine"` the second's: as the sync keeps them,
-    /// the first holds what came from the other campus, the second what this one had. What
-    /// is chosen ends under the first's id, without `conflict_of`, with `chosen_at` now;
+    /// `"first"` keeps the first's content, `"second"` the second's (`"theirs"` and
+    /// `"mine"` the same two): as the sync keeps them, the same at every campus, the second
+    /// holds the change of the campus its `conflict_by` names. What is chosen ends under
+    /// the first's id, without `conflict_of`, with `chosen_at` now;
     /// the second is gone from the set; the content not chosen is kept as a version
     /// (`replaced`, `"what": "entry"`, of the first; [`entry_put_back`](Self::entry_put_back)
     /// gives it back). Told as `entries` with `changed`, `removed` and `chosen`.
@@ -2020,10 +2098,11 @@ impl Index {
         const NOT_A_PAIR: &str = "not one of two entries kept twice";
         let sid = v["set"].as_str().unwrap_or("").to_owned();
         let s = self.set_to_edit(who, v, &sid)?;
-        let take = v["take"].as_str().unwrap_or("");
-        if !matches!(take, "theirs" | "mine") {
-            return Err("take: theirs or mine".into());
-        }
+        let first_taken = match v["take"].as_str().unwrap_or("") {
+            "first" | "theirs" => true,
+            "second" | "mine" => false,
+            _ => return Err("take: first or second".into()),
+        };
         let id = v["id"].as_str().unwrap_or("");
         let e = s
             .entries
@@ -2045,7 +2124,7 @@ impl Index {
                 (e, second)
             }
         };
-        let (kept, dropped) = if take == "theirs" {
+        let (kept, dropped) = if first_taken {
             (first, second)
         } else {
             (second, first)
@@ -2058,6 +2137,7 @@ impl Index {
             data: kept.data.clone(),
             rev: first.rev.max(second.rev) + 1,
             conflict_of: None,
+            conflict_by: None,
             chosen_at: idn_common::epoch::millis().max(first.chosen_at + 1),
         };
         let mut was = dropped.to_json();
@@ -2112,6 +2192,7 @@ impl Index {
             data: was.data,
             rev: e.rev + 1,
             conflict_of: None,
+            conflict_by: None,
             ..e.clone()
         };
         let mut now = e.to_json();
@@ -2575,10 +2656,10 @@ impl Library {
     }
 
     /// Settles two entries of set `set` kept twice (`id` either of them): `take`
-    /// `"theirs"` keeps the first's content (what came from the other campus), `"mine"`
-    /// the second's (what this one had). The entry as chosen, under the first's id; the
-    /// other is kept as a version ([`replaced`](Self::replaced)). `holder`: the set's
-    /// owner, when it has one.
+    /// `"first"` keeps the first's content, `"second"` the second's (the change of the
+    /// campus its `conflict_by` names; `"theirs"` and `"mine"` the same two). The entry as
+    /// chosen, under the first's id; the other is kept as a version
+    /// ([`replaced`](Self::replaced)). `holder`: the set's owner, when it has one.
     pub fn set_entry_choose(
         &self,
         set: &str,
@@ -4789,6 +4870,49 @@ mod tests {
         assert_eq!(v["name"], "y");
         // (The other pairing ended with the change of the first.)
         assert_eq!(lib.index.lock_ok().sets[&s].entries[&q1].conflict_of, None);
+
+        // "first" and "second" are the words too. The second says whose change made it,
+        // with that campus's name once known; one without that knowledge says nothing.
+        const NORTH: &str = "00000000000000c1";
+        let r1 = mk("Second", json!({"second": true}));
+        {
+            let mut ix = lib.index.lock_ok();
+            ix.campus_names.insert(NORTH.to_owned(), json!("North"));
+            let x = ix.sets.get_mut(&s).unwrap();
+            let e = x.entries.get_mut(&r1).unwrap();
+            e.conflict_of = Some(p1.clone());
+            e.conflict_by = Some(NORTH.to_owned());
+            let rev = ix.set_raise(&s);
+            ix.set_tell_entries(&s, rev, std::slice::from_ref(&r1), &[], &[]);
+        }
+        let listed = |e: &str| -> Value {
+            one(&lib, &op, &s)["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == e)
+                .cloned()
+                .unwrap()
+        };
+        let by = json!({"campus": NORTH, "name": "North"});
+        assert_eq!(listed(&r1)["conflict_by"], by);
+        assert!(listed(&p1).get("conflict_by").is_none());
+        assert!(listed(&lone).get("conflict_by").is_none());
+        let last = told(&lib, &s).last().unwrap().clone();
+        assert_eq!(last["conflicts"][0]["conflict_by"], by);
+        lib.index.lock_ok().campus_names.clear();
+        assert_eq!(
+            listed(&r1)["conflict_by"],
+            json!({"campus": NORTH, "name": null})
+        );
+        let v = choose(json!({"set": s, "id": r1, "take": "second"})).unwrap();
+        assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Second")));
+        assert!(v.get("conflict_by").is_none());
+        let r2 = pair(&p1, "Another");
+        assert!(listed(&r2).get("conflict_by").is_none());
+        let v = choose(json!({"set": s, "id": r2, "take": "first"})).unwrap();
+        assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Second")));
+        assert!(!lib.index.lock_ok().sets[&s].entries.contains_key(&r2));
         lib.close().unwrap();
     }
 

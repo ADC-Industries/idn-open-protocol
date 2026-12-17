@@ -4,6 +4,14 @@ use super::requests::Req;
 use super::*;
 
 impl NodeCore {
+    /// The machine's key in state folder `dir` (`device.key`; made there the first time,
+    /// the folder too): the Node's at its start, and a host's before it starts it.
+    pub(crate) fn device_key_in(dir: &Path) -> io::Result<KeyFile> {
+        std::fs::create_dir_all(dir)?;
+        let _ = idn_common::fsutil::private_dir(dir);
+        KeyFile::load_or_create(&dir.join("device.key"))
+    }
+
     /// Starts the Node with its state in `dir` (created, readable by this account only).
     pub fn start(dir: &Path) -> io::Result<Arc<NodeCore>> {
         std::fs::create_dir_all(dir)?;
@@ -22,7 +30,7 @@ impl NodeCore {
             None => dir.to_owned(),
         };
         // (The key first: a slot gets a copy of it.)
-        let device_key = KeyFile::load_or_create(&dir.join("device.key"))?;
+        let device_key = Self::device_key_in(dir)?;
         let device_open = Identity::from_key(device_key.clone())?;
         let link = LinkConfig::in_dir(dir)?;
         let (events, _) = tokio::sync::broadcast::channel(256);
@@ -521,7 +529,7 @@ impl NodeCore {
         }
         let _one_at_a_time = self.changing.lock_ok();
         let before = self.settings();
-        if sites::runs_own_site(&before) {
+        if self.runs_own_site_now(&before) {
             return Err(
                 "this machine runs the site (its Site Manager): turn that off first".into(),
             );

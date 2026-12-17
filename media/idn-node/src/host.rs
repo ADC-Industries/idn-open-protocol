@@ -202,6 +202,11 @@ async fn serve_with(
     let core = NodeCore::start(&place.state)?;
     *LOG_CORE.lock_ok() = Some(Arc::downgrade(&core));
     ending.core = Some(core.clone());
+    // The Site Manager the host runs beside it, before the link, the panel or the site
+    // loop's next look can join or pick another site.
+    if let Some((dir, server)) = &cfg.own_site_manager {
+        core.set_own_site_manager(Some((dir.clone(), server.clone())));
+    }
     core.set_service(service);
     core.set_auto_switch_override(cfg.auto_switch);
     // Ports given on the command line win for this run.
@@ -514,6 +519,13 @@ pub struct Config {
     /// Nodes on one machine (a user-mode Node beside the service's) need different
     /// addresses, or `None` for one of them.
     pub local_api: Option<std::net::SocketAddr>,
+    /// The Site Manager this program runs beside the Node (`idn_site_manager::host`): its
+    /// folder and the address this machine reaches its Discovery Server on (`HOST[:PORT]`),
+    /// as [`Handle::set_own_site_manager`] takes them, said before anything of the Node
+    /// can join or pick a site. Start the Node with it, then the Site Manager with this
+    /// machine as its host ([`device_spki_hex`] and a name). `None`: none, or one started
+    /// later ([`Handle::set_own_site_manager`] then).
+    pub own_site_manager: Option<(PathBuf, String)>,
 }
 
 impl Config {
@@ -536,8 +548,17 @@ impl Config {
             auto_switch: None,
             link: true,
             local_api: None,
+            own_site_manager: None,
         }
     }
+}
+
+/// This machine's key (its SPKI, hex) for the Node with its state at `place`, read (or
+/// made, the first time) before it is started: for a Site Manager the host runs with
+/// this machine as its host ([`Config::own_site_manager`]). The same as
+/// [`Handle::device_spki_hex`] once it runs.
+pub fn device_spki_hex(place: &Place) -> std::io::Result<String> {
+    NodeCore::device_key_in(&place.state).map(|k| idn_common::hex::hex(&k.spki()))
 }
 
 /// Whether `e` from [`start`] means another IDN Node already answers on its endpoint (the
@@ -731,14 +752,23 @@ impl Handle {
     /// The Site Manager this program runs beside the Node (`idn_site_manager::host`):
     /// its folder (`dir`) and the address this machine reaches its Discovery Server on
     /// (`server`, `HOST[:PORT]`), the Site Manager started with this machine as its host
-    /// (its `Config::host`: [`NodeCore::device_spki_hex`] and a name). This machine is then
+    /// (its `Config::host`: [`Handle::device_spki_hex`] and a name). This machine is then
     /// that site's own: in it with no code or approval (the certificate the Site Manager
     /// issues it at its first start), never counted against a restore, and after a
-    /// restore in the restored site at the next start, with the same key. Said at each
-    /// start, after the Site Manager's; `None`: none.
+    /// restore in the restored site at the next start, with the same key; leaving it,
+    /// switching away from it and joining another by token are refused. Said at each
+    /// start ([`Config::own_site_manager`]), or here for a Site Manager started later;
+    /// `None`: none.
     pub fn set_own_site_manager(&self, sm: Option<(&std::path::Path, &str)>) {
         self.core
             .set_own_site_manager(sm.map(|(d, s)| (d.to_owned(), s.to_owned())));
+    }
+
+    /// This machine's key (its SPKI, hex): what a Site Manager this program runs with
+    /// this machine as its host is given (its `Config::host`). [`device_spki_hex`] reads
+    /// it before the Node is started.
+    pub fn device_spki_hex(&self) -> String {
+        self.core.device_spki_hex()
     }
 
     /// Changes this Node's settings as an administrator on this machine does in its panel:
@@ -756,6 +786,28 @@ impl Handle {
     /// `idn-node set name=…` does: [`set_settings`](Self::set_settings) with `{"name"}`.
     pub fn set_name(&self, name: &str) -> Result<(), String> {
         self.set_settings(&serde_json::json!({ "name": name }))
+    }
+
+    /// This Node's settings: the Node's keys of its settings document (idn-node.md §N.45,
+    /// `node.toml`) as JSON, as the local API's `GET /settings` shows them, the secrets
+    /// left out (the site's passphrase key, the LAN password's and the PIN's hashes); a
+    /// key not in the document has its default. The shape
+    /// [`set_document`](Self::set_document) takes. Refused with why: a document that
+    /// doesn't read.
+    pub fn settings(&self) -> Result<serde_json::Value, String> {
+        crate::link::settings::node_settings(self.core.state_dir()).map_err(|e| e.to_string())
+    }
+
+    /// Changes this Node's settings given in the shape [`settings`](Self::settings) reads
+    /// (one key, a few, or all of them; the others as they are), as the local API's `PUT
+    /// /settings/node` does: checked as a whole first, nothing taken when one is wrong;
+    /// null or "" clears an optional one; a key that isn't the Node's is refused. Refused
+    /// with why too on a machine its site locked.
+    pub fn set_document(&self, settings: &serde_json::Value) -> Result<(), String> {
+        let node: &dyn crate::link::sites::SiteStore = &*self.core;
+        crate::link::settings::set_node(self.core.state_dir(), settings, Some(node))
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 
     /// This machine's offline desk (idn-mixer.md §M.33): a desk on a recording, started

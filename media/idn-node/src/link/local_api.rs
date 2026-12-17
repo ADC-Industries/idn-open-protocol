@@ -19,7 +19,8 @@
 //! - `GET /streams/{service}?class=realtime|normal|bulk`: a WebSocket to a site service
 //!   (idn-link.md §L.9.3), binary messages carrying the bytes both ways; `class` its place
 //!   on the link (normal by default), and a text message `{"class": ...}` changes the
-//!   class of the program's bytes after it
+//!   class of the program's bytes after it, answered `{"class", "at"}` (another text
+//!   message: `{"error"}`)
 //! - the settings (§N.45): `GET /settings`, `PUT|DELETE /settings/files/{name}` (JSON, or
 //!   the file's TOML as given with any other content type; `node`, the settings document,
 //!   takes the Node's settings in it through the Node), `PUT /settings/node` (the Node's
@@ -920,7 +921,8 @@ async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Resp
 /// `GET /streams/{service}?class=realtime|normal|bulk` (idn-link.md §L.9.3): the site's
 /// service opened over the link in `class` (normal when left out, 400 for another word),
 /// then the WebSocket's binary messages are its bytes; a text message `{"class": ...}`
-/// sends the program's bytes after it in that class (the site's side keeps its own).
+/// sends the program's bytes after it in that class (the site's side keeps its own),
+/// answered `{"class", "at"}`; another text message is answered `{"error"}`.
 async fn stream_ws(
     State(api): State<Api>,
     Path(service): Path<String>,
@@ -931,7 +933,7 @@ async fn stream_ws(
         None => idn_link::stream::Class::Normal,
         Some(c) => match idn_link::stream::class_from(c) {
             Some(c) => c,
-            None => return err(StatusCode::BAD_REQUEST, "class: realtime, normal or bulk"),
+            None => return err(StatusCode::BAD_REQUEST, idn_link::stream::CLASS_REFUSED),
         },
     };
     crate::link::streams_ws::websocket(api.node.clone(), service, class, ws).await

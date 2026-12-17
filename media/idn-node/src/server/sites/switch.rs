@@ -218,7 +218,7 @@ impl NodeCore {
         if auto && !self.site_holds.lock_ok().is_empty() {
             return Err("a program holds the auto-switch back".into());
         }
-        if runs_own_site(&now) {
+        if self.runs_own_site_now(&now) {
             return Err("this machine runs its site's Site Manager: turn that off first".into());
         }
         let r = self.record(&slot);

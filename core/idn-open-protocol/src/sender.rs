@@ -285,12 +285,17 @@ impl<K, V, const CAP: usize> Default for PerFrame<K, V, CAP> {
 /// A gateway's view of the frames a sender sends (R.12).
 pub type FrameTap = Arc<dyn Fn(&Arc<MediaFrame>) + Send + Sync>;
 
-/// What one shared encoder makes: a codec at a receiver's size (§E.18.3).
+/// What one shared encoder makes: a codec at a receiver's size and picture rate
+/// (§E.18.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EncKey {
     codec: crate::codec::Codec,
     size: Option<(u32, u32)>,
     low: bool,
+    /// One picture in this many (`x_idn_every`, §E.16.2): the others are dropped before
+    /// the encoder, which runs at that lower rate (a proper stream, every picture in it
+    /// a reference the next may use). `None`: every picture.
+    every: Option<u32>,
     /// For receivers that take compressed video only (§E.18.1): the hardware's encoder,
     /// else (none for the codec, or it failed) the CPU's. Others never join these.
     only: bool,
@@ -411,6 +416,13 @@ struct RegionRef {
 
 /// A receiver's size limit (`adapt/1`, §E.16.2); `None` = the full picture.
 type SizeRequest = Option<(u32, u32)>;
+
+/// A receiver's picture rate asked for later (`<x_idn_every/>`, §E.16.2); `None` = every
+/// picture.
+type EveryRequest = Option<u32>;
+
+/// The picture rates a receiver may ask for: one picture in 2 to 600 (`x_idn_every`).
+const EVERY_RANGE: std::ops::RangeInclusive<u32> = 2..=600;
 
 /// `adapt/1` (§E.16.1): quality down 4 steps on trouble (skipped or abandoned frames,
 /// new losses or late frames at the receiver), up 1 step after 3 clean seconds; never

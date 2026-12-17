@@ -64,7 +64,9 @@ impl Input {
                 // (A local sender's 16-bit planes come with an HDR or deep picture only.)
                 precise: cfg.precise || cfg.precise_hdr.is_some(),
                 picture_rate: cfg.picture_rate,
-                every: cfg.picture_every.filter(|n| (2..=600).contains(n)),
+                every: cfg
+                    .picture_every
+                    .filter(|n| crate::input::PICTURE_EVERY.contains(n)),
                 channels: cfg.audio_channels.clone(),
                 takes_420: cfg.accept_420,
                 #[cfg(feature = "gpu")]
@@ -193,9 +195,9 @@ impl Input {
                 return Err(crate::ext::IdentifyError::Unsupported);
             }
         }
-        let _ = self.cmd.send(Command::Identify(crate::ext::Identify::new(
-            seconds, tone,
-        )));
+        let _ = self
+            .cmd
+            .send(Command::Identify(crate::ext::Identify::new(seconds, tone)));
         Ok(())
     }
 
@@ -215,6 +217,16 @@ impl Input {
     /// with `None` (`adapt/1`). NDI sources ignore it.
     pub fn set_max_size(&self, size: Option<(u32, u32)>) {
         let _ = self.cmd.send(Command::MaxSize(size));
+    }
+
+    /// Asks IDN sources for one picture in `every` (2 to 600), or every picture with
+    /// `None` ([`InputConfig::picture_every`], `adapt/1`), without reconnecting: a source
+    /// sending compressed video runs an encoder at that rate. NDI sources ignore it.
+    pub fn set_picture_every(&self, every: Option<u32>) {
+        let every = every
+            .filter(|&n| n > 1)
+            .map(|n| n.min(*crate::input::PICTURE_EVERY.end()));
+        let _ = self.cmd.send(Command::PictureEvery(every));
     }
 
     /// Changes the audio channels asked for ([`InputConfig::audio_channels`]); IDN

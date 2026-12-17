@@ -64,6 +64,7 @@ impl Service {
                 mode,
                 idle,
                 cec,
+                decode_limit,
             } => {
                 let name = self.resolve(&g, &screen)?;
                 // Its files checked only when the fallback is given: a saved logo gone
@@ -115,6 +116,9 @@ impl Service {
                 if let Some(c) = cec {
                     let c = c.trim();
                     s.cec = if c == "auto" { "" } else { c }.to_owned();
+                }
+                if let Some(d) = decode_limit {
+                    s.decode_limit = d.trim().to_ascii_lowercase();
                 }
                 s.check()?;
                 if new_fallback && !s.fallback.logo.trim().is_empty() {

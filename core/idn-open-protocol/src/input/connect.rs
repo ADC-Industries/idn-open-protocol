@@ -585,6 +585,7 @@ impl Worker {
         // NDI senders ignore them.
         self.channels_requested = self.cfg.audio_channels.clone();
         self.size_requested = self.cfg.max_size;
+        self.every_requested = self.cfg.picture_every;
         let extra = [
             self.cfg
                 .max_size
@@ -596,7 +597,7 @@ impl Worker {
                 .then(|| r#" x_idn_420="1""#.to_owned()),
             self.cfg
                 .picture_every
-                .filter(|n| (2..=600).contains(n))
+                .filter(|n| crate::input::PICTURE_EVERY.contains(n))
                 .map(|n| format!(r#" x_idn_every="{n}""#)),
             // On Wi-Fi or through a tunnel: sound in packets of 5 ms at least (§E.6; the
             // sender joins small blocks), not a packet every 0.67 ms over the air.

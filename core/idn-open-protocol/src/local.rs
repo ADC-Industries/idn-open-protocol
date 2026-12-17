@@ -418,6 +418,10 @@ pub(crate) fn run(
         while let Ok(c) = cmds.try_recv() {
             match c {
                 Command::MaxSize(size) => want.max_size = size,
+                Command::PictureEvery(every) => {
+                    want.every = every;
+                    offered = 0;
+                }
                 Command::AudioChannels(list) => want.channels = list,
                 _ => {}
             }

@@ -126,7 +126,7 @@ fn the_soundcheck_plays_through_the_list() {
     let c = offline(root.path(), &dir);
     let sc = || c.state()["soundcheck"].clone();
     assert_eq!(sc()["seconds"], 3.0);
-    c.edit_open(Some("podcast")).unwrap();
+    c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
     assert_eq!(c.edit_state()["seconds"], 2.0);
@@ -170,7 +170,7 @@ fn an_export_goes_through_the_list() {
     let c = offline(root.path(), &dir);
     c.desk(&json!({"edit_cut_fade_ms": 0})).unwrap();
     assert!(c.desk(&json!({"edit_cut_fade_ms": 51})).is_err());
-    c.edit_open(Some("podcast")).unwrap();
+    c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
     let m = c
@@ -265,7 +265,7 @@ fn an_export_takes_the_list_as_it_was_asked_for() {
     let root = TempDir::new("mixer-edit-export-then");
     let dir = recording(root.path(), "Service", [ramp(0), ramp(7)], &[]);
     let c = offline(root.path(), &dir);
-    c.edit_open(Some("podcast")).unwrap();
+    c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
     let id = c.render(&json!({"what": "tracks"})).unwrap();
@@ -294,8 +294,8 @@ fn an_exports_moves_go_through_the_list_it_names() {
     std::fs::write(dir.join(crate::record::moves::FILE), text).unwrap();
     let c = offline(root.path(), &dir);
     // (A list as recorded, then the one open.)
-    c.edit_open(Some("whole")).unwrap();
-    c.edit_open(Some("podcast")).unwrap();
+    c.edit_open_in(Some("whole"), Some(Store::Local)).unwrap();
+    c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND / 2, 3 * SECOND / 2), None, None, None)
         .unwrap();
     let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt();
@@ -337,7 +337,7 @@ fn peaks_go_through_the_list() {
     let level = Some(256);
     let recorded = c.peaks("Service", 1, level, None, None, None).unwrap();
     c.desk(&json!({"edit_cut_fade_ms": 0})).unwrap();
-    c.edit_open(Some("podcast")).unwrap();
+    c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     // (On the recorded pairs' edges: pairs 100 to 300 cut away; 50 to 100 muted.)
     c.edit_ops(&cut(25_600, 76_800), None, None, None).unwrap();
     let a = c

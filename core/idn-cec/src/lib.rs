@@ -35,8 +35,10 @@ pub const NAME: &str = "IDN";
 /// The most volume steps one call takes.
 pub const STEPS_MOST: u32 = 20;
 
-/// The TV's logical address, and every device's (a broadcast).
+/// The TV's logical address, the Audio System's (a sound bar or receiver), and every
+/// device's (a broadcast).
 const TV: u8 = 0;
+const AUDIO_SYSTEM: u8 = 5;
 const BROADCAST: u8 = 15;
 /// Opcodes: the TV on and showing; this machine the source it shows; standby; the
 /// power asked, and its answer; a key of the remote pressed and let go; the sound asked,
@@ -54,6 +56,8 @@ const REPORT_AUDIO_STATUS: u8 = 0x7a;
 const KEY_VOLUME_UP: u8 = 0x41;
 const KEY_VOLUME_DOWN: u8 = 0x42;
 const KEY_MUTE: u8 = 0x43;
+const KEY_MUTE_FUNCTION: u8 = 0x65;
+const KEY_RESTORE_VOLUME_FUNCTION: u8 = 0x66;
 
 /// One adapter, as the messages need it.
 pub trait Bus {
@@ -76,12 +80,38 @@ pub enum Power {
     TurningOff,
 }
 
-/// A TV's sound, as it says it.
+/// A TV's sound, as it or its sound bar or receiver says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Audio {
     /// 0–100; `None`: it says its mute only.
     pub volume: Option<u8>,
     pub muted: bool,
+    /// Who said it.
+    pub from: AudioFrom,
+}
+
+/// Who said the sound: the TV, or the Audio System it plays through (a sound bar or
+/// receiver).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFrom {
+    Tv,
+    AudioSystem,
+}
+
+impl AudioFrom {
+    fn addr(self) -> u8 {
+        match self {
+            AudioFrom::Tv => TV,
+            AudioFrom::AudioSystem => AUDIO_SYSTEM,
+        }
+    }
+
+    fn other(self) -> AudioFrom {
+        match self {
+            AudioFrom::Tv => AudioFrom::AudioSystem,
+            AudioFrom::AudioSystem => AudioFrom::Tv,
+        }
+    }
 }
 
 /// `bus`'s address checked and this machine's address on it.
@@ -145,10 +175,10 @@ pub fn power(bus: &mut dyn Bus) -> Result<Power, String> {
     }
 }
 
-/// One key of the remote pressed and let go.
-fn key(bus: &mut dyn Bus, me: u8, key: u8) -> Result<(), String> {
-    bus.send(&[me << 4 | TV, USER_CONTROL_PRESSED, key], None)?;
-    bus.send(&[me << 4 | TV, USER_CONTROL_RELEASED], None)?;
+/// One key of the remote pressed and let go, sent to `to`.
+fn key(bus: &mut dyn Bus, me: u8, to: u8, key: u8) -> Result<(), String> {
+    bus.send(&[me << 4 | to, USER_CONTROL_PRESSED, key], None)?;
+    bus.send(&[me << 4 | to, USER_CONTROL_RELEASED], None)?;
     Ok(())
 }
 
@@ -159,52 +189,93 @@ pub fn volume(bus: &mut dyn Bus, up: bool, steps: u32) -> Result<(), String> {
         return Err(format!("steps: 1 to {STEPS_MOST}"));
     }
     let me = ready(bus)?;
+    let k = if up { KEY_VOLUME_UP } else { KEY_VOLUME_DOWN };
     for _ in 0..steps {
-        key(bus, me, if up { KEY_VOLUME_UP } else { KEY_VOLUME_DOWN })?;
+        key(bus, me, TV, k)?;
     }
     Ok(())
 }
 
 /// The TV muted (`Some(true)`), unmuted (`Some(false)`) or the other of what it is
-/// (`None`). The remote's mute key only changes over, so for a wanted state the TV is
-/// asked first and the key pressed when it differs; a TV that doesn't say takes only
-/// `None`. Whether the key was pressed.
+/// (`None`: the remote's mute key, which only changes over). For a wanted state the sound
+/// is asked first (as [`audio`]) and the mute key pressed when it differs, sent to whoever
+/// said it; where neither the TV nor its Audio System says it, the remote's Mute Function
+/// or Restore Volume Function key is pressed instead, which sets the state either way.
+/// Whether a key was pressed.
 pub fn mute(bus: &mut dyn Bus, muted: Option<bool>) -> Result<bool, String> {
-    let me = ready(bus)?;
-    if let Some(want) = muted {
-        let now = audio(bus).map_err(|e| {
-            if e.starts_with("this TV doesn't say") {
-                "this TV doesn't say whether it is muted: only changing it over works on it"
-                    .to_owned()
-            } else {
-                e
-            }
-        })?;
-        if now.muted == want {
-            return Ok(false);
-        }
-    }
-    key(bus, me, KEY_MUTE)?;
-    Ok(true)
+    muting(bus, muted, AudioFrom::Tv).map(|(pressed, _)| pressed)
 }
 
-/// The TV's volume and mute, as it says them. Many TVs answer only while their own
-/// speakers play, some never.
+/// [`mute`], the sound asked of `first` first; whether a key was pressed, and who said
+/// the sound.
+fn muting(
+    bus: &mut dyn Bus,
+    muted: Option<bool>,
+    first: AudioFrom,
+) -> Result<(bool, Option<AudioFrom>), String> {
+    let me = ready(bus)?;
+    let Some(want) = muted else {
+        key(bus, me, TV, KEY_MUTE)?;
+        return Ok((true, None));
+    };
+    match sound(bus, me, first) {
+        Ok(now) if now.muted == want => Ok((false, Some(now.from))),
+        Ok(now) => {
+            key(bus, me, now.from.addr(), KEY_MUTE)?;
+            Ok((true, Some(now.from)))
+        }
+        Err(_) => {
+            let k = if want {
+                KEY_MUTE_FUNCTION
+            } else {
+                KEY_RESTORE_VOLUME_FUNCTION
+            };
+            key(bus, me, TV, k)?;
+            Ok((true, None))
+        }
+    }
+}
+
+/// The TV's volume and mute, as it says them; where it refuses or doesn't answer, as its
+/// Audio System (a sound bar or receiver) says them. Many TVs answer only while their own
+/// speakers play, some never. An ask not answered holds about a second, so two hold about
+/// two.
 pub fn audio(bus: &mut dyn Bus) -> Result<Audio, String> {
     let me = ready(bus)?;
-    let r = bus
-        .send(
-            &[me << 4 | TV, GIVE_AUDIO_STATUS],
-            Some(REPORT_AUDIO_STATUS),
-        )
-        .map_err(|e| unsaid(e, "its volume"))?;
+    sound(bus, me, AudioFrom::Tv)
+}
+
+/// The sound asked of `first`, then of the other where it refuses or doesn't answer.
+fn sound(bus: &mut dyn Bus, me: u8, first: AudioFrom) -> Result<Audio, String> {
+    let mut tv_err = String::new();
+    for from in [first, first.other()] {
+        match sound_of(bus, me, from) {
+            Ok(a) => return Ok(a),
+            Err(e) if from == AudioFrom::Tv => tv_err = e,
+            Err(_) => {}
+        }
+    }
+    Err(if tv_err == REFUSED {
+        "this TV doesn't say its volume, nor a sound bar or receiver on it".into()
+    } else {
+        tv_err
+    })
+}
+
+/// The sound as `from` says it.
+fn sound_of(bus: &mut dyn Bus, me: u8, from: AudioFrom) -> Result<Audio, String> {
+    let r = bus.send(
+        &[me << 4 | from.addr(), GIVE_AUDIO_STATUS],
+        Some(REPORT_AUDIO_STATUS),
+    )?;
     let b = *r
         .get(2)
-        .ok_or_else(|| format!("the TV's sound answer {r:02x?} isn't one known"))?;
+        .ok_or_else(|| format!("the sound answer {r:02x?} isn't one known"))?;
     let v = b & 0x7f;
     Ok(Audio {
         volume: (v <= 100).then_some(v),
         muted: b & 0x80 != 0,
+        from,
     })
 }
 
@@ -275,6 +346,8 @@ pub enum Which {
 #[derive(Clone)]
 pub struct Tv {
     bus: Arc<Mutex<Box<dyn Bus + Send>>>,
+    /// Whether the Audio System, not the TV, said the sound last (it is asked first).
+    system_said: Arc<AtomicBool>,
 }
 
 impl Tv {
@@ -337,12 +410,29 @@ impl Tv {
     pub fn on_bus(bus: impl Bus + Send + 'static) -> Tv {
         Tv {
             bus: Arc::new(Mutex::new(Box::new(bus))),
+            system_said: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut dyn Bus) -> Result<T, String>) -> Result<T, String> {
         let mut b = self.bus.lock().unwrap_or_else(|e| e.into_inner());
         f(b.as_mut())
+    }
+
+    /// Who is asked the sound first: who said it last.
+    fn first(&self) -> AudioFrom {
+        if self.system_said.load(Ordering::Relaxed) {
+            AudioFrom::AudioSystem
+        } else {
+            AudioFrom::Tv
+        }
+    }
+
+    fn said(&self, from: Option<AudioFrom>) {
+        if let Some(f) = from {
+            self.system_said
+                .store(f == AudioFrom::AudioSystem, Ordering::Relaxed);
+        }
     }
 
     /// The TV turned on; with `input`, its input switched to this machine too. Answered
@@ -371,19 +461,29 @@ impl Tv {
         self.with(|b| volume(b, false, steps))
     }
 
-    /// Muted, unmuted, or (`None`) changed over: see [`mute`].
+    /// Muted, unmuted, or (`None`) changed over: see [`mute`]; the sound asked first of
+    /// whoever said it last.
     pub fn mute(&self, muted: Option<bool>) -> Result<bool, String> {
-        self.with(|b| mute(b, muted))
+        let (pressed, from) = self.with(|b| muting(b, muted, self.first()))?;
+        self.said(from);
+        Ok(pressed)
     }
 
-    /// Its volume and mute, as it says them: see [`audio`].
+    /// Its volume and mute, as it or its Audio System says them: see [`audio`]. Whoever
+    /// said them last is asked first, the other where it doesn't answer.
     pub fn audio(&self) -> Result<Audio, String> {
-        self.with(audio)
+        let a = self.with(|b| {
+            let me = ready(b)?;
+            sound(b, me, self.first())
+        })?;
+        self.said(Some(a.from));
+        Ok(a)
     }
 
     /// The TV asked its power and sound now and every `every`, on a thread of its own (a
-    /// TV that doesn't answer holds an ask a second), and `f` called with the first
-    /// answer and each one that differs from the last. Ends when the [`Watch`] is dropped.
+    /// TV that doesn't answer holds an ask a second; the sound, asked of the TV and its
+    /// Audio System, up to two), and `f` called with the first answer and each one that
+    /// differs from the last. Ends when the [`Watch`] is dropped.
     pub fn watch(&self, every: Duration, mut f: impl FnMut(&Seen) + Send + 'static) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let (tv, flag) = (self.clone(), stop.clone());
@@ -413,7 +513,7 @@ impl Tv {
 pub struct Seen {
     /// Its power, or why it couldn't be asked or didn't answer.
     pub power: Result<Power, String>,
-    /// Its sound, where it says it.
+    /// Its sound, where it or its Audio System says it.
     pub audio: Option<Audio>,
 }
 

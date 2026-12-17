@@ -27,19 +27,23 @@ fn recording(root: &Path, name: &str) -> PathBuf {
     dir
 }
 
-/// An offline desk on `dir`, its state in `state` of `root`; every desk of a test keeps
-/// its local lists and versions in one folder, as the desks of one machine do.
+/// An offline desk on `dir`, its state in `state` of `root`, with list `edit` open (made
+/// on this machine when the recording hasn't it); every desk of a test keeps its local
+/// lists and versions in one folder, as the desks of one machine do.
 fn desk(root: &Path, dir: &Path, state: &str, edit: Option<&str>) -> Console {
-    Console::start_offline(OfflineConfig {
+    let c = Console::start_offline(OfflineConfig {
         recording: dir.to_owned(),
         state_dir: Some(root.join(state)),
         versions: Some(root.join("versions")),
         exports: Some(root.join("exports")),
         mdns: Some(false),
-        edit: edit.map(str::to_owned),
         ..Default::default()
     })
-    .unwrap()
+    .unwrap();
+    if let Some(e) = edit {
+        c.edit_open_in(Some(e), Some(Store::Local)).unwrap();
+    }
+    c
 }
 
 /// The newest event `name` the desk told, when there is one.
@@ -145,7 +149,9 @@ fn a_list_is_stored_with_the_recording_and_back() {
 
 /// A new list made where `edit_open` says: with the recording for `"store": "library"`,
 /// its history beside it; one that exists opened where it is, a `store` that isn't
-/// that refused (`edit_store` moves it), whether it is open or not.
+/// that refused (`edit_store` moves it), whether it is open or not. With no `store`, a
+/// name the recording hasn't is refused and nothing is made. The answer and the event
+/// say `made` only for a list made.
 #[test]
 fn a_new_list_is_made_where_edit_open_says() {
     let root = TempDir::new("mixer-edit-open-store");
@@ -154,7 +160,21 @@ fn a_new_list_is_made_where_edit_open_says() {
     let local = c.local_versions("Service");
     let who = idn_web::Who::host("Booth");
     let open = |v: Value| c.command_answer_as(&who, "edit_open", &v);
-    open(json!({"name": "cut", "store": "library"})).unwrap();
+    // None of that name, no store: refused, nothing made.
+    let e = open(json!({"name": "cut"})).unwrap_err();
+    assert_eq!(
+        e,
+        "name: the recording has no edit list cut (give store to make one)"
+    );
+    assert_eq!(c.edit_open(Some("cut")).unwrap_err(), e);
+    assert!(!dir.join("edit.cut.json").exists());
+    assert!(!local.join("edit.cut.json").exists());
+    assert_eq!(c.edit_state(), Value::Null);
+    assert!(told(&c, "edit_opened").is_none());
+    let a = open(json!({"name": "cut", "store": "library"})).unwrap();
+    assert_eq!(a, json!({"made": true}));
+    let ev = told(&c, "edit_opened").unwrap();
+    assert_eq!((&ev["name"], &ev["made"]), (&json!("cut"), &json!(true)));
     assert_eq!(c.edit_state()["store"], "library");
     let split = json!([{"op": "split", "at": RATE, "lanes": "all"}]);
     assert_eq!(c.edit_ops(&split, None, Some(0), None).unwrap()["rev"], 1);
@@ -170,18 +190,33 @@ fn a_new_list_is_made_where_edit_open_says() {
     assert_eq!(c.edit_state()["store"], "library");
     open(json!({"name": "cut", "store": "library"})).unwrap();
     open(json!({"name": "cut"})).unwrap();
-    // Not open: the same.
+    // Not open: the same; opened, not made.
     c.edit_open(None).unwrap();
     let e = open(json!({"name": "cut", "store": "local"})).unwrap_err();
     assert!(e.contains("stored with the recording"), "{e}");
     assert_eq!(c.edit_state(), Value::Null);
-    open(json!({"name": "cut"})).unwrap();
+    assert_eq!(open(json!({"name": "cut"})).unwrap(), json!({}));
+    let ev = told(&c, "edit_opened").unwrap();
+    assert_eq!(ev["name"], "cut");
+    assert!(ev.get("made").is_none(), "{ev}");
     assert_eq!(c.edit_state()["store"], "library");
-    // A new one with no store, or "local": on this machine.
-    open(json!({"name": "mine", "store": "local"})).unwrap();
+    assert!(!c.edit_open_in(Some("cut"), Some(Store::Library)).unwrap());
+    // A new one with "local": on this machine; opened again with no store, not made.
+    let a = open(json!({"name": "mine", "store": "local"})).unwrap();
+    assert_eq!(a, json!({"made": true}));
     assert_eq!(c.edit_state()["store"], "local");
-    open(json!({"name": "other"})).unwrap();
+    assert!(local.join("edit.mine.json").is_file());
+    c.edit_open(None).unwrap();
+    assert_eq!(open(json!({"name": "mine"})).unwrap(), json!({}));
     assert_eq!(c.edit_state()["store"], "local");
+    // None of that name, no store, with one open: refused, the one open stays.
+    assert!(
+        open(json!({"name": "other"}))
+            .unwrap_err()
+            .contains("give store")
+    );
+    assert!(!local.join("edit.other.json").exists());
+    assert_eq!(c.edit_state()["name"], "mine");
     // A store that is none, or one with no list named.
     let e = open(json!({"name": "x", "store": "away"})).unwrap_err();
     assert!(e.contains("store:"), "{e}");
@@ -244,6 +279,52 @@ fn a_list_open_on_another_machine_is_not_opened_here() {
     until("closed", || c.edit_state() == Value::Null);
 }
 
+/// A list another machine has open whose file isn't in the recording's folder here (yet):
+/// not opened, nor made under its name here, in either place; once let go there, made
+/// where asked. One stored with the recording here is not made again locally.
+#[test]
+fn no_second_list_of_a_name_is_made() {
+    use idn_library::recording as rec;
+    let root = TempDir::new("mixer-edit-no-twin");
+    let dir = recording(root.path(), "Service");
+    let c = desk(root.path(), &dir, "state", None);
+    let local = c.local_versions("Service");
+    let who = idn_web::Who::host("Booth");
+    let open = |v: Value| c.command_answer_as(&who, "edit_open", &v);
+    rec::hold_mark(&dir, "sunday", "STAGE");
+    for v in [
+        json!({"name": "sunday"}),
+        json!({"name": "sunday", "store": "local"}),
+        json!({"name": "sunday", "store": "library"}),
+    ] {
+        let e = open(v.clone()).unwrap_err();
+        assert_eq!(e, "the edit list sunday is open on STAGE", "{v}");
+    }
+    assert_eq!(
+        c.edit_open(Some("sunday")).unwrap_err(),
+        "the edit list sunday is open on STAGE"
+    );
+    for f in ["edit.sunday.json", "edit.sunday.lock"] {
+        assert!(!dir.join(f).exists(), "{f}");
+        assert!(!local.join(f).exists(), "{f}");
+    }
+    assert_eq!(c.edit_state(), Value::Null);
+    // Let go there, still not here: made only when asked.
+    rec::hold_clear(&dir, "sunday");
+    assert!(
+        open(json!({"name": "sunday"}))
+            .unwrap_err()
+            .contains("give store")
+    );
+    let a = open(json!({"name": "sunday", "store": "library"})).unwrap();
+    assert_eq!(a, json!({"made": true}));
+    // Stored with the recording: no local one of its name.
+    c.edit_open(None).unwrap();
+    let e = open(json!({"name": "sunday", "store": "local"})).unwrap_err();
+    assert!(e.contains("stored with the recording"), "{e}");
+    assert!(!local.join("edit.sunday.json").exists());
+}
+
 /// Two desks of one machine on one recording: the second is refused the list the first
 /// has open (opened, deleted, renamed, stored), and has it once the first lets it go; a
 /// list renamed or stored by the desk that has it open stays held. The lock's file is
@@ -269,7 +350,7 @@ fn a_second_desk_is_refused_the_list_open() {
     refused(b.edit_store("cut", Store::Library, false));
     assert!(local.join("edit.cut.json").is_file());
     // Another list: its own.
-    b.edit_open(Some("short")).unwrap();
+    b.edit_open_in(Some("short"), Some(Store::Local)).unwrap();
     refused(a.edit_open(Some("short")));
     // Renamed and stored by the desk that has it: held still.
     a.edit_rename("cut", "sunday").unwrap();
@@ -310,7 +391,7 @@ fn mix_versions_ripple_with_the_list() {
     // In recording time: made with no list open.
     c.moves_set("Service", &[set(two, 0, -9.0)], None, Some("plain"))
         .unwrap();
-    c.edit_open(Some("cut")).unwrap();
+    c.edit_open_in(Some("cut"), Some(Store::Local)).unwrap();
     c.moves_set(
         "Service",
         &[set(half, 0, -3.0), set(two, 0, -6.0), set(two, 1, -12.0)],
@@ -463,7 +544,7 @@ fn a_deleted_lists_versions_name_no_list() {
         release: Vec::new(),
     }];
     c.moves_set("Service", &set, None, Some("plain")).unwrap();
-    c.edit_open(Some("cut")).unwrap();
+    c.edit_open_in(Some("cut"), Some(Store::Local)).unwrap();
     c.moves_set("Service", &set, None, Some("podcast")).unwrap();
     c.mix_store(Some("Service"), "podcast", Store::Library, false)
         .unwrap();
@@ -474,7 +555,7 @@ fn a_deleted_lists_versions_name_no_list() {
     assert_eq!(edit(local, "notes").as_deref(), Some("cut"));
     // (The one open is refused, as before.)
     assert!(c.edit_delete("cut").unwrap_err().contains("open"));
-    c.edit_open(Some("other")).unwrap();
+    c.edit_open_in(Some("other"), Some(Store::Local)).unwrap();
     assert_eq!(c.edit_delete("cut").unwrap(), 2);
     assert_eq!(edit(dir, "podcast"), None);
     assert_eq!(edit(local, "notes"), None);

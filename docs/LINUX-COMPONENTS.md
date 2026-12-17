@@ -8,14 +8,16 @@ counterpart, with the reasons behind most of the steps, is
 Spec: spec/extensions/idn-node.md §N.2, §N.2.1, §N.12, §N.47.4 (actions and polkit);
 idn-site-manager.md §SM.2.
 
-## 1. What a release gives you
+## 1. Source, and the folder the programs expect
 
-`idn-linux-x64-VER-TAG.zip` (debug symbols apart: `idn-linux-x64-VER-TAG-symbols.zip`),
-listed in the release's `SHA256SUMS`. Built on Debian 12 (glibc 2.36), so the programs run
-on Debian 12, Ubuntu 24.04 and 26.04 and later. Unpacked:
+IDN is libraries. A release carries no built programs (its assets are the napi tarball,
+the Android libraries and `SHA256SUMS`). Pin a tag, build what you carry from that tagged
+source (section 9 has the commands: Debian 12, so the programs run on Debian 12, Ubuntu
+24.04 and 26.04 and later), and lay the folder out as below. The layout and the file names
+are what the programs expect, whoever built them:
 
 ```
-idn-linux-x64-VER-TAG/
+<your folder>/
   bin/        idn  idn-node  idn-session  idn-codec  idn-switcher  idn-display
               idn-plugin-host  idn-aoip  idn-site-manager
               idn-release (signs your releases, section 6: a build-machine tool)
@@ -27,18 +29,21 @@ idn-linux-x64-VER-TAG/
   plugins/    clap/IDN.clap
               vst3/IDN.vst3/Contents/x86_64-linux/IDN.so
               cwASIO/libidn_asio.so
-  share/      idn-site-manager.service, idn-site-manager.env (samples),
-              idn-session.desktop (the helper's autostart entry),
-              50-idn-node.rules (the polkit rule, for reading; the Node writes its own)
-  docs/       this guide, WINDOWS-COMPONENTS.md, the programs' read-mes
-  DEPENDS.txt the Debian package names the programs need (dpkg-shlibdeps)
-  LICENSE-MIT  LICENSE-APACHE  NOTICE  BUILD.txt
+  share/      idn-site-manager.service, idn-site-manager.env (samples, installer/linux),
+              idn-session.desktop (the helper's autostart entry, installer/linux),
+              50-idn-node.rules (the polkit rule, installer/linux, for reading; the Node
+              writes its own)
+  LICENSE-MIT  LICENSE-APACHE  NOTICE   (from the source)
 ```
+
+Helper programs are found by name, beside the Node: `idn-session`, `idn-codec`,
+`idn-switcher`, `idn-display`, `idn-plugin-host`, `idn-aoip`, `rclone`, `ffmpeg` and
+`ffprobe`. Keep these names and the folder layout.
 
 Install `bin/` and `lib/` side by side (e.g. `/usr/lib/<product>/idn/bin` and
 `/usr/lib/<product>/idn/lib`): the programs look for FFmpeg in `$ORIGIN/../lib` first.
-Links from `/usr/bin` are fine. Your package's `Depends:` should carry `DEPENDS.txt`'s
-list and `systemd`. Among them: `libodbc2` (unixODBC) for `idn-node`, whose SQL module
+Links from `/usr/bin` are fine. Your package's `Depends:` should carry the list in
+section 9 and `systemd`. Among them: `libodbc2` (unixODBC) for `idn-node`, whose SQL module
 connects through ODBC (the database's own ODBC driver is the site's to install), and
 `libpcsclite1` for `idn-release` alone (a package without `idn-release` may leave it
 out; signing with a YubiKey also needs the `pcscd` service on that machine). The names are Debian 12's: in a
@@ -53,7 +58,7 @@ first, then the `PATH`): without them, files are listed without their details,
 thumbnails or preview copies, and are looked at again once the programs are there.
 `idn-node` itself needs no FFmpeg.
 
-No OBS plugin is in the release: an application that offers one builds it on
+IDN builds no OBS plugin for you: an application that offers one builds it on
 `media/idn-plugin-kit` (the framework, MIT OR Apache-2.0, media/idn-plugin-kit/README.md),
 with `media/idn-obs` as the example, against each system's own OBS and FFmpeg (`cargo
 build --release -p idn-obs`, media/idn-obs/README.md), and ships it under its own name
@@ -130,7 +135,7 @@ idn-node module on sql
 ```
 
 Each answers with an exit code and one line. The SQL module's ODBC needs unixODBC
-(`libodbc2`, in `DEPENDS.txt`; the release's `idn-node` is built with the `odbc`
+(`libodbc2`, in section 9's list; build `idn-node` with the `odbc`
 feature) and the database's ODBC driver registered in `/etc/odbcinst.ini`.
 
 ## 6. Updates
@@ -200,3 +205,164 @@ site: back it up first (`idn-site-manager backup FILE`, the service stopped).
 Or run it by the Node (`idn-node set sitemanager-on=true`; its folder then is
 `/var/lib/idn-node/site-manager`), or in a container (installer/docker/site-manager); not
 two on one machine.
+
+## 9. Building the programs you carry
+
+Build from the tagged source in a Debian 12 container, so the programs need no newer C
+library than glibc 2.36 and run on Debian 12, Ubuntu 24.04 and 26.04 and later. The
+commands are `installer/linux/build/build.sh` and `in-container.sh`, which
+`scripts/package.sh` runs; the program list and which programs use which features are in
+`scripts/programs.sh`.
+
+**The builder** (`installer/linux/build/Dockerfile`): `debian:12` with
+`build-essential pkg-config clang libclang-dev cmake curl ca-certificates xz-utils git
+libasound2-dev libxkbcommon-dev libwayland-dev libudev-dev glslc patchelf dpkg-dev
+unixodbc-dev libpcsclite-dev` (`unixodbc-dev` for the Node's SQL module, `libpcsclite-dev`
+for `idn-release`), and Rust 1.99.1 (rustup, minimal profile). The source is mounted
+read-only at `/src`, cargo's home and the target folder as volumes.
+
+**FFmpeg 8.1**, the LGPL shared build for Linux that BtbN made, pinned and checked:
+
+```
+https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n8.1.3-9-g29e619e767-linux64-lgpl-shared-8.1.tar.xz
+SHA-256 d4d7b6936f492c0b866b1cb4a29a1bbae09d6a064b4ec4eb90c95bed7969535a
+```
+
+Unpacked, it is mounted at `/ffmpeg` and `FFMPEG_DIR=/ffmpeg` points the build at it. The
+Vulkan headers (`vulkan/`, `vk_video/`, from `libvulkan-dev` or the Vulkan SDK) are in a
+folder of their own, mounted at `/vulkan-include` (`Vulkan_INCLUDE_DIR`).
+
+**Environment** in the container: `IDN_BUILD` (your build's tag, shown in the programs'
+version line), `IDN_BUILD_DATE`, `CARGO_TARGET_DIR=/target` and
+
+```sh
+RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib:\$ORIGIN/lib -C link-arg=-Wl,--disable-new-dtags"
+```
+
+That is `DT_RPATH`, not `RUNPATH`: FFmpeg's own libraries look for each other through it
+too. (`$ORIGIN/lib` is for a folder with the programs and `lib/` side by side.)
+
+**Programs.** Each row is one program's crate and features (the same crates the full
+build below makes):
+
+| Program | Command | FFmpeg |
+|---|---|---|
+| `idn-node` | `cargo build --locked --release -p idn-node --features odbc --bin idn-node` | none |
+| `idn-session` | `cargo build --locked --release -p idn-node --features capture --bin idn-session` | 8.1, from `lib/` |
+| `idn-site-manager` | `cargo build --locked --release -p idn-site-manager --features postgres` | none |
+| `idn` | `cargo build --locked --release -p idn-cli` | none |
+| `idn-plugin-host` | `cargo build --locked --release -p idn-plugin-host` | none |
+| `idn-aoip` | `cargo build --locked --release -p idn-aoip` | none |
+| `idn-release` | `cargo build --locked --release -p idn-release` | none |
+| `libidn_asio.so` | `cargo build --locked --release -p idn-asio` | none |
+| `libidn_audio_plugins.so` (installed as `IDN.clap`, and as `IDN.so` inside `IDN.vst3`) | `cargo build --locked --release -p idn-audio-plugins` | none |
+| `idn-codec` | `cargo build --locked --release -p idn-ffmpeg --features gpu,sound --bin idn-codec` | 8.1 |
+| `idn-switcher`, `idn-display` | `cargo build --locked --release -p idn-switcher -p idn-display --features idn-ffmpeg/gpu,idn-ffmpeg/sound` | 8.1 (the switcher) |
+
+The Node and the helper are built in runs of their own so the Node links no FFmpeg and the
+helper no `libodbc`; the programs that draw on the GPU are built in a run of their own
+because cargo gives every program in one run the features turned on for the others. The
+runs `in-container.sh` makes:
+
+```sh
+cargo build --locked --release --workspace --exclude idn-switcher --exclude idn-display \
+  --exclude idn-ffmpeg --exclude idn-plugin-kit --exclude idn-obs --exclude idn-obs-loader \
+  --features idn-site-manager/postgres
+cargo build --locked --release -p idn-switcher -p idn-display -p idn-ffmpeg \
+  --features idn-ffmpeg/gpu,idn-ffmpeg/sound
+cargo build --locked --release -p idn-node --features odbc --bin idn-node
+cargo build --locked --release -p idn-node --features capture --bin idn-session
+```
+
+(The OBS crates are left out: see section 1.) The programs are in `target/release/`; the
+plug-in and driver libraries are `libidn_audio_plugins.so` and `libidn_asio.so` there.
+
+**rclone** (cloud backup) is rclone's own release, not built: version `v1.76.1`,
+`rclone-v1.76.1-linux-amd64.zip`, its zip checked against rclone's signed `SHA256SUMS` and
+the `rclone` inside against the SHA-256 pinned in `core/idn-cloud/src/lib.rs`
+(`RCLONE_VERSION` and `PINNED`, one hash per platform). The programs run no other rclone.
+`linux-x86_64`:
+
+```
+61cf690cecc327eb3d9cfa0fcb2555f1a068c580ab59ae2bbd87f15ddd9c2192
+```
+
+(`linux-aarch64` is `80f1eda994a7488173c699743d6cfdb03b163ebd7ca39bb782cf0bd2bec889c0`.)
+Put `rclone` in `bin/`.
+
+**FFmpeg beside the programs.** In `lib/`: `libavcodec`, `libavformat`, `libavutil`,
+`libswscale`, `libswresample`, `libavdevice` and `libavfilter` from the unpacked FFmpeg's
+`lib/`, each under its soname (the file `objdump -p FILE | grep SONAME` names), and its
+`LICENSE.txt` as `lib/FFmpeg-LICENSE.txt`. In `bin/`: its `ffmpeg` and `ffprobe`.
+
+**The system packages the programs need.** `dpkg-shlibdeps` over the programs and the two
+libraries, with FFmpeg's libraries declared by hand (not scanned: they need only glibc
+2.28, but call a few of glibc's private resolver functions, for which `dpkg-shlibdeps`
+would pin glibc to the build's exact version):
+
+```sh
+mkdir -p /target/work/debian && cd /target/work
+printf 'Source: idn\n\nPackage: idn\nArchitecture: amd64\n' > debian/control
+printf '%s\n' 'libavcodec 62 idn' 'libavformat 62 idn' 'libavutil 60 idn' \
+  'libswscale 9 idn' 'libswresample 6 idn' > debian/shlibs.local
+R=/target/release
+dpkg-shlibdeps -O -xidn -l/ffmpeg/lib \
+  $R/idn $R/idn-node $R/idn-session $R/idn-codec $R/idn-switcher $R/idn-plugin-host \
+  $R/idn-display $R/idn-aoip $R/idn-site-manager $R/idn-release \
+  $R/libidn_audio_plugins.so $R/libidn_asio.so \
+  | sed 's/^shlibs:Depends=//'
+```
+
+Its output is the `Depends:` list (Debian's names, with versions). The list for a build:
+
+```
+libasound2 (>= 1.1.0), libc6 (>= 2.36), libgcc-s1 (>= 4.2), libodbc2 (>= 2.3.1), libpcsclite1 (>= 1.3.0)
+```
+
+**Debug symbols.** To keep them apart, for each program and library: `objcopy
+--only-keep-debug FILE FILE.debug`, `strip --strip-debug --strip-unneeded FILE`, then
+`objcopy --add-gnu-debuglink=FILE.debug FILE` (run in the `.debug` file's folder).
+gdb and crash readers find the symbols by that name.
+## 1. Source, and the folder the programs expect
+
+IDN is libraries. A release carries no built programs (its assets are the napi tarball,
+the Android libraries and `SHA256SUMS`). Pin a tag, build what you carry from that tagged
+source (section 9 has the commands: Debian 12, so the programs run on Debian 12, Ubuntu
+24.04 and 26.04 and later), and lay the folder out as below. The layout and the file names
+are what the programs expect, whoever built them:
+
+```
+<your folder>/
+  bin/        idn  idn-node  idn-session  idn-codec  idn-switcher  idn-display
+              idn-plugin-host  idn-aoip  idn-site-manager
+              idn-release (signs your releases, section 6: a build-machine tool)
+              rclone (v1.76.1 as released, MIT: cloud backup; the programs run only
+              this exact file, checked by its SHA-256)
+              ffmpeg  ffprobe (FFmpeg 8.1's programs: `idn`'s library probes files and
+              makes thumbnails and preview copies with them)
+  lib/        FFmpeg 8.1's libraries (BtbN's LGPL build), under their sonames
+  plugins/    clap/IDN.clap
+              vst3/IDN.vst3/Contents/x86_64-linux/IDN.so
+              cwASIO/libidn_asio.so
+  share/      idn-site-manager.service, idn-site-manager.env (samples, installer/linux),
+              idn-session.desktop (the helper's autostart entry, installer/linux),
+              50-idn-node.rules (the polkit rule, installer/linux, for reading; the Node
+              writes its own)
+  LICENSE-MIT  LICENSE-APACHE  NOTICE   (from the source)
+```
+
+Helper programs are found by name, beside the Node: `idn-session`, `idn-codec`,
+`idn-switcher`, `idn-display`, `idn-plugin-host`, `idn-aoip`, `rclone`, `ffmpeg` and
+`ffprobe`. Keep these names and the folder layout.
+
+Install `bin/` and `lib/` side by side (e.g. `/usr/lib/<product>/idn/bin` and
+`/usr/lib/<product>/idn/lib`): the programs look for FFmpeg in `$ORIGIN/../lib` first.
+Links from `/usr/bin` are fine. Your package's `Depends:` should carry the list in
+section 9 and `systemd`. Among them: `libodbc2` (unixODBC) for `idn-node`, whose SQL module
+connects through ODBC (the database's own ODBC driver is the site's to install), and
+`libpcsclite1` for `idn-release` alone (a package without `idn-release` may leave it
+out; signing with a YubiKey also needs the `pcscd` service on that machine). The names are Debian 12's: in a
+`.deb`'s `Depends:` they hold on Ubuntu 24.04 and later too (`libasound2` is provided by
+`libasound2t64` there), but a script that runs `apt-get install` by name needs the
+`t64` name on those releases.
+

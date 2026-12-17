@@ -167,6 +167,11 @@ pub struct Settings {
     /// screen), `off`, or a device (`/dev/cec0`, Linux).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cec: String,
+    /// The most an Android display's decoder is asked to take ([`DecodeLimit`]): `auto`
+    /// (stepped down when the device can't keep up), `none`, or a fixed limit such as
+    /// `2160p30` or `1080p60`; empty: the app's own choice. Desktop displays ignore it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decode_limit: String,
 }
 
 /// What a screen with no feed shows.
@@ -204,6 +209,11 @@ impl Settings {
         if !cec_setting_ok(&self.cec) {
             return Err("cec: empty (this screen's own), off, or a device (/dev/cec0)".into());
         }
+        if !self.decode_limit.is_empty() && DecodeLimit::parse(&self.decode_limit).is_none() {
+            return Err(
+                "decode_limit: empty (the app's), auto, none, or a limit (2160p30, 1080p60)".into(),
+            );
+        }
         self.fallback.check()
     }
 }
@@ -213,6 +223,76 @@ pub fn cec_setting_ok(s: &str) -> bool {
     match s.strip_prefix("/dev/cec") {
         Some(n) => !n.is_empty() && n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit()),
         None => s.is_empty() || s == "off",
+    }
+}
+
+/// How much a display's decoder is asked to take (an Android display's `decode_limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeLimit {
+    /// No more than the screen's size; a lower limit, step by step, when the device
+    /// can't keep up.
+    Auto,
+    /// No more than the screen's size, whatever the device does.
+    Unlimited,
+    /// No more than the screen's size and this limit.
+    At(PictureLimit),
+}
+
+impl DecodeLimit {
+    /// `auto`, `none`, or a limit (`2160p30`); anything else: `None`.
+    pub fn parse(s: &str) -> Option<DecodeLimit> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(DecodeLimit::Auto),
+            "none" => Some(DecodeLimit::Unlimited),
+            l => PictureLimit::parse(l).map(DecodeLimit::At),
+        }
+    }
+}
+
+impl std::fmt::Display for DecodeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeLimit::Auto => f.write_str("auto"),
+            DecodeLimit::Unlimited => f.write_str("none"),
+            DecodeLimit::At(l) => write!(f, "{l}"),
+        }
+    }
+}
+
+/// A picture height and a picture rate not to go above (`2160p30`: 2160 lines, 30
+/// pictures a second).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PictureLimit {
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl PictureLimit {
+    /// The heights and rates taken.
+    pub const HEIGHTS: std::ops::RangeInclusive<u32> = 144..=8640;
+    pub const RATES: std::ops::RangeInclusive<u32> = 1..=240;
+
+    pub const fn new(height: u32, fps: u32) -> PictureLimit {
+        PictureLimit { height, fps }
+    }
+
+    /// `<height>p<rate>` (`2160p30`, `1080p60`), within [`Self::HEIGHTS`] and
+    /// [`Self::RATES`].
+    pub fn parse(s: &str) -> Option<PictureLimit> {
+        let (h, r) = s
+            .trim()
+            .to_ascii_lowercase()
+            .split_once('p')
+            .map(|(h, r)| (h.parse::<u32>().ok(), r.parse::<u32>().ok()))?;
+        let (height, fps) = (h?, r?);
+        (Self::HEIGHTS.contains(&height) && Self::RATES.contains(&fps))
+            .then_some(PictureLimit { height, fps })
+    }
+}
+
+impl std::fmt::Display for PictureLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}p{}", self.height, self.fps)
     }
 }
 
@@ -332,6 +412,22 @@ pub struct Stats {
     /// How a wall's pictures meet their moments (§D.8.7), while the feed is synced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<PictureStats>,
+    /// The limit an Android display's decoder is asked to take now, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_limit: Option<DecodeLimitStats>,
+}
+
+/// The limit a display's decoder is asked to take, and why (an Android display's
+/// `decode_limit`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DecodeLimitStats {
+    /// The limit (`2160p30`), or `none` (no more than the screen's size).
+    pub limit: String,
+    /// `auto` (as the device keeps up), `set` (the app's), `site` (the screen's setting)
+    /// or `none` (no limit asked for).
+    pub why: String,
+    /// When it was taken, seconds since 1970.
+    pub since: u64,
 }
 
 /// How a synced feed's pictures are put on the screen (§D.8.7), since the feed was set.
@@ -475,6 +571,28 @@ mod tests {
         for c in ["", "off", "/dev/cec0", "/dev/cec12"] {
             assert!(!bad(serde_json::json!({ "cec": c })), "{c}");
         }
+        // An Android display's decode limit: empty, auto, none, or a limit.
+        for d in ["4k", "2160", "p30", "2160p", "2160p0", "100p30", "2160p30x"] {
+            assert!(bad(serde_json::json!({ "decode_limit": d })), "{d}");
+        }
+        for d in ["", "auto", "none", "2160p30", "1080p60", "720P50"] {
+            assert!(!bad(serde_json::json!({ "decode_limit": d })), "{d}");
+        }
+    }
+
+    #[test]
+    fn decode_limits_read_and_say_themselves() {
+        assert_eq!(DecodeLimit::parse("auto"), Some(DecodeLimit::Auto));
+        assert_eq!(DecodeLimit::parse(" None "), Some(DecodeLimit::Unlimited));
+        let l = DecodeLimit::parse("2160p30").unwrap();
+        assert_eq!(l, DecodeLimit::At(PictureLimit::new(2160, 30)));
+        for s in ["auto", "none", "2160p30", "1080p60"] {
+            assert_eq!(DecodeLimit::parse(s).unwrap().to_string(), s);
+        }
+        assert_eq!(DecodeLimit::parse("2160p30p"), None);
+        assert_eq!(DecodeLimit::parse(""), None);
+        let quiet = serde_json::to_value(Stats::default()).unwrap();
+        assert!(quiet.get("decode_limit").is_none());
     }
 
     #[test]

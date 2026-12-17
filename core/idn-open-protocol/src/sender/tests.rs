@@ -711,6 +711,7 @@ fn an_hx_cut_asks_the_shared_encoder_for_a_keyframe() {
             codec: crate::codec::Codec::H264,
             size: None,
             low: false,
+            every: None,
             only: false,
         },
         input: Arc::default(),
@@ -930,4 +931,21 @@ fn a_multicast_receiver_is_credited_with_what_the_stream_sent() {
             ..Default::default()
         }
     );
+}
+
+/// An encoder at one picture in N runs at the source's rate divided by N, in lowest terms
+/// (§E.16.2, §E.18.3); without one, the source's rate as it is.
+#[test]
+fn an_encoder_at_one_picture_in_n_runs_at_the_lower_rate() {
+    use super::hub::rate_every;
+    assert_eq!(rate_every((60, 1), None), (60, 1));
+    assert_eq!(rate_every((60, 1), Some(1)), (60, 1));
+    assert_eq!(rate_every((60, 1), Some(2)), (30, 1));
+    assert_eq!(rate_every((30, 1), Some(2)), (15, 1));
+    assert_eq!(rate_every((25, 1), Some(2)), (25, 2));
+    assert_eq!(rate_every((60000, 1001), Some(2)), (30000, 1001));
+    assert_eq!(rate_every((30000, 1001), Some(2)), (15000, 1001));
+    assert_eq!(rate_every((30, 1), Some(60)), (1, 2));
+    // A rate without a denominator is taken as whole pictures a second.
+    assert_eq!(rate_every((50, 0), Some(2)), (25, 1));
 }

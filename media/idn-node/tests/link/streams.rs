@@ -240,14 +240,24 @@ fn the_application_and_another_machine_open_a_machines_service() {
     let d = dir("streams-machine");
     let echo = echo_server();
     let hub = Hub::start(&d.join("hub"), |c| {
-        c.services = vec![Service {
-            name: "stage.who".into(),
-            target: Target::Machine {
-                machine: "STAGE-PC".into(),
-                service: "remote.who".into(),
+        c.services = vec![
+            Service {
+                name: "stage.who".into(),
+                target: Target::Machine {
+                    machine: "STAGE-PC".into(),
+                    service: "remote.who".into(),
+                },
+                tags: Vec::new(),
             },
-            tags: Vec::new(),
-        }];
+            Service {
+                name: "stage.preview".into(),
+                target: Target::Machine {
+                    machine: "STAGE-PC".into(),
+                    service: "remote.preview".into(),
+                },
+                tags: Vec::new(),
+            },
+        ];
     });
     let stage = hub.join(&d, "STAGE-PC", "stage");
     let desk = hub.join(&d, "DESK-PC", "desk");
@@ -314,8 +324,9 @@ fn the_application_and_another_machine_open_a_machines_service() {
             }
         }
         assert_eq!(got, b"over the API");
-        // In the class asked for, changed mid-stream by a text message (another text
-        // message ignored); the bytes keep their order.
+        // In the class asked for, changed mid-stream by a text message, answered with the
+        // class and the bytes before it; another text message answered with why, and
+        // otherwise ignored; the bytes keep their order.
         let mut req = format!(
             "ws://127.0.0.1:{}/api/machines/{fp}/streams/remote.preview?class=realtime",
             hub.http
@@ -325,25 +336,13 @@ fn the_application_and_another_machine_open_a_machines_service() {
         req.headers_mut()
             .insert("authorization", "Bearer test-key".parse().unwrap());
         let (mut ws2, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws2.send(Message::binary(b"fast ".to_vec())).await.unwrap();
-        ws2.send(Message::text(r#"{"class": "bulk"}"#.to_string()))
-            .await
-            .unwrap();
-        ws2.send(Message::text("not a class".to_string()))
-            .await
-            .unwrap();
-        ws2.send(Message::binary(b"then slow".to_vec()))
-            .await
-            .unwrap();
-        let mut got = Vec::new();
-        while got.len() < 14 {
-            match tokio::time::timeout(Duration::from_secs(10), ws2.next()).await {
-                Ok(Some(Ok(Message::Binary(b)))) => got.extend_from_slice(&b),
-                Ok(Some(Ok(_))) => {}
-                other => panic!("{other:?}"),
-            }
-        }
-        assert_eq!(got, b"fast then slow");
+        let answers = class_change_answered(&mut ws2).await;
+        assert_eq!(answers[0]["class"], "bulk", "{answers:?}");
+        assert_eq!(answers[0]["at"], 5, "{answers:?}");
+        assert_eq!(
+            answers[1]["error"], "class: realtime, normal or bulk",
+            "{answers:?}"
+        );
         // A class that isn't one: refused before any upgrade.
         let mut req = format!(
             "ws://127.0.0.1:{}/api/machines/{fp}/streams/remote.preview?class=fast",
@@ -377,6 +376,37 @@ fn the_application_and_another_machine_open_a_machines_service() {
     assert_eq!(said, "DESK-PC\n");
     drop(st);
 
+    // A program on the desk machine, through its Node's local API (loopback, its token):
+    // the same answers to a class change, the bytes in order.
+    let token = idn_node::link::local_api::token(&d.join("DESK-PC")).unwrap();
+    let port = free_tcp();
+    let router = idn_node::link::local_api::router(desk.clone(), token.clone());
+    runtime().spawn(async move {
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        idn_node::link::local_api::serve(l, router, std::future::pending())
+            .await
+            .unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    runtime().block_on(async {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://127.0.0.1:{port}/streams/stage.preview?class=realtime")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let answers = class_change_answered(&mut ws).await;
+        assert_eq!(answers[0]["class"], "bulk", "{answers:?}");
+        assert_eq!(answers[0]["at"], 5, "{answers:?}");
+        assert_eq!(
+            answers[1]["error"], "class: realtime, normal or bulk",
+            "{answers:?}"
+        );
+    });
+
     // A second machine with the relay target's name: refused, not guessed between.
     let twin = hub.join(&d.join("twin"), "STAGE-PC", "stage");
     let e = runtime()
@@ -392,6 +422,47 @@ fn the_application_and_another_machine_open_a_machines_service() {
     desk.stop();
     stage.stop();
     hub.rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// On a WebSocket bridged to an echo behind a stream: `fast `, a class change, a text
+/// message that isn't one, then `then slow`. The bytes come back in order; the two
+/// answers, in order.
+async fn class_change_answered<S>(ws: &mut S) -> Vec<serde_json::Value>
+where
+    S: futures::Stream<
+            Item = Result<
+                tokio_tungstenite::tungstenite::Message,
+                tokio_tungstenite::tungstenite::Error,
+            >,
+        > + futures::Sink<
+            tokio_tungstenite::tungstenite::Message,
+            Error = tokio_tungstenite::tungstenite::Error,
+        > + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message;
+    ws.send(Message::binary(b"fast ".to_vec())).await.unwrap();
+    ws.send(Message::text(r#"{"class": "bulk"}"#.to_string()))
+        .await
+        .unwrap();
+    ws.send(Message::text("not a class".to_string()))
+        .await
+        .unwrap();
+    ws.send(Message::binary(b"then slow".to_vec()))
+        .await
+        .unwrap();
+    let (mut got, mut answers) = (Vec::new(), Vec::new());
+    while got.len() < 14 || answers.len() < 2 {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+            Ok(Some(Ok(Message::Binary(b)))) => got.extend_from_slice(&b),
+            Ok(Some(Ok(Message::Text(t)))) => {
+                answers.push(serde_json::from_str::<serde_json::Value>(t.as_str()).unwrap())
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(got, b"fast then slow");
+    answers
 }
 
 /// One HTTP request on loopback (`Connection: close`): its status and body.

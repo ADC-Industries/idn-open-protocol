@@ -748,10 +748,12 @@ other audio editors show. Hosted: `Console::record_marker`, `marker_add`, `marke
 channels in place of their inputs. A track is a folder of WAV stems plus `track.json`
 (`name`, `tempo_bpm`, `time_signature`, `count_in` `"own" | "desk"`, `stems [{file, role,
 name, channels}]`, `sections [{name, at, kind, color}]`) in the tracks folder (`--tracks
-DIR`, default `tracks` in the state folder); `GET /api/v1/tracks` lists them. Another rate
-is converted on load. `player_patch {"role", "channel": n | null}` puts a stem role on a
-channel (kept with the desk); `player_load {"tracks": ["Song A", "Song B"]}` loads a set
-list (`[]` unloads), then `player_play {"track", "section"}`, `player_pause`, `player_stop
+DIR`, default `tracks` in the state folder); `GET /api/v1/tracks` lists them. Each stem in
+that answer and in the state's `player.tracks` carries `{name, role, channels, file}`:
+`file` is the stem's WAV, by name in the track's folder. Another rate is converted on
+load. `player_patch {"role", "channel": n | null}` puts a stem role on a channel
+(kept with the desk); `player_load {"tracks": ["Song A", "Song B"]}` loads a set list (`[]`
+unloads), then `player_play {"track", "section"}`, `player_pause`, `player_stop
 {"fade_s"}`, `player_next` (no gap), `player_jump {"section", "now"}` (at the bar line, or
 at once), `player_loop {"section", "on"}` (sample-exact) and `player_count_in {"bars"}`
 (the desk's click on the click role's channel). The player and a soundcheck are one at a
@@ -907,11 +909,14 @@ for what belongs to no one track); a lane holds **regions** (`{"id", "lane", "in
 "at", "gain_db"?, "mute"?, "name"?, "colour"?, "fade_in"?, "fade_out"?, "speed"?,
 "markers"?}`: `in`/`out` in the lane's recording, `out: null` growing with a recording
 still being made, `at` on the timeline). A new list holds one region a lane, the whole of
-it. Lists are kept as mix versions are: a new one on this machine only unless
-`edit_open` asks for `"store": "library"` (the machine's
+it. Lists are kept as mix versions are: a new one is made only where `edit_open` gives
+`store`, `"local"` on this machine only (the machine's
 versions folder, `versions/RECORDING/edit.NAME.json`, its history beside it as
-`edit.NAME.undo.jsonl`), one kept with the recording (its folder) opened there; a name in
-both places is the local one. Nothing goes to the library by itself: `edit_store` moves a
+`edit.NAME.undo.jsonl`) or `"library"` with the recording (its folder); one that exists is
+opened where it is kept; a name in both places is the local one. Opening never makes a
+list: a name the recording hasn't, with no `store`, is refused, so a list another machine
+made a moment ago, not here yet, is never shadowed by an empty one of its name. Nothing
+goes to the library by itself: `edit_store` moves a
 list. **One desk edits a list:** the desk that has a list open holds it (an advisory lock
 on `edit.NAME.lock` beside it, let go when the list is closed, another is opened, another
 recording is loaded or the desk stops; a desk killed holds nothing): another desk of the
@@ -934,15 +939,22 @@ an offline desk's on its loaded recording (a live desk refuses them; with no rec
 loaded they are refused):
 
 - `edit_open {name, store?}` (`Console::edit_open`, `edit_open_in`, `OfflineConfig::edit`,
-  `idn mixer --offline DIR --edit NAME`): opens a list, made if the recording has none of
-  that name, where `store` says: `"local"` (on this machine only; the default) or
-  `"library"` (with the recording, in its folder, as `edit_store` puts it there). For a
-  list that exists, `store` is where it is kept: another is refused ("the edit list NAME
-  is stored … (edit_store moves it)"). `{}` or `{"name": null}`: none, the recording as
-  recorded. Event `edit_opened {name}`. Loading
+  `idn mixer --offline DIR --edit NAME`): opens a list where it is kept. When the
+  recording has none of that name it is made where `store` says: `"local"` (on this
+  machine only) or `"library"` (with the recording, in its folder, as `edit_store` puts
+  it there); with no `store` it is refused and nothing is made ("name: the recording has
+  no edit list NAME (give store to make one)"; `Console::edit_open` never makes one,
+  `edit_open_in` with a store does). For a list that exists, `store` is where it is
+  kept: another is refused ("the edit list NAME is stored … (edit_store moves it)").
+  A name another machine has open (known here by its mark, the list itself here or not)
+  is refused with no `store` and with `"local"` too ("the edit list NAME is open on
+  MACHINE"): no second list of that name is made here. `{}` or `{"name": null}`: none,
+  the recording as recorded. The answer is `{"made": true}` when the list was made, else
+  `{}`. Event `edit_opened {name, made?}` (`made: true` only for a list made). Loading
   another recording closes it (`edit_opened {name: null}`). A desk started again has no
   list open until `edit_open` (one the IDN Node starts too; `--edit NAME` opens one at
-  the start). A list opened while the
+  the start, and makes none: a desk started on a name the recording hasn't has no list
+  open and says so in its log). A list opened while the
   recording was being made has its open-ended regions closed at what was recorded when
   the recording finishes (saved, no step of the history, its `rev` the same).
 - `edit {ops: [OP, …], description?, rev?, gesture?}` (`Console::edit_ops`): the ops all
@@ -1249,8 +1261,12 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     its SHA-256. A push cut part way (a connection lost or stalled) is sent again after a
     short wait (1 s, doubling up to 8 s), from the bytes the library already holds, up to
     5 times (`Library::set_upload_retries`); a refusal (no room, not allowed, a bad name)
-    is not tried again. The same file uploaded into the same folder again within 15
-    minutes of a cut also goes on from there.
+    is not tried again. Once the tries are used up the error ends "(the bytes sent are
+    kept for 15 minutes: upload again to go on)": calling `upload` again with the same
+    file and folder from the same machine within 15 minutes goes on from the bytes the
+    library already holds, after a cut or a push that stalled (no byte for a minute)
+    alike. Nothing is kept through a restart of the library: an upload then starts from
+    the beginning.
   - Sets, copies, kinds and revisions (idn-extensions.md §E.12.11.3): `Library::sets`,
     `set_make`, `set_change`, `set_items`, `set_delete` (ordered, nested lists of items,
     with rights and an optional owning program); `Library::duplicates` and `merge` (keep
@@ -1296,7 +1312,10 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     up a level, in its place), `set_layout(set, {"move": [ids], "to", "at"?})` or
     `set_layout(set, {"folder", "order": [ids]})` (no `rev`: the last one holds; send the
     `layout_at` you saw and a list's order given since comes back as `"replaced": {"at",
-    "by", "folder"}`, so you can tell the person; a move alone replaces nothing) and
+    "by", "folder"}`, so you can tell the person (`by` is `{"holder"?, "user"?}` at this
+    campus, empty when the caller named neither, `{"campus", "name"}` from another: its
+    id and its name, `null` until it has said it); a move alone
+    replaces nothing) and
     `set_entries(set, kinds, folder)`; requests
     `idn.library.set_entry_make`, `set_entry_change`, `set_entry_delete`,
     `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout` and
@@ -1318,15 +1337,23 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     (`Set::placed_at`, `ordered_at`, `folder_changed_at`); `layout_at` is the newest of
     them. Two entries kept twice (`conflict_of`) are settled by
     `idn.library.set_entry_choose {"set", "id",
-    "take": "theirs" | "mine"}` (`Library::set_entry_choose`; `id` either of the two, the
+    "take": "first" | "second"}` (`Library::set_entry_choose`; `id` either of the two, the
     first when only one is beside it): the content taken stays under the first's id, the
     second goes, the other content is kept as a version (`replaced`, `"what": "entry"`;
-    `replaced_restore` gives it back). Feed: every `set_changed` carries `"set"`, `"rev"`
-    and `"seq"`; `{"what": "entries", "added": [{"id", "rev"}], "removed": [ids],
-    "changed": [{"id", "rev"}], "conflicts"?: [{"id", "conflict_of"}], "chosen"?}` and
+    `replaced_restore` gives it back). `"theirs"` is taken as `"first"` and `"mine"` as
+    `"second"`. The pair is the same at every campus: the first holds the change of the
+    campus with the lower id, and the second answers `"conflict_by": {"campus", "name"}`,
+    the campus whose change it holds (`name` `null` until that campus has said it; left
+    out for a pair made before this was kept). Feed: every `set_changed` carries `"set"`,
+    `"rev"` and `"seq"`; `{"what": "entries", "added": [{"id", "rev"}], "removed": [ids],
+    "changed": [{"id", "rev"}], "conflicts"?: [{"id", "conflict_of", "conflict_by"?}],
+    "chosen"?}` and
     `{"what": "layout", "moved"?, "ordered"?, "folders"?: {"added", "changed",
     "removed"}, "replaced"?}`; more than 1 000 ids come as several events, all but the
-    last with `"more": true`. `idn.library.set_changes {"since", "set"?}` answers the
+    last with `"more": true`. A set another campus changed (sync) tells the same
+    `entries` and `layout` events for what changed of it here (each when something of
+    it changed, with the set's new `rev`), then `{"what": "synced"}`; a set new here
+    tells `{"what": "made"}` alone (fetch it whole). `idn.library.set_changes {"since", "set"?}` answers the
     sets' events after `since` (`{"events", "seq"}`), or `{"reset": true, "seq"}` when
     some are no longer kept (the last 20 000, not kept through a restart): read the sets
     again then (`Library::set_changes(since, set)`).
@@ -1368,10 +1395,34 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     sets)` and `fetch_here(ids)` for an on-demand library (which lets go of files no one
     pins, least recently used first, when its disk needs room). Where the site has cloud
     backup set up, a Node's library and the library the Site Manager's host serves sync
-    through the same remote (`<folder>/sync`, in its hours and at its cap) by themselves;
+    through the same remote (`<folder>/sync`, in its hours and at its cap) by themselves:
+    a library takes the remote as its place only once it syncs a set or is asked
+    `sync_place` (within a minute; the backup copying the library gives no place);
     a program hosting a library itself gives a place with
     `LibraryServer::set_sync_place(Some(place))` (`idn_cloud::SyncPlace`);
     the `Place` trait and `FolderPlace` are public in `idn_library::sync`.
+  - Letting go of local copies on request (an on-demand library): `idn.library.sync_let_go
+    {"ids"?, "set"?}` → `{"files", "bytes", "kept"}` (`Library::sync_let_go(ids, set)`;
+    `LibraryServer::sync_let_go(ids, set)`; `{"op": "sync_let_go", "ids"?, "set"?}`)
+    deletes the files of those items on this machine; each stays listed (`"state":
+    "not_local"`) and comes again when pinned or fetched. `set` is a synced set or a set
+    under one; neither given: every item of every synced set. Kept whatever is asked: an
+    item pinned or asked for, one held in use, one the shared place hasn't got (it could
+    not come back), one whose bytes are on their way in, one on a share the library may
+    not write to. Unlike the room the library makes by itself, an item used lately goes
+    too. `files` and `bytes` are what was let go of; `kept` is how many of the items asked
+    about still have their file here. Refused with "the library keeps a full copy" when
+    the library is not on demand, and to a viewer.
+  - When things last happened, in `sync {}` per set: `last_pass`, when this campus last
+    finished a pass of the set without an error (`null` until the first one since the
+    library started); per campus in `campuses`: `last_news`, when something new from
+    that campus was last read here (changes, or what it says of itself), kept through a
+    restart; and `last_seen`, when that campus was last at the shared place. All Unix ms.
+    `last_pass` and `last_news` are this campus's clock; `last_seen` is the other
+    campus's own clock, which it writes to the place (`SET/c/CAMPUS/seen`) at most every
+    15 minutes per synced set, and which is read here at most every 15 minutes (`null`
+    until read). A campus whose `last_news` is old but `last_seen` recent is there and
+    has nothing new; one whose `last_seen` is old has not reached the place.
   - Deletes that stay local (idn-extensions.md §E.12.11.7): `idn.library.sync {"set",
     "mode"?, "deletes": "local"|"travel"}` (`local` for a set newly synced; a set synced
     before keeps `travel` until changed; `sync {}` answers `"deletes"` per set). With
@@ -1411,25 +1462,36 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
   - Between campuses, where a thing is in a set merges by the thing: an entry, folder
     or media item is in the folder it was put in last, at whichever campus; each list's
     order is the one given last (a `set_changed {"what": "layout", "replaced": {"at",
-    "by": {"campus"}, "folder"}}` tells the campus whose order of that list was
+    "by": {"campus", "name"}, "folder"}}` tells the campus whose order of that list was
     dropped); a folder taken away at one campus stays away unless the other changed it
     or put something in it since; a choice for an entry kept twice
-    (`set_entry_choose`) travels, the newer of two holding. New bytes for an item
+    (`set_entry_choose`, or deleting the second of the two) travels, the newer of two
+    holding, also where deletes stay at their campus and when it is made before the
+    pair has reached the other campus: the second of two is no campus's own, so
+    deleting it settles the pair everywhere and `sync_left` does not list it. An item
+    merged into another (`merge`) is merged at the other campuses too: the item merged
+    away goes into their trash and its id answers as the kept item's, also when the kept
+    item was new to the synced set. New bytes for an item
     (`replace`) travel as a change to it, each campus keeping the bytes it had as a
     version.
   - A host serving its own library drives its sync without the site: on
     `LibraryServer`, `sync_status()` (the JSON `idn.library.sync` answers),
     `sync_set(set, mode)` and `sync_options(name, index_in_hours, folder, on_demand)`
-    (the sync then), `sync_in_place()` (`{"sets": [{"set", "name", "campuses"}],
-    "place"}`), `pins(holder, how, ids, sets)` (the count), `fetch_here(ids)` (how many
+    (the sync then), `sync_in_place()` (`{"sets": [{"set", "name", "campuses": [{"id",
+    "name", "here"?}]}], "place"}`: every campus that wrote to the set in the place, by
+    name, `null` until it has said its name, this campus `"here": true`), `pins(holder, how, ids, sets)` (the count), `fetch_here(ids)` (how many
     are on their way), `choose(id, theirs)` (the item) and `item_state(id)`
     (`{"state": "fetching"|"failed"|"needs_choice", "why"?}` or none). The same through
     `LibraryServer::local(json)` with the requests' fields: `{"op": "sync"}`,
     `{"op": "sync", "set", "mode"}`, `{"op": "sync", "name"?, "index_in_hours"?,
     "folder"?, "on_demand"?}`, `{"op": "sync_place"}`, `{"op": "pins", "holder", "how",
     "ids"?, "sets"?}` → `{"count"}`, `{"op": "fetch", "ids"}` → `{"fetching"}`,
-    `{"op": "choose", "id", "take": "theirs"|"mine"}`, for whom `"as": {"role", "user"}`
-    names (an administrator unless it says): a viewer is refused pins, fetches and
+    `{"op": "sync_let_go", "ids"?, "set"?}` → `{"files", "bytes", "kept"}`, `{"op":
+    "choose", "id", "take": "theirs"|"mine"}` (a choice made at one campus settles the
+    item at the others; made at two at once, each otherwise, the choice of the campus
+    with the lower id holds at both, and where it replaces this campus's the feed says
+    `chosen {"theirs": true, "by": {"campus", "name"}}`), for whom `"as": {"role", "user"}` names (an
+    administrator unless it says): a viewer is refused pins, fetches, letting go and
     choices, and only an administrator syncs a set or changes the options.
   - Sync size limit: `Library::set_sync_max_mb(mb)` (administrators;
     `idn.library.settings {"sync_max_mb"}`; MB, 1 MB = 1 MiB; default 1024, `0` no
@@ -1745,7 +1807,9 @@ What a UI needs worked out, served (the page's logic once):
 - `GET settings_schema`: `{groups: [{id, title, hint, fields: [{key, type
   (check|text|lines|select|number|password), label, placeholder, options, other, min,
   max, machine_own}]}], machine_own, copy_default}`; `GET machine_settings?fingerprint` →
-  the machine's values, `{key: text}` (never the PIN). `other: true` (only on a select
+  the machine's values, `{key: text}` (never the PIN; a machine on the link alone is
+  read over the link, a 5 s wait: 404 when it is offline, 502 when it answers with an
+  error; `copy_settings` reads its source the same way). `other: true` (only on a select
   that has it, today `captions.gpu`): values outside `options` are valid (a GPU's number
   or name); a UI shows such a value as an extra choice and keeps it, never clearing it or
   replacing it with the first option.
@@ -1908,7 +1972,9 @@ WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its 
   WebSocket `GET /api/machines/{fp}/streams/{service}?class=realtime|normal|bulk` (port
   8080, the API key or an Operator's token; `class` normal when left out, 400 for another
   word; binary messages carry the bytes; a text message `{"class": "realtime"|"normal"|"bulk"}`
-  changes the class of the application's bytes after it, any other text message is
+  changes the class of the application's bytes after it and is answered with the text
+  message `{"class": NAME, "at": BYTES}` (the bytes sent before it); any other text
+  message is answered `{"error": "class: realtime, normal or bulk"}` and otherwise
   ignored).
 - **Classes** (`idn_link::stream::Class`: `Realtime`, `Normal`, `Bulk`): a stream's place
   on a busy link, realtime before normal before bulk (files are bulk), so a live preview
@@ -2005,7 +2071,9 @@ remote, folder, from_hour, to_hour, limit, keep_days, site, library, recordings}
 `cloud_drive_finish {url}` (the address the browser ends on, pasted back); the status's
 `cloud` (never a sign-in). The site's backups, each machine's media library and its
 recordings are copied each night inside the hours set, through the rclone shipped
-beside the programs. A machine is sent the plan, and the sign-in with it, only when its
+beside the programs. `limit` is shared on each machine between its copy and its
+library's sync through the remote (while both send or fetch, each takes half); a change
+of it holds for transfers under way, without starting either again. A machine is sent the plan, and the sign-in with it, only when its
 answer says it holds something to copy (files in its media library, recordings) or a
 library that syncs a set (the status's `cloud.machines[fp].answer.has`); one holding
 nothing is sent none and drops one it had. Each machine's copies go to `<folder>/<job>/<machine name
@@ -2130,7 +2198,8 @@ if let Some(endpoint) = host::running_node() {
   machine use the local API's WebSocket `GET /streams/{service}?class=realtime|normal|bulk`
   (the API token; `class` normal when left out, 400 for another word; binary messages
   carry the bytes; a text message `{"class": ...}` changes the class of the program's
-  bytes after it, the site's side keeping its own). In `node.toml` (the machine's own files only, not pushed):
+  bytes after it, the site's side keeping its own, and is answered `{"class": NAME,
+  "at": BYTES}`; another text message `{"error": "class: realtime, normal or bulk"}`). In `node.toml` (the machine's own files only, not pushed):
   `[[service]] name, target` (a loopback `host:port` the site may open),
   `[[forward]] listen, service` (a loopback listener; each TCP connection opens the
   service: a program talks plain HTTP to `127.0.0.1:29280` and the link carries it;
@@ -2370,7 +2439,13 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     the desktop). The picture on the screen stays until the new feed's first picture:
     no black between, and the screen's window and process stay.
   - `settings {screen, rotation?, overscan?, fit?, audio?, fallback?, wall?, mode?,
-    idle?, cec?}`: the fields given (each of `audio`, `fallback`, `wall` as a whole):
+    idle?, cec?, decode_limit?}`: the fields given (each of `audio`, `fallback`, `wall` as
+    a whole):
+    - `decode_limit` (Android displays; desktop displays ignore it): the most the
+      device's decoder is asked to take: `auto` (no more than the screen's size, then
+      stepped down while the device can't keep up), `none`, or a limit (`2160p30`,
+      `1080p60`); `""`: the app's own choice. The screen's status says the limit in force
+      (`stats.decode_limit {limit, why, since}`); `docs/ANDROID.md`, "Keeping up".
     - `cec`: the HDMI-CEC adapter the screen's TV is reached by: `auto` or `""`
       (default: the adapter on the screen's connector, or the computer's only one when it
       has one screen), `off`, or a device (`/dev/cec0`) for a USB adapter or a
@@ -2416,15 +2491,15 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     HDMI-CEC. `power`: `on` or `standby`; `input: true` turns it on and switches it to
     this computer. `volume`: `up` or `down`, the remote's volume key pressed `steps`
     times (1–20, default 1; only with `volume`); `mute`: `true`, `false` or `"toggle"`
-    (the remote's mute key; for `true` or `false` the TV is asked first and the key
-    pressed only when it differs, so a TV that doesn't say whether it is muted takes
-    only `"toggle"`). At least one of them; `standby` with `input`, `volume` or `mute`
+    (the remote's mute key; for `true` or `false` the TV, then a sound bar or receiver
+    on it, is asked first and the key pressed only when it differs; where neither says
+    the sound, the remote's Mute Function or Restore Volume Function key sets it). At least one of them; `standby` with `input`, `volume` or `mute`
     is refused (a TV in standby takes no keys). Several are asked in order: power and
     input, then the volume, then the mute; the first the TV didn't take ends it.
     Answered `{screen, asked?, volume?, steps?, mute?}` (`asked`: `on`, `input` or
     `standby`, when a power or input was given) once the TV took the messages; 400 with
     why otherwise (no HDMI-CEC on this computer, none for the screen, no TV on the
-    output, the TV not answering, it doesn't say whether it is muted). There is no
+    output, the TV not answering). There is no
     volume set to a number (HDMI-CEC 1.4 has no such message): step it and read the
     state's `volume`. The keys go to the TV; one that plays through a sound bar or
     receiver passes them on. Linux only, with a CEC adapter (a graphics card's own or a

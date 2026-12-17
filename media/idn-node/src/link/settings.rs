@@ -63,8 +63,7 @@ fn view(name: String, local: bool, path: &Path) -> Option<FileView> {
         Ok(mut t) => {
             // The settings document's secrets: never shown (left out, they stay as they
             // are when it is written back).
-            if name == "node" && NODE_SECRET_KEYS.iter().any(|k| t.contains_key(*k)) {
-                t.retain(|k, _| !NODE_SECRET_KEYS.contains(&k));
+            if name == "node" && without_secrets(&mut t) {
                 toml = toml::to_string(&t).unwrap_or_default();
             }
             (serde_json::to_value(t).unwrap_or(Json::Null), None)
@@ -164,10 +163,28 @@ fn read_node_document(state: &Path) -> io::Result<toml::Table> {
     read_table(&state.join(SETTINGS_FILE), SETTINGS_FILE)
 }
 
+/// The settings document's secrets taken out of `doc` (never shown: left out, they stay
+/// as they are when it is written back); whether it had any.
+fn without_secrets(doc: &mut toml::Table) -> bool {
+    let had = NODE_SECRET_KEYS.iter().any(|k| doc.contains_key(*k));
+    doc.retain(|k, _| !NODE_SECRET_KEYS.contains(&k));
+    had
+}
+
 /// The settings document as an answer gives it: without its secrets.
 fn shown(mut doc: toml::Table) -> io::Result<String> {
-    doc.retain(|k, _| !NODE_SECRET_KEYS.contains(&k));
+    without_secrets(&mut doc);
     toml::to_string(&doc).map_err(|e| invalid(e.to_string()))
+}
+
+/// The Node's keys of the settings document as JSON, without its secrets (as `GET
+/// /settings` shows them in the document, `node`); `{}` when it has none. The shape
+/// [`set_node`] takes back. A document that doesn't read is an error that says where.
+pub fn node_settings(state: &Path) -> io::Result<Json> {
+    let mut doc = read_node_document(state)?;
+    doc.retain(|k, _| is_node_key(k));
+    without_secrets(&mut doc);
+    serde_json::to_value(doc).map_err(|e| invalid(e.to_string()))
 }
 
 /// JSON from a form as TOML (shared with the Site Manager's module settings).

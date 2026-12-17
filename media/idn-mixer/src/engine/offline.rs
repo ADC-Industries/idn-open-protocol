@@ -65,7 +65,8 @@ pub struct OfflineConfig {
     /// recording still being made.
     pub mix: Option<String>,
     /// The edit list it opens on the recording (§M.37), where the recording has it (one
-    /// it hasn't is made locally, on this machine only); `None`: none, as recorded.
+    /// it hasn't is not made: it starts with none open, said in the log); `None`: none,
+    /// as recorded.
     pub edit: Option<String>,
 }
 
@@ -225,8 +226,7 @@ impl Console {
         c.soundcheck(Some(&name)).map_err(bad)?;
         // (On the recording loaded.)
         if let Some(list) = o.edit.as_deref() {
-            c.edit_open(Some(list))
-                .map_err(|e| bad(format!("edit: {e}")))?;
+            c.edit_start(list).map_err(|e| bad(format!("edit: {e}")))?;
         }
         Ok(c)
     }

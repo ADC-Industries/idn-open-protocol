@@ -11,11 +11,16 @@ impl NodeCore {
     /// Asks the site found at `server` to join, without keeping its address: kept once it
     /// approves and this machine joins ([`NodeCore::follow_trial_site`]). Not once a site
     /// or a server is set, or the search is off (a change made while the network was
-    /// looked at: its trial and slot stayed behind).
+    /// looked at: its trial and slot stayed behind), nor while the hosting program runs a
+    /// Site Manager beside this Node (its site is that one's).
     pub fn try_site(&self, server: String, name: String) {
         let _one_at_a_time = self.changing.lock_ok();
         let now = self.settings();
-        if now.server.is_some() || now.site.is_some() || !now.auto_site {
+        if now.server.is_some()
+            || now.site.is_some()
+            || !now.auto_site
+            || self.own_site_manager.lock_ok().is_some()
+        {
             return;
         }
         // Its own slot (§N.43), kept as the site's if it approves.

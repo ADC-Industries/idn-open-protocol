@@ -20,6 +20,10 @@ pub const LINK_LOGS: &str = "idn.logs";
 /// payload is the `idn_node_set` (settings as attributes, idn-node.md §N.11.2) as XML
 /// text, the answer its `idn_node_set_result`.
 pub const LINK_NODE_SET: &str = "idn.node_set";
+/// The link item asking a Node with no trust connection for its report: no payload, the
+/// answer its `idn_node_report` (idn-node.md §N.11.2) as XML text. A Node of a build
+/// without it answers `unknown`.
+pub const LINK_NODE_REPORT: &str = "idn.node_report";
 
 /// A command for a machine's Node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,9 +91,7 @@ impl Command {
         if let Some(s) = m.attr("identify") {
             return Some(Command::identify(s.trim().parse().ok()));
         }
-        m.children_named("logs")
-            .next()
-            .map(|_| Command::Logs)
+        m.children_named("logs").next().map(|_| Command::Logs)
     }
 
     /// On the link: the request item's kind and its JSON payload.
@@ -138,7 +140,10 @@ mod tests {
             let (kind, body) = c.link_item();
             assert_eq!(Command::from_link(kind, &body).as_ref(), Some(c));
         }
-        assert_eq!(Command::identify(Some(600)), Command::Identify { seconds: 60 });
+        assert_eq!(
+            Command::identify(Some(600)),
+            Command::Identify { seconds: 60 }
+        );
         assert_eq!(Command::identify(Some(0)), Command::Identify { seconds: 1 });
         assert_eq!(Command::identify(None), Command::Identify { seconds: 10 });
         assert!(Command::restart("  ").is_none());

@@ -395,6 +395,8 @@ impl TrackInfo {
             "converted": self.rate != self.desk_rate,
             "stems": self.stems.iter().map(|s| json!({
                 "name": s.name, "role": s.role, "channels": s.channels.len(),
+                "file": self.files[s.file].path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
             })).collect::<Vec<_>>(),
             "sections": self.sections,
         })

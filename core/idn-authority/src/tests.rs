@@ -599,7 +599,10 @@ fn a_join_with_another_machines_key_asks_no_one_and_a_deny_spares_a_member() {
     a.deny(pending[0].id).unwrap();
     assert_eq!(next(&mut c).attr("state"), Some("denied"));
     let _ = t.join();
-    assert!(!a.is_denied(&fp), "an enrolled machine is not denied by a join");
+    assert!(
+        !a.is_denied(&fp),
+        "an enrolled machine is not denied by a join"
+    );
     assert!(a.has_active_certificate(&fp));
     // A machine the site doesn't hold is denied as before.
     let new = KeyFile::generate().unwrap();
@@ -712,16 +715,21 @@ fn a_command_goes_to_a_nodes_newest_session() {
         let mut st = a.0.sessions.lock_ok();
         for c in [7, 8] {
             let report = Element::new(idn_open_protocol::node::report::ELEMENT);
-            st.node_reports.insert(c, (fp.into(), report, Instant::now(), None));
+            st.node_reports
+                .insert(c, (fp.into(), report, Instant::now(), None));
         }
     }
     // No answer comes; what matters is where it went.
     let _ = a.node_set(fp, Element::new("idn_node_set"), Duration::from_millis(200));
     let m = proto::recv(&mut new).unwrap().expect("sent on the newest");
     assert_eq!(m.name, "idn_node_set");
-    old.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    old.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
     let got = proto::recv(&mut old);
-    assert!(!matches!(got, Ok(Some(_))), "nothing on the old one: {got:?}");
+    assert!(
+        !matches!(got, Ok(Some(_))),
+        "nothing on the old one: {got:?}"
+    );
 }
 
 /// A session relayed through a site gateway (a loopback socket here, as the link's relay
@@ -753,7 +761,10 @@ fn a_relayed_session_is_listed_under_its_vouched_address() {
     let ok = proto::recv(&mut c).unwrap().unwrap();
     assert_eq!(ok.name, "idn_trust_ok");
     proto::send(&mut c, "<idn_starttls/>").unwrap();
-    assert_eq!(proto::recv(&mut c).unwrap().unwrap().name, "idn_starttls_ok");
+    assert_eq!(
+        proto::recv(&mut c).unwrap().unwrap().name,
+        "idn_starttls_ok"
+    );
     let creds = Arc::new(DeviceCreds {
         key: dev,
         cert_der: dev_cert,
@@ -961,7 +972,7 @@ fn a_missing_ca_key_beside_listed_machines_stops_the_authority() {
         .unwrap();
     drop(a);
     std::fs::remove_file(dir.join("ca.key")).unwrap();
-    let e = Authority::open(cfg()).err().expect("no new CA");
+    let e = Authority::open(cfg()).expect_err("no new CA");
     assert!(e.to_string().contains("CA key is missing"), "{e}");
     assert!(!dir.join("ca.key").exists());
 }
@@ -975,10 +986,24 @@ fn settings_for_a_node_on_the_link_alone_go_there() {
     impl NodeLink for Link {
         fn node_set(&self, fp: &str, msg: &Element, _t: Duration) -> io::Result<Element> {
             if fp != "on-link" {
-                return Err(io::Error::new(io::ErrorKind::NotConnected, "not on the link"));
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "not on the link",
+                ));
             }
             self.0.lock_ok().push((fp.to_owned(), msg.to_xml()));
             Ok(Element::new("idn_node_set_result").with_attr("ok", "true"))
+        }
+        fn node_report(&self, fp: &str, _t: Duration) -> io::Result<Element> {
+            match fp {
+                "on-link" => Ok(Element::new(idn_open_protocol::node::report::ELEMENT)
+                    .with_attr("name", "Over the link")),
+                "not-a-node" => Ok(Element::new("something_else")),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "not on the link",
+                )),
+            }
         }
     }
     let dir = idn_common::testing::TempDir::new("auth-node-link");
@@ -991,17 +1016,45 @@ fn settings_for_a_node_on_the_link_alone_go_there() {
     // No link given: offline, as before.
     let e = a.set_node("on-link", &[("name", "Desk")], t).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    let e = a.node_report_now("on-link", t).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected);
     let link = Arc::new(Link(Mutex::new(Vec::new())));
     a.set_node_link(Some(link.clone()));
     let r = a.set_node("on-link", &[("name", "Desk")], t).unwrap();
     assert_eq!(r.attr("ok"), Some("true"));
     let sent = link.0.lock_ok().clone();
     assert_eq!(sent.len(), 1);
-    assert!(sent[0].1.contains("idn_node_set") && sent[0].1.contains("Desk"), "{sent:?}");
+    assert!(
+        sent[0].1.contains("idn_node_set") && sent[0].1.contains("Desk"),
+        "{sent:?}"
+    );
     // On neither: the trust connection's word.
     let e = a.set_node("nowhere", &[("name", "Desk")], t).unwrap_err();
     assert!(e.to_string().contains("isn't online"), "{e}");
     // The LAN-only call doesn't take the link.
     assert!(a.set_node_lan("on-link", &[("name", "Desk")], t).is_err());
     assert_eq!(link.0.lock_ok().len(), 1);
+    // Its report read over the link; on neither, not reporting; an answer that isn't a
+    // report refused.
+    let r = a.node_report_now("on-link", t).unwrap();
+    assert_eq!(r.fingerprint, "on-link");
+    assert_eq!(r.report.attr("name"), Some("Over the link"));
+    assert_eq!(r.address, None);
+    let e = a.node_report_now("nowhere", t).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    assert!(e.to_string().contains("isn't reporting"), "{e}");
+    let e = a.node_report_now("not-a-node", t).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    // A report on the trust connection is the one read, the link not asked.
+    a.0.sessions.lock_ok().node_reports.insert(
+        9,
+        (
+            "on-link".into(),
+            Element::new(idn_open_protocol::node::report::ELEMENT).with_attr("name", "On the LAN"),
+            Instant::now(),
+            None,
+        ),
+    );
+    let r = a.node_report_now("on-link", t).unwrap();
+    assert_eq!(r.report.attr("name"), Some("On the LAN"));
 }

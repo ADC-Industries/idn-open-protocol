@@ -28,7 +28,9 @@
 //! The library's sync of chosen sets goes through the same remote, in `<folder>/sync`
 //! ([`SyncPlace`], kept to the plan by a [`SyncKeeper`]): for the library served here and,
 //! on each machine, the Node's own; each with an rclone of its own, started only while the
-//! library syncs a set.
+//! library syncs a set. On each machine the copy and the sync share the plan's speed
+//! ([`SyncKeeper::speed`]): together within it, a change of it taken by what they send as
+//! they run.
 //!
 //! What each copy does is watched ([`watch`]): a copy that fails, or that hasn't finished
 //! for the days set, is said as an event, and again when it finishes. A restore rehearsal
@@ -590,18 +592,22 @@ impl State {
             .sync
             .get_or_insert_with(|| Arc::new(SyncKeeper::new(self.dir.join(SYNC_WORK))))
             .clone();
-        keeper.follow_soon(
-            self.plan_of(&s).as_ref(),
-            served_library(&self.dir).as_ref(),
-        );
-        let here = self.plan_of(&s).map(|mut p| {
+        let plan = self.plan_of(&s);
+        keeper.follow_soon(plan.as_ref(), served_library(&self.dir).as_ref());
+        // (The copy here shares the plan's speed with that sync; a change of the speed
+        // alone is taken by the copy running: not started again.)
+        let speed = keeper.speed();
+        if let Some(p) = &plan {
+            speed.set_limit(&p.limit);
+        }
+        let here = plan.map(|mut p| {
             p.jobs = self.jobs_here(&s);
             p
         });
         let here = here.filter(|p| !p.jobs.is_empty());
         let key = here
             .as_ref()
-            .map(|p| format!("{:?}", (p.to_json(), &p.jobs)))
+            .map(idn_cloud::backup::start_key)
             .unwrap_or_default();
         let mut c = self.cloud.lock_ok();
         if c.backup.as_ref().map(|(k, _)| k.as_str()) == Some(key.as_str()) {
@@ -616,7 +622,7 @@ impl State {
         };
         match here {
             Some(p) => {
-                let b = Backup::start_after(
+                let b = Backup::start_sharing(
                     before,
                     self.dir.join(CLOUD_WORK),
                     p,
@@ -631,6 +637,7 @@ impl State {
                         // (Recordings being made: copied whole by a later run.)
                         idn_library::recording::growing_excludes(&j.source)
                     }),
+                    speed,
                 );
                 c.backup = Some((key, b));
             }

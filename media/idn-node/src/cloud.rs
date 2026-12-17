@@ -8,7 +8,9 @@
 //!
 //! Also the library's sync of chosen sets through the plan's remote, in `<folder>/sync`
 //! ([`SyncPlace`], kept to the plan by a [`SyncKeeper`] with an rclone of its own in the
-//! state folder's `sync-rclone`, started only while the library syncs a set).
+//! state folder's `sync-rclone`, started only while the library syncs a set). The copy and
+//! the sync share the plan's speed ([`SyncKeeper::speed`]): together within it, a change
+//! of it taken by what they send as they run.
 //!
 //! The plan is the site's, and so is its sign-in: it is deleted, and the copy and the
 //! sync stopped, when the machine leaves its site ([`forget_plan`]), when another site
@@ -170,7 +172,12 @@ fn jobs(state: &Path, service: bool, library: bool, recordings: bool) -> Vec<Job
                     source: dir,
                     // (A recording being made: copied once it is done.)
                     // (And no desk's hold on an open edit list.)
-                    exclude: vec!["*.part".into(), "*.tmp".into(), "edit.*.lock".into(), "edit.*.held".into()],
+                    exclude: vec![
+                        "*.part".into(),
+                        "*.tmp".into(),
+                        "edit.*.lock".into(),
+                        "edit.*.held".into(),
+                    ],
                 });
             }
         }
@@ -217,10 +224,15 @@ pub fn follow(state: &Path) {
         p.jobs = jobs(state, service, library, recordings);
         p
     });
+    // (A change of the speed alone is taken by the copy running: not started again.)
     let key = want
         .as_ref()
-        .map(|p| format!("{:?}", (p.to_json(), &p.jobs)))
+        .map(idn_cloud::backup::start_key)
         .unwrap_or_default();
+    let speed = sync_speed(state);
+    if let Some(p) = &want {
+        speed.set_limit(&p.limit);
+    }
     let mut r = RUNNING.lock_ok();
     if r.running.as_ref().map(|(k, _)| k.as_str()) == Some(key.as_str()) {
         return;
@@ -235,7 +247,7 @@ pub fn follow(state: &Path) {
     r.state = Some(state.to_owned());
     match want.filter(|p| !p.jobs.is_empty()) {
         Some(p) => {
-            let b = Backup::start_after(
+            let b = Backup::start_sharing(
                 before,
                 state.join("cloud"),
                 p,
@@ -250,6 +262,7 @@ pub fn follow(state: &Path) {
                     // (Recordings being made: copied whole by a later run.)
                     idn_library::recording::growing_excludes(&j.source)
                 }),
+                speed,
             );
             r.running = Some((key, b));
         }
@@ -439,6 +452,15 @@ fn follow_sync(state: &Path) {
         if started.is_err() {
             SYNC_LOOKING.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+/// The plan's speed the library's sync place here shares with the copy (the keeper's of
+/// `state`; one of its own when there is none, the Node stopped).
+fn sync_speed(state: &Path) -> Arc<idn_cloud::Speed> {
+    match SYNC.lock_ok().as_ref() {
+        Some((at, keeper)) if at == state => keeper.speed(),
+        _ => idn_cloud::Speed::new(""),
     }
 }
 

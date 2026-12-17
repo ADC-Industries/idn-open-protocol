@@ -88,6 +88,11 @@ pub enum Command {
         /// screen's connector, `off`, or a device (`/dev/cec0`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cec: Option<String>,
+        /// What an Android display's decoder is asked to take at most: `auto` (stepped
+        /// down when the device can't keep up), `none`, or a limit (`2160p30`, `1080p60`);
+        /// empty: the app's own choice. Desktop displays ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decode_limit: Option<String>,
     },
     /// The screen's number and name (and feed), large over its picture, for `seconds`
     /// (default 5, 0.5 to 600): one screen, or `"all"`. A screen with no feed shows it on

@@ -389,8 +389,14 @@ fn tracks_without_a_description() {
     assert_eq!(t.roles(), ["click", "keys"]);
     assert_eq!(t.stems[1].channels, [0, 1]);
     assert!(t.tempo_bpm.is_none() && t.sections.is_empty());
+    // Each stem names its file in the folder.
+    let stems = &t.listing()["stems"];
+    assert_eq!(stems[0]["file"], "Click.wav", "{stems}");
+    assert_eq!(stems[1]["file"], "Keys.wav", "{stems}");
     let m = TrackInfo::open(root.path(), "Multi", RATE).unwrap();
     assert_eq!(m.roles(), ["1", "2", "3", "4"]);
+    let stems = &m.listing()["stems"];
+    assert_eq!(stems[3]["file"], "all.wav", "{stems}");
     let roles = Roles::of(&[Arc::new(t), Arc::new(m)]);
     assert_eq!(roles.lanes_of("keys"), Some((1, 2)), "stereo: two lanes");
     assert_eq!(roles.lanes(), 7);

@@ -82,7 +82,7 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   this machine only, in its state folder; a recording still being made is always mixed
   in one, \"follow\" when none is named). --edit: the edit list it opens (§M.37: cuts,
   moves and fades of the recording, its files never changed; where the recording has it,
-  else a new one kept on this machine only). It takes no inputs and sends nothing to the
+  else none: edit_open with a store makes one). It takes no inputs and sends nothing to the
   network but the output endpoints it is given. Its own state folder (--state; default:
   offline in the desk's), and its own ports beside a live desk (API 29226, network
   29227). In a site, its network port takes the site's tokens.

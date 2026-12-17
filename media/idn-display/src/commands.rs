@@ -791,6 +791,7 @@ impl App {
             gave_up: ch.track.gave_up,
             for_s: (now.duration_since(ch.state_since).as_secs_f64() * 10.0).round() / 10.0,
             stats: crate::proto::Stats {
+                decode_limit: None,
                 bitrate_kbps: (ch.rates.0 * 10.0).round() / 10.0,
                 received: seen.pictures,
                 shown: ch.shown_count,

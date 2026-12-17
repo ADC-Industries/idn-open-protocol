@@ -201,7 +201,8 @@ pub trait SiteStore: Send + Sync {
         ))
     }
     /// The Node's report as its trust connection sends it (idn-node.md §N.11.2), for what
-    /// the link carries of it (its services); `None` where no Node runs here.
+    /// the link carries of it (its services) and the Site Manager's read of it there
+    /// (`idn.node_report`); `None` where no Node runs here.
     fn node_report(&self) -> Option<idn_open_protocol::xml::Element> {
         None
     }

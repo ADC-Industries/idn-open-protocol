@@ -222,15 +222,21 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
   restore, call `join_own_site` again: each service joins the restored site anew, with
   the same identity. It is refused on Postgres too.
 - A program that runs its own IDN Node beside the Site Manager should pass the Node as
-  `Config::host` (`NodeCore::device_spki_hex` and its name). Otherwise the Node counts as
-  another machine, and it gets no certificate from the restored keys. Then, after the Site
-  Manager's start, tell the Node which Site Manager is its own:
-  `node.set_own_site_manager(Some((&site_manager_dir, "127.0.0.1:5959")))` (the folder
-  and the address of its Discovery Server). The Node is then in the site with no code or
-  approval: the Site Manager issues it a certificate at the first start where the site
-  never had it, and the Node takes it in. After a restore it takes the certificate from
-  the restored keys the same way, and the restored site becomes its active site, with
-  the same key. Call it at every start: the address given counts at each start (a Site
+  `Config::host`: its key (`idn_node::host::device_spki_hex(&place)` before the Node
+  starts, or `Handle::device_spki_hex()` once it runs) and its name. Otherwise the Node
+  counts as another machine, and it gets no certificate from the restored keys. Tell the
+  Node which Site Manager is its own: start the Node with
+  `Config::own_site_manager = Some((site_manager_dir, "127.0.0.1:5959".into()))` (the
+  folder and the address of its Discovery Server), then start the Site Manager. The
+  Node knows it before it can join or pick any other site; it doesn't ask to join a site
+  it finds on the network meanwhile. (`node.set_own_site_manager(Some((&dir, server)))`
+  does the same for a Site Manager started later.) The Node is then in the site with no
+  code or approval: the Site Manager issues it a certificate at the first start where
+  the site never had it, and the Node takes it in. After a restore it takes the
+  certificate from the restored keys the same way, and the restored site becomes its
+  active site, with the same key. While that site is active, leaving it, switching to
+  another (by hand or by the auto-switch) and a token join are refused: this machine
+  runs it. Say it at every start: the address given counts at each start (a Site
   Manager on another port this time is reached there), found by the site's CA the Site
   Manager leaves in its folder.
 - At the next start it is put in place before anything in the folder is opened. It is
@@ -411,20 +417,41 @@ process hosts at most one: its log, crash reports and programs folder are the pr
 `Config` fields: `place` (`state`, `endpoint`, `system`; `Place::system()`,
 `Place::user(…)`), `programs_dir`, `panel_port`, `lan_panel_port`, `service`,
 `diagnostics`, `panel`, `product`, `release_key`, `product_version`, `auto_switch`,
-`link`, `local_api`. `start` refuses a `local_api` that isn't a loopback address, a
-`product` that isn't a release product's name (a-z, 0-9, -), and a `programs_dir` that
-differs from one already set in the process.
+`link`, `local_api`, `own_site_manager` (the Site Manager this program runs beside the
+Node: its folder and its Discovery Server's address, said before anything can join a
+site; see the restore above). `start` refuses a `local_api` that isn't a loopback
+address, a `product` that isn't a release product's name (a-z, 0-9, -), and a
+`programs_dir` that differs from one already set in the process.
+
+`device_spki_hex(&place)` gives this machine's key (its SPKI, hex) before the Node starts
+(made the first time), for the Site Manager's `Config::host`; the order is: start the
+Node with `Config::own_site_manager`, then the Site Manager with `Config::host =
+Some((spki, name))`.
 
 `Handle`: `endpoint()`, `panel_port()` (0 without the API), `link()` (the link in-process,
 idn-link.md §L.9.1), `clock()`, `site_address()`, `enrollment()` (the membership now; ask
 again rather than keep it), `token_check(engine)`, `set_site(server)`,
 `join_with_code(code)`, `leave_site()`, `sites_found()`, `search_sites()`, `sites()`,
-`switch_site(which)`, `forget_site(which)`, `site_status()`, `set_name(name)` and
-`set_settings(json)` (this machine's own settings, as an administrator changes them in its
-panel: the panel's settings body, only the keys to change; refused on a machine its site
-locked; a key that is no setting is ignored, as the panel ignores it), `set_own_site_manager(Some((dir, server)))` (the Site Manager this program runs
-beside the Node, see the restore above), and `stop()`, which returns once the Node and its services have stopped. Dropping
-the handle stops it too.
+`switch_site(which)`, `forget_site(which)`, `site_status()`, `device_spki_hex()`,
+`set_name(name)`, the settings, `set_own_site_manager(Some((dir, server)))` (for a Site
+Manager started after the Node; see the restore above), and `stop()`, which returns once
+the Node and its services have stopped. Dropping the handle stops it too.
+
+The settings come two ways:
+
+- `settings()` and `set_document(json)` share one shape: the Node's keys of its settings
+  document (`node.toml`, idn-node.md §N.45) as JSON, as the local API's `GET /settings`
+  shows them. `settings()` leaves the secrets out (the site's passphrase key, the LAN
+  password's and the PIN's hashes); `set_document` takes one key, a few, or all of them
+  (what `settings()` gave is taken back as it is), as `PUT /settings/node` does: checked
+  as a whole first, nothing taken when one is wrong, null or "" clears an optional one,
+  a key that isn't the Node's refused; a LAN password or PIN given in clear is hashed.
+- `set_settings(json)` keeps taking the panel's settings body, as an administrator
+  changes them in its panel: only the keys to change; a key that is no setting is
+  ignored, as the panel ignores it.
+
+Both are refused on a machine its site locked (its settings come from the Site Manager
+then), with why.
 
 `link().library(timeout)` is the site's media library over the link, for a machine off
 site: the same `idn_library::Library` as on the site's network, served by the program
@@ -464,6 +491,11 @@ display service (whose `tv` command is the same over its API).
   don't say, or only while their own speakers play), `tv.watch(every, f)` (the power and
   sound asked on a thread of its own, `f` called on a change). Each call blocks until the
   TV took the message (a TV that doesn't answer holds it about a second); errors are text.
+- The sound is asked of the TV and of the sound bar or receiver it plays through (the
+  Audio System), whichever answered last first: `audio()` gives the answer of either with
+  `from: Tv | AudioSystem`, and two asks not answered hold about two seconds. Where
+  neither says it, `mute(Some(true | false))` presses the remote's Mute Function or
+  Restore Volume Function key, which sets the state without asking.
 - Linux only (the kernel's CEC framework, `/dev/cecN`; the program's user in the `video`
   group). On Windows, macOS and Android every call answers `idn_cec::NO_CEC` ("no
   HDMI-CEC on this machine") and `adapters()` is empty, so your program needs no `cfg`.
@@ -494,7 +526,7 @@ runs rclone (`IDN_RCLONE`). `idn-codec` is looked for in IDN's programs folder o
 the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
 Node's `Config::programs_dir` sets it), else the folder of your process's executable.
 Voice looks once, when it starts: set the folder before `host::start`. Build `idn-codec`
-as IDN's package does (`cargo build --release -p idn-ffmpeg --bins --features gpu,sound`)
+as the component guides say (`cargo build --release -p idn-ffmpeg --bins --features gpu,sound`)
 and ship it with FFmpeg's shared libraries where it loads them: `lib/` beside `bin/` on
 Linux (docs/LINUX-COMPONENTS.md), the DLLs beside it on Windows
 (docs/WINDOWS-COMPONENTS.md). Without it, Voice says "needs idn-codec on this machine"

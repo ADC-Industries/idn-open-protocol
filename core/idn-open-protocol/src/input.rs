@@ -230,11 +230,16 @@ impl Queue {
     }
 }
 
+/// The picture rates an input may ask for: one picture in 2 to 600 (`x_idn_every`,
+/// §E.16.2).
+pub(crate) const PICTURE_EVERY: std::ops::RangeInclusive<u32> = 2..=600;
+
 pub(crate) enum Command {
     Tally(bool, bool),
     Metadata(String),
     LowBandwidth(bool),
     MaxSize(Option<(u32, u32)>),
+    PictureEvery(Option<u32>),
     ParallelDecode(bool),
     Coefficients(bool),
     AudioChannels(Option<Vec<u16>>),
@@ -589,6 +594,8 @@ struct Worker {
     /// The same for the picture size (§E.16.2): a switcher asking for full size the moment
     /// it adds an input, as the session starts.
     size_requested: Option<(u32, u32)>,
+    /// The same for the picture rate (one in N, §E.16.2).
+    every_requested: Option<u32>,
     /// When the source's identify request was last logged: at most once a second (§E.29).
     identify_logged: Option<Instant>,
     /// Live status on the Discovery Server's monitoring channel (§E.5.1).

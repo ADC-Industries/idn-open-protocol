@@ -35,6 +35,143 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.36-Beta71] — 2026-12-17 (pre-release)
+
+Crates 0.4.36. Built on v0.4.35-Beta70. A release now carries the libraries only: the
+programs are built by the application that carries them. A Node's settings and report
+over the link, and the host's own calls for them. Android displays ask for no more than
+the screen and step down when the decoder falls behind; a receiver can ask for one
+picture in N as a proper stream. For synced sets: when sync last happened, files let go
+on request, a stalled upload resumed, a set changed elsewhere told as what changed.
+Fixes: a merge of duplicates now reaches the other campuses, a choice made at once
+settles at both, and the cloud speed cap holds for transfers under way and is shared.
+
+### Added
+
+- **Let go of local copies on request.** On an on-demand library,
+  `idn.library.sync_let_go {"ids"?, "set"?}` (`Library::sync_let_go`,
+  `LibraryServer::sync_let_go`, local op `sync_let_go`) deletes this machine's files of
+  those synced items (neither given: every synced item); each stays listed as
+  `not_local` and comes back when pinned or fetched. Pinned, asked-for, held, arriving
+  items and those the shared place hasn't got are kept. Answers `{"files", "bytes",
+  "kept"}`; refused to a viewer and on a library that keeps a full copy.
+- **When sync last happened.** `sync {}` gives each synced set `last_pass` (when this
+  campus last finished a pass of it) and each other campus `last_news` (when something
+  new from it was last read here) and `last_seen` (when it was last at the shared place,
+  by its own clock, written at most every 15 minutes). Unix ms; `last_news` is kept
+  through a restart, the others are not.
+- **Stem file names.** Each stem in the track player's `tracks` answer and in the
+  player's state carries `file`, its WAV in the track's folder.
+- **A TV's sound from its sound bar or receiver.** `idn_cec::audio`, `mute` and
+  `Tv::watch` ask the Audio System (logical address 5) too where the TV refuses or
+  doesn't answer; a `Tv` asks whichever answered last first. `Audio` gains `from: Tv |
+  AudioSystem` (`AudioFrom`). Two asks not answered hold about two seconds.
+
+- **A machine's settings over the link.** `GET machine_settings` and `copy_settings` read
+  a machine on the link alone (link request `idn.node_report`, answered with its
+  report; 5 s); `Authority::node_report_now`.
+- **The host reads and writes its Node's settings.** `Handle::settings()` and
+  `Handle::set_document(json)`: the Node's keys of `node.toml`, secrets left out, as
+  `GET /settings` / `PUT /settings/node`.
+- **Own Site Manager at start.** `host::Config::own_site_manager`;
+  `host::device_spki_hex(&place)` and `Handle::device_spki_hex()`.
+- **Stream class answered.** A class change on a stream's WebSocket is answered
+  `{"class", "at"}`; another text message `{"error": "class: realtime, normal or bulk"}`.
+- **Whose change the second of a pair holds.** The second of two set entries kept twice
+  answers `"conflict_by": {"campus", "name"}` (also in the feed's `conflicts`): the
+  campus whose change it holds, the same at every campus. A pair made before has none.
+- **The picture rate changes live.** `Input::set_picture_every(Some(n))` (`None`: every
+  picture) asks an IDN source for one picture in N without reconnecting
+  (`<x_idn_every n="…"/>`, §E.16.2), as `set_max_size` does for the size.
+- **Android display: the decoder kept within what it manages.** The sender is asked for
+  no more than the screen's size; under `IdnConfig.decodeLimit` `auto` (default) a device
+  that can't keep up steps down 2160p60 → 2160p30 → 1080p60 → 1080p30, remembered per
+  decoder and codec in `stateDir/decode.json` until a system update or
+  `IdnDisplay.resetDecodeLimit()`. `none` or a fixed limit (`2160p30`) instead; the
+  screen's `decode_limit` setting, when the site sets one, wins. Status:
+  `stats.decode_limit {limit, why, since}`. docs/ANDROID.md, "Keeping up".
+
+### Changed
+
+- **A release carries libraries.** Its assets are the napi tarball, the two Android
+  libraries and `SHA256SUMS`: the zips of built programs are no longer attached. An
+  application builds the programs it carries from the tagged source
+  (docs/WINDOWS-COMPONENTS.md, docs/LINUX-COMPONENTS.md).
+- `device_health`'s `update_managed_by` for a machine on the link alone: its link
+  record's carrier.
+- **`sync_place` names the campuses.** Each set's `campuses` is now a list `[{"id",
+  "name", "here"?}]` (this campus marked `"here": true`; `name` `null` until a campus has
+  said it) instead of a count.
+- **A set changed by another campus says what changed.** Before its `{"what":
+  "synced"}`, the feed now carries the same `entries` (`added`, `removed`, `changed`,
+  `conflicts`) and `layout` (`moved`, `ordered`, `folders`) events a change made here
+  does, so a program keeping a large set by the events need not read it whole again. A
+  set new here still says `{"what": "made"}` alone.
+- **`set_entry_choose` takes `"first"` or `"second"`.** The first of a pair holds the
+  change of the campus with the lower id, the second the other's; `"theirs"` and
+  `"mine"` are still taken, as the first and the second.
+- **`replaced.by` from another campus names it.** A list's order dropped by another
+  campus's newer one says `"by": {"campus", "name"}` (the campus's id, and its name or
+  `null`) instead of the name alone.
+- **One picture in N from a shared encoder is a proper stream.** A receiver of H.264,
+  HEVC or AV1 asking for one picture in N (`x_idn_every`) gets an encoder running at that
+  rate, shared by receivers asking the same, the pictures between dropped before it
+  (§E.18.3); it used to get every picture. Receivers that ask for nothing are unchanged.
+  A size asked for that doesn't make the picture smaller shares the full picture's
+  encoder instead of starting one of its own.
+- **Opening an edit list no longer makes one.** `edit_open {name}` with no `store` opens
+  the list where it is kept, and a name the recording hasn't is refused ("name: the
+  recording has no edit list NAME (give store to make one)"); `edit_open {name, store:
+  "local" | "library"}` makes one. A name another machine has open is refused with
+  `"store": "local"` too, and a local list of a name stored with the recording is
+  refused as before, so a list another machine made a moment ago, not yet in this
+  machine's mirror, is never shadowed by an empty one of its name. The answer and event
+  `edit_opened` carry `"made": true` when the list was made. `Console::edit_open` opens
+  only; `edit_open_in` with a store makes, and says whether it did.
+  `OfflineConfig::edit` / `--edit NAME` opens one and makes none: on a name the recording
+  hasn't, the desk starts with no list open and says so in its log.
+- **A TV muted to a wanted state when nothing says its sound.** Where neither the TV nor
+  its Audio System says the sound, `idn_cec::mute(Some(true | false))` presses the
+  remote's Mute Function or Restore Volume Function key (which set the state) instead of
+  refusing; where the sound is said, the mute key goes to whoever said it.
+
+- **A set entry that arrives kept twice is told as the others.** The event for an entry
+  arriving from another campus as the second of two gave `added` and `conflicts` as
+  bare ids; they are `[{"id", "rev"}]` and `[{"id", "conflict_of"}]` as in every
+  entries event.
+- **A Node beside its host's Site Manager stays with it.** With a Site Manager the host
+  runs beside the Node, leaving, switching, the auto-switch and token joins are refused
+  while its site is active, and no site found on the network is joined meanwhile.
+- **A choice made at once settles the pair at both campuses.** Choosing between two set
+  entries kept twice before the pair had reached the other campus left the second at
+  both; the choice now holds, also where deletes stay local.
+- **A merge reaches the other campuses.** An item merged into another in a synced set
+  stayed an item at the other campuses (the merge was passed over there); it now goes
+  into their trash and its id answers as the kept item's.
+- **Two campuses choosing an item's version at once end the same.** Each keeping its own
+  (or each taking the other's) left the two campuses swapped and unflagged; the choice of
+  the campus with the lower id now holds at both, told there as `chosen` with `"by"`. A
+  choice keeping this campus's version also settles the choice waiting at the other.
+- **A Node program's request or answer over 1 MiB is answered.** The Node used to close
+  the program's connection without a word; it now answers `<error code="bad"
+  text="request over 1 MiB"/>` or `<error code="failed" text="answer over 1 MiB"/>` for
+  that request, logs it, and goes on. An event over the limit is left out and logged.
+- **An upload whose push stalled goes on.** Uploading the same file into the same folder
+  again from the same machine within 15 minutes now goes on from the bytes the library
+  holds after a push that stalled (no byte for a minute), as it already did after a cut.
+  When `Library::upload` gives up, its error says so.
+- **The cloud backup's speed cap holds for what is under way, and is shared.** A change
+  of the plan's `limit` is given to the running rclones at once (`core/bwlimit`), a file
+  on its way included, instead of the library's sync starting a new rclone beside the
+  old one (which went on at the old speed) and the copy starting again. On each machine
+  the copy and the library's sync share the cap: while both send or fetch, each takes
+  half. A new remote or folder for the sync stops the old rclone with what it was
+  sending. `idn_cloud::Speed`, `Backup::start_sharing`, `SyncKeeper::speed`,
+  `Rclone::set_limit` / `halt`, `backup::start_key`.
+- **A library's cloud copy leaves out its uploads folder.** `.library/uploads/` (a
+  file put there for an import, still being written) is no longer copied; the copy used
+  to fail on a file gone by the time it was read.
+
 ## [v0.4.35-Beta70] — 2026-12-17 (pre-release)
 
 Crates 0.4.35. Built on v0.4.34-Beta69. Sets between campuses: deletes stay at their

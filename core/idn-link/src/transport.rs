@@ -472,12 +472,66 @@ pub fn axum_bytes(
 /// binary messages before it carried (where it falls among the bytes).
 pub fn axum_bytes_with_text(
     ws: axum::extract::ws::WebSocket,
-    mut text: impl FnMut(u64, &str) + std::marker::Send + 'static,
+    text: impl FnMut(u64, &str) + std::marker::Send + 'static,
 ) -> impl AsyncRead + AsyncWrite + std::marker::Send + Unpin {
     use axum::extract::ws::Message;
     let (sink, stream) = ws.split();
+    let sink = sink
+        .sink_map_err(err)
+        .with(|b: Bytes| futures::future::ready(Ok::<_, io::Error>(Message::Binary(b))));
+    ws_bytes(Box::pin(axum_incoming(stream, text)), Box::pin(sink))
+}
+
+/// How many answers to text messages wait to go out ([`axum_bytes_answering`]); more
+/// are dropped (a client that sends text and reads nothing).
+const ANSWERS_WAITING: usize = 16;
+
+/// [`axum_bytes_with_text`], with a text message sent back for each answer `text` gives:
+/// the answers go out between the binary messages, whose order is kept (one task sends
+/// both, in the order each came). The binary messages' end (the writer shut down or
+/// dropped) closes the WebSocket, as with [`axum_bytes`].
+pub fn axum_bytes_answering(
+    ws: axum::extract::ws::WebSocket,
+    mut text: impl FnMut(u64, &str) -> Option<String> + std::marker::Send + 'static,
+) -> impl AsyncRead + AsyncWrite + std::marker::Send + Unpin {
+    use axum::extract::ws::Message;
+    let (mut sink, stream) = ws.split();
+    // (Bounded: the WebSocket's pace holds the writer back, as when it wrote there itself.)
+    let (bin_tx, mut bin_rx) = futures::channel::mpsc::channel::<Bytes>(8);
+    let (text_tx, mut text_rx) = mpsc::channel::<String>(ANSWERS_WAITING);
+    tokio::spawn(async move {
+        loop {
+            let m = tokio::select! {
+                b = bin_rx.next() => match b {
+                    Some(b) => Message::Binary(b),
+                    None => break,
+                },
+                Some(t) = text_rx.recv() => Message::Text(t.into()),
+            };
+            if sink.send(m).await.is_err() {
+                return;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    let incoming = axum_incoming(stream, move |at, t| {
+        if let Some(a) = text(at, t) {
+            let _ = text_tx.try_send(a);
+        }
+    });
+    ws_bytes(Box::pin(incoming), Box::pin(bin_tx.sink_map_err(err)))
+}
+
+/// An upgraded WebSocket's (axum) incoming binary messages as bytes, until a close (or an
+/// error); each text message given to `text` as it comes, with how many bytes the binary
+/// messages before it carried.
+fn axum_incoming(
+    stream: futures::stream::SplitStream<axum::extract::ws::WebSocket>,
+    mut text: impl FnMut(u64, &str) + std::marker::Send + 'static,
+) -> impl futures::Stream<Item = io::Result<Bytes>> + std::marker::Send + 'static {
+    use axum::extract::ws::Message;
     let mut seen = 0u64;
-    let stream = stream
+    stream
         .take_while(|m| {
             futures::future::ready(matches!(m, Ok(m) if !matches!(m, Message::Close(_))))
         })
@@ -494,11 +548,7 @@ pub fn axum_bytes_with_text(
                 }
                 _ => None,
             })
-        });
-    let sink = sink
-        .sink_map_err(err)
-        .with(|b: Bytes| futures::future::ready(Ok::<_, io::Error>(Message::Binary(b))));
-    ws_bytes(Box::pin(stream), Box::pin(sink))
+        })
 }
 
 /// The Site Manager's side of a WebSocket the HTTP server upgraded (axum).

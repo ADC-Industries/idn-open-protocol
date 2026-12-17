@@ -3,9 +3,10 @@
 //! user and a password made for this run and given in its environment (not on its command
 //! line, which other users of the machine can read).
 //!
-//! The speed it may take is given on its command line ([`Rclone::start_with`]), so it
-//! holds again after rclone was started afresh under its user: a speed set in a call would
-//! be gone then.
+//! The speed it may take is given on its command line ([`Rclone::start_with`]) and may be
+//! changed while it runs ([`Rclone::set_limit`], rclone's `core/bwlimit`): transfers under
+//! way take a change at once. One changed so is given again, before its first call, to a
+//! run of rclone started afresh by its keeper (which has its command line's).
 //!
 //! Its port is free when chosen, then let go of for rclone to take: another program may
 //! take it first, or after rclone ended, before it is started again. A call carries the
@@ -30,7 +31,8 @@ const CALL_WAIT: Duration = Duration::from_secs(120);
 
 /// rclone running, and the way to its remote-control API.
 pub struct Rclone {
-    keeper: Option<Keeper>,
+    /// `None` once stopped ([`Rclone::halt`]).
+    keeper: Mutex<Option<Keeper>>,
     port: u16,
     /// This run of rclone said it listens on `port` (cleared as it starts and ends).
     serving: Arc<AtomicBool>,
@@ -39,6 +41,21 @@ pub struct Rclone {
     /// The secrets in what it was given (the remotes' connection strings): hidden
     /// wherever they stand in what it says.
     secrets: Arc<Mutex<BTreeSet<String>>>,
+    /// The speed it is to take ([`Rclone::set_limit`]), and whether this run of rclone
+    /// has it.
+    limit: Arc<Mutex<Limit>>,
+}
+
+/// The speed an rclone is to take, as rclone writes it (empty: none), and whether its run
+/// now has it: one started afresh by its keeper has its command line's.
+struct Limit {
+    wanted: String,
+    holds: bool,
+}
+
+/// A speed as `core/bwlimit` takes it: none is `off`.
+fn rate(limit: &str) -> &str {
+    if limit.is_empty() { "off" } else { limit }
 }
 
 /// A secret shorter than this isn't looked for on its own in an error (it would hide
@@ -96,6 +113,11 @@ impl Rclone {
         }
         let serving = Arc::new(AtomicBool::new(false));
         let seen = serving.clone();
+        let speed = Arc::new(Mutex::new(Limit {
+            wanted: limit.to_owned(),
+            holds: true,
+        }));
+        let (restarted, given) = (speed.clone(), limit.to_owned());
         // (Shared with the output's log: what rclone prints is hidden like what it answers.)
         let secrets = Arc::new(Mutex::new(BTreeSet::new()));
         let known = secrets.clone();
@@ -107,19 +129,26 @@ impl Rclone {
             .log_as("rclone")
             .mask(move |t| hide_with(&known, t))
             .watch(move |_, e| match e {
-                Event::Started | Event::Ended { .. } => seen.store(false, Ordering::SeqCst),
+                Event::Started => {
+                    seen.store(false, Ordering::SeqCst);
+                    // (A run started afresh has its command line's speed.)
+                    let mut l = restarted.lock_ok();
+                    l.holds = l.wanted == given;
+                }
+                Event::Ended { .. } => seen.store(false, Ordering::SeqCst),
                 Event::Line { text, .. } if serving_line(text, port) => {
                     seen.store(true, Ordering::SeqCst)
                 }
                 Event::Line { .. } => {}
             });
         let r = Rclone {
-            keeper: Some(Keeper::start(spec)),
+            keeper: Mutex::new(Some(Keeper::start(spec))),
             port,
             serving,
             auth: format!("Basic {}", idn_common::text::base64(format!("idn:{pass}"))),
             work: work.to_owned(),
             secrets,
+            limit: speed,
         };
         let end = Instant::now() + START_WAIT;
         loop {
@@ -140,6 +169,7 @@ impl Rclone {
     /// Its last line, as `: LINE` (or nothing).
     fn state_line(&self) -> String {
         self.keeper
+            .lock_ok()
             .as_ref()
             .map(|k| k.state().line)
             .filter(|l| !l.is_empty())
@@ -149,12 +179,15 @@ impl Rclone {
 
     /// Whether it is running now.
     pub fn running(&self) -> bool {
-        self.keeper.as_ref().is_some_and(|k| k.state().up)
+        self.keeper.lock_ok().as_ref().is_some_and(|k| k.state().up)
     }
 
     /// Whether it stopped too often and isn't started again.
     pub fn gave_up(&self) -> bool {
-        self.keeper.as_ref().is_none_or(|k| k.state().gave_up)
+        self.keeper
+            .lock_ok()
+            .as_ref()
+            .is_none_or(|k| k.state().gave_up)
     }
 
     /// Its working folder (as given to [`Rclone::start`]).
@@ -162,11 +195,62 @@ impl Rclone {
         &self.work
     }
 
+    /// Its transfers (up and down, those under way too) at most `limit` a second from now
+    /// on, as rclone writes it (`5M`, `1M:off` for up and down; empty: no limit). Kept for
+    /// a run of rclone started afresh: given to it before its first call. The error:
+    /// rclone couldn't be told now (it is told before its next call).
+    pub fn set_limit(&self, limit: &str) -> io::Result<()> {
+        let limit = limit.trim();
+        if !limit_ok(limit) {
+            return Err(idn_common::err::invalid_input(
+                "limit: as rclone writes it (5M, 500k), or empty",
+            ));
+        }
+        {
+            let mut l = self.limit.lock_ok();
+            if l.wanted == limit && l.holds {
+                return Ok(());
+            }
+            l.wanted = limit.to_owned();
+            l.holds = false;
+        }
+        self.keep_limit()
+    }
+
+    /// The speed it is to take ([`Rclone::set_limit`]), as rclone writes it.
+    pub fn limit(&self) -> String {
+        self.limit.lock_ok().wanted.clone()
+    }
+
+    /// The speed set last given to this run of rclone, when it hasn't it yet.
+    fn keep_limit(&self) -> io::Result<()> {
+        let wanted = {
+            let l = self.limit.lock_ok();
+            if l.holds {
+                return Ok(());
+            }
+            l.wanted.clone()
+        };
+        self.send("core/bwlimit", &json!({ "rate": rate(&wanted) }))?;
+        let mut l = self.limit.lock_ok();
+        if l.wanted == wanted {
+            l.holds = true;
+        }
+        Ok(())
+    }
+
     /// Calls `method` (`sync/sync`, `job/status`…) with `params`: its answer, or its error
     /// (of kind [`io::ErrorKind::NotFound`] when rclone says the file or folder isn't there;
     /// [`io::ErrorKind::NotConnected`], nothing sent, when rclone isn't running or hasn't
     /// said it listens on its port: whatever listens there may not be rclone).
     pub fn call(&self, method: &str, params: &Value) -> io::Result<Value> {
+        // (A speed changed while it couldn't be told, or rclone started afresh since.)
+        let _ = self.keep_limit();
+        self.send(method, params)
+    }
+
+    /// [`Rclone::call`] without the speed given first.
+    fn send(&self, method: &str, params: &Value) -> io::Result<Value> {
         if !(self.serving.load(Ordering::SeqCst) && self.running()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -253,8 +337,16 @@ impl Rclone {
     }
 
     /// Stops it and waits for its end.
-    pub fn stop(mut self) {
-        if let Some(k) = self.keeper.take() {
+    pub fn stop(self) {
+        self.halt();
+    }
+
+    /// Stops it and waits for its end, where others still hold it (a place in use): what
+    /// it sends or fetches ends with it, and every call after fails
+    /// ([`io::ErrorKind::NotConnected`]).
+    pub fn halt(&self) {
+        let k = self.keeper.lock_ok().take();
+        if let Some(k) = k {
             k.stop();
         }
     }
@@ -262,9 +354,7 @@ impl Rclone {
 
 impl Drop for Rclone {
     fn drop(&mut self) {
-        if let Some(k) = self.keeper.take() {
-            k.stop();
-        }
+        self.halt();
     }
 }
 
@@ -566,5 +656,8 @@ mod tests {
         assert!(limit_ok("5M"));
         assert!(limit_ok("1M:off"));
         assert!(!limit_ok("5M --config=x"));
+        // As `core/bwlimit` takes them: none is "off".
+        assert_eq!(rate(""), "off");
+        assert_eq!(rate("2.5M"), "2.5M");
     }
 }

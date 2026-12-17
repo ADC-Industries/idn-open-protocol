@@ -13,14 +13,15 @@ Manager).
 Supported: 64-bit Windows 10 and 11. The virtual sound card needs Windows 11 (build 22000
 or later); everything else runs on both.
 
-## 1. What a release gives you
+## 1. Source, and the folder the programs expect
 
-Each tagged release carries `idn-windows-x64-VER-TAG.zip` (and its debug symbols apart,
-`idn-windows-x64-VER-TAG-symbols.zip`), listed with their SHA-256 in the release's
-`SHA256SUMS`. Pin a tag and a hash; nothing has to be compiled. Unpacked:
+IDN is libraries. A release carries no built programs (its assets are the napi tarball, the
+Android libraries and `SHA256SUMS`). Pin a tag, build what you carry from that tagged
+source (section 16 has the commands), and lay the folder out as below. The folder layout
+and the file names are what the Node and the programs expect, whoever built them:
 
 ```
-idn-windows-x64-VER-TAG/
+<your folder>/
   bin/                      the program folder: install it as one folder
     idn-node.exe            the Node: service, setup commands, drivers
     idn-session.exe         the per-user helper (started by the service, section 4;
@@ -43,9 +44,12 @@ idn-windows-x64-VER-TAG/
     drivers\audio\          VirtualDrivers' Virtual Audio Driver, as released (MIT, signed)
   ffmpeg/                   FFmpeg 8.1 (BtbN's LGPL build): copy into bin\ (section 10)
   audio-plugins/            IDN.clap and IDN.vst3, laid out as Common Files (section 9)
-  docs/                     this guide, LINUX-COMPONENTS.md, the programs' read-mes
-  LICENSE-MIT  LICENSE-APACHE  NOTICE  BUILD.txt
+  LICENSE-MIT  LICENSE-APACHE  NOTICE   (from the source)
 ```
+
+Helper programs are found by name, beside the Node: `idn-session.exe`, `idn-aoip.exe`,
+`idn-codec.exe`, `idn-switcher.exe`, `idn-display.exe`, `idn-plugin-host.exe`, `rclone.exe`,
+`ffmpeg.exe`, `ffprobe.exe` and `drivers\`. Keep these names and the folder layout.
 
 `bin\` is the one folder the service runs from. Keep its files together: the Node looks
 for `idn-session.exe`, `idn-aoip.exe` and `drivers\` beside itself, and the programs load
@@ -53,7 +57,7 @@ the FFmpeg DLLs and `dxcompiler.dll` from beside themselves.
 
 The licences: IDN is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`; third-party code
 built in is listed in `NOTICE`). FFmpeg
-is LGPL (its `LICENSE.txt` in `ffmpeg\`, to be installed beside the DLLs as
+is LGPL (its `LICENSE.txt`, from the FFmpeg folder, to be installed beside the DLLs as
 `FFmpeg-LICENSE.txt`). DXC is LLVM/NCSA. Each driver folder carries its `LICENSE.txt`.
 Ship these with the files.
 
@@ -255,7 +259,7 @@ virtual camera, which `idn-display` creates.
 
 ## 9. Plugins other programs load
 
-**OBS Studio**: no OBS plugin is in the release. An application that offers one builds it
+**OBS Studio**: IDN builds no OBS plugin for you. An application that offers one builds it
 on `media/idn-plugin-kit` (the framework, MIT OR Apache-2.0, with no host's API in it),
 with `media/idn-obs` as the example (an IDN Source and an IDN Output for OBS, with
 `media/idn-obs-loader`, which loads the build that fits the running OBS's FFmpeg), and
@@ -277,14 +281,14 @@ mirrors `%CommonProgramFiles%` (`C:\Program Files\Common Files`):
 
 `idn-codec.exe`, `idn-switcher.exe` and `idn-session.exe` (the helper, for remote
 support's screen capture) link FFmpeg 8.1, and IDN Data's downloads use it too:
-BtbN's LGPL shared build (no GPL parts), pinned. Copy every file of `ffmpeg\` (the DLLs,
-`avcodec-62.dll` among them, and `ffmpeg.exe`, `ffprobe.exe`) into `bin\`, and its
+BtbN's LGPL shared build (no GPL parts), pinned. Copy every file of the unpacked FFmpeg's `bin\` (the DLLs,
+`avcodec-62.dll` among them, and `ffmpeg.exe`, `ffprobe.exe`) into the program folder's `bin\`, and its
 `LICENSE.txt` as `bin\FFmpeg-LICENSE.txt`. **Without the DLLs those three programs don't
 start at all** (Windows refuses a program whose DLLs are missing): no helper means no
 sound bridges, captures or notices in the user's session and no remote support. The
 Node, the Site Manager, `idn` and the rest run without them. In short: ship FFmpeg.
 
-To fetch it yourself instead of from the zip, take exactly this file and check it:
+Take exactly this file and check it:
 
 ```
 https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1.zip
@@ -461,3 +465,125 @@ Node checks the release against your key and runs your install command to apply 
 A product that embeds the Node in its own process instead (`host::Config::product`,
 `release_key`) installs its releases itself (`host::on_host_release`); it registers
 nothing.
+
+## 16. Building the programs you carry
+
+Pin a tag and build from its source. Windows programs are cross-compiled from Linux with
+MinGW (`x86_64-pc-windows-gnu`); building natively on Windows isn't covered. The commands
+below are the ones `scripts/package.sh` runs; the program list and which programs use
+which features are in `scripts/programs.sh`.
+
+**Tools:** Rust (stable) with `rustup target add x86_64-pc-windows-gnu`, MinGW-w64 and
+`mingw-w64-tools` (`gendef`, `x86_64-w64-mingw32-dlltool`), `curl`, `unzip`. The captions'
+GPU code builds against the Vulkan headers and `glslc` (Ubuntu: `glslc`, `libvulkan-dev`):
+copy the headers (`vulkan/`, `vk_video/`) into a folder of their own and point
+`Vulkan_INCLUDE_DIR` at it, so MinGW doesn't see `/usr/include`. Set `IDN_BUILD` to your
+build's tag (it is shown in the programs' version line).
+
+**The kit.** What isn't in the repository goes in one folder, the kit
+(`scripts/setup-windows-kit.sh` makes the FFmpeg parts, default `build-kit/windows`;
+`IDN_KIT` names another). Needed for the programs:
+
+- `ffmpeg/`: FFmpeg 7.1.1 headers and MinGW import libraries made from OBS 32.1.0's own
+  FFmpeg DLLs (the script does this). The main build's `idn-ffmpeg` library binds to it;
+  none of the programs built against it loads FFmpeg.
+- `ffmpeg8-dl/`: FFmpeg 8.1 as BtbN built it, unpacked: the exact file in section 10
+  (`ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1`, the LGPL shared build). The
+  programs that load FFmpeg build against it and run with its DLLs.
+- `dxc/x/` (Microsoft's DXC, release v1.9.2609) and `vdd/x/`, `vad/x/` (the two
+  VirtualDrivers drivers, as released): their files are checked against
+  `scripts/windows-kit.sha256`, whose lines are the pins (a file that differs stops the
+  build). The pins for the files the programs carry:
+
+```
+0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59  dxc/x/bin/x64/dxcompiler.dll
+729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f  dxc/x/LICENSE-LLVM.txt
+62ba3a5acc061d880d77b7046ed5d5df2b9be27caa3610d9976928b50c70e627  vad/x/LICENSE.txt
+6f6cc136628ce881de12156a96e70b3b27a991cc52561d79d2f6e7d13df8233e  vad/x/Virtual Audio Driver/VirtualAudioDriver.inf
+646317270884b1052219a1f97c9d455f07dc7ff92beaecf9b79bcbbb855dde7a  vad/x/Virtual Audio Driver/VirtualAudioDriver.sys
+f741cf334fadc0d3d6532b40500375d940dc39be3e0d7c4b9701818ed848f9dd  vad/x/Virtual Audio Driver/virtualaudiodriver.cat
+c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03  vdd/x/LICENSE.txt
+c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05  vdd/x/VirtualDisplayDriver/MttVDD.dll
+550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d  vdd/x/VirtualDisplayDriver/MttVDD.inf
+08a0093fc9b2e32b287a6f8a77ca4de0a31830d29fc33d2b13a918dc859468f6  vdd/x/VirtualDisplayDriver/mttvdd.cat
+edb2501d6d5da17f66d15d4b97a6f4a3f0d8963165ac4a6a6259d95118288020  vdd/x/VirtualDisplayDriver/vdd_settings.xml
+```
+
+(`scripts/windows-kit.sha256` also pins OBS's files, which only an OBS plugin needs.)
+FFmpeg 8.1's zip itself is checked against SHA-256
+`3e47bda1607740550141e37c0e49d1e5182b34699f15adfd137ee266d346811a`.
+
+**Programs.** Each row is one program's own crate and features; add
+`--target x86_64-pc-windows-gnu`. In one cargo run every program gets the features turned on for the others, so the
+programs that need FFmpeg or the GPU are built in runs of their own, as below.
+
+| Program | Command | FFmpeg |
+|---|---|---|
+| `idn-node.exe` | `cargo build --release -p idn-node` | none |
+| `idn-site-manager.exe` | `cargo build --release -p idn-site-manager --features postgres` | none |
+| `idn.exe` | `cargo build --release -p idn-cli` | none |
+| `idn-plugin-host.exe` | `cargo build --release -p idn-plugin-host` | none |
+| `idn-aoip.exe` | `cargo build --release -p idn-aoip` | none |
+| `idn-release.exe` | `cargo build --release -p idn-release` | none |
+| `idn_asio.dll` | `cargo build --release -p idn-asio` | none |
+| `idn_camera.dll` | `cargo build --release -p idn-camera-source` | none |
+| `IDN.clap`, `IDN.vst3` (one library, `idn_audio_plugins.dll`, copied under both names) | `cargo build --release -p idn-audio-plugins` | none |
+| `idn-display.exe` | `cargo build --release -p idn-display` | none |
+| `idn-codec.exe` | `cargo build --release -p idn-ffmpeg --features gpu,sound --bins` | 8.1 |
+| `idn-switcher.exe` | `cargo build --release -p idn-switcher --bins` | 8.1 |
+| `idn-session.exe` | `cargo build --release -p idn-node --features capture --bin idn-session` | 8.1 |
+
+The runs `scripts/package.sh` makes:
+
+```sh
+# 1. the main build (FFmpeg 7.1 import libraries, from the kit)
+FFMPEG_DIR=$K/ffmpeg cargo build --release --target x86_64-pc-windows-gnu \
+  -p idn-node -p idn-site-manager -p idn-open-protocol -p idn-ffmpeg -p idn-audio \
+  -p idn-mixer -p idn-plugin-host -p idn-audio-plugins -p idn-cli -p idn-asio \
+  -p idn-camera-source -p idn-aoip -p idn-release --bins --lib \
+  --features idn-site-manager/postgres
+# 2. the display, on the GPU
+cargo build --release --target x86_64-pc-windows-gnu -p idn-display --bins
+# 3. what loads FFmpeg 8.1, in a target folder of its own
+F8=$K/ffmpeg8-dl/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1
+CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 cargo build --release \
+  --target x86_64-pc-windows-gnu -p idn-ffmpeg --features gpu,sound --bins
+CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 cargo build --release \
+  --target x86_64-pc-windows-gnu -p idn-switcher --bins
+CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 cargo build --release \
+  --target x86_64-pc-windows-gnu -p idn-node --features capture --bin idn-session
+```
+
+Take `idn-codec.exe`, `idn-switcher.exe` and `idn-session.exe` from the FFmpeg 8.1 target
+folder (`target/win-ffmpeg8/x86_64-pc-windows-gnu/release/`) and every other program from
+the main one: the main build's copies of those three do not load FFmpeg 8.1. `idn.exe`,
+`idn-node.exe` and the rest run without FFmpeg. The Node is built without the `capture`
+feature on purpose: only the per-user helper links FFmpeg (the service in session 0 can't
+capture).
+
+**rclone** (cloud backup) is rclone's own release, not built: version `v1.76.1`,
+`rclone-v1.76.1-windows-amd64.zip`, its zip checked against rclone's signed `SHA256SUMS`
+and the `rclone.exe` inside against the SHA-256 pinned in `core/idn-cloud/src/lib.rs`
+(`RCLONE_VERSION` and `PINNED`, one hash per platform). The programs run no other rclone:
+Windows (`windows-x86_64`):
+
+```
+a85e45ea173c71fba29698c784a2af6173a3baafc522e67b409c3de6c4ad80c7
+```
+
+Put `rclone.exe` in `bin\`.
+
+**Laying the folder out.** `bin\`: the programs, the two DLLs, `dxcompiler.dll` (from
+`dxc/x/bin/x64/`) with `dxcompiler-LICENSE.txt` (`dxc/x/LICENSE-LLVM.txt`), `rclone.exe`,
+`drivers\display\` (the files of `vdd/x/VirtualDisplayDriver/` and `vdd/x/LICENSE.txt`)
+and `drivers\audio\` (the files of `vad/x/Virtual Audio Driver/` and `vad/x/LICENSE.txt`).
+`audio-plugins\CLAP\IDN.clap` and
+`audio-plugins\VST3\IDN.vst3\Contents\x86_64-win\IDN.vst3` are copies of
+`idn_audio_plugins.dll`. `ffmpeg\`: FFmpeg 8.1's `bin\*.dll`, `ffmpeg.exe`, `ffprobe.exe`
+and `LICENSE.txt` (section 10).
+
+**Debug symbols.** To keep them apart, for each program and DLL (and the plug-in), with
+the MinGW tools: `x86_64-w64-mingw32-objcopy --only-keep-debug FILE FILE.debug`, then
+`x86_64-w64-mingw32-strip --strip-debug --strip-unneeded FILE`, then
+`x86_64-w64-mingw32-objcopy --add-gnu-debuglink=FILE.debug FILE` (run in the folder
+of the `.debug` file). Keep the `.debug` files for each build.

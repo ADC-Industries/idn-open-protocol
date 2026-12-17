@@ -1,10 +1,12 @@
 #!/bin/bash
-# Builds IDN's components for a build "TAG": IDN ships no installers or packages, only
-# programs and plug-ins that applications carry in their own installers
+# Builds IDN's components for a build "TAG". IDN is libraries an application builds into
+# itself from the tagged source: a release carries only the napi tarball and the Android
+# libraries (scripts/release.sh). The programs built here, and their zips, are the lab's,
+# and the check that every program builds for Windows and Linux
 # (docs/WINDOWS-COMPONENTS.md, docs/LINUX-COMPONENTS.md; spec/extensions/idn-node.md
 # §N.12.3). Names carry VER-TAG: the crate version, then the build tag.
 #
-#   scripts/package.sh TAG             the lab's handoff and the release assets
+#   scripts/package.sh TAG             the lab's handoff and the programs' zips
 #   scripts/package.sh --lab TAG       Linux only, for a lab round on Linux: the handoff and
 #                                      the Linux zip; no Windows build
 #   scripts/package.sh --lab-windows TAG
@@ -23,7 +25,9 @@
 #   ROOT/handoff/TAG/                  the lab's handoff: the Linux zip's programs (one build,
 #                                      on Debian 12) with lib/, the lab tools and clips,
 #                                      LAB-TESTS.md, SHA256SUMS
-#   ROOT/Releases/VER-TAG/             the release assets, with SHA256SUMS over them:
+#   ROOT/Releases/VER-TAG/             the build's files, with SHA256SUMS over them (the
+#                                      zips for the lab; the napi tarball and the Android
+#                                      libraries are the release's assets):
 #     idn-windows-x64-VER-TAG.zip         every Windows program, the DLL plug-ins, the
 #                                         drivers, FFmpeg's DLLs, the docs and licences
 #     idn-windows-x64-VER-TAG-symbols.zip their debug symbols (.debug files)
@@ -445,6 +449,8 @@ if [ -n "${ANDROID:-}" ] && todo android; then
   done
   done_step android
 fi
+# (An earlier scripts/release.sh's folder of assets goes: made again from these.)
+rm -rf "$OUT/release"
 (cd "$OUT" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS)
 rm -rf "$STAGE"
 

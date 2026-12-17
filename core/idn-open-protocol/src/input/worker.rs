@@ -306,6 +306,7 @@ impl Worker {
             mc_failed: None,
             channels_requested: None,
             size_requested: None,
+            every_requested: None,
             identify_logged: None,
         })
     }
@@ -464,6 +465,15 @@ impl Worker {
                         let (w, h) = size.unwrap_or((0, 0));
                         let xml = format!(r#"<x_idn_size width="{w}" height="{h}"/>"#);
                         (kind::CONTROL, xml)
+                    }
+                    Command::PictureEvery(every) => {
+                        self.cfg.picture_every = every;
+                        // An extension message: IDN sources only (§E.3).
+                        if self.ext.names().is_empty() {
+                            continue;
+                        }
+                        self.every_requested = every;
+                        (kind::CONTROL, every_xml(every))
                     }
                 };
                 match self.conns.get_mut(&self.active) {
@@ -795,4 +805,10 @@ impl Worker {
         }
         None
     }
+}
+
+/// The live picture-rate request (`adapt/1`, §E.16.2): one picture in `n`, or every
+/// picture again with `n="1"`.
+pub(super) fn every_xml(every: Option<u32>) -> String {
+    format!(r#"<x_idn_every n="{}"/>"#, every.unwrap_or(1))
 }

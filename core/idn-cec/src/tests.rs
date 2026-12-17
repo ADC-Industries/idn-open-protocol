@@ -11,6 +11,8 @@ struct Fake {
     power: Option<u8>,
     /// The sound's answer byte; `None`: the TV refuses the question.
     audio: Option<u8>,
+    /// The Audio System's; `None`: none answers.
+    system: Option<u8>,
     sent: Vec<Vec<u8>>,
 }
 
@@ -34,14 +36,25 @@ impl Bus for FakeBus {
         let mut f = self.0.lock().unwrap();
         f.sent.push(msg.to_vec());
         let back = (msg[0] & 0xf) << 4 | msg[0] >> 4;
+        let to_system = msg[0] & 0xf == AUDIO_SYSTEM;
         match reply {
             None => {
-                // (The mute key changes the TV's mute over.)
+                // (The mute key changes its receiver's mute over.)
                 if msg[1..] == [USER_CONTROL_PRESSED, KEY_MUTE] {
-                    f.audio = f.audio.map(|a| a ^ 0x80);
+                    let a = if to_system {
+                        &mut f.system
+                    } else {
+                        &mut f.audio
+                    };
+                    *a = a.map(|v| v ^ 0x80);
                 }
                 Ok(msg.to_vec())
             }
+            Some(REPORT_AUDIO_STATUS) if to_system => Ok(vec![
+                back,
+                0x7a,
+                f.system.ok_or("the TV didn't answer in time")?,
+            ]),
             Some(REPORT_AUDIO_STATUS) => Ok(vec![back, 0x7a, f.audio.ok_or(REFUSED)?]),
             Some(op) => {
                 let p = f.power.ok_or("the TV didn't answer in time")?;
@@ -57,6 +70,7 @@ fn bus() -> FakeBus {
         own: 4,
         power: Some(1),
         audio: Some(30),
+        system: None,
         sent: Vec::new(),
     })))
 }
@@ -120,7 +134,8 @@ fn the_volume_by_the_remotes_keys() {
         audio(&mut b).unwrap(),
         Audio {
             volume: Some(30),
-            muted: false
+            muted: false,
+            from: AudioFrom::Tv
         }
     );
     assert_eq!(b.sent(), [vec![0x40, 0x71]]);
@@ -143,10 +158,12 @@ fn the_volume_by_the_remotes_keys() {
         audio(&mut b).unwrap(),
         Audio {
             volume: None,
-            muted: true
+            muted: true,
+            from: AudioFrom::Tv
         }
     );
-    // A TV that doesn't say its sound: only changing over works.
+    // Neither the TV nor an Audio System says the sound: both asked; a wanted state by
+    // the Mute Function and Restore Volume Function keys, nothing asked of them after.
     b.set(|f| f.audio = None);
     b.sent();
     assert!(
@@ -154,11 +171,59 @@ fn the_volume_by_the_remotes_keys() {
             .unwrap_err()
             .contains("doesn't say its volume")
     );
-    let e = mute(&mut b, Some(true)).unwrap_err();
-    assert!(e.contains("whether it is muted"), "{e}");
-    assert_eq!(b.sent(), [vec![0x40, 0x71], vec![0x40, 0x71]]);
+    let asked = [vec![0x40, 0x71], vec![0x45, 0x71]];
+    assert_eq!(b.sent(), asked);
+    assert!(mute(&mut b, Some(true)).unwrap());
+    let mut want = asked.to_vec();
+    want.extend([vec![0x40, 0x44, 0x65], let_go.clone()]);
+    assert_eq!(b.sent(), want);
+    assert!(mute(&mut b, Some(false)).unwrap());
+    want.truncate(2);
+    want.extend([vec![0x40, 0x44, 0x66], let_go.clone()]);
+    assert_eq!(b.sent(), want);
     assert!(mute(&mut b, None).unwrap());
     assert_eq!(b.sent(), [key, let_go]);
+}
+
+#[test]
+fn the_sound_from_a_sound_bar_or_receiver() {
+    // The TV refuses, the Audio System answers: its answer, asked of it after the TV.
+    let b = bus();
+    b.set(|f| {
+        f.audio = None;
+        f.system = Some(20);
+    });
+    let want = Audio {
+        volume: Some(20),
+        muted: false,
+        from: AudioFrom::AudioSystem,
+    };
+    assert_eq!(audio(&mut b.clone()).unwrap(), want);
+    let (tv_ask, system_ask) = (vec![0x40, 0x71], vec![0x45, 0x71]);
+    assert_eq!(b.sent(), [tv_ask.clone(), system_ask.clone()]);
+    // A Tv asks whoever said it last first.
+    let tv = Tv::on_bus(b.clone());
+    assert_eq!(tv.audio().unwrap(), want);
+    b.sent();
+    assert_eq!(tv.audio().unwrap(), want);
+    assert_eq!(b.sent(), std::slice::from_ref(&system_ask));
+    // Its mute key goes to it, when the state differs only.
+    assert!(tv.mute(Some(true)).unwrap());
+    assert_eq!(
+        b.sent(),
+        [system_ask.clone(), vec![0x45, 0x44, 0x43], vec![0x45, 0x45]]
+    );
+    assert!(!tv.mute(Some(true)).unwrap());
+    assert_eq!(b.sent(), std::slice::from_ref(&system_ask));
+    // The Audio System gone quiet, the TV answering: the TV, asked first after.
+    b.set(|f| {
+        f.audio = Some(25);
+        f.system = None;
+    });
+    assert_eq!(tv.audio().unwrap().from, AudioFrom::Tv);
+    assert_eq!(b.sent(), [system_ask, tv_ask.clone()]);
+    tv.audio().unwrap();
+    assert_eq!(b.sent(), [tv_ask]);
 }
 
 #[test]

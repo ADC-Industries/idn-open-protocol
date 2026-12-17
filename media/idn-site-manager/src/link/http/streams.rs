@@ -23,7 +23,7 @@ pub(super) async fn machine_stream(
         None => idn_link::stream::Class::Normal,
         Some(c) => match idn_link::stream::class_from(c) {
             Some(c) => c,
-            None => return err(StatusCode::BAD_REQUEST, "class: realtime, normal or bulk"),
+            None => return err(StatusCode::BAD_REQUEST, idn_link::stream::CLASS_REFUSED),
         },
     };
     let user = c.name;

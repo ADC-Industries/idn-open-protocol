@@ -672,6 +672,28 @@ impl Supervisor {
             }
             return None;
         }
+        // The Node's report, for a Site Manager that reaches this machine on the link alone
+        // (its settings read there): the one the trust connection sends, only for the
+        // active site's link.
+        if c.kind == idn_open_protocol::node::command::LINK_NODE_REPORT {
+            let sites = self.node.sites();
+            let slot = c.slot().to_owned();
+            let r = tokio::task::spawn_blocking(move || {
+                if sites.active().is_none_or(|a| a.slot != slot) {
+                    return Err("this machine's active site changed: not answered".to_owned());
+                }
+                sites
+                    .node_report()
+                    .ok_or_else(|| "this needs the IDN Node".to_owned())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(report) => c.answer(true, report.to_xml().into_bytes()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
         // This machine's part of the site's backup to the cloud (§SM.8.2).
         if c.kind == idn_cloud::LINK_CLOUD {
             let (state, payload) = (self.state.clone(), c.payload.clone());

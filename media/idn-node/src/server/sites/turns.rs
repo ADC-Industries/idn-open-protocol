@@ -190,7 +190,7 @@ impl NodeCore {
             || since.elapsed() < wait
             || Instant::now() < *next_look
             || self.site_locked()
-            || runs_own_site(&s)
+            || self.runs_own_site_now(&s)
         {
             return;
         }

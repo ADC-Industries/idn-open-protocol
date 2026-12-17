@@ -1,17 +1,20 @@
 #!/bin/bash
-# A release's assets, after scripts/package.sh [--napi] TAG (--napi builds the napi
-# tarball): checks ROOT/Releases/VER-TAG against its SHA256SUMS, adds the napi tarball
-# when one of this version is built, writes SHA256SUMS again over everything, and prints
-# the command that attaches them to the GitHub release of the tag vVER-TAG (made with the
-# source, scripts/dev/export-public.sh). It publishes nothing itself: no crates.io, no npm,
-# no upload unless you run the printed command.
+# A release's assets, after scripts/package.sh --napi --android TAG: checks
+# ROOT/Releases/VER-TAG against its SHA256SUMS, puts the assets alone in
+# ROOT/Releases/VER-TAG/release with a SHA256SUMS of their own, and prints the command
+# that attaches them to the GitHub release of the tag vVER-TAG (made with the source,
+# scripts/dev/export-public.sh). It publishes nothing itself: no crates.io, no npm, no
+# upload unless you run the printed command.
 #
 #   scripts/release.sh TAG
 #
-# The assets (spec/extensions/idn-node.md §N.12.3): idn-windows-x64-VER-TAG.zip and
-# idn-linux-x64-VER-TAG.zip with their -symbols zips, the Android libraries when package.sh made
-# them (--android), adc-industries-idn-site-manager-VER.tgz, SHA256SUMS. The Site Manager
-# sidecar image is not an asset: integrators build it from its Dockerfile.
+# The assets (spec/extensions/idn-node.md §N.12.3): IDN is libraries an application
+# builds into itself from the tagged source, so a release carries only what is not built
+# with cargo alone: adc-industries-idn-site-manager-VER.tgz (the napi binding),
+# idn-android-VER-TAG.aar and idn-iem-VER-TAG.aar (the Android libraries), SHA256SUMS.
+# The zips of built programs package.sh makes beside them are the lab's (and the check
+# that every program builds for Windows and Linux): never attached. The Site Manager
+# sidecar image is not an asset either: integrators build it from its Dockerfile.
 #
 # IDN has no update product of its own (idn-site-manager.md §SM.9): a carrying
 # application signs its own releases with tools/idn-release; nothing here is signed.
@@ -52,9 +55,18 @@ elif [ -f "$NAPI" ]; then
 else
   echo "release: no napi tarball for $VER ($NAPI): IDN_BUILD=$TAG scripts/build-napi.sh makes it" >&2
 fi
+rm -rf "$OUT/release"
 (cd "$OUT" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
-echo "release assets for v$VT in $OUT:"
-(cd "$OUT" && cut -c1-16,65- SHA256SUMS)
+# The assets alone: the napi tarball and the Android libraries, never the programs' zips.
+REL="$OUT/release"
+mkdir -p "$REL"
+for f in "$OUT/$NAPI_NAME" "$OUT/idn-android-$VT.aar" "$OUT/idn-iem-$VT.aar"; do
+  [ -f "$f" ] || { echo "release: no $f (scripts/package.sh --napi --android $TAG makes it)" >&2; exit 1; }
+  cp "$f" "$REL/"
+done
+(cd "$REL" && sha256sum -- * > SHA256SUMS)
+echo "release assets for v$VT in $REL:"
+(cd "$REL" && cut -c1-16,65- SHA256SUMS)
 echo
 echo "To attach them to the GitHub release (after the tag and its release exist):"
-echo "  gh release upload v$VT --repo ADC-Industries/idn-open-protocol $OUT/*"
+echo "  gh release upload v$VT --repo ADC-Industries/idn-open-protocol $REL/*"

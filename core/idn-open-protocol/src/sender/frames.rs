@@ -486,7 +486,7 @@ pub(super) fn parse_wants(e: &crate::control::Element, low: bool) -> Wants {
     let every = e
         .attr("x_idn_every")
         .and_then(|v| v.parse::<u32>().ok())
-        .filter(|n| (2..=600).contains(n));
+        .filter(|n| EVERY_RANGE.contains(n));
     let regions = e.attr("x_idn_regions") == Some("1");
     let mc_encrypted = e.attr("x_idn_mc") == Some("1");
     let aac = e
@@ -575,7 +575,11 @@ pub(super) fn sdk_at_least(sdk: &str, min: [u32; 2]) -> bool {
 /// The size a receiver gets: inside the size it asked for (keeping the aspect ratio,
 /// even, never up, §E.16.2), or the 640-wide proxy (§1.5), or the picture's own.
 pub(super) fn target_size(f: &MediaFrame, w: &Wants) -> (usize, usize) {
-    let (fw, fh) = (f.width, f.height);
+    fit_size((f.width, f.height), w)
+}
+
+/// [`target_size`] for a picture of `fw` × `fh`.
+pub(super) fn fit_size((fw, fh): (usize, usize), w: &Wants) -> (usize, usize) {
     if let Some((mw, mh)) = w.size {
         let s = (mw as f64 / fw.max(1) as f64).min(mh as f64 / fh.max(1) as f64);
         if s < 1.0 {

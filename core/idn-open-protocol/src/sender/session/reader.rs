@@ -14,6 +14,8 @@ pub(super) struct Reader {
     keyframe_requests: Arc<std::sync::atomic::AtomicUsize>,
     /// A size the receiver asks for (`adapt/1`, §E.16.2).
     size: Arc<Mutex<Option<SizeRequest>>>,
+    /// A picture rate the receiver asks for (`adapt/1`, §E.16.2).
+    every: Arc<Mutex<Option<EveryRequest>>>,
     /// Set when the receiver asks for a whole picture (`regions/1`, §E.15.4).
     refresh: Option<Arc<AtomicBool>>,
     client: Arc<ClientShared>,
@@ -89,6 +91,7 @@ impl Reader {
             metadata: metadata.clone(),
             keyframe_requests: heard.keyframe_requests.clone(),
             size: heard.size_req.clone(),
+            every: heard.every_req.clone(),
             refresh,
             client: cx.client.clone(),
             creds: cx.session_creds.clone(),
@@ -118,6 +121,7 @@ impl Reader {
             metadata,
             keyframe_requests,
             size: reader_size,
+            every: reader_every,
             refresh: reader_refresh,
             client,
             sc,
@@ -249,6 +253,14 @@ impl Reader {
                         .zip(num("height"))
                         .filter(|&(w, h)| w > 0 && h > 0);
                     *reader_size.lock_ok() = Some(s);
+                }
+                // A new picture rate (§E.16.2): one in `n`; 0 or 1 = every picture again.
+                // Like `x_idn_size`, from any IDN receiver.
+                "x_idn_every" if !client.ext.lock_ok().names().is_empty() => {
+                    if let Some(n) = e.attr("n").and_then(|v| v.parse::<u32>().ok()) {
+                        let n = (n > 1).then(|| n.min(*EVERY_RANGE.end()));
+                        *reader_every.lock_ok() = Some(n);
+                    }
                 }
                 // Messages a receiver lost on encrypted multicast (§E.17.6): from one
                 // that took it (`x_idn_mc="1"`, §E.17.2).

@@ -177,6 +177,8 @@ pub struct SetEntry {
     /// The entry this one was changed beside at the same time (two campuses): both kept
     /// until either changes or goes.
     pub conflict_of: Option<String>,
+    /// Of such a second: the campus (its sync id) whose change made it, when known.
+    pub conflict_by: Option<String>,
     /// When a choice between it and the entry kept beside it last settled it (Unix ms; 0
     /// never): of two choices, the newer holds.
     pub chosen_at: u64,
@@ -414,6 +416,9 @@ pub struct Index {
     /// Per item, set or entry, the campuses that no longer have it while it stays here
     /// (`[{"campus", "name", "at"}]`; the sync's, not kept in the index).
     pub(crate) far_gone: BTreeMap<String, Value>,
+    /// The sync's campuses (this one too), by id, with their names (`null` until said;
+    /// the sync's, not kept in the index).
+    pub(crate) campus_names: BTreeMap<String, Value>,
     /// The sets' events (`set_changed`), the last [`SET_EVENTS_KEPT`], for catching up
     /// ([`Index::set_changes`]; not kept in the file).
     pub(crate) set_events: VecDeque<Change>,
@@ -640,8 +645,8 @@ fn id_field(v: &Value, k: &str) -> Option<String> {
 }
 
 impl SetEntry {
-    /// As the library answers and keeps it: `{"id", "kind", "name", "item"?, "data"?,
-    /// "rev", "conflict_of"?}`.
+    /// As the library keeps it: `{"id", "kind", "name", "item"?, "data"?, "rev",
+    /// "conflict_of"?, "conflict_by"? (the campus's id), "chosen_at"?}`.
     pub fn to_json(&self) -> Value {
         let mut v = json!({"id": self.id, "kind": self.kind, "name": self.name, "rev": self.rev});
         if let Some(i) = &self.item {
@@ -653,13 +658,17 @@ impl SetEntry {
         if let Some(c) = &self.conflict_of {
             v["conflict_of"] = json!(c);
         }
+        if let Some(c) = &self.conflict_by {
+            v["conflict_by"] = json!(c);
+        }
         if self.chosen_at != 0 {
             v["chosen_at"] = json!(self.chosen_at);
         }
         v
     }
 
-    /// As kept (`None`: no id). An `item` or `conflict_of` that isn't an id is left out.
+    /// As kept or answered (`None`: no id). An `item` or `conflict_of` that isn't an id
+    /// is left out; `conflict_by` is the campus's id, or `{"campus"}` as answered.
     pub fn from_json(v: &Value) -> Option<SetEntry> {
         Some(SetEntry {
             id: id_field(v, "id")?,
@@ -669,6 +678,8 @@ impl SetEntry {
             data: v.get("data").filter(|d| !d.is_null()).cloned(),
             rev: v["rev"].as_u64().unwrap_or(0),
             conflict_of: id_field(v, "conflict_of"),
+            conflict_by: id_field(v, "conflict_by")
+                .or_else(|| id_field(&v["conflict_by"], "campus")),
             chosen_at: v["chosen_at"].as_u64().unwrap_or(0),
         })
     }

@@ -260,12 +260,18 @@ impl State {
                 .collect();
         }
         let keys = crate::settings::copy_keys(&groups)?;
+        // Its report on the trust connection, else asked over the link.
         let report = self
             .authority
-            .node_reports()
-            .into_iter()
-            .find(|r| r.fingerprint == from)
-            .ok_or("the machine to copy from isn't reporting now (offline, or no IDN Node)")?;
+            .node_report_now(from, crate::settings::REPORT_OVER_LINK_WAIT)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotConnected {
+                    "the machine to copy from isn't reporting now (offline, or no IDN Node)"
+                        .to_owned()
+                } else {
+                    format!("the machine to copy from: {e}")
+                }
+            })?;
         let values = crate::settings::values_of(&report.report);
         let mut out: serde_json::Map<String, serde_json::Value> = keys
             .iter()

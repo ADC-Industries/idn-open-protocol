@@ -12,6 +12,7 @@
 pub mod clock;
 pub mod events;
 pub mod health;
+pub mod keepup;
 pub mod offsite;
 pub mod player;
 pub mod screen;
@@ -69,10 +70,23 @@ pub struct Config {
     /// off unless set.
     #[serde(default)]
     pub local_port: Option<u16>,
+    /// The most the decoder is asked to take: `auto` (stepped down when the device can't
+    /// keep up), `none`, or a limit (`2160p30`, `1080p60`). The screen's `decode_limit`
+    /// setting, when the site sets one, wins.
+    #[serde(default = "decode_limit")]
+    pub decode_limit: String,
+    /// The system build (`Build.FINGERPRINT`): an update forgets the steps the decoders
+    /// took.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 fn lan_port() -> u16 {
     idn_common::ports::DISPLAY_LAN
+}
+
+fn decode_limit() -> String {
+    "auto".into()
 }
 
 impl Config {
@@ -235,6 +249,13 @@ impl Display {
                 "name: 1 to 64 characters",
             ));
         }
+        let Some(decode_limit) = idn_display_proto::proto::DecodeLimit::parse(&config.decode_limit)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "decode_limit: auto, none, or a limit (2160p30, 1080p60)",
+            ));
+        };
         std::fs::create_dir_all(&config.state_dir)?;
         let cache = config
             .cache_dir
@@ -248,6 +269,10 @@ impl Display {
             secure: None,
             folders: vec![cache.clone(), config.state_dir.clone()],
             surface: (config.width, config.height),
+            state_dir: Some(config.state_dir.clone()),
+            fingerprint: config.fingerprint.clone(),
+            decode_limit,
+            keepup: keepup::KeepUpSettings::default(),
         };
         #[cfg(target_os = "android")]
         let (video, player) = {
@@ -475,6 +500,12 @@ impl Display {
         }
     }
 
+    /// Forgets the steps down the decoder took (`auto`): the sender is asked for the
+    /// screen's size again.
+    pub fn reset_decode_limit(&self) {
+        self.hub.player.reset_decode_limit();
+    }
+
     /// Joins a site: `code` (a pairing code, on the LAN), `token` (`IDNJ1-…`), or
     /// `approval` (asks; an administrator approves).
     pub fn join(&self, how: &str, value: &str) -> io::Result<()> {
@@ -581,11 +612,7 @@ mod jni_api {
 
     /// `f` with a panic caught: logged, thrown to the app as an `IllegalStateException`,
     /// and `default` returned, so one failed call doesn't end the signage app mid-service.
-    fn guard<'l, T>(
-        env: &mut JNIEnv<'l>,
-        default: T,
-        f: impl FnOnce(&mut JNIEnv<'l>) -> T,
-    ) -> T {
+    fn guard<'l, T>(env: &mut JNIEnv<'l>, default: T, f: impl FnOnce(&mut JNIEnv<'l>) -> T) -> T {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
             Ok(t) => t,
             Err(p) => {
@@ -859,6 +886,21 @@ mod jni_api {
         })
     }
 
+    /// `resetDecodeLimit()`: the steps down the decoder took forgotten.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeResetDecodeLimit<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        h: jlong,
+    ) {
+        guard(&mut env, (), |_| {
+            // SAFETY: the Kotlin object's live handle.
+            if let Some(d) = unsafe { display(h) } {
+                d.reset_decode_limit();
+            }
+        })
+    }
+
     /// `screenSize(width, height)`: the display's mode changed.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeScreenSize<'l>(
@@ -940,6 +982,7 @@ mod tests {
             .collect();
         let mut rust = config_fields();
         assert!(rust.contains(&"local_port"), "{rust:?}");
+        assert!(rust.contains(&"decode_limit"), "{rust:?}");
         kotlin.sort_unstable();
         rust.sort_unstable();
         assert_eq!(kotlin, rust, "IdnConfig.toJson's keys vs Config's fields");
@@ -957,6 +1000,18 @@ mod tests {
         let c = config(std::path::Path::new("/tmp/x"));
         assert_eq!(c.receiver_name(), "LOBBY-LEFT (Display)");
         assert_eq!(c.codecs(), [Codec::Hevc, Codec::H264]);
+        // Automatic unless the app says.
+        assert_eq!(c.decode_limit, "auto");
+    }
+
+    #[test]
+    fn a_decode_limit_the_display_does_not_take_is_refused() {
+        let dir = std::env::temp_dir().join(format!("idn-android-limit-{}", std::process::id()));
+        let mut c = config(&dir);
+        c.lan_port = 0;
+        c.decode_limit = "4k".into();
+        assert!(Display::start(c).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

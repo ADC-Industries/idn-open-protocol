@@ -69,10 +69,10 @@ pub struct Config {
     /// made from the restored keys for its Node.
     pub restored: bool,
     /// This machine: its device key's SPKI (hex) and its name
-    /// (`NodeCore::device_spki_hex`), for its certificate after a restore, and (given here)
-    /// at a start where the site never had it, so its Node is in the site with no code or
-    /// approval (the Node told this Site Manager's folder: `idn_node::host::Handle::
-    /// set_own_site_manager`). Its own members never stop a restore. `None`: from
+    /// (`idn_node::host::device_spki_hex`), for its certificate after a restore, and (given
+    /// here) at a start where the site never had it, so its Node is in the site with no
+    /// code or approval (the Node told this Site Manager's folder: `idn_node::host::Config::
+    /// own_site_manager`). Its own members never stop a restore. `None`: from
     /// `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME` (as the Node sets them for the Site
     /// Manager it runs), after a restore only.
     pub host: Option<(String, String)>,

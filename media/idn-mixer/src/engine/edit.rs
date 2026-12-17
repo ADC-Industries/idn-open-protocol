@@ -1,15 +1,15 @@
 //! Clip editing (§M.37): an offline desk's edit list of the loaded recording, with its
 //! history ([`crate::record::edit`]), as commands, the state's `edit` and events. A list
 //! is kept locally (in the desk's folder of local versions for the recording, on this
-//! machine only: where a new one starts unless `edit_open` gives `store`) or with the
-//! recording (its folder), as mix
-//! versions are (§M.36); a name kept in both places is the local one. Each step, undo
+//! machine only) or with the recording (its folder), as mix versions are (§M.36); a
+//! name kept in both places is the local one. A new list is made only where `edit_open`
+//! gives `store`: opening a name the recording hasn't is refused. Each step, undo
 //! and redo that changed a list is `edit_changed {edit, rev, changed, removed, added,
 //! markers, description, by}` on the push channel; a list opened or closed is
-//! `edit_opened {name}`; one moved between the two places is `edit_stored {recording,
-//! name, store}`. A list open is held by its desk ([`Hold`]): a second desk of the
-//! machine is refused it. Each change that moved sound along the timeline moves the
-//! lines of the mix versions made on the list's timeline with it.
+//! `edit_opened {name, made?}`; one moved between the two places is `edit_stored
+//! {recording, name, store}`. A list open is held by its desk ([`Hold`]): a second desk
+//! of the machine is refused it. Each change that moved sound along the timeline moves
+//! the lines of the mix versions made on the list's timeline with it.
 
 use super::*;
 use crate::record::edit::{
@@ -362,6 +362,11 @@ fn no_list(name: &str) -> String {
     format!("name: the recording has no edit list {name}")
 }
 
+/// Said when `edit_open` with no `store` names a list the recording hasn't.
+fn not_made(name: &str) -> String {
+    format!("{} (give store to make one)", no_list(name))
+}
+
 /// Both names a list's; `to` taken (in either place) refused by the caller.
 fn names_ok(from: &str, to: &str) -> Result<(), String> {
     if !ed::list_name_ok(from) {
@@ -410,17 +415,23 @@ fn place(
     }
 }
 
-/// `edit_opened {name}` (null: none open, the recording as recorded).
-fn say_opened(sh: &Shared, name: Option<&str>) {
+/// `edit_opened {name, made?}` (null: none open, the recording as recorded; `made`: the
+/// list was made as it was opened).
+fn say_opened(sh: &Shared, name: Option<&str>, made: bool) {
     let text = match name {
+        Some(n) if made => format!("Edit list {n} made and open"),
         Some(n) => format!("Edit list {n} open"),
         None => "No edit list open: the recording as recorded".to_owned(),
     };
+    let mut fields = json!({ "name": name });
+    if made {
+        fields["made"] = json!(true);
+    }
     sh.events.put(idn_web::problems::event(
         "edit_opened",
         "info",
         &text,
-        json!({ "name": name }),
+        fields,
     ));
 }
 
@@ -618,19 +629,23 @@ impl Console {
             .find(|s| self.edit_folder(here, *s).join(&file).is_file())
     }
 
-    /// [`Self::edit_open_in`] with no store asked for: a new list made locally.
+    /// [`Self::edit_open_in`] with no store: the list `name` opened where it is kept,
+    /// never made (one the recording hasn't is refused); `None`: none open.
     pub fn edit_open(&self, name: Option<&str>) -> Result<(), String> {
-        self.edit_open_in(name, None)
+        self.edit_open_in(name, None).map(drop)
     }
 
     /// The edit list an offline desk edits on the loaded recording (§M.37): `name`,
     /// opened where it is kept (this machine first, then the recording's folder; a
-    /// `store` that isn't that is refused: [`Self::edit_store`] moves it), or made in
-    /// `store` when the recording has none of that name (default [`Store::Local`]: on
-    /// this machine only); `None`: none, the recording as recorded. Refused while
-    /// another desk of the machine has that list open; held by this one until it lets
-    /// it go. Ends a gesture. Event `edit_opened {name}`.
-    pub fn edit_open_in(&self, name: Option<&str>, store: Option<Store>) -> Result<(), String> {
+    /// `store` that isn't that is refused: [`Self::edit_store`] moves it); when the
+    /// recording has none of that name, made in `store` ([`Store::Local`]: on this
+    /// machine only), and refused with no `store`. Refused too, when not kept on this
+    /// machine, while another machine has a list of that name open (marked beside the
+    /// recording): no second list of one name is made. `None`: none, the recording as
+    /// recorded. Refused while another desk of the machine has that list open; held by
+    /// this one until it lets it go. Ends a gesture. Event `edit_opened {name, made?}`.
+    /// Whether the list was made.
+    pub fn edit_open_in(&self, name: Option<&str>, store: Option<Store>) -> Result<bool, String> {
         let here = self.edit_here()?;
         let Some(n) = name else {
             if store.is_some() {
@@ -639,10 +654,10 @@ impl Console {
             let was = self.shared.edits.open.lock_ok().take();
             if was.is_some() {
                 self.edit_plays(&[]);
-                say_opened(&self.shared, None);
+                say_opened(&self.shared, None, false);
                 self.bump();
             }
-            return Ok(());
+            return Ok(false);
         };
         if !ed::list_name_ok(n) {
             return Err(format!("name: {NAME_WORDS}"));
@@ -663,12 +678,20 @@ impl Console {
                 return Err(elsewhere(o.store));
             }
             o.edit.gesture_end();
-            return Ok(());
+            return Ok(false);
         }
-        let store = match (self.edit_found(&here, n), store) {
+        let found = self.edit_found(&here, n);
+        // (One another machine has open may not be in the recording's folder here yet: a
+        // list made here meanwhile would be a second one of its name.)
+        let held = || idn_library::recording::held_by(&here.dir, n).map(|by| held_on(n, &by));
+        let store = match (found, store) {
             (Some(f), Some(s)) if f != s => return Err(elsewhere(f)),
             (Some(f), _) => f,
-            (None, s) => s.unwrap_or(Store::Local),
+            (None, None) => return Err(held().unwrap_or_else(|| not_made(n))),
+            (None, Some(s)) => match held() {
+                Some(e) => return Err(e),
+                None => s,
+            },
         };
         let folder = self.edit_folder(&here, store);
         let hold = Hold::take(&folder, n)?.ok_or_else(|| held_elsewhere(n))?;
@@ -683,9 +706,23 @@ impl Console {
         });
         drop(slot);
         self.edit_plays(&[]);
-        say_opened(&self.shared, Some(n));
+        let made = found.is_none();
+        say_opened(&self.shared, Some(n), made);
         self.bump();
-        Ok(())
+        Ok(made)
+    }
+
+    /// The list `name` an offline desk is started on (`OfflineConfig::edit`): opened
+    /// as [`Self::edit_open`] opens it; one the recording hasn't is not made, the desk
+    /// started with none open (said in the log).
+    pub(super) fn edit_start(&self, name: &str) -> Result<(), String> {
+        match self.edit_open(Some(name)) {
+            Err(e) if e == not_made(name) => {
+                idn_open_protocol::log::log(&format!("mixer: no edit list open ({e})"));
+                Ok(())
+            }
+            r => r,
+        }
     }
 
     /// One step of the list open (§M.37): `ops` (`[{"op": "split", …}, …]`) all done or
@@ -1029,7 +1066,7 @@ impl Console {
             true
         });
         if renamed {
-            say_opened(&self.shared, Some(to));
+            say_opened(&self.shared, Some(to), false);
         }
         self.bump();
         Ok(())
@@ -1214,14 +1251,15 @@ impl Console {
         }
         *slot = None;
         drop(slot);
-        say_opened(&self.shared, None);
+        say_opened(&self.shared, None, false);
         self.bump();
     }
 
     /// An edit command by name and JSON body (`POST /api/v1/<cmd>`), `by` the caller's
     /// name when known: its answer (a step's for `edit`, `edit_undo` and `edit_redo`, the
     /// list for `edit_get`, the steps for `edit_history`, `{versions}` for `edit_delete`
-    /// (the mix versions made on the list, that name it no more), else `{}`).
+    /// (the mix versions made on the list, that name it no more), `{made: true}` for an
+    /// `edit_open` that made the list, else `{}`).
     pub(super) fn edit_command(
         &self,
         cmd: &str,
@@ -1252,8 +1290,13 @@ impl Console {
                     Some(s) => Some(Store::parse(s).ok_or("store: \"local\" or \"library\"")?),
                     None => None,
                 };
-                self.edit_open_in(name.as_deref(), store)
-                    .map(|()| json!({}))
+                self.edit_open_in(name.as_deref(), store).map(|made| {
+                    if made {
+                        json!({ "made": true })
+                    } else {
+                        json!({})
+                    }
+                })
             }
             C::EditGet {
                 name,

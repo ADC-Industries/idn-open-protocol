@@ -232,6 +232,9 @@ struct Heard {
     low: Arc<AtomicBool>,
     /// A size the receiver asked for later (`adapt/1`, §E.16.2): Some(None) = full again.
     size_req: Arc<Mutex<Option<SizeRequest>>>,
+    /// A picture rate the receiver asked for later (`<x_idn_every/>`, §E.16.2):
+    /// Some(None) = every picture again.
+    every_req: Arc<Mutex<Option<EveryRequest>>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -308,7 +311,10 @@ pub(super) fn sound_sent_before(
     if !(f.planes.is_empty() && f.hx_video.is_none() && !f.audio.is_empty()) {
         return false;
     }
-    if sent.iter().any(|s| std::ptr::eq(s.as_ptr(), Arc::as_ptr(f))) {
+    if sent
+        .iter()
+        .any(|s| std::ptr::eq(s.as_ptr(), Arc::as_ptr(f)))
+    {
         return true;
     }
     if sent.len() >= FrameQueue::MAX {
@@ -424,13 +430,16 @@ impl Incoming {
 }
 
 /// What the receiver wants for this frame (none before its ndi_enabled_streams): its
-/// choice, with the low stream and a size it asked for later, and only the transports and
-/// sound formats this session can give.
+/// choice, with the low stream and a size and picture rate it asked for later, and only
+/// the transports and sound formats this session can give.
 fn wants_now(cx: &Ctx, heard: &Heard) -> Option<Wants> {
     let mut wn = heard.wants.lock_ok().clone()?;
     wn.low = heard.low.load(Ordering::Relaxed);
     if let Some(s) = *heard.size_req.lock_ok() {
         wn.size = s;
+    }
+    if let Some(n) = *heard.every_req.lock_ok() {
+        wn.every = n;
     }
     if cx.secure {
         // On a link, multicast stays the receiver's choice (§E.11.5).
@@ -470,6 +479,7 @@ impl<'a> FrameLoop<'a> {
                 since: Instant::now(),
                 keyframes_seen: 0,
                 told_hx: cfg.hx,
+                source: (0, 0),
             },
             mc_keys_sent: 0,
             mc_member: None,
@@ -672,8 +682,10 @@ impl<'a> FrameLoop<'a> {
         }
         // A preview's one picture in N (`x_idn_every`): the others not scaled or encoded
         // for it (one IDN Remote preview of a 1080p30 screen was 13%
-        // of a core in the capture, for a picture every 2 s).
-        if wants.video && !f.planes.is_empty() {
+        // of a core in the capture, for a picture every 2 s). Not for a receiver of a
+        // shared encoder: its encoder drops them before encoding (§E.18.3), and what
+        // comes from there (SpeedHQ while it can't encode included) is all to go.
+        if wants.video && !f.planes.is_empty() && self.coding.coded.is_none() {
             self.offered += 1;
             if let Some(n) = wn.every
                 && !(self.offered - 1).is_multiple_of(u64::from(n))
@@ -820,9 +832,11 @@ fn count_sent(client: &ClientShared, msgs: &[(bool, Vec<u8>)]) {
 /// for each receiver on it as for each receiver of its own (§8.3.6.1).
 fn count_group_share(client: &ClientShared, s: &GroupShare) {
     let t = &client.totals;
-    t.video_frames.fetch_add(s.video_messages, Ordering::Relaxed);
+    t.video_frames
+        .fetch_add(s.video_messages, Ordering::Relaxed);
     t.video_bytes.fetch_add(s.video_bytes, Ordering::Relaxed);
-    t.audio_frames.fetch_add(s.audio_messages, Ordering::Relaxed);
+    t.audio_frames
+        .fetch_add(s.audio_messages, Ordering::Relaxed);
     t.audio_bytes.fetch_add(s.audio_bytes, Ordering::Relaxed);
 }
 

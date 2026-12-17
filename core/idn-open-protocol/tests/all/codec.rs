@@ -35,6 +35,8 @@ struct Mock {
     no_keys: AtomicBool,
     /// The rig's pictures carry their sound.
     sound: AtomicBool,
+    /// The picture rates encoders were opened at ([`RateEnc`]).
+    rates: Mutex<Vec<(u32, u32)>>,
 }
 
 struct MockEncoder {
@@ -131,6 +133,25 @@ impl EncoderFactory for Enc {
             cfg.bitrate >= 500_000 && cfg.keyframe_interval == 50,
             "{cfg:?}"
         );
+        self.0.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(MockEncoder {
+            mock: self.0.clone(),
+            n: 0,
+        }))
+    }
+}
+
+/// The same, noting each encoder's picture rate, with its keyframes 2 s apart at that rate.
+struct RateEnc(Arc<Mock>);
+impl EncoderFactory for RateEnc {
+    fn codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+    fn open(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
+        let (num, den) = cfg.frame_rate;
+        let fps = f64::from(num) / f64::from(den.max(1));
+        assert_eq!(cfg.keyframe_interval, (fps * 2.0).round() as u32, "{cfg:?}");
+        self.0.rates.lock_ok().push(cfg.frame_rate);
         self.0.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(MockEncoder {
             mock: self.0.clone(),
@@ -906,4 +927,113 @@ fn pictures_only_on_the_gpu_are_encoded_from_there() {
     );
     assert!(from_gpu.load(Ordering::Relaxed) > 30);
     assert!(!wanted, "samples asked for in memory");
+}
+
+/// An input asking for one picture in N (`x_idn_every`, §E.16.2).
+fn input_every(port: u16, every: Option<u32>) -> Arc<Input> {
+    Arc::new(
+        Input::open(InputConfig {
+            // The encoders are what is tested: over the connection (not §E.26's ring).
+            machine: false,
+            link: Some(LinkConfig::ephemeral()),
+            codec: Some(CodecInput::new(Arc::new(Dec), CodecUse::Prefer)),
+            picture_every: every,
+            ..InputConfig::new(&format!("127.0.0.1:{port}"))
+        })
+        .unwrap(),
+    )
+}
+
+/// The compressed pictures among `g`.
+fn compressed(g: &Got) -> usize {
+    g.iter().filter(|p| &p.0 == b"H264").count()
+}
+
+/// Inputs asking for one picture in two share an encoder running at half the rate (the
+/// others dropped before it, §E.18.3), apart from the one at the full rate: every access
+/// unit they get follows the one before (the stand-in decoder refuses a gap), about half
+/// as many as the full-rate input's.
+#[test]
+fn one_picture_in_two_is_an_encoder_at_half_the_rate() {
+    let r = rig_with(CodecPolicy::Offer, 320, 180, |m| Arc::new(RateEnc(m)));
+    let inputs = [
+        input_every(r.port, Some(2)),
+        input_every(r.port, Some(2)),
+        input_every(r.port, None),
+    ];
+    // (Settled first: SpeedHQ until codec/1 is agreed.)
+    collect(&inputs, 1.0);
+    let got = collect(&inputs, 3.0);
+    for g in &got {
+        assert!(
+            last_fourccs(g).iter().all(|f| f == b"H264"),
+            "{:?}",
+            last_fourccs(g)
+        );
+    }
+    for i in &inputs {
+        let st = i.stats();
+        assert_eq!(st.video_errors, 0, "{st:?}");
+    }
+    let (half, full) = (compressed(&got[0]), compressed(&got[2]));
+    assert!(full > 50, "{full} pictures at the full rate");
+    // (About half: within a quarter, the machine may be loaded.)
+    assert!(
+        half * 8 >= full * 3 && half * 8 <= full * 5,
+        "{half} at one in two, {full} at the full rate"
+    );
+    assert_eq!(r.mock.opened.load(Ordering::Relaxed), 2);
+    let mut rates = r.mock.rates.lock_ok().clone();
+    rates.sort();
+    assert_eq!(rates, [(25, 1), (25, 2)]);
+}
+
+/// The picture rate changes without reconnecting (`<x_idn_every/>`, §E.16.2): the input
+/// moves to an encoder at the new rate, starting on a keyframe, and back.
+#[test]
+fn the_picture_rate_changes_on_a_live_request() {
+    let r = rig_with(CodecPolicy::Offer, 320, 180, |m| Arc::new(RateEnc(m)));
+    let i = input_every(r.port, None);
+    collect(std::slice::from_ref(&i), 1.0);
+    let before = compressed(&collect(std::slice::from_ref(&i), 2.0)[0]);
+    i.set_picture_every(Some(2));
+    collect(std::slice::from_ref(&i), 0.5);
+    let half = compressed(&collect(std::slice::from_ref(&i), 2.0)[0]);
+    i.set_picture_every(None);
+    collect(std::slice::from_ref(&i), 0.5);
+    let after = compressed(&collect(std::slice::from_ref(&i), 2.0)[0]);
+    assert!(
+        before > 35 && after > 35,
+        "{before} then {after} at the full rate"
+    );
+    assert!(
+        half * 8 >= before * 3 && half * 8 <= before * 5,
+        "{half} at one in two, {before} at the full rate"
+    );
+    let st = i.stats();
+    assert_eq!(st.video_errors, 0, "{st:?}");
+    assert_eq!(st.reconnects, 0, "{st:?}");
+    assert!(r.mock.rates.lock_ok().contains(&(25, 2)));
+}
+
+/// A size asked for that doesn't make the picture smaller (a display asking for its
+/// screen's size) shares the full picture's encoder.
+#[test]
+fn a_size_no_smaller_than_the_picture_shares_the_full_encoder() {
+    let r = rig(CodecPolicy::Offer);
+    let inputs = [
+        input(r.port, Some(CodecUse::Prefer), Some((640, 360))),
+        input(r.port, Some(CodecUse::Prefer), None),
+    ];
+    collect(&inputs, 1.0);
+    let got = collect(&inputs, 2.0);
+    for g in &got {
+        assert!(
+            last_fourccs(g).iter().all(|f| f == b"H264"),
+            "{:?}",
+            last_fourccs(g)
+        );
+        assert_eq!(g.last().unwrap().1, 320);
+    }
+    assert_eq!(r.mock.opened.load(Ordering::Relaxed), 1);
 }

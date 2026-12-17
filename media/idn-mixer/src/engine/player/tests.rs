@@ -31,6 +31,15 @@ fn the_player_plays_onto_the_patched_channels() {
     })
     .unwrap();
     assert_eq!(c.tracks()[0]["folder"], "Song", "{:?}", c.tracks());
+    let stems = c.tracks()[0]["stems"].clone();
+    assert!(
+        stems
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["role"] == "drums" && s["file"] == "drums.wav"),
+        "{stems}"
+    );
     c.player_patch("Drums", Some(1)).unwrap();
     c.player_patch("click", Some(2)).unwrap();
     assert!(c.player_patch("bass", Some(9)).is_err());

@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -50,6 +51,12 @@ data class IdnConfig(
     /** Also the open display API on this device's loopback, on this port (any app on the
      *  device could use it); null: none. */
     val localPort: Int? = null,
+    /** The most the decoder is asked to take: `auto` (the sender asked for no more than
+     *  the screen's size, then less, step by step, while the device can't keep up),
+     *  `none` (the screen's size, whatever happens), or a fixed limit such as `2160p30`
+     *  or `1080p60`. The screen's `decode_limit` setting, when the site sets one, wins.
+     *  [IdnDisplay.resetDecodeLimit] forgets the steps taken. */
+    val decodeLimit: String = "auto",
 ) {
     // (The keys are the native library's `Config` fields: a Rust test reads them here.)
     internal fun toJson(): String {
@@ -64,6 +71,9 @@ data class IdnConfig(
         discoveryServer?.let { j.put("discovery_server", it) }
         lanPort?.let { j.put("lan_port", it) }
         localPort?.let { j.put("local_port", it) }
+        j.put("decode_limit", decodeLimit)
+        // The system build: an update forgets the steps the decoders took.
+        j.put("fingerprint", Build.FINGERPRINT ?: "")
         return j.toString()
     }
 }
@@ -179,6 +189,10 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
      */
     fun command(name: String, body: JSONObject = JSONObject()): JSONObject =
         JSONObject(withH { nativeCommand(it, name, body.toString()) } ?: "{}")
+
+    /** Forgets the steps down the decoder took under `auto`: the sender is asked for the
+     *  screen's size again, and the device is judged again from there. */
+    fun resetDecodeLimit() = withLive { nativeResetDecodeLimit(it) }
 
     /** Shows `source` (`HOST (name)`, a routing source, or `address:port`); "": nothing. */
     fun feed(source: String): JSONObject =
@@ -313,6 +327,7 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
         @JvmStatic private external fun nativeStop(h: Long)
         @JvmStatic private external fun nativeSetSurface(h: Long, surface: android.view.Surface?, width: Int, height: Int)
         @JvmStatic private external fun nativeScreenSize(h: Long, width: Int, height: Int)
+        @JvmStatic private external fun nativeResetDecodeLimit(h: Long)
         @JvmStatic private external fun nativeNextEvent(h: Long, timeoutMs: Int): String?
         @JvmStatic private external fun nativeCommand(h: Long, name: String, body: String): String?
         @JvmStatic private external fun nativeJoin(h: Long, how: String, value: String)

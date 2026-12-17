@@ -5,11 +5,14 @@
 //! picture (idn-display.md §D.8.2). A device in its site by the link alone receives
 //! the feed off-site instead, from the Site Manager's gateway ([`crate::offsite`]).
 
+use crate::keepup::{self, DecoderLoad, KeepUp, KeepUpSettings, Memory};
 use crate::offsite::{Offsite, Watch};
 use crate::screen::{AppEvent, Screen};
 use crate::sound;
 use idn_common::sync::LockOk as _;
-use idn_display_proto::proto::{FromChild, Stats, Status, SyncStats, ToChild};
+use idn_display_proto::proto::{
+    DecodeLimit, DecodeLimitStats, FromChild, PictureLimit, Stats, Status, SyncStats, ToChild,
+};
 use idn_open_protocol::codec::{Codec, CodecInput, CodecUse, DecoderFactory, VideoDecoder};
 use idn_open_protocol::input::{
     AudioIn, CompressedVideo, ConnectionState, Input, InputConfig, InputEvent, InputStats,
@@ -20,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -42,6 +45,15 @@ pub trait VideoOut: Send {
     fn reset(&mut self);
     /// Pictures put on the screen, dropped (late or no surface), failed to decode.
     fn counts(&self) -> (u64, u64, u64);
+    /// How the decoder keeps up: pictures dropped as late, its input overflowing, access
+    /// units waiting for it.
+    fn load(&self) -> DecoderLoad {
+        DecoderLoad::default()
+    }
+    /// The name of the decoder last opened (`c2.vendor.hevc.decoder`), once one was.
+    fn decoder_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Where the feed's sound goes: the device's output.
@@ -86,6 +98,14 @@ pub struct PlayerConfig {
     pub folders: Vec<PathBuf>,
     /// The screen's size in pixels.
     pub surface: (u32, u32),
+    /// The library's own folder: where each decoder got to is kept there (`decode.json`).
+    pub state_dir: Option<PathBuf>,
+    /// The system build (Android's `Build.FINGERPRINT`): an update forgets the steps.
+    pub fingerprint: String,
+    /// The app's decode limit (the screen's `decode_limit`, when the site sets one, wins).
+    pub decode_limit: DecodeLimit,
+    /// How keeping up is judged.
+    pub keepup: KeepUpSettings,
 }
 
 /// Messages from the player to whoever runs the screen: the screen protocol's
@@ -105,6 +125,7 @@ enum Cmd {
     Surface((u32, u32)),
     Secure(Option<idn_open_protocol::secure::SecureConfig>),
     Offsite(Option<Arc<Offsite>>),
+    ResetDecodeLimit,
     Stop,
 }
 
@@ -181,6 +202,12 @@ impl Player {
         let _ = self.tx.send(Cmd::Offsite(o));
     }
 
+    /// Forgets the steps down the device took (`auto`): the sender is asked for the
+    /// screen's size again, and the device is judged again from there.
+    pub fn reset_decode_limit(&self) {
+        let _ = self.tx.send(Cmd::ResetDecodeLimit);
+    }
+
     /// Stops the feed and the player's thread (also on drop); waits for it.
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
@@ -244,7 +271,18 @@ impl Feed {
     fn is_link(&self) -> bool {
         matches!(self, Feed::Link(_) | Feed::Direct(..))
     }
+
+    /// The sender can be asked for a size and a picture rate (not the gateway's copy).
+    fn asks(&self) -> bool {
+        !matches!(self, Feed::Link(_))
+    }
 }
+
+/// What a feed's sender is asked for: the largest picture, one picture in N.
+type Ask = (Option<(u32, u32)>, Option<u32>);
+
+/// Feeds numbered as they are opened: the keeping-up judge starts again with another.
+static FEED_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// A direct path being tried beside the site's copy.
 struct Trial {
@@ -265,6 +303,42 @@ struct Rx {
     /// Its first picture came.
     shown: bool,
     started: Instant,
+    id: u64,
+    /// What its sender is asked for now.
+    asked: Ask,
+    /// The source's picture rate, as it said while every picture was asked for.
+    src_fps: Option<f64>,
+}
+
+impl Rx {
+    fn new(feed: Feed, source: String, asked: Ask, started: Instant) -> Rx {
+        Rx {
+            feed,
+            source,
+            shown: false,
+            started,
+            id: FEED_IDS.fetch_add(1, Ordering::Relaxed),
+            asked,
+            src_fps: None,
+        }
+    }
+
+    /// Its sender asked for `want` from now on, what changed of it (an IDN sender changes
+    /// without reconnecting, `adapt/1`).
+    fn ask(&mut self, want: Ask) {
+        if want == self.asked {
+            return;
+        }
+        if let Feed::Lan(i) | Feed::Direct(i, _) = &self.feed {
+            if want.0 != self.asked.0 {
+                i.set_max_size(want.0);
+            }
+            if want.1 != self.asked.1 {
+                i.set_picture_every(want.1);
+            }
+        }
+        self.asked = want;
+    }
 }
 
 struct Run {
@@ -296,6 +370,19 @@ struct Run {
     /// Off-site viewing, and when the feed's path was last looked at.
     offsite: Option<Arc<Offsite>>,
     path_at: Option<Instant>,
+    /// Whether the device keeps up (`auto`): the judge, the feed it watches, where each
+    /// decoder got to, and the step in force for this one (since when).
+    keepup: KeepUp,
+    watched: u64,
+    memory: Memory,
+    learned: Option<(PictureLimit, u64)>,
+    /// The last step is reached: said once.
+    at_last_step: bool,
+    /// The limit last reported, why, and since when.
+    limit_said: Option<(Option<PictureLimit>, &'static str, u64)>,
+    /// The codec of the feed's pictures, and compressed pictures received.
+    codec: Option<Codec>,
+    coded_in: u64,
 }
 
 impl Run {
@@ -306,7 +393,18 @@ impl Run {
         out: Arc<(Mutex<VecDeque<Out>>, Condvar)>,
     ) -> Run {
         let screen = Screen::new(cfg.surface, cfg.folders.clone());
-        Run {
+        let mut memory = match &cfg.state_dir {
+            Some(d) => Memory::load(&d.join("decode.json"), &cfg.fingerprint),
+            None => Memory::default(),
+        };
+        // Not `auto`: the steps go (`auto` again later starts from the screen's size).
+        if cfg.decode_limit != DecodeLimit::Auto
+            && let Err(e) = memory.clear()
+        {
+            idn_open_protocol::log::log(&format!("player: decode.json: {e}"));
+        }
+        let keepup = KeepUp::new(cfg.keepup.clone(), Instant::now());
+        let mut run = Run {
             stats: Stats {
                 screen_size: [cfg.surface.0, cfg.surface.1],
                 decode: "gpu".into(),
@@ -330,7 +428,17 @@ impl Run {
             speedhq_since: None,
             offsite: None,
             path_at: None,
-        }
+            keepup,
+            watched: 0,
+            memory,
+            learned: None,
+            at_last_step: false,
+            limit_said: None,
+            codec: None,
+            coded_in: 0,
+        };
+        run.refresh_learned();
+        run
     }
 
     fn run(mut self, cmds: Receiver<Cmd>) {
@@ -348,7 +456,9 @@ impl Run {
                 Ok(Cmd::Surface(size)) => {
                     self.stats.screen_size = [size.0, size.1];
                     self.screen.set_surface(size);
+                    self.apply_asks();
                 }
+                Ok(Cmd::ResetDecodeLimit) => self.forget_steps("reset"),
                 Ok(Cmd::Secure(sec)) => {
                     let changed = sec.as_ref().map(|s| s.site.is_some())
                         != self.cfg.secure.as_ref().map(|s| s.site.is_some());
@@ -386,8 +496,17 @@ impl Run {
             ToChild::Settings { settings } => {
                 let group_before = self.screen.sync_group();
                 let pick_before = self.pick();
+                let limit_before = self.decode_setting().0;
                 self.screen.set_settings(settings);
                 self.video.rotate(self.screen.rotation());
+                // Into `auto` or out of it: the steps go (asked to try the whole again).
+                let limit_now = self.decode_setting().0;
+                if limit_now != limit_before
+                    && (limit_now == DecodeLimit::Auto || limit_before == DecodeLimit::Auto)
+                {
+                    self.forget_steps(&format!("decode limit {limit_before} to {limit_now}"));
+                }
+                self.apply_asks();
                 // A new wall group: the feed received again in it, without a gap.
                 if self.screen.sync_group() != group_before && self.screen.wants_feed() {
                     self.open_feed();
@@ -456,20 +575,17 @@ impl Run {
         if self.far()
             && let Some(o) = &self.offsite
         {
-            return Ok(Rx {
-                feed: Feed::Link(o.watch(&source)),
-                source,
-                shown: false,
-                started: Instant::now(),
-            });
+            let feed = Feed::Link(o.watch(&source));
+            return Ok(Rx::new(feed, source, (None, None), Instant::now()));
         }
         let c = self.input_config(&source, self.cfg.secure.clone());
-        Ok(Rx {
-            feed: Feed::Lan(Input::open(c)?),
+        let asked = (c.max_size, c.picture_every);
+        Ok(Rx::new(
+            Feed::Lan(Input::open(c)?),
             source,
-            shown: false,
-            started: Instant::now(),
-        })
+            asked,
+            Instant::now(),
+        ))
     }
 
     /// An input's settings for `source` (a name, or an address), received with `secure`.
@@ -497,6 +613,9 @@ impl Run {
             .retain(|t| *t != idn_open_protocol::input::Transport::Multicast);
         c.frame_streams = false;
         c.audio_channels = self.pick();
+        // No more than the screen shows, and the decode limit (its rate once the source's
+        // is known: `apply_asks`).
+        (c.max_size, c.picture_every) = keepup::ask(self.screen_box(), self.limit_now().0, None);
         c
     }
 
@@ -519,15 +638,11 @@ impl Run {
         };
         let source = r.source.clone();
         let c = self.input_config(&port.to_string(), Some(secure));
+        let asked = (c.max_size, c.picture_every);
         match Input::open(c) {
             Ok(i) => {
                 self.trial = Some(Trial {
-                    rx: Rx {
-                        feed: Feed::Direct(i, to),
-                        source,
-                        shown: false,
-                        started: now,
-                    },
+                    rx: Rx::new(Feed::Direct(i, to), source, asked, now),
                     to,
                     connected: false,
                     speedhq_since: None,
@@ -656,14 +771,22 @@ impl Run {
                 self.speedhq_since = None;
                 self.window.push_back((Instant::now(), v.data.len()));
                 self.stats.received += 1;
+                self.coded_in += 1;
                 self.stats.source_size = Some([v.header.width, v.header.height]);
                 if v.header.frame_rate_n > 0 && v.header.frame_rate_d > 0 {
                     let f = v.header.frame_rate_n as f64 / v.header.frame_rate_d as f64;
                     self.stats.frame_rate = Some((f * 1000.0).round() / 1000.0);
+                    self.source_rate(f);
                 }
+                let new_codec = self.codec != Some(v.codec);
+                self.codec = Some(v.codec);
                 if let Err(e) = self.video.frame(&v) {
                     self.stats.decode_errors += 1;
                     self.screen.lost(&format!("decoder: {e}"));
+                }
+                // (After the frame: its decoder open, its name known.)
+                if new_codec {
+                    self.refresh_learned();
                 }
             }
             InputEvent::Audio(a) => self.sound(&a),
@@ -814,8 +937,10 @@ impl Run {
         self.stats.fps = self.window.len() as f64;
         self.stats.bitrate_kbps =
             (self.window.iter().map(|(_, n)| *n).sum::<usize>() as f64 * 8.0 / 1000.0).round();
-        if let Some(r) = &self.rx {
-            let st = r.feed.stats();
+        let st = self.rx.as_ref().map(|r| r.feed.stats());
+        self.keep_up(now, shown, st.as_ref());
+        self.stats.decode_limit = Some(self.limit_stats());
+        if let (Some(r), Some(st)) = (&self.rx, st) {
             self.stats.late = st.late as u64;
             self.stats.reconnects = st.reconnects as u64;
             self.stats.encrypted = st.encrypted;
@@ -837,6 +962,179 @@ impl Run {
         status.stats = self.stats.clone();
         self.last_status = Some((now, status.clone()));
         self.push(Out::Screen(FromChild::Status { status }));
+    }
+
+    /// The decode limit set: the screen's setting where the site set one (it wins, as
+    /// every other screen setting is the site's), else the app's; and whether it is the
+    /// site's.
+    fn decode_setting(&self) -> (DecodeLimit, bool) {
+        let site = &self.screen.settings().decode_limit;
+        match DecodeLimit::parse(site) {
+            Some(d) if !site.is_empty() => (d, true),
+            _ => (self.cfg.decode_limit, false),
+        }
+    }
+
+    /// The limit the sender is asked to keep to now, and why: `none`, `site` or `set`
+    /// (the app's), `auto` (a step the device took, or none yet).
+    fn limit_now(&self) -> (Option<PictureLimit>, &'static str) {
+        match self.decode_setting() {
+            (DecodeLimit::Unlimited, _) => (None, "none"),
+            (DecodeLimit::At(l), true) => (Some(l), "site"),
+            (DecodeLimit::At(l), false) => (Some(l), "set"),
+            (DecodeLimit::Auto, _) => (self.learned.map(|l| l.0), "auto"),
+        }
+    }
+
+    /// The largest picture the screen shows, as received ([`keepup::screen_box`]).
+    fn screen_box(&self) -> (u32, u32) {
+        let [w, h] = self.stats.screen_size;
+        keepup::screen_box((w, h), &self.screen.settings().view)
+    }
+
+    /// Each feed's sender asked for what it should be now: no more than the screen's
+    /// size and the limit, its picture rate once the source's is known.
+    fn apply_asks(&mut self) {
+        let (screen, limit) = (self.screen_box(), self.limit_now().0);
+        let trial = self.trial.as_mut().map(|t| &mut t.rx);
+        for r in [self.rx.as_mut(), self.next.as_mut(), trial]
+            .into_iter()
+            .flatten()
+        {
+            let want = keepup::ask(screen, limit, r.src_fps);
+            r.ask(want);
+        }
+    }
+
+    /// The feed's picture rate as it says it: the source's while every picture is asked
+    /// for (with one in N asked for, the sender says the lower rate).
+    fn source_rate(&mut self, fps: f64) {
+        let Some(r) = self.rx.as_mut() else { return };
+        if r.asked.1.is_some() || r.src_fps.is_some_and(|f| (f - fps).abs() < 0.5) {
+            return;
+        }
+        r.src_fps = Some(fps);
+        self.apply_asks();
+    }
+
+    /// The step remembered for this decoder and codec (`auto`), asked for when it
+    /// changed; before the first picture, the preferred codec's.
+    fn refresh_learned(&mut self) {
+        if self.decode_setting().0 != DecodeLimit::Auto {
+            return;
+        }
+        let codec = self.codec.or(self.cfg.codecs.first().copied());
+        let decoder = self.video.decoder_name();
+        let found = codec.and_then(|c| self.memory.get(decoder.as_deref(), c.name()));
+        if found != self.learned {
+            self.learned = found;
+            self.at_last_step = false;
+            self.apply_asks();
+        }
+    }
+
+    /// The steps forgotten (a reset, or `auto` set again or left): the screen's size
+    /// asked for again, and the device judged from there.
+    fn forget_steps(&mut self, why: &str) {
+        if let Err(e) = self.memory.clear() {
+            idn_open_protocol::log::log(&format!("player: decode.json: {e}"));
+        }
+        if self.learned.take().is_some() {
+            idn_open_protocol::log::log(&format!("player: the decoder's limit forgotten ({why})"));
+        }
+        self.at_last_step = false;
+        self.keepup.restart(Instant::now());
+        self.apply_asks();
+    }
+
+    /// Whether the device keeps up with the feed (`auto`), judged each second from its
+    /// counters: a step down when it doesn't, remembered for this decoder and codec. Only
+    /// a feed playing whose sender can be asked is judged; another feed, or none, starts
+    /// the judge again.
+    fn keep_up(&mut self, now: Instant, shown: u64, st: Option<&InputStats>) {
+        self.refresh_learned();
+        let judged = self.decode_setting().0 == DecodeLimit::Auto
+            && self.screen.state() == idn_display_proto::proto::State::Playing;
+        let watching = self
+            .rx
+            .as_ref()
+            .filter(|r| judged && r.feed.asks() && r.source == self.screen.feed())
+            .map(|r| r.id);
+        let (Some(id), Some(st)) = (watching, st) else {
+            self.keepup.restart(now);
+            self.watched = 0;
+            return;
+        };
+        if id != self.watched {
+            self.keepup.restart(now);
+            self.watched = id;
+        }
+        let load = self.video.load();
+        let sample = keepup::Sample {
+            received: self.coded_in,
+            shown,
+            late: load.late,
+            overflows: load.overflows,
+            waiting: load.waiting,
+            net_trouble: (st.reconnects + st.hx_key_requests) as u64,
+        };
+        if let Some(why) = self.keepup.sample(now, sample) {
+            self.step_down(&why);
+        }
+    }
+
+    /// One step down for this decoder and codec, remembered and asked for.
+    fn step_down(&mut self, why: &str) {
+        let (Some(r), Some([w, h]), Some(codec)) = (&self.rx, self.stats.source_size, self.codec)
+        else {
+            return;
+        };
+        let Some(fps) = r.src_fps else { return };
+        let current = self.learned.map(|l| l.0);
+        let stream = keepup::Stream {
+            lines: w.min(h),
+            fps,
+        };
+        let Some(next) = keepup::next_step(&self.keepup.settings().steps, current, stream) else {
+            if !std::mem::replace(&mut self.at_last_step, true) {
+                idn_open_protocol::log::log(&format!(
+                    "player: the decoder can't keep up ({why}), at its last step already"
+                ));
+            }
+            return;
+        };
+        let since = idn_common::epoch::secs();
+        let decoder = self.video.decoder_name().unwrap_or_default();
+        if let Err(e) = self.memory.set(&decoder, codec.name(), next, since) {
+            idn_open_protocol::log::log(&format!("player: decode.json: {e}"));
+        }
+        idn_open_protocol::log::log(&format!(
+            "player: the decoder can't keep up ({why}): {next} from now on ({} {decoder})",
+            codec.name()
+        ));
+        self.learned = Some((next, since));
+        self.apply_asks();
+    }
+
+    /// The limit in force for the status: what, why, since when (a step: when it was
+    /// taken, on this run or an earlier one).
+    fn limit_stats(&mut self) -> DecodeLimitStats {
+        let (limit, why) = self.limit_now();
+        let changed = self
+            .limit_said
+            .is_none_or(|(l, w, _)| l != limit || w != why);
+        if changed {
+            self.limit_said = Some((limit, why, idn_common::epoch::secs()));
+        }
+        let since = match (why, self.learned) {
+            ("auto", Some((_, s))) => s,
+            _ => self.limit_said.map_or(0, |x| x.2),
+        };
+        DecodeLimitStats {
+            limit: limit.map_or_else(|| "none".to_owned(), |l| l.to_string()),
+            why: why.to_owned(),
+            since,
+        }
     }
 
     fn push(&self, o: Out) {
@@ -895,6 +1193,10 @@ mod tests {
                 secure: None,
                 folders: vec![],
                 surface: (1920, 1080),
+                state_dir: None,
+                fingerprint: String::new(),
+                decode_limit: DecodeLimit::Auto,
+                keepup: KeepUpSettings::default(),
             },
             Box::new(NoVideo),
             Box::new(NoAudio),
@@ -923,6 +1225,28 @@ mod tests {
         assert_eq!(status.state, State::Idle);
         assert_eq!(status.showing, Showing::Black);
         assert_eq!(status.stats.screen_size, [1920, 1080]);
+        // Automatic, no step taken: no limit but the screen's size.
+        let d = status.stats.decode_limit.expect("decode_limit");
+        assert_eq!((d.limit.as_str(), d.why.as_str()), ("none", "auto"));
+        assert!(d.since > 0);
+    }
+
+    #[test]
+    fn the_sites_decode_limit_wins_over_the_apps() {
+        let p = player();
+        let settings = idn_display_proto::proto::Settings {
+            decode_limit: "1080p60".into(),
+            ..Default::default()
+        };
+        p.send(ToChild::Settings { settings });
+        let s = until(&p, |o| {
+            matches!(o, Out::Screen(FromChild::Status { status })
+                if status.stats.decode_limit.as_ref().is_some_and(|d| d.why == "site"))
+        });
+        let Some(Out::Screen(FromChild::Status { status })) = s else {
+            panic!("no status with the site's limit")
+        };
+        assert_eq!(status.stats.decode_limit.unwrap().limit, "1080p60");
     }
 
     #[test]

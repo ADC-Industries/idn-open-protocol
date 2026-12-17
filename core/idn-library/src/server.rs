@@ -60,7 +60,11 @@ const HASH_RETRY: Duration = Duration::from_secs(600);
 /// An upload offered and not sent, or stopped, ends after this long without a byte
 /// arriving, its room on the disk and its place among the uploads given back (an offer
 /// whose push never came held both for a day).
-const UPLOAD_IDLE: Duration = Duration::from_secs(15 * 60);
+pub(crate) const UPLOAD_IDLE: Duration = Duration::from_secs(15 * 60);
+/// An upload still receiving without a byte or a push begun for this long is taken as
+/// stalled: the same file offered again from the same machine goes on from its bytes (its
+/// program gave up on the push, as [`crate::Library::upload`] does after this long).
+pub(crate) const UPLOAD_STALLED: Duration = Duration::from_secs(60);
 /// An item's last use ([`Entry::used`]) is written again only once it is this old: a
 /// show fetching and playing the same items all day writes nothing more.
 pub const USED_EVERY: Duration = Duration::from_secs(3600);
@@ -90,6 +94,8 @@ struct Upload {
     /// began writes nothing more, and its end says nothing of the upload.
     pushes: u32,
     latest: Arc<Mutex<u64>>,
+    /// When a push last showed life (begun, a byte written): [`UPLOAD_STALLED`].
+    stirred: Arc<Mutex<Instant>>,
     /// What it is for beyond a new item: an item's new bytes, or an entry made or changed
     /// with it ([`crate::replace`]); and that entry once in.
     then: Option<crate::replace::Then>,
@@ -1440,10 +1446,11 @@ impl LibraryServer {
     ///   `sync` `{}` → the sync's state ([`sync_status`](Self::sync_status)); `sync`
     ///   `{set, mode?}` (`both` when none, `publish`, `take` or `off`) and `sync` `{name?,
     ///   index_in_hours?, folder?, on_demand?}` change it (an administrator only) → its
-    ///   state then; `sync_place` `{}` → `{"sets": [{"set", "name", "campuses"}],
-    ///   "place"}`; `pins` `{holder, how, ids?, sets?}` → `{"count"}`; `fetch` `{ids}` →
-    ///   `{"fetching"}`; `choose` `{id, take: "theirs"|"mine"}` → the item (those three
-    ///   refused to a viewer);
+    ///   state then; `sync_place` `{}` → `{"sets": [{"set", "name", "campuses": [{"id",
+    ///   "name", "here"?}]}], "place"}`; `pins` `{holder, how, ids?, sets?}` →
+    ///   `{"count"}`; `fetch` `{ids}` → `{"fetching"}`; `sync_let_go` `{ids?, set?}` →
+    ///   `{"files", "bytes", "kept"}`; `choose` `{id, take: "theirs"|"mine"}` → the item
+    ///   (those four refused to a viewer);
     /// - any other library request by its name without `idn.library.` (`sets`, `merge`,
     ///   `fonts`…), with its fields.
     ///
@@ -1527,7 +1534,7 @@ impl LibraryServer {
                     .or_else(|| self.extended(&who, &kind, v))
                     .unwrap_or_else(|| {
                         Err(format!(
-                            "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb, sync, sync_place, pins, fetch, choose or a library request's name (sets, merge…)"
+                            "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb, sync, sync_place, pins, fetch, choose, sync_let_go or a library request's name (sets, merge…)"
                         ))
                     })
             }
@@ -1750,12 +1757,15 @@ impl LibraryServer {
     ) -> Result<Value, String> {
         // (Before the room is counted: those ended don't count.)
         self.end_old_uploads(Instant::now());
-        // The same file again from the same machine after a cut (its program started the
-        // upload anew): that upload, going on after what arrived (its room counted).
+        // The same file again from the same machine after a cut, or after its push stalled
+        // (its program gave up on it and started the upload anew): that upload, going on
+        // after what arrived (its room counted). A push still under way is not taken.
         {
             let mut ups = self.uploads.lock_ok();
             if let Some((token, u)) = ups.iter_mut().find(|(_, u)| {
-                u.state == "cut"
+                let stalled =
+                    u.state == "receiving" && u.stirred.lock_ok().elapsed() >= UPLOAD_STALLED;
+                (u.state == "cut" || stalled)
                     && u.from == from.fingerprint
                     && u.folder == folder
                     && u.name == name
@@ -1790,6 +1800,7 @@ impl LibraryServer {
                 active: Instant::now(),
                 pushes: 0,
                 latest: Arc::default(),
+                stirred: Arc::new(Mutex::new(Instant::now())),
                 then,
                 entry: None,
             },
@@ -2082,6 +2093,7 @@ impl LibraryServer {
             | kinds::SYNC_LEFT
             | kinds::PINS
             | kinds::FETCH
+            | kinds::SYNC_LET_GO
             | kinds::CHOOSE => {
                 let who = self.caller(from, &v);
                 self.sync_kinds(&who, &|| self.admin_token(&v), kind, &v)?
@@ -2185,7 +2197,8 @@ impl LibraryServer {
     }
 
     /// The sync's requests by `who` ([`kinds::SYNC`], [`kinds::SYNC_PLACE`],
-    /// [`kinds::PINS`], [`kinds::FETCH`], [`kinds::CHOOSE`]; `None`: not one of those),
+    /// [`kinds::PINS`], [`kinds::FETCH`], [`kinds::SYNC_LET_GO`], [`kinds::CHOOSE`];
+    /// `None`: not one of those),
     /// over the site and from a program on the library's machine ([`local`](Self::local))
     /// alike: reading is open to all; a viewer changes nothing kept here; a set synced or
     /// the options changed only once `admin` allows it (checked before anything changes).
@@ -2213,10 +2226,11 @@ impl LibraryServer {
                 .sync
                 .left(v["set"].as_str().unwrap_or(""))
                 .map(|l| json!({"left": l})),
-            kinds::PINS | kinds::FETCH if viewer => {
+            kinds::PINS | kinds::FETCH | kinds::SYNC_LET_GO if viewer => {
                 Err("a viewer doesn't change what is kept here".into())
             }
             kinds::FETCH => Ok(json!({ "fetching": self.fetch_here(&strings(&v["ids"])) })),
+            kinds::SYNC_LET_GO => self.sync_let_go(&strings(&v["ids"]), v["set"].as_str()),
             kinds::PINS => self
                 .pins(
                     v["holder"].as_str().unwrap_or(""),
@@ -2307,8 +2321,14 @@ impl LibraryServer {
     }
 
     /// The sync of chosen sets with other campuses, as [`kinds::SYNC`] answers it:
-    /// `{"campus", "name", "index_in_hours", "folder", "on_demand", "place", "sets": [{"set", "mode",
-    /// "campuses": [{"id", "name"}], "fetching", "failed", "needs_choice": [ids]}]}`.
+    /// `{"campus", "name", "index_in_hours", "folder", "on_demand", "place", "sets":
+    /// [{"set", "mode", "last_pass", "campuses": [{"id", "name", "last_seen",
+    /// "last_news"}], "fetching", "failed", "needs_choice": [ids]}]}`. Times in Unix ms:
+    /// `last_pass`, when this campus last finished a pass of the set without an error
+    /// (`null` until the first since the library started), and `last_news`, when
+    /// something new from that campus was last read here, are this campus's clock;
+    /// `last_seen` is that campus's own clock, as it writes it to the place at most every
+    /// 15 minutes (`null` until read here).
     pub fn sync_status(&self) -> Value {
         self.sync.status()
     }
@@ -2385,8 +2405,9 @@ impl LibraryServer {
     }
 
     /// The synced sets in the place, to choose one to take, as [`kinds::SYNC_PLACE`]
-    /// answers it: `{"sets": [{"set", "name", "campuses"}], "place"}` (`place` false: no
-    /// place yet).
+    /// answers it: `{"sets": [{"set", "name", "campuses": [{"id", "name", "here"?}]}],
+    /// "place"}` (a campus's `name` `null` until it has said it; this campus `"here":
+    /// true`; `place` false: no place yet).
     pub fn sync_in_place(&self) -> Result<Value, String> {
         self.sync
             .in_place()
@@ -2412,6 +2433,17 @@ impl LibraryServer {
     /// are on their way.
     pub fn fetch_here(&self, ids: &[String]) -> usize {
         self.sync.fetch(&self.index.lock_ok(), ids)
+    }
+
+    /// Files of synced items let go of on this machine when the library syncs on demand,
+    /// as [`kinds::SYNC_LET_GO`] answers it: items `ids` and the items of set `set` (a
+    /// synced set or one under it); neither given, every synced item. `{"files", "bytes",
+    /// "kept"}`. Refused when the library keeps a full copy.
+    pub fn sync_let_go(&self, ids: &[String], set: Option<&str>) -> Result<Value, String> {
+        let mut ix = self.index.lock_ok();
+        let r = self.sync.let_go_here(&mut ix, ids, set)?;
+        self.saved(&ix);
+        Ok(r)
     }
 
     /// Settles item `id` another campus changed while this one did too (its state
@@ -2676,6 +2708,7 @@ impl LibraryServer {
         let _ = std::fs::create_dir_all(path.parent()?);
         u.state = "receiving";
         u.active = Instant::now();
+        *u.stirred.lock_ok() = Instant::now();
         // (A push again after a cut, the one before perhaps not yet ended: this one
         // takes over, after the bytes the file holds.)
         u.pushes += 1;
@@ -2688,6 +2721,7 @@ impl LibraryServer {
             inner: PathSink::new(path),
             done: u.done.clone(),
             latest: u.latest.clone(),
+            stirred: u.stirred.clone(),
             push,
         }))
     }
@@ -2777,6 +2811,8 @@ struct Counting {
     /// The upload's newest push ([`Upload::latest`]), and this one's number.
     latest: Arc<Mutex<u64>>,
     push: u64,
+    /// When a byte was last written ([`Upload::stirred`]).
+    stirred: Arc<Mutex<Instant>>,
 }
 
 impl Counting {
@@ -2812,6 +2848,7 @@ impl FileSink for Counting {
             return Err(superseded());
         }
         self.done.fetch_add(data.len() as u64, Ordering::Relaxed);
+        *self.stirred.lock_ok() = Instant::now();
         self.inner.write(data).map_err(own_side)
     }
     fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
@@ -3596,8 +3633,9 @@ mod tests {
     }
 
     /// A push cut part way leaves its upload `cut`, its bytes kept: the same file offered
-    /// again by the same machine is that upload, a newer push takes over from one not yet
-    /// ended, and a failure of the library's own side is not a cut.
+    /// again by the same machine is that upload (so is one whose push stalled, not one
+    /// still arriving), a newer push takes over from one not yet ended, and a failure of
+    /// the library's own side is not a cut.
     #[test]
     fn an_upload_cut_part_way_is_taken_up_again() {
         let base = idn_common::testing::TempDir::new("lib-upload-cut");
@@ -3657,6 +3695,19 @@ mod tests {
         drop(old);
         s.on_received(&info, Err(io::Error::from(io::ErrorKind::TimedOut)));
         assert_eq!(at(), ("receiving".to_owned(), Some(500)));
+
+        // Still receiving, its push alive: the same file offered again is an upload of its
+        // own. Its push stalled (no byte for a while): that upload, from its 500 bytes.
+        assert_ne!(offer(&a, 1000), token);
+        {
+            let mut ups = s.uploads.lock_ok();
+            let u = ups.get_mut(&token).unwrap();
+            *u.stirred.lock_ok() = Instant::now()
+                .checked_sub(UPLOAD_STALLED + Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(offer(&a, 1000), token);
+        assert_eq!(at(), ("waiting".to_owned(), Some(500)));
 
         // The library's own side failing (no room): failed, not cut.
         let full = || own_side(io::Error::from(io::ErrorKind::StorageFull));
@@ -4658,6 +4709,18 @@ mod tests {
         assert_eq!(p["place"], true);
         assert_eq!(p["sets"][0]["set"], top.as_str());
         assert_eq!(p["sets"][0]["name"], "Easter");
+        // Each campus in it by name, this one said to be here.
+        let campuses = p["sets"][0]["campuses"].as_array().unwrap().clone();
+        assert_eq!(campuses.len(), 2, "{campuses:?}");
+        let here: Vec<&Value> = campuses.iter().filter(|c| c["here"] == true).collect();
+        assert_eq!(here.len(), 1, "{campuses:?}");
+        assert_eq!(here[0]["name"], "South campus");
+        assert!(
+            campuses
+                .iter()
+                .any(|c| c["name"] == "North campus" && c["here"].is_null()),
+            "{campuses:?}"
+        );
         assert_eq!(b.sync_in_place().unwrap(), p);
 
         // Reading is open to all; a viewer changes nothing kept here, an operator not the
@@ -4678,6 +4741,10 @@ mod tests {
         );
         assert_eq!(
             as_role("viewer", json!({"op": "fetch", "ids": [o]})).unwrap_err(),
+            "a viewer doesn't change what is kept here"
+        );
+        assert_eq!(
+            as_role("viewer", json!({"op": "sync_let_go", "set": top})).unwrap_err(),
             "a viewer doesn't change what is kept here"
         );
         assert_eq!(
@@ -4720,6 +4787,18 @@ mod tests {
             b.local(&json!({"op": "choose", "id": w, "take": "both"}))
                 .unwrap_err(),
             "take: theirs or mine"
+        );
+
+        // Let go of on request, by an operator: both files, still listed; a set not
+        // synced refused, and a library keeping a full copy lets go of nothing.
+        let gone = as_role("operator", json!({"op": "sync_let_go", "set": top})).unwrap();
+        assert_eq!(gone, json!({"files": 2, "bytes": 12, "kept": 0}));
+        assert!(b.item(&w).unwrap().away && b.item(&o).unwrap().away);
+        assert!(!lb.join("Easter/Welcome.mp4").exists());
+        assert!(b.sync_let_go(&[], Some("0000000000000000")).is_err());
+        assert_eq!(
+            a.sync_let_go(&[], None).unwrap_err(),
+            "the library keeps a full copy"
         );
 
         // Stopped: its state forgotten, its items stay.

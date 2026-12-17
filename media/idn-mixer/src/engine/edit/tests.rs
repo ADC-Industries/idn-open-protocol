@@ -51,9 +51,9 @@ fn ids(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
-/// A list opened on an offline desk is made locally (never in the recording's folder);
-/// a step answers the regions it touched and moves the rev on; a stale rev is refused;
-/// undo and redo walk the history; the state, the events and the recordings list say so.
+/// A list made locally on an offline desk is never in the recording's folder; a step
+/// answers the regions it touched and moves the rev on; a stale rev is refused; undo and
+/// redo walk the history; the state, the events and the recordings list say so.
 #[test]
 fn an_edit_list_is_made_locally_and_edited() {
     let root = TempDir::new("mixer-edit-list");
@@ -61,7 +61,7 @@ fn an_edit_list_is_made_locally_and_edited() {
     let c = offline(root.path(), &dir, None);
     assert_eq!(c.edit_state(), Value::Null);
     assert!(c.edit_history().unwrap_err().contains("no edit list"));
-    c.edit_open(Some("podcast")).unwrap();
+    assert!(c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap());
     let local = c.local_versions("Service");
     assert!(local.join("edit.podcast.json").is_file());
     assert!(!dir.join("edit.podcast.json").exists());
@@ -72,7 +72,11 @@ fn an_edit_list_is_made_locally_and_edited() {
     assert_eq!(st["can_undo"], false);
     assert_eq!(st["seconds"], 3.0);
     assert_eq!(c.state()["edit"]["name"], "podcast");
-    assert_eq!(told(&c, "edit_opened").unwrap()["name"], "podcast");
+    let ev = told(&c, "edit_opened").unwrap();
+    assert_eq!(
+        (&ev["name"], &ev["made"]),
+        (&json!("podcast"), &json!(true))
+    );
     // A new list: one region a lane, the cut lane's and each track's, the whole of it.
     let l = c.edit_get(None, None, None, None).unwrap();
     assert_eq!(ids(&l["regions"]), 3, "{l}");
@@ -207,13 +211,21 @@ fn an_edit_list_is_made_locally_and_edited() {
     assert_eq!(told(&c, "edit_opened").unwrap()["name"], Value::Null);
 }
 
-/// A list opened at the start (`OfflineConfig::edit`) is closed when the soundcheck
-/// loads another recording; one kept with the recording opens where it is.
+/// A desk started on a list (`OfflineConfig::edit`) the recording hasn't starts with none
+/// open and makes none; one it has is opened at the start. A list open is closed when
+/// the soundcheck loads another recording; one kept with the recording opens where it is.
 #[test]
 fn another_recording_loaded_closes_the_list() {
     let root = TempDir::new("mixer-edit-load");
     let dir = recording(root.path(), "Service", None);
     recording(root.path(), "Other", None);
+    let c = offline(root.path(), &dir, Some("cut"));
+    assert_eq!(c.edit_state(), Value::Null);
+    let local = c.local_versions("Service");
+    assert!(!local.join("edit.cut.json").exists());
+    assert!(!dir.join("edit.cut.json").exists());
+    c.edit_open_in(Some("cut"), Some(Store::Local)).unwrap();
+    drop(c);
     let c = offline(root.path(), &dir, Some("cut"));
     assert_eq!(c.edit_state()["name"], "cut");
     c.soundcheck(Some("Other")).unwrap();
@@ -274,7 +286,8 @@ fn zero_finds_the_sign_change() {
     assert_eq!(g.zero(2, 990, 20), Some(1000));
     assert_eq!(g.zero(3, 990, 20), None);
     // A cut of track 2 near the change, snapped to it.
-    let c = offline(root.path(), &dir, Some("snap"));
+    let c = offline(root.path(), &dir, None);
+    c.edit_open_in(Some("snap"), Some(Store::Local)).unwrap();
     let a = c
         .edit_ops(
             &json!([{"op": "split", "at": 990, "lanes": [2], "snap": "zero", "snap_ms": 1}]),

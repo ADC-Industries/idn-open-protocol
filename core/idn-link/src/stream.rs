@@ -389,10 +389,24 @@ pub async fn splice_classed(
     copy_idle(&mut a, other, idle, activity).await
 }
 
+/// What a text message on a WebSocket bridged to a stream ([`splice_ws`]) that isn't a
+/// class change is answered (the words a class that isn't one is refused with at the
+/// opening).
+pub const CLASS_REFUSED: &str = "class: realtime, normal or bulk";
+
+/// The answer to a class change taken on a WebSocket bridged to a stream ([`splice_ws`]):
+/// `{"class": NAME, "at": BYTES}`, the bytes of the stream sent toward the link before it
+/// (those after it go in that class).
+pub fn class_taken(class: Class, at: u64) -> String {
+    serde_json::json!({ "class": class_name(class), "at": at }).to_string()
+}
+
 /// Bridges an upgraded WebSocket (axum) to `st` (idn-link.md §L.9.3) until either ends:
 /// binary messages carry the bytes both ways; a text message `{"class": ...}`
 /// ([`class_message`]) sends this side's bytes after it in that class (the far side keeps
-/// its own). Any other text message is ignored, the first one logged.
+/// its own), answered with a text message ([`class_taken`]). Any other text message is
+/// answered `{"error": ...}` ([`CLASS_REFUSED`]) and otherwise ignored, the first one
+/// logged. The answers go out between the binary messages, whose order is kept.
 pub async fn splice_ws(
     st: &mut LinkStream,
     ws: axum::extract::ws::WebSocket,
@@ -403,16 +417,20 @@ pub async fn splice_ws(
     let service = service.to_owned();
     let mut said = false;
     let mut io =
-        crate::transport::axum_bytes_with_text(ws, move |at, text| match class_message(text) {
-            Some(class) => asked.push(at, class),
-            None if !said => {
-                said = true;
-                idn_open_protocol::log::log(&format!(
-                    "link: stream {service}: a text message not taken (a class change is \
-                     {{\"class\": \"realtime\"|\"normal\"|\"bulk\"}}); others ignored"
-                ));
+        crate::transport::axum_bytes_answering(ws, move |at, text| match class_message(text) {
+            Some(class) => {
+                asked.push(at, class);
+                Some(class_taken(class, at))
             }
-            None => {}
+            None => {
+                if !std::mem::replace(&mut said, true) {
+                    idn_open_protocol::log::log(&format!(
+                        "link: stream {service}: a text message not taken (a class change is \
+                         {{\"class\": \"realtime\"|\"normal\"|\"bulk\"}}); others ignored"
+                    ));
+                }
+                Some(serde_json::json!({ "error": CLASS_REFUSED }).to_string())
+            }
         });
     splice_classed(st, &mut io, changes).await
 }

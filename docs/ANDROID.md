@@ -30,7 +30,7 @@ logo); the library tells it when.
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.35-Beta70.aar"))
+    implementation(files("libs/idn-android-0.4.36-Beta71.aar"))
 }
 ```
 
@@ -103,7 +103,7 @@ Each event is a `JSONObject` with `t`.
 | `identify` | Show `lines` (the screen's number and name) large for `seconds`. |
 | `place` | Lay the SurfaceView out at `picture` (`[x, y, width, height]` in the screen's pixels, maybe larger than the screen), clipped to `clip` (`[x, y, width, height]` too; all zeros: nothing to show). Overscan, fit, video-wall tiles and the screen's turn all come this way. `rotation` is the turn the decoder gives the picture (degrees clockwise): `picture` is already the turned picture's rectangle, so don't turn the view. |
 | `thumbnail_wanted` | Call `idn.thumbnail(id, width)` with the event's `id` and `width`. It takes a PixelCopy of the attached view; where the device won't allow that, the library decodes the feed's latest keyframe instead. |
-| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall). The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
+| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
 | `site` | Joining and the site. Each has one key that says what: `trust`, `joined`, `left`, `file` or `file_error`. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `joined: "token"` (with the link's status in `link`) and `left: true` say the device joined or left; `file` (`{id, name, path}`) means a file arrived in the media cache, `file_error` (a text) that one couldn't be stored. |
 
 ## A screen on its side
@@ -129,6 +129,35 @@ screen hung on its side or upside down. It is set with the other `settings`
 - **Android's own orientation** is separate. Keep your activity in the display's own
   orientation (TV devices are landscape). The screen's size stays the display mode's,
   and the `rotation` setting alone turns the picture.
+
+## Keeping up
+
+The sender is always asked for no more than the screen's size (for a wall tile, the whole
+wall in this screen's pixels; turned back for a screen on its side), so a 1080p screen
+never gets 4K. Where the device's decoder can't keep up with what comes, the display
+asks for less, one step at a time: 2160p60, then 2160p30, then 1080p60, then 1080p30
+(a 1080p60 source goes straight to 1080p30). Fewer lines come as a smaller picture, a
+lower rate as one picture in N from the sender's encoder (still a whole stream, and
+without reconnecting).
+
+- **When it steps down:** each 10 s window (after 3 s to settle from a start or a step)
+  is behind when fewer than 95% of the pictures received were shown, 2% or more came too
+  late to show, the decoder's input overflowed, or more than 30 access units piled up
+  waiting for it. Two behind windows in a row step down once. A window with a loss or a
+  reconnect on the network doesn't count, and the count starts again.
+- **It never steps back up by itself.** The step is kept in `stateDir/decode.json`, by
+  the decoder's name and the codec, for this system build: a system update
+  (`Build.FINGERPRINT`) forgets it, and so does `idn.resetDecodeLimit()` or setting
+  the limit to something else and then `auto` again.
+- **Who sets it:** `IdnConfig.decodeLimit`: `auto` (default), `none` (the screen's size,
+  whatever happens), or a fixed limit such as `2160p30` or `1080p60`. The screen's
+  `decode_limit` setting (`docs/MEDIA-API.md` §9), when the site sets one, wins over the
+  app's, as the site's settings do; set it to `""` to go back to the app's.
+- **Status:** `status.stats.decode_limit` is `{limit, why, since}`: the limit asked for
+  (`2160p30`, or `none`), why (`auto`: a step this device took, or none yet; `set`: the
+  app's; `site`: the screen's setting; `none`), and since when (seconds since 1970).
+- Off site through the Site Manager's gateway the sender can't be asked for a size or a
+  rate yet: the device gets what the gateway sends and doesn't step down there.
 
 ## Joining a site
 
@@ -180,7 +209,9 @@ The device has one screen, `1`, named `HDMI`.
     `IdnDisplay.hardwareCodecs()` finds;
   - `discoveryServer`: the site's Discovery Server, `host:port`; null: looked for on the
     network;
-  - `lanPort`, `localPort`: as above.
+  - `lanPort`, `localPort`: as above;
+  - `decodeLimit`: `auto` (default), `none`, or a limit (`2160p30`); see "Keeping up".
+- `idn.resetDecodeLimit()`: forgets the steps down the decoder took (see "Keeping up").
 - `IdnDisplay.version()`: the native library's version.
 - `IdnDisplay.hardwareCodecs()`: the codecs this device decodes in hardware, preferred
   first. Software decoders don't count.

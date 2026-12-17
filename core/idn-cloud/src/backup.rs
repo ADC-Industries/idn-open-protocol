@@ -1,7 +1,8 @@
 //! The nightly copy ([`Backup`]): some folders ([`Job`]) of one machine copied to a remote
 //! ([`Plan`]) in the hours they may be ([`Plan::from_hour`]–[`Plan::to_hour`], local
-//! time), at the speed they may take ([`Plan::limit`]), one after the other, each once a
-//! night.
+//! time), at the speed they may take ([`Plan::limit`], shared with the library's sync on
+//! the same machine and changed as a copy runs: [`Speed`]), one after the other, each once
+//! a night.
 //!
 //! In the remote, under the plan's folder, each job of each machine has a folder of its
 //! own, `JOB/MACHINE` ([`Plan::machine`], made by [`machine_folder`]: the machine's name
@@ -25,7 +26,8 @@
 //! ([`Backup::run_now`]) is tried again once. A "now" or [`Backup::wake`] tries at once
 //! what waits (rclone that wouldn't start, a copy to try again).
 
-use crate::{Rclone, Remote};
+use crate::speed::Member;
+use crate::{Rclone, Remote, Speed};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::io;
@@ -84,7 +86,8 @@ pub struct Plan {
     /// Local hours it may run: from (0–23) to (0–23, not included); the same: all day.
     pub from_hour: u8,
     pub to_hour: u8,
-    /// The most it may send a second, as rclone writes it (`5M`); empty: no limit.
+    /// The most it may send a second, as rclone writes it (`5M`); empty: no limit. Shared
+    /// on a machine by the backup's copy and the library's sync ([`Speed`]).
     pub limit: String,
     /// Days files deleted or replaced here are kept in the remote's `removed`.
     pub keep_days: u32,
@@ -159,6 +162,18 @@ impl Default for Plan {
             keep_days: 30,
         }
     }
+}
+
+/// What a running copy ([`Backup`]) is started from, for telling whether a changed plan
+/// needs a new one: the plan and its jobs, but its speed, which a running copy takes as it
+/// changes ([`Speed::set_limit`]: a file under way too, where a new copy would send it
+/// again whole).
+pub fn start_key(plan: &Plan) -> String {
+    let mut v = plan.to_json();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("limit");
+    }
+    format!("{:?}", (v, &plan.jobs))
 }
 
 /// `s` made a folder's name every remote takes and every system shows: the characters
@@ -340,6 +355,20 @@ impl Backup {
         plan: Plan,
         before: BeforeRun,
     ) -> Backup {
+        let speed = Speed::new(&plan.limit);
+        Backup::start_sharing(after, work, plan, before, speed)
+    }
+
+    /// [`Backup::start_after`], at `speed` (the plan's, shared with the library's sync
+    /// here: [`crate::SyncKeeper::speed`]) instead of the plan's own limit: its rclone
+    /// takes a share while it copies, and a change of it as it runs.
+    pub fn start_sharing(
+        after: Option<Stopping>,
+        work: PathBuf,
+        plan: Plan,
+        before: BeforeRun,
+        speed: Arc<Speed>,
+    ) -> Backup {
         let folders = job_folders(&plan.jobs);
         let state = Arc::new((
             Mutex::new(State {
@@ -367,7 +396,7 @@ impl Backup {
                     if let Some(old) = after {
                         old.wait();
                     }
-                    run(&work, &plan, &folders, &before, &state, &stop);
+                    run(&work, &plan, &folders, &before, &state, &stop, &speed);
                 })
                 .ok()
         };
@@ -531,8 +560,10 @@ fn run(
     before: &BeforeRun,
     state: &Shared,
     stop: &AtomicBool,
+    speed: &Arc<Speed>,
 ) {
-    let mut rclone: Option<Rclone> = None;
+    // rclone while a round runs, sharing the plan's speed.
+    let mut rclone: Option<(Arc<Rclone>, Member)> = None;
     let mut failed_at: Option<Instant> = None;
     // A "now" under way: its own round of the jobs.
     let mut now_round: Option<String> = None;
@@ -605,9 +636,7 @@ fn run(
                 continue;
             }
             // Nothing to do: the round is over, rclone let go of until the next.
-            if let Some(r) = rclone.take() {
-                r.stop();
-            }
+            let_go(rclone.take());
             if now_round.take().is_none() {
                 rest(state, REST, now_seen, signal_seen);
             }
@@ -618,10 +647,12 @@ fn run(
                 rest(state, REST, now_seen, signal_seen);
                 continue;
             }
-            match Rclone::start_with(&work.join("rclone"), &plan.limit) {
+            match Rclone::start_with(&work.join("rclone"), &speed.limit()) {
                 Ok(r) => {
                     state.0.lock_ok().program.clear();
-                    rclone = Some(r);
+                    let r = Arc::new(r);
+                    let member = speed.join(&r);
+                    rclone = Some((r, member));
                     failed_at = None;
                 }
                 Err(e) => {
@@ -635,7 +666,9 @@ fn run(
                 }
             }
         }
-        let Some(r) = rclone.as_ref() else { continue };
+        let Some((r, member)) = rclone.as_ref() else {
+            continue;
+        };
         // The remote looked at once a round before any job: a refused sign-in said as
         // rclone says it, not as whatever each copy would make of it.
         if remote_ok.as_deref() != Some(key.as_str()) {
@@ -679,6 +712,7 @@ fn run(
         };
         let result = copy(
             r,
+            member,
             plan,
             job,
             &folders[i],
@@ -735,13 +769,19 @@ fn run(
         if r.gave_up() {
             // (rclone kept stopping: started afresh for the next. One that stopped once is
             // started again by its keeper within seconds, as its log says.)
-            rclone = None;
+            let_go(rclone.take());
         } else if ok && !stop.load(Ordering::Relaxed) {
             prune(r, plan, &folders[i], stop);
         }
     }
-    if let Some(r) = rclone.take() {
-        r.stop();
+    let_go(rclone.take());
+}
+
+/// A round's rclone stopped, no longer sharing the speed.
+fn let_go(rclone: Option<(Arc<Rclone>, Member)>) {
+    if let Some((r, member)) = rclone {
+        drop(member);
+        r.halt();
     }
 }
 
@@ -849,10 +889,12 @@ fn rest(state: &Shared, d: Duration, now_seen: u64, signal_seen: u64) {
     let _ = state.1.wait_timeout(st, d);
 }
 
-/// One folder copied, until done, failed, stopped or out of its hours.
+/// One folder copied, until done, failed, stopped or out of its hours; its rclone busy
+/// (`member`'s share of the speed) meanwhile.
 #[allow(clippy::too_many_arguments)]
 fn copy(
     r: &Rclone,
+    member: &Member,
     plan: &Plan,
     job: &Job,
     folder: &str,
@@ -868,6 +910,8 @@ fn copy(
             format!("{} isn't there", job.source.display()),
         )));
     }
+    // (Its share of the speed given before it starts.)
+    let _busy = member.busy();
     let started = r.call("sync/sync", &sync_params(plan, job, folder, stamp))?;
     let id = started["jobid"].as_u64().ok_or_else(|| {
         Fail::Failed(io::Error::other(format!(
@@ -918,7 +962,11 @@ fn copy(
         if stop.load(Ordering::Relaxed) || out_of_hours {
             let _ = r.call("job/stop", &json!({ "jobid": id }));
             return Err(if out_of_hours {
-                Fail::Hours(flight.map(|f| cut_warning(&f, plan)).unwrap_or_default())
+                Fail::Hours(
+                    flight
+                        .map(|f| cut_warning(&f, plan, &member.limit()))
+                        .unwrap_or_default(),
+                )
             } else {
                 Fail::Stopped
             });
@@ -1029,9 +1077,9 @@ fn size_text(b: f64) -> String {
 }
 
 /// What a file cut off at the end of the hours leaves to be done about: rclone sends a
-/// cut-off file again whole, so one larger than the hours hold at the speed it took never
-/// arrives.
-fn cut_warning(f: &InFlight, plan: &Plan) -> String {
+/// cut-off file again whole, so one larger than the hours hold at the speed it took (the
+/// plan's cap `limit` now) never arrives.
+fn cut_warning(f: &InFlight, plan: &Plan, limit: &str) -> String {
     let name = if f.name.is_empty() {
         String::new()
     } else {
@@ -1040,7 +1088,7 @@ fn cut_warning(f: &InFlight, plan: &Plan) -> String {
     let size = size_text(f.size as f64);
     let window = hours_secs(plan.from_hour, plan.to_hour) as f64;
     if f.speed > 0.0 && f.size as f64 > f.speed * window {
-        let limit = plan.limit.trim();
+        let limit = limit.trim();
         if limit.is_empty() {
             format!(
                 "a file of {size}{name} can't be sent within the hours at {}/s: widen the hours",
@@ -1296,6 +1344,47 @@ mod tests {
     }
 
     #[test]
+    fn a_new_speed_doesnt_start_the_copy_again() {
+        let plan = Plan {
+            remote: Remote::Folder {
+                path: "/mnt/nas".into(),
+            },
+            folder: "IDN".into(),
+            machine: "Stage PC (3fa9c1)".into(),
+            jobs: vec![job("library")],
+            limit: "5M".into(),
+            ..Default::default()
+        };
+        let k = start_key(&plan);
+        // Only the speed: the running copy takes it (its rclone told).
+        for limit in ["1M", "", "8M:off"] {
+            let p = Plan {
+                limit: limit.into(),
+                ..plan.clone()
+            };
+            assert_eq!(start_key(&p), k, "{limit}");
+        }
+        // Hours, remote, jobs: a new copy.
+        let hours = Plan {
+            from_hour: 2,
+            ..plan.clone()
+        };
+        assert_ne!(start_key(&hours), k);
+        let jobs = Plan {
+            jobs: vec![job("library"), job("recordings-desk")],
+            ..plan.clone()
+        };
+        assert_ne!(start_key(&jobs), k);
+        let elsewhere = Plan {
+            remote: Remote::Folder {
+                path: "/mnt/other".into(),
+            },
+            ..plan
+        };
+        assert_ne!(start_key(&elsewhere), k);
+    }
+
+    #[test]
     fn failed_copies_wait_longer_each_time() {
         assert_eq!(retry_wait(1), Duration::from_secs(60));
         assert_eq!(retry_wait(2), Duration::from_secs(120));
@@ -1348,13 +1437,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            cut_warning(&f, &plan),
+            cut_warning(&f, &plan, &plan.limit),
             "a file of 300 MB (Easter/service.mp4) can't be sent within the hours at \
              20 KB/s (the cap 20k): widen the hours or raise the cap"
         );
         // One that fits the hours (all day), cut off because it began late.
         plan.to_hour = 1;
-        assert!(cut_warning(&f, &plan).contains("sent again whole next time"));
+        assert!(cut_warning(&f, &plan, &plan.limit).contains("sent again whole next time"));
         // A file with no speed of its own: the copy's.
         let s = json!({"speed": 50.0, "transferring": [{"name": "b", "size": 4096}]});
         assert_eq!(in_flight(&s).unwrap().speed, 50.0);

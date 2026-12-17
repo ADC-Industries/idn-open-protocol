@@ -106,7 +106,8 @@ impl CodecHub {
                     // (they waited for good). Tried again later.
                     static SAID: Mutex<crate::log::Throttle> =
                         Mutex::new(crate::log::Throttle::new(NO_THREAD_LOG_EVERY));
-                    SAID.lock_ok().log("compressed video: no thread for an encoder", "tries");
+                    SAID.lock_ok()
+                        .log("compressed video: no thread for an encoder", "tries");
                     slots.retain(|x| !Arc::ptr_eq(x, &s));
                     return None;
                 }
@@ -118,17 +119,20 @@ impl CodecHub {
         Some(slot)
     }
 
-    /// The running encoders for pictures of `size` (`low`): their codecs and numbers of
-    /// receivers.
+    /// The running encoders for pictures of `size` (`low`) at one picture in `every`:
+    /// their codecs and numbers of receivers.
     pub(super) fn running(
         &self,
         size: Option<(u32, u32)>,
         low: bool,
+        every: Option<u32>,
     ) -> Vec<(crate::codec::Codec, usize)> {
         let slots = self.slots.lock_ok();
         slots
             .iter()
-            .filter(|s| s.key.size == size && s.key.low == low && !s.key.only)
+            .filter(|s| {
+                s.key.size == size && s.key.low == low && s.key.every == every && !s.key.only
+            })
             .map(|s| (s.key.codec, s.subscribers.lock_ok().len()))
             .filter(|r| r.1 > 0)
             .collect()
@@ -193,6 +197,8 @@ struct Encoding {
     /// The pictures last given to the encoder: (timecode, timestamp, metadata), for an
     /// access unit that comes out later than its picture (`Encoded::pts`).
     fed: VecDeque<(i64, i64, Option<String>)>,
+    /// Pictures that came, for the key's `every` (one in N encoded).
+    pictures: u64,
 }
 
 impl Encoding {
@@ -209,7 +215,24 @@ impl Encoding {
             on_cpu: false,
             passing: false,
             fed: VecDeque::new(),
+            pictures: 0,
         }
+    }
+
+    /// The rate of the pictures this encoder sends: the source's, divided by the key's
+    /// `every`.
+    fn rate(&self, f: &MediaFrame) -> (u32, u32) {
+        rate_every(f.frame_rate, self.slot.key.every)
+    }
+
+    /// Whether this picture is one the key's `every` keeps: the first, then one in N.
+    fn kept(&mut self) -> bool {
+        let n = self.pictures;
+        self.pictures += 1;
+        self.slot
+            .key
+            .every
+            .is_none_or(|every| n.is_multiple_of(u64::from(every)))
     }
 
     /// Whether a receiver still uses this encoder. When none does, the slot leaves the hub
@@ -237,6 +260,15 @@ impl Encoding {
         // (A picture sent compressed only, without its planes, goes on: passed
         // through, or dropped below if it would have to be encoded.)
         let coded_only = f.planes.is_empty() && self.hub.coded_for(f.content_id).is_some();
+        // One picture in N (§E.16.2): the others never reach the encoder, which runs at
+        // the lower rate; their sound goes on.
+        let picture = (!f.planes.is_empty() || coded_only) && f.hx_video.is_none();
+        if picture && !self.kept() {
+            if let Some(a) = audio_part(&f) {
+                CodecHub::deliver(&self.slot, a);
+            }
+            return;
+        }
         if (f.planes.is_empty() && !coded_only) || f.hx_video.is_some() || alpha {
             if alpha {
                 self.slot.keyframe.store(true, Ordering::Relaxed);
@@ -251,11 +283,13 @@ impl Encoding {
             ..Default::default()
         };
         let size = target_size(&f, &wants);
-        // Already compressed in this codec at this size: as it is, no encode (R.12).
-        let coded = self
-            .hub
-            .coded_for(f.content_id)
-            .filter(|c| c.codec == self.slot.key.codec && size == (f.width, f.height));
+        // Already compressed in this codec at this size and rate: as it is, no encode
+        // (R.12).
+        let coded = self.hub.coded_for(f.content_id).filter(|c| {
+            c.codec == self.slot.key.codec
+                && size == (f.width, f.height)
+                && self.slot.key.every.is_none()
+        });
         if self.pass_through(&f, coded, size) {
             return;
         }
@@ -359,7 +393,8 @@ impl Encoding {
     /// that take compressed video only, else (or when the hardware's fails) the CPU's
     /// (§E.18.1). A new encoder starts on a keyframe; one that fails to open leaves none.
     fn ensure_encoder(&mut self, f: &MediaFrame, (w, h): (usize, usize)) {
-        let shape = (w, h, f.frame_rate);
+        let rate = self.rate(f);
+        let shape = (w, h, rate);
         let due = self.enc.as_ref().is_none_or(|(_, sh)| *sh != shape)
             && self
                 .failed_at
@@ -367,12 +402,12 @@ impl Encoding {
         if !due {
             return;
         }
-        let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
+        let fps = rate.0 as f64 / rate.1.max(1) as f64;
         let cfg = crate::codec::EncoderConfig {
             codec: self.slot.key.codec,
             width: w,
             height: h,
-            frame_rate: f.frame_rate,
+            frame_rate: rate,
             bitrate: self.hub.out.bitrate(w, h),
             keyframe_interval: (fps * crate::codec::KEYFRAME_INTERVAL.as_secs_f64())
                 .round()
@@ -507,6 +542,7 @@ impl Encoding {
         self.fed
             .push_back((f.timecode, f.timestamp, f.metadata.clone()));
         let mut audio = Some(f.audio.clone());
+        let rate = self.rate(f);
         self.hub
             .encoded
             .fetch_add(out.len() as u64, Ordering::Relaxed);
@@ -553,7 +589,7 @@ impl Encoding {
                     fourcc: f.fourcc,
                     width: w,
                     height: h,
-                    frame_rate: f.frame_rate,
+                    frame_rate: rate,
                     audio: sound,
                     sample_rate: f.sample_rate,
                     timecode,
@@ -578,5 +614,26 @@ impl Encoding {
                 }),
             );
         }
+    }
+}
+
+/// A picture rate (numerator, denominator) with one picture in `every` kept, in lowest
+/// terms (60/1 in 2 is 30/1, 30000/1001 in 2 is 15000/1001).
+pub(super) fn rate_every((num, den): (u32, u32), every: Option<u32>) -> (u32, u32) {
+    let Some(n) = every.filter(|&n| n > 1) else {
+        return (num, den);
+    };
+    let den = u64::from(den.max(1)) * u64::from(n);
+    let num = u64::from(num);
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let g = a.max(1);
+    let (num, den) = (num / g, den / g);
+    // (A denominator past u32 only for rates no source has: kept as close as fits.)
+    match u32::try_from(den) {
+        Ok(d) => (num as u32, d),
+        Err(_) => ((num * u64::from(u32::MAX) / den) as u32, u32::MAX),
     }
 }

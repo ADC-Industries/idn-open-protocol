@@ -396,12 +396,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gesture: Option<String>,
     },
-    /// An offline desk opens an edit list of the loaded recording: one it has where it is kept (this machine first, then the recording's folder), else a new one made where `store` says (absent: on this machine only). Refused while another desk of the machine has that list open. Without `name`: none, the recording as recorded. Event `edit_opened {name}`.
+    /// An offline desk opens an edit list of the loaded recording: one it has where it is kept (this machine first, then the recording's folder), else a new one made where `store` says (absent: refused, nothing made). Refused while another desk of the machine has that list open, and, for one not kept on this machine, while another machine has a list of that name open. Without `name`: none, the recording as recorded. Answered `{"made": true}` when the list was made, else `{}`. Event `edit_opened {name, made?}`.
     EditOpen {
         /// The list's name: 1 to 40 letters, digits, `-` or `_`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
-        /// Where a new list is kept: `"local"` (on this machine only, in the desk's folder of local versions) or `"library"` (with the recording, in its folder); absent: `"local"`. For a list that exists, where it is (another is refused: `edit_store` moves it).
+        /// Where a new list is made: `"local"` (on this machine only, in the desk's folder of local versions) or `"library"` (with the recording, in its folder); absent: none is made. For a list that exists, where it is (another is refused: `edit_store` moves it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         store: Option<String>,
     },

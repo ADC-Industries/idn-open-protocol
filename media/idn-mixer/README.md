@@ -415,7 +415,7 @@ one):
 | `moves`, `moves_set` | `{"recording": "Sunday", "from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}` (answers `{"rate", "base", "moves": [{"at", "at_s", "set"}], "truncated"}`: the desk's changes while it recorded, from its `moves.jsonl`; works while locked); `{"recording": "Sunday", "changes": [{"at_s": 61.5, "set": {"channels": {"2": {"fader": -6.0}}}}], "replace": {"from": 60.0, "to": 90.0, "channel": 3, "control": "fader"}}` (answers `{"count"}`; refused while it records; §M.35) |
 | `moves_play`, `moves_record`, `moves_ignore` | an offline desk's: `{"on": true}` plays the loaded recording's moves as the soundcheck plays and in exports (on when one is loaded); `{"on": true}` writes changes made by hand while it plays into them ("touch"; `false` writes them now); `{"channel": 3, "control": "fader", "on": true}` leaves a channel or a control to the hand (`{"on": false}`: all played again); the state's `moves` (§M.35) |
 | `mix_open`, `mix_store`, `mix_delete` | an offline desk's: `{"name": "podcast"}` opens a mix version of the loaded recording (a file `mix.podcast.jsonl` played over its recorded moves, and where the touch is written; `{}`: the recorded moves again). A version is kept **local** (on this machine only, in the desk's state folder `versions/<recording>/`: where a new one starts, never sent to the library) or **library** (with the recording, in its folder: the library's copy for a recording of the media library); one that exists opens where it is, a new one takes `"store": "library"` to start there. `{"recording": "Sunday", "name": "podcast", "to": "library"}` moves one (`mix_store`; refused over another of that name there unless `"replace": true`; the version open goes on in its new place; event `mix_stored`); `{"recording": "Sunday", "name": "podcast"}` deletes one wherever it is. `moves` and `moves_set` take `"version": "podcast"`; a version's change may be `{"at_s": 90.0, "release": ["channels.2.fader"]}`; the state's `moves.store` and the recordings' `mixes` (`{"name", "store"}`) say where each is (§M.36) |
-| `edit`, `edit_open`, `edit_get`, `edit_undo`, `edit_redo`, `edit_history`, `edit_copy`, `edit_rename`, `edit_delete`, `edit_store` | an offline desk's edit list of the loaded recording (cuts, moves and fades, its files never changed): `{"name": "podcast"}` opens one (`edit.podcast.json`, made on this machine when the recording has none, or with the recording with `"store": "library"`; `{}`: none, as recorded); `{"ops": [{"op": "split", "at_s": 754.0, "lanes": "all"}], "rev": 41}` is one step (answers `{"rev", "changed", "removed", "added", "markers", "places", "description"}`); `{"steps": 1}` undoes or redoes; `{"name"?, "lanes"?, "from_s"?, "to_s"?}` reads a list or a span of it; `{"from": "podcast", "to": "clip"}` copies or renames; `{"name": "clip"}` deletes one (not the one open); `{"name": "podcast", "to": "library"}` moves one with its history between this machine and the recording (`edit_store`; event `edit_stored`). See "Clip editing" below (§M.37) |
+| `edit`, `edit_open`, `edit_get`, `edit_undo`, `edit_redo`, `edit_history`, `edit_copy`, `edit_rename`, `edit_delete`, `edit_store` | an offline desk's edit list of the loaded recording (cuts, moves and fades, its files never changed): `{"name": "podcast"}` opens one the recording has; `{"name": "podcast", "store": "local"}` makes `edit.podcast.json` on this machine when the recording has none (`"library"`: with the recording; answered `{"made": true}`); `{}`: none, as recorded; `{"ops": [{"op": "split", "at_s": 754.0, "lanes": "all"}], "rev": 41}` is one step (answers `{"rev", "changed", "removed", "added", "markers", "places", "description"}`); `{"steps": 1}` undoes or redoes; `{"name"?, "lanes"?, "from_s"?, "to_s"?}` reads a list or a span of it; `{"from": "podcast", "to": "clip"}` copies or renames; `{"name": "clip"}` deletes one (not the one open); `{"name": "podcast", "to": "library"}` moves one with its history between this machine and the recording (`edit_store`; event `edit_stored`). See "Clip editing" below (§M.37) |
 | `render`, `render_cancel` | `{"recording": "Sunday", "from": {"marker": 1}, "to": 1800.0, "what": ["main", {"bus": 3}, "stems", "tracks"], "format": "wav" \| "mp3" \| "opus" \| "flac", "loudness": {"lufs": -16, "true_peak": -1}, "fades": {"in_s": 0.5, "out_s": 2}, "name": "Sunday sermon", "tags": {"title": "…"}, "chapters": true, "store": "local" \| "library"}` (a mixdown, faster than real time, into a new folder; `GET /api/v1/render` tells its progress; events `render_done` / `render_failed`; `store`: `"local"` (default), the desk's exports folder on this machine (refused when that folder is in the media library), or `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) with its `export.json`, where the files stay on this campus, the end's `library` saying where (`folder`, `items`), refused without a library and nothing made; a track whose file isn't there is left out, the end's `missing` naming it; a `"library"` field is refused: `store` says where); `render_cancel {"id": 3}` (§M.33) |
 | `endpoint_add` on a mix | `{"name": "Remix", "bus": "main" \| 3}` (an IDN source of the main mix or a mix bus; how an offline desk is given an output on the network) |
 | `desk` (recordings) | `{"record_format": "float32" \| "pcm24", "recordings_place": "library" \| "folder"}` (§M.34) |
@@ -475,11 +475,12 @@ spread over its length. The recorded mix moves follow the sound: a channel's own
   after its last in the lane's recording, `out: null` growing with a recording still being
   made; `at`: its first sample on the timeline). A new list has one region a lane, the
   whole of it, so it plays exactly as recorded.
-- **Where it is kept:** a new list on this machine only, in the desk's folder of local
-  versions for the recording (`versions/RECORDING/`, beside its local mix versions), or
-  with the recording when `edit_open` gives `"store": "library"`; one
-  kept with the recording (in its folder) is opened there. A name in both places is the
-  local one. The recordings list says each recording's `"edits": [{"name", "store"}]`.
+- **Where it is kept:** a new list is made only where `edit_open` gives `store`: on
+  this machine only (`"local"`), in the desk's folder of local versions for the
+  recording (`versions/RECORDING/`, beside its local mix versions), or with the
+  recording (`"library"`); one kept with the recording (in its folder) is opened there.
+  With no `store`, a name the recording hasn't is refused and nothing is made. A name in
+  both places is the local one. The recordings list says each recording's `"edits": [{"name", "store"}]`.
   `edit_store {name, to: "library" | "local", replace?}` (`Console::edit_store`) moves a
   list with its history between the two (the one in the other place is the one moved),
   as `mix_store` moves a version: written whole there, then removed where it was;
@@ -494,7 +495,9 @@ spread over its length. The recorded mix moves follow the sound: a channel's own
   while it is held.
 - **One machine edits a library list:** a list kept with the recording that another
   machine has open (the IDN Node marks it beside the list, `edit.NAME.held`) is refused
-  the same way ("the edit list NAME is open on MACHINE"). One open here when the mark
+  the same way ("the edit list NAME is open on MACHINE"), and no list of its name is
+  made here meanwhile, even with `"store": "local"` (the list itself may not be in this
+  machine's mirror yet). One open here when the mark
   comes (both machines opened it at once, the other first) is closed: event
   `edit_opened {name: null, closed, held_by}`.
 - `edit {ops, description?, rev?, gesture?}` (`Console::edit_ops`): the ops all done or
@@ -502,10 +505,11 @@ spread over its length. The recorded mix moves follow the sound: a channel's own
   (the list's rev is N)`: read it again). Commands that follow each other with one
   `gesture` (a drag's id, to 40 characters) are one step, each in place of the one
   before. Places are samples, or seconds with `_s` after their name (`at_s`).
-- `edit_open {name, store?}` (`OfflineConfig::edit`, `--edit NAME`; `store`: where a new
-  list is made, `"local"` (the default, this machine only) or `"library"` (with the
-  recording); for a list that exists, a `store` that isn't where it is kept is refused:
-  `edit_store` moves it), `edit_get {name?, lanes?,
+- `edit_open {name, store?}` (`OfflineConfig::edit`, `--edit NAME`, which open one and
+  make none; `store`: where a new list is made, `"local"` (this machine only) or
+  `"library"` (with the recording), absent: none is made, the open refused; for a list
+  that exists, a `store` that isn't where it is kept is refused: `edit_store` moves it;
+  answered `{"made": true}` when made, else `{}`), `edit_get {name?, lanes?,
   from? | from_s?, to? | to_s?}` (works while locked), `edit_undo {steps?}`, `edit_redo
   {steps?}`, `edit_history` (`{"steps": [{n, description, at_ms, ops}], "position"}`;
   works while locked), `edit_copy {from, to}` (the copy on this machine), `edit_rename
@@ -516,7 +520,7 @@ spread over its length. The recorded mix moves follow the sound: a channel's own
 - The state's `edit`: `{name, rev, seconds, can_undo, can_redo, undo, redo, store}`
   (`undo`, `redo`: the descriptions of the steps an undo or a redo would do now). Events
   `edit_changed {edit, rev, changed, removed, added, markers, description, by}` after
-  each step, undo and redo, and `edit_opened {name}`. The history keeps the desk's
+  each step, undo and redo, and `edit_opened {name, made?}`. The history keeps the desk's
   `edit_history_max` steps (`desk {"edit_history_max": 500}`, 1 to 10000).
 
 | Op | Does |

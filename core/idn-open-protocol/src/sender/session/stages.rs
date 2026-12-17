@@ -397,6 +397,9 @@ pub(super) struct Coding {
     pub(super) keyframes_seen: usize,
     /// `q_change_slow` sent (§7.1.2): at identify for an HX source.
     pub(super) told_hx: bool,
+    /// The source's picture size, as last seen: not from an encoder that scales (its
+    /// pictures are its own size, and would take the receiver off it).
+    pub(super) source: (usize, usize),
 }
 
 /// The encoder (or none) for this receiver now: not on multicast nor with per-frame streams
@@ -424,6 +427,21 @@ pub(super) fn choose_codec(
     // (A candidate drops an encoder it had, e.g. from a smaller size asked for before.)
     if let Some(hub) = cache.codec.get().filter(|_| f.width > 0 && f.height > 0) {
         let per_frame = link_conn.is_some() && cfg.frame_streams && wn.frames;
+        // A size asked for that doesn't make the source's picture smaller is the full
+        // picture's encoder: a display asking for its screen's size shares it with those
+        // asking nothing (two 4K screens and a 1080p one on a 1080p source: one encode).
+        // Judged on the source's size: a picture from this receiver's smaller encoder is
+        // its own size, which took it off that encoder and back on the next picture.
+        let scaling = coding
+            .coded
+            .as_ref()
+            .is_some_and(|c| c.1.size.is_some() || c.1.low);
+        if f.hx_video.is_none() || !scaling {
+            coding.source = (f.width, f.height);
+        }
+        let key_size = wn
+            .size
+            .filter(|_| fit_size(coding.source, wn) != coding.source);
         let want = (!matches!(path, Some(Path::Multicast)) && !per_frame && !ring_candidate)
             .then(|| {
                 // NDI receivers: NDI|HX when the output (else the machine) says so.
@@ -451,17 +469,21 @@ pub(super) fn choose_codec(
                 // The source's own compressed pictures in a codec it decodes, at their
                 // size: passed through, rather than its first choice encoded (a 4K
                 // HEVC file was decoded and encoded again as H.264 for receivers on
-                // default settings).
+                // default settings). Not at a lower picture rate: the source's stream
+                // can't drop pictures.
                 let (w, h) = target_size(f, wn);
                 if let Some(c) = hub.passing().filter(|c| {
-                    (joins || only) && wn.codecs.contains(c) && (w, h) == (f.width, f.height)
+                    (joins || only)
+                        && wn.codecs.contains(c)
+                        && (w, h) == (f.width, f.height)
+                        && wn.every.is_none()
                 }) {
                     return Some(c);
                 }
                 if let Some(c) = joins
                     .then(|| {
                         let current = coding.coded.as_ref().map(|c| c.1.codec);
-                        let running = hub.running(wn.size, wn.low);
+                        let running = hub.running(key_size, wn.low, wn.every);
                         crate::codec::join_running(&wn.codecs, &running, current)
                     })
                     .flatten()
@@ -487,8 +509,9 @@ pub(super) fn choose_codec(
             .flatten()
             .map(|codec| EncKey {
                 codec,
-                size: wn.size,
+                size: key_size,
                 low: wn.low,
+                every: wn.every,
                 only: wn.codec_use.as_deref() == Some("only"),
             });
         if coding.coded.as_ref().map(|c| c.1) != want {

@@ -10,9 +10,11 @@ clean-room, from public documentation and black-box testing, without vendor code
 - **Components, not products.** IDN ships libraries and plain programs, with no
   installer, UI or branding of its own: an application that uses IDN carries them
   in its own installer and builds its UI on their APIs. Each tagged release carries the
-  Windows and Linux programs as zips with `SHA256SUMS` (the sidecar's container
-  image is built from its Dockerfile, not shipped); [docs/WINDOWS-COMPONENTS.md](docs/WINDOWS-COMPONENTS.md) and
-  [docs/LINUX-COMPONENTS.md](docs/LINUX-COMPONENTS.md) say how to install them: the
+  napi tarball, the Android libraries and `SHA256SUMS`; the application links the crates
+  from the tagged source and builds the few programs it carries itself (the sidecar's
+  container image is built from its Dockerfile, not shipped);
+  [docs/WINDOWS-COMPONENTS.md](docs/WINDOWS-COMPONENTS.md) and
+  [docs/LINUX-COMPONENTS.md](docs/LINUX-COMPONENTS.md) say how to build and install them: the
   `idn-node` service, its per-user helper `idn-session`, permissions, firewall, plug-ins,
   drivers and a silent setup (`idn-node service install`, `idn-node join --token …`).
 - **Specification**: the IDN specification (the documents referred to in the code as
@@ -27,7 +29,7 @@ clean-room, from public documentation and black-box testing, without vendor code
 
   See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the guide, and
   [CHANGELOG.md](CHANGELOG.md) for versioning and what to depend on — pin the tagged
-  release **`v0.4.35-Beta70`** (a pre-release; 0.4 is the baseline of the one IDN Node
+  release **`v0.4.36-Beta71`** (a pre-release; 0.4 is the baseline of the one IDN Node
   and Site Manager), not `main`. For the API reference, run
   `scripts/build-docs.sh` and open `docs/api/index.html` (static HTML, works offline);
   if you depend on the crate, `cargo doc -p idn-open-protocol` from your own workspace
@@ -68,7 +70,7 @@ One Cargo workspace:
 | `media/` | The programs and libraries, with no UI (the UI is the carrying application's, on their APIs: [docs/MEDIA-API.md](docs/MEDIA-API.md)): `idn-node` (the Node service, embeddable, its per-user helper `idn-session`, its link to the Site Manager, its modules, and the test tool `idn-fake-machine`), `idn-site-manager` (the Site Manager: on its own, embedded, as a sidecar, with tenants; and `idn-discovery-server`), `idn-site-manager-napi` (the Site Manager inside Node.js, `@adc-industries/idn-site-manager`), `idn-data` (IDN Data), `idn-captions` (live captions), `idn-switcher` (engine and service), `idn-mixer`, `idn-plugin-host`, `idn-audio`, `idn-asio`, `idn-display`, `idn-vcam`, `idn-camera-source`, `idn-plugin-kit` (the framework a host application's IDN plugin is built on, with no host's API in it: [media/idn-plugin-kit/README.md](media/idn-plugin-kit/README.md)), `idn-obs` and `idn-obs-loader` (the example OBS plugin on it, which an application builds and ships under its own name), `idn-audio-plugins` (IDN Send / Return, CLAP and VST3), `idn-cli` (the `idn` command), `idn-aoip` (an endpoint on networks of Dante-compatible equipment, on IDN's own engine `core/idn-aoip-device`), `idn-iem` (in-ear monitoring: the desk's IEM flow and the phone library, C ABI), `idn-iem-android` (that phone library for Android apps, an AAR with Kotlin classes: [docs/ANDROID-IEM.md](docs/ANDROID-IEM.md)), `idn-android` (the display on Android TV devices: [docs/ANDROID.md](docs/ANDROID.md)), `idn-test-site` (for tests only: a Site Manager, Nodes and the media library in the test's own process, on free ports, in a folder removed on drop: [media/idn-test-site/README.md](media/idn-test-site/README.md)) |
 | `third-party/` | Others' libraries IDN keeps its own copies of, each under its own licence with a README-IDN.md of what IDN changed: `statime` (PTP, with v1; Apache-2.0 OR MIT) |
 | `tools/` | ADC Industries' own: `idn-release` (signs a carrying application's releases for the Site Manager's updates) |
-| `installer/` | No installers: the Linux build of the release zip (`installer/linux/build`), sample units and rules (`installer/linux`), the Site Manager's two container images (`installer/docker`) |
+| `installer/` | No installers: the Linux build of the programs, in a Debian 12 container (`installer/linux/build`), sample units and rules (`installer/linux`), the Site Manager's two container images (`installer/docker`) |
 
 The library keeps what every program needs, including how a program talks to its Node
 (`idn_open_protocol::node`). Beside it, each a crate of its own
@@ -85,8 +87,8 @@ library; was `::library`), `idn-doctor` (the setup checker; was `::doctor`),
 
 Linux: Ubuntu 24.04 or newer, or Debian 13. (Debian 12 can't build it: its FFmpeg is 5.1
 and IDN needs 6.1 or newer, and its Vulkan headers lack `VK_EXT_layer_settings`. The
-release's Linux programs still run on Debian 12: they are built in a Debian 12 container
-and bring their own FFmpeg.)
+Linux programs built in a Debian 12 container still run on Debian 12 and bring their own
+FFmpeg.)
 
 1. Rust from [rustup](https://rustup.rs) (stable), and git.
 2. The system packages (Ubuntu/Debian names):
@@ -108,9 +110,9 @@ and bring their own FFmpeg.)
    Rust and a C compiler).
 
 Windows builds are cross-compiled from Linux (`scripts/setup-windows-kit.sh`, then
-`scripts/package.sh TAG`, which makes the lab's handoff and the release zips;
-`scripts/release.sh TAG` gathers the assets); building natively on Windows isn't covered
-yet.
+`scripts/package.sh TAG`, which builds every program for the lab's handoff and checks
+that they build; `scripts/release.sh TAG` gathers the release's assets); the exact
+commands are in the two component guides. Building natively on Windows isn't covered yet.
 
 Test with `cargo test --release --workspace`. The NDI|HX compatibility tests need ffmpeg
 with libx264 and libx265 and are skipped without them; set `IDN_REQUIRE_FFMPEG=1` to make

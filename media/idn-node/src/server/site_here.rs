@@ -111,22 +111,49 @@ impl NodeCore {
         self.follow_own_address();
     }
 
+    /// The id of the site whose Site Manager the hosting program runs beside this Node
+    /// ([`Self::set_own_site_manager`]): from the CA that Site Manager leaves in its folder.
+    /// `None`: none said, or none there yet.
+    fn own_site_id(&self) -> Option<String> {
+        let (dir, _) = self.own_site_manager.lock_ok().clone()?;
+        let ca = std::fs::read(dir.join(idn_open_protocol::backup::HOST_CA)).ok()?;
+        idn_open_protocol::trust::pki::Anchor::new(ca)
+            .ok()
+            .map(|a| a.ca_id().to_owned())
+    }
+
+    /// Whether this machine runs the site active in `s` (its Site Manager): the one the
+    /// Node runs itself (its server its own, §N.11.7), or the one the hosting program runs
+    /// beside it when that site is the active one. Leaving, switching away, the
+    /// auto-switch and a token join are refused then.
+    pub(crate) fn runs_own_site_now(&self, s: &Settings) -> bool {
+        if sites::runs_own_site(s) {
+            return true;
+        }
+        let Some(slot) = s.site.as_deref() else {
+            return false;
+        };
+        self.own_site_id()
+            .is_some_and(|id| self.record(slot).id == id)
+    }
+
     /// The address given by [`Self::set_own_site_manager`] taken for its site when this
     /// machine is in it already (no new certificate): found by the site's CA the Site
     /// Manager leaves beside it. A Site Manager on another port at this start is then
     /// reached there. Nothing when the address is the same, or none is given.
     fn follow_own_address(&self) {
-        let Some((dir, server)) = self.own_site_manager.lock_ok().clone() else {
+        let Some(server) = self
+            .own_site_manager
+            .lock_ok()
+            .as_ref()
+            .map(|(_, s)| s.clone())
+        else {
             return;
         };
         if server.is_empty() {
             return;
         }
-        let Ok(ca) = std::fs::read(dir.join(idn_open_protocol::backup::HOST_CA)) else {
-            return;
-        };
-        let Ok(id) = idn_open_protocol::trust::pki::Anchor::new(ca).map(|a| a.ca_id().to_owned())
-        else {
+        let Some(id) = self.own_site_id() else {
             return;
         };
         let Some(slot) = self.slots().into_iter().find(|s| self.record(s).id == id) else {

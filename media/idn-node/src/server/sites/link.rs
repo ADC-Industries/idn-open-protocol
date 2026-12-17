@@ -186,7 +186,7 @@ impl NodeCore {
                 "this machine is locked by its site: its Site Manager lets it go first".into(),
             );
         }
-        if runs_own_site(&self.settings()) {
+        if self.runs_own_site_now(&self.settings()) {
             return Err("this machine runs its site's Site Manager: turn that off first".into());
         }
         Ok(())

@@ -8,7 +8,7 @@ use std::io;
 /// The local API's `GET /streams/{service}` (idn-link.md §L.9.3): the service opened in
 /// `class`, then the WebSocket's binary messages carry the bytes both ways; a text message
 /// `{"class": "realtime"|"normal"|"bulk"}` sends the program's bytes after it in that class
-/// (the site's side keeps its own, [`stream::splice_ws`]).
+/// (the site's side keeps its own, [`stream::splice_ws`]), answered with a text message.
 pub async fn websocket(
     node: LinkClient,
     service: String,

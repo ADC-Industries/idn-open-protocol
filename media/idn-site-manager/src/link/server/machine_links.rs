@@ -793,22 +793,58 @@ impl idn_authority::NodeLink for LinkCommands {
         msg: &idn_open_protocol::xml::Element,
         timeout: Duration,
     ) -> io::Result<idn_open_protocol::xml::Element> {
+        self.xml_request(
+            fp,
+            idn_open_protocol::node::command::LINK_NODE_SET,
+            msg.to_xml().into_bytes(),
+            timeout,
+        )
+    }
+
+    fn node_report(
+        &self,
+        fp: &str,
+        timeout: Duration,
+    ) -> io::Result<idn_open_protocol::xml::Element> {
+        self.xml_request(
+            fp,
+            idn_open_protocol::node::command::LINK_NODE_REPORT,
+            Vec::new(),
+            timeout,
+        )
+    }
+}
+
+impl LinkCommands {
+    /// Request `kind` with `payload` to machine `fp` over the link, its answer read as an
+    /// element. (Waited for on this thread, run on the link's runtime: a caller inside
+    /// another runtime blocks rather than panics.)
+    fn xml_request(
+        &self,
+        fp: &str,
+        kind: &'static str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<idn_open_protocol::xml::Element> {
         let sm = self
             .sm
             .upgrade()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the link isn't running"))?;
-        // (Waited for on this thread, run on the link's runtime: a caller inside another
-        // runtime blocks rather than panics.)
         let (tx, rx) = std::sync::mpsc::channel();
-        let (fp, payload) = (fp.to_owned(), msg.to_xml().into_bytes());
+        let fp = fp.to_owned();
         self.rt.spawn(async move {
-            let kind = idn_open_protocol::node::command::LINK_NODE_SET;
             let _ = tx.send(sm.command(&fp, kind, payload, timeout).await);
         });
         let (st, body) = rx
             .recv_timeout(timeout + Duration::from_secs(1))
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))??;
         let text = String::from_utf8_lossy(&body);
+        if st == wire::ST_UNKNOWN {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the machine's IDN Node doesn't take this over the link (an older build)",
+            ));
+        }
         if st != wire::ST_OK {
             return Err(io::Error::other(if text.is_empty() {
                 "the machine refused".to_owned()

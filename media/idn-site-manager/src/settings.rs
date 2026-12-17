@@ -670,6 +670,10 @@ fn clock_off(c: Option<&Element>) -> bool {
     c.and_then(|c| c.attr("enabled")) == Some("false")
 }
 
+/// How long a read of a machine's settings waits for its report over the link (a machine
+/// with no trust connection).
+pub(crate) const REPORT_OVER_LINK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A machine's settings now as a flat map of text (from its report; every key of
 /// [`GROUPS`] but the PIN, which is never read back).
 pub(crate) fn values_of(e: &Element) -> Map<String, Value> {

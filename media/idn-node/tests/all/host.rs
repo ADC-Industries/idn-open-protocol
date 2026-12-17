@@ -39,6 +39,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         // No link or local API for programs: their port is the machine's.
         link: false,
         local_api: None,
+        own_site_manager: None,
     };
     let node = start(config.clone()).expect("the hosted Node starts");
     assert_eq!(node.endpoint(), endpoint);
@@ -76,7 +77,11 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         .expect("the session")
         .to_owned();
     // Once only.
-    assert_eq!(http_get(node.panel_port(), path).0, 403, "a token is taken once");
+    assert_eq!(
+        http_get(node.panel_port(), path).0,
+        403,
+        "a token is taken once"
+    );
     assert!(
         tungstenite::connect(format!(
             "ws://127.0.0.1:{}/api/v1/events",
@@ -149,17 +154,16 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     // The session agent (what the tray did besides its icon; a host's tray item can embed
     // it) against this Node: it connects and follows its status.
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let agent =
-        idn_node_support::session::Agent::start(idn_node_support::session::Config {
-            app: "host-test session".into(),
-            endpoint: Some(endpoint.clone()),
-            status: {
-                let seen = seen.clone();
-                std::sync::Arc::new(move |_| seen.store(true, std::sync::atomic::Ordering::Relaxed))
-            },
-            ..Default::default()
-        })
-        .unwrap();
+    let agent = idn_node_support::session::Agent::start(idn_node_support::session::Config {
+        app: "host-test session".into(),
+        endpoint: Some(endpoint.clone()),
+        status: {
+            let seen = seen.clone();
+            std::sync::Arc::new(move |_| seen.store(true, std::sync::atomic::Ordering::Relaxed))
+        },
+        ..Default::default()
+    })
+    .unwrap();
     assert!(idn_common::testing::wait_until(
         Duration::from_secs(5),
         || seen.load(std::sync::atomic::Ordering::Relaxed)
@@ -273,8 +277,16 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     assert!(started, "the link client starts");
     assert!(!link.status().unwrap().enrolled, "in no site yet");
     // Queued for the next site, as a program's message on the local API is.
-    assert!(!link.send_message("example.hello", b"{}".to_vec()).unwrap().is_empty());
-    assert!(link.enrol("IDNJ1-not-a-token").is_err(), "a bad token is refused");
+    assert!(
+        !link
+            .send_message("example.hello", b"{}".to_vec())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        link.enrol("IDNJ1-not-a-token").is_err(),
+        "a bad token is refused"
+    );
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -311,7 +323,12 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         link.status().map_err(|e| why = e.to_string()).is_ok()
     });
     assert!(started, "the link starts again after a stop: {why}");
-    assert!(!link.send_message("example.again", b"{}".to_vec()).unwrap().is_empty());
+    assert!(
+        !link
+            .send_message("example.again", b"{}".to_vec())
+            .unwrap()
+            .is_empty()
+    );
     // The host names its Node, and changes its settings, as the panel does.
     again.set_name("Hosted Desk").expect("named");
     assert_eq!(again.core().settings().name, "Hosted Desk");
@@ -319,6 +336,32 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         .set_settings(&serde_json::json!({ "name": "Hosted Desk 2" }))
         .expect("set");
     assert_eq!(again.core().settings().name, "Hosted Desk 2");
+    // Its settings in the settings document's shape: read, changed, read again; the
+    // secrets never shown; what was read taken back as it is; a key that isn't the
+    // Node's refused.
+    let before = again.settings().expect("its settings");
+    assert_eq!(before["name"], "Hosted Desk 2", "{before}");
+    again
+        .set_document(&serde_json::json!({
+            "name": "Hosted Desk 3",
+            "lan_password": "a long LAN password",
+        }))
+        .expect("set in the document's shape");
+    assert_eq!(again.core().settings().name, "Hosted Desk 3");
+    assert!(again.core().settings().lan_password.is_some());
+    let after = again.settings().unwrap();
+    assert_eq!(after["name"], "Hosted Desk 3", "{after}");
+    for k in ["lan_password", "panel_pin", "psk"] {
+        assert!(after.get(k).is_none(), "{k} shown: {after}");
+    }
+    again
+        .set_document(&after)
+        .expect("what was read, taken back");
+    assert!(again.core().settings().lan_password.is_some(), "kept");
+    let e = again
+        .set_document(&serde_json::json!({ "streams": [] }))
+        .unwrap_err();
+    assert!(e.contains("streams"), "{e}");
     // Nothing of a stopped Node stays in memory: its core and its link client are freed
     // some moments after the stop (parts of it held each other for the life of the
     // process, a leak in a program that stops and starts its Node).
@@ -391,6 +434,51 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         );
         drop(busy);
     }
+
+    // Started with the Site Manager it runs beside said (its folder and address): this
+    // machine's key known before the start, the same once it runs; the certificate that
+    // Site Manager issued it taken in at the start and its site made active; leaving it
+    // refused (this machine runs it).
+    let spki = idn_node::host::device_spki_hex(&config.place).expect("its key before the start");
+    let key = idn_open_protocol::trust::pki::KeyFile::load_or_create(
+        &config.place.state.join("device.key"),
+    )
+    .unwrap();
+    assert_eq!(spki, idn_common::hex::hex(&key.spki()));
+    let sm = idn_common::testing::TempDir::new("idn-node-host-own-sm");
+    std::fs::create_dir_all(sm.join("authority")).unwrap();
+    let authority = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: sm.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (cert, _) = authority
+        .enrol_approved(&key.spki(), "HOST", "app")
+        .unwrap();
+    std::fs::write(
+        sm.join(idn_open_protocol::backup::HOST_CA),
+        authority.ca_der(),
+    )
+    .unwrap();
+    std::fs::write(sm.join(idn_open_protocol::backup::HOST_CERT), &cert).unwrap();
+    let own = start(Config {
+        link: false,
+        own_site_manager: Some((sm.to_path_buf(), "127.0.0.1:1".into())),
+        ..Config::hosted(config.place.clone())
+    })
+    .expect("it starts beside its Site Manager");
+    assert_eq!(own.device_spki_hex(), spki);
+    let s = own.core().settings();
+    assert!(s.site.is_some(), "its site active from the start");
+    assert_eq!(s.server.as_deref(), Some("127.0.0.1:1"));
+    assert!(
+        !sm.join(idn_open_protocol::backup::HOST_CERT).exists(),
+        "the certificate taken in"
+    );
+    let e = own.leave_site().unwrap_err();
+    assert!(e.contains("Site Manager"), "{e}");
+    assert_eq!(own.core().settings().site, s.site);
+    own.stop().expect("it stops");
 }
 
 /// A POST on the panel's port with `headers`: (status code, body).
