@@ -687,6 +687,24 @@ pub struct TokenRecord {
     pub expires_ms: i64,
     /// The machine that used it.
     pub used_by: Option<String>,
+    /// Minted so that the machine joins as waiting ([`SiteManager::mint_token_waiting`]):
+    /// its join is a request an administrator admits or refuses, and until then it holds
+    /// no certificate and is sent nothing.
+    #[serde(default)]
+    pub waiting: bool,
+    /// The request of the machine that used a waiting token.
+    #[serde(default)]
+    pub asked: Option<Asked>,
+}
+
+/// A machine's request to join, made with a waiting token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Asked {
+    /// The name it asked under (the token's, when the token gives one).
+    pub name: String,
+    pub asked_ms: i64,
+    /// Admitted (true) or refused; `None`: waiting.
+    pub decision: Option<bool>,
 }
 
 /// A machine as stored and listed.

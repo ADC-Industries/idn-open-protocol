@@ -25,6 +25,7 @@
 pub mod cache;
 pub mod filekinds;
 pub mod index;
+pub mod links;
 pub mod merge;
 pub mod proxy;
 pub mod recording;
@@ -51,6 +52,8 @@ use std::time::{Duration, Instant};
 
 /// File ids of library items on the channel: `lib:` and the item's id.
 pub const FILE_PREFIX: &str = "lib:";
+/// File ids of items' preview copies on the channel: `libproxy:` and the item's id.
+pub const PROXY_PREFIX: &str = "libproxy:";
 /// The folder inside the library that holds its index, trash, uploads and what IDN Data
 /// keeps about it (facts, thumbnails, preview copies, download requests); never an item.
 pub const META_DIR: &str = ".library";
@@ -58,6 +61,9 @@ pub const META_DIR: &str = ".library";
 pub const META_FILE: &str = "library.json";
 /// How long a link to play an item directly lasts.
 pub const LINK_LIFE: Duration = Duration::from_secs(12 * 3600);
+/// How long a file put into a recording ([`Library::recording_put`], up to 16 MB) may take
+/// to reach the library's machine and be written.
+const PUT_WAIT: Duration = Duration::from_secs(60);
 
 /// The channel's request types (§E.12.11).
 pub mod kinds {
@@ -66,10 +72,17 @@ pub mod kinds {
     /// `{"kinds"?}` → the [`Catalog`](super::Catalog) as JSON (only items of those kinds
     /// when given).
     pub const CATALOG: &str = "idn.library.catalog";
-    /// An item's id → its thumbnail (JPEG).
+    /// An item's id → its thumbnail (JPEG). From a library a program serves itself, once
+    /// it makes its own
+    /// ([`LibraryServer::make_thumbnails`](crate::server::LibraryServer::make_thumbnails)).
     pub const THUMB: &str = "idn.library.thumb";
     /// An item's id → `{"url", "expires", "size"}`: a link to play its preview copy
-    /// ([`proxy`](crate::proxy)), as [`LINK`]'s; an error when it has none (yet).
+    /// ([`proxy`](crate::proxy)), as [`LINK`]'s; an error when it has none (yet). From a
+    /// library a program serves itself, making its copies
+    /// ([`LibraryServer::make_previews`](crate::server::LibraryServer::make_previews)) or
+    /// serving links ([`LibraryServer::serve_links`](crate::server::LibraryServer::serve_links)):
+    /// `{"state": "ready", "size", "height"}`, with `"url"` and `"expires"` only while it
+    /// serves links (else that program serves the copy itself).
     pub const PROXY: &str = "idn.library.proxy";
     /// An item's id → `{"url", "expires"}`: a link to play it directly.
     pub const LINK: &str = "idn.library.link";
@@ -104,7 +117,8 @@ pub mod kinds {
     pub const MARKS: &str = "idn.library.marks";
     /// `{}` → `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
     /// "trash_days", "keep_free", "previews", "sync_max_mb", "sync": {"on_demand",
-    /// "synced", "local", "not_local", "pinned"}}`.
+    /// "synced", "local", "not_local", "pinned"}}`, and `"thumbnails": {"made_here": true,
+    /// "error"?}` from a library a program serves itself that makes its thumbnails.
     pub const SPACE: &str = "idn.library.space";
     /// `{}` → the sync of chosen sets between campuses (`{"campus", "name",
     /// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "campuses",
@@ -185,6 +199,10 @@ pub mod kinds {
     /// `{"id", "file"}` → `{"url", "expires", "size"}`: a link to play one file of a
     /// recording (its path in the recording, as [`RECORDING`] lists it), as [`LINK`]'s.
     pub const RECORDING_LINK: &str = "idn.library.recording_link";
+    /// `{"id", "file"}`, a line end, then the file's bytes → `{"id", "file", "bytes"}`: a
+    /// mix version (`mix.NAME.jsonl`) put into a recording, the only file a recording
+    /// takes from outside ([`recording::put`]).
+    pub const RECORDING_PUT: &str = "idn.library.recording_put";
 }
 
 /// What an item is, by its file's ending.
@@ -288,6 +306,9 @@ pub struct Item {
     /// Not here and over this library's sync size limit (`sync_max_mb`): its file is
     /// fetched only when pinned or asked for, never on its own.
     pub too_big: bool,
+    /// It stays on this campus, never synced whatever set it is in: a recording, or a
+    /// file in the library's `Exports/` ([`index::EXPORTS`]).
+    pub local_only: bool,
     /// Seconds (video and sound), when known.
     pub duration: Option<f64>,
     /// The picture's width in pixels, when known.
@@ -327,6 +348,7 @@ impl Item {
             "size": self.size, "modified": self.modified, "used": self.used,
             "state": if self.away { "not_local" } else { "local" },
             "too_big": self.too_big,
+            "local_only": self.local_only,
             "duration": self.duration,
             "width": self.width, "height": self.height, "codec": self.codec,
             "alpha": self.alpha, "audio_tracks": self.audio_tracks,
@@ -402,6 +424,7 @@ impl Item {
             used: v["used"].as_u64().unwrap_or(0),
             away: v["state"] == "not_local",
             too_big: v["too_big"] == true,
+            local_only: v["local_only"] == true,
             duration: v["duration"].as_f64(),
             width: v["width"].as_u64().map(|x| x as u32),
             height: v["height"].as_u64().map(|x| x as u32),
@@ -500,6 +523,7 @@ impl Catalog {
                 false,
             );
             put(&mut out, "too_big", &it.too_big, false);
+            put(&mut out, "local_only", &it.local_only, false);
             put(&mut out, "duration", &it.duration, false);
             put(&mut out, "width", &it.width, false);
             put(&mut out, "height", &it.height, false);
@@ -624,8 +648,9 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     (!s.is_empty() && shown(&s) && idn_common::fsutil::safe_name(&s)).then_some(s)
 }
 
-/// Where item `id`'s thumbnail is kept (IDN Data makes it; by its lasting id, so it goes
-/// with the item when moved): `.library/thumbs/HASH.jpg`.
+/// Where item `id`'s thumbnail is kept (IDN Data makes it, or a library a program serves
+/// itself, [`server::LibraryServer::make_thumbnails`]; by its lasting id, so it goes with
+/// the item when moved): `.library/thumbs/HASH.jpg`.
 pub fn thumb_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(META_DIR)
         .join("thumbs")
@@ -1036,6 +1061,14 @@ impl Library {
         }
         Catalog::from_json(&self.ask_json(kinds::CATALOG, v.to_string().as_bytes())?)
             .ok_or_else(|| io::Error::other("the library's catalog isn't readable"))
+    }
+
+    /// The item of the file at library path `path` ("Exports/Sunday/main.wav"): one in
+    /// the library's folder but not yet in its index (put there a moment ago, as an
+    /// export published in the library is) is looked at first.
+    pub fn item_at(&self, path: &str) -> io::Result<Item> {
+        Item::from_json(&self.ask_json(kinds::ITEM, json!({"path": path}).to_string().as_bytes())?)
+            .ok_or_else(|| io::Error::other("the library's item isn't readable"))
     }
 
     /// One item as the catalog lists it (media library v2).
@@ -1458,23 +1491,42 @@ impl Library {
 
     /// A link to play item `id`'s preview copy (a small MP4 for scrubbing; its state is
     /// the item's [`Item::proxy`]) straight off the library, with byte ranges as
-    /// [`link`](Self::link)'s, good for [`LINK_LIFE`]. An error when it has none (yet).
+    /// [`link`](Self::link)'s, good for [`LINK_LIFE`]. An error when it has none (yet), and
+    /// from a library a program serves itself without links (that program serves its
+    /// copies itself; [`server::LibraryServer::serve_links`]).
     pub fn proxy_link(&self, id: &str) -> io::Result<String> {
         let v = self.ask_json(kinds::PROXY, id.as_bytes())?;
+        const NO_LINK: &str = "no link: the program serving this library serves no links (it serves its preview copies itself)";
         v["url"]
             .as_str()
             .map(str::to_owned)
-            .ok_or_else(|| io::Error::other("no link"))
+            .ok_or_else(|| io::Error::other(NO_LINK))
+    }
+
+    /// Fetches item `id`'s preview copy to the file `to` as [`fetch`](Self::fetch) does an
+    /// item: the way to it from any library, one a program serves itself too (which gives
+    /// no [`proxy_link`](Self::proxy_link)). An error when the item has none (yet).
+    pub fn proxy_fetch(
+        &self,
+        id: &str,
+        to: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<()> {
+        self.fetch_as(&format!("{PROXY_PREFIX}{id}"), to, progress)
     }
 
     /// Fetches item `id` to the file `to` (its folder made), resuming what an earlier
     /// fetch left (`to.part`) and checking it whole. `progress` gets (bytes, total).
     pub fn fetch(&self, id: &str, to: &Path, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+        self.fetch_as(&format!("{FILE_PREFIX}{id}"), to, progress)
+    }
+
+    /// Fetches the file behind the channel file id `id` to `to`.
+    fn fetch_as(&self, id: &str, to: &Path, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
         let mut sink = PathSink::new(to);
-        let id = format!("{FILE_PREFIX}{id}");
         match &self.way {
-            Way::Channel(c) => c.fetch(&self.host, &id, &mut sink, progress).map(|_| ()),
-            Way::Streams(s) => s.fetch(&id, &mut sink, progress),
+            Way::Channel(c) => c.fetch(&self.host, id, &mut sink, progress).map(|_| ()),
+            Way::Streams(s) => s.fetch(id, &mut sink, progress),
         }
     }
 
@@ -1568,6 +1620,51 @@ impl Library {
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<()> {
         self.fetch(&format!("{id}/{file}"), to, progress)
+    }
+
+    /// Puts file `file` with `bytes` into recording `id`: only a mix version's file
+    /// (`mix.NAME.jsonl`, [`recording::mix_file`]) of at most [`recording::PUT_MAX`]
+    /// bytes; it replaces one of that name whole.
+    pub fn recording_put(&self, id: &str, file: &str, bytes: &[u8]) -> io::Result<()> {
+        self.recording_change(id, file, Some(bytes))
+    }
+
+    /// Takes the mix version `file` out of recording `id` at the library (one stored in
+    /// the library that its operator now keeps on a machine only, or deleted).
+    pub fn recording_take_out(&self, id: &str, file: &str) -> io::Result<()> {
+        self.recording_change(id, file, None)
+    }
+
+    fn recording_change(&self, id: &str, file: &str, bytes: Option<&[u8]>) -> io::Result<()> {
+        let remove = bytes.is_none();
+        let bytes = bytes.unwrap_or_default();
+        // (Said here too: a file that can't be taken isn't sent.)
+        recording::put_ok(file, bytes.len() as u64)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let mut ask = json!({"id": id, "file": file});
+        if remove {
+            ask["remove"] = json!(true);
+        }
+        let head = self.with_token(ask.to_string().as_bytes()).into_owned();
+        let mut payload = Vec::with_capacity(head.len() + 1 + bytes.len());
+        payload.extend_from_slice(&head);
+        payload.push(b'\n');
+        payload.extend_from_slice(bytes);
+        match self
+            .way
+            .request(&self.host, kinds::RECORDING_PUT, &payload, PUT_WAIT)?
+        {
+            Reply::Ok(_) => Ok(()),
+            Reply::Error(e) => Err(io::Error::other(e)),
+            Reply::Refused => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the library refused",
+            )),
+            Reply::Unknown => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "that machine has no library now",
+            )),
+        }
     }
 
     /// Asks the library's machine to download `url` (a preset, `1080p`, or a format id:
@@ -1945,6 +2042,55 @@ mod tests {
             lib.recording_fetch(&pdf, "x", &base.join("bad"), &mut |_, _| {})
                 .is_err()
         );
+        // Each file's time is said, for a reader following it.
+        let v = lib.recording(&id).unwrap();
+        assert!(
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["mtime_ms"].as_u64().is_some_and(|t| t > 0)),
+            "{v}"
+        );
+        // A mix version put back into it; nothing else, and only into a recording.
+        let mix =
+            b"{\"at\": 0, \"rate\": 48000, \"base\": \"moves.jsonl\", \"version\": \"follow\"}\n";
+        lib.recording_put(&id, "mix.follow.jsonl", mix).unwrap();
+        assert_eq!(std::fs::read(rec.join("mix.follow.jsonl")).unwrap(), mix);
+        assert!(
+            lib.recording_files(&id)
+                .unwrap()
+                .contains(&("mix.follow.jsonl".to_owned(), mix.len() as u64))
+        );
+        for bad in [
+            "session.json",
+            "../mix.a.jsonl",
+            "mix.a/b.jsonl",
+            "01 Vox.wav",
+        ] {
+            assert!(lib.recording_put(&id, bad, b"x").is_err(), "{bad}");
+        }
+        assert_ne!(std::fs::read(rec.join("01 Vox.wav")).unwrap(), b"x");
+        assert!(lib.recording_put(&pdf, "mix.a.jsonl", b"x").is_err());
+        // The library's own check, without the client's: a request that says a bad name,
+        // no line end, or too many bytes is refused.
+        let peer = idn_open_protocol::channel::Peer {
+            fingerprint: "AB".into(),
+            name: "BOOTH".into(),
+            kind: "app".into(),
+        };
+        let put = |head: Value, body: &[u8]| {
+            let mut p = head.to_string().into_bytes();
+            p.push(b'\n');
+            p.extend_from_slice(body);
+            server.recording_put(&peer, &p)
+        };
+        assert!(put(json!({"id": &id, "file": "mix.b.jsonl"}), b"ok").is_ok());
+        assert!(put(json!({"id": &id, "file": "markers.json"}), b"{}").is_err());
+        let big = vec![b' '; recording::PUT_MAX as usize + 1];
+        assert!(put(json!({"id": &id, "file": "mix.b.jsonl"}), &big).is_err());
+        assert_eq!(std::fs::read(rec.join("mix.b.jsonl")).unwrap(), b"ok");
+        assert!(server.recording_put(&peer, b"{\"id\": 1}").is_err());
         drop(lib);
         drop(server);
     }

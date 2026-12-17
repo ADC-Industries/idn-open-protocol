@@ -382,7 +382,25 @@ pub fn kind_for(path: &str) -> String {
     crate::filekinds::kind_by_name(name).to_owned()
 }
 
+/// The library's top-level folder of exports (a desk's mixes, stems and tracks written as
+/// files): what is in it stays on this campus, as a recording does ([`Entry::local_only`]).
+pub const EXPORTS: &str = "Exports";
+
+/// Whether library path `path` is inside the library's [`EXPORTS`] folder (its name in
+/// any case: the same folder on a system that ignores case).
+pub fn in_exports(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(top, rest)| top.eq_ignore_ascii_case(EXPORTS) && !rest.is_empty())
+}
+
 impl Entry {
+    /// Whether it stays on this campus: a recording, or a file in the library's exports
+    /// ([`in_exports`]). Never synced, whatever set it is in. Known from its place and
+    /// kind alone, so a look at the folder and a reopen keep it.
+    pub fn local_only(&self) -> bool {
+        self.kind == crate::recording::KIND || in_exports(&self.path)
+    }
+
     /// A new item with id `id` for the file at `path` with `size` and `mtime`, come in now.
     pub fn new(id: String, path: String, size: u64, mtime: u64) -> Entry {
         Entry {
@@ -1248,16 +1266,20 @@ impl Index {
     }
 
     /// A file just put in the library (an upload, an import): its item, given its
-    /// SHA-256 at once.
-    pub fn add(&mut self, path: &str, sha: String) -> io::Result<Entry> {
+    /// SHA-256 at once, and a font's names `font` as read from its file: the background
+    /// never hashes it, so never reads them as it does for a file found in the folder.
+    pub fn add(&mut self, path: &str, sha: String, font: Option<FontNames>) -> io::Result<Entry> {
         let full = self
             .full(path)
             .ok_or_else(|| idn_common::err::invalid_input("no such folder"))?;
         let m = std::fs::metadata(full)?;
-        let e = Entry {
+        let mut e = Entry {
             sha256: Some(sha),
             ..Entry::new(new_id(), path.to_owned(), m.len(), mtime_of(&m))
         };
+        if e.kind == "font" {
+            e.font = font;
+        }
         self.put(e.clone());
         self.note("added", &e.id);
         Ok(e)
@@ -2083,6 +2105,46 @@ mod tests {
         assert_eq!(v["items"].as_array().map(|a| a.len()), Some(1));
     }
 
+    /// A file in the library's exports stays on this campus, as a recording does: known
+    /// from its place, through a look and a reopen; elsewhere (a folder only named so
+    /// lower down, or `Exports` as a file's name) a file may travel.
+    #[test]
+    fn exports_stay_on_this_campus() {
+        assert!(in_exports("Exports/Sunday/main.wav") && in_exports("exports/x.wav"));
+        for not in [
+            "Exports",
+            "Sunday/Exports/x.wav",
+            "ExportsX/x.wav",
+            "@NAS/Exports/x.wav",
+        ] {
+            assert!(!in_exports(not), "{not}");
+        }
+        let d = dir("exports");
+        std::fs::create_dir_all(d.join("Exports/Sunday/stems")).unwrap();
+        std::fs::write(d.join("Exports/Sunday/main.wav"), b"main").unwrap();
+        std::fs::write(d.join("Exports/Sunday/stems/01 Kick.wav"), b"kick").unwrap();
+        std::fs::write(d.join("Welcome.mp4"), b"welcome").unwrap();
+        crate::recording::fake(&d, "Sunday", 480);
+        let mut ix = Index::open(&d);
+        assert!(ix.rescan());
+        let only = |ix: &Index, p: &str| ix.by_path(p).unwrap().local_only();
+        let check = |ix: &Index| {
+            assert_eq!(ix.by_path("Exports/Sunday/main.wav").unwrap().kind, "sound");
+            assert!(only(ix, "Exports/Sunday/main.wav"));
+            assert!(only(ix, "Exports/Sunday/stems/01 Kick.wav"));
+            assert!(only(ix, "Recordings/Sunday"));
+            assert!(!only(ix, "Welcome.mp4"));
+        };
+        check(&ix);
+        ix.save().unwrap();
+        ix.rescan();
+        check(&ix);
+        drop(ix);
+        let mut ix = Index::open(&d);
+        ix.rescan();
+        check(&ix);
+    }
+
     #[test]
     fn ids_last_through_renames_and_moves() {
         let d = dir("ids");
@@ -2530,7 +2592,7 @@ mod tests {
         assert_eq!(ix.by_sha(&sha).unwrap().id, a.id);
         // A copy: its own item, the same SHA-256.
         std::fs::write(d.join("c.mp4"), b"aaaa").unwrap();
-        let c = ix.add("c.mp4", sha.clone()).unwrap().id;
+        let c = ix.add("c.mp4", sha.clone(), None).unwrap().id;
         assert_eq!(ix.by_sha(&sha).unwrap().id, a.id.clone().min(c.clone()));
         check(&ix);
         // Moved in the folder: found at its new place only, its SHA-256 kept.

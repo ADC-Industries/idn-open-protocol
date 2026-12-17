@@ -207,6 +207,12 @@ pub struct Status {
     pub limit_bytes: u64,
     /// Why the last connection attempt failed, if it did.
     pub last_error: Option<String>,
+    /// A join made with a token of the kind that waits: the site (its name, when it gave
+    /// one) has the request and an administrator there has not admitted this machine yet.
+    /// It asks again by itself; `None` once joined, refused or given up.
+    pub waiting: Option<String>,
+    /// Why a waiting join ended without joining (refused, or its request ran out).
+    pub waiting_error: Option<String>,
 }
 
 /// Someone waiting for a running command's answer.
@@ -243,6 +249,8 @@ struct Shared {
     files: Arc<crate::machine::files::NodeFiles>,
     /// One way of a link test runs now (idn-link.md §L.4.9): a second at once is refused.
     link_test: std::sync::atomic::AtomicBool,
+    /// The number of the waiting join that asks now (each new one takes over).
+    waiting_join: std::sync::atomic::AtomicU64,
 }
 
 /// The active site ([`Shared::site`]).
@@ -416,6 +424,7 @@ impl LinkClient {
             streams: Default::default(),
             files,
             link_test: Default::default(),
+            waiting_join: Default::default(),
         }));
         node.follow_outbox(site.as_ref());
         // Copies in `files/out/` no offer in the outbox is for (the Node stopped between

@@ -13,12 +13,14 @@
 //! While it records, the desk keeps [`LOCK`] in the folder ([`mark_growing`],
 //! [`clear_growing`]): the item is `growing`, and it can't be deleted, moved or left out
 //! of the backup's next pass. A lock left by a desk that stopped is let go of by itself:
-//! older than [`STALE`] in a folder where no file changed for as long.
+//! older than [`STALE`] in a folder where no file changed for as long. Such a recording's
+//! tracks' headers are then put right to what the files hold, and the lock removed
+//! ([`finish_abandoned`]).
 
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -40,6 +42,12 @@ pub const KIND: &str = "recording";
 pub const STALE: Duration = Duration::from_secs(60);
 /// What a change to a recording still being written is refused with.
 pub const GROWING: &str = "a recording still being made (stop the recording first)";
+
+/// The most bytes a file put into a recording ([`put`]) may have: 16 MB (the request that
+/// carries it, its head too, stays within the site channel's payload).
+pub const PUT_MAX: u64 = 16_000_000;
+/// A mix version's name, at most (characters).
+const MIX_NAME_MAX: usize = 40;
 
 /// The manifest read, at most (bytes).
 const SESSION_MAX: u64 = 1 << 20;
@@ -75,6 +83,25 @@ pub fn mark_growing(dir: &Path) -> io::Result<()> {
     )
 }
 
+/// As [`mark_growing`], for a copy being fetched of a recording that is finished where
+/// it comes from: the mark also says its whole length (`"whole_s"`, seconds), so what
+/// plays the copy knows how long it will be ([`whole_seconds`]).
+pub fn mark_fetching(dir: &Path, whole_s: f64) -> io::Result<()> {
+    std::fs::write(
+        dir.join(LOCK),
+        json!({"since": idn_common::epoch::secs(), "whole_s": whole_s}).to_string(),
+    )
+}
+
+/// The whole length (seconds) the mark of the recording in `dir` says it will have
+/// ([`mark_fetching`]): `None` for one being made (nobody knows), and with no mark.
+pub fn whole_seconds(dir: &Path) -> Option<f64> {
+    let b = idn_common::fsutil::read_capped(&dir.join(LOCK), 4096).ok()?;
+    serde_json::from_slice::<Value>(&b).ok()?["whole_s"]
+        .as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+}
+
 /// The recording in `dir` is written whole ([`LOCK`] removed; none there is fine). The
 /// desk calls this once its files are finished.
 pub fn clear_growing(dir: &Path) -> io::Result<()> {
@@ -87,13 +114,20 @@ pub fn clear_growing(dir: &Path) -> io::Result<()> {
 /// Whether the recording in `dir` is still being written: its [`LOCK`] is there and
 /// either newer than [`STALE`] or in a folder where a file changed within it.
 pub fn growing(dir: &Path) -> bool {
+    changed_within(dir, STALE)
+}
+
+/// As [`growing`], with nothing changed for `within` taken as left by a desk that
+/// stopped: for a reader that must know sooner, its writer known to touch the folder
+/// more often than that.
+pub fn changed_within(dir: &Path, within: Duration) -> bool {
     let Ok(m) = std::fs::metadata(dir.join(LOCK)) else {
         return false;
     };
     let now = SystemTime::now();
     // (A time ahead of this clock counts as now.)
     let fresh = |t: io::Result<SystemTime>| {
-        t.is_ok_and(|t| now.duration_since(t).map_or(true, |age| age < STALE))
+        t.is_ok_and(|t| now.duration_since(t).map_or(true, |age| age < within))
     };
     if fresh(m.modified()) {
         return true;
@@ -106,6 +140,214 @@ pub fn growing(dir: &Path) -> bool {
             e.metadata()
                 .is_ok_and(|m| m.is_file() && fresh(m.modified()))
         })
+}
+
+/// Puts right the recording in `dir` that its desk left unfinished (killed, or the machine
+/// went down): its [`LOCK`] there but stale ([`growing`] false: nothing changed for
+/// [`STALE`]). Its desk brought each track's WAV header up to date every two seconds, so
+/// the headers may say up to that much less than the files hold, and a copy without the
+/// mark (a backup, a mirror once whole, a file manager's) would be read short. Each track
+/// file's sizes (RIFF, data, and a float file's sample count) are rewritten in place to
+/// what the file holds, in whole frames, then the mark is removed. `Ok(true)` when it was
+/// put right (the mark removed).
+///
+/// Only the WAVs a desk records are touched (`fmt ` then, for float, `fact`, then `data`:
+/// 16/24/32-bit PCM or 32-bit float): any other file, one whose header agrees already, or
+/// one with chunks after its sound (a finished track's markers) is left as it is. Nothing
+/// is done for a recording being made, a copy being fetched (its mark says its whole
+/// length), or a folder that is no recording.
+pub fn finish_abandoned(dir: &Path) -> io::Result<bool> {
+    if !dir.join(LOCK).is_file()
+        || growing(dir)
+        || whole_seconds(dir).is_some()
+        || !is_recording(dir)
+    {
+        return Ok(false);
+    }
+    let session: Value = idn_common::fsutil::read_capped(&dir.join(SESSION), SESSION_MAX)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null);
+    for t in session["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(TRACKS_MAX)
+    {
+        let Some(file) = t["file"].as_str().filter(|f| plain(f)) else {
+            continue;
+        };
+        for p in parts(dir, file) {
+            match header_put_right(&dir.join(p)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    // (Its files' times are now: the mark goes, or it would look as if written again.)
+    clear_growing(dir)?;
+    Ok(true)
+}
+
+/// [`finish_abandoned`] for every recording in the library at `library`'s [`FOLDER`]: a
+/// line for each one put right, and for each that failed (once a folder: not again at
+/// every look while it fails the same way).
+pub fn finish_abandoned_in(library: &Path) -> Vec<String> {
+    static SAID: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+    let mut lines = Vec::new();
+    for e in std::fs::read_dir(library.join(FOLDER))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dir = e.path();
+        // (Only folders with a mark: the rest cost one look.)
+        if !dir.join(LOCK).is_file() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        match finish_abandoned(&dir) {
+            Ok(true) => {
+                SAID.lock_ok().remove(&dir);
+                lines.push(format!(
+                    "recording {name:?} left unfinished by its desk: its tracks' headers put right"
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let err = err.to_string();
+                let mut said = SAID.lock_ok();
+                if said.get(&dir) != Some(&err) {
+                    if said.len() >= KNOWN_MAX {
+                        said.clear();
+                    }
+                    said.insert(dir, err.clone());
+                    lines.push(format!(
+                        "recording {name:?} left unfinished by its desk: its tracks' headers not put right: {err}"
+                    ));
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// The WAV at `path` as a desk records it, its header put right to what the file holds
+/// ([`finish_abandoned`]): whether it was rewritten. Only the header's size fields are
+/// written, in place, then synced.
+fn header_put_right(path: &Path) -> io::Result<bool> {
+    let mut f = std::fs::File::options().read(true).write(true).open(path)?;
+    let size = f.metadata()?.len();
+    let mut head = [0u8; 20];
+    if size < 20 || f.read_exact(&mut head).is_err() {
+        return Ok(false);
+    }
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    if &head[..4] != b"RIFF" || &head[8..16] != b"WAVEfmt " {
+        return Ok(false);
+    }
+    // The format: 16 bytes for PCM, 18 for float (then a `fact`), as the desk writes them.
+    let fmt_len = u32_at(&head[..], 16);
+    if fmt_len != 16 && fmt_len != 18 {
+        return Ok(false);
+    }
+    // (A file shorter than its header: none of a desk's, left as it is.)
+    let mut fmt = [0u8; 18];
+    if f.read_exact(&mut fmt[..fmt_len as usize]).is_err() {
+        return Ok(false);
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([fmt[i], fmt[i + 1]]);
+    let (tag, channels, align, bits) = (u16_at(0), u16_at(2), u16_at(12), u16_at(14));
+    let float = match (tag, bits, fmt_len) {
+        (1, 16 | 24 | 32, 16) => false,
+        (3, 32, 18) => true,
+        _ => return Ok(false),
+    };
+    let frame = u64::from(channels) * u64::from(bits) / 8;
+    if channels == 0 || u64::from(align) != frame {
+        return Ok(false);
+    }
+    let mut at = 20 + u64::from(fmt_len);
+    let mut chunk = [0u8; 8];
+    let mut fact_at = None;
+    if float {
+        if f.read_exact(&mut chunk).is_err() || &chunk[..4] != b"fact" || u32_at(&chunk[..], 4) != 4
+        {
+            return Ok(false);
+        }
+        fact_at = Some(at + 8);
+        at += 12;
+        f.seek(SeekFrom::Start(at))?;
+    }
+    if f.read_exact(&mut chunk).is_err() || &chunk[..4] != b"data" {
+        return Ok(false);
+    }
+    let data_at = at + 8;
+    let said = u32_at(&chunk[..], 4);
+    let room = size.saturating_sub(data_at);
+    let whole = room / frame * frame;
+    // Behind what the file holds: never brought up to date (0, or the "unknown" size), or
+    // up to date only to a moment before its desk stopped.
+    let behind = said == 0 || said == u32::MAX || u64::from(said) < whole;
+    if !behind {
+        return Ok(false);
+    }
+    // A finished track with its markers after its sound: its header is true.
+    if said != 0 && said != u32::MAX {
+        let end = data_at + u64::from(said) + u64::from(said % 2);
+        if chunks_follow(&mut f, end, size)? {
+            return Ok(false);
+        }
+    }
+    // (Sizes a WAV can say; the desk's parts stay well under them.)
+    let (Ok(data), Ok(riff)) = (u32::try_from(whole), u32::try_from(data_at - 8 + whole)) else {
+        return Ok(false);
+    };
+    if u64::from(data) > idn_common::wav::MAX_DATA {
+        return Ok(false);
+    }
+    let mut put = |at: u64, v: u32| -> io::Result<()> {
+        f.seek(SeekFrom::Start(at))?;
+        f.write_all(&v.to_le_bytes())
+    };
+    put(4, riff)?;
+    if let Some(at) = fact_at {
+        put(at, (whole / frame) as u32)?;
+    }
+    put(data_at - 4, data)?;
+    f.sync_data()?;
+    Ok(true)
+}
+
+/// Whether chunks follow from `at` to the file's end `end` in `f`: a marker chunk (`cue `,
+/// `LIST`) starts there (one being written when its desk stopped), or chunks, each a
+/// four-character id and a size that fits, run exactly to the end.
+fn chunks_follow(f: &mut std::fs::File, mut at: u64, end: u64) -> io::Result<bool> {
+    if at + 4 > end {
+        return Ok(false);
+    }
+    let mut ch = [0u8; 8];
+    f.seek(SeekFrom::Start(at))?;
+    f.read_exact(&mut ch[..4])?;
+    if matches!(&ch[..4], b"cue " | b"LIST") {
+        return Ok(true);
+    }
+    while at < end {
+        if at + 8 > end {
+            return Ok(false);
+        }
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut ch)?;
+        if !ch[..4].iter().all(|c| (0x20..0x7f).contains(c)) {
+            return Ok(false);
+        }
+        let len = u64::from(u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]));
+        if at + 8 + len > end {
+            return Ok(false);
+        }
+        at = (at + 8 + len + len % 2).min(end);
+    }
+    Ok(true)
 }
 
 /// The recording in `dir` in full: `{"rate", "tracks": [{"channel", "name", "input",
@@ -257,6 +499,59 @@ pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
     let real = dir.join(rel).canonicalize().ok()?;
     let base = dir.canonicalize().ok()?;
     (real.starts_with(&base) && real.is_file()).then_some(real)
+}
+
+/// Whether `file` is a mix version's file (idn-mixer.md §M.36): `mix.NAME.jsonl` directly
+/// in the recording, `NAME` 1–40 of `A–Z a–z 0–9 - _`.
+pub fn mix_file(file: &str) -> bool {
+    file.strip_prefix("mix.")
+        .and_then(|r| r.strip_suffix(".jsonl"))
+        .is_some_and(|n| {
+            (1..=MIX_NAME_MAX).contains(&n.len())
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// Whether a file `file` of `bytes` bytes may be put into a recording ([`put`]): why not
+/// when it may not.
+pub fn put_ok(file: &str, bytes: u64) -> Result<(), String> {
+    if !mix_file(file) {
+        return Err(format!(
+            "file: only a mix version's file is taken into a recording (mix.NAME.jsonl, NAME 1–{MIX_NAME_MAX} of A–Z a–z 0–9 - _), not {file:?}"
+        ));
+    }
+    if bytes > PUT_MAX {
+        return Err(format!(
+            "{file}: {bytes} bytes, more than a recording takes ({PUT_MAX})"
+        ));
+    }
+    Ok(())
+}
+
+/// Puts file `file` with `bytes` into the recording in `dir`: only a mix version's
+/// ([`put_ok`]), written whole (a temporary file beside it renamed over it), so a desk
+/// reading it never reads half of one. One of that name is replaced.
+pub fn put(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+    put_ok(file, bytes.len() as u64)?;
+    if !is_recording(dir) {
+        return Err("not a recording".into());
+    }
+    idn_common::fsutil::write_atomic(&dir.join(file), bytes).map_err(|e| format!("{file}: {e}"))
+}
+
+/// Takes file `file` out of the recording in `dir`: only a mix version's ([`put_ok`]'s
+/// names). Whether it was there.
+pub fn take_out(dir: &Path, file: &str) -> Result<bool, String> {
+    put_ok(file, 0)?;
+    if !is_recording(dir) {
+        return Err("not a recording".into());
+    }
+    match std::fs::remove_file(dir.join(file)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{file}: {e}")),
+    }
 }
 
 /// The backup's rules (rclone's filter rules, from the library's folder `library`) for
@@ -745,6 +1040,181 @@ mod tests {
             0.2
         );
         drop(s);
+    }
+
+    /// Only a mix version's file is put into a recording, whole, and never one too big or
+    /// outside it.
+    #[test]
+    fn only_mix_versions_are_put_into_a_recording() {
+        let lib = idn_common::testing::TempDir::new("lib-rec-put");
+        let dir = fake(&lib, "Sunday", 48);
+        let longest = format!("mix.{}.jsonl", "a".repeat(MIX_NAME_MAX));
+        for ok in [
+            "mix.follow.jsonl",
+            "mix.Evening_2-b.jsonl",
+            "mix.x.jsonl",
+            longest.as_str(),
+        ] {
+            assert!(mix_file(ok), "{ok}");
+            put(&dir, ok, b"{\"at\": 0}\n").unwrap();
+            assert_eq!(std::fs::read(dir.join(ok)).unwrap(), b"{\"at\": 0}\n");
+        }
+        let too_long = format!("mix.{}.jsonl", "a".repeat(MIX_NAME_MAX + 1));
+        for bad in [
+            "mix..jsonl",
+            "mix.a.b.jsonl",
+            "mix.a b.jsonl",
+            "mix.a/b.jsonl",
+            "mix.a\\b.jsonl",
+            "sub/mix.a.jsonl",
+            "../mix.a.jsonl",
+            "mix.ä.jsonl",
+            "mix.a.json",
+            "mix.a.jsonl.bak",
+            "Mix.a.jsonl",
+            "moves.jsonl",
+            "session.json",
+            "01 Vox.wav",
+            LOCK,
+            "",
+            too_long.as_str(),
+        ] {
+            assert!(!mix_file(bad), "{bad}");
+            assert!(put(&dir, bad, b"x").is_err(), "{bad}");
+        }
+        // Nothing else was written, the recording's own files untouched.
+        assert!(!dir.join("moves.jsonl").exists());
+        assert!(std::fs::read(dir.join(SESSION)).unwrap().starts_with(b"{"));
+        // Replaced whole; too big refused.
+        put(&dir, "mix.follow.jsonl", b"second").unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("mix.follow.jsonl")).unwrap(),
+            b"second"
+        );
+        assert!(put_ok("mix.big.jsonl", PUT_MAX).is_ok());
+        let e = put_ok("mix.big.jsonl", PUT_MAX + 1).unwrap_err();
+        assert!(e.contains("more than"), "{e}");
+        // Not into a folder that is no recording.
+        let plain = lib.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(put(&plain, "mix.a.jsonl", b"x").is_err());
+        // No temporary file left beside it, and the files list shows the version.
+        let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
+        assert!(names.contains(&"mix.follow.jsonl".to_owned()));
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    }
+
+    /// The sizes a WAV's header says: RIFF, the float `fact`'s sample count (none for
+    /// PCM), data.
+    fn said_sizes(path: &Path) -> (u32, Option<u32>, u32) {
+        let b = std::fs::read(path).unwrap();
+        let at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        if &b[38..42] == b"fact" {
+            (at(4), Some(at(46)), at(54))
+        } else {
+            (at(4), None, at(40))
+        }
+    }
+
+    /// A recording whose desk was killed: its mark stale, its tracks' headers behind what
+    /// the files hold (a part of a track too, and one never brought up to date). Each
+    /// header is put right to the file's size in whole frames, as the library's own
+    /// reader then reads it, and the mark removed. A fresh mark, a finished track with
+    /// marker chunks after its sound, a file that is no WAV, a copy being fetched, and a
+    /// recording with no mark are left as they are.
+    #[test]
+    fn a_killed_desks_recording_is_put_right() {
+        let lib = idn_common::testing::TempDir::new("lib-rec-abandoned");
+        let dir = fake(&lib, "Sunday", 9600);
+        let append = |file: &str, bytes: usize| {
+            let mut b = std::fs::read(dir.join(file)).unwrap();
+            b.extend((0..bytes).map(|k| (k % 7) as u8));
+            std::fs::write(dir.join(file), b).unwrap();
+        };
+        // 4800 frames written after the last header, and 2 bytes of a frame not whole.
+        append("01 Vox.wav", 4800 * 4 + 2);
+        append("02 Keys part 2.wav", 1200 * 4);
+        // One never brought up to date: its data size still 0.
+        let mut b = idn_common::wav::header(idn_common::pcm::Pcm::I24, 1, 48_000, 0);
+        b.extend_from_slice(&[1u8; 300 * 3 + 1]);
+        std::fs::write(dir.join("03 Click.wav"), &b).unwrap();
+        let mut session: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(SESSION)).unwrap()).unwrap();
+        session["tracks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"channel": 3, "name": "Click", "input": 3, "file": "03 Click.wav"}));
+        std::fs::write(dir.join(SESSION), session.to_string()).unwrap();
+        let keys = std::fs::read(dir.join("02 Keys.wav")).unwrap();
+        mark_growing(&dir).unwrap();
+        // A fresh mark: being made, nothing touched.
+        let before = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+        assert!(!finish_abandoned(&dir).unwrap());
+        assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), before);
+        assert!(dir.join(LOCK).is_file());
+        // Nothing changed for a while: put right.
+        age(&dir, Duration::from_secs(120));
+        assert!(finish_abandoned(&dir).unwrap());
+        assert!(!dir.join(LOCK).exists());
+        let vox = dir.join("01 Vox.wav");
+        assert_eq!(wav_head(&vox).unwrap().data, (9600 + 4800) * 4);
+        assert_eq!(
+            said_sizes(&vox),
+            (50 + (9600 + 4800) * 4, Some(9600 + 4800), (9600 + 4800) * 4)
+        );
+        assert_eq!(std::fs::metadata(&vox).unwrap().len(), 58 + 14_400 * 4 + 2);
+        assert_eq!(
+            said_sizes(&dir.join("02 Keys part 2.wav")),
+            (50 + 3600 * 4, Some(3600), 3600 * 4)
+        );
+        assert_eq!(said_sizes(&dir.join("03 Click.wav")), (36 + 900, None, 900));
+        // The header agreed already: not rewritten.
+        assert_eq!(std::fs::read(dir.join("02 Keys.wav")).unwrap(), keys);
+        assert_eq!(facts(&dir)["seconds"], 0.3);
+        // Done: nothing more to do.
+        assert!(!finish_abandoned(&dir).unwrap());
+
+        // A finished track with its markers after its sound, a file that is no WAV:
+        // left as they are, the mark removed all the same.
+        let done = fake(&lib, "Finished", 4800);
+        let mut b = std::fs::read(done.join("01 Vox.wav")).unwrap();
+        b.extend_from_slice(b"cue ");
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(done.join("01 Vox.wav"), &b).unwrap();
+        std::fs::write(done.join("02 Keys.wav"), b"not a sound file at all").unwrap();
+        mark_growing(&done).unwrap();
+        age(&done, Duration::from_secs(120));
+        let found = finish_abandoned_in(&lib);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("Finished"), "{found:?}");
+        assert_eq!(std::fs::read(done.join("01 Vox.wav")).unwrap(), b);
+        assert_eq!(
+            std::fs::read(done.join("02 Keys.wav")).unwrap(),
+            b"not a sound file at all"
+        );
+        assert!(!done.join(LOCK).exists());
+
+        // A copy being fetched (its mark says its whole length): never touched.
+        let fetched = fake(&lib, "Fetched", 4800);
+        append_to(&fetched.join("01 Vox.wav"), 400);
+        let before = std::fs::read(fetched.join("01 Vox.wav")).unwrap();
+        mark_fetching(&fetched, 1.0).unwrap();
+        age(&fetched, Duration::from_secs(120));
+        assert!(!finish_abandoned(&fetched).unwrap());
+        assert!(finish_abandoned_in(&lib).is_empty());
+        assert_eq!(std::fs::read(fetched.join("01 Vox.wav")).unwrap(), before);
+        // No mark: nothing done.
+        clear_growing(&fetched).unwrap();
+        assert!(!finish_abandoned(&fetched).unwrap());
+        assert_eq!(std::fs::read(fetched.join("01 Vox.wav")).unwrap(), before);
+    }
+
+    /// `bytes` bytes of sound added at the end of the file at `path`.
+    fn append_to(path: &Path, bytes: usize) {
+        let mut b = std::fs::read(path).unwrap();
+        b.resize(b.len() + bytes, 0);
+        std::fs::write(path, b).unwrap();
     }
 
     #[test]

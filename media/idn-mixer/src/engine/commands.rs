@@ -103,10 +103,13 @@ impl Console {
             "recording_desk" | "snapshot_from_recording" | "peaks_make" | "recording_move" => {
                 self.recording_command(cmd, v).map(|_| ())
             }
+            "recording_rename" | "recording_delete" => self.recording_command(cmd, v).map(|_| ()),
             // A recording's mix moves (§M.35); their playback, an offline desk's.
             "moves" | "moves_set" | "moves_play" | "moves_record" | "moves_ignore" => {
                 self.moves_command(cmd, v).map(|_| ())
             }
+            // A recording's mix versions (§M.36).
+            "mix_open" | "mix_delete" | "mix_store" => self.moves_command(cmd, v).map(|_| ()),
             // Exports (§M.33), an offline desk's.
             "render" => self.render(v).map(|_| ()),
             "render_cancel" => self.render_cancel(v["id"].as_u64()),
@@ -369,7 +372,20 @@ impl Console {
     /// Changes talkback by a merge patch (`{"on": true}`, `{"channel": 32}`, …).
     pub fn talkback(&self, patch: &Value) -> Result<(), String> {
         self.edit(false, |s| {
-            s.talkback = patched::<Talkback>(&s.talkback, patch)?;
+            let mut t = patched::<Talkback>(&s.talkback, patch)?;
+            // (The mixes it reaches are given whole: a list is not merged into the one
+            // before, element by element, so a shorter or an empty one takes its place.)
+            match patch.get("iem_mixes") {
+                Some(Value::Array(l)) => {
+                    t.iem_mixes = l
+                        .iter()
+                        .filter_map(|m| m.as_str().map(str::to_owned))
+                        .collect();
+                }
+                Some(_) => t.iem_mixes.clear(),
+                None => {}
+            }
+            s.talkback = t;
             Ok(())
         })
     }

@@ -450,11 +450,13 @@ impl Index {
             if items.len() < 2 {
                 continue;
             }
-            // Held by the preferred holder first, then in most sets, then the oldest.
+            // One that may travel first (none is merged into one that stays here), then
+            // held by the preferred holder, then in most sets, then the oldest.
             let suggest = items
                 .iter()
                 .min_by_key(|e| {
                     (
+                        e.local_only(),
                         !preferred(e.id.as_str()),
                         std::cmp::Reverse(sets_of(e.id.as_str()).len()),
                         e.added,
@@ -503,6 +505,11 @@ impl Index {
         }
         if d.kind == crate::recording::KIND || k.kind == crate::recording::KIND {
             return Some("a recording isn't merged".into());
+        }
+        // (Merged into one that stays here, a synced item would be gone at the other
+        // campuses: kept the other way round, nothing is lost.)
+        if k.local_only() && !d.local_only() {
+            return Some("the item kept stays on this campus (an export): keep the other".into());
         }
         let (Some(a), Some(b)) = (&k.sha256, &d.sha256) else {
             return Some("its SHA-256 isn't worked out yet: try again shortly".into());
@@ -1304,6 +1311,43 @@ mod tests {
         assert_eq!(s.item(&new).unwrap().id, new);
         assert_eq!(s.item(&b).unwrap().id, a);
         assert!(s.index.lock_ok().trash.is_empty());
+        drop(s);
+    }
+
+    /// A copy that may travel is never merged into one in the library's exports (which
+    /// stays on this campus: the other campuses would lose it), and is the one suggested
+    /// to keep; the other way round, it merges.
+    #[test]
+    fn nothing_that_may_travel_is_merged_into_an_export() {
+        let base = idn_common::testing::TempDir::new("lib-merge-exports");
+        let dir = base.join("library");
+        std::fs::create_dir_all(dir.join("Exports/Sunday")).unwrap();
+        std::fs::write(dir.join("Exports/Sunday/main.wav"), b"the same bytes").unwrap();
+        std::fs::write(dir.join("main.wav"), b"the same bytes").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        hash_all(&s);
+        let e = s.id_of("Exports/Sunday/main.wav").unwrap();
+        let m = s.id_of("main.wav").unwrap();
+        let d = ask(&s, &admin(), kinds::DUPLICATES, json!({})).unwrap();
+        assert_eq!(d["groups"][0]["suggest"], json!(m));
+        let r = ask(
+            &s,
+            &admin(),
+            kinds::MERGE,
+            json!({"keep": e, "drop": [m], "by": "Ann"}),
+        )
+        .unwrap();
+        assert!(ids(&r["merged"]).is_empty());
+        let why = r["refused"][0]["why"].as_str().unwrap();
+        assert!(why.contains("stays on this campus"), "{why}");
+        let r = ask(
+            &s,
+            &admin(),
+            kinds::MERGE,
+            json!({"keep": m, "drop": [e], "by": "Ann"}),
+        )
+        .unwrap();
+        assert_eq!(ids(&r["merged"]), [e]);
         drop(s);
     }
 

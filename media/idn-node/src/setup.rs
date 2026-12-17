@@ -98,6 +98,15 @@ pub fn join_token(t: &Target, token: &str) -> io::Result<()> {
     let body = serde_json::json!({ "token": token }).to_string();
     let answer = call_waiting(t, "POST", "/join", "application/json", &body)?;
     let v: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+    // (A token of the kind that waits: asked, not joined.)
+    if let Some(site) = v["link"]["waiting"].as_str() {
+        let site = if site.is_empty() { "the site" } else { site };
+        println!(
+            "asked to join {site}: waiting for an administrator there to admit this machine \
+             (it joins by itself then; nothing more to do here)"
+        );
+        return Ok(());
+    }
     println!(
         "joined the site as {}",
         v["link"]["name"].as_str().unwrap_or("this machine")

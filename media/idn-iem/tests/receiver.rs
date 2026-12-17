@@ -8,6 +8,7 @@ use idn_iem::receiver::{Config, Error, Event, Receiver, Transport, Trust};
 use idn_mixer::{Console, ConsoleConfig};
 use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
+use idn_open_protocol::trust::{OptionScope, SiteOptions};
 use idn_web::{self as web, Handler, PasswordGate, Request, Response, SiteKeys, TokenCheck};
 use serde_json::{Value, json};
 use std::net::{SocketAddr, UdpSocket};
@@ -90,6 +91,9 @@ struct Desk {
     site: String,
     cert: Option<(Vec<u8>, String)>,
     in_site: Option<InSite>,
+    /// The site's options the desk's token check reads at each check (a user's tokens
+    /// withdrawn: [`Desk::withdraw`]).
+    options: Arc<Mutex<SiteOptions>>,
 }
 
 impl Drop for Desk {
@@ -104,15 +108,16 @@ impl Desk {
         let dir = TempDir::new(&format!("iem-{tag}"));
         let key = KeyFile::generate().unwrap();
         let site = key.fingerprint()[..16].to_owned();
+        let options: Arc<Mutex<SiteOptions>> = Arc::default();
         let check = {
-            let (public, s2) = (key.public, site.clone());
+            let (public, s2, o2) = (key.public, site.clone(), options.clone());
             TokenCheck::builder("desk")
                 .keys(move || {
                     Some(SiteKeys {
                         ca_public: public,
                         site: s2.clone(),
                         machine: "m1".into(),
-                        options: Default::default(),
+                        options: Arc::new(o2.lock_ok().clone()),
                     })
                 })
                 .build()
@@ -230,7 +235,22 @@ impl Desk {
             site,
             cert,
             in_site,
+            options,
         }
+    }
+
+    /// The site withdraws `user`'s tokens issued before `at` (Unix seconds): the user's
+    /// "not before", as the site sets it.
+    fn withdraw(&self, user: &str, at: u64) {
+        self.options
+            .lock_ok()
+            .set(
+                &OptionScope::Site,
+                &token::not_before_key(user),
+                &at.to_string(),
+                "",
+            )
+            .unwrap();
     }
 
     fn token(&self, sub: &str, scope: &str) -> String {
@@ -343,10 +363,10 @@ fn db(x: f32) -> f32 {
     10f32.powf(x / 20.0)
 }
 
-/// Waits (up to 4 s) until each (side, tone, amplitude) holds: within 1.5 dB, or under
-/// 0.01 for 0.
+/// Waits (up to 12 s: beside CPU-heavy tests a desk's first seconds came through in
+/// pieces) until each (side, tone, amplitude) holds: within 1.5 dB, or under 0.01 for 0.
 fn expect(p: &Player, what: &str, want: &[(usize, f32, f32)]) {
-    let end = Instant::now() + Duration::from_secs(4);
+    let end = Instant::now() + Duration::from_secs(12);
     loop {
         let x = p.recent(9600);
         let got: Vec<f32> = want.iter().map(|&(s, f, _)| amp(&x, s, f)).collect();
@@ -685,6 +705,67 @@ fn tokens_and_a_pinned_certificate() {
     wait_for("the desk's value back", Duration::from_secs(3), || {
         rx.mix().unwrap().master_db == before
     });
+}
+
+/// A phone listening while the site withdraws its user's tokens: within a few seconds
+/// the desk drops it (no longer in `iem.phones`) and the phone says so (`session` false,
+/// the refusal its error and an event) and plays silence; with a fresh token it listens
+/// again.
+#[test]
+fn a_withdrawn_token_ends_the_session() {
+    let d = Desk::new(
+        "withdrawn",
+        Opts {
+            tokens: true,
+            tls: true,
+            ..Default::default()
+        },
+    );
+    let (der, _) = d.cert.clone().unwrap();
+    let user = "phone:abc";
+    let rx = Receiver::connect(Config {
+        token: d.token(user, "iem:drums"),
+        trust: Some(Trust::Certificate(der)),
+        mix: None,
+        ..d.config()
+    })
+    .unwrap();
+    let p = play(&rx);
+    let heard = [(0, 500.0, AMP * db(-6.0)), (1, 1500.0, AMP)];
+    expect(&p, "the mix", &heard);
+    let listed = || {
+        d.c.state()["iem"]["phones"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["user"] == user))
+    };
+    assert!(listed());
+    let _ = events(&rx);
+    // The tokens issued before the next second withdrawn (this one's included).
+    let at = idn_common::epoch::secs() + 1;
+    d.withdraw(user, at);
+    wait_for("the refusal at the phone", Duration::from_secs(10), || {
+        let st = rx.status();
+        !st.session && st.error.as_deref().is_some_and(|e| e.contains("withdrawn"))
+    });
+    assert!(!listed());
+    expect(&p, "silence", &[(0, 500.0, 0.0), (1, 1500.0, 0.0)]);
+    assert!(
+        events(&rx)
+            .iter()
+            .any(|e| matches!(e, Event::Error(Error::TokenRefused(_)))),
+        "the refusal an event"
+    );
+    // A fresh token, issued since: listening again.
+    assert!(wait_until(Duration::from_secs(3), || {
+        idn_common::epoch::secs() >= at
+    }));
+    rx.set_token(&d.token(user, "iem:drums"));
+    wait_for("the session again", Duration::from_secs(10), || {
+        rx.status().session
+    });
+    expect(&p, "the mix again", &heard);
+    assert!(listed());
+    assert_eq!(rx.status().error, None);
 }
 
 /// A musician's token of two mixes: the first played until the phone picks another,

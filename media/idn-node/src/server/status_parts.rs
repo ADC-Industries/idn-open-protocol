@@ -69,12 +69,48 @@ pub(crate) struct StatusParts {
     pub(crate) sites: SitesNow,
     /// The link to the active site, while it runs for one (§N.43.1, §N.44).
     pub(crate) link: Option<LinkNow>,
+    /// The link client's whole status (`link::client::Status` as JSON), null while the
+    /// link isn't running: a join that waits told from it ([`JoinWait`]).
+    pub(crate) link_status: serde_json::Value,
     /// The connected programs.
     pub(crate) clients: Vec<ClientNow>,
     /// `<audio_tx>` and `<audio_rx>` with their routes (idn-routing.md §A.4).
     pub(crate) audio: Vec<Element>,
     /// Every service with how it is doing (§N.14.4).
     pub(crate) services: Vec<ServiceNow>,
+}
+
+/// A join by a token of the kind that waits, as the link tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JoinWait {
+    /// Asked: the site (its name, empty when it gave none) has the request, and an
+    /// administrator there hasn't admitted this machine yet.
+    Waiting(String),
+    /// It ended without joining: why (refused, its request ran out).
+    Ended(String),
+}
+
+impl JoinWait {
+    /// From the link client's status (`waiting`, `waiting_error`); `None` for neither.
+    pub(crate) fn from_link(v: &serde_json::Value) -> Option<JoinWait> {
+        match (v["waiting"].as_str(), v["waiting_error"].as_str()) {
+            (Some(site), _) => Some(JoinWait::Waiting(site.to_owned())),
+            (None, Some(e)) => Some(JoinWait::Ended(e.to_owned())),
+            (None, None) => None,
+        }
+    }
+
+    /// `<join_wait state="waiting" site/>` or `<join_wait state="ended" error/>`.
+    fn element(&self) -> Element {
+        match self {
+            JoinWait::Waiting(site) => Element::new("join_wait")
+                .with_attr("state", "waiting")
+                .with_attr("site", site),
+            JoinWait::Ended(e) => Element::new("join_wait")
+                .with_attr("state", "ended")
+                .with_attr("error", e),
+        }
+    }
 }
 
 /// The site membership's state as the status, the identity and the report say it
@@ -191,6 +227,7 @@ impl NodeCore {
             sites_found: self.sites_found(),
             sites: self.sites_now(),
             link: self.link_now(),
+            link_status: self.link_status(),
             clients: self
                 .clients()
                 .into_iter()
@@ -520,6 +557,9 @@ impl StatusParts {
                     .with_attr("error", l.error.as_deref().unwrap_or("")),
             );
         }
+        if let Some(j) = JoinWait::from_link(&self.link_status) {
+            e = e.with_child(j.element());
+        }
         e = self.trust.status_attrs(e);
         if let Some(v) = self.options_version {
             e = e.with_attr("options_version", &v.to_string());
@@ -723,6 +763,7 @@ impl StatusParts {
                 transport: Some("quic"),
                 error: None,
             }),
+            link_status: serde_json::json!({"connected": true, "waiting": "Annex"}),
             clients: vec![ClientNow {
                 client: Client {
                     app: "Player".into(),
@@ -859,6 +900,7 @@ mod tests {
                 r#"last_address="10.0.0.5" active="true" found="true" locked="true" revoked="false" "#,
                 r#"joined="true" last_active="1700000001" via="both" link="connected"/></sites>"#,
                 r#"<site_link slot="site-1" state="connected" transport="quic" error=""/>"#,
+                r#"<join_wait state="waiting" site="Annex"/>"#,
                 r#"<client app="Player" pid="4321" user="av" exe="/usr/bin/player" approval="allowed" "#,
                 r#"since="1000"><reg handle="h1" kind="output" name="Stage" port="29400" "#,
                 r#"channels="2"/></client>"#,

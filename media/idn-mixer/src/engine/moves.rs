@@ -2,12 +2,18 @@
 //! the recording's `moves.jsonl` by a thread of its own; on an offline desk, played back
 //! as the soundcheck plays (a thread following its place, never the clock's) and in
 //! exports, with channels or controls left to the hand, and changes made by hand written
-//! into the recording ("touch"). Failures are events on the push channel:
-//! `moves_failed {recording, error}`.
+//! into the recording ("touch"), or into a mix version of it (§M.36: a file of its own
+//! over the recorded moves, the only place a desk following a recording still being made
+//! writes). A version is kept locally (in the desk's state folder, on this machine only;
+//! where a new one starts) or with the recording (its folder: the library's copy for a
+//! recording of the media library), as the operator chooses (`mix_store`). Failures are
+//! events on the push channel: `moves_failed {recording, error}`; a version moved is
+//! `mix_stored {recording, name, store}`.
 
 use super::*;
 use crate::record::moves::{
-    self as mv, Coalescer, Keys, Log, Move, MoveChange, MovesSpan, Player, Select,
+    self as mv, Coalescer, Keys, Log, Move, MoveChange, MovesSpan, Player, Select, Store, Version,
+    VersionLine,
 };
 use std::cell::Cell;
 use std::path::Path;
@@ -33,6 +39,10 @@ const JUMP_S: u64 = 2;
 const TOUCH_HOLD_MS: u64 = 1000;
 /// A recording's desk settings read, at most (bytes; plugins' states included).
 const BASE_MAX: u64 = 256 << 20;
+/// A touch into a mix version is written this often while it goes on.
+const VERSION_SAVE_EVERY: Duration = Duration::from_secs(5);
+/// A recording still being made: its recorded moves looked at again this often.
+const GROWN_EVERY: Duration = Duration::from_secs(1);
 
 thread_local! {
     /// Set while this thread plays moves back: those changes are not new moves.
@@ -43,7 +53,14 @@ thread_local! {
 pub(super) fn is_moves_command(cmd: &str) -> bool {
     matches!(
         cmd,
-        "moves" | "moves_set" | "moves_play" | "moves_record" | "moves_ignore"
+        "moves"
+            | "moves_set"
+            | "moves_play"
+            | "moves_record"
+            | "moves_ignore"
+            | "mix_open"
+            | "mix_delete"
+            | "mix_store"
     )
 }
 
@@ -68,6 +85,9 @@ struct Writer {
     thread: JoinHandle<Vec<Move>>,
 }
 
+/// Writes the moves a writer keeps in memory somewhere as they grow.
+type SaveKept = Box<dyn FnMut(&[Move]) -> Result<(), String> + Send>;
+
 /// Leaves changed by hand while moves are recorded, each with its last change's sample.
 type Touched = Vec<(Keys, u64)>;
 
@@ -89,6 +109,10 @@ pub(super) struct Moves {
     /// `desk.json` is missing.
     fallback: Mutex<Option<(PathBuf, Value)>>,
     ignore: Mutex<Vec<Select>>,
+    /// The mix version open (§M.36), and where it is kept (or, not written yet, where its
+    /// first write goes): played over the recorded moves, and where a touch is written.
+    /// `None`: the recorded moves themselves.
+    version: Mutex<Option<(String, Store)>>,
     touched: Arc<Mutex<Touched>>,
     /// The moves the playback has loaded.
     loaded: AtomicU64,
@@ -165,6 +189,10 @@ struct Out {
     /// Why the file couldn't be written, said once.
     say: Box<dyn Fn(String) + Send>,
     said: bool,
+    /// What is kept in memory written somewhere as it grows (a touch into a mix
+    /// version), with how many moves it had the last time.
+    save: Option<SaveKept>,
+    saved: usize,
 }
 
 impl Out {
@@ -198,6 +226,17 @@ impl Out {
             (self.say)(e);
         }
     }
+
+    /// What is kept written by `save`, when there is more of it than the last time.
+    fn save(&mut self) {
+        if self.kept.len() == self.saved {
+            return;
+        }
+        if let Some(Err(e)) = self.save.as_mut().map(|f| f(&self.kept)) {
+            self.failed(e);
+        }
+        self.saved = self.kept.len();
+    }
 }
 
 /// The writer's thread: each change made a move (a recording's from the last settings it
@@ -212,7 +251,7 @@ fn writing(
 ) -> Vec<Move> {
     let mut co = Coalescer::new(rate);
     let mut seen: Option<Arc<Settings>> = None;
-    let mut synced = Instant::now();
+    let (mut synced, mut saved) = (Instant::now(), Instant::now());
     loop {
         match rx.recv_timeout(IDLE) {
             Ok(c) => {
@@ -237,6 +276,10 @@ fn writing(
         if synced.elapsed() >= SYNC_EVERY {
             out.sync();
             synced = Instant::now();
+        }
+        if saved.elapsed() >= VERSION_SAVE_EVERY {
+            out.save();
+            saved = Instant::now();
         }
     }
     out.put(co.flush());
@@ -318,9 +361,20 @@ fn due(
 /// The recording in `dir`'s moves for playback: `None` when it has none. Its base: its
 /// `desk.json`, else the desk's settings as it was loaded (else now).
 fn load_player(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
-    let Some(mut log) = Log::load(dir, sh.rate).map_err(|e| format!("{}: {e}", mv::FILE))? else {
-        return Ok(None);
+    let recorded = Log::load(dir, sh.rate).map_err(|e| format!("{}: {e}", mv::FILE))?;
+    let open = sh.moves.version.lock_ok().clone();
+    let version = match open {
+        Some((n, _)) => match version_found(sh, dir, &n) {
+            Some(s) => Version::load(&store_dir(sh, dir, s), &n, sh.rate)
+                .map_err(|e| format!("mix version {n}: {e}"))?,
+            None => None,
+        },
+        None => None,
     };
+    if recorded.is_none() && version.is_none() {
+        return Ok(None);
+    }
+    let mut log = recorded.unwrap_or_else(|| Log::new(sh.rate));
     if log.rate != sh.rate && log.rate > 0 {
         let (from, to) = (u128::from(log.rate), u128::from(sh.rate));
         for m in &mut log.moves {
@@ -343,7 +397,16 @@ fn load_player(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
         }
         Err(e) => return Err(format!("{file}: {e}")),
     };
+    let log = match version {
+        Some(v) => v.at_rate(sh.rate).over(&base, &log),
+        None => log,
+    };
     Ok(Some(Player::new(base, &log)))
+}
+
+/// The size of the recorded moves' file in `dir` (0: none).
+fn recorded_size(dir: &Path) -> u64 {
+    std::fs::metadata(dir.join(mv::FILE)).map_or(0, |m| m.len())
 }
 
 /// `moves_failed` for `recording`.
@@ -363,6 +426,72 @@ fn name_of(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The desk's state folder (without one, the desk program's folder), whose `versions`
+/// keeps its local mix versions.
+fn state_of(sh: &Shared) -> PathBuf {
+    sh.cfg
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| idn_common::paths::program_dir("mixer"))
+}
+
+/// Where this machine's local mix versions are kept, a folder a recording: the one the
+/// desk was given (one for every desk of the machine, so a live desk and an offline
+/// desk see the same), else `versions` in its state folder.
+fn versions_root(sh: &Shared) -> PathBuf {
+    sh.cfg
+        .versions
+        .clone()
+        .unwrap_or_else(|| state_of(sh).join(mv::LOCAL_FOLDER))
+}
+
+/// The folder that keeps `store`'s mix versions of the recording in `dir`: the
+/// recording's own, or the desk's local one for it ([`mv::local_dir`]).
+fn store_dir(sh: &Shared, dir: &Path, store: Store) -> PathBuf {
+    match store {
+        Store::Library => dir.to_owned(),
+        Store::Local => mv::local_dir(&versions_root(sh), &name_of(dir)),
+    }
+}
+
+/// Where the mix version `name` of the recording in `dir` is kept: the desk's local place
+/// first, then the recording's folder; `None`: in neither.
+fn version_found(sh: &Shared, dir: &Path, name: &str) -> Option<Store> {
+    let file = mv::version_file(name)?;
+    [Store::Local, Store::Library]
+        .into_iter()
+        .find(|s| store_dir(sh, dir, *s).join(&file).is_file())
+}
+
+/// Where a write of the mix version `name` of the recording in `dir` goes: where it is;
+/// not written yet, where it was opened to be when it is the one open on that recording,
+/// else the desk's local place. Taken under [`EDITS`] (a version moved meanwhile is
+/// written in its new place).
+fn version_target(sh: &Shared, dir: &Path, name: &str) -> Store {
+    if let Some(s) = version_found(sh, dir, name) {
+        return s;
+    }
+    let open = sh.moves.version.lock_ok().clone();
+    let loaded = sh
+        .moves
+        .source
+        .lock_ok()
+        .as_ref()
+        .is_some_and(|(_, d)| d == dir);
+    match open {
+        Some((n, s)) if loaded && n == name => s,
+        _ => Store::Local,
+    }
+}
+
+/// How a store is said in an answer.
+fn stored(store: Store) -> &'static str {
+    match store {
+        Store::Local => "locally (on this machine only)",
+        Store::Library => "with the recording (library)",
+    }
+}
+
 /// The playback's place.
 #[derive(Default)]
 struct Follow {
@@ -372,6 +501,8 @@ struct Follow {
     last: Option<u64>,
     /// A failure said since the load.
     said: bool,
+    /// The recorded moves' file: when it was last looked at, and its size then.
+    grown: Option<(Instant, u64)>,
 }
 
 /// The playback's thread: follows the soundcheck's place until the desk goes.
@@ -415,9 +546,28 @@ fn follow_once(sh: &Shared, f: &mut Follow) {
             player.as_ref().map_or(0, |p| p.len() as u64),
             Ordering::Relaxed,
         );
+        f.grown = Some((Instant::now(), recorded_size(&dir)));
         f.loaded = Some((dir, generation, player));
         f.last = None;
         sh.version.bump();
+    } else if f.grown.is_none_or(|(t, _)| t.elapsed() >= GROWN_EVERY) {
+        // A recording still being made: its recorded moves read again as they grow. The
+        // place stays (the new moves are ahead of it), so nothing is set whole.
+        let size = recorded_size(&dir);
+        let was = f.grown.map_or(size, |(_, s)| s);
+        f.grown = Some((Instant::now(), size));
+        if size != was
+            && crate::record::being_made(&dir)
+            && let Ok(player) = load_player(sh, &dir)
+            && let Some(l) = f.loaded.as_mut()
+        {
+            m.loaded.store(
+                player.as_ref().map_or(0, |p| p.len() as u64),
+                Ordering::Relaxed,
+            );
+            l.2 = player;
+            sh.version.bump();
+        }
     }
     let _turn = m.turn.lock_ok();
     if !m.play.load(Ordering::Acquire) || m.exporting.load(Ordering::Acquire) {
@@ -556,7 +706,31 @@ impl Drop for ExportMoves<'_> {
 /// Every change of any recording's moves file takes its turn on this.
 static EDITS: Mutex<()> = Mutex::new(());
 
+/// The mix version `name` kept in folder `dir` (at `rate` when its file doesn't say; a
+/// new one when it has none) changed by `f` and written whole. Its lines now. The caller
+/// holds [`EDITS`].
+fn version_edit(
+    dir: &Path,
+    name: &str,
+    rate: u32,
+    f: impl FnOnce(&mut Version) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut v = Version::load(dir, name, rate)
+        .map_err(|e| format!("mix version {name}: {e}"))?
+        .unwrap_or_else(|| Version::new(name, rate));
+    f(&mut v)?;
+    v.save(dir)
+        .map_err(|e| format!("the mix version couldn't be saved: {e}"))?;
+    Ok(v.lines.len())
+}
+
 impl Console {
+    /// The folder of this desk's local mix versions of the recording whose folder is
+    /// named `recording` (§M.36).
+    pub(super) fn local_versions(&self, recording: &str) -> PathBuf {
+        mv::local_dir(&versions_root(&self.shared), recording)
+    }
+
     /// Refused but on an offline desk.
     fn offline_only(&self) -> Result<(), String> {
         if self.shared.cfg.offline {
@@ -574,12 +748,23 @@ impl Console {
             .lock_ok()
             .as_ref()
             .is_some_and(|r| r.dir.as_path() == dir)
-            || idn_library::recording::growing(dir)
+            || crate::record::being_made(dir)
     }
 
     /// The writer started for the recording in `dir`: into its file (`file`), or kept in
     /// memory.
     fn moves_writer_start(&self, dir: PathBuf, file: Option<mv::Appender>) {
+        self.moves_writer_start_saving(dir, file, None);
+    }
+
+    /// As [`Self::moves_writer_start`], what is kept in memory also written by `save`
+    /// every [`VERSION_SAVE_EVERY`].
+    fn moves_writer_start_saving(
+        &self,
+        dir: PathBuf,
+        file: Option<mv::Appender>,
+        save: Option<SaveKept>,
+    ) {
         let sh = &self.shared;
         let m = &sh.moves;
         let mut slot = m.writer.lock_ok();
@@ -599,6 +784,8 @@ impl Console {
             count: m.written.clone(),
             say: Box::new(move |e| failed(&events, &name, &e)),
             said: false,
+            save,
+            saved: 0,
         };
         let (rate, touched) = (sh.rate, m.touched.clone());
         let spawned = std::thread::Builder::new()
@@ -666,6 +853,23 @@ impl Console {
         *m.fallback.lock_ok() = src
             .as_ref()
             .and_then(|(_, d)| Some((d.clone(), mv::value_of(&now).ok()?)));
+        // The version open, where the recording loaded keeps it (one it doesn't have is
+        // made locally, unless it is the same recording loaded again). A recording still
+        // being made: never its recorded moves written, a version (`follow` when none is
+        // open).
+        if let Some((_, d)) = &src {
+            let again = m.source.lock_ok().as_ref().is_some_and(|(_, b)| b == d);
+            let open = m.version.lock_ok().clone();
+            let name = open
+                .as_ref()
+                .map(|(n, _)| n.clone())
+                .or_else(|| crate::record::being_made(d).then(|| mv::DEFAULT_VERSION.to_owned()));
+            if let Some(n) = name {
+                let kept = open.filter(|_| again).map_or(Store::Local, |(_, s)| s);
+                let store = version_found(&self.shared, d, &n).unwrap_or(kept);
+                *m.version.lock_ok() = Some((n, store));
+            }
+        }
         *m.source.lock_ok() = src;
         m.play.store(true, Ordering::Release);
         m.generation.fetch_add(1, Ordering::AcqRel);
@@ -693,6 +897,8 @@ impl Console {
         if self.shared.moves.live.load(Ordering::Acquire) {
             return Ok(());
         }
+        // (Where the hand lets go: a control set and held keeps its value to here.)
+        let until = soundcheck_at(&self.shared).unwrap_or(0);
         let Some((recording, dir, kept)) = self.moves_writer_end() else {
             return Ok(());
         };
@@ -700,12 +906,48 @@ impl Console {
         if kept.is_empty() {
             return Ok(());
         }
-        self.moves_change(&dir, |log| {
-            log.merge(&kept);
-            Ok(())
-        })
+        let version = self.shared.moves.version.lock_ok().clone();
+        match version {
+            Some((n, _)) => self.version_change(&dir, &n, |v| {
+                v.merge(&kept, until);
+                Ok(())
+            }),
+            None if crate::record::being_made(&dir) => {
+                Err("the recording is being made: open a mix version (mix_open)".into())
+            }
+            None => self.moves_change(&dir, |log| {
+                log.merge(&kept);
+                Ok(())
+            }),
+        }
         .map(|_| ())
         .inspect_err(|e| failed(&self.shared.events, &recording, e))
+    }
+
+    /// The recording in `dir`'s rate (the desk's when it doesn't say).
+    fn moves_rate(&self, dir: &Path) -> u32 {
+        crate::record::Session::open(dir)
+            .map(|s| s.rate)
+            .unwrap_or(self.shared.rate)
+    }
+
+    /// Changes the mix version `name` of the recording in `dir` by `f`, where it is kept
+    /// (made when it isn't there: [`version_target`]): read, changed and written whole,
+    /// the one before kept as `.bak`; the playback reads the moves again. The lines it
+    /// has now.
+    fn version_change(
+        &self,
+        dir: &Path,
+        name: &str,
+        f: impl FnOnce(&mut Version) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let rate = self.moves_rate(dir);
+        let _turn = EDITS.lock_ok();
+        let at = store_dir(&self.shared, dir, version_target(&self.shared, dir, name));
+        let n = version_edit(&at, name, rate, f)?;
+        self.shared.moves.generation.fetch_add(1, Ordering::AcqRel);
+        self.bump();
+        Ok(n)
     }
 
     /// Changes the moves of the recording in `dir` by `f`: the file read, changed and
@@ -740,11 +982,31 @@ impl Console {
         from: Option<f64>,
         to: Option<f64>,
         sel: &Select,
+        version: Option<&str>,
     ) -> Result<Value, String> {
         let dir = self.recording_dir(recording)?;
-        let rate = crate::record::Session::open(&dir)
-            .map(|s| s.rate)
-            .unwrap_or(self.shared.rate);
+        let rate = self.moves_rate(&dir);
+        if let Some(n) = version {
+            let found = version_found(&self.shared, &dir, n);
+            let v = match found {
+                Some(s) => Version::load(&store_dir(&self.shared, &dir, s), n, rate)
+                    .map_err(|e| format!("version: {e}"))?,
+                None => None,
+            }
+            .ok_or_else(|| format!("version: the recording has no mix version {n}"))?;
+            let at = Log::new(v.rate);
+            let span = |s: Option<f64>, or: u64| s.map_or(Ok(or), |s| at.samples(s));
+            let (a, b) = (
+                span(from, 0).map_err(|e| format!("from: {e}"))?,
+                span(to, u64::MAX).map_err(|e| format!("to: {e}"))?,
+            );
+            let (mut lines, truncated) = v.select(a, b, sel, mv::ANSWER_MAX);
+            for l in &mut lines {
+                l["at_s"] = json!(at.secs(l["at"].as_u64().unwrap_or(0)));
+            }
+            return Ok(json!({"rate": v.rate, "base": mv::FILE, "version": v.name,
+                "store": found.map(Store::name), "moves": lines, "truncated": truncated}));
+        }
         let log = Log::load(&dir, rate)
             .map_err(|e| format!("{}: {e}", mv::FILE))?
             .unwrap_or_else(|| Log::new(rate));
@@ -768,18 +1030,34 @@ impl Console {
         recording: &str,
         changes: &[MoveChange],
         replace: Option<&MovesSpan>,
+        version: Option<&str>,
     ) -> Result<usize, String> {
         let dir = self.recording_dir(recording)?;
         self.not_moving(&dir)?;
-        if self.moves_recorded_now(&dir) {
-            return Err("the recording is being made: its moves are written as it records".into());
+        if let Some(n) = version
+            && !mv::version_name_ok(n)
+        {
+            return Err("version: 1 to 40 letters, digits, - or _".into());
+        }
+        if version.is_none() && self.moves_recorded_now(&dir) {
+            return Err(
+                "the recording is being made: its moves are written as it records (a mix \
+                 version can be written: version)"
+                    .into(),
+            );
         }
         if changes.len() > mv::ANSWER_MAX {
             return Err(format!("changes: at most {} at once", mv::ANSWER_MAX));
         }
-        // (Each a patch the desk's settings take.)
+        // (Each a patch the desk's settings take; a version's may release instead.)
         let mut check = serde_json::to_value(Settings::new(64)).map_err(|e| e.to_string())?;
         for c in changes {
+            if c.set.is_null() && !c.release.is_empty() && version.is_some() {
+                continue;
+            }
+            if !c.release.is_empty() && version.is_none() {
+                return Err("release: a mix version's (give version)".into());
+            }
             let ok = c.set.as_object().is_some_and(|o| !o.is_empty())
                 && !mv::NOT_MIX.iter().any(|k| c.set.get(*k).is_some());
             if !ok {
@@ -789,31 +1067,249 @@ impl Console {
         }
         serde_json::from_value::<Settings>(check)
             .map_err(|e| format!("set: not the desk's settings ({e})"))?;
+        let place = |c: &MoveChange, at: &Log| match (c.at, c.at_s) {
+            (Some(at), _) => Ok(at),
+            (None, Some(s)) => at.samples(s).map_err(|e| format!("at_s: {e}")),
+            (None, None) => Err("at or at_s: the move's place".to_owned()),
+        };
+        let span = |r: &MovesSpan, at: &Log| -> Result<(u64, u64, Select), String> {
+            Ok((
+                at.samples(r.from).map_err(|e| format!("from: {e}"))?,
+                at.samples(r.to).map_err(|e| format!("to: {e}"))?,
+                Select {
+                    channel: r.channel,
+                    control: r.control.clone(),
+                },
+            ))
+        };
+        if let Some(n) = version {
+            return self.version_change(&dir, n, |v| {
+                let at = Log::new(v.rate);
+                let mut add = Vec::with_capacity(changes.len());
+                for c in changes {
+                    let t = place(c, &at)?;
+                    if !c.set.is_null() {
+                        add.push(VersionLine::Set {
+                            at: t,
+                            set: c.set.clone(),
+                        });
+                    }
+                    let paths: Vec<Keys> = c
+                        .release
+                        .iter()
+                        .map(|p| {
+                            p.split('.')
+                                .filter(|k| !k.is_empty())
+                                .map(str::to_owned)
+                                .collect::<Keys>()
+                        })
+                        .filter(|k| !k.is_empty())
+                        .collect();
+                    if !paths.is_empty() {
+                        add.push(VersionLine::Release { at: t, paths });
+                    }
+                }
+                if let Some(r) = replace {
+                    let (a, b, sel) = span(r, &at)?;
+                    v.remove(a, b, |k| sel.matches(k));
+                }
+                v.add(add);
+                Ok(())
+            });
+        }
         self.moves_change(&dir, |log| {
             let mut add = Vec::with_capacity(changes.len());
             for c in changes {
-                let at = match (c.at, c.at_s) {
-                    (Some(at), _) => at,
-                    (None, Some(s)) => log.samples(s).map_err(|e| format!("at_s: {e}"))?,
-                    (None, None) => return Err("at or at_s: the move's place".into()),
-                };
                 add.push(Move {
-                    at,
+                    at: place(c, log)?,
                     set: c.set.clone(),
                 });
             }
             if let Some(r) = replace {
-                let a = log.samples(r.from).map_err(|e| format!("from: {e}"))?;
-                let b = log.samples(r.to).map_err(|e| format!("to: {e}"))?;
-                let sel = Select {
-                    channel: r.channel,
-                    control: r.control.clone(),
-                };
+                let (a, b, sel) = span(r, log)?;
                 log.remove(a, b, |k| sel.matches(k));
             }
             log.add(add);
             Ok(())
         })
+    }
+
+    /// The mix version an offline desk plays over the loaded recording's moves and
+    /// writes its touch into (§M.36): `name`, or `None` for the recorded moves themselves
+    /// (refused while the recording is being made). A version the loaded recording has is
+    /// opened where it is kept (a `store` that isn't that is refused: [`Self::mix_store`]
+    /// moves it); one it hasn't is made at the first write, in `store` (default
+    /// [`Store::Local`]: on this machine only). A recording loaded later that hasn't the
+    /// version makes it locally.
+    pub fn mix_open(&self, name: Option<&str>, store: Option<Store>) -> Result<(), String> {
+        self.offline_only()?;
+        if let Some(n) = name
+            && !mv::version_name_ok(n)
+        {
+            return Err("name: 1 to 40 letters, digits, - or _".into());
+        }
+        let m = &self.shared.moves;
+        let loaded = m.source.lock_ok().clone();
+        let open = match name {
+            None if store.is_some() => return Err("store: a version's (give name)".into()),
+            None if loaded
+                .as_ref()
+                .is_some_and(|(_, d)| crate::record::being_made(d)) =>
+            {
+                return Err("the recording is being made: a following desk mixes a version".into());
+            }
+            None => None,
+            Some(n) => {
+                let found = loaded
+                    .as_ref()
+                    .and_then(|(_, d)| version_found(&self.shared, d, n));
+                match (found, store) {
+                    (Some(f), Some(s)) if f != s => {
+                        return Err(format!(
+                            "the mix version {n} is stored {} (mix_store moves it)",
+                            stored(f)
+                        ));
+                    }
+                    (Some(f), _) => Some((n.to_owned(), f)),
+                    (None, s) => Some((n.to_owned(), s.unwrap_or(Store::Local))),
+                }
+            }
+        };
+        // (A touch under way is written where it was started.)
+        self.moves_record_end()?;
+        *m.version.lock_ok() = open;
+        m.generation.fetch_add(1, Ordering::AcqRel);
+        self.bump();
+        Ok(())
+    }
+
+    /// The mix version open (`None`: the recorded moves).
+    pub fn mix_version(&self) -> Option<String> {
+        self.shared.moves.version.lock_ok().clone().map(|(n, _)| n)
+    }
+
+    /// Where the mix version open is kept (or, not written yet, where its first write
+    /// goes); `None` with none open.
+    pub fn mix_version_store(&self) -> Option<Store> {
+        self.shared
+            .moves
+            .version
+            .lock_ok()
+            .as_ref()
+            .map(|(_, s)| *s)
+    }
+
+    /// Recording `recording`'s mix version `name` deleted, wherever it is kept (its
+    /// `.bak` too). Refused for the one open on the recording loaded.
+    pub fn mix_delete(&self, recording: &str, name: &str) -> Result<(), String> {
+        let dir = self.recording_dir(recording)?;
+        self.not_moving(&dir)?;
+        let file = mv::version_file(name).ok_or("name: 1 to 40 letters, digits, - or _")?;
+        if self.version_open_on(&dir, name) {
+            return Err("the mix version is open: open another first (mix_open)".into());
+        }
+        let _turn = EDITS.lock_ok();
+        let store = version_found(&self.shared, &dir, name)
+            .ok_or_else(|| format!("name: the recording has no mix version {name}"))?;
+        let at = store_dir(&self.shared, &dir, store);
+        std::fs::remove_file(at.join(&file))
+            .map_err(|e| format!("the mix version couldn't be deleted: {e}"))?;
+        let _ = std::fs::remove_file(at.join(format!("{file}.bak")));
+        if store == Store::Local {
+            // (The recording's local folder too, when that was its last.)
+            let _ = std::fs::remove_dir(&at);
+        }
+        self.bump();
+        Ok(())
+    }
+
+    /// Whether the mix version `name` is the one open, on the recording in `dir` loaded.
+    fn version_open_on(&self, dir: &Path, name: &str) -> bool {
+        let m = &self.shared.moves;
+        let open = m.version.lock_ok().as_ref().is_some_and(|(n, _)| n == name);
+        open && m.source.lock_ok().as_ref().is_some_and(|(_, d)| d == dir)
+    }
+
+    /// Recording `recording`'s (`None`: the loaded one's) mix version `name` moved to
+    /// `to` (§M.36): written whole there, then removed where it was (never lost on an
+    /// error). Refused when `to` has a version of that name already (another machine's,
+    /// stored in the library) unless `replace`; the one replaced is kept there as `.bak`.
+    /// The version open goes on from its new place (a touch under way is written there
+    /// from then on), also one not written yet. Event `mix_stored {recording, name,
+    /// store}`. Already there: nothing to do.
+    pub fn mix_store(
+        &self,
+        recording: Option<&str>,
+        name: &str,
+        to: Store,
+        replace: bool,
+    ) -> Result<(), String> {
+        let sh = &self.shared;
+        let dir = match recording {
+            Some(r) => self.recording_dir(r)?,
+            None => sh
+                .moves
+                .source
+                .lock_ok()
+                .as_ref()
+                .map(|(_, d)| d.clone())
+                .ok_or("recording: no recording is loaded")?,
+        };
+        self.not_moving(&dir)?;
+        if !mv::version_name_ok(name) {
+            return Err("name: 1 to 40 letters, digits, - or _".into());
+        }
+        // (Under the lock a touch's writes take: none half way through the move.)
+        let turn = EDITS.lock_ok();
+        let open = self.version_open_on(&dir, name);
+        // (The one in the other place is the one moved, also when both places have the
+        // name: then over the one there, which is refused without `replace`.)
+        let from = match to {
+            Store::Local => Store::Library,
+            Store::Library => Store::Local,
+        };
+        let has = |s: Store| {
+            mv::version_file(name).is_some_and(|f| store_dir(sh, &dir, s).join(f).is_file())
+        };
+        match (has(from), has(to)) {
+            (false, true) => return Ok(()),
+            (true, _) => {
+                let (a, b) = (store_dir(sh, &dir, from), store_dir(sh, &dir, to));
+                mv::move_version(name, &a, &b, replace).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        format!(
+                            "there is a mix version {name} stored {} already: replace: true \
+                             stores this one over it",
+                            stored(to)
+                        )
+                    } else {
+                        format!("the mix version couldn't be moved: {e}")
+                    }
+                })?;
+                if from == Store::Local {
+                    // (The recording's local folder too, when that was its last.)
+                    let _ = std::fs::remove_dir(&a);
+                }
+            }
+            // (Open and not written yet: its first write goes there.)
+            (false, false) if open => {}
+            (false, false) => {
+                return Err(format!("name: the recording has no mix version {name}"));
+            }
+        }
+        if open && let Some(v) = sh.moves.version.lock_ok().as_mut() {
+            v.1 = to;
+        }
+        drop(turn);
+        let recording = name_of(&dir);
+        sh.events.emit(
+            "mix_stored",
+            "info",
+            &format!("Mix version {name} of {recording} stored {}", stored(to)),
+            json!({"recording": recording, "name": name, "store": to.name()}),
+        );
+        self.bump();
+        Ok(())
     }
 
     /// An offline desk's playback of the loaded recording's moves on or off (on when a
@@ -846,7 +1342,28 @@ impl Console {
         if self.shared.moves.live.load(Ordering::Acquire) {
             return Err("the desk is recording: its moves are written with that recording".into());
         }
-        self.moves_writer_start(dir, None);
+        // (Into a mix version: written as the touch goes on, so a crash loses little;
+        // each time where the version is kept then, so one moved meanwhile goes on in its
+        // new place.)
+        let open = self.shared.moves.version.lock_ok().clone();
+        let save = open.map(|(n, _)| {
+            let (dir, rate) = (dir.clone(), self.moves_rate(&dir));
+            let sh = Arc::downgrade(&self.shared);
+            Box::new(move |kept: &[Move]| {
+                let Some(sh) = sh.upgrade() else {
+                    return Ok(());
+                };
+                let until = soundcheck_at(&sh).unwrap_or(0);
+                let _turn = EDITS.lock_ok();
+                let at = store_dir(&sh, &dir, version_target(&sh, &dir, &n));
+                version_edit(&at, &n, rate, |v| {
+                    v.merge(kept, until);
+                    Ok(())
+                })
+                .map(|_| ())
+            }) as SaveKept
+        });
+        self.moves_writer_start_saving(dir, None, save);
         self.bump();
         Ok(())
     }
@@ -881,8 +1398,8 @@ impl Console {
     }
 
     /// The moves in the state: `{recording, count, play, record, ignore, dropped}` (the
-    /// recording being made on a live desk, the one loaded on an offline desk); null
-    /// with neither.
+    /// recording being made on a live desk, the one loaded on an offline desk; there with
+    /// `version` and its `store`, `"local"` or `"library"`); null with neither.
     pub fn moves_state(&self) -> Value {
         let m = &self.shared.moves;
         let writing = m.writer.lock_ok().as_ref().map(|w| w.recording.clone());
@@ -896,8 +1413,11 @@ impl Console {
         let Some((name, _)) = m.source.lock_ok().clone() else {
             return Value::Null;
         };
+        let open = m.version.lock_ok().clone();
         json!({
             "recording": name,
+            "version": open.as_ref().map(|(n, _)| n),
+            "store": open.as_ref().map(|(_, s)| s.name()),
             "count": m.loaded.load(Ordering::Relaxed),
             "play": m.play.load(Ordering::Relaxed),
             "record": writing.is_some(),
@@ -918,14 +1438,42 @@ impl Console {
                 to,
                 channel,
                 control,
-            } => self.moves(&recording, from, to, &Select { channel, control }),
+                version,
+            } => self.moves(
+                &recording,
+                from,
+                to,
+                &Select { channel, control },
+                version.as_deref(),
+            ),
             C::MovesSet {
                 recording,
                 changes,
                 replace,
+                version,
             } => self
-                .moves_set(&recording, &changes, replace.as_ref())
+                .moves_set(&recording, &changes, replace.as_ref(), version.as_deref())
                 .map(|n| json!({ "count": n })),
+            C::MixOpen { name, store } => {
+                let store = match store.as_deref() {
+                    Some(s) => Some(Store::parse(s).ok_or("store: \"local\" or \"library\"")?),
+                    None => None,
+                };
+                self.mix_open(name.as_deref(), store).map(|()| json!({}))
+            }
+            C::MixDelete { recording, name } => {
+                self.mix_delete(&recording, &name).map(|()| json!({}))
+            }
+            C::MixStore {
+                recording,
+                name,
+                to,
+                replace,
+            } => {
+                let to = Store::parse(&to).ok_or("to: \"library\" or \"local\"")?;
+                self.mix_store(recording.as_deref(), &name, to, replace.unwrap_or(false))
+                    .map(|()| json!({}))
+            }
             C::MovesPlay { on } => self.moves_play(on).map(|()| json!({})),
             C::MovesRecord { on } => self.moves_record(on).map(|()| json!({})),
             C::MovesIgnore {

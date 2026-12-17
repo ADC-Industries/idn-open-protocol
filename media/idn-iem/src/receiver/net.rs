@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// Whether session `s` is refused for its token (none given, refused: withdrawn or
+/// expired, or not allowed to listen): this phone may not play the flow.
+fn not_listening(s: &Session) -> bool {
+    matches!(
+        s,
+        Session::Refused(Error::TokenNeeded(_) | Error::TokenRefused(_) | Error::NotAllowed(_))
+    )
+}
+
 impl Core {
     pub(super) fn event(&self, e: Event) {
         // The callback, counted in flight until it returns (or panics): replacing it
@@ -117,7 +126,9 @@ impl Core {
     pub(super) fn audio(&self, a: wire::Audio, mcast: bool) {
         {
             let mut n = self.net.lock_ok();
-            if a.flow != n.flow {
+            // (Nor while its token is refused: the desk no longer sends to it, and a
+            // multicast copy still sent for other phones isn't this one's to play.)
+            if a.flow != n.flow || not_listening(&n.session) {
                 return;
             }
             if a.layout != n.layout {
@@ -213,6 +224,14 @@ impl Core {
                     let full = matches!(e, Error::Full(_));
                     n.session = Session::Refused(e);
                     n.next_subscribe = now + Duration::from_secs(3);
+                    // Refused for its token, during the session too (withdrawn or expired:
+                    // told by the desk at once, or as a KEEPALIVE's answer): no KEEPALIVE's
+                    // answer is waited for, and what the buffer holds isn't played (nor
+                    // anything after, until the desk takes the session again).
+                    if not_listening(&n.session) {
+                        n.keepalive_sent = None;
+                        self.jitter.lock_ok().reset();
+                    }
                     // Auto, fallen back to unicast for want of multicast audio, and the
                     // desk has no room for another unicast phone: back to the group, whose
                     // audio may be back (it stayed refused, out of the

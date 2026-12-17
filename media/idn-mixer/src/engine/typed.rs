@@ -20,6 +20,12 @@ pub use args::{
     ScopeChannels, SendBus, SendBusName, SnapshotScope, Strip, Transport, X32Patch,
 };
 
+/// `talkback`'s `iem_mixes` when given: a list of mix ids, or `"all"` for every mix (as
+/// an empty list).
+fn mixes_given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    crate::desk::mixes_or_all(d).map(Some)
+}
+
 /// One desk command (the body of `POST /api/v1/<cmd>`).
 // (One command at a time, parsed and applied: the size difference costs nothing worth a
 // box, and boxing would show in the JSON schema's Rust users.)
@@ -142,8 +148,12 @@ pub enum Command {
         /// The talkback microphone in the IEM flow, heard there while talkback is on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_iem: Option<bool>,
-        /// The IEM mixes it reaches, by id (empty: every mix).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// The IEM mixes it reaches, by id (empty, or the word `"all"`: every mix).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "mixes_given"
+        )]
         iem_mixes: Option<Vec<String>>,
         /// Its level on the phones it reaches, dB (−40 to +10).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +308,18 @@ pub enum Command {
         /// Where to: `"library"` or `"folder"`.
         to: String,
     },
+    /// Renames a finished recording of the desk's own folder (its folder's name); refused for one in the library, while it is being made, loaded in the soundcheck, moved or has its peaks made, and when the name is taken.
+    RecordingRename {
+        /// The recording's folder name.
+        recording: String,
+        /// Its new name.
+        name: String,
+    },
+    /// Deletes a finished recording of the desk's own folder, for good; refused as `recording_rename` is.
+    RecordingDelete {
+        /// The recording's folder name.
+        recording: String,
+    },
     /// A recording's mix moves (the desk's changes while it recorded), in a span and of a channel and/or a control; works while locked. Answered with `{"rate", "base", "moves": [{"at", "at_s", "set"}], "truncated"}` (at most 5000 moves).
     Moves {
         /// The recording's folder name.
@@ -314,6 +336,9 @@ pub enum Command {
         /// A control's moves only: its keys in a channel's settings by dots (`fader`, `mute`, `eq`, `sends.2.level`), on every channel without `channel` (and that path from the top: `main.fader`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         control: Option<String>,
+        /// A mix version's lines in place of the recorded moves, wherever it is kept (its sets and its releases, `{"at", "at_s", "release": [paths]}`; the answer's `store` says where: `"local"` or `"library"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
     },
     /// Adds mix moves to a recording, after taking out those `replace` names (the file rewritten whole, the one before kept as `moves.jsonl.bak`); refused while it is being recorded. Answered with `{"count"}`: its moves now.
     MovesSet {
@@ -324,6 +349,38 @@ pub enum Command {
         /// The moves taken out first: `{"from", "to"}` (seconds, both in) and `channel`, `control` as `moves` takes them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<crate::record::moves::MovesSpan>,
+        /// A mix version to write in place of the recorded moves, wherever it is kept (one of a name the recording has nowhere is made locally, on this machine only; allowed while the recording is being made). Its changes may `release` controls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    /// An offline desk opens a mix version of the loaded recording: played over the recorded moves, and where its touch is written. One the recording has is opened where it is kept; a new one is made at its first write. Without `name`: the recorded moves themselves (refused while the recording is being made).
+    MixOpen {
+        /// The version's name: 1 to 40 letters, digits, `-` or `_`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Where a new version is kept: `"local"` (on this machine only, in the desk's state folder) or `"library"` (with the recording: the library's copy for a recording of the media library); absent: `"local"`. For a version that exists, where it is (another is refused: `mix_store` moves it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store: Option<String>,
+    },
+    /// Deletes a recording's mix version, wherever it is kept (not the one open on the loaded recording).
+    MixDelete {
+        /// The recording's folder name.
+        recording: String,
+        /// The version's name.
+        name: String,
+    },
+    /// Moves a recording's mix version between this machine (`"local"`) and the recording (`"library"`): written whole there, then removed where it was. Refused over a version of that name already there unless `replace`. The version open goes on from its new place. Event `mix_stored {recording, name, store}`.
+    MixStore {
+        /// The recording's folder name; absent: the one loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recording: Option<String>,
+        /// The version's name.
+        name: String,
+        /// Where to: `"library"` or `"local"`.
+        to: String,
+        /// Over a version of that name already there (kept as its `.bak`); absent: false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<bool>,
     },
     /// An offline desk plays the loaded recording's mix moves as the soundcheck plays and in its exports, or not (on when a recording is loaded).
     MovesPlay {
@@ -401,6 +458,9 @@ pub enum Command {
         /// The markers in the range as chapters of the mixes; absent: on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chapters: Option<bool>,
+        /// Where the files go: `"local"`, a new folder of the desk's exports folder, on this machine only (refused when that folder is in the media library); `"library"`, a new folder of the media library's `Exports/`, written there once (hidden until done) as new items that stay on this campus, the end's `library` saying where (`{"folder", "items": [{"what", "file", "path"}]}`), refused when the desk has no library. Absent: `"local"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store: Option<String>,
     },
     /// Gives up an export: the one with this id (waiting or under way), or the one under way.
     RenderCancel {

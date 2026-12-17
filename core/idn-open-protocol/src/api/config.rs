@@ -41,6 +41,10 @@ pub struct PublisherConfig {
     /// with the IDN Node; receivers reach the outputs by address only (a program's
     /// private feeds, such as the switcher's media players). Default: off.
     pub unlisted: bool,
+    /// The outputs listen on this machine only (the loopback address, a port the system
+    /// picks): nothing on the network can connect to them. For outputs a program must
+    /// have but never sends from, such as an offline desk's own. Default: off.
+    pub local_only: bool,
     /// Announce the outputs as this host's (`HOST (name)`) instead of this machine's:
     /// for sources offered again on behalf of another machine, such as a remote site's
     /// over the site link (spec/extensions/idn-remote.md X.3). `None` (the default): this
@@ -82,6 +86,7 @@ impl Default for PublisherConfig {
             monitoring: true,
             link: Some(crate::link::LinkConfig::default()),
             unlisted: false,
+            local_only: false,
             host_name: None,
             interface: None,
         }
@@ -129,6 +134,7 @@ impl Publisher {
             monitoring: cfg.monitoring,
             link: cfg.link,
             unlisted: cfg.unlisted,
+            local_only: cfg.local_only,
         })))
     }
 

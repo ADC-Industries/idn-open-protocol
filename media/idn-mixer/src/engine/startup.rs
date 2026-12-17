@@ -458,12 +458,14 @@ pub(super) struct Threads {
     pub(super) switcher_outputs: Option<std::thread::JoinHandle<()>>,
     pub(super) x32_watch: Option<std::thread::JoinHandle<()>>,
     pub(super) feedback: Option<std::thread::JoinHandle<()>>,
+    /// An offline desk's watch on a recording being made that it follows (§M.36).
+    pub(super) following: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Starts the desk's threads, in this order: the clock, the plugins' watch, audio follows
 /// video, switchers' outputs (with a Node), the X32, feedback detection. An offline desk
-/// has the first two only: it follows no switcher, reaches no X32, and has no room to
-/// feed back in.
+/// has the first two only (it follows no switcher, reaches no X32, and has no room to
+/// feed back in), and its watch on a recording being made that it follows.
 pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Threads> {
     let clock = {
         let shared = shared.clone();
@@ -495,6 +497,14 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
             .spawn(move || watch_plugins(&shared))?
     };
     if shared.cfg.offline {
+        // A recording another desk is still making, followed (§M.36): its markers read
+        // again as they change, its end told.
+        let following = {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("idn-mixer-following".into())
+                .spawn(move || super::offline::watch_following(&shared))?
+        };
         return Ok(Threads {
             clock,
             watch,
@@ -502,6 +512,7 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
             switcher_outputs: None,
             x32_watch: None,
             feedback: None,
+            following: Some(following),
         });
     }
     let follow = {
@@ -541,5 +552,6 @@ pub(super) fn threads(shared: &Arc<Shared>, input: &Arc<Mixer>) -> io::Result<Th
         switcher_outputs,
         x32_watch: Some(x32_watch),
         feedback: Some(feedback),
+        following: None,
     })
 }

@@ -10,9 +10,12 @@ pub(super) struct MintBody {
     tags: BTreeMap<String, String>,
     /// Hours the token is valid (24 by default, at most a year).
     hours: Option<f64>,
+    /// The machine joins as waiting, to be admitted by an administrator.
+    #[serde(default)]
+    waiting: bool,
 }
 
-/// `POST /api/tokens {name?, tags?, hours?}` (admins):
+/// `POST /api/tokens {name?, tags?, hours?, waiting?}` (admins):
 /// [`crate::site_api::site_admin::token_mint`].
 pub(super) async fn mint(State(app): State<App>, c: Caller, Json(b): Json<MintBody>) -> Response {
     // Changes the site: the role for it (the API key has every role).
@@ -23,6 +26,7 @@ pub(super) async fn mint(State(app): State<App>, c: Caller, Json(b): Json<MintBo
         name: b.name,
         tags: b.tags,
         hours: b.hours,
+        waiting: b.waiting,
     };
     match crate::site_api::site_admin::token_mint(&app.sm, ask, &c.name).await {
         Ok(v) => Json(v).into_response(),
@@ -107,6 +111,36 @@ pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
     }
     match crate::site_api::site_admin::tokens_list(&app.sm) {
         Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
+/// `POST /api/tokens/{id}/admit` (admins): [`crate::site_api::site_admin::token_decide`].
+pub(super) async fn admit(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    decide(app, h, id, true).await
+}
+
+/// `POST /api/tokens/{id}/refuse` (admins): [`crate::site_api::site_admin::token_decide`].
+pub(super) async fn refuse(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    decide(app, h, id, false).await
+}
+
+async fn decide(app: App, h: HeaderMap, id: String, admit: bool) -> Response {
+    // Changes the site: the role for it (the API key has every role).
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match crate::site_api::site_admin::token_decide(&app.sm, &id, admit, &c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => api_err(&e),
     }
 }

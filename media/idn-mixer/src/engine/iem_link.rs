@@ -7,7 +7,7 @@
 use super::*;
 use crate::iem::{FlowChannel, IemConfig};
 use idn_iem::wire::{self, Packet, Status};
-use idn_open_protocol::trust::token::{Claims, Scope};
+use idn_open_protocol::trust::token::{self, Claims, Scope, TokenError};
 use idn_web::{TokenCheck, Who};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -33,8 +33,61 @@ const SUBSCRIBES_PER_IP: u32 = 5;
 const SUBSCRIBES_ALL: u32 = 50;
 /// Refused tokens written to the audit a second at most (the rest only refused).
 const REFUSED_AUDITS_PER_S: u32 = 5;
-/// A token is checked again (its user removed, its life over) this often.
-const RECHECK: Duration = Duration::from_secs(30);
+/// A live session's token is checked again this often (its user's tokens withdrawn, the
+/// token revoked, its life over, the machine gone from its site), besides at each of the
+/// phone's keepalives: a phone whose token no longer holds stops getting the flow within
+/// this long (and the sweep's 100 ms), keepalives or not. Never per audio packet.
+const TOKEN_RECHECK: Duration = Duration::from_secs(2);
+
+/// What a phone holding a `control` token is told once the desk no longer takes them on
+/// the flow (its `iem_control` off).
+const CONTROL_REFUSED: &str = "a control token isn't taken on the IEM flow (the desk's iem_control): use an iem:<mix> or read token";
+
+/// Why a session ended without a BYE.
+enum Ended {
+    /// No keepalive within the timeout.
+    Quiet,
+    /// Its token no longer holds: withdrawn (its user's "not before", revoked by its id),
+    /// expired, or the machine no longer in its site.
+    Token(TokenError),
+    /// A `control` token, the desk no longer taking them on the flow.
+    Control,
+}
+
+impl Ended {
+    /// The `iem_phone_dropped` event's `reason` (§M.27).
+    fn reason(&self) -> &'static str {
+        match self {
+            Ended::Quiet => "timeout",
+            Ended::Token(_) | Ended::Control => "token",
+        }
+    }
+
+    /// What the phone is told at once, as its next request would be answered: none when
+    /// it went quiet (it isn't there to hear it).
+    fn refusal(&self) -> Option<(Status, String)> {
+        match self {
+            Ended::Quiet => None,
+            Ended::Token(e) => Some((Status::TokenRefused, e.to_string())),
+            Ended::Control => Some((Status::NotAllowed, CONTROL_REFUSED.to_owned())),
+        }
+    }
+}
+
+/// Why checked claims `c` no longer hold on `check` (`None`: they still do), as a refused
+/// token is told: expired, the machine in no site, or withdrawn.
+fn lapsed(check: &TokenCheck, c: &Claims) -> Option<TokenError> {
+    if check.recheck(c) {
+        return None;
+    }
+    Some(if c.exp + token::SKEW < idn_common::epoch::secs() {
+        TokenError::Expired
+    } else if !check.available() {
+        TokenError::NoSite
+    } else {
+        TokenError::Revoked
+    })
+}
 
 /// A phone's session.
 struct Session {
@@ -47,6 +100,7 @@ struct Session {
     playing: Option<String>,
     claims: Option<Claims>,
     last: Instant,
+    /// When its token was last checked again ([`TOKEN_RECHECK`]).
     checked: Instant,
 }
 
@@ -58,6 +112,10 @@ struct Sessions {
     all: Option<(Instant, u32)>,
     /// Refused tokens written to the audit this second.
     refused_audits: Option<(Instant, u32)>,
+    /// Sessions ended lately because their token no longer held, by client id: the
+    /// phone's address, what it was told and when. Its KEEPALIVEs are answered the same
+    /// way (not "subscribe again") for the session timeout; [`MAX_SESSIONS`] at most.
+    refused: HashMap<u64, (SocketAddr, Status, String, Instant)>,
 }
 
 impl Sessions {
@@ -918,14 +976,15 @@ fn serve(sh: &Arc<Shared>, sock: &UdpSocket) {
         }
         if swept.elapsed() >= Duration::from_millis(100) {
             swept = Instant::now();
-            sweep(sh);
+            sweep(sh, sock);
         }
     }
 }
 
-/// Sessions not renewed within the timeout, or whose token no longer holds (a `control`
-/// one: also once the desk's `iem_control` is off), end.
-fn sweep(sh: &Shared) {
+/// Sessions not renewed within the timeout, or whose token no longer holds (checked again
+/// every [`TOKEN_RECHECK`]; a `control` one: also once the desk's `iem_control` is off),
+/// end.
+fn sweep(sh: &Shared, sock: &UdpSocket) {
     let hub = &sh.iem;
     // (Read before the sessions are held: the desk's lock is never taken inside theirs.)
     let control_ok = sh.desk.lock_ok().settings().iem_control;
@@ -935,61 +994,90 @@ fn sweep(sh: &Shared) {
     s.per_ip
         .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(1));
     let timeout = hub.cfg.timeout;
-    let mut ended = Vec::new();
-    // Sessions that went quiet or whose token no longer holds: (why, its mix, where).
-    let mut dropped: Vec<(&'static str, Option<String>, SocketAddr, Who, u64)> = Vec::new();
-    s.map.retain(|client, x| {
-        let quiet = x.last.elapsed() >= timeout;
-        let mut keep = !quiet;
-        if keep && x.checked.elapsed() >= RECHECK {
-            x.checked = Instant::now();
-            if let (Some(c), Some(t)) = (&x.claims, &hub.tokens) {
-                keep = t.recheck(c);
+    s.refused.retain(|_, r| now.duration_since(r.3) < timeout);
+    // Sessions that went quiet or whose token no longer holds, and why.
+    let gone: Vec<(u64, Ended)> = s
+        .map
+        .iter_mut()
+        .filter_map(|(client, x)| {
+            if now.duration_since(x.last) >= timeout {
+                return Some((*client, Ended::Quiet));
             }
-        }
-        // A control token taken while the desk allowed it: ends once it no longer does.
-        if keep && !control_ok && x.claims.is_some() && matches!(x.who.scope, Scope::Control) {
-            keep = false;
-        }
-        if !keep {
-            ended.push((x.who.clone(), *client));
-            let mix = x.playing.clone();
-            let why = if quiet { "timeout" } else { "token" };
-            dropped.push((why, mix, x.addr, x.who.clone(), *client));
-        }
-        keep
-    });
-    if !ended.is_empty() {
-        hub.sessions_changed(&s);
+            if now.duration_since(x.checked) >= TOKEN_RECHECK {
+                x.checked = now;
+                if let (Some(c), Some(t)) = (&x.claims, &hub.tokens)
+                    && let Some(e) = lapsed(t, c)
+                {
+                    return Some((*client, Ended::Token(e)));
+                }
+            }
+            // A control token taken while the desk allowed it: ends once it no longer does.
+            (!control_ok && x.claims.is_some() && matches!(x.who.scope, Scope::Control))
+                .then_some((*client, Ended::Control))
+        })
+        .collect();
+    let ended: Vec<(u64, Session, Ended)> = gone
+        .into_iter()
+        .filter_map(|(client, why)| s.map.remove(&client).map(|x| (client, x, why)))
+        .collect();
+    if ended.is_empty() {
+        return;
     }
+    hub.sessions_changed(&s);
     drop(s);
-    for (who, client) in ended {
-        sh.audit_iem(&who, "iem_session_end", client, None);
+    dropped(sh, sock, ended);
+}
+
+/// Sessions ended without a BYE (each one's client id, its session and why), already out
+/// of the sessions and of where the frames go: each in the audit and a typed event
+/// (§M.27); a phone whose token was the cause told at once, and its KEEPALIVEs answered
+/// the same way for a while (its SUBSCRIBEs are refused by the token's check); the
+/// state's list of phones changed.
+fn dropped(sh: &Shared, sock: &UdpSocket, ended: Vec<(u64, Session, Ended)>) {
+    if ended.is_empty() {
+        return;
     }
-    // Each a typed event (§M.27): a phone that stopped renewing its session (out of the
-    // Wi-Fi's reach, its app stopped), or whose token was withdrawn.
-    for (why, mix, peer, who, client) in dropped {
-        let whose = if who.name.is_empty() {
+    for (client, x, why) in ended {
+        sh.audit_iem(&x.who, "iem_session_end", client, None);
+        // A typed event: a phone that stopped renewing its session (out of the Wi-Fi's
+        // reach, its app stopped), or whose token no longer holds (withdrawn, expired).
+        let peer = x.addr;
+        let whose = if x.who.name.is_empty() {
             peer.to_string()
         } else {
-            format!("{} ({peer})", who.name)
+            format!("{} ({peer})", x.who.name)
         };
-        let text = match (why, &mix) {
-            ("timeout", Some(m)) => format!("IEM phone {whose} of mix {m} dropped: no keepalive"),
-            ("timeout", None) => format!("IEM phone {whose} dropped: no keepalive"),
-            (_, Some(m)) => {
-                format!("IEM phone {whose} of mix {m} ended: its token no longer holds")
+        let phone = match &x.playing {
+            Some(m) => format!("IEM phone {whose} of mix {m}"),
+            None => format!("IEM phone {whose}"),
+        };
+        let text = match &why {
+            Ended::Quiet => format!("{phone} dropped: no keepalive"),
+            Ended::Token(e) => format!("{phone} dropped: {e}"),
+            Ended::Control => {
+                format!("{phone} dropped: control tokens are no longer taken on the IEM flow")
             }
-            (_, None) => format!("IEM phone {whose} ended: its token no longer holds"),
         };
         sh.events.emit(
             "iem_phone_dropped",
             "warning",
             &text,
-            json!({"mix": mix, "peer": peer.to_string(),
-                   "client": format!("{client:016x}"), "user": who.user, "reason": why}),
+            json!({"mix": x.playing, "peer": peer.to_string(),
+                   "client": format!("{client:016x}"), "user": x.who.user,
+                   "reason": why.reason(), "error": why.refusal().map(|(_, m)| m)}),
         );
+        // (Told after the event: by the time the phone hears, the desk has said it.)
+        if let Some((status, msg)) = why.refusal() {
+            sh.iem.reply(sock, peer, client, status, &msg);
+            let mut s = sh.iem.sessions.lock_ok();
+            if s.refused.len() < MAX_SESSIONS {
+                s.refused
+                    .insert(client, (peer, status, msg, Instant::now()));
+            }
+        }
     }
+    // (A listener gone changes the state's list of phones.)
+    sh.version.bump();
 }
 
 impl Shared {
@@ -1009,17 +1097,58 @@ fn handle(sh: &Arc<Shared>, sock: &UdpSocket, p: Packet, from: SocketAddr) {
     match p {
         Packet::Subscribe(req) => subscribe(sh, sock, req, from),
         Packet::Keepalive { client, .. } => {
-            let mut s = hub.sessions.lock_ok();
-            match s.map.get_mut(&client).filter(|x| x.addr == from) {
-                Some(x) => {
-                    x.last = Instant::now();
-                    drop(s);
-                    hub.reply(sock, from, client, Status::Ok, "");
+            // The session renewed, and its token taken to be checked again (here, with
+            // the sessions free).
+            let (held, told) = {
+                let mut s = hub.sessions.lock_ok();
+                let held = s.map.get_mut(&client).filter(|x| x.addr == from).map(|x| {
+                    let now = Instant::now();
+                    x.last = now;
+                    x.checked = now;
+                    x.claims.clone()
+                });
+                // A session ended lately for its token: answered as it was told.
+                let told = s
+                    .refused
+                    .get(&client)
+                    .filter(|r| held.is_none() && r.0 == from)
+                    .map(|r| (r.1, r.2.clone()));
+                (held, told)
+            };
+            let Some(claims) = held else {
+                match told {
+                    Some((status, msg)) => hub.reply(sock, from, client, status, &msg),
+                    None => hub.reply(sock, from, client, Status::Unknown, "subscribe again"),
                 }
-                None => {
-                    drop(s);
-                    hub.reply(sock, from, client, Status::Unknown, "subscribe again");
+                return;
+            };
+            // Its token checked again at each keepalive: one no longer holding (withdrawn,
+            // expired) ends the session now, the phone told why.
+            let refused = claims
+                .as_ref()
+                .zip(hub.tokens.as_ref())
+                .and_then(|(c, t)| lapsed(t, c));
+            let Some(e) = refused else {
+                hub.reply(sock, from, client, Status::Ok, "");
+                return;
+            };
+            let gone = {
+                let mut s = hub.sessions.lock_ok();
+                // (The same session still: not one subscribed again meanwhile.)
+                let same = s
+                    .map
+                    .get(&client)
+                    .is_some_and(|x| x.addr == from && x.claims == claims);
+                let gone = same.then(|| s.map.remove(&client)).flatten();
+                if gone.is_some() {
+                    hub.sessions_changed(&s);
                 }
+                gone
+            };
+            // (Not the same: the sweep ended it and told the phone, or the phone subscribed
+            // again meanwhile and was answered.)
+            if let Some(x) = gone {
+                dropped(sh, sock, vec![(client, x, Ended::Token(e))]);
             }
         }
         Packet::Bye { client, .. } => {
@@ -1034,6 +1163,8 @@ fn handle(sh: &Arc<Shared>, sock: &UdpSocket, p: Packet, from: SocketAddr) {
             };
             if let Some(x) = gone {
                 sh.audit_iem(&x.who, "iem_session_end", client, None);
+                // (A listener gone changes the state's list of phones.)
+                sh.version.bump();
             }
         }
         Packet::Audio(_) | Packet::Reply(_) => {}
@@ -1126,10 +1257,7 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
             client,
             Some("control token, not allowed here"),
         );
-        return refuse(
-            Status::NotAllowed,
-            "a control token isn't taken on the IEM flow (the desk's iem_control): use an iem:<mix> or read token",
-        );
+        return refuse(Status::NotAllowed, CONTROL_REFUSED);
     }
     let listen = matches!(who.scope, Scope::Read | Scope::Control | Scope::Iem(_));
     if !listen {
@@ -1185,6 +1313,7 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
             .or_else(|| mine.first().cloned()),
         _ => before,
     };
+    s.refused.remove(&client);
     let old = s.map.insert(
         client,
         Session {

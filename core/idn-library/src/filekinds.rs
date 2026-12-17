@@ -116,6 +116,18 @@ pub fn font_names(path: &Path) -> Option<FontNames> {
     })
 }
 
+/// A font's names for a file put in the library with its SHA-256 already known (an
+/// import, an upload, a file fetched for sync), read from `file` when the item's `kind`
+/// is `font`: the background reads them only with a hash it works out, which such an
+/// item never needs. Read before the index is held (a font file is read whole).
+pub(crate) fn names_if_font(kind: &str, file: &Path) -> Option<FontNames> {
+    if kind == "font" {
+        font_names(file)
+    } else {
+        None
+    }
+}
+
 /// A font's name `id`: the English one where the file has it, else the first that reads
 /// as text (names that don't decode are passed over).
 fn face_name(face: &ttf_parser::Face<'_>, id: u16) -> Option<String> {
@@ -1033,6 +1045,122 @@ mod tests {
         assert_eq!(it["font"]["family"], "Probe Sans");
         assert_eq!(it["font"]["weight"], 900);
         drop(s);
+    }
+
+    /// A font taken in with [`LibraryServer::import`] (its SHA-256 known at once, never
+    /// hashed in the background) gets its names as one found in the folder does: in its
+    /// entry, the item, the fonts request, and after the library is opened again.
+    #[test]
+    fn an_imported_font_gets_its_names() {
+        let base = idn_common::testing::TempDir::new("lib-fonts-import");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = base.join("Probe.ttf");
+        std::fs::write(&file, test_font(&[(1, "Probe Sans"), (2, "Bold")], 700)).unwrap();
+        let want = FontNames {
+            family: "Probe Sans".into(),
+            style: "Bold".into(),
+            weight: 700,
+        };
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let e = s.import(&file, "Fonts", true).unwrap();
+        assert_eq!(e.kind, "font");
+        assert_eq!(e.font.as_ref(), Some(&want));
+        let check = |s: &LibraryServer| {
+            assert_eq!(s.item(&e.id).unwrap().font.as_ref(), Some(&want));
+            let got = ask(s, "viewer", kinds::FONTS, json!({"family": "probe"})).unwrap();
+            let items = got["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["id"], e.id.as_str());
+            assert_eq!(items[0]["font"]["family"], "Probe Sans");
+            assert_eq!(items[0]["font"]["style"], "Bold");
+            assert_eq!(items[0]["font"]["weight"], 700);
+        };
+        check(&s);
+        // (A look at the folder changes nothing of them.)
+        s.rescan();
+        check(&s);
+        s.close().unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        check(&s);
+        drop(s);
+    }
+
+    /// A font the index holds without names (added before they were read at once) gets
+    /// them from its file a little after, with nothing asked.
+    #[test]
+    fn a_font_held_without_names_gets_them() {
+        let base = idn_common::testing::TempDir::new("lib-fonts-heal");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = base.join("Probe.ttf");
+        std::fs::write(&file, test_font(&[(1, "Probe Sans"), (2, "Bold")], 700)).unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let id = s.import(&file, "Fonts", true).unwrap().id;
+        s.index.lock_ok().items.get_mut(&id).unwrap().font = None;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.item(&id).unwrap().font.is_none() {
+            assert!(std::time::Instant::now() < until, "the names never came");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(s.item(&id).unwrap().font.unwrap().family, "Probe Sans");
+        drop(s);
+    }
+
+    /// A font fetched by sync gets its names from its file once it arrives, though the
+    /// campus it came from sent none (it never read them).
+    #[test]
+    fn a_font_fetched_by_sync_gets_its_names_from_its_file() {
+        let base = idn_common::testing::TempDir::new("lib-fonts-sync");
+        let (la, lb, place, files) = (
+            base.join("north"),
+            base.join("south"),
+            base.join("place"),
+            base.join("files"),
+        );
+        for d in [&la, &lb, &place, &files] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let file = files.join("Probe.ttf");
+        std::fs::write(&file, test_font(&[(1, "Probe Sans"), (2, "Bold")], 700)).unwrap();
+        let folder = place.to_str().unwrap();
+        let a = LibraryServer::open(&la, "North").unwrap();
+        let b = LibraryServer::open(&lb, "South").unwrap();
+        // (The disk's free room not looked at for the file fetched.)
+        b.sync.set_keep_free(0);
+        let f = a.import(&file, "", true).unwrap().id;
+        a.index.lock_ok().items.get_mut(&f).unwrap().font = None;
+        let top = a
+            .local(&json!({"op": "set_make", "name": "Titles"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [f]}))
+            .unwrap();
+        a.sync_options(None, None, Some(folder), None).unwrap();
+        b.sync_options(None, None, Some(folder), None).unwrap();
+        a.sync_set(&top, "publish").unwrap();
+        b.sync_set(&top, "take").unwrap();
+        let round = |s: &LibraryServer| {
+            s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
+            s.sync.files_step(&s.index, &|ix| s.saved(ix)).unwrap();
+            s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
+        };
+        round(&a);
+        round(&b);
+        let it = b.item(&f).unwrap();
+        assert!(!it.away, "the font never arrived");
+        assert_eq!(
+            it.font,
+            Some(FontNames {
+                family: "Probe Sans".into(),
+                style: "Bold".into(),
+                weight: 700,
+            })
+        );
+        drop(a);
+        drop(b);
     }
 
     /// A main item put back from the trash brings back only the attachments that went in

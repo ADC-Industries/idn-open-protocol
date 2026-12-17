@@ -46,7 +46,13 @@ impl Output {
         }
         let full_name = publisher.full_name(&cfg.name);
         check_name(&cfg.name, &full_name)?;
-        let sender = Arc::new(Sender::start(
+        let on = if publisher.0.local_only {
+            std::net::Ipv4Addr::LOCALHOST
+        } else {
+            std::net::Ipv4Addr::UNSPECIFIED
+        };
+        let sender = Arc::new(Sender::start_on(
+            on,
             cfg.port,
             SenderConfig {
                 name: full_name.clone(),

@@ -9,6 +9,26 @@ const OUTBOX_SITE: &str = "outbox.site";
 
 /// How long a join by token waits for the Site Manager's answer.
 const JOIN_WAIT: Duration = Duration::from_secs(30);
+/// How often a join that waits to be admitted asks again.
+const WAITING_ASK_EVERY: Duration = Duration::from_secs(10);
+
+/// What the Site Manager answered a join.
+pub(super) enum JoinAnswer {
+    /// Enrolled: the certificate and what came with it.
+    Joined(Joined),
+    /// The token is of the kind that waits: the request is kept there (the site's name,
+    /// when given) and nothing was issued.
+    Waiting(Option<String>),
+}
+
+/// A site asked to join, for the log: by its name (empty: none given).
+fn site_named(site: &str) -> String {
+    if site.is_empty() {
+        "the site".to_owned()
+    } else {
+        format!("site {site}")
+    }
+}
 
 impl LinkClient {
     /// The active site looked at again: when it changed (another site, other addresses or
@@ -181,10 +201,91 @@ impl LinkClient {
         // with no room for another site).
         self.0.sites.may_join(&token.ca_fingerprint)?;
         let me = self.clone();
-        let joined = runtime().block_on(async move { me.join(&token, JOIN_WAIT).await })?;
-        self.0.sites.join(&joined)?;
-        self.refresh_site();
+        let t = token.clone();
+        // One waiting join at a time: a new join takes the place of the one before (its
+        // asking ends at its next turn), and what that one said is forgotten.
+        let turn = |site: Option<String>| {
+            let turn = self
+                .0
+                .waiting_join
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let mut st = self.0.status.lock_ok();
+            st.waiting = site;
+            st.waiting_error = None;
+            turn
+        };
+        match runtime().block_on(async move { me.join(&t, JOIN_WAIT).await })? {
+            JoinAnswer::Joined(joined) => {
+                turn(None);
+                self.joined(&joined)?;
+            }
+            JoinAnswer::Waiting(site) => {
+                let site = site.unwrap_or_default();
+                let turn = turn(Some(site.clone()));
+                // (Said once here, and once as it ends: not at each ask.)
+                idn_open_protocol::log::log(&format!(
+                    "link: asked to join {}: waiting for an administrator to admit this machine",
+                    site_named(&site)
+                ));
+                let me = self.clone();
+                runtime().spawn(async move { me.ask_until_admitted(token, site, turn).await });
+            }
+        }
         Ok(self.status())
+    }
+
+    /// A join's certificate kept as a remembered site and made the active one.
+    fn joined(&self, joined: &Joined) -> io::Result<()> {
+        self.0.sites.join(joined)?;
+        self.refresh_site();
+        Ok(())
+    }
+
+    /// A waiting join to `site` (its name, empty when it gave none) asked again every
+    /// [`WAITING_ASK_EVERY`] until the site admits this machine (joined then, as
+    /// [`enrol`](Self::enrol) does), refuses it, or forgets the request; ended by a newer
+    /// join and when the link stops. A Site Manager that can't be reached is asked again.
+    async fn ask_until_admitted(&self, token: crate::token::Token, site: String, turn: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        loop {
+            tokio::time::sleep(WAITING_ASK_EVERY).await;
+            if self.stopped() || self.0.waiting_join.load(SeqCst) != turn {
+                return;
+            }
+            let named = site_named(&site);
+            // (The log's line: its words give its level, a refusal's a warning.)
+            let (ended, line) = match self.join(&token, JOIN_WAIT).await {
+                Ok(JoinAnswer::Waiting(_)) => continue,
+                Ok(JoinAnswer::Joined(joined)) => {
+                    let me = self.clone();
+                    match tokio::task::spawn_blocking(move || me.joined(&joined))
+                        .await
+                        .unwrap_or_else(|e| Err(err(e)))
+                    {
+                        Ok(()) => (None, format!("link: admitted to {named}: joined")),
+                        Err(e) => (
+                            Some(e.to_string()),
+                            format!("link: admitted to {named}, but keeping the site failed: {e}"),
+                        ),
+                    }
+                }
+                // Refused there (not admitted, the request gone): no more asking.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (
+                    Some(e.to_string()),
+                    format!("link: asked to join {named}: {e}"),
+                ),
+                // Not reached, or no answer in time: asked again.
+                Err(_) => continue,
+            };
+            if self.0.waiting_join.load(SeqCst) == turn {
+                let mut st = self.0.status.lock_ok();
+                st.waiting = None;
+                st.waiting_error = ended;
+            }
+            idn_open_protocol::log::log(&line);
+            return;
+        }
     }
 
     /// The join exchange itself, the Site Manager's answer waited for at most `wait`.
@@ -192,7 +293,7 @@ impl LinkClient {
         &self,
         token: &crate::token::Token,
         wait: Duration,
-    ) -> io::Result<Joined> {
+    ) -> io::Result<JoinAnswer> {
         let seen = Arc::new(Mutex::new(None));
         let tls = crate::tls::join_config(token.ca_fingerprint, seen.clone())?;
         let link = connect_any(&token.urls, tls).await?;
@@ -242,6 +343,12 @@ impl LinkClient {
         if !crate::token::same(&theirs, &token.mac("authority", &spki, &ca_spki)) {
             return Err(err("the Site Manager's proof didn't match the token"));
         }
+        // (After the proof: only the token's own site can make this machine wait.)
+        if a.get("waiting").and_then(|w| w.as_bool()) == Some(true) {
+            return Ok(JoinAnswer::Waiting(
+                Some(field("site")).filter(|s| !s.is_empty()),
+            ));
+        }
         let cert = unb64(&field("cert"))?;
         // The certificate must be for this key, from this CA.
         let info = idn_open_protocol::trust::pki::Anchor::new(ca_der.clone())?
@@ -253,7 +360,7 @@ impl LinkClient {
             .get("tags")
             .and_then(|t| serde_json::from_value(t.clone()).ok())
             .unwrap_or_default();
-        Ok(Joined {
+        Ok(JoinAnswer::Joined(Joined {
             urls: token.urls.clone(),
             ca: ca_der,
             cert,
@@ -261,7 +368,7 @@ impl LinkClient {
             name: info.name,
             site_name: Some(field("site")).filter(|s| !s.is_empty()),
             tags,
-        })
+        }))
     }
 
     /// Leaves the active site (the Node forgets it, §N.43.3; the Site Manager told first

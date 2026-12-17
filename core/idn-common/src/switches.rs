@@ -413,6 +413,11 @@ pub const ALL: &[Switch] = &[
         "the library-over-the-link speed test: the file's size in MB (default 512)",
     ),
     s(
+        "IDN_LIB_ORPHAN_CHILD",
+        Test,
+        "library test: marks the process whose child must end with it",
+    ),
+    s(
         "IDN_LINK_CC",
         Value,
         "the site link: its congestion control",

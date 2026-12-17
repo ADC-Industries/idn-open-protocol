@@ -165,7 +165,14 @@ fn send_never_blocks() {
     );
     // Frames are replaced in the mailbox, never queued: each one was either replaced or
     // taken by the worker (a repeat of the first, so cheap that it takes many).
-    std::thread::sleep(Duration::from_millis(100));
+    // (The worker given time to take the last one: on a loaded machine 100 ms wasn't it.)
+    let end = Instant::now() + Duration::from_secs(5);
+    while {
+        let s = out.stats();
+        s.replaced + s.repeated + 1 != s.submitted && Instant::now() < end
+    } {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let s = out.stats();
     assert_eq!(s.submitted, 10_000);
     assert_eq!(s.replaced + s.repeated + 1, s.submitted, "{s:?}");

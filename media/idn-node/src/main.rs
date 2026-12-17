@@ -213,7 +213,12 @@ fn main() {
             // (`--token` and the target's options in any order: `join --state DIR --token T`
             // took the token for a join code; a lab round.)
             let (t, rest) = setup::Target::from_args(&mut args);
-            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            match rest
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
                 ["--token", token] => setup::join_token(&t, token),
                 // "482 913" as two words, or one.
                 [first, ..] if !rest.iter().any(|w| w.starts_with("--")) => {
@@ -225,14 +230,24 @@ fn main() {
         }
         Some("secret") => {
             let (t, rest) = setup::Target::from_args(&mut args);
-            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            match rest
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
                 ["set", name, "--stdin"] => setup::secret_set(&t, name),
                 _ => args.fail("secret set NAME --stdin"),
             }
         }
         Some("module") => {
             let (t, rest) = setup::Target::from_args(&mut args);
-            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            match rest
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
                 ["set", name, file] => setup::module_set(&t, name, std::path::Path::new(file)),
                 ["on", name] => setup::module_switch(&t, name, true),
                 ["off", name] => setup::module_switch(&t, name, false),
@@ -473,6 +488,65 @@ fn simple(what: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The membership's line of `idn-node status`, from the status `s`: `via` how the active
+/// site is reached (`lan`, `link`, `both`; empty: none active), `link_up` whether its link
+/// is connected now.
+fn enrolment_line(s: &Element, via: &str, link_up: bool) -> String {
+    let a = |k: &str| s.attr(k).unwrap_or("").to_owned();
+    match a("state").as_str() {
+        // No LAN membership: joined by token, reached over the link only.
+        "none" if via == "link" => {
+            "joined by token (enrolment token), no LAN membership".to_owned()
+        }
+        "enrolled" if a("connected") == "true" => "enrolled, authority connected".to_owned(),
+        // Joined by token: no server on the LAN, so no connection there to wait for; the
+        // site's authority is reached over the link.
+        "enrolled" if via == "link" && link_up => {
+            "enrolled, authority reached over the site link (not on the LAN)".to_owned()
+        }
+        "enrolled" if via == "link" => {
+            "enrolled, authority reached over the site link, not connected right now".to_owned()
+        }
+        "enrolled" if via == "both" && link_up => {
+            "enrolled, authority not reachable on the LAN right now, reached over the site link"
+                .to_owned()
+        }
+        "enrolled" => "enrolled, authority not reachable right now".to_owned(),
+        "pending" => format!(
+            "waiting for approval: code {}",
+            idn_open_protocol::trust::show_code(&a("code"))
+        ),
+        "waiting" => "waiting for the server's pairing window (\"Add device\")".to_owned(),
+        "none" => "not in a site".to_owned(),
+        "no_authority" => "the Discovery Server is not a site authority".to_owned(),
+        "error" => format!("error: {}", a("error")),
+        other => other.to_owned(),
+    }
+}
+
+/// The line of a join by a token of the kind that waits (`<join_wait>` in the status
+/// `s`): while it waits to be admitted, or why it ended without joining. `None`: no such
+/// join.
+fn join_line(s: &Element) -> Option<String> {
+    let j = s.child("join_wait")?;
+    match j.attr("state")? {
+        "waiting" => {
+            let site = j
+                .attr("site")
+                .filter(|n| !n.is_empty())
+                .unwrap_or("the site");
+            Some(format!(
+                "asked to join {site}: waiting for an administrator to admit this machine"
+            ))
+        }
+        "ended" => Some(format!(
+            "the join asked for ended without joining: {}",
+            j.attr("error").unwrap_or("")
+        )),
+        _ => None,
+    }
+}
+
 fn status() -> std::io::Result<()> {
     let h = connect()?;
     let s = h.status()?;
@@ -485,9 +559,10 @@ fn status() -> std::io::Result<()> {
     );
     // The active remembered site and the link to it (§N.43.1): a site joined by token is
     // reached over the link, with no Discovery Server set.
-    let active = s
-        .child("sites")
-        .and_then(|x| x.children_named("site").find(|c| c.attr("active") == Some("true")));
+    let active = s.child("sites").and_then(|x| {
+        x.children_named("site")
+            .find(|c| c.attr("active") == Some("true"))
+    });
     let site_name = active
         .and_then(|x| x.attr("name"))
         .filter(|n| !n.is_empty())
@@ -515,22 +590,11 @@ fn status() -> std::io::Result<()> {
             (false, _) => a("server"),
         }
     );
-    let state = match a("state").as_str() {
-        // No LAN membership: joined by token, reached over the link only.
-        "none" if via == "link" => "joined by token (enrolment token), no LAN membership".to_owned(),
-        "enrolled" if a("connected") == "true" => "enrolled, authority connected".to_owned(),
-        "enrolled" => "enrolled, authority not reachable right now".to_owned(),
-        "pending" => format!(
-            "waiting for approval: code {}",
-            idn_open_protocol::trust::show_code(&a("code"))
-        ),
-        "waiting" => "waiting for the server's pairing window (\"Add device\")".to_owned(),
-        "none" => "not in a site".to_owned(),
-        "no_authority" => "the Discovery Server is not a site authority".to_owned(),
-        "error" => format!("error: {}", a("error")),
-        other => other.to_owned(),
-    };
-    println!("  enrolment:   {state}");
+    let link_up = link.and_then(|l| l.attr("state")) == Some("connected");
+    println!("  enrolment:   {}", enrolment_line(&s, via, link_up));
+    if let Some(j) = join_line(&s) {
+        println!("  join:        {j}");
+    }
     if let Some(l) = link_line {
         println!("  link:        {l}");
     } else if via == "link" || via == "both" {
@@ -1101,9 +1165,7 @@ fn set(args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
         } else {
             v.to_owned()
         };
-        if (k == "require" || k == "auto_site")
-            && !matches!(v.as_str(), "true" | "false")
-        {
+        if (k == "require" || k == "auto_site") && !matches!(v.as_str(), "true" | "false") {
             return Err(std::io::Error::other(format!("{k}=true or {k}=false")));
         }
         if k == "require" && v == "true" && !confirm_require()? {
@@ -1138,5 +1200,81 @@ mod tests {
             idn_common::ports::SITE_MANAGER_QUIC
         );
         assert!(super::USAGE.contains(&ports), "usage lacks {ports}");
+    }
+
+    /// A join that waits to be admitted is told, and why it ended when refused; none
+    /// asked: no line.
+    #[test]
+    fn a_waiting_join_is_told() {
+        use super::{Element, join_line};
+        let with = |j: Element| Element::new("status").with_child(j);
+        assert_eq!(join_line(&Element::new("status")), None);
+        assert_eq!(
+            join_line(&with(
+                Element::new("join_wait")
+                    .with_attr("state", "waiting")
+                    .with_attr("site", "Annex")
+            ))
+            .as_deref(),
+            Some("asked to join Annex: waiting for an administrator to admit this machine")
+        );
+        assert_eq!(
+            join_line(&with(
+                Element::new("join_wait")
+                    .with_attr("state", "waiting")
+                    .with_attr("site", "")
+            ))
+            .as_deref(),
+            Some("asked to join the site: waiting for an administrator to admit this machine")
+        );
+        assert_eq!(
+            join_line(&with(
+                Element::new("join_wait")
+                    .with_attr("state", "ended")
+                    .with_attr("error", "joining refused: not admitted")
+            ))
+            .as_deref(),
+            Some("the join asked for ended without joining: joining refused: not admitted")
+        );
+    }
+
+    /// A site joined by token is reached over the link: its membership has no LAN
+    /// connection to wait for, and isn't told unreachable while the link is up.
+    #[test]
+    fn a_site_reached_over_the_link_is_not_told_unreachable() {
+        use super::{Element, enrolment_line};
+        let enrolled = |connected: &str| {
+            Element::new("status")
+                .with_attr("state", "enrolled")
+                .with_attr("connected", connected)
+        };
+        assert_eq!(
+            enrolment_line(&enrolled("true"), "lan", false),
+            "enrolled, authority connected"
+        );
+        assert_eq!(
+            enrolment_line(&enrolled("false"), "lan", false),
+            "enrolled, authority not reachable right now"
+        );
+        assert_eq!(
+            enrolment_line(&enrolled("false"), "link", true),
+            "enrolled, authority reached over the site link (not on the LAN)"
+        );
+        assert_eq!(
+            enrolment_line(&enrolled("false"), "link", false),
+            "enrolled, authority reached over the site link, not connected right now"
+        );
+        assert_eq!(
+            enrolment_line(&enrolled("false"), "both", true),
+            "enrolled, authority not reachable on the LAN right now, reached over the site link"
+        );
+        assert_eq!(
+            enrolment_line(
+                &Element::new("status").with_attr("state", "none"),
+                "link",
+                true
+            ),
+            "joined by token (enrolment token), no LAN membership"
+        );
     }
 }

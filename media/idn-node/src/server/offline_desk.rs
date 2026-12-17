@@ -2,7 +2,13 @@
 //! idn-node.md §N.49): an `idn mixer --offline` process with its own state folder and
 //! its own API ports, asked for by a program here (`<offline_desk>`) or by a machine of
 //! the site over the file channel ([`KIND`]). One per machine. A recording this machine
-//! doesn't hold is fetched from the site's library first, into the Node's state folder.
+//! doesn't hold is mirrored from the site's library into the Node's state folder
+//! ([`mirror`]): the desk starts once every track has its first seconds here (one the
+//! library doesn't have is waited for a short while only, then said missing), and follows
+//! the mirror as it grows (a recording still being made too). A recording being made on
+//! this machine is followed in place.
+
+mod mirror;
 
 use super::NodeCore;
 use super::requests::Req;
@@ -13,8 +19,8 @@ use idn_open_protocol::xml::Element;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// The request's type on the site's file channel: its payload the JSON
@@ -29,6 +35,7 @@ const ASK: Duration = Duration::from_secs(15);
 /// How long the desk gets to open its API after it starts.
 const UP_WITHIN: Duration = Duration::from_secs(20);
 /// How long it gets to end by itself when asked to stop.
+#[cfg(unix)]
 const END_WITHIN: Duration = Duration::from_secs(3);
 
 /// This machine's offline desk: none, the recording on its way here, the desk running,
@@ -50,13 +57,18 @@ enum State {
     },
 }
 
-/// A recording being fetched from the site's library.
+/// A recording being mirrored from the site's library, before the desk can start on it.
 struct Fetch {
     recording: String,
-    /// Bytes here so far, of `size`.
-    done: Arc<AtomicU64>,
-    size: Arc<AtomicU64>,
+    /// The mirror's bytes here so far.
+    progress: Arc<mirror::Progress>,
     /// Set to give it up (stopped, or another asked for).
+    stop: Arc<AtomicBool>,
+}
+
+/// The mirror a desk was started on: how it is doing, and what ends it (with the desk).
+struct Hold {
+    progress: Arc<mirror::Progress>,
     stop: Arc<AtomicBool>,
 }
 
@@ -69,14 +81,20 @@ struct Run {
     lan_port: u16,
     key: String,
     beside_live: bool,
+    /// The mirror it plays, when the recording came from the site's library.
+    mirror: Option<Hold>,
     /// Keeps the thread that started it ([`spawn_held`]) until the desk has ended.
     _hold: std::sync::mpsc::Sender<()>,
 }
 
 impl Drop for Run {
-    /// The desk ends with what holds it (stopped, or the Node ending).
+    /// The desk ends with what holds it (stopped, or the Node ending), then its mirror (so
+    /// the versions stored in the library are sent back last as the desk left them).
     fn drop(&mut self) {
         end(&mut self.child);
+        if let Some(m) = &self.mirror {
+            m.stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -108,9 +126,17 @@ impl Wanted {
     }
 }
 
-/// The desk's command line: on `dir`, its exports into `exports`, on its own ports, its
-/// key read from [`KEY_VAR`].
-fn arguments(dir: &Path, exports: &Path, w: &Wanted, port: u16, lan_port: u16) -> Vec<String> {
+/// The desk's command line: on `dir`, its exports into `exports` on this machine (or, when
+/// asked, into the media library at `library`), on its own ports, its key read from
+/// [`KEY_VAR`].
+fn arguments(
+    dir: &Path,
+    exports: &Path,
+    library: Option<&Path>,
+    w: &Wanted,
+    port: u16,
+    lan_port: u16,
+) -> Vec<String> {
     let mut a = vec![
         "mixer".to_owned(),
         "--offline".into(),
@@ -126,6 +152,9 @@ fn arguments(dir: &Path, exports: &Path, w: &Wanted, port: u16, lan_port: u16) -
         "--lan-password-env".into(),
         KEY_VAR.into(),
     ];
+    if let Some(l) = library {
+        a.extend(["--library".into(), l.to_string_lossy().into_owned()]);
+    }
     if let Some(c) = &w.card_out {
         a.extend(["--card-out".into(), c.clone()]);
     }
@@ -186,9 +215,32 @@ fn spawn_held(mut cmd: Command) -> std::io::Result<(Child, std::sync::mpsc::Send
         .map(|c| (c, hold))
 }
 
+/// A mirror's progress as the desk's answer tells it: `{"done", "size", "following"}`
+/// and, when a track `session.json` names isn't at the source, `"missing"` (the files'
+/// names: the desk plays without them).
+fn mirror_json(p: &mirror::Progress) -> Value {
+    let mut v = json!({
+        "done": p.done.load(Ordering::Relaxed),
+        "size": p.size.load(Ordering::Relaxed),
+        "following": p.following.load(Ordering::Relaxed),
+    });
+    let missing = p.missing.lock_ok().clone();
+    if !missing.is_empty() {
+        v["missing"] = json!(missing);
+    }
+    v
+}
+
 /// The recordings this Node fetched for its offline desk, in its state folder.
 fn fetched_root(state: &Path) -> PathBuf {
     state.join("offline-desk").join("recordings")
+}
+
+/// Where the offline desk's exports stored on this machine go, in the Node's state
+/// folder `state`: never the media folder (an export there would be an item of the
+/// library; one is stored in the library only when asked).
+fn exports_root(state: &Path) -> PathBuf {
+    state.join("offline-desk").join("exports")
 }
 
 impl NodeCore {
@@ -202,8 +254,12 @@ impl NodeCore {
     /// The answer: `{"state": "none" | "fetching" | "running" | "failed", "recording",
     /// …}`; running: `"port"` (its API on this machine), `"lan_port"` (HTTPS, from the
     /// network), `"address"`, `"key"` (this run's password for `POST /api/v1/login`
-    /// there; the site's desk tokens are taken too) and `"beside_live"`; fetching:
-    /// `"done"` and `"size"` bytes; failed: `"error"`.
+    /// there; the site's desk tokens are taken too), `"beside_live"` and, while it plays a
+    /// mirror not yet whole (or one a track never came to), `"mirror": {"done", "size",
+    /// "following", "missing"?}`; fetching: `"done"` and `"size"` bytes, `"following"` and
+    /// `"missing"`?; failed: `"error"`. `missing`: the tracks the recording's manifest
+    /// names that its source doesn't have (their files' names): the desk starts without
+    /// them, at most [`mirror::MISSING_WAIT`] after the others are ready.
     pub fn offline_desk(&self, v: &Value, local: bool) -> Result<Value, String> {
         match v["start"].as_bool() {
             None => Ok(self.offline_desk_now()),
@@ -228,22 +284,32 @@ impl NodeCore {
         }
         match &*now {
             State::None => json!({ "state": "none" }),
-            State::Fetching(f) => json!({
-                "state": "fetching",
-                "recording": f.recording,
-                "done": f.done.load(Ordering::Relaxed),
-                "size": f.size.load(Ordering::Relaxed),
-            }),
-            State::Running(r) => json!({
-                "state": "running",
-                "recording": r.recording,
-                "folder": r.dir.to_string_lossy(),
-                "port": r.port,
-                "lan_port": r.lan_port,
-                "address": self.offline_desk_address(),
-                "key": r.key,
-                "beside_live": r.beside_live,
-            }),
+            State::Fetching(f) => {
+                let mut v = mirror_json(&f.progress);
+                v["state"] = json!("fetching");
+                v["recording"] = json!(f.recording);
+                v
+            }
+            State::Running(r) => {
+                let mut v = json!({
+                    "state": "running",
+                    "recording": r.recording,
+                    "folder": r.dir.to_string_lossy(),
+                    "port": r.port,
+                    "lan_port": r.lan_port,
+                    "address": self.offline_desk_address(),
+                    "key": r.key,
+                    "beside_live": r.beside_live,
+                });
+                // (As long as the mirror goes on, or a track named never came.)
+                if let Some(m) = r.mirror.as_ref().map(|m| &m.progress) {
+                    let missing = !m.missing.lock_ok().is_empty();
+                    if missing || !m.whole.load(Ordering::Relaxed) {
+                        v["mirror"] = mirror_json(m);
+                    }
+                }
+                v
+            }
             State::Failed { recording, error } => json!({
                 "state": "failed",
                 "recording": recording,
@@ -305,16 +371,24 @@ impl NodeCore {
             }
             _ => {}
         }
+        // A copy fetched before is mirrored again while the machine is in a site (the
+        // recording may have grown, and its versions stored in the library go back).
+        let fetched = here
+            .as_ref()
+            .is_some_and(|(_, d)| d.starts_with(fetched_root(self.state_dir())));
         match here {
-            Some((name, dir)) => self.offline_desk_run(&name, &dir, &wanted)?,
-            None => self.offline_desk_fetch(asked, wanted)?,
+            Some((name, dir)) if !(fetched && self.enrollment().is_some()) => {
+                self.offline_desk_run(&name, &dir, &wanted, None)?
+            }
+            before => self.offline_desk_fetch(asked, wanted, before)?,
         }
         Ok(self.offline_desk_now())
     }
 
     /// The recording's name and folder on this machine: a folder a local program named,
     /// the library's item by its id, or by name in the library's recordings, the desk's
-    /// own recordings folder, and those fetched before.
+    /// own recordings folder, and those fetched before (whole: a mirror cut short still
+    /// carries the growing mark).
     fn offline_desk_folder(&self, asked: &str, path: Option<&str>) -> Option<(String, PathBuf)> {
         let named = |d: PathBuf| {
             let n = d.file_name()?.to_string_lossy().into_owned();
@@ -330,17 +404,28 @@ impl NodeCore {
         [
             self.media.dir().join(recording::FOLDER),
             idn_common::paths::program_dir("mixer").join("recordings"),
-            fetched_root(self.state_dir()),
         ]
         .into_iter()
         .find_map(|root| named(root.join(&name)))
+        .or_else(|| {
+            let d = fetched_root(self.state_dir()).join(&name);
+            if d.join(recording::LOCK).exists() {
+                return None;
+            }
+            named(d)
+        })
     }
 
-    /// Starts the desk on the recording in `dir`.
-    fn offline_desk_run(&self, name: &str, dir: &Path, w: &Wanted) -> Result<(), String> {
-        if recording::growing(dir) {
-            return Err(recording::GROWING.into());
-        }
+    /// Starts the desk on the recording in `dir` (one still being made too: the desk
+    /// follows it, idn-mixer.md §M.36); `mirror`: the mirror it is, kept going while the
+    /// desk runs.
+    fn offline_desk_run(
+        &self,
+        name: &str,
+        dir: &Path,
+        w: &Wanted,
+        mirror: Option<Hold>,
+    ) -> Result<(), String> {
         let exe = idn_common::supervisor::Supervisor::idn_next_to_me();
         if !exe.is_file() {
             return Err(format!(
@@ -357,15 +442,18 @@ impl NodeCore {
                 "port {port} is taken on this machine (an offline desk started another way?)"
             ));
         }
-        let exports = self.media.dir().join("Exports");
-        let _ = crate::media::make_dir(&self.media.dir());
+        let exports = exports_root(self.state_dir());
         std::fs::create_dir_all(&exports)
             .map_err(|e| format!("the exports folder {}: {e}", exports.display()))?;
         let beside_live =
             listening(idn_common::ports::DESK) || listening(idn_common::ports::NET_DESK);
         let key = idn_web::HandOff::random().key_hex();
         let mut cmd = Command::new(&exe);
-        cmd.args(arguments(dir, &exports, w, port, lan_port))
+        // (The media folder is the library exports are stored in when asked, when it is
+        // the site's, as for the live desk's recordings.)
+        let library = self.media.library().then(|| self.media.dir());
+        let args = arguments(dir, &exports, library.as_deref(), w, port, lan_port);
+        cmd.args(args)
             .env(KEY_VAR, &key)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -391,6 +479,10 @@ impl NodeCore {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let (mut child, hold) = spawn_held(cmd).map_err(|e| format!("{}: {e}", exe.display()))?;
+        // (Windows: in the Node's job, so it ends with the Node however the Node ends. A
+        // killed Node left its offline desk running, holding its ports.)
+        #[cfg(windows)]
+        idn_common::supervisor::in_job(&child);
         // Up once its API answers; ended before that: said (its log has why).
         let until = Instant::now() + UP_WITHIN;
         loop {
@@ -428,6 +520,7 @@ impl NodeCore {
             lan_port,
             key,
             beside_live,
+            mirror,
             _hold: hold,
         };
         // (One asked for at the same moment won: this one ends.)
@@ -441,52 +534,38 @@ impl NodeCore {
         Ok(())
     }
 
-    /// Fetches recording `asked` (its library item's id, or its name) from the site's
-    /// library, then starts the desk on it. Its progress and its end are in
-    /// [`offline_desk_now`](Self::offline_desk_now)'s answer.
-    fn offline_desk_fetch(&self, asked: &str, w: Wanted) -> Result<(), String> {
+    /// Mirrors recording `asked` (its library item's id, or its name) from the site's
+    /// library and starts the desk on the mirror ([`keep_mirror`]). Its progress and its
+    /// end are in [`offline_desk_now`](Self::offline_desk_now)'s answer. `before`: a
+    /// whole copy fetched before, played as it is when the library can't be reached.
+    fn offline_desk_fetch(
+        &self,
+        asked: &str,
+        w: Wanted,
+        before: Option<(String, PathBuf)>,
+    ) -> Result<(), String> {
         let missing = || format!("no recording {asked:?} on this machine");
         let e = self
             .enrollment()
             .ok_or_else(|| format!("{}, and it isn't in a site", missing()))?;
-        let me = self
-            .me
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or("ending")?;
-        let (done, size, stop) = (
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        // (The thread holds the Node only while it uses it: a Node that ends drops its
+        // desk, which stops the mirror.)
+        let me = self.me.get().cloned().ok_or("ending")?;
+        let progress = Arc::new(mirror::Progress::default());
+        let stop = Arc::new(AtomicBool::new(false));
         *self.offline.now.lock_ok() = State::Fetching(Fetch {
             recording: asked.to_owned(),
-            done: done.clone(),
-            size: size.clone(),
+            progress: progress.clone(),
             stop: stop.clone(),
         });
         let asked = asked.to_owned();
         std::thread::Builder::new()
-            .name("offline-desk-fetch".into())
+            .name("offline-desk-mirror".into())
             .spawn(move || {
-                let r = fetch(
-                    &e,
-                    &asked,
-                    &fetched_root(me.state_dir()),
-                    &done,
-                    &size,
-                    &stop,
-                )
-                .and_then(|(name, dir)| {
-                    // (Given up meanwhile: nothing started.)
-                    if stop.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    *me.offline.now.lock_ok() = State::None;
-                    me.offline_desk_run(&name, &dir, &w)
-                });
+                let r = keep_mirror(&me, &e, &asked, &w, before, &progress, &stop);
                 if let Err(error) = r
                     && !stop.load(Ordering::Relaxed)
+                    && let Some(me) = me.upgrade()
                 {
                     me.log(&format!("offline desk on {asked:?}: {error}"));
                     *me.offline.now.lock_ok() = State::Failed {
@@ -519,9 +598,15 @@ impl NodeCore {
     }
 
     /// Machine `to`'s offline desk (a machine of the site, by name or fingerprint), asked
-    /// over the site as [`offline_desk`](Self::offline_desk) is here. Its answer's
-    /// `address` is the one to reach its `lan_port` at.
+    /// over the site as [`offline_desk`](Self::offline_desk) is here (this machine named:
+    /// its own, asked here). Its answer's `address` is the one to reach its `lan_port` at.
     pub fn offline_desk_on(&self, to: &str, v: &Value) -> Result<Value, String> {
+        // This machine by its own name or fingerprint: its own desk (the site's list of
+        // machines is of the others).
+        let me = self.enrollment().map(|e| e.name().to_owned());
+        if to == self.fingerprint() || me.as_deref() == Some(to) {
+            return self.offline_desk(v, true);
+        }
         let ch = self
             .member
             .read_ok()
@@ -565,18 +650,131 @@ impl NodeCore {
     }
 }
 
-/// Fetches recording `asked` (an item's id, or a recording's name) from the site's
-/// library into `root`: its name and folder there. Files already here whole are kept (a
-/// recording fetched before starts at once); other recordings fetched before are removed
-/// first (one at a time is kept).
-fn fetch(
+/// The mirror's whole life (§N.49), on its own thread: the recording found in the site's
+/// library, taken until every track has its first seconds here, the desk started on it,
+/// then kept up with the recording (one still being made: until it is finished) while the
+/// desk's versions stored in the library go back, until the desk stops (`stop`) or the Node
+/// ends. `before`: a whole copy fetched before, played as it is when the library can't be
+/// reached.
+fn keep_mirror(
+    node: &Weak<NodeCore>,
     e: &Arc<idn_open_protocol::trust::Enrollment>,
     asked: &str,
-    root: &Path,
-    done: &AtomicU64,
-    size: &AtomicU64,
-    stop: &AtomicBool,
-) -> Result<(String, PathBuf), String> {
+    w: &Wanted,
+    before: Option<(String, PathBuf)>,
+    progress: &Arc<mirror::Progress>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let ended = || stop.load(Ordering::Relaxed) || node.strong_count() == 0;
+    let log = |line: &str| {
+        if let Some(n) = node.upgrade() {
+            n.log(line);
+        }
+    };
+    // The desk started (the Node's state the desk's, unless stopped meanwhile).
+    let run = |name: &str, dir: &Path, hold: Option<Hold>| -> Result<(), String> {
+        let n = node.upgrade().ok_or("ending")?;
+        if ended() {
+            return Ok(());
+        }
+        *n.offline.now.lock_ok() = State::None;
+        n.offline_desk_run(name, dir, w, hold)
+    };
+    let (library, id, name) = match (find_in_library(e, asked), before) {
+        (Ok(found), _) => found,
+        (Err(x), Some((name, dir))) => {
+            // (The library away: the copy here played as it is.)
+            log(&format!(
+                "offline desk on {asked:?}: {x}; the copy fetched before is played"
+            ));
+            return run(&name, &dir, None);
+        }
+        (Err(x), None) => return Err(x),
+    };
+    let root = fetched_root(node.upgrade().ok_or("ending")?.state_dir());
+    let dir = root.join(&name);
+    // (One kept: other recordings fetched before removed.)
+    for old in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+        if old.path() != dir {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+    }
+    let mut m = mirror::Mirror::new(
+        mirror::LibrarySource::new(library, &id),
+        &dir,
+        progress.clone(),
+    );
+    m.begin()?;
+    // (Fresh while the mirror goes on, whatever its reads take: the desk follows it.)
+    let _marked = mirror::KeepMarked::start(&dir, progress.clone());
+    let (listed, taken) = m.versions_listed();
+    let mut puts = mirror::Puts::resume(&dir, &listed, &taken);
+    let pause = || {
+        let until = Instant::now() + mirror::POLL;
+        while Instant::now() < until && !ended() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    while !m.ready() {
+        if ended() {
+            return Err("stopped".into());
+        }
+        if !m.step()? {
+            pause();
+        }
+    }
+    run(
+        &name,
+        &dir,
+        Some(Hold {
+            progress: progress.clone(),
+            stop: stop.clone(),
+        }),
+    )?;
+    let send = |puts: &mut mirror::Puts, m: &mirror::Mirror<mirror::LibrarySource>| {
+        let mut put = |f: &str, b: Option<&[u8]>| m.source().put(f, b);
+        if let Err(x) = puts.send(&dir, &mut put) {
+            log(&format!(
+                "offline desk on {name:?}: a mix version not sent back: {x}"
+            ));
+        }
+    };
+    let mut failing = false;
+    while !ended() {
+        let more = match m.step() {
+            Ok(more) => {
+                failing = false;
+                more
+            }
+            // (Said once, tried again each time: the desk plays what is here meanwhile.)
+            Err(x) => {
+                if !failing {
+                    log(&format!("offline desk on {name:?}: the mirror: {x}"));
+                }
+                failing = true;
+                false
+            }
+        };
+        // (A version taken away at the library is no longer the recording's here.)
+        puts.dropped(&dir, &m.take_dropped());
+        if puts.due() {
+            send(&mut puts, &m);
+        }
+        if !more {
+            pause();
+        }
+    }
+    // The desk stopped: its versions stored in the library, as it left them.
+    send(&mut puts, &m);
+    Ok(())
+}
+
+/// Recording `asked` (an item's id, or a recording's name) in the site's library: the
+/// library, the recording's item id and its name as a folder's.
+fn find_in_library(
+    e: &Arc<idn_open_protocol::trust::Enrollment>,
+    asked: &str,
+) -> Result<(lib::Library, String, String), String> {
     let missing = || format!("no recording {asked:?} on this machine or in the site's library");
     let library = lib::Library::find(e.clone(), Duration::from_secs(5)).map_err(|x| {
         format!("no recording {asked:?} on this machine, and no library found in the site ({x})")
@@ -595,44 +793,7 @@ fn fetch(
         return Err(format!("{asked:?} isn't a recording"));
     }
     let name = lib::safe_file_name(item.name()).ok_or_else(missing)?;
-    let files = library
-        .recording_files(&item.id)
-        .map_err(|x| format!("the recording's files: {x}"))?;
-    if files.is_empty() {
-        return Err(format!("recording {asked:?} has no files in the library"));
-    }
-    size.store(files.iter().map(|(_, n)| n).sum(), Ordering::Relaxed);
-    let dir = root.join(&name);
-    for old in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        if old.path() != dir {
-            let _ = std::fs::remove_dir_all(old.path());
-        }
-    }
-    std::fs::create_dir_all(&dir).map_err(|x| format!("{}: {x}", dir.display()))?;
-    let mut before = 0;
-    for (file, bytes) in &files {
-        if stop.load(Ordering::Relaxed) {
-            return Err("stopped".into());
-        }
-        // (A plain path inside the folder, whatever the library names.)
-        if !lib::safe_name(file) {
-            return Err(format!("the library names a file {file:?}: not taken"));
-        }
-        let to = dir.join(file);
-        if let Some(p) = to.parent() {
-            std::fs::create_dir_all(p).map_err(|x| format!("{}: {x}", p.display()))?;
-        }
-        if !std::fs::metadata(&to).is_ok_and(|m| m.is_file() && m.len() == *bytes) {
-            library
-                .recording_fetch(&item.id, file, &to, &mut |got, _| {
-                    done.store(before + got, Ordering::Relaxed)
-                })
-                .map_err(|x| format!("fetching {file}: {x}"))?;
-        }
-        before += bytes;
-        done.store(before, Ordering::Relaxed);
-    }
-    Ok((name, dir))
+    Ok((library, item.id, name))
 }
 
 #[cfg(test)]
@@ -642,17 +803,38 @@ mod tests {
     #[test]
     fn the_desk_is_started_on_its_own_ports_with_its_key_out_of_sight() {
         let w = Wanted::of(&json!({"card_out": "default", "block": 64, "name": "Mix room"}));
-        let a = arguments(Path::new("/r/Sunday"), Path::new("/m/Exports"), &w, 1, 2);
+        let a = arguments(
+            Path::new("/r/Sunday"),
+            &exports_root(Path::new("/s")),
+            Some(Path::new("/m")),
+            &w,
+            1,
+            2,
+        );
         let has = |k: &str, v: &str| a.windows(2).any(|p| p[0] == k && p[1] == v);
-        assert!(a[0] == "mixer" && has("--offline", "/r/Sunday") && has("--exports", "/m/Exports"));
+        let exports = exports_root(Path::new("/s")).to_string_lossy().into_owned();
+        assert!(
+            a[0] == "mixer" && has("--offline", "/r/Sunday") && has("--exports", exports.as_str())
+        );
+        assert!(has("--library", "/m"));
         assert!(has("--port", "1") && has("--lan-port", "2"));
         assert!(has("--card-out", "default") && has("--block", "64"));
         assert!(has("--name", "Mix room"));
         // The key by its variable's name only.
         assert!(has("--lan-password-env", KEY_VAR));
         // Nothing asked for: no card, the usual name.
-        let a = arguments(Path::new("r"), Path::new("e"), &Wanted::default(), 1, 2);
-        assert!(!a.iter().any(|x| x == "--card-out" || x == "--block"));
+        let a = arguments(
+            Path::new("r"),
+            Path::new("e"),
+            None,
+            &Wanted::default(),
+            1,
+            2,
+        );
+        assert!(
+            !a.iter()
+                .any(|x| x == "--card-out" || x == "--block" || x == "--library")
+        );
         assert!(
             a.windows(2)
                 .any(|p| p[0] == "--name" && p[1] == "Offline desk")
@@ -731,6 +913,15 @@ mod tests {
             core.offline_desk_folder(&at.to_string_lossy(), None)
                 .is_none()
         );
+        // One fetched before: found once whole, not while its mirror was cut short (it
+        // still carries the growing mark, however old).
+        let fetched = fetched_root(core.state_dir()).join("Monday");
+        std::fs::create_dir_all(&fetched).unwrap();
+        std::fs::write(fetched.join(recording::SESSION), b"{}").unwrap();
+        recording::mark_growing(&fetched).unwrap();
+        assert!(core.offline_desk_folder("Monday", None).is_none());
+        recording::clear_growing(&fetched).unwrap();
+        assert_eq!(core.offline_desk_folder("Monday", None).unwrap().1, fetched);
     }
 
     /// The whole way with the real program: started on a recording, its API answers
@@ -793,8 +984,10 @@ mod tests {
         let _ = c.read_to_string(&mut answer);
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer:.200}");
         assert!(answer.contains("\"offline\":true"), "{answer:.400}");
-        // Its state is its own, and its exports go to the media folder.
-        assert!(core.media.dir().join("Exports").is_dir());
+        // Its state is its own, and its exports go to the Node's state folder, not the
+        // media folder.
+        assert!(exports_root(core.state_dir()).is_dir());
+        assert!(!core.media.dir().join("Exports").exists());
         // The same again: the same run; another: refused.
         assert_eq!(core.offline_desk(&ask, false).unwrap()["key"], run["key"]);
         let e = core

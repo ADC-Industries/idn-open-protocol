@@ -14,7 +14,8 @@
 //! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
 //!   followed: not received, or stopped, or the desk's clock itself not running; `over`
 //!   once followed, or another clock or transmitter chosen).
-//! - IEM phones: `iem_phone_dropped` (said by the sessions' sweep, `iem_link`).
+//! - IEM phones: `iem_phone_dropped` (said by the sessions' thread, `iem_link`: its sweep,
+//!   or a keepalive whose token no longer holds).
 
 use super::*;
 use idn_web::problems::{loss_cause, problem};

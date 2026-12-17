@@ -70,6 +70,11 @@ impl Console {
         self.bump();
     }
 
+    /// The media library's root folder on this machine, when it has a library.
+    pub fn library_root(&self) -> Option<PathBuf> {
+        self.shared.places.library.lock_ok().clone()
+    }
+
     /// The media library's recordings folder, when this machine has a library.
     pub fn library_recordings(&self) -> Option<PathBuf> {
         self.shared
@@ -115,12 +120,19 @@ impl Console {
     }
 
     /// The recordings in both places, newest first (§M.13), each with its `place`
-    /// (`"library"` or `"folder"`) and whether it has its waveform data (`peaks`).
+    /// (`"library"` or `"folder"`), whether it has its waveform data (`peaks`), and its
+    /// mix versions (`mixes`: `{"name", "store"}`, those with it and this desk's local
+    /// ones, §M.36).
     pub fn recordings(&self) -> Vec<Value> {
         let mut all = Vec::new();
         for (place, dir) in self.recording_places() {
             for (t, mut v) in record::recordings_by_time(&dir) {
                 v["place"] = json!(place);
+                if let Some(name) = v["name"].as_str().map(str::to_owned) {
+                    let local = self.local_versions(&name);
+                    let mixes = record::moves::listing(&dir.join(&name), Some(local.as_path()));
+                    v["mixes"] = json!(mixes);
+                }
                 all.push((t, v));
             }
         }
@@ -137,6 +149,32 @@ impl Console {
             .map(|(_, d)| d.join(name))
             .find(|d| d.is_dir())
             .ok_or_else(|| format!("no recording {name:?}"))
+    }
+
+    /// A recording of the desk's own recordings folder that a desk left unfinished
+    /// (killed: its growing mark stale): its tracks' headers put right to what the files
+    /// hold and the mark removed ([`idn_library::recording::finish_abandoned`]), so a copy
+    /// made of it later is read whole. Not on an offline desk (its folder may be a copy
+    /// the Node keeps, whose mark is the Node's), and not in the library (its own look
+    /// does it).
+    pub(in crate::engine) fn finish_left(&self, dir: &Path) {
+        if self.shared.cfg.offline
+            || !dir.starts_with(self.folder_recordings())
+            || !dir.join(idn_library::recording::LOCK).is_file()
+            || record::made_here(dir)
+        {
+            return;
+        }
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        match idn_library::recording::finish_abandoned(dir) {
+            Ok(true) => idn_open_protocol::log::log(&format!(
+                "mixer: recording {name:?} left unfinished by its desk: its tracks' headers put right"
+            )),
+            Ok(false) => {}
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "mixer: recording {name:?} left unfinished by its desk: its tracks' headers not put right: {e}"
+            )),
+        }
     }
 
     /// Refused while the recording in `dir` is being moved.
@@ -209,7 +247,9 @@ impl Console {
     /// Track `track`'s peaks (its number as the recording's `session.json` gives it: its
     /// channel) in recording `recording`, from sample `from` to `to`, a pair every `level`
     /// samples (default 4096): `{"rate", "level", "from", "frames", "growing", "min",
-    /// "max"}`. Read while it records too.
+    /// "max"}`. Read while it records too; `frames` what its pairs cover until its desk
+    /// finishes it (all that was written, when that desk stopped before it finished),
+    /// `growing` while the recording is being made ([`record::being_made`]).
     pub fn peaks(
         &self,
         recording: &str,
@@ -235,7 +275,7 @@ impl Console {
             "level": r.level,
             "from": r.from,
             "frames": r.frames,
-            "growing": r.growing,
+            "growing": r.growing && record::being_made(&dir),
             "min": r.min,
             "max": r.max,
         }))
@@ -306,7 +346,8 @@ impl Console {
     /// Moves finished recording `recording` to `to` (`"library"` or `"folder"`), in the
     /// background: `recording_moved` or `recording_move_failed` when it ends. Refused
     /// while it records, plays in the soundcheck or has its peaks made, and when `to`
-    /// has a recording of that name.
+    /// has a recording of that name. (This desk's local mix versions of it stay theirs:
+    /// they are kept by the recording's folder name, which the move keeps.)
     pub fn recording_move(&self, recording: &str, to: &str) -> Result<(), String> {
         name_ok(recording)?;
         let library = || {
@@ -394,6 +435,111 @@ impl Console {
         Ok(())
     }
 
+    /// Finished recording `recording` of the desk's own folder, with nothing using it:
+    /// its folder. Refused for one in the library (an item of the library: renamed and
+    /// deleted there), while it is being made, loaded in the soundcheck, moved, or has
+    /// its peaks made.
+    fn own_idle(&self, recording: &str) -> Result<PathBuf, String> {
+        name_ok(recording)?;
+        let dir = self.folder_recordings().join(recording);
+        if !dir.is_dir() {
+            let library = self
+                .library_recordings()
+                .is_some_and(|l| l.join(recording).is_dir());
+            return Err(if library {
+                format!(
+                    "{recording:?} is in the library: an item of the library, renamed and \
+                     deleted there"
+                )
+            } else {
+                format!("no recording {recording:?}")
+            });
+        }
+        if self.being_recorded(&dir) {
+            return Err("the recording is being made (stop the recording first)".into());
+        }
+        let playing = self
+            .shared
+            .soundcheck
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|sc| sc.name == recording);
+        if playing {
+            return Err(
+                "the recording is loaded in the soundcheck (soundcheck with no name ends it)"
+                    .into(),
+            );
+        }
+        if self.shared.places.peaks_job.lock_ok().as_ref() == Some(&dir) {
+            return Err("busy: its peaks are being made".into());
+        }
+        self.not_moving(&dir)?;
+        Ok(dir)
+    }
+
+    /// Renames finished recording `recording` of the desk's own folder to `name` (its
+    /// folder's name: what the recordings list); this desk's local mix versions of it
+    /// follow (§M.36). Refused as [`Console::recording_delete`] is, when either place has
+    /// a recording `name`, and when the desk keeps local versions under `name` already
+    /// (of a recording gone) while this one has some.
+    pub fn recording_rename(&self, recording: &str, name: &str) -> Result<(), String> {
+        let dir = self.own_idle(recording)?;
+        if name_ok(name).is_err() || name.trim() != name || name.len() > 200 {
+            return Err(
+                "name: a folder name (no / \\ : or leading dot, no space at its ends, at \
+                 most 200 bytes)"
+                    .into(),
+            );
+        }
+        if self
+            .recording_places()
+            .iter()
+            .any(|(_, d)| d.join(name).exists())
+        {
+            return Err(format!("there is a recording {name:?} already"));
+        }
+        let (local, local_to) = (self.local_versions(recording), self.local_versions(name));
+        let versions = local.is_dir();
+        if versions && local_to.exists() {
+            return Err(format!(
+                "this desk keeps mix versions of a recording {name:?} that is gone ({}): \
+                 move them away first",
+                local_to.display()
+            ));
+        }
+        if versions {
+            std::fs::rename(&local, &local_to)
+                .map_err(|e| format!("its local mix versions: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(&dir, dir.with_file_name(name)) {
+            if versions {
+                let _ = std::fs::rename(&local_to, &local);
+            }
+            return Err(e.to_string());
+        }
+        self.bump();
+        Ok(())
+    }
+
+    /// Deletes finished recording `recording` of the desk's own folder, for good, and
+    /// this desk's local mix versions of it (§M.36). Refused for one in the library
+    /// (deleted there, into its trash), and while it is being made, loaded in the
+    /// soundcheck, moved, or has its peaks made.
+    pub fn recording_delete(&self, recording: &str) -> Result<(), String> {
+        let dir = self.own_idle(recording)?;
+        // Out of the list at once (one rename), then removed.
+        let gone = dir.with_file_name(format!(".deleting-{recording}"));
+        std::fs::rename(&dir, &gone).map_err(|e| e.to_string())?;
+        self.bump();
+        std::fs::remove_dir_all(&gone).map_err(|e| e.to_string())?;
+        match std::fs::remove_dir_all(self.local_versions(recording)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(format!("its local mix versions: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// A recording command by name and JSON body (`POST /api/v1/<cmd>`): its answer
     /// (`{"desk"}` for `recording_desk`, else `{}`).
     pub(in crate::engine) fn recording_command(
@@ -419,6 +565,10 @@ impl Console {
             "recording_move" => self
                 .recording_move(recording, v["to"].as_str().unwrap_or(""))
                 .map(|()| json!({})),
+            "recording_rename" => self
+                .recording_rename(recording, v["name"].as_str().unwrap_or(""))
+                .map(|()| json!({})),
+            "recording_delete" => self.recording_delete(recording).map(|()| json!({})),
             other => Err(format!("{other}: not a recording command")),
         }
     }

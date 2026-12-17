@@ -117,6 +117,25 @@ pub enum SiteEvent {
     KeyRequestCancelled {
         id: u64,
     },
+    /// A machine joined with a token of the kind that waits (§SM.4.4) and asks to be
+    /// admitted: show it, offer admit and refuse
+    /// (`SiteManager::admit_waiting`, `refuse_waiting`, by `token`). Told
+    /// once, at its first asking.
+    JoinWaiting {
+        /// The token's id.
+        token: String,
+        fingerprint: String,
+        name: String,
+        tags: std::collections::BTreeMap<String, String>,
+    },
+    /// A waiting machine admitted (it joins at its next asking, told as any join) or
+    /// refused.
+    JoinWaitingEnded {
+        token: String,
+        fingerprint: String,
+        name: String,
+        admitted: bool,
+    },
     /// A machine left the site by itself (it may join again).
     DeviceLeft {
         fingerprint: String,
@@ -228,6 +247,18 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             pin: v["pin"] == true,
         },
         "key_request_cancelled" => SiteEvent::KeyRequestCancelled { id: n("ref") },
+        "join_waiting" => SiteEvent::JoinWaiting {
+            token: s("token"),
+            fingerprint: fp,
+            name,
+            tags: serde_json::from_value(v["tags"].clone()).unwrap_or_default(),
+        },
+        "join_waiting_ended" => SiteEvent::JoinWaitingEnded {
+            token: s("token"),
+            fingerprint: fp,
+            name,
+            admitted: v["admitted"] == true,
+        },
         "device_left" => SiteEvent::DeviceLeft {
             fingerprint: fp,
             name,

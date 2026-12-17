@@ -45,16 +45,16 @@ mod config;
 mod frames;
 mod output_send;
 mod output_start;
-pub use clock::{timestamp_ago, timestamp_at, timestamp_now};
-use clock::*;
-pub use config::{OutputConfig, PublisherConfig};
-pub use output_audio::AudioOptions;
 pub use crate::samples::{SamplePool, Samples};
+use clock::*;
+pub use clock::{timestamp_ago, timestamp_at, timestamp_now};
+pub use config::{OutputConfig, PublisherConfig};
 use frames::*;
 pub use frames::{
-    AudioBlock, Listener, OutputStats, Pixels, PlanarFrame, ReceiverMessage, SendError, TappedFrame,
-    VideoFrame,
+    AudioBlock, Listener, OutputStats, Pixels, PlanarFrame, ReceiverMessage, SendError,
+    TappedFrame, VideoFrame,
 };
+pub use output_audio::AudioOptions;
 
 struct PublisherInner {
     /// The machine name the IDN Node sets, used in `HOST (name)` instead of the host name.
@@ -69,6 +69,7 @@ struct PublisherInner {
     monitoring: bool,
     link: Option<crate::link::LinkConfig>,
     unlisted: bool,
+    local_only: bool,
 }
 
 /// Announces this process's outputs. Create one and pass it to every [`Output::new`].

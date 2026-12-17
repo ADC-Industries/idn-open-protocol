@@ -224,7 +224,9 @@ fn record_then_soundcheck() {
     let folder = c.record_start(Some(vec![1, 2]), Some("Test take")).unwrap();
     assert_eq!(folder, "Test take");
     assert!(c.record_start(None, None).is_err(), "one at a time");
-    std::thread::sleep(Duration::from_millis(800));
+    // (Twice what is asked of it below: on a loaded machine the first blocks reach the
+    // recorder late.)
+    std::thread::sleep(Duration::from_millis(1500));
     let st = c.record_stop().unwrap();
     assert!(st["seconds"].as_f64().unwrap() > 0.6, "{st}");
     assert!(root.join("Test take").join("01 Pastor.wav").exists());
@@ -1381,4 +1383,27 @@ fn snapshots_are_capped() {
     assert!(c.preset_save(&long, 1).is_err());
     c.snapshot_save(&"x".repeat(snapshots::MAX_SNAPSHOT_NAME))
         .unwrap();
+}
+
+/// Talkback's IEM mixes are given whole: a shorter list takes the place of a longer one,
+/// and an empty one (or "all") is every mix again.
+#[test]
+fn talkbacks_mixes_are_given_whole() {
+    let c = small("Talkback mixes");
+    for name in ["Drums", "Keys", "Bass"] {
+        c.iem_mix_add(name, None).unwrap();
+    }
+    let mixes = || c.settings().talkback.iem_mixes.clone();
+    c.talkback(&json!({"to_iem": true, "iem_mixes": ["drums", "bass"]}))
+        .unwrap();
+    assert_eq!(mixes(), ["drums", "bass"]);
+    c.talkback(&json!({"iem_mixes": ["keys"]})).unwrap();
+    assert_eq!(mixes(), ["keys"]);
+    c.talkback(&json!({"on": false})).unwrap();
+    assert_eq!(mixes(), ["keys"], "not given: as it was");
+    c.talkback(&json!({"iem_mixes": []})).unwrap();
+    assert!(mixes().is_empty(), "every mix");
+    c.talkback(&json!({"iem_mixes": ["keys"]})).unwrap();
+    c.talkback(&json!({"iem_mixes": "all"})).unwrap();
+    assert!(mixes().is_empty(), "every mix");
 }

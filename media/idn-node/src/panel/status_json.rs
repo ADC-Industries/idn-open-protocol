@@ -67,7 +67,7 @@ impl State {
             .unwrap_or_else(idn_open_protocol::discovery::hostname);
         let (vsound, vscreens) = self.devices();
         let x = Outside {
-            link: self.core.link_status(),
+            link: p.link_status.clone(),
             aes67_found,
             options,
             problems: self.core.problems(),

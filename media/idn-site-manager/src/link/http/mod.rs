@@ -134,6 +134,8 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route(idn_link::transport::WS_PATH, get(link))
         .route("/api/tokens", post(mint).get(tokens))
         .route("/api/tokens/{id}", delete(withdraw))
+        .route("/api/tokens/{id}/admit", post(admit))
+        .route("/api/tokens/{id}/refuse", post(refuse))
         .route("/api/machines", get(machines))
         .route("/api/machines/{fp}/revoke", post(revoke))
         .route("/api/machines/{fp}/command", post(command))

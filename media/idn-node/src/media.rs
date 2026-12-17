@@ -251,6 +251,18 @@ pub struct Media {
 /// What answers a request for the machine's offline desk, given its payload.
 pub type DeskRequests = Arc<dyn Fn(&[u8]) -> Option<Reply> + Send + Sync>;
 
+/// The address a link names on a machine with no default route (a closed network: no
+/// address "towards the internet"): its first network that is up, a network card before
+/// a virtual one. The machine's own loopback address reached nobody else.
+fn link_host_without_route() -> Option<String> {
+    let mut links: Vec<idn_common::net::Link> = idn_common::net::links()
+        .into_iter()
+        .filter(|l| l.up && !l.addr.is_loopback())
+        .collect();
+    links.sort_by_key(|l| !l.physical);
+    links.first().map(|l| l.addr.to_string())
+}
+
 impl Media {
     pub fn new(dir: PathBuf) -> Arc<Media> {
         Arc::new_cyclic(|me| Media {
@@ -356,6 +368,7 @@ impl Media {
         let host = Some(self.host.lock_ok().clone())
             .filter(|h| !h.is_empty())
             .or_else(|| idn_common::net::outgoing_ip().map(|ip| ip.to_string()))
+            .or_else(link_host_without_route)
             .unwrap_or_else(|| "127.0.0.1".into());
         let name: String = id
             .rsplit('/')

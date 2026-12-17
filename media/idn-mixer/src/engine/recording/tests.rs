@@ -274,6 +274,313 @@ fn recordings_move_between_places() {
     c.record_stop().unwrap();
 }
 
+/// A finished recording of the desk's own folder renamed and deleted; refused while it
+/// is being made or loaded in the soundcheck, for a name taken, and for one in the
+/// library. The one being made is listed (growing), each entry with its tracks' channel
+/// numbers, size and start; a soundcheck of it is refused with why.
+#[test]
+fn a_folder_recording_is_renamed_and_deleted() {
+    let (lib, folder) = (
+        TempDir::new("mixer-ren-lib"),
+        TempDir::new("mixer-ren-folder"),
+    );
+    let c = desk("Rename test", Some(lib.path()), folder.path());
+    c.desk(&json!({"recordings_place": "folder"})).unwrap();
+    let live = c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let listed = |name: &str| c.recordings().into_iter().find(|r| r["name"] == name);
+    let l = listed(&live).expect("the one being made is listed");
+    assert_eq!(
+        (&l["growing"], &l["place"]),
+        (&json!(true), &json!("folder"))
+    );
+    assert_eq!(l["channels"][1]["channel"], 2);
+    assert!(l["start"].is_string(), "{l}");
+    let e = c.soundcheck(Some(&live)).unwrap_err();
+    assert!(e.contains("still being recorded"), "{e}");
+    for e in [
+        c.recording_rename(&live, "Other").unwrap_err(),
+        c.recording_delete(&live).unwrap_err(),
+    ] {
+        assert!(e.contains("being made"), "{e}");
+    }
+    c.record_stop().unwrap();
+    let l = listed(&live).unwrap();
+    assert_eq!(l["growing"], false);
+    assert!(l["bytes"].as_u64().unwrap() > 0, "{l}");
+    let second = take(&c, "Second");
+    // Loaded in the soundcheck: refused; a name taken, or no name: refused.
+    c.soundcheck(Some(&live)).unwrap();
+    assert!(
+        c.recording_rename(&live, "Other")
+            .unwrap_err()
+            .contains("soundcheck")
+    );
+    assert!(
+        c.recording_delete(&live)
+            .unwrap_err()
+            .contains("soundcheck")
+    );
+    c.soundcheck(None).unwrap();
+    assert!(
+        c.recording_rename(&live, &second)
+            .unwrap_err()
+            .contains("already")
+    );
+    for bad in ["", "a/b", ".hidden", " padded "] {
+        assert!(c.recording_rename(&live, bad).is_err(), "{bad:?}");
+    }
+    c.command(
+        "recording_rename",
+        &json!({"recording": live, "name": "First service"}),
+    )
+    .unwrap();
+    assert!(listed(&live).is_none());
+    assert!(listed("First service").is_some());
+    assert!(
+        folder
+            .join("First service")
+            .join(crate::record::SESSION)
+            .is_file()
+    );
+    c.soundcheck(Some("First service")).unwrap();
+    c.soundcheck(None).unwrap();
+    c.command("recording_delete", &json!({"recording": "First service"}))
+        .unwrap();
+    assert!(listed("First service").is_none());
+    assert!(!folder.join("First service").exists());
+    assert!(
+        c.recording_delete("First service")
+            .unwrap_err()
+            .contains("no recording")
+    );
+    // One in the library is the library's to rename and delete.
+    c.recording_move(&second, "library").unwrap();
+    wait_event(&c, "recording_moved", &second, 1);
+    assert!(c.recording_delete(&second).unwrap_err().contains("library"));
+    assert!(
+        c.recording_rename(&second, "X")
+            .unwrap_err()
+            .contains("library")
+    );
+}
+
+/// A copy still being fetched of a finished recording (its mark says how long it will
+/// be): a place past what is there is taken as asked, playing waits there, and goes on
+/// from there once the files reach it; a place past its whole length is its end.
+#[test]
+fn a_place_past_what_is_fetched_is_waited_at() {
+    use crate::record::Transport;
+    let root = TempDir::new("mixer-fetching");
+    let rate = 48_000u32;
+    let dir = root.join("Sunday");
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = json!({"rate": rate, "tracks": [
+        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
+    ]});
+    std::fs::write(dir.join(crate::record::SESSION), session.to_string()).unwrap();
+    idn_library::recording::mark_fetching(&dir, 2.0).unwrap();
+    let mut w = idn_common::wav::WavWriter::create(
+        &dir.join("01 Pastor.wav"),
+        idn_common::pcm::Pcm::F32,
+        1,
+        rate,
+    )
+    .unwrap();
+    put(&mut w, 24_000);
+    w.sync().unwrap();
+    let c = Console::start_offline(crate::engine::OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(root.join("state")),
+        exports: Some(root.join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let sc = || c.state()["soundcheck"].clone();
+    assert_eq!(sc()["seconds_whole"], 2.0, "{}", sc());
+    c.soundcheck_transport(Transport::Locate(1.5)).unwrap();
+    c.soundcheck_transport(Transport::Play).unwrap();
+    until("waits at the place asked for", || sc()["waiting"] == true);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(sc()["position"], 1.5, "{}", sc());
+    assert_eq!(
+        (&sc()["playing"], &sc()["ended"]),
+        (&json!(true), &json!(false))
+    );
+    // The files reach it: played from there on.
+    put(&mut w, 62_400);
+    until("goes on from there", || {
+        sc()["position"]
+            .as_f64()
+            .is_some_and(|p| p > 1.55 && p < 1.85)
+    });
+    // Past its whole length: its end.
+    c.soundcheck_transport(Transport::Locate(9.0)).unwrap();
+    assert_eq!(sc()["position"], 2.0);
+    // Fetched whole: the mark gone, followed no more, no length to come.
+    put(&mut w, 9_600);
+    w.sync().unwrap();
+    idn_library::recording::clear_growing(&dir).unwrap();
+    until("finished", || sc()["following"] == false);
+    assert!(sc()["seconds_whole"].is_null());
+    assert_eq!(sc()["seconds"], 2.0);
+}
+
+/// Waits for `ok`, 10 s at most.
+fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A track's next `n` samples on the disk, as a recorder's writer puts them there: its
+/// header not brought up to date.
+fn put(w: &mut idn_common::wav::WavWriter<std::io::BufWriter<std::fs::File>>, n: usize) {
+    use std::io::Write as _;
+    w.write(&vec![0.25; n]).unwrap();
+    w.get_mut().flush().unwrap();
+}
+
+/// An offline desk follows a recording another desk is still making (§M.36): its length
+/// the shortest track's on the disk (not what the headers say), growing as more comes;
+/// playing waits at the end of what is there and goes on by itself; the recording desk's
+/// markers read as they change, the follower's own marker commands refused; an export
+/// held to what is there; and once the growing mark goes, followed no more
+/// (`recording_finished`), the soundcheck stopped at the end, markers placed again.
+#[test]
+fn an_offline_desk_follows_a_recording_being_made() {
+    use crate::record::Transport;
+    use crate::record::markers::{MarkerFields, MarkerList};
+    let root = TempDir::new("mixer-follow");
+    let rate = 48_000u32;
+    let dir = root.join("Sunday");
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = json!({"rate": rate, "tracks": [
+        {"channel": 1, "name": "Pastor", "input": 1, "file": "01 Pastor.wav"},
+        {"channel": 2, "name": "Keys", "input": 2, "file": "02 Keys.wav"},
+    ]});
+    std::fs::write(dir.join(crate::record::SESSION), session.to_string()).unwrap();
+    idn_library::recording::mark_growing(&dir).unwrap();
+    let mut w: Vec<_> = ["01 Pastor.wav", "02 Keys.wav"]
+        .iter()
+        .map(|f| {
+            idn_common::wav::WavWriter::create(&dir.join(f), idn_common::pcm::Pcm::F32, 1, rate)
+                .unwrap()
+        })
+        .collect();
+    // Half a second each, the headers saying so; then more on the disk than they say, the
+    // second track behind the first.
+    for t in &mut w {
+        put(t, 24_000);
+        t.sync().unwrap();
+    }
+    put(&mut w[0], 4_800);
+    put(&mut w[1], 2_400);
+    let c = Console::start_offline(crate::engine::OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(root.join("state")),
+        exports: Some(root.join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(c.following());
+    let frames = || {
+        c.shared
+            .soundcheck
+            .lock_ok()
+            .as_ref()
+            .map_or(0, crate::record::Soundcheck::frames)
+    };
+    assert_eq!(frames(), 26_400, "the shortest track, by its size");
+    assert_eq!(c.state()["soundcheck"]["following"], true);
+    // Played to the end of what is there: waiting there, neither ended nor stopped.
+    c.soundcheck_transport(Transport::Play).unwrap();
+    until("waits at the end", || {
+        c.state()["soundcheck"]["waiting"] == true
+    });
+    let sc = c.state()["soundcheck"].clone();
+    assert_eq!(
+        (&sc["playing"], &sc["ended"]),
+        (&json!(true), &json!(false))
+    );
+    assert!(sc["position"].as_f64().unwrap() <= 0.55, "{sc}");
+    // More comes: the length grows and playing goes on by itself, past the old end.
+    put(&mut w[0], 24_000 - 2_400);
+    put(&mut w[1], 24_000);
+    until("grows", || frames() == 50_400);
+    until("goes on", || {
+        c.state()["soundcheck"]["position"].as_f64() > Some(0.6)
+    });
+    // The recording desk's markers, as they change; the follower's own refused.
+    let mut l = MarkerList::new(rate);
+    let fields = MarkerFields {
+        name: Some("Sermon".into()),
+        ..Default::default()
+    };
+    l.add(24_000, fields, None).unwrap();
+    l.save(&dir).unwrap();
+    let e = wait_event(&c, "marker_added", "Sunday", 1);
+    assert_eq!(e["marker"]["name"], "Sermon");
+    let e = c
+        .marker_add("Sunday", 0.1, MarkerFields::default(), None)
+        .unwrap_err();
+    assert!(e.contains("add markers on its desk"), "{e}");
+    // An export to past the end: held to what is there; one wholly past it refused.
+    let id = c
+        .render(&json!({"from": 0.25, "to": 99.0, "what": "tracks"}))
+        .unwrap();
+    until("the export ends", || {
+        c.render_state()["last"]["id"] == id["id"]
+    });
+    let last = c.render_state()["last"].clone();
+    assert_eq!(last["ok"], true, "{last}");
+    assert_eq!(
+        (&last["from_s"], &last["to_s"]),
+        (&json!(0.25), &json!(1.05))
+    );
+    let e = c.render(&json!({"from": 50.0})).unwrap_err();
+    assert!(e.contains("nothing in that range"), "{e}");
+    // The recording stops: its headers made true, then the mark let go.
+    for t in &mut w {
+        t.sync().unwrap();
+    }
+    drop(w);
+    idn_library::recording::clear_growing(&dir).unwrap();
+    until("followed no more", || !c.following());
+    let e = wait_event(&c, "recording_finished", "Sunday", 1);
+    assert_eq!(e["seconds"], 1.05);
+    until("stopped at the end", || {
+        let sc = c.state()["soundcheck"].clone();
+        sc["playing"] == false && sc["ended"] == true
+    });
+    assert_eq!(c.state()["soundcheck"]["following"], false);
+    c.marker_add("Sunday", 0.1, MarkerFields::default(), None)
+        .unwrap();
+}
+
+/// A desk never follows a recording a desk of its own program is making: an offline desk
+/// on it is refused.
+#[test]
+fn an_offline_desk_on_its_own_programs_recording_is_refused() {
+    let folder = TempDir::new("mixer-follow-own");
+    let c = desk("Own recording test", None, folder.path());
+    let t = c.record_start(Some(vec![1, 2]), Some("Take")).unwrap();
+    let e = Console::start_offline(crate::engine::OfflineConfig {
+        recording: folder.join(&t),
+        state_dir: Some(folder.join("state")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .err()
+    .expect("refused");
+    assert!(e.to_string().contains("never follows"), "{e}");
+    c.record_stop().unwrap();
+}
+
 /// The soundcheck's section loop by markers or by seconds, shown in the state and let go;
 /// a range backwards or too short to loop, a marker the recording hasn't and a speed out
 /// of range refused.

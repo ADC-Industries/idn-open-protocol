@@ -50,7 +50,7 @@ impl Enrollment {
     }
 
     /// The device's name, as enrolled.
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.cfg.name
     }
 

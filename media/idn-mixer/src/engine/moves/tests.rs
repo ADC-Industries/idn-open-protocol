@@ -60,7 +60,9 @@ fn a_recordings_moves_are_written() {
                 at: Some(1),
                 at_s: None,
                 set: json!({"channels": {"1": {"mute": true}}}),
+                release: Vec::new(),
             }],
+            None,
             None,
         )
         .unwrap_err();
@@ -83,6 +85,7 @@ fn a_recordings_moves_are_written() {
                 channel: Some(1),
                 control: Some("fader".into()),
             },
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -109,11 +112,13 @@ fn a_recordings_moves_are_written() {
                 at: None,
                 at_s: Some(0.05),
                 set: json!({"channels": {"1": {"mute": true}}}),
+                release: Vec::new(),
             }],
+            None,
             None,
         )
         .unwrap();
-    let all = c.moves(&t, None, None, &Select::default()).unwrap();
+    let all = c.moves(&t, None, None, &Select::default(), None).unwrap();
     assert_eq!(n, 3, "{all}");
     assert!(dir.join(mv::BACKUP).is_file());
     // An offline desk's commands, refused here.
@@ -246,4 +251,263 @@ fn an_export_plays_the_moves() {
     let s = stem_of(&c);
     let late = rms(&s[3 * r / 2..]);
     assert!(late > 0.02, "the last half second: {late}");
+}
+
+/// A mix version over the recorded moves: channel 1's fader held at −6 dB from 0.5 s to
+/// 1.5 s over the recorded move to −60 dB at 1 s, then the recorded moves again. The
+/// recorded moves' file is not written. A recording being made is mixed in a version
+/// only (`follow`, on this machine only). A new version is local: nothing of it in the
+/// recording's folder.
+#[test]
+fn a_mix_version_plays_over_the_recorded_moves() {
+    let root = TempDir::new("mixer-moves-version");
+    let rate = 48_000u32;
+    let dir = recording(root.path(), "Service", rate);
+    let lines = [
+        json!({"at": 0, "rate": rate, "base": "desk.json"}),
+        json!({"at": rate, "set": {"channels": {"0": {"fader": -60.0}}}}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(dir.join(mv::FILE), &text).unwrap();
+    let c = Console::start_offline(OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(root.path().join("state")),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    wait_for("the moves loaded", LONG, || c.moves_state()["count"] == 1);
+    assert_eq!(c.moves_state()["version"], Value::Null);
+    let change = |at_s: f64, set: Value, release: &[&str]| MoveChange {
+        at: None,
+        at_s: Some(at_s),
+        set,
+        release: release.iter().map(|r| (*r).to_owned()).collect(),
+    };
+    let refused = c
+        .moves_set(
+            "Service",
+            &[change(1.5, Value::Null, &["channels.0.fader"])],
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(refused.contains("release"), "{refused}");
+    let n = c
+        .moves_set(
+            "Service",
+            &[
+                change(0.5, json!({"channels": {"0": {"fader": -6.0}}}), &[]),
+                change(1.5, Value::Null, &["channels.0.fader"]),
+            ],
+            None,
+            Some("podcast"),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    let local = c.local_versions("Service");
+    assert_eq!(mv::versions(&local), ["podcast"]);
+    assert!(mv::versions(&dir).is_empty());
+    let v = c
+        .moves("Service", None, None, &Select::default(), Some("podcast"))
+        .unwrap();
+    assert_eq!(v["version"], "podcast");
+    assert_eq!(v["store"], "local");
+    assert_eq!(v["moves"][1]["release"], json!(["channels.0.fader"]));
+    assert_eq!(v["moves"][1]["at_s"], 1.5);
+    // Not open yet: the recorded moves as they are.
+    let fader = || c.settings().channels[0].fader;
+    c.soundcheck_transport(Transport::Locate(0.7)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(fader(), 0.0);
+    c.mix_open(Some("podcast"), None).unwrap();
+    assert_eq!(c.moves_state()["version"], "podcast");
+    assert_eq!(c.moves_state()["store"], "local");
+    wait_for("the version's fader", LONG, || fader() == -6.0);
+    c.soundcheck_transport(Transport::Locate(1.2)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(fader(), -6.0, "held over the recorded move");
+    c.soundcheck_transport(Transport::Locate(1.8)).unwrap();
+    wait_for("the recorded fader again", LONG, || fader() == -60.0);
+    assert!(
+        c.mix_delete("Service", "podcast")
+            .unwrap_err()
+            .contains("open")
+    );
+    c.mix_open(None, None).unwrap();
+    assert_eq!(c.moves_state()["store"], Value::Null);
+    c.soundcheck_transport(Transport::Locate(0.7)).unwrap();
+    wait_for("the recorded moves alone", LONG, || fader() == 0.0);
+    assert_eq!(std::fs::read_to_string(dir.join(mv::FILE)).unwrap(), text);
+    // Being made by another desk: a version is opened by itself and can't be left; the
+    // recorded moves can't be written, a version can.
+    idn_library::recording::mark_growing(&dir).unwrap();
+    c.soundcheck(Some("Service")).unwrap();
+    assert_eq!(c.moves_state()["version"], mv::DEFAULT_VERSION);
+    assert_eq!(c.moves_state()["store"], "local");
+    assert!(c.mix_open(None, None).unwrap_err().contains("being made"));
+    let set = [change(0.2, json!({"channels": {"1": {"mute": true}}}), &[])];
+    assert!(c.moves_set("Service", &set, None, None).is_err());
+    c.moves_set("Service", &set, None, Some(mv::DEFAULT_VERSION))
+        .unwrap();
+    idn_library::recording::clear_growing(&dir).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join(mv::FILE)).unwrap(), text);
+    c.mix_open(Some("other"), None).unwrap();
+    c.mix_delete("Service", "podcast").unwrap();
+    assert_eq!(mv::versions(&local), [mv::DEFAULT_VERSION]);
+    assert!(mv::versions(&dir).is_empty());
+}
+
+/// Channel 1's fader values a mix version's lines set, in order.
+fn version_faders(dir: &Path, name: &str) -> Vec<f64> {
+    let v = Version::load(dir, name, 0).unwrap().expect("the version");
+    v.lines
+        .iter()
+        .filter_map(|l| match l {
+            VersionLine::Set { set, .. } => set["channels"]["0"]["fader"].as_f64(),
+            VersionLine::Release { .. } => None,
+        })
+        .collect()
+}
+
+/// Mix versions are kept on this machine (a new one, never in the recording's folder) or
+/// with the recording, and moved between the two (`mix_store`, `mix_stored`): a touch
+/// under way goes on in the new place without a move lost; never over another of its
+/// name unless asked (that one kept as `.bak`); listed with their store; deleted where
+/// they are; a store asked for that isn't where one is refused.
+#[test]
+fn mix_versions_are_stored_locally_or_with_the_recording() {
+    let root = TempDir::new("mixer-moves-stores");
+    let rate = 48_000u32;
+    let dir = recording(root.path(), "Service", rate);
+    let c = Console::start_offline(OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(root.path().join("state")),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let local = c.local_versions("Service");
+    assert_eq!(
+        local,
+        root.path()
+            .join("state")
+            .join(mv::LOCAL_FOLDER)
+            .join("Service")
+    );
+    let file = "mix.podcast.jsonl";
+    // A new version: local; a touch into it written there as it goes on.
+    c.mix_open(Some("podcast"), None).unwrap();
+    assert_eq!(c.moves_state()["store"], "local");
+    let playing = || c.state()["soundcheck"]["playing"] == true;
+    c.soundcheck_transport(Transport::Play).unwrap();
+    wait_for("the soundcheck playing", LONG, playing);
+    c.moves_record(true).unwrap();
+    c.set_fader(1, -10.0).unwrap();
+    wait_for("the touch written locally", LONG, || {
+        local.join(file).is_file()
+    });
+    assert!(!dir.join(file).exists());
+    // Stored with the recording while the touch goes on: it goes on there.
+    c.mix_store(None, "podcast", Store::Library, false).unwrap();
+    assert!(dir.join(file).is_file());
+    assert!(!local.join(file).exists());
+    assert_eq!(c.moves_state()["store"], "library");
+    let told =
+        c.failure_events().newest(100).into_iter().any(|e| {
+            e["event"] == "mix_stored" && e["name"] == "podcast" && e["store"] == "library"
+        });
+    assert!(told);
+    c.soundcheck_transport(Transport::Locate(0.5)).unwrap();
+    c.soundcheck_transport(Transport::Play).unwrap();
+    wait_for("the soundcheck playing again", LONG, playing);
+    c.set_fader(1, -20.0).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    c.moves_record(false).unwrap();
+    assert_eq!(version_faders(&dir, "podcast"), [-10.0, -20.0]);
+    assert!(!local.join(file).exists());
+    // Asked for where it isn't: refused.
+    let e = c.mix_open(Some("podcast"), Some(Store::Local)).unwrap_err();
+    assert!(e.contains("mix_store"), "{e}");
+    // A new version asked to be with the recording: written there.
+    c.mix_open(Some("fresh"), Some(Store::Library)).unwrap();
+    assert_eq!(c.moves_state()["store"], "library");
+    let set = [MoveChange {
+        at: None,
+        at_s: Some(0.2),
+        set: json!({"channels": {"0": {"fader": -3.0}}}),
+        release: Vec::new(),
+    }];
+    c.moves_set("Service", &set, None, Some("fresh")).unwrap();
+    assert!(dir.join("mix.fresh.jsonl").is_file());
+    // One not open, made by moves_set: local. Listed with the others.
+    c.moves_set("Service", &set, None, Some("notes")).unwrap();
+    assert!(local.join("mix.notes.jsonl").is_file());
+    let mixes = |c: &Console| {
+        c.recordings()
+            .into_iter()
+            .find(|r| r["name"] == "Service")
+            .map(|r| r["mixes"].clone())
+    };
+    assert_eq!(
+        mixes(&c),
+        Some(json!([
+            {"name": "fresh", "store": "library"},
+            {"name": "notes", "store": "local"},
+            {"name": "podcast", "store": "library"},
+        ]))
+    );
+    // Another machine stores a version of that name in the library: not written over
+    // unless asked, then kept as the one before.
+    let theirs = Version::new("notes", rate);
+    theirs.save(&dir).unwrap();
+    let e = c
+        .mix_store(Some("Service"), "notes", Store::Library, false)
+        .unwrap_err();
+    assert!(e.contains("already"), "{e}");
+    assert!(local.join("mix.notes.jsonl").is_file());
+    c.mix_store(Some("Service"), "notes", Store::Library, true)
+        .unwrap();
+    assert_eq!(version_faders(&dir, "notes"), [-3.0]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("mix.notes.jsonl.bak")).unwrap(),
+        theirs.text()
+    );
+    // Back to this machine; deleted wherever each is.
+    c.mix_open(Some("other"), None).unwrap();
+    c.mix_store(Some("Service"), "podcast", Store::Local, false)
+        .unwrap();
+    assert_eq!(version_faders(&local, "podcast"), [-10.0, -20.0]);
+    assert!(!dir.join(file).exists());
+    // The same the other way: the name in both places, the library's taken to this
+    // machine only when asked to go over the local one, which is kept as the one before.
+    let theirs = Version::new("podcast", rate);
+    theirs.save(&dir).unwrap();
+    let e = c
+        .mix_store(Some("Service"), "podcast", Store::Local, false)
+        .unwrap_err();
+    assert!(e.contains("already"), "{e}");
+    assert!(dir.join(file).is_file());
+    assert_eq!(version_faders(&local, "podcast"), [-10.0, -20.0]);
+    c.mix_store(Some("Service"), "podcast", Store::Local, true)
+        .unwrap();
+    assert!(!dir.join(file).exists());
+    assert_eq!(
+        std::fs::read_to_string(local.join(file)).unwrap(),
+        theirs.text()
+    );
+    let before = std::fs::read_to_string(local.join(format!("{file}.bak"))).unwrap();
+    assert!(before.contains("-20"), "{before}");
+    c.mix_delete("Service", "notes").unwrap();
+    c.mix_delete("Service", "fresh").unwrap();
+    assert!(mv::versions(&dir).is_empty());
+    c.mix_delete("Service", "podcast").unwrap();
+    assert!(
+        !local.exists(),
+        "the recording's local folder, left empty, removed"
+    );
+    assert!(c.mix_delete("Service", "podcast").is_err());
+    assert_eq!(mixes(&c), Some(json!([])));
 }

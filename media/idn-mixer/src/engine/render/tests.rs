@@ -152,6 +152,12 @@ fn an_offline_desk_exports_a_range() {
     assert!(left.is_empty(), "{left:?}");
     assert!(!c.shared.render.hold.load(Ordering::Relaxed));
     assert_eq!(c.render_state()["running"], Value::Null);
+    // Stored on this machine: nothing said of the library.
+    assert_eq!(last["store"], "local");
+    assert!(last.get("library").is_none(), "{last}");
+    let about: Value =
+        serde_json::from_slice(&std::fs::read(folder.join("export.json")).unwrap()).unwrap();
+    assert_eq!(about["store"], "local");
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
@@ -239,6 +245,9 @@ fn exports_refused() {
         (json!({"recording": "Nowhere"}), "Nowhere"),
         (json!({"recording": "../x"}), "folder name"),
         (json!({"what": "everything"}), "what"),
+        // (This desk has no media library to store it in.)
+        (json!({"store": "library"}), "no media library"),
+        (json!({"store": "elsewhere"}), "store"),
     ] {
         let e = c.render(&ask).unwrap_err();
         assert!(e.contains(word), "{ask}: {e}");
@@ -310,4 +319,252 @@ fn an_offline_desk_is_given_its_endpoints() {
         c.endpoint_add(&json!({"name": "Y", "bus": "stream"}))
             .is_err()
     );
+}
+
+/// An offline desk's own output listens on this machine only: its port answers on the
+/// loopback address and is closed on the machine's network address.
+#[test]
+fn an_offline_desk_opens_no_port_to_the_network() {
+    use std::net::{SocketAddr, TcpStream, UdpSocket};
+    let root = TempDir::new("offline-port");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let c = offline(&root, &dir);
+    let port = c.output().port();
+    let wait = Duration::from_secs(2);
+    let local = SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(TcpStream::connect_timeout(&local, wait).is_ok(), "loopback");
+    // (This machine's address on its network, as a socket towards another network has
+    // it; a machine with no network has none to check.)
+    let own = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").and(s.local_addr()))
+        .map(|a| a.ip());
+    if let Ok(ip) = own.as_ref().map(|ip| *ip).map_err(|_| ())
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+    {
+        let outside = SocketAddr::new(ip, port);
+        assert!(
+            TcpStream::connect_timeout(&outside, wait).is_err(),
+            "open on {outside}"
+        );
+    }
+}
+
+/// An offline desk with a media library, its exports going to `exports`.
+fn offline_with_library(root: &TempDir, recording: &Path, exports: &Path, lib: &Path) -> Console {
+    Console::start_offline(OfflineConfig {
+        recording: recording.to_owned(),
+        state_dir: Some(root.path().join("state")),
+        exports: Some(exports.to_owned()),
+        library: Some(lib.to_owned()),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+/// The library's catalog, as its server lists it and as it sends it: item `path`'s kind
+/// and whether it is local only, in both.
+fn listed(lib: &Path, path: &str) -> (String, bool) {
+    let s = idn_library::server::LibraryServer::open(lib, "Test").unwrap();
+    let cat = s.catalog();
+    let it = cat
+        .items
+        .iter()
+        .find(|i| i.path == path)
+        .unwrap_or_else(|| panic!("{path} not listed"));
+    let sent: Value = serde_json::from_slice(&cat.to_json_text()).unwrap();
+    let one = sent["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"] == path)
+        .unwrap()
+        .clone();
+    assert_eq!(one["local_only"], json!(it.local_only), "{one}");
+    assert_eq!(it.to_json()["local_only"], json!(it.local_only));
+    let r = (it.kind.clone(), it.local_only);
+    drop(s);
+    r
+}
+
+/// The library's look, at once: whether it lists something at or under `path`.
+fn looked(lib: &Path, path: &str) -> bool {
+    let mut ix = idn_library::index::Index::open(lib);
+    ix.rescan();
+    let under = format!("{path}/");
+    ix.items()
+        .any(|e| e.path == path || e.path.starts_with(&under))
+}
+
+/// An export stored in the library: written once, straight into a new folder of the
+/// library's `Exports/` named as the export, with its `export.json` as any export has
+/// it; while it is made, in a hidden folder beside it that the library's look passes
+/// over, given its name once done (nothing left hidden). Nothing in the desk's exports
+/// folder. The end says where; the library lists the files as sound items that stay on
+/// this campus. A second export of the name gets a folder of its own.
+#[test]
+fn an_export_is_stored_in_the_library() {
+    let root = TempDir::new("mixer-offline-store");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let lib = root.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    let exports = root.path().join("exports");
+    let c = offline_with_library(&root, &dir, &exports, &lib);
+    let ask = json!({"what": ["main", "stems"], "name": "Sunday", "store": "library"});
+    let last = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(last["ok"], true, "{last}");
+    assert_eq!(last["store"], "library");
+    let part = part_dir(&lib.join(EXPORTS), "Sunday");
+    let l = &last["library"];
+    assert_eq!(l["folder"], "Exports/Sunday", "{last}");
+    assert!(
+        l.get("in_place").is_none() && l.get("linked").is_none(),
+        "{l}"
+    );
+    let items = l["items"].as_array().unwrap();
+    assert_eq!(items.len(), last["files"].as_array().unwrap().len());
+    assert_eq!(items[0]["path"], "Exports/Sunday/main.wav");
+    assert_eq!(items[0]["what"], "main");
+    // Its folder on the disk is the library's.
+    let folder = PathBuf::from(last["folder"].as_str().unwrap());
+    assert_eq!(folder, lib.join("Exports/Sunday"));
+    assert_eq!(last["name"], "Sunday");
+    for it in items {
+        assert!(lib.join(it["path"].as_str().unwrap()).is_file(), "{it}");
+    }
+    // Nothing hidden left, nothing but the sound files and what the export says of them.
+    let made = walk(&lib.join("Exports"));
+    assert_eq!(made.len(), items.len() + 1, "{made:?}");
+    assert!(!part.exists());
+    assert!(
+        !std::fs::read_dir(lib.join("Exports")).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with('.'))
+    );
+    let about: Value =
+        serde_json::from_slice(&std::fs::read(folder.join("export.json")).unwrap()).unwrap();
+    assert_eq!(about["store"], "library");
+    assert_eq!(about["library"], *l);
+    assert_eq!(about["folder"], last["folder"]);
+    assert!(!items.iter().any(|it| it["file"] == "export.json"));
+    // Nothing in the desk's own exports folder.
+    let local = std::fs::read_dir(&exports).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(local, 0);
+    // What a pass writes in while it runs: hidden, never listed by the library's look.
+    make_part(&part).unwrap();
+    std::fs::copy(folder.join("main.wav"), part.join("main.wav")).unwrap();
+    assert!(!looked(&lib, "Exports/.Sunday.part"));
+    assert!(looked(&lib, "Exports/Sunday"));
+    // An export of that name asked for meanwhile is refused when asked.
+    let busy = c.render(&ask).unwrap_err();
+    assert!(busy.contains("is being made in the library"), "{busy}");
+    std::fs::remove_dir_all(&part).unwrap();
+    // Listed by the library: the main mix and a stem.
+    let stem = items[1]["path"].as_str().unwrap().to_owned();
+    assert!(stem.starts_with("Exports/Sunday/stems/"), "{stem}");
+    assert_eq!(
+        listed(&lib, "Exports/Sunday/main.wav"),
+        ("sound".into(), true)
+    );
+    assert_eq!(listed(&lib, &stem), ("sound".into(), true));
+    let second = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(
+        second["library"]["folder"], "Exports/Sunday (2)",
+        "{second}"
+    );
+    assert_eq!(second["name"], "Sunday (2)");
+}
+
+/// A hidden folder a desk that stopped left in the library (nothing in it changed for a
+/// minute) is taken away before an export of that name; one still being written is not
+/// touched, and that export refused. A cancelled export leaves nothing in the library.
+/// (Folders' times set: on Unix.)
+#[cfg(unix)]
+#[test]
+fn an_export_to_the_library_cancelled_or_left_behind() {
+    let root = TempDir::new("mixer-offline-store-left");
+    let (dir, _) = recording(root.path(), "Evening", 48_000);
+    let lib = root.path().join("library");
+    let part = lib.join("Exports/.Evening.part");
+    std::fs::create_dir_all(part.join("stems")).unwrap();
+    std::fs::write(part.join("stems/01 Pastor.wav"), b"half").unwrap();
+    let c = offline_with_library(&root, &dir, &root.path().join("exports"), &lib);
+    let ask = json!({"what": "main", "store": "library"});
+    // Still being written (just now): refused at its start, left as it is.
+    let last = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(last["ok"], false, "{last}");
+    assert!(
+        last["error"].as_str().unwrap().contains("being made"),
+        "{last}"
+    );
+    assert!(part.join("stems/01 Pastor.wav").is_file());
+    // Left by a desk that stopped: taken away, the export made.
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::options()
+        .write(true)
+        .open(part.join("stems/01 Pastor.wav"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    for d in [part.join("stems"), part.clone()] {
+        std::fs::File::open(&d).unwrap().set_modified(old).unwrap();
+    }
+    let last = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(last["ok"], true, "{last}");
+    assert_eq!(last["library"]["folder"], "Exports/Evening");
+    assert!(!part.exists());
+    assert!(!lib.join("Exports/Evening/stems").exists());
+    // Cancelled as soon as it is under way: nothing left, hidden or not. (Done before
+    // the cancel came: made whole, nothing hidden left either.)
+    let ask = json!({"what": ["main", "stems", "tracks"], "name": "Gone", "store": "library"});
+    let id = c.render(&ask).unwrap();
+    let _ = c.render_cancel(None);
+    let last = ended(&c, &id);
+    if last["ok"] == false {
+        assert_eq!(last["cancelled"], true, "{last}");
+        assert!(!lib.join("Exports/Gone").exists());
+    }
+    assert!(!lib.join("Exports/.Gone.part").exists());
+}
+
+/// Stored locally, the exports folder must be outside the library (local means this
+/// machine only): one in the library, its `Exports/` or the library itself, is refused
+/// at once, nothing made there; stored in the library, the export goes to the library
+/// all the same. A desk with no library stores locally wherever its folder is.
+#[test]
+fn a_local_export_is_never_in_the_library() {
+    let root = TempDir::new("mixer-offline-local");
+    let (dir, _) = recording(root.path(), "Evening", 48_000);
+    let lib = root.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    for exports in [lib.join("Exports"), lib.join("Stuff/Deeper"), lib.clone()] {
+        let c = offline_with_library(&root, &dir, &exports, &lib);
+        for ask in [
+            json!({"what": "main"}),
+            json!({"what": "main", "store": "local"}),
+        ] {
+            let e = c.render(&ask).unwrap_err();
+            assert!(e.contains("outside the library"), "{e}");
+        }
+        assert!(!exports.join("Evening").exists());
+        assert_eq!(exports.exists(), exports == lib, "{}", exports.display());
+        assert!(!lib.join("Stuff").exists());
+        let last = ended(
+            &c,
+            &c.render(&json!({"what": "main", "store": "library"}))
+                .unwrap(),
+        );
+        assert_eq!(last["ok"], true, "{last}");
+        assert_eq!(last["library"]["folder"], "Exports/Evening");
+        std::fs::remove_dir_all(lib.join("Exports/Evening")).unwrap();
+        drop(c);
+    }
+    // No library: stored locally, wherever the exports folder is.
+    let c = offline(&root, &dir);
+    let last = ended(&c, &c.render(&json!({"what": "main"})).unwrap());
+    assert_eq!(last["ok"], true, "{last}");
+    assert_eq!(last["store"], "local");
 }

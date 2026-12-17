@@ -382,7 +382,9 @@ pub struct Talkback {
 }
 
 /// `iem_mixes` as given: a list of mix ids, or `"all"` (or null) for every mix.
-fn mixes_or_all<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn mixes_or_all<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Given {

@@ -209,3 +209,82 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
     assert!(n.files().get("show-1").is_none());
     n.stop();
 }
+
+/// A machine joining with a waiting token is no machine of the site until an
+/// administrator admits it: no record, no certificate, its link down; admitted, it joins
+/// by itself at its next asking. One refused is told so and the token is spent; a second
+/// machine can't use a waiting token another holds.
+#[test]
+fn a_waiting_token_joins_only_once_admitted() {
+    let d = dir("waiting");
+    let (hub, _) = Hub::start(&d.join("hub"));
+    let mint = || {
+        hub.sm
+            .mint_token_waiting(
+                Some("Lobby".into()),
+                BTreeMap::new(),
+                Duration::from_secs(60),
+            )
+            .unwrap()
+    };
+    let (token, rec) = mint();
+    assert!(rec.waiting && rec.asked.is_none());
+    let state = d.join("lobby");
+    std::fs::create_dir_all(&state).unwrap();
+    let n = start_node(&state, "lobby-pc");
+    let st = n.enrol(&token).unwrap();
+    assert!(st.waiting.is_some() && !st.enrolled, "{st:?}");
+    let waiting = hub.sm.waiting().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, rec.id);
+    assert_eq!(waiting[0].asked.as_ref().unwrap().name, "Lobby");
+    assert!(hub.sm.machines().unwrap().is_empty(), "no machine yet");
+    // Another machine with the same token: refused.
+    let other = d.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let o = start_node(&other, "other-pc");
+    assert!(o.enrol(&token).is_err());
+    assert!(!n.status().enrolled && !n.status().connected);
+    // Admitted: joined at its next asking, under the token's name.
+    assert!(hub.sm.admit_waiting(&rec.id).unwrap());
+    assert!(!hub.sm.admit_waiting(&rec.id).unwrap(), "decided once");
+    wait("joined once admitted", 40, || n.status().connected);
+    let st = n.status();
+    assert!(
+        st.enrolled && st.waiting.is_none() && st.waiting_error.is_none(),
+        "{st:?}"
+    );
+    assert_eq!(hub.sm.machines().unwrap().len(), 1);
+    assert!(hub.sm.waiting().unwrap().is_empty());
+    // The token is spent: its own machine can't enrol with it again.
+    assert!(n.enrol(&token).is_err());
+
+    // One refused.
+    let (token, rec) = mint();
+    let st = o.enrol(&token).unwrap();
+    assert!(st.waiting.is_some(), "{st:?}");
+    assert!(hub.sm.refuse_waiting(&rec.id).unwrap());
+    wait("told it was refused", 40, || o.status().waiting.is_none());
+    let st = o.status();
+    assert!(!st.enrolled, "{st:?}");
+    assert!(st.waiting_error.is_some_and(|e| e.contains("refused")));
+    assert!(o.enrol(&token).is_err());
+    assert_eq!(hub.sm.machines().unwrap().len(), 1);
+    // Each asking and its end were told as events, once (what a host prompts on).
+    let events = hub.sm.journal_after(0, 1000).unwrap();
+    let of = |name: &str| -> Vec<&serde_json::Value> {
+        events.iter().filter(|e| e["event"] == name).collect()
+    };
+    let asked = of("join_waiting");
+    assert_eq!(asked.len(), 2, "{events:?}");
+    assert_eq!(asked[0]["machine"], "Lobby");
+    assert!(asked[0]["token"].is_string() && asked[0]["fingerprint"].is_string());
+    assert_eq!(asked[1]["token"], rec.id.as_str());
+    let ended = of("join_waiting_ended");
+    assert_eq!(ended.len(), 2, "{events:?}");
+    assert_eq!(ended[0]["admitted"], true);
+    assert_eq!(ended[1]["admitted"], false);
+    assert_eq!(ended[1]["token"], rec.id.as_str());
+    n.stop();
+    o.stop();
+}

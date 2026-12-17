@@ -1,7 +1,8 @@
 //! Markers in the desk's recordings (§M.13): placed in the recording being made, or added,
 //! changed and deleted on any recording; each change an event on the push channel
 //! (`marker_added`, `marker_changed`, `marker_deleted`, with the recording and the
-//! marker).
+//! marker). An offline desk following a recording another desk is making (§M.36) leaves
+//! its markers to that desk, and tells their changes as it reads them.
 
 use super::*;
 use crate::record::markers::{self, Marker, MarkerFields, MarkerList, Store};
@@ -66,6 +67,7 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Marker, String> {
         let (dir, live) = self.marker_target(recording)?;
+        self.not_followed(&dir)?;
         let done = markers::change(&dir, live_ref(&live), |l, len| {
             let at = l.samples(at_s)?;
             if at > len {
@@ -87,6 +89,7 @@ impl Console {
         at_s: Option<f64>,
     ) -> Result<Marker, String> {
         let (dir, live) = self.marker_target(recording)?;
+        self.not_followed(&dir)?;
         let done = markers::change(&dir, live_ref(&live), |l, len| {
             let at = at_s.map(|s| l.samples(s)).transpose()?;
             if at.is_some_and(|at| at > len) {
@@ -100,6 +103,7 @@ impl Console {
     /// Marker `id` of recording `recording` deleted: it, as it was.
     pub fn marker_delete(&self, recording: &str, id: u32) -> Result<Marker, String> {
         let (dir, live) = self.marker_target(recording)?;
+        self.not_followed(&dir)?;
         let done = markers::change(&dir, live_ref(&live), |l, _| l.delete(id))?;
         Ok(self.marker_event("marker_deleted", &dir, done))
     }
@@ -181,27 +185,72 @@ impl Console {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let what = match name {
-            "marker_added" => "added to",
-            "marker_changed" => "changed in",
-            _ => "deleted from",
-        };
-        let mut text = format!("Marker {:?} {what} {recording}", m.name);
-        let mut fields = json!({"recording": recording, "marker": m});
-        let level = match wav {
-            Some(e) => {
-                text.push_str(&format!(" (not in its WAV files: {e})"));
-                fields["wav_error"] = json!(e);
-                "warning"
-            }
-            None => "info",
-        };
-        self.shared
-            .events
-            .put(idn_web::problems::event(name, level, &text, fields));
+        say(&self.shared, name, &recording, &m, wav);
         self.bump();
         m
     }
+
+    /// Refused on an offline desk while another desk is making the recording in `dir`
+    /// (the desk follows it, §M.36): that desk's marker commands place them.
+    fn not_followed(&self, dir: &std::path::Path) -> Result<(), String> {
+        if self.shared.cfg.offline
+            && crate::record::being_made(dir)
+            && !crate::record::made_here(dir)
+        {
+            return Err(FOLLOWED.into());
+        }
+        Ok(())
+    }
+}
+
+/// What the marker commands on a desk following a recording being made are refused with.
+const FOLLOWED: &str = "the recording is being made: add markers on its desk";
+
+/// The event for marker `m` of `recording` changed (`name`: `marker_added`,
+/// `marker_changed`, `marker_deleted`), a warning when its WAVs couldn't be given it.
+fn say(sh: &Shared, name: &str, recording: &str, m: &Marker, wav: Option<String>) {
+    let what = match name {
+        "marker_added" => "added to",
+        "marker_changed" => "changed in",
+        _ => "deleted from",
+    };
+    let mut text = format!("Marker {:?} {what} {recording}", m.name);
+    let mut fields = json!({"recording": recording, "marker": m});
+    let level = match wav {
+        Some(e) => {
+            text.push_str(&format!(" (not in its WAV files: {e})"));
+            fields["wav_error"] = json!(e);
+            "warning"
+        }
+        None => "info",
+    };
+    sh.events
+        .put(idn_web::problems::event(name, level, &text, fields));
+}
+
+/// The events for the markers of `recording` that changed from `before` to `after` (as
+/// another desk changed them): those new, changed and gone. Whether there were any.
+pub(super) fn say_changes(
+    sh: &Shared,
+    recording: &str,
+    before: &[Marker],
+    after: &[Marker],
+) -> bool {
+    let mut told = false;
+    for m in after {
+        let name = match before.iter().find(|b| b.id == m.id) {
+            None => "marker_added",
+            Some(b) if b != m => "marker_changed",
+            Some(_) => continue,
+        };
+        say(sh, name, recording, m, None);
+        told = true;
+    }
+    for b in before.iter().filter(|b| after.iter().all(|m| m.id != b.id)) {
+        say(sh, "marker_deleted", recording, b, None);
+        told = true;
+    }
+    told
 }
 
 /// The live store and sample as [`markers::change`] takes them.

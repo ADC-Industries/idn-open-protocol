@@ -97,8 +97,13 @@ pub struct MoveChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_s: Option<f64>,
     /// A JSON merge patch of the desk's settings (an array's elements keyed by their
-    /// index as text, from 0).
+    /// index as text, from 0). A mix version's change may have none, with `release`.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub set: Value,
+    /// A mix version's only: controls given back to the recorded moves from here, each
+    /// its keys by dots from the top (`channels.2.fader`, `main.fader`, `channels.2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release: Vec<String>,
 }
 
 /// The moves `moves_set` takes out before it adds its own: those in a span (seconds),
@@ -838,6 +843,12 @@ impl Player {
                 .is_some_and(|k| k.starts_with(keys))
     }
 }
+
+mod version;
+pub use version::{
+    DEFAULT_VERSION, LOCAL_FOLDER, Store, Version, VersionLine, listing, local_dir, move_version,
+    version_file, version_name_ok, versions,
+};
 
 #[cfg(test)]
 mod tests;

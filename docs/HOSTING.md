@@ -433,6 +433,14 @@ and the Site Manager's program `serve_library_on(Some("MACHINE"))`.
 
 A Node stopped with `stop()` can be started again in the same process, with its link.
 
+An enrolment token is an approval: the machine that joins with it is a machine of the
+site at once and is sent what any machine is. For a machine you do not trust yet, mint
+the token with `SiteManager::mint_token_waiting(name, tags, ttl)` (`POST /api/tokens
+{"waiting": true}`): its `enrol` then returns with the status's `waiting` set, the
+machine holds no certificate and is sent nothing, and it asks again every 10 s.
+`SiteManager::waiting()` lists such requests; `admit_waiting(token_id)` lets it join at
+its next asking, `refuse_waiting(token_id)` ends it (the status's `waiting_error`).
+
 The link's calls that wait (`enrol`, `request`, `send_*`) block; from async code run them
 with `spawn_blocking`. Until the link has started they answer `NotConnected`. See
 `media/idn-node/examples/hosted_link.rs` and MEDIA-API.md, "Embedding the Node in a

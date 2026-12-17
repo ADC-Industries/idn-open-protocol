@@ -157,10 +157,7 @@ impl LibraryServer {
             "request" => {
                 let kind = head["kind"].as_str().unwrap_or("").to_owned();
                 let payload = read_frame(stream, PAYLOAD_MOST)?;
-                match self
-                    .request(from, &kind, &payload)
-                    .unwrap_or(Reply::Unknown)
-                {
+                match self.answer(from, &kind, &payload) {
                     Reply::Ok(b) => {
                         write_json(stream, &json!({"st": "ok"}))?;
                         write_frame(stream, &b)
@@ -491,6 +488,17 @@ mod tests {
         lib.fetch(&id, &to, &mut |n, t| last = (n, t)).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), bytes);
         assert_eq!(last, (bytes.len() as u64, bytes.len() as u64));
+
+        // Its preview copy, by its own file id; none yet is "not found".
+        let small = base.join("cache/Walk in.preview.mp4");
+        let e = lib.proxy_fetch(&id, &small, &mut |_, _| {});
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let copy = crate::proxy_file(&dir, &id);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, &bytes[..9_000]).unwrap();
+        lib.proxy_fetch(&id, &small, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&small).unwrap(), &bytes[..9_000]);
+        std::fs::remove_file(&copy).unwrap();
 
         // Resumed: what an earlier try left is kept, only the rest sent.
         let to = base.join("cache/Resumed.mp4");

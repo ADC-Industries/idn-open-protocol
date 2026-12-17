@@ -272,6 +272,50 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
             .unwrap_err()
             .contains("no sign-in")
     );
+    // A storage's sign-in: sealed in the settings, masked in the status, and neither in
+    // the audit nor anywhere in the Site Manager's folder in plain.
+    let (access, secret) = ("AKIAEXAMPLEKEY7890", "s3-secret-example-0123456789");
+    let s3 = SiteCommand::CloudBackup {
+        on: None,
+        remote: Some(serde_json::json!({"kind": "s3", "provider": "Minio",
+            "endpoint": "http://s3.example.invalid:9000", "region": "us-east-1",
+            "bucket": "church-backup", "path": "", "access_key": access,
+            "secret_key": secret})),
+        folder: None,
+        from_hour: None,
+        to_hour: None,
+        limit: None,
+        keep_days: None,
+        overdue_days: None,
+        site: None,
+        library: None,
+        recordings: None,
+    };
+    assert_eq!(site.run("admin", &s3).unwrap()["ok"], true);
+    let c = site.cloud_status().expect("with the API").to_string();
+    assert!(c.contains("church-backup") && !c.contains(secret), "{c}");
+    let audit = site.api.as_ref().unwrap().state.users.audit_log(50);
+    let entry = audit
+        .iter()
+        .find(|e| e["action"] == "cloud_backup" && e["detail"]["remote"]["kind"] == "s3")
+        .unwrap_or_else(|| panic!("the change audited: {audit:?}"));
+    assert_eq!(entry["detail"]["remote"]["bucket"], "church-backup");
+    let all = serde_json::Value::Array(audit).to_string();
+    assert!(!all.contains(secret) && !all.contains(access), "{all}");
+    fn holds(dir: &std::path::Path, what: &[u8]) -> Option<std::path::PathBuf> {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if let Some(f) = holds(&p, what) {
+                    return Some(f);
+                }
+            } else if std::fs::read(&p).is_ok_and(|b| b.windows(what.len()).any(|w| w == what)) {
+                return Some(p);
+            }
+        }
+        None
+    }
+    assert_eq!(holds(dir, secret.as_bytes()), None, "the secret in plain");
 }
 
 fn events_health_and_callers(site: &Handle) {
@@ -1705,6 +1749,18 @@ fn host_tokens_without_the_lan_api() {
     let users = crate::users::Users::new(&none);
     assert!(crate::voice::voice_token_ok(site.authority(), &users, &tok));
     site.withdraw_tokens("phone:alice").unwrap();
+    // A token issued at once after the withdrawal holds (the withdrawn one still doesn't).
+    let again = site
+        .issue_token("phone:alice", &aud, "read", Some(Duration::from_secs(600)))
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(crate::voice::voice_token_ok(
+        site.authority(),
+        &users,
+        &again
+    ));
     assert!(!crate::voice::voice_token_ok(
         site.authority(),
         &users,

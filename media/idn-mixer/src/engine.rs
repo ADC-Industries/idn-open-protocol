@@ -135,9 +135,14 @@ pub struct ConsoleConfig {
     /// no endpoints, no IEM flow, no Node, no X32, no network-audio device. Its outputs
     /// go to `card_out` at most.
     pub offline: bool,
-    /// Where an offline desk's exports go, a folder each; `None`: `exports` in the state
-    /// directory (without one, in the desk program's folder).
+    /// Where an offline desk's exports stored on this machine go, a folder each (outside
+    /// the media library: one in it is refused); `None`: `exports` in the state directory
+    /// (without one, in the desk program's folder).
     pub exports: Option<PathBuf>,
+    /// Where the mix versions kept on this machine only are (§M.36), a folder a
+    /// recording; give every desk of a machine the same folder. `None`: `versions` in
+    /// the state directory.
+    pub versions: Option<PathBuf>,
 }
 
 impl Default for ConsoleConfig {
@@ -169,6 +174,7 @@ impl Default for ConsoleConfig {
             token_check: None,
             offline: false,
             exports: None,
+            versions: None,
         }
     }
 }
@@ -379,6 +385,8 @@ pub struct Console {
     x32_watch: Option<std::thread::JoinHandle<()>>,
     /// Feedback detection's analysis (§M.31).
     feedback: Option<std::thread::JoinHandle<()>>,
+    /// An offline desk's watch on a recording being made that it follows (§M.36).
+    following: Option<std::thread::JoinHandle<()>>,
     cards: Option<Cards>,
     /// Saves the desk through `shutdown`'s hooks (a stop within a second of a change
     /// lost it); `shutdown::install` is the application's choice.
@@ -783,6 +791,7 @@ impl Console {
             switcher_outputs: threads.switcher_outputs,
             x32_watch: threads.x32_watch,
             feedback: threads.feedback,
+            following: threads.following,
             cards,
             _on_stop: on_stop,
         })
@@ -1070,6 +1079,9 @@ impl Drop for Console {
             let _ = t.join();
         }
         if let Some(t) = self.feedback.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.following.take() {
             let _ = t.join();
         }
         for t in self.iem_threads.drain(..) {

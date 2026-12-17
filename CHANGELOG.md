@@ -35,6 +35,249 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.33-Beta68] — 2026-12-16 (pre-release)
+
+Crates 0.4.33. Built on v0.4.32-Beta67. An offline desk follows a recording while it is
+still being made, on the same machine or another, and keeps its own mix as a version,
+stored on its machine or in the library as the operator chooses; a mixdown is written
+locally or straight into the library; a Node starts an offline desk before its recording is fetched.
+A program serving its own library drives its sync. Two security fixes: a cloud backup's
+keys were written into the audit, and a phone went on hearing its in-ear mix for up to
+30 s after its token was withdrawn. **If a real storage remote was set on an earlier
+build, change its keys.**
+
+### Added
+
+- **Following a recording being made:** an offline desk opens a recording another desk
+  is still making (it was refused): it plays and mixes what is there so far, about 1–2 s
+  behind, waits at the end of it (`soundcheck.waiting`) and goes on as more arrives,
+  reads the recording desk's markers as they change, exports ranges already recorded,
+  and carries on as an ordinary offline desk when the recording stops (event
+  `recording_finished {recording, seconds}`; nothing is reloaded). The state's
+  `soundcheck.following`; `Console::following`. Its mix is kept as a mix version
+  (`follow` when none is named, on this machine until it is stored in the library),
+  never in the recording desk's files.
+- **An offline desk on another machine starts before its recording is fetched:** the Node
+  keeps a mirror of the recording (every track in step, by byte ranges) and starts the
+  desk once each track has 10 s; the answer's `"mirror": {"done", "size", "following"}`
+  tells how far it is. A recording still being made at the library is mirrored as it
+  grows and followed. While a finished recording is still being fetched, the desk knows
+  its whole length (`soundcheck.seconds_whole`): a locate past what has arrived is taken
+  and playing waits there until the fetch reaches it. Mix versions stored in the library
+  on the mirror are sent back to the library's copy (`idn.library.recording_put`,
+  `Library::recording_put`: only `mix.NAME.jsonl` files, at most 16 MB), and one taken
+  away there (stored locally, or deleted) is taken out of it (`"remove": true`,
+  `Library::recording_take_out`) and not fetched again; one taken away at the library
+  from another machine is removed on the mirror too (kept, and sent back, when it was
+  changed there since it was last sent). `idn.library.recording`'s files say `mtime_ms`.
+
+- **Mix versions:** a recording has any number of mixes over its recorded moves, each a
+  file `mix.NAME.jsonl` (sets as moves, and `release` lines that give controls back to
+  the recorded moves). An offline desk opens one (`mix_open {name, store?}`,
+  `OfflineConfig::mix`, `idn mixer --offline DIR --mix NAME`): played over the recorded
+  moves, in mixdowns too, and where its touch is written; the recorded moves' file is
+  not written for it. `moves` and `moves_set` take `version`; `mix_delete`; the state's
+  `moves.version`. Hosted: `Console::{mix_open, mix_version, mix_delete}`; typed:
+  `Command::{MixOpen, MixDelete}`; `record::moves::{Version, VersionLine, versions}`.
+- **A version is stored locally or in the library, as the operator chooses.** Local: on
+  this machine only, in the machine's versions folder (`versions/RECORDING/`;
+  `ConsoleConfig::versions`, `OfflineConfig::versions`, the program's state folder by
+  default), never in the recording's folder, never sent anywhere. Library: with the
+  recording, in its folder (the library's copy, also from a mirror on another machine).
+  A new version starts local, and nothing goes to the library by itself. `mix_store
+  {recording?, name, to: "library" | "local", replace?}` moves one (`Console::mix_store`,
+  `Command::MixStore`; event `mix_stored`), refused over a version of that name already
+  there unless `replace` (the one replaced is kept as its `.bak`). The state's
+  `moves.store`; `"mixes": [{"name", "store"}]` in `GET /api/v1/recordings`;
+  `record::moves::{Store, listing, move_version}`.
+
+- **A library a program serves itself makes its own preview copies:**
+  `LibraryServer::make_previews(true)` makes the same copies, by the same rules and
+  settings, as IDN Data does for a Node's library: one at a time, stopped when the
+  library closes. `ffmpeg` and `ffprobe` come from IDN's programs folder, else the PATH;
+  when one is missing the call says which, `preview_maker()` and `space()`'s `previews`
+  (`made_here`, `error`) go on saying so, and nothing is attempted until it is there.
+  `preview_file(id)` is the copy to serve (with `proxy::file_answer`); `idn.library.proxy`
+  from such a library answers `{state, size, height}` (with a link once the host serves links, below). Another machine
+  of the site fetches a copy with `Library::proxy_fetch(id, to, progress)` (file id
+  `libproxy:<id>`), from any library.
+- **A token that joins as waiting:** an enrolment token is an approval: the machine
+  that joins with it is a machine of the site at once, with a site certificate, and is
+  sent what any machine is (settings, addresses, the cloud backup's plan and sign-in
+  when it says it holds something to copy). For a machine not yet trusted, mint the
+  token with `"waiting": true` (`POST /api/tokens`; `SiteManager::mint_token_waiting`):
+  its join is then only a request. It gets no certificate and nothing else until an
+  administrator admits it (`POST /api/tokens/{id}/admit`, `admit_waiting`) or refuses
+  it (`…/refuse`, `refuse_waiting`); it asks again every 10 s and joins by itself once
+  admitted. `GET /api/tokens` lists `waiting` and `asked`; `SiteManager::waiting()`;
+  the machine's link status has `waiting` and `waiting_error`; audit
+  `machine.waiting`, `machine.admit`, `machine.refuse`. The site's events tell each
+  request once, `join_waiting {token, fingerprint, machine, tags}`, and its end,
+  `join_waiting_ended {token, fingerprint, machine, admitted}` (typed:
+  `SiteEvent::JoinWaiting`, `SiteEvent::JoinWaitingEnded`; `events`, `events_wait` and
+  the push channel), so a host prompts for approval without polling.
+- **A mixdown stored locally or in the library:** `render {"store": "local" |
+  "library"}` (typed: `Command::Render { store }`; `render::Store`). Local (the default):
+  a new folder of the desk's exports folder, on this machine only. Library: a new folder
+  of the media library's `Exports/`, written there once (while it is made, in a hidden
+  folder the library passes over; nothing is left of a failed or cancelled one), where
+  the files are items of their kind. The end says `store`, and for the library
+  `library: {folder, items: [{what, file, path}]}`. The desk needs the library's folder
+  for it: `ConsoleConfig::library`, `OfflineConfig::library`, `--library DIR` on an
+  offline desk too; the Node gives it to its offline desk when the media folder is the
+  site's library. Refused at once: `"library"` without one, and `"local"` when the
+  exports folder lies inside the library. `Console::library_root()`.
+- **What is in the library's `Exports/` stays at its campus**, as recordings do: never
+  synced, fetched or pinned elsewhere, whatever set it is in. The catalog's items say
+  `local_only` (`Item::local_only`, `Entry::local_only()`, `index::{EXPORTS,
+  in_exports}`). A synced set named `Exports` arrives at another campus in
+  `Exports (synced)`. A copy that may travel is never merged into one in `Exports/`.
+- **A program serving its own library drives its sync:** `LibraryServer::sync_status`,
+  `sync_set`, `sync_options`, `sync_in_place`, `pins`, `fetch_here`, `choose` and
+  `item_state`, and the `local` ops `sync`, `sync_place`, `pins`, `fetch` and `choose`
+  (the same answers and refusals as the site's requests; a set or the sync's options
+  only for an administrator). Until now only a request over the site reached them.
+
+- **A recording in the desk's own folder renamed and deleted:** `recording_rename
+  {recording, name}` and `recording_delete {recording}` (`Console::recording_rename`,
+  `recording_delete`; `Command::RecordingRename`, `RecordingDelete`), refused while it is
+  being made, loaded in the soundcheck, moved or having its peaks made. One in the
+  library stays the library's to rename and delete.
+- **The recordings list says more:** each entry of `GET /api/v1/recordings`
+  (`Console::recordings`) has `growing`, `channels` (each track's desk channel, the
+  number `peaks` takes, with its name, input, files and size), `bytes`, `format` and
+  `start`; the recording being made is listed too.
+
+- **A library a program serves itself makes its own thumbnails:**
+  `LibraryServer::make_thumbnails(true)` makes the same thumbnails IDN Data makes for a
+  Node's library (a JPEG 320 pixels wide of each video, picture and sound file with a
+  cover, in `.library/thumbs/`), one at a time once an item's facts are read, and again
+  when its file changes. `idn.library.thumb` from such a library answers it;
+  `thumbnail_file(id)` is the file. A missing `ffmpeg` (or `ffprobe`, without a prober)
+  is named by the call, by `thumbnail_maker()` and by `space()`'s `thumbnails`
+  (`made_here`, `error`); nothing is attempted until it is there.
+- **Play links from a library a program serves itself:**
+  `LibraryServer::serve_links(listener, base_url)` serves links on a listener the host
+  binds, as the IDN Node does for its library: `idn.library.link`,
+  `idn.library.recording_link` and `idn.library.proxy` then answer `{url, expires}`
+  (`size` too for a recording's file and a preview copy), a 128-bit token good for 12 h,
+  `GET` and `HEAD` with byte ranges. It stops when the library closes.
+- **An item by its path:** `idn.library.item {"path"}` (`Library::item_at(path)`,
+  `LibraryServer::id_at(path)`) answers the item of a file, looking at the folder first
+  when the file was put there since the library's last look: how a program gets the
+  ids of a mixdown just stored in the library.
+- **A recording with a track that never came** opens with that track silent on its
+  input (`soundcheck.missing`); a desk following it takes the file in when it comes.
+  Exports leave it out and say `missing`.
+- A preview copy being made says how far it is: its `proxy` has `size`, the bytes made
+  so far.
+
+### Changed (breaking)
+
+- IDN Data's maker of preview copies is `idn_library::proxy::make` (`Copies`,
+  `CopyStore`, `make_copy`, `probe`, `can_make`); `make_copy` and `CopyMaker` take a stop
+  flag, and `server::room_for` is the room check for uploads and copies. A missing ffmpeg
+  is told as "no ffmpeg in IDN's programs folder (…) or on the PATH".
+- Files in a library's top-level `Exports/` are no longer synced between campuses, and a
+  synced set named `Exports` arrives in `Exports (synced)`.
+- `Console::moves` and `Console::moves_set` take a last argument, the mix version
+  (`None`: the recorded moves, as before); `Command::Moves` and `Command::MovesSet` have
+  the field `version`; `MoveChange` has the field `release` (and its `set` may be absent).
+- IDN Data's `library::thumbnail` moved into the library as
+  `idn_library::proxy::make::thumbnail(path, kind, duration, to, stop)`, with a stop
+  flag. IDN Data's thumbnails are unchanged.
+- A Node's offline desk writes its local mixdowns in the Node's state folder
+  (`offline-desk/exports`), no longer in the media folder's `Exports`.
+- A desk following a recording takes it as ended once its mark is gone or nothing of it
+  changed for 10 s (`record::GONE_AFTER`; it was a minute). The Node's mirror does the
+  same with the library's listing, and keeps its own mark fresh every 2 s.
+
+### Fixed
+
+- **Security: a cloud backup's sign-in was written in plain into the audit.** Setting the
+  backup's remote (`cloud_backup`, `SiteCommand::CloudBackup`, over HTTP or typed) wrote
+  an S3 remote's `access_key` and `secret_key`, or an rclone remote's connection string,
+  into the Site Manager's audit, and so into its store and the site's backups. Audits
+  now leave out every field named as a key or a secret (`*_key`, `*_key_id`, anything
+  with `secret`), a storage's connection string (`fs`), and any text with a sign-in
+  among its options. The remote itself was always kept sealed. **Lines already written
+  stay in the audit:** change the storage's keys if a real remote was set on an earlier
+  build.
+- **Security: a phone went on hearing its in-ear mix for up to 30 s after its token was
+  withdrawn.** The desk checked a listening phone's token again only every 30 s. It is
+  now checked at each of the phone's keepalives and every 2 s: a phone whose token is
+  withdrawn, revoked or expired stops getting the flow within about 1 s (2.1 s at most),
+  leaves the state's `iem.phones`, and is told at once (TOKEN_REFUSED); its keepalives
+  get the same answer. `iem_phone_dropped` has the field `error` (why, for `reason`
+  `token`). The in-ear receiver (Android too) then says `session: false` with the
+  error, empties its buffer and plays nothing, a multicast copy included, until a fresh
+  token is taken (`set_token`). The docs' "at most 16" in-ear mixes is 64, as built.
+- **A token issued right after a withdrawal was refused for its whole life.** A user's
+  tokens are withdrawn up to a whole second, and a token issued in that same second was
+  stamped before it. A token issued within 2 s after a withdrawal is now stamped at the
+  withdrawal's second, so it holds.
+- **Talkback's in-ear mixes are given whole.** `talkback {iem_mixes}` merged a given list
+  into the one before, entry by entry, so a shorter or empty list changed little or
+  nothing. The list given now replaces the one before; an empty list, or `"all"`, is
+  every mix. The typed `Command::Talkback` takes `"all"` too.
+- A soundcheck of the recording the desk is still making answered "failed to fill whole
+  buffer"; it now says the recording is still being recorded by this desk.
+- A preview copy being made is stopped at once when IDN Data or the library stops (it
+  ran on), and made again at the next start.
+- **On Windows a Node that was killed left its offline desk running,** holding its
+  ports. The desk is now in the Node's job and ends with it however the Node ends.
+- **A library's links named the machine's own loopback address on a network with no
+  default route** (a closed network), so another machine asking for a link
+  (`idn.library.link`, a recording's files, a preview copy) connected to itself. With no
+  route out, a link now names the machine's first network that is up; the Node's
+  `interface` setting still decides when it is set.
+- The library's sync status (`idn.library.sync`, `LibraryServer::sync_status`) says
+  `on_demand`.
+- **A font added by import, upload or sync had no names.** Its family, style and weight
+  were only read for a font found in the folder; `idn.library.fonts` and the item's
+  `font` stayed empty for one added with `LibraryServer::import`, an upload, or a fetch
+  from another campus. They are read at once now, and a font added on an earlier build gets
+  them shortly after the library opens.
+- An offline desk no longer leaves a TCP port of IDN's media range open to the network:
+  its own output, which is announced nowhere and never sent to, now listens on the
+  loopback address only. For a program's own such outputs: `PublisherConfig::local_only`
+  (`Sender::start_on`).
+- A desk following a recording whose desk was killed did not play the last second or
+  so, nor did exports made later: the final lengths now come from the files' sizes.
+- An offline desk on another machine never started when the recording named a track
+  that never reached the library: such a track is waited for 20 s at most once the
+  others are ready (not at all for a finished recording), then the desk starts without
+  it, and the answer's `missing` names it.
+- An offline desk on another machine started in the first seconds of the fetch did not
+  know the recording's whole length for up to 20 s, so a place past what was fetched
+  was not waited at.
+- A library a program serves itself kept a video whose `ffprobe` ran out of time as an
+  item without details for good: it is now probed again after 20 s, then after longer
+  waits up to 10 minutes.
+- An `ffmpeg` making a preview copy outlived a host killed mid-copy. Every `ffmpeg` and
+  `ffprobe` the library starts now ends with the program that started it.
+- **A recording whose desk was killed is put right where it lies.** Once nothing of it
+  changed for a minute, each track's WAV header is rewritten to what the file holds and
+  the mark that it is being made is removed (`idn_library::recording::finish_abandoned`):
+  by the library for its `Recordings/`, and by a live desk when it opens one of its own.
+  Copies made after that are read right by any program.
+- `idn-node join --token` with a waiting token says that it waits, not that it joined.
+- A preview copy deleted or cut short while its library was closed stayed listed as
+  ready and was never made again (a Node's library and one a program serves itself).
+  Copies are now checked at start and every 20 s, and when one is asked for: one that
+  is gone is no longer listed as ready, and is made again.
+- `idn-node status` shows a token join that waits for an administrator to admit the
+  machine, and why it ended when refused (the status has `<join_wait state error
+  site/>`); the Node's log says once when the wait starts, when the machine is
+  admitted, and when it is refused.
+- `idn-node status` said "authority not reachable right now" for a site joined by token
+  and reached over the site link; it now says the authority is reached over the link.
+- A library a program serves without play links answered a request for one as if it
+  were no library; it now refuses with "this library serves no play links"
+  (`server::NO_LINKS`, `LibraryServer::answer`).
+- An offline desk asked for on another machine (`<offline_desk to="…"/>`) was refused
+  when the machine named was the one asked; it now starts its own.
+
 ## [v0.4.32-Beta67] — 2026-12-15 (pre-release)
 
 Crates 0.4.32. Built on v0.4.31-Beta66: recording and studio work on the sound desk.

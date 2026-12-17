@@ -90,17 +90,22 @@ impl Phone {
 
     /// The next REPLY within 2 s (audio skipped).
     fn reply(&self) -> wire::Reply {
-        let end = Instant::now() + Duration::from_secs(2);
+        self.reply_within(Duration::from_secs(2)).expect("no reply")
+    }
+
+    /// The next REPLY within `d`, if one comes (audio skipped).
+    fn reply_within(&self, d: Duration) -> Option<wire::Reply> {
+        let end = Instant::now() + d;
         let mut buf = [0u8; 2048];
         while Instant::now() < end {
             if let Ok((n, _)) = self.sock.recv_from(&mut buf)
                 && let Some(Packet::Reply(r)) = wire::parse(&buf[..n])
             {
                 assert_eq!(r.client, self.client);
-                return r;
+                return Some(r);
             }
         }
-        panic!("no reply");
+        None
     }
 
     fn subscribe(&self, flags: u8, token: &str) -> wire::Reply {
@@ -367,6 +372,8 @@ fn phones_need_a_token_and_a_place() {
     c.desk(&serde_json::json!({"iem_control": false})).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(c.state()["iem"]["phones"].as_array().unwrap().len(), 2);
+    // Its phone is told why at once.
+    assert_eq!(x.reply().status, Status::NotAllowed);
     c.desk(&serde_json::json!({"iem_control": true})).unwrap();
     // Kept alive, a session stays; not, it ends.
     let end = Instant::now() + Duration::from_millis(3500);
@@ -518,7 +525,7 @@ fn snapshots_hold_iem_mixes_only_when_asked() {
 }
 
 /// The mixes' commands: add (an id from the name, or given), partial updates, delete;
-/// at most 16; every change a new state version.
+/// at most [`crate::iem::MAX_MIXES`]; every change a new state version.
 #[test]
 fn iem_mixes_are_kept_on_the_desk() {
     let c = console("IEM mixes test", |cfg| cfg.iem.port = None);
@@ -614,6 +621,206 @@ fn a_phone_going_quiet_is_an_event() {
     );
     assert_eq!(e["client"], format!("{:016x}", 31));
     assert_eq!(c.state()["iem"]["phones"].as_array().map(Vec::len), Some(0));
+}
+
+/// A site whose options change while the desk runs (a user's tokens withdrawn): a token
+/// check for a desk on machine `m1` reading them at each check, the options, and a maker
+/// of the desk's tokens (`tok(user, scope, issued, life)`, Unix seconds and seconds).
+#[allow(clippy::type_complexity)]
+fn changing_site_tokens() -> (
+    Arc<idn_web::TokenCheck>,
+    Arc<std::sync::Mutex<idn_open_protocol::trust::SiteOptions>>,
+    impl Fn(&str, &str, u64, u64) -> String,
+) {
+    use idn_open_protocol::trust::SiteOptions;
+    use idn_open_protocol::trust::pki::KeyFile;
+    use idn_open_protocol::trust::token::{self, Claims, Scope};
+    use idn_web::{SiteKeys, TokenCheck};
+    let key = KeyFile::generate().unwrap();
+    let site = key.fingerprint()[..16].to_owned();
+    let opts: Arc<std::sync::Mutex<SiteOptions>> = Arc::default();
+    let (public, s2, o2) = (key.public, site.clone(), opts.clone());
+    let check = TokenCheck::builder("desk")
+        .keys(move || {
+            Some(SiteKeys {
+                ca_public: public,
+                site: s2.clone(),
+                machine: "m1".into(),
+                options: Arc::new(o2.lock().unwrap().clone()),
+            })
+        })
+        .build();
+    let tok = move |sub: &str, scope: &str, iat: u64, life: u64| {
+        let c = Claims::new(
+            &site,
+            sub,
+            sub,
+            "desk",
+            "m1",
+            Scope::parse(scope).unwrap(),
+            iat,
+            life,
+        )
+        .unwrap();
+        token::sign(&c, &key).unwrap()
+    };
+    (check, opts, tok)
+}
+
+/// A desk taking only site tokens (`check`) with a tone on channel 1, marked for the IEM
+/// flow, and a mix "drums" of it; its session timeout far longer than the tests' waits
+/// (a phone dropped is its token's doing, not the timeout's).
+fn withdrawal_desk(name: &str, check: Arc<idn_web::TokenCheck>) -> (Arc<Console>, Feeder) {
+    let c = console(name, |cfg| {
+        cfg.token_check = Some(check);
+        cfg.iem.trust_loopback = false;
+        cfg.iem.timeout = Duration::from_secs(60);
+    });
+    let f = feed(&c, 1, 1, 0.25);
+    c.channel(1, &json!({"name": "Kick", "iem": true})).unwrap();
+    assert_eq!(c.iem_mix_add("Drums", None).unwrap(), "drums");
+    c.iem_mix(&json!({"id": "drums", "channels": {"1": {"level_db": 0.0}}}))
+        .unwrap();
+    (c, f)
+}
+
+/// Whether the desk's state lists a phone of `user`.
+fn phone_listed(c: &Console, user: &str) -> bool {
+    c.state()["iem"]["phones"]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|p| p["user"] == user))
+}
+
+/// The desk's `iem_phone_dropped` event for session `client` (waited for).
+fn dropped_event(c: &Console, client: u64) -> Value {
+    let mut found = None;
+    wait_for("the iem_phone_dropped event", || {
+        found =
+            c.failure_events().since(0).0.into_iter().find(|e| {
+                e["event"] == "iem_phone_dropped" && e["client"] == format!("{client:016x}")
+            });
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+/// A phone listening while the site withdraws its user's tokens (the user's "not before"
+/// moved, as the site does at a withdrawal), sending no keepalive meanwhile: within a few
+/// seconds the desk stops sending it the flow, drops it from `iem.phones`, raises
+/// `iem_phone_dropped` with the reason, and tells the phone, at once and at its next
+/// keepalive; a subscribe with the same token is refused. A fresh token joins again.
+#[test]
+fn a_phone_whose_token_is_withdrawn_is_dropped() {
+    use idn_open_protocol::trust::OptionScope;
+    use idn_open_protocol::trust::token::not_before_key;
+    let (check, opts, tok) = changing_site_tokens();
+    let (c, _f) = withdrawal_desk("IEM withdrawn test", check);
+    let user = "phone:abc";
+    let now = idn_common::epoch::secs();
+    let old = tok(user, "iem:drums", now - 10, 600);
+    let phone = Phone::new(&c, 41);
+    let r = phone.subscribe(wire::WANT_UNICAST, &old);
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(phone_listed(&c, user));
+    wait_for("the flow at the phone", || {
+        !phone.audio(Duration::from_millis(300)).is_empty()
+    });
+    // The site withdraws the user's tokens: those issued before now.
+    opts.lock()
+        .unwrap()
+        .set(
+            &OptionScope::Site,
+            &not_before_key(user),
+            &now.to_string(),
+            "",
+        )
+        .unwrap();
+    let withdrawn = Instant::now();
+    // The phone told at once (the flow's packets until then skipped).
+    let mut told = None;
+    idn_common::testing::wait_for("the refusal at the phone", Duration::from_secs(10), || {
+        told = phone.reply_within(Duration::from_millis(200));
+        told.is_some()
+    });
+    let told = told.unwrap();
+    assert_eq!(told.status, Status::TokenRefused, "{}", told.message);
+    assert!(told.message.contains("withdrawn"), "{}", told.message);
+    // (Within the recheck's period and the sweep's, with room for a busy machine.)
+    assert!(
+        withdrawn.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        withdrawn.elapsed()
+    );
+    assert!(!phone_listed(&c, user));
+    let e = dropped_event(&c, 41);
+    assert_eq!(
+        (e["reason"].as_str(), e["user"].as_str(), e["mix"].as_str()),
+        (Some("token"), Some(user), Some("drums")),
+        "{e}"
+    );
+    assert!(
+        e["error"].as_str().is_some_and(|m| m.contains("withdrawn")),
+        "{e}"
+    );
+    // The flow no longer reaches it (what was on its way aside).
+    phone.audio(Duration::from_millis(200));
+    assert!(phone.audio(Duration::from_millis(800)).is_empty());
+    // Its next keepalive is refused the same way (not "subscribe again"), and a subscribe
+    // with its old token too.
+    assert_eq!(phone.keepalive().status, Status::TokenRefused);
+    assert_eq!(
+        phone.subscribe(wire::WANT_UNICAST, &old).status,
+        Status::TokenRefused
+    );
+    assert!(!phone_listed(&c, user));
+    // A fresh token, issued since: the phone listens again.
+    let fresh = tok(user, "iem:drums", now, 600);
+    let r = phone.subscribe(wire::WANT_UNICAST, &fresh);
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(phone_listed(&c, user));
+    wait_for("the flow at the phone again", || {
+        !phone.audio(Duration::from_millis(300)).is_empty()
+    });
+    assert_eq!(phone.keepalive().status, Status::Ok);
+}
+
+/// A token whose life ends while its phone listens and keeps its session alive: at a
+/// keepalive soon after (each checks the token again) the session ends, the keepalive is
+/// refused with why, the flow stops, and the event says so.
+#[test]
+fn a_phone_whose_token_expires_is_dropped() {
+    let (check, _opts, tok) = changing_site_tokens();
+    let (c, _f) = withdrawal_desk("IEM expiry test", check);
+    let user = "phone:def";
+    // Taken until a few seconds from now (its expiry, and the clocks' allowed difference).
+    let now = idn_common::epoch::secs();
+    let life = 100 - idn_open_protocol::trust::token::SKEW + 4;
+    let short = tok(user, "iem:drums", now - 100, life);
+    let phone = Phone::new(&c, 42);
+    let r = phone.subscribe(wire::WANT_UNICAST, &short);
+    assert_eq!(r.status, Status::Ok, "{}", r.message);
+    assert!(phone_listed(&c, user));
+    // Kept alive until the desk refuses it.
+    let end = Instant::now() + Duration::from_secs(15);
+    let refused = loop {
+        assert!(Instant::now() < end, "the expired token still listens");
+        let r = phone.keepalive();
+        if r.status != Status::Ok {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(refused.status, Status::TokenRefused, "{}", refused.message);
+    assert!(refused.message.contains("expired"), "{}", refused.message);
+    assert!(!phone_listed(&c, user));
+    let e = dropped_event(&c, 42);
+    assert_eq!(e["reason"], "token", "{e}");
+    assert!(
+        e["error"].as_str().is_some_and(|m| m.contains("expired")),
+        "{e}"
+    );
+    phone.audio(Duration::from_millis(200));
+    assert!(phone.audio(Duration::from_millis(800)).is_empty());
 }
 
 /// The multicast copy leaves by the interface asked for (IP_MULTICAST_IF, idn-iem.md

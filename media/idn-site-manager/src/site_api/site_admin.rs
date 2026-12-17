@@ -24,20 +24,34 @@ pub(crate) struct MintAsk {
     pub tags: BTreeMap<String, String>,
     /// Hours the token is valid (24 when not given; at least 0.01, at most a year).
     pub hours: Option<f64>,
+    /// The machine joins as waiting: an administrator admits it before it is a machine
+    /// of the site.
+    pub waiting: bool,
 }
 
-/// `POST /api/tokens {name?, tags?, hours?}` (admins): an enrolment token minted by `by`;
-/// audited `token.mint`. `{token, id, name, tags, expires_ms}`: the token's text given
-/// this once.
+/// `POST /api/tokens {name?, tags?, hours?, waiting?}` (admins): an enrolment token minted
+/// by `by`; audited `token.mint`. `{token, id, name, tags, expires_ms, waiting}`: the
+/// token's text given this once. With `waiting`, the machine that joins with it only asks:
+/// it is a machine of the site once an administrator admits it ([`token_decide`]).
 pub(crate) async fn token_mint(
     sm: &SiteManager,
     ask: MintAsk,
     by: &str,
 ) -> Result<serde_json::Value, ApiError> {
     let hours = ask.hours.unwrap_or(24.0).clamp(0.01, 24.0 * 366.0);
-    let MintAsk { name, tags, .. } = ask;
+    let MintAsk {
+        name,
+        tags,
+        waiting,
+        ..
+    } = ask;
     let (text, rec) = off_workers(sm, move |sm| {
-        sm.mint_token(name, tags, Duration::from_secs_f64(hours * 3600.0))
+        let ttl = Duration::from_secs_f64(hours * 3600.0);
+        if waiting {
+            sm.mint_token_waiting(name, tags, ttl)
+        } else {
+            sm.mint_token(name, tags, ttl)
+        }
     })
     .await?;
     sm.audit(
@@ -45,7 +59,7 @@ pub(crate) async fn token_mint(
         "",
         "token.mint",
         serde_json::json!({ "id": rec.id, "name": rec.name, "tags": rec.tags,
-            "expires_ms": rec.expires_ms }),
+            "expires_ms": rec.expires_ms, "waiting": rec.waiting }),
     );
     Ok(serde_json::json!({
         "token": text,
@@ -53,11 +67,14 @@ pub(crate) async fn token_mint(
         "name": rec.name,
         "tags": rec.tags,
         "expires_ms": rec.expires_ms,
+        "waiting": rec.waiting,
     }))
 }
 
 /// `GET /api/tokens` (admins): the enrolment tokens kept, never their secret:
-/// `[{id, name, tags, created_ms, expires_ms, used_by}]`.
+/// `[{id, name, tags, created_ms, expires_ms, used_by, waiting, asked}]`; `asked`
+/// (`{name, asked_ms, decision}`) is the request of the machine in `used_by` made with a
+/// waiting token: `decision` null while it waits.
 pub(crate) fn tokens_list(sm: &SiteManager) -> Result<Vec<serde_json::Value>, ApiError> {
     Ok(sm
         .tokens()?
@@ -65,10 +82,44 @@ pub(crate) fn tokens_list(sm: &SiteManager) -> Result<Vec<serde_json::Value>, Ap
         .map(|t| {
             serde_json::json!({
                 "id": t.id, "name": t.name, "tags": t.tags, "created_ms": t.created_ms,
-                "expires_ms": t.expires_ms, "used_by": t.used_by,
+                "expires_ms": t.expires_ms, "used_by": t.used_by, "waiting": t.waiting,
+                "asked": t.asked.as_ref().map(|a| serde_json::json!({
+                    "name": a.name, "asked_ms": a.asked_ms, "decision": a.decision })),
             })
         })
         .collect())
+}
+
+/// `POST /api/tokens/{id}/admit` and `…/refuse` (admins): the machine waiting on token
+/// `id` admitted or refused by `by`; audited `machine.admit` / `machine.refuse`. No
+/// undecided request on that token: 404.
+pub(crate) async fn token_decide(
+    sm: &SiteManager,
+    id: &str,
+    admit: bool,
+    by: &str,
+) -> Result<(), ApiError> {
+    let id2 = id.to_owned();
+    let found = off_workers(sm, move |sm| {
+        if admit {
+            sm.admit_waiting(&id2)
+        } else {
+            sm.refuse_waiting(&id2)
+        }
+    })
+    .await?;
+    if !found {
+        return Err(ApiError::NotFound(
+            "no machine waiting on that token".into(),
+        ));
+    }
+    let action = if admit {
+        "machine.admit"
+    } else {
+        "machine.refuse"
+    };
+    sm.audit(by, "", action, serde_json::json!({ "id": id }));
+    Ok(())
 }
 
 /// `DELETE /api/tokens/{id}` (admins): enrolment token `id` withdrawn by `by`; audited

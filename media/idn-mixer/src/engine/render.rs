@@ -1,7 +1,10 @@
 //! Exports (§M.33): an offline desk runs a recording through its channels as fast as the
 //! machine allows, with no clock, and writes what was asked for (the main mix, mix
 //! buses, stems, the tracks themselves) into a folder of files. One at a time; more wait
-//! their turn.
+//! their turn. The folder is the desk's exports folder's, on this machine only, or, asked
+//! (`store: "library"`), the media library's `Exports/`, where its look finds the files
+//! as items that stay on this campus: written there once, in a hidden folder the look
+//! passes over, given its name when the export is done.
 //!
 //! While a pass runs it has the desk: the clock thread stands by ([`Renders::parks_clock`])
 //! and the pass reads each block from the recording's files itself, so a slow disk or a
@@ -9,10 +12,12 @@
 //! for want of time).
 
 use super::{Console, Shared};
-use crate::record::{Session, markers::MarkerList};
+use crate::record::Session;
+use crate::record::markers::{Marker, MarkerList};
 use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
-use crate::render::{Pos, Spec, What, plain_name, to_plain_name};
+use crate::render::{Pos, Spec, Store, What, plain_name, to_plain_name};
 use idn_common::sync::LockOk as _;
+use idn_library::index::EXPORTS;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -27,12 +32,18 @@ const PLUGIN_WAIT: Duration = Duration::from_secs(10);
 /// Sound run through the desk before the range, seconds: its dynamics and tails are
 /// where they would be had it played up to there.
 const PRE_ROLL_S: u64 = 2;
+/// What an export's folder says of it, beside its files (`render_done`'s fields).
+const ABOUT: &str = "export.json";
+/// A hidden folder of an export in the library this long untouched was left by a desk
+/// that stopped while it wrote it.
+const PART_STALE: Duration = Duration::from_secs(60);
 
 /// An export asked for.
 struct Job {
     id: u64,
     recording: String,
     dir: PathBuf,
+    /// The folder its own is made in: the exports folder, or the library's `Exports/`.
     root: PathBuf,
     spec: Spec,
 }
@@ -151,7 +162,10 @@ impl Console {
     /// Asks for an export (`render`'s fields: [`Spec::from_json`], and `recording`, the
     /// recording's folder name; without it, the one the soundcheck has loaded): `{"id"}`.
     /// It starts when those asked for before it are done; `render_done` or
-    /// `render_failed` tells its end. On an offline desk only.
+    /// `render_failed` tells its end. On an offline desk only. `store`: `"local"`, a new
+    /// folder of the exports folder (refused when that folder is in the media library);
+    /// `"library"`, a new folder of the library's `Exports/` (the end's `library` says
+    /// where), refused at once when the desk has no library.
     pub fn render(&self, v: &Value) -> Result<Value, String> {
         let sh = &self.shared;
         if !sh.cfg.offline {
@@ -174,13 +188,27 @@ impl Console {
         let dir = self.recording_dir(&recording)?;
         self.not_moving(&dir)?;
         // Every file there and readable now: an export never renders a missing part as
-        // silence.
-        let s = Session::open(&dir).map_err(|e| format!("{recording}: {e}"))?;
+        // silence. (A track the manifest names whose file isn't there is left out of it,
+        // and said: `missing`.)
+        let s = Session::open_now(&dir).map_err(|e| format!("{recording}: {e}"))?;
         if s.rate != sh.rate {
             return Err(format!(
                 "{recording} is at {} Hz and this desk at {} Hz",
                 s.rate, sh.rate
             ));
+        }
+        // A recording still being made (§M.36): refused at once when nothing of the range
+        // is there yet (the pass holds it to what is there as it starts).
+        if s.following() {
+            let markers = MarkerList::load(&dir, s.rate)
+                .map(|l| l.markers)
+                .unwrap_or_default();
+            range(&spec, s.frames, s.rate, &markers, &recording).map_err(|e| {
+                format!(
+                    "{e}: {recording} is being made, {:.1} s of it there so far",
+                    s.frames as f64 / f64::from(s.rate.max(1))
+                )
+            })?;
         }
         if spec.format.encoded() && ffmpeg().is_none() {
             return Err(
@@ -188,7 +216,14 @@ impl Console {
                     .into(),
             );
         }
-        let root = self.exports_dir();
+        let root = self.export_root(spec.store)?;
+        // (Told when asked, for a name given: one made up is checked when it is made.)
+        if spec.store == Store::Library
+            && let Some(n) = &spec.name
+            && let Some(busy) = part_busy(&part_dir(&root, n))
+        {
+            return Err(busy);
+        }
         let mut g = sh.render.inner.lock_ok();
         if g.queue.len() >= QUEUE_MAX {
             return Err(format!("{QUEUE_MAX} exports are waiting already"));
@@ -239,10 +274,75 @@ impl Console {
 
     /// The exports: `{"running": {id, recording, what, format, done, speed} | null,
     /// "queued": [...], "last": {id, ok, …} | null}`; `done` 0 to 1, `speed` in times
-    /// real time.
+    /// real time. Done, `store` says where it went; one stored in the library has
+    /// `library`: `{"folder", "items": [{"what", "file", "path"}]}` (library paths).
     pub fn render_state(&self) -> Value {
         self.shared.render.state()
     }
+
+    /// The folder an export stored at `store` is made in: the exports folder, refused
+    /// when it is in the media library (its files would be items there, made as they
+    /// are written); the library's `Exports/`, refused when the desk has no library.
+    /// Nothing is made here: a folder not there yet is compared as it will be
+    /// ([`real_path`]).
+    fn export_root(&self, store: Store) -> Result<PathBuf, String> {
+        let library = self.library_root();
+        match store {
+            Store::Local => {
+                let root = self.exports_dir();
+                if let Some(lib) = &library
+                    && library_path(lib, &root).is_some()
+                {
+                    return Err(format!(
+                        "store: the exports folder {} is in the media library: give the desk \
+                         an exports folder outside the library",
+                        root.display()
+                    ));
+                }
+                Ok(root)
+            }
+            Store::Library => library.map(|l| l.join(EXPORTS)).ok_or_else(|| {
+                "store: this desk has no media library to publish in (an offline desk is \
+                 started with one: --library)"
+                    .to_owned()
+            }),
+        }
+    }
+}
+
+/// `p` as the file system names it (links followed): its nearest folder that is there
+/// canonicalised, the rest of it (not there yet) after that as given.
+fn real_path(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(mut real) = at.canonicalize() {
+            real.extend(rest.iter().rev());
+            return real;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(up), Some(name)) => {
+                rest.push(name.to_owned());
+                at = if up.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    up
+                };
+            }
+            _ => return p.to_owned(),
+        }
+    }
+}
+
+/// `p` as a path in the library at `lib` (`/` between folders; "" the library itself),
+/// when it is in it.
+fn library_path(lib: &Path, p: &Path) -> Option<String> {
+    let rel = real_path(p).strip_prefix(real_path(lib)).ok()?.to_owned();
+    let parts: Vec<String> = rel
+        .iter()
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
 }
 
 fn ffmpeg() -> Option<PathBuf> {
@@ -272,12 +372,15 @@ fn work(sh: &Arc<Shared>) {
         let last = match result {
             Ok(mut v) => {
                 v["ok"] = json!(true);
-                sh.events.emit(
-                    "render_done",
-                    "info",
-                    &format!("Export of {:?} done", job.recording),
-                    v.clone(),
-                );
+                let said = match job.spec.store {
+                    Store::Local => format!("Export of {:?} done", job.recording),
+                    Store::Library => format!(
+                        "Export of {:?} done, in the library's {}",
+                        job.recording,
+                        v["library"]["folder"].as_str().unwrap_or("")
+                    ),
+                };
+                sh.events.emit("render_done", "info", &said, v.clone());
                 v
             }
             Err(e) => {
@@ -344,6 +447,74 @@ fn name_time(frames: u64, rate: u32) -> String {
     format!("{}h{:02}m{:02}s", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// The hidden folder an export to the library is written in, beside the one it becomes
+/// (the library's look passes over a name with a leading dot).
+fn part_dir(root: &Path, name: &str) -> PathBuf {
+    root.join(format!(".{name}.part"))
+}
+
+/// The hidden folder `part` made, empty: one there already left by a desk that stopped
+/// while it wrote it (nothing in it changed for [`PART_STALE`]) taken away first; one
+/// still being written refused.
+fn make_part(part: &Path) -> Result<(), String> {
+    let said = |e: std::io::Error| format!("{}: {e}", part.display());
+    if let Some(root) = part.parent() {
+        std::fs::create_dir_all(root).map_err(said)?;
+    }
+    if part.is_dir() {
+        if let Some(busy) = part_busy(part) {
+            return Err(busy);
+        }
+        std::fs::remove_dir_all(part).map_err(said)?;
+    }
+    std::fs::create_dir(part).map_err(said)
+}
+
+/// Why the hidden folder `part` can't be taken now: it is there and something in it
+/// changed within [`PART_STALE`] (an export of that name being written).
+fn part_busy(part: &Path) -> Option<String> {
+    (part.is_dir() && changed_within(part, PART_STALE, 0)).then(|| {
+        format!(
+            "an export of that name is being made in the library ({}): another name, or a \
+             moment later",
+            part.display()
+        )
+    })
+}
+
+/// Whether the folder `dir`, or anything in it (two folders deep), changed within
+/// `within`.
+fn changed_within(dir: &Path, within: Duration, depth: usize) -> bool {
+    let fresh = |m: &std::fs::Metadata| {
+        m.modified()
+            .is_ok_and(|t| t.elapsed().map_or(true, |age| age < within))
+    };
+    if std::fs::metadata(dir).is_ok_and(|m| fresh(&m)) {
+        return true;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.metadata().is_ok_and(|m| {
+                fresh(&m)
+                    || (m.is_dir() && depth < 2 && changed_within(&e.path(), within, depth + 1))
+            })
+        })
+}
+
+/// The hidden folder `part`, its export done, given the name of the empty folder `to`
+/// kept for it.
+fn put_in_place(part: &Path, to: &Path) -> Result<(), String> {
+    if std::fs::rename(part, to).is_ok() {
+        return Ok(());
+    }
+    // (Where a folder isn't renamed over an empty one: that one taken away first.)
+    let _ = std::fs::remove_dir(to);
+    std::fs::rename(part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
 /// A new folder `name` in `root` (` (2)`, ` (3)`… when taken).
 fn fresh_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -362,15 +533,15 @@ fn fresh_dir(root: &Path, name: &str) -> Result<PathBuf, String> {
     Err(format!("{name}: too many exports of that name"))
 }
 
-/// One export: the folder made and filled; what it holds. On an error the folder is
-/// taken away again.
-fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
-    let spec = &job.spec;
-    let mut session = Session::open(&job.dir).map_err(|e| format!("{}: {e}", job.recording))?;
-    let rate = session.rate;
-    let markers = MarkerList::load(&job.dir, rate)
-        .map(|l| l.markers)
-        .unwrap_or_default();
+/// The range `spec` asks for, frames, in a recording `len` frames long at `rate` with
+/// `markers`: `from` and `to` held to its length; refused when nothing is in it.
+fn range(
+    spec: &Spec,
+    len: u64,
+    rate: u32,
+    markers: &[Marker],
+    recording: &str,
+) -> Result<(u64, u64), String> {
     let at = |p: Option<Pos>, or: u64| -> Result<u64, String> {
         Ok(match p {
             None => or,
@@ -379,14 +550,29 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
                 .iter()
                 .find(|m| u64::from(m.id) == id)
                 .map(|m| m.at_samples)
-                .ok_or_else(|| format!("no marker {id} in {}", job.recording))?,
+                .ok_or_else(|| format!("no marker {id} in {recording}"))?,
         }
-        .min(session.frames))
+        .min(len))
     };
-    let (a, b) = (at(spec.from, 0)?, at(spec.to, session.frames)?);
+    let (a, b) = (at(spec.from, 0)?, at(spec.to, len)?);
     if a >= b {
         return Err("nothing in that range".into());
     }
+    Ok((a, b))
+}
+
+/// One export: the folder made and filled; what it holds. On an error the folder is
+/// taken away again. Of a recording still being made, what is there as it starts. In the
+/// library, written in a hidden folder that is given the export's name once it is done
+/// (its look never takes in half of one).
+fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
+    let spec = &job.spec;
+    let mut session = Session::open_now(&job.dir).map_err(|e| format!("{}: {e}", job.recording))?;
+    let rate = session.rate;
+    let markers = MarkerList::load(&job.dir, rate)
+        .map(|l| l.markers)
+        .unwrap_or_default();
+    let (a, b) = range(spec, session.frames, rate, &markers, &job.recording)?;
     let frames = b - a;
     let chapters: Vec<Chapter> = if spec.chapters {
         markers
@@ -401,7 +587,8 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
         Vec::new()
     };
     let name = spec.name.clone().unwrap_or_else(|| {
-        if (a, b) == (0, session.frames) {
+        // (A recording being made: never named as if whole.)
+        if (a, b) == (0, session.frames) && !session.following() {
             to_plain_name(&job.recording)
         } else {
             to_plain_name(&format!(
@@ -412,11 +599,38 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
             ))
         }
     });
-    let dir = fresh_dir(&job.root, &name)?;
+    let library = spec.store == Store::Library;
+    let dir = if library {
+        let part = part_dir(&job.root, &name);
+        make_part(&part)?;
+        part
+    } else {
+        fresh_dir(&job.root, &name)?
+    };
+    let missing = session.missing();
     let r = fill(sh, job, &mut session, (a, b), &chapters, &dir).and_then(|files| {
-        let v = json!({
-            "id": job.id, "recording": job.recording, "folder": dir.to_string_lossy(),
-            "name": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+        // The folder it ends in (in the library, kept for it now: its name is known).
+        let at = if library {
+            fresh_dir(&job.root, &name)?
+        } else {
+            dir.clone()
+        };
+        let made = at
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // In the library: its sound files by their paths there, as its look lists them.
+        let folder = format!("{EXPORTS}/{made}");
+        let items: Vec<Value> = files
+            .iter()
+            .map(|f| {
+                let file = f["file"].as_str().unwrap_or("");
+                json!({"what": f["what"], "file": file, "path": format!("{folder}/{file}")})
+            })
+            .collect();
+        let mut v = json!({
+            "id": job.id, "recording": job.recording, "folder": at.to_string_lossy(),
+            "name": made, "store": spec.store.name(),
             "rate": rate,
             "from_s": a as f64 / f64::from(rate), "to_s": b as f64 / f64::from(rate),
             "seconds": frames as f64 / f64::from(rate),
@@ -424,10 +638,27 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
             "chapters": chapters.iter().map(|c| json!({"at_s": c.at_s, "name": c.name}))
                 .collect::<Vec<_>>(),
         });
-        let about = dir.join("export.json");
-        std::fs::write(&about, serde_json::to_vec_pretty(&v).unwrap_or_default())
-            .map_err(|e| format!("{}: {e}", about.display()))?;
-        Ok(v)
+        if !missing.is_empty() {
+            v["missing"] = json!(missing);
+        }
+        if library {
+            v["library"] = json!({"folder": folder, "items": items});
+        }
+        let about = dir.join(ABOUT);
+        let placed = std::fs::write(&about, serde_json::to_vec_pretty(&v).unwrap_or_default())
+            .map_err(|e| format!("{}: {e}", about.display()))
+            .and_then(|()| {
+                if library {
+                    put_in_place(&dir, &at)
+                } else {
+                    Ok(())
+                }
+            });
+        if placed.is_err() && library {
+            // (Kept for it a moment ago, still empty.)
+            let _ = std::fs::remove_dir(&at);
+        }
+        placed.map(|()| v)
     });
     if r.is_err() {
         // (Made by this pass a moment ago: nothing of anyone else's is in it.)
@@ -459,7 +690,14 @@ fn fill(
         let d = sh.desk.lock_ok();
         (d.block(), d.io().0, d.io().1, d.settings_arc())
     };
-    let fed = session.inputs();
+    // (A track whose file isn't there feeds nothing: no stem or track of silence is made
+    // for it; the end says it, `missing`.)
+    let gone = session.missing_inputs();
+    let fed: Vec<usize> = session
+        .inputs()
+        .into_iter()
+        .filter(|i| !gone.contains(i))
+        .collect();
     // What each lane is: its file and where its sound comes from.
     let mut plan: Vec<(What, String, Src, usize)> = Vec::new();
     for &w in &spec.what {
@@ -483,7 +721,7 @@ fn fill(
                 }
             }
             What::Tracks => {
-                for (&input, label) in fed.iter().zip(session.labels()) {
+                for (&input, label) in fed.iter().zip(session.labels_there()) {
                     let label = label.split(" → ").next().unwrap_or("").to_owned();
                     let label = to_plain_name(&format!("{:02} {label}", input + 1));
                     plan.push((

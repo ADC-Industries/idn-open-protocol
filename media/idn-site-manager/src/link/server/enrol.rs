@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// What a join's token check found.
+enum Redeem {
+    /// Enrol it: the token's record, its secret, and the machine's entry taken off the
+    /// revoked list (put back if the enrolment is refused).
+    Go(Box<TokenRecord>, [u8; 32], Option<Vec<u8>>),
+    /// A waiting token not decided yet: its record, its secret, and whether this
+    /// asking was the first.
+    Wait(Box<TokenRecord>, [u8; 32], bool),
+}
+
 impl SiteManager {
     /// Mints a token valid for `ttl`, giving the machine `name` (if set) and `tags`
     /// (checked as [`set_tags`](Self::set_tags) checks them: the machine gets them as
@@ -13,6 +23,95 @@ impl SiteManager {
         name: Option<String>,
         tags: BTreeMap<String, String>,
         ttl: Duration,
+    ) -> io::Result<(String, TokenRecord)> {
+        self.mint(name, tags, ttl, false)
+    }
+
+    /// As [`mint_token`](Self::mint_token), for a machine that is not yet trusted: its
+    /// join with this token is only a request ([`waiting`](Self::waiting)). It gets no
+    /// certificate, is no machine of the site and is sent nothing until an administrator
+    /// admits it ([`admit_waiting`](Self::admit_waiting)); it asks again by itself and is enrolled at its
+    /// first asking after that. The request must be made before the token runs out; it
+    /// then stands for as long as the token's record is kept ([`Config::tokens_kept`]).
+    pub fn mint_token_waiting(
+        &self,
+        name: Option<String>,
+        tags: BTreeMap<String, String>,
+        ttl: Duration,
+    ) -> io::Result<(String, TokenRecord)> {
+        self.mint(name, tags, ttl, true)
+    }
+
+    /// The requests made with waiting tokens that nobody has decided yet, newest first:
+    /// each token's record, with the machine in `used_by` and its request in `asked`.
+    pub fn waiting(&self) -> io::Result<Vec<TokenRecord>> {
+        Ok(self
+            .tokens()?
+            .into_iter()
+            .filter(|t| {
+                t.used_by.is_some() && t.asked.as_ref().is_some_and(|a| a.decision.is_none())
+            })
+            .collect())
+    }
+
+    /// Admits the machine waiting on token `id`: it is enrolled when it next asks (within
+    /// seconds while it runs). Whether there was such a request, undecided.
+    pub fn admit_waiting(&self, id: &str) -> io::Result<bool> {
+        self.decide_waiting(id, true)
+    }
+
+    /// Refuses the machine waiting on token `id`: its next asking is told so, and the
+    /// token is spent. Whether there was such a request, undecided.
+    pub fn refuse_waiting(&self, id: &str) -> io::Result<bool> {
+        self.decide_waiting(id, false)
+    }
+
+    fn decide_waiting(&self, id: &str, admit: bool) -> io::Result<bool> {
+        let decided = self.0.store.write(|w| {
+            let rec: Option<TokenRecord> = w
+                .get(TOKENS, id)?
+                .and_then(|v| serde_json::from_slice(&v).ok());
+            let Some(mut rec) = rec else {
+                return Ok(None);
+            };
+            match rec.asked.as_mut().filter(|a| a.decision.is_none()) {
+                Some(a) if rec.used_by.is_some() => a.decision = Some(admit),
+                _ => return Ok(None),
+            }
+            w.insert(
+                TOKENS,
+                id,
+                serde_json::to_vec(&rec).map_err(err)?.as_slice(),
+            )?;
+            Ok(Some(rec))
+        })?;
+        let Some(rec) = decided else {
+            return Ok(false);
+        };
+        idn_open_protocol::log::log(&format!(
+            "site manager: the machine waiting on token {id} ({}) was {}",
+            rec.used_by.as_deref().unwrap_or(""),
+            if admit { "admitted" } else { "refused" }
+        ));
+        let name = rec.asked.as_ref().map_or("", |a| a.name.as_str());
+        self.journal(serde_json::json!({
+            "event": "join_waiting_ended", "level": if admit { "info" } else { "warning" },
+            "text": format!(
+                "{name} waiting to join the site was {}",
+                if admit { "admitted" } else { "refused" }
+            ),
+            "fingerprint": rec.used_by.as_deref().unwrap_or(""), "machine": name,
+            "token": id, "admitted": admit,
+        }));
+        Ok(true)
+    }
+
+    fn mint(
+        &self,
+        name: Option<String>,
+        tags: BTreeMap<String, String>,
+        ttl: Duration,
+        waiting: bool,
     ) -> io::Result<(String, TokenRecord)> {
         check_tags(&tags)?;
         if name
@@ -33,6 +132,8 @@ impl SiteManager {
             created_ms: now,
             expires_ms: now + ttl.as_millis() as i64,
             used_by: None,
+            waiting,
+            asked: None,
         };
         let bytes = serde_json::to_vec(&rec).map_err(err)?;
         self.0
@@ -97,15 +198,19 @@ impl SiteManager {
         // enrolled nothing, and an enrolment refused after gives the token back. One
         // machine per token.
         let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
-        let (rec, unrevoked) = self.0.store.write(|w| {
+        let asked_name = idn_authority::Authority::clean_name(&field("name"));
+        let redeemed = self.0.store.write(|w| {
             let mut rec: TokenRecord = w
                 .get(TOKENS, id.as_str())?
                 .and_then(|v| serde_json::from_slice(&v).ok())
                 .ok_or_else(|| err("unknown token (withdrawn?)"))?;
-            if rec.used_by.is_some() {
+            // A waiting token's own machine asks again and again until it is decided:
+            // not "used" for it, and not held to the token's life once it has asked.
+            let asking_again = rec.waiting && rec.used_by.as_deref() == Some(fp.as_str());
+            if rec.used_by.is_some() && !asking_again {
                 return Err(err("token already used"));
             }
-            if wire::now_ms() > rec.expires_ms {
+            if wire::now_ms() > rec.expires_ms && !asking_again {
                 return Err(err("token expired"));
             }
             let secret: [u8; 32] = unb64(&rec.secret)
@@ -113,6 +218,39 @@ impl SiteManager {
                 .ok_or_else(|| err("token damaged"))?;
             if !token::same(&mac, &token::mac(&secret, "device", &spki, &ca_spki)) {
                 return Err(err("the token's proof didn't match"));
+            }
+            if rec.waiting {
+                match rec.asked.as_ref().and_then(|a| a.decision) {
+                    // Admitted: enrolled below as with any token.
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "an administrator refused this machine",
+                        ));
+                    }
+                    None => {
+                        if keep_revoked && w.get(sidecar::REVOKED, fp.as_str())?.is_some() {
+                            return Err(err("this machine was revoked"));
+                        }
+                        // Its request kept (once): nothing else is made for it.
+                        let new = rec.asked.is_none();
+                        if new {
+                            rec.used_by = Some(fp.clone());
+                            rec.asked = Some(Asked {
+                                name: rec.name.clone().unwrap_or_else(|| asked_name.clone()),
+                                asked_ms: wire::now_ms(),
+                                decision: None,
+                            });
+                            w.insert(
+                                TOKENS,
+                                id.as_str(),
+                                serde_json::to_vec(&rec).map_err(err)?.as_slice(),
+                            )?;
+                        }
+                        return Ok(Redeem::Wait(Box::new(rec), secret, new));
+                    }
+                }
             }
             // On the application's revoked list (kept for good): the machine would be
             // enrolled and then refused at every link. Refused here instead, the token
@@ -134,8 +272,43 @@ impl SiteManager {
             } else {
                 w.remove(sidecar::REVOKED, fp.as_str())?
             };
-            Ok(((rec, secret), unrevoked))
+            Ok(Redeem::Go(Box::new(rec), secret, unrevoked))
         })?;
+        let (rec, unrevoked) = match redeemed {
+            Redeem::Go(rec, secret, unrevoked) => ((*rec, secret), unrevoked),
+            Redeem::Wait(rec, secret, new) => {
+                if new {
+                    let asked = rec.asked.as_ref().map_or("", |a| a.name.as_str());
+                    self.audit(
+                        "machine",
+                        "",
+                        "machine.waiting",
+                        serde_json::json!({ "fingerprint": fp, "name": asked,
+                            "token": rec.id, "tags": rec.tags }),
+                    );
+                    // (What a host shows its approval prompt on, without asking the
+                    // list of those waiting again and again.)
+                    self.journal(serde_json::json!({
+                        "event": "join_waiting", "level": "warning",
+                        "text": format!("{asked} asks to join the site and waits to be admitted"),
+                        "fingerprint": fp, "machine": asked, "token": rec.id,
+                        "tags": rec.tags,
+                    }));
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: {asked} asked to join with token {} and waits to be admitted",
+                        rec.id
+                    ));
+                }
+                // No certificate, no record of a machine: only the proof that this is
+                // the token's site, and that it waits.
+                let answer = serde_json::json!({
+                    "waiting": true,
+                    "mac": b64(token::mac(&secret, "authority", &spki, &ca_spki)),
+                    "site": self.site_name(),
+                });
+                return serde_json::to_vec(&answer).map_err(err);
+            }
+        };
         let name = rec.0.name.clone().unwrap_or_else(|| field("name"));
         let (cert, dev) = match self.0.authority.enrol_approved(&spki, &name, "app") {
             Ok(v) => v,
@@ -148,7 +321,8 @@ impl SiteManager {
                         .get(TOKENS, id.as_str())?
                         .and_then(|v| serde_json::from_slice::<TokenRecord>(&v).ok())
                         .filter(|t| t.used_by.as_deref() == Some(fp.as_str()));
-                    if let Some(mut t) = mine {
+                    // (A waiting token stays its machine's: it asks again.)
+                    if let Some(mut t) = mine.filter(|t| !t.waiting) {
                         t.used_by = None;
                         w.insert(
                             TOKENS,
@@ -169,6 +343,29 @@ impl SiteManager {
                 return Err(e);
             }
         };
+        if rec.0.waiting {
+            // Enrolled: from here it is a used token as any other (its machine, revoked
+            // later, can't enrol itself again with it).
+            let spent = self.0.store.write(|w| {
+                let t: Option<TokenRecord> = w
+                    .get(TOKENS, id.as_str())?
+                    .and_then(|v| serde_json::from_slice(&v).ok());
+                if let Some(mut t) = t {
+                    t.waiting = false;
+                    w.insert(
+                        TOKENS,
+                        id.as_str(),
+                        serde_json::to_vec(&t).map_err(err)?.as_slice(),
+                    )?;
+                }
+                Ok(())
+            });
+            if let Err(e) = spent {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: token {id} not marked spent after its machine was admitted: {e}"
+                ));
+            }
+        }
         let now = wire::now_ms();
         let topic = self.unique_topic(&dev.name, &dev.fingerprint);
         let m = Machine {

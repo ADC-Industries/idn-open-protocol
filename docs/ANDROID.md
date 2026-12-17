@@ -30,7 +30,7 @@ logo); the library tells it when.
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.32-Beta67.aar"))
+    implementation(files("libs/idn-android-0.4.33-Beta68.aar"))
 }
 ```
 

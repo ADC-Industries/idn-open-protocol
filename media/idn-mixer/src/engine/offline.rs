@@ -3,16 +3,22 @@
 //! again after it and for exports. It sends nothing to the network and never touches
 //! the live desk: its own state folder, its own rate (the recording's), a sound card for
 //! listening at most.
+//!
+//! A recording another desk is still making is followed (§M.36): the soundcheck plays
+//! what is there as it grows, and [`watch_following`] reads the recording desk's markers
+//! again as they change and says when the recording is finished.
 
-use super::{Console, ConsoleConfig, Settings, sync_plugins};
+use super::{Console, ConsoleConfig, Settings, Shared, sync_plugins};
 use crate::card::CardOut;
-use crate::record::Session;
+use crate::record::markers::{self, Marker, MarkerList};
+use crate::record::{LOOK_EVERY, Session};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Publisher, PublisherConfig};
 use serde_json::json;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 /// The desk settings a recording was made with, saved in its folder as it started.
 pub const RECORDING_DESK_FILE: &str = "desk.json";
@@ -33,8 +39,15 @@ pub struct OfflineConfig {
     pub state_dir: Option<PathBuf>,
     /// A sound card to listen on; `None`: none (exports need none).
     pub card_out: Option<CardOut>,
-    /// Where its exports go; `None`: `exports` in the state folder.
+    /// Where its exports stored on this machine go (never in the media library);
+    /// `None`: `exports` in the state folder.
     pub exports: Option<PathBuf>,
+    /// Where the mix versions kept on this machine only are; `None`: `versions` in the
+    /// state folder. The same folder as the machine's live desk has, so both see them.
+    pub versions: Option<PathBuf>,
+    /// The media library's root folder on this machine, for exports stored in it
+    /// (`render`'s `store: "library"`); `None`: none (that is refused).
+    pub library: Option<PathBuf>,
     /// The plugin host program; `None`: the usual one.
     pub plugin_host: Option<PathBuf>,
     /// Samples a block; `None`: as its settings say, else the machine's default.
@@ -47,6 +60,10 @@ pub struct OfflineConfig {
     pub secure: Option<idn_open_protocol::secure::SecureConfig>,
     pub mdns: Option<bool>,
     pub discovery_server: Option<String>,
+    /// The mix version it opens (§M.36), where the recording has it (one it hasn't is
+    /// made locally, on this machine only); `None`: the recorded moves, or `follow` for a
+    /// recording still being made.
+    pub mix: Option<String>,
 }
 
 /// `cfg` with everything that reaches the network taken out, for an offline desk; as it
@@ -85,11 +102,13 @@ pub(super) fn endpoint_publisher(cfg: &ConsoleConfig) -> io::Result<Option<Publi
 
 /// The publisher's settings the desk's own are put over: an offline desk's own output
 /// (all its desk outputs, which a live desk announces) is announced nowhere, has no link
-/// and serves no listing, and is never sent to.
+/// and serves no listing, is never sent to, and listens on this machine only: no port of
+/// it is open to the network.
 pub(super) fn publisher(cfg: &ConsoleConfig) -> PublisherConfig {
     if cfg.offline {
         PublisherConfig {
             unlisted: true,
+            local_only: true,
             link: None,
             listing: false,
             monitoring: false,
@@ -104,7 +123,9 @@ impl Console {
     /// Starts an offline desk on a recording: at the recording's rate, on the settings
     /// saved with it (or those given), the recording loaded in the soundcheck player,
     /// paused at its start. A plugin its settings name that this machine doesn't have
-    /// leaves its slot passing sound through, and is said (`plugins_missing`).
+    /// leaves its slot passing sound through, and is said (`plugins_missing`). A
+    /// recording another desk is still making is followed as it grows (§M.36); one a desk
+    /// of this program is making is refused.
     pub fn start_offline(o: OfflineConfig) -> io::Result<Console> {
         let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
         let name = o
@@ -117,7 +138,13 @@ impl Console {
             .parent()
             .map(PathBuf::from)
             .ok_or_else(|| bad("recording: a recording's folder".into()))?;
-        let session = Session::open(&o.recording)?;
+        if crate::record::made_here(&o.recording) {
+            return Err(bad(format!(
+                "{name} is being recorded by a desk of this program: a desk never follows \
+                 its own recording"
+            )));
+        }
+        let session = open_when_there(&o.recording)?;
         let settings = o.settings.or_else(|| {
             std::fs::read(o.recording.join(RECORDING_DESK_FILE))
                 .ok()
@@ -145,6 +172,8 @@ impl Console {
             card_out: o.card_out,
             recordings: Some(root),
             exports: o.exports,
+            versions: o.versions,
+            library: o.library,
             token_check: o.token_check,
             secure: o.secure,
             mdns: o.mdns,
@@ -185,6 +214,11 @@ impl Console {
                 json!({"plugins": missing}),
             );
         }
+        // (Opened where the recording has it, as it loads; else made locally.)
+        if let Some(m) = o.mix.as_deref() {
+            c.mix_open(Some(m), None)
+                .map_err(|e| bad(format!("mix: {e}")))?;
+        }
         c.soundcheck(Some(&name)).map_err(bad)?;
         Ok(c)
     }
@@ -192,5 +226,119 @@ impl Console {
     /// Whether this is an offline desk.
     pub fn offline(&self) -> bool {
         self.shared.cfg.offline
+    }
+
+    /// Whether its soundcheck follows a recording another desk is still making
+    /// (§M.36): from its load until a look finds the recording finished. A following
+    /// desk keeps its mix as a version of its own.
+    pub fn following(&self) -> bool {
+        self.shared
+            .soundcheck
+            .lock_ok()
+            .as_ref()
+            .is_some_and(crate::record::Soundcheck::following)
+    }
+}
+
+/// The recording in `dir` opened as it is now ([`Session::open_now`]). One just started
+/// by another desk whose files have no sound on the disk yet (its writer puts the first
+/// there within about two seconds) is waited for, 5 s at most.
+fn open_when_there(dir: &Path) -> io::Result<Session> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match Session::open_now(dir) {
+            Err(_) if Instant::now() < end && idn_library::recording::growing(dir) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// A recording followed, as the watch last saw it: its folder and name, whether it was
+/// being made, its markers, and their file's time and size when they were read.
+struct Followed {
+    dir: PathBuf,
+    name: String,
+    following: bool,
+    markers: Vec<Marker>,
+    stamp: Option<(SystemTime, u64)>,
+}
+
+/// A file's time and size (`None`: not there).
+fn stamp_of(p: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+}
+
+/// An offline desk's watch on the recording its soundcheck follows (§M.36), every
+/// [`LOOK_EVERY`] until the desk stops: the recording desk's markers read again when
+/// their file changes (`marker_added`, `marker_changed`, `marker_deleted` for those new,
+/// changed or gone), and `recording_finished {recording, seconds}` once it is followed no
+/// more.
+pub(super) fn watch_following(sh: &Arc<Shared>) {
+    let mut seen: Option<Followed> = None;
+    while idn_open_protocol::audio::pace::sleep_unless_stopped(LOOK_EVERY, &sh.stop) {
+        look_again(sh, &mut seen);
+    }
+}
+
+/// One look of [`watch_following`].
+fn look_again(sh: &Shared, seen: &mut Option<Followed>) {
+    let now = sh.soundcheck.lock_ok().as_ref().map(|sc| {
+        (
+            sc.dir().to_owned(),
+            sc.name.clone(),
+            sc.following(),
+            sc.frames(),
+            sc.rate(),
+        )
+    });
+    let Some((dir, name, following, frames, rate)) = now else {
+        *seen = None;
+        return;
+    };
+    if seen.as_ref().is_none_or(|f| f.dir != dir) {
+        // Newly loaded: its markers as they are now (none of them told again).
+        let stamp = stamp_of(&dir.join(markers::FILE));
+        let list = MarkerList::load(&dir, rate)
+            .map(|l| l.markers)
+            .unwrap_or_default();
+        *seen = Some(Followed {
+            dir,
+            name,
+            following,
+            markers: list,
+            stamp,
+        });
+        return;
+    }
+    let Some(f) = seen.as_mut().filter(|f| f.following) else {
+        return;
+    };
+    // The recording desk's markers, read again when their file changed (a file that
+    // can't be read now is read at the next look).
+    let stamp = stamp_of(&f.dir.join(markers::FILE));
+    if stamp != f.stamp
+        && let Ok(l) = MarkerList::load(&f.dir, rate)
+    {
+        f.stamp = stamp;
+        let told = super::markers::say_changes(sh, &f.name, &f.markers, &l.markers);
+        f.markers = l.markers;
+        if told {
+            sh.version.bump();
+        }
+    }
+    if !following {
+        // Finished (or its desk gone): the final length, the markers as they are.
+        f.following = false;
+        let seconds = frames as f64 / f64::from(rate.max(1));
+        sh.events.emit(
+            "recording_finished",
+            "info",
+            &format!("{} is finished ({seconds:.1} s): followed no more", f.name),
+            json!({"recording": f.name, "seconds": seconds}),
+        );
+        sh.version.bump();
     }
 }

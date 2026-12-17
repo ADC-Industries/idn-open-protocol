@@ -9,7 +9,8 @@
 //! deletes, and holders' in-use marks (so a delete at one campus warns about a use at
 //! another). Items keep the same ids at every campus. Where a file sits is each campus's
 //! own: a new item comes in under a folder named after the top-level set. A recording
-//! (a desk's multitrack, [`crate::recording`]) never travels, in a synced set or not.
+//! (a desk's multitrack, [`crate::recording`]) and a file in the library's exports
+//! ([`index::EXPORTS`]) never travel, in a synced set or not ([`Entry::local_only`]).
 //!
 //! The place, per synced set (named by the top-level set's id):
 //! - `SET/c/CAMPUS/NNNNNNNNNNNN`: a campus's changes, numbered batches (CBOR, as the
@@ -496,7 +497,7 @@ impl SetSync {
     }
 
     /// The synced sets with their state: `{"campus", "name", "index_in_hours", "folder",
-    /// "place" (whether there is one), "sets":
+    /// "on_demand", "place" (whether there is one), "sets":
     /// [{"set", "mode", "campuses": [{"id", "name"}], "fetching", "failed",
     /// "needs_choice"}]}`.
     pub fn status(&self) -> Value {
@@ -517,7 +518,8 @@ impl SetSync {
             })
             .collect();
         json!({"campus": st.campus, "name": st.name, "index_in_hours": st.index_in_hours,
-            "folder": st.folder, "place": self.place.lock_ok().is_some() || !st.folder.is_empty(),
+            "folder": st.folder, "on_demand": st.on_demand,
+            "place": self.place.lock_ok().is_some() || !st.folder.is_empty(),
             "sets": sets})
     }
 
@@ -1036,7 +1038,11 @@ impl SetSync {
                     continue;
                 }
             }
-            let need = index.lock_ok().items.get(&id).map_or(0, |e| e.size);
+            let (need, kind) = index
+                .lock_ok()
+                .items
+                .get(&id)
+                .map_or((0, String::new()), |e| (e.size, e.kind.clone()));
             if !self.room(index, need) {
                 if let Some(f) = self
                     .state
@@ -1060,6 +1066,12 @@ impl SetSync {
                 Ok(_) => Some("its bytes didn't match its SHA-256".to_owned()),
                 Err(e) => Some(e.to_string()),
             };
+            // (A font's names read from the file it fetched, before the index is held.)
+            let font = if why.is_none() {
+                crate::filekinds::names_if_font(&kind, &part)
+            } else {
+                None
+            };
             let mut ix = index.lock_ok();
             let mut st = self.state.lock_ok();
             let Some(l) = st.links.get_mut(&top) else {
@@ -1073,7 +1085,7 @@ impl SetSync {
                 dirty = true;
                 continue;
             }
-            match place_file(&mut ix, &id, &sha, &part) {
+            match place_file(&mut ix, &id, &sha, &part, font) {
                 Ok(true) => {
                     // (It came from the place: there to fetch again if let go of.)
                     l.files.insert(sha.clone());
@@ -1458,14 +1470,10 @@ fn descendants(ix: &Index, top: &str) -> Vec<String> {
 }
 
 /// The items in sets `sets` (through their aliases; those in the trash left out), with
-/// the items attached to them. Never a recording (nor, through it, what is attached to
-/// it): a recording stays at its campus ([`crate::recording`]).
+/// the items attached to them. Never a recording or an export (nor, through one, what is
+/// attached to it): those stay at their campus ([`Entry::local_only`]).
 fn link_items(ix: &Index, sets: &[String]) -> BTreeSet<String> {
-    let travels = |id: &str| {
-        ix.items
-            .get(id)
-            .is_some_and(|e| e.kind != crate::recording::KIND)
-    };
+    let travels = |id: &str| ix.items.get(id).is_some_and(|e| !e.local_only());
     let mut out = BTreeSet::new();
     for s in sets {
         for id in ix
@@ -1654,12 +1662,11 @@ fn take_one(
                 now["sha256"].is_null() || now["sha256"].as_str().is_some_and(index::is_sha);
             let att_ok = now["attached_to"].is_null()
                 || now["attached_to"].as_str().is_some_and(index::is_id);
-            // (A recording never travels: one said to be, or one here, passed over.)
-            let rec = now["kind"] == crate::recording::KIND
-                || ix
-                    .get(&id)
-                    .is_some_and(|e| e.kind == crate::recording::KIND);
-            if !sha_ok || !att_ok || rec {
+            // (A recording or an export never travels: one said to be a recording, or one
+            // here that stays here, passed over.)
+            let stays =
+                now["kind"] == crate::recording::KIND || ix.get(&id).is_some_and(Entry::local_only);
+            if !sha_ok || !att_ok || stays {
                 return Some(false);
             }
             let id = ix.resolve(&id).to_owned();
@@ -1846,11 +1853,17 @@ fn put_item(ix: &mut Index, l: &mut Link, id: &str, r: &Value) {
         .take(index::MAX_DATA_HOLDERS)
         .map(|(h, d)| (h.clone(), d.to_string()))
         .collect();
-    e.font = now["font"].as_object().map(|f| index::FontNames {
+    let theirs = now["font"].as_object().map(|f| index::FontNames {
         family: f["family"].as_str().unwrap_or("").to_owned(),
         style: f["style"].as_str().unwrap_or("").to_owned(),
         weight: f["weight"].as_u64().unwrap_or(400).min(1000) as u16,
     });
+    // (A font the other campus has no names for keeps those its file here gave: they go
+    // back to it with the next change sent.)
+    e.font = match theirs {
+        None if e.kind == "font" && !bytes => e.font.take(),
+        theirs => theirs,
+    };
     ix.put(e);
     if new {
         ix.note("added", id);
@@ -1872,7 +1885,8 @@ fn put_item(ix: &mut Index, l: &mut Link, id: &str, r: &Value) {
 }
 
 /// A library path for a new item's file `name` in folder `folder` (the synced set's
-/// name), free on disk and in the index.
+/// name), free on disk and in the index. Never in the library's exports (an item there
+/// would stay here): a set named so comes into `Exports (synced)`.
 fn new_path(ix: &Index, folder: &str, name: &str) -> String {
     // (As the library's own names: one every system can make, not hidden, not an indexed
     // folder's `@NAME`.)
@@ -1900,7 +1914,10 @@ fn new_path(ix: &Index, folder: &str, name: &str) -> String {
             s
         }
     };
-    let folder = clean(folder);
+    let mut folder = clean(folder);
+    if folder.eq_ignore_ascii_case(index::EXPORTS) {
+        folder.push_str(" (synced)");
+    }
     let name = clean(name);
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
@@ -1915,9 +1932,16 @@ fn new_path(ix: &Index, folder: &str, name: &str) -> String {
         .expect("a free name")
 }
 
-/// The file `part` (checked: its SHA-256 is `sha`) put in place as item `id`'s file.
-/// `Ok(false)`: the item has other bytes now (or is gone).
-fn place_file(ix: &mut Index, id: &str, sha: &str, part: &Path) -> Result<bool, String> {
+/// The file `part` (checked: its SHA-256 is `sha`) put in place as item `id`'s file, a
+/// font's names `font` as read from it (those the other campus sent kept when it reads
+/// none). `Ok(false)`: the item has other bytes now (or is gone).
+fn place_file(
+    ix: &mut Index,
+    id: &str,
+    sha: &str,
+    part: &Path,
+    font: Option<index::FontNames>,
+) -> Result<bool, String> {
     let Some(e) = ix.items.get(id) else {
         return Ok(false);
     };
@@ -1952,6 +1976,9 @@ fn place_file(ix: &mut Index, id: &str, sha: &str, part: &Path) -> Result<bool, 
     e.size = m.len();
     e.mtime = index::mtime_of(&m);
     e.away = false;
+    if e.kind == "font" && font.is_some() {
+        e.font = font;
+    }
     ix.note_with("changed", id, Some(json!({"state": "local"})));
     Ok(true)
 }
@@ -2555,6 +2582,86 @@ mod tests {
             .unwrap();
         b.round();
         assert!(b.ix.lock_ok().get("00000000000000ab").is_none());
+    }
+
+    /// A file in the library's exports in a synced set never leaves its campus: no entry,
+    /// no bytes, nothing to fetch or pin at the other; a change another campus says it
+    /// made to it is passed over. A set named `Exports` comes in at the other campus
+    /// beside the exports, its items travelling as ever.
+    #[test]
+    fn an_export_never_leaves_its_campus() {
+        let (la, lb, place) = (dir("exp-a"), dir("exp-b"), dir("exp-place"));
+        std::fs::write(la.join("Welcome.mp4"), b"welcome").unwrap();
+        std::fs::write(la.join("Outro.mp4"), b"outro").unwrap();
+        std::fs::create_dir_all(la.join("Exports/Sunday")).unwrap();
+        std::fs::write(la.join("Exports/Sunday/main.wav"), b"the mix").unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        let (w, x, o, top, named) = {
+            let mut ix = a.ix.lock_ok();
+            let w = id_of(&ix, "Welcome.mp4");
+            let x = id_of(&ix, "Exports/Sunday/main.wav");
+            let o = id_of(&ix, "Outro.mp4");
+            assert!(ix.get(&x).unwrap().local_only());
+            let top = make_set(&mut ix, "Easter", &[&w, &x]);
+            let named = make_set(&mut ix, "Exports", &[&o]);
+            (w, x, o, top, named)
+        };
+        for c in [&a, &b] {
+            for s in [&top, &named] {
+                c.sync.link(&c.ix.lock_ok(), s, Some(Mode::Both)).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            a.round();
+            b.round();
+        }
+        {
+            let ix = b.ix.lock_ok();
+            assert!(ix.get(&w).is_some_and(|e| !e.away));
+            assert!(ix.get(&x).is_none() && !ix.trash.contains_key(&x));
+            // (Not in the exports there: it travels on.)
+            let e = ix.get(&o).unwrap();
+            assert!(
+                e.path.starts_with("Exports (synced)/") && !e.local_only(),
+                "{}",
+                e.path
+            );
+        }
+        assert_eq!(b.sync.fetch(&b.ix.lock_ok(), std::slice::from_ref(&x)), 0);
+        b.sync
+            .pins(
+                &b.ix.lock_ok(),
+                "show",
+                "add",
+                std::slice::from_ref(&x),
+                &[],
+            )
+            .unwrap();
+        b.round();
+        assert!(b.ix.lock_ok().get(&x).is_none());
+        // In the place: the other item's bytes alone.
+        let shas: Vec<String> = std::fs::read_dir(place.join(&top).join("f"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            shas,
+            [a.ix.lock_ok().get(&w).unwrap().sha256.clone().unwrap()]
+        );
+        // A change to it said to come from another campus: passed over.
+        let forged = json!([{"k": "item", "id": x, "was": null,
+            "now": {"size": 4, "sha256": null, "title": "Forged", "tags": [], "kind": "sound"},
+            "name": "main.wav", "folder": "Easter"}]);
+        FolderPlace::new(&*place)
+            .put(&batch_path(&top, "e000000000000001", 0), &encode(&forged))
+            .unwrap();
+        a.round();
+        assert!(a.sync.choice(&x).is_none() && a.sync.item_state(&x).is_none());
+        let ix = a.ix.lock_ok();
+        let e = ix.get(&x).unwrap();
+        assert!(e.title.is_empty() && e.path == "Exports/Sunday/main.wav");
     }
 
     /// A set sent from one campus arrives at another with its items' ids, entries first

@@ -4,6 +4,10 @@
 use super::*;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
 
+/// How far ahead of the clock a user's "not before" may be for a new token to be stamped
+/// at it, seconds (a withdrawal sets it one second on).
+const WITHDRAWN_AHEAD: u64 = 2;
+
 impl Authority {
     /// The site's id in tokens and certificates (`x_idn_ca`: the first 16 hex digits of
     /// the CA's fingerprint).
@@ -23,6 +27,13 @@ impl Authority {
         scope: Scope,
         ttl: u64,
     ) -> io::Result<(String, Claims)> {
+        // A token issued just after its user's tokens were withdrawn is stamped at their
+        // "not before" (a second on from the withdrawal, at most): stamped with the
+        // clock's second it would be one of those withdrawn, for as long as it lives.
+        let now = idn_common::epoch::secs();
+        let iat = token::not_before(&self.options(), "", user)
+            .filter(|nb| (now..=now + WITHDRAWN_AHEAD).contains(nb))
+            .unwrap_or(now);
         let c = Claims::new(
             &self.site_id(),
             user,
@@ -30,7 +41,7 @@ impl Authority {
             engine,
             machine,
             scope,
-            idn_common::epoch::secs(),
+            iat,
             ttl,
         )?;
         Ok((token::sign(&c, self.0.ca.key())?, c))

@@ -8,7 +8,8 @@
 //! (`host::Handle::join_own_site`) and channel.
 
 use super::index::{self, Entry, Index};
-use super::{Catalog, FILE_PREFIX, META_DIR, META_FILE, kinds};
+use super::proxy::make::{self, Copies, CopyStore};
+use super::{Catalog, FILE_PREFIX, META_DIR, META_FILE, PROXY_PREFIX, kinds};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::channel::{FileInfo, FileSink, Handler, PathSink, Peer, Reply};
 use serde_json::{Value, json};
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// File ids of uploads on the channel: `upload:` and the upload's token.
@@ -28,6 +29,20 @@ pub const HASH_RATE: u64 = 40 * 1024 * 1024;
 pub const RESCAN_EVERY: Duration = Duration::from_secs(20);
 /// Room kept free on the library's disk: an upload that would leave less is refused.
 pub const KEEP_FREE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Whether `more` bytes fit on the library's disk (`free` bytes free, `None`: not known),
+/// leaving [`KEEP_FREE`]: why not. (A program's uploads beside the library's, a preview
+/// copy.)
+pub fn room_for(free: Option<u64>, more: u64) -> Result<(), String> {
+    match free {
+        Some(free) if free < more.saturating_add(KEEP_FREE) => Err(format!(
+            "no room: {} MB free on the library's disk (and {} GB kept free)",
+            free / 1_000_000,
+            KEEP_FREE / 1_000_000_000
+        )),
+        _ => Ok(()),
+    }
+}
 /// The longest a `changes` request waits for one.
 pub const CHANGES_WAIT: Duration = Duration::from_secs(25);
 /// The incoming folder inside [`META_DIR`]: uploads as they arrive.
@@ -125,11 +140,20 @@ pub(crate) fn entry_item(
         used: e.used,
         away: e.away,
         too_big: e.away && ix.too_big_to_sync(e.size),
+        local_only: e.local_only(),
         tags: e.tags.clone(),
         ..Default::default()
     };
     super::apply_meta(&mut it, meta.get(&e.id).unwrap_or(&Value::Null));
-    if let Some((_, _, f)) = facts.get(&e.id) {
+    if let Some((size, mtime, f)) = facts.get(&e.id) {
+        // (A preview copy and a thumbnail made here, for this very file:
+        // [`LibraryServer::make_previews`], [`LibraryServer::make_thumbnails`].)
+        if (*size, *mtime) == (e.size, e.mtime) {
+            if it.proxy.is_none() {
+                it.proxy = super::Proxy::from_json(&f["proxy"]);
+            }
+            it.thumb = it.thumb || f["thumb"] == true;
+        }
         it.duration = it.duration.or(f["duration"].as_f64());
         it.width = it.width.or(f["width"].as_u64().map(|x| x as u32));
         it.height = it.height.or(f["height"].as_u64().map(|x| x as u32));
@@ -138,6 +162,19 @@ pub(crate) fn entry_item(
         it.audio_tracks = it
             .audio_tracks
             .or(f["audio_tracks"].as_u64().map(|x| x as u32));
+    }
+    // A copy being made: the bytes made so far (by IDN Data or here alike).
+    if let Some(p) = it.proxy.as_mut()
+        && p.state == "making"
+        && p.size.is_none()
+    {
+        p.size = [
+            meta.get(&e.id).map(|m| &m["proxy"]),
+            facts.get(&e.id).map(|(_, _, f)| &f["proxy"]),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|v| super::proxy::making_size(&ix.dir, v));
     }
     // A recording's facts, read from its folder (again only once it changed).
     if e.kind == crate::recording::KIND
@@ -154,6 +191,10 @@ pub(crate) fn entry_item(
 /// The engine an administrator's token is for ([`LibraryServer::set_admin_check`]): the
 /// IDN Node's, which a Site Manager gives with `control` to its administrators only.
 pub const ADMIN_ENGINE: &str = "node";
+
+/// Why a program on the library's machine acting for an operator or a viewer
+/// ([`Caller::local`]) is refused a set synced or the sync's options changed.
+const LOCAL_ADMIN_ONLY: &str = "only an administrator syncs a set or changes the sync's options";
 
 /// Who a request comes from: for sets' owners and rights.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -235,6 +276,28 @@ pub struct LibraryServer {
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
     /// Sync of chosen sets with other campuses ([`crate::sync`]).
     pub(crate) sync: crate::sync::SetSync,
+    /// Preview copies made here ([`make_previews`](Self::make_previews)): the videos to
+    /// look at (from the first time it is turned on), whether it is on, the plan to be
+    /// made again (the settings changed), why it waits (a program missing), and its
+    /// thread.
+    copies: OnceLock<Arc<Copies>>,
+    previews_on: AtomicBool,
+    previews_replan: AtomicBool,
+    previews_waiting: Mutex<Option<String>>,
+    previews_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Thumbnails made here ([`make_thumbnails`](Self::make_thumbnails)): whether it is
+    /// on, whether it has been in this run (`idn.library.thumb` answered here), the
+    /// programs to be looked for again now, why it waits (a program missing), and a
+    /// stand-in for ffmpeg (tests).
+    thumbs_on: AtomicBool,
+    thumbs_served: AtomicBool,
+    thumbs_recheck: AtomicBool,
+    thumbs_waiting: Mutex<Option<String>>,
+    thumb_maker: Mutex<Option<make::ThumbMaker>>,
+    /// Play links served here ([`serve_links`](Self::serve_links)), and their server's
+    /// thread.
+    links: Mutex<Option<Arc<crate::links::Links>>>,
+    links_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// The folders a library is open on in this program: one at a time (an
@@ -364,12 +427,19 @@ pub fn read_catalog(dir: &Path, name: &str) -> io::Result<Catalog> {
 impl Drop for LibraryServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.copies.get() {
+            c.wake();
+        }
         // (Dropped on the worker itself, when it held the last reference: not waited for,
-        // which would never end; it returns at its next look at `stop`.)
-        if let Some(w) = self.worker.lock_ok().take()
-            && w.thread().id() != std::thread::current().id()
-        {
-            let _ = w.join();
+        // which would never end; it returns at its next look at `stop`. The same for the
+        // preview copies' thread, whose copy under way is stopped, and the links' server,
+        // whose port is free once it ends.)
+        for w in [&self.worker, &self.previews_worker, &self.links_worker] {
+            if let Some(w) = w.lock_ok().take()
+                && w.thread().id() != std::thread::current().id()
+            {
+                let _ = w.join();
+            }
         }
         // What the background changed and hadn't written yet, and the journal folded
         // into the index's file.
@@ -479,6 +549,18 @@ impl LibraryServer {
             held,
             admins: Mutex::new(None),
             sync: crate::sync::SetSync::open(dir, name),
+            copies: OnceLock::new(),
+            previews_on: AtomicBool::new(false),
+            previews_replan: AtomicBool::new(false),
+            previews_waiting: Mutex::new(None),
+            previews_worker: Mutex::new(None),
+            thumbs_on: AtomicBool::new(false),
+            thumbs_served: AtomicBool::new(false),
+            thumbs_recheck: AtomicBool::new(false),
+            thumbs_waiting: Mutex::new(None),
+            thumb_maker: Mutex::new(None),
+            links: Mutex::new(None),
+            links_worker: Mutex::new(None),
         });
         s.sync.set_keep_free(KEEP_FREE);
         // (Held by the instance from now on: its `Drop` lets go.)
@@ -517,6 +599,9 @@ impl LibraryServer {
         let held = self.held.clone();
         self.stop.store(true, Ordering::Relaxed);
         self.sync.stop();
+        if let Some(c) = self.copies.get() {
+            c.wake();
+        }
         drop(self);
         let open = open_dirs_wait(OPEN_WAIT, |o| !o.contains(&held));
         if open.contains(&held) {
@@ -560,6 +645,369 @@ impl LibraryServer {
     /// listed in the catalog where IDN Data hasn't said them.
     pub fn set_prober(&self, prober: Prober) {
         *self.prober.lock_ok() = Some(prober);
+    }
+
+    /// Makes the preview copies of this library's videos here (`on`), as IDN Data does for
+    /// the IDN Node's library ([`crate::proxy`]): for a library a program serves itself,
+    /// with no IDN Data. One at a time on a thread of its own, at the lowest priority,
+    /// with the library's settings ([`set_previews`](Self::set_previews)); a copy under
+    /// way is stopped when this library closes, and made again at the next start. FFmpeg's
+    /// `ffmpeg` is used from IDN's programs folder (`idn_common::paths::set_programs_dir`),
+    /// else the system's; a video's facts come from the prober
+    /// ([`set_prober`](Self::set_prober)), else from FFmpeg's `ffprobe` (then also the
+    /// prober, the facts listed in the catalog). An item IDN Data has looked at is left to
+    /// it. Off: none made from now (those made stay until their item goes or changes).
+    ///
+    /// An error names the program missing (or an `ffmpeg` without an H.264 encoder):
+    /// copies stay on, and none is attempted until it is there (looked for again every
+    /// [`RESCAN_EVERY`]); [`space`](Self::space)'s `previews` says so meanwhile (`"error"`).
+    pub fn make_previews(self: &Arc<Self>, on: bool) -> Result<(), String> {
+        self.previews_on.store(on, Ordering::Relaxed);
+        if !on {
+            *self.previews_waiting.lock_ok() = None;
+            if let Some(c) = self.copies.get() {
+                c.clear();
+                c.wake();
+            }
+            return Ok(());
+        }
+        let copies = self
+            .copies
+            .get_or_init(|| Arc::new(Copies::new(&self.dir, self.stop.clone())))
+            .clone();
+        {
+            let mut w = self.previews_worker.lock_ok();
+            if w.is_none() {
+                let (weak, c) = (Arc::downgrade(self), copies.clone());
+                *w = Some(
+                    std::thread::Builder::new()
+                        .name("idn-library-previews".into())
+                        .spawn(move || previews_loop(weak, c))
+                        .map_err(|e| format!("preview copies: {e}"))?,
+                );
+            }
+        }
+        // (The programs looked for now, so the caller hears at once what is missing.)
+        let ready = self.previews_ready(&copies);
+        self.previews_replan.store(true, Ordering::Relaxed);
+        copies.wake();
+        ready
+    }
+
+    /// Whether this library makes its preview copies here
+    /// ([`make_previews`](Self::make_previews)): `None` not; `Some(Err(why))` on but waiting
+    /// for a program, named.
+    pub fn preview_maker(&self) -> Option<Result<(), String>> {
+        self.previews_on
+            .load(Ordering::Relaxed)
+            .then(|| match &*self.previews_waiting.lock_ok() {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            })
+    }
+
+    /// Item `id`'s preview copy (MP4), when it has one: to serve it (a program serving its
+    /// own library without [`serve_links`](Self::serve_links) gives no play links;
+    /// [`crate::proxy::file_answer`] answers a `GET` or `HEAD` of it with byte ranges).
+    /// Made here or by IDN Data alike. One made here said ready but not there
+    /// ([`make::ready_but_gone`]) is no longer told ready, and is made again.
+    pub fn preview_file(&self, id: &str) -> Option<PathBuf> {
+        let id = self.index.lock_ok().get(id)?.id.clone();
+        let made_here = self
+            .facts
+            .lock_ok()
+            .get(&id)
+            .map(|(_, _, f)| f["proxy"].clone());
+        if made_here.is_some_and(|p| make::ready_but_gone(&self.dir, &id, &p)) {
+            self.copy_gone(&id);
+            return None;
+        }
+        Some(super::proxy_file(&self.dir, &id)).filter(|p| p.is_file())
+    }
+
+    /// Item `id`'s copy made here, said ready but not there: its state cleared (not told
+    /// ready in the catalog) and the copies planned again now, so it is made again.
+    fn copy_gone(&self, id: &str) {
+        {
+            let mut facts = self.facts.lock_ok();
+            let Some((_, _, f)) = facts.get_mut(id) else {
+                return;
+            };
+            if f["proxy"]["state"] != "ready" {
+                return;
+            }
+            f["proxy"] = Value::Null;
+        }
+        self.facts_dirty.store(true, Ordering::Relaxed);
+        {
+            let mut ix = self.index.lock_ok();
+            ix.note_changed(id);
+            self.touched(&ix);
+        }
+        if let Some(c) = self.copies.get() {
+            self.previews_replan.store(true, Ordering::Relaxed);
+            c.wake();
+        }
+    }
+
+    /// Whether copies can be made here now: the programs they need there (none for a
+    /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
+    /// [`space`](Self::space).
+    fn previews_ready(&self, copies: &Copies) -> Result<(), String> {
+        let own = self.prober.lock_ok().is_some();
+        let r = if copies.stand_in() {
+            Ok(())
+        } else {
+            make::can_make(!own)
+        };
+        if r.is_ok() && !own {
+            self.set_prober(Arc::new(make::probe));
+        }
+        *self.previews_waiting.lock_ok() = r.as_ref().err().cloned();
+        r
+    }
+
+    /// The videos handed to `copies`, by the prober's facts (with the states of copies
+    /// made here, those said ready but not there forgotten first in `store`, to be made
+    /// again); those IDN Data has looked at left out (its copies are its own).
+    fn plan_previews(&self, copies: &Copies, store: &dyn CopyStore) {
+        let meta = self.meta();
+        let mut known: BTreeMap<String, Value> = {
+            let facts = self.facts.lock_ok();
+            facts
+                .iter()
+                .filter(|(id, (size, mtime, _))| {
+                    !meta.get(*id).is_some_and(|m| {
+                        m["size"].as_u64() == Some(*size) && m["modified"].as_u64() == Some(*mtime)
+                    })
+                })
+                .map(|(id, (size, mtime, f))| (id.clone(), copy_facts(*size, *mtime, f)))
+                .collect()
+        };
+        copies.forget_gone(store, &mut known);
+        let ix = self.index.lock_ok();
+        copies.plan(&ix, &known);
+    }
+
+    /// The preview copies' settings as [`space`](Self::space) tells them: `{"on",
+    /// "height", "kbps"}`, and while this library makes them itself `"made_here": true`
+    /// and, while a program is missing, `"error"` naming it.
+    fn previews_json(&self, ix: &Index) -> Value {
+        let mut p = ix.previews().to_json();
+        if let Some(r) = self.preview_maker() {
+            p["made_here"] = json!(true);
+            if let Err(e) = r {
+                p["error"] = json!(e);
+            }
+        }
+        p
+    }
+
+    /// [`kinds::PROXY`] for a library that makes its copies here or serves links:
+    /// `{"state": "ready", "size", "height"}`, and while it serves links
+    /// ([`serve_links`](Self::serve_links)) a link to it as a Node's library gives,
+    /// `"url"` and `"expires"` (else the program serving the library serves the copy
+    /// itself, [`preview_file`](Self::preview_file)); an error while there is none.
+    fn preview_answer(&self, id: &str) -> Result<Value, String> {
+        let it = self.item(id).ok_or("no such item")?;
+        let file = self.preview_file(&it.id).ok_or("no preview copy (yet)")?;
+        let size = std::fs::metadata(&file)
+            .map(|m| m.len())
+            .map_err(|_| "no preview copy (yet)")?;
+        let mut v = json!({"state": "ready", "size": size,
+                           "height": it.proxy.and_then(|p| p.height)});
+        let links = self.links.lock_ok().clone();
+        if let Some(l) = links {
+            // (Named as the item, as an MP4: what a player shows.)
+            let name = it.path.rsplit('/').next().unwrap_or(&it.path);
+            let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+            let link = l.make(&format!("{stem}.mp4"), file);
+            v["url"] = link["url"].clone();
+            v["expires"] = link["expires"].clone();
+        }
+        Ok(v)
+    }
+
+    /// Makes the thumbnails of this library's videos, pictures and sound files with a
+    /// cover here (`on`), as IDN Data does for the IDN Node's library: for a library a
+    /// program serves itself, with no IDN Data. The same rules, size and place
+    /// ([`crate::thumb_file`]): one at a time with the library's background work, each item
+    /// once its facts are read (again when its file changes), with FFmpeg's `ffmpeg` from
+    /// IDN's programs folder, else the system's; a video's facts from the prober
+    /// ([`set_prober`](Self::set_prober)), else from FFmpeg's `ffprobe` (then also the
+    /// prober). The catalog's items say `thumb`, and `idn.library.thumb` is answered here
+    /// from then on in this run. An item IDN Data has looked at is left to it. Off: none
+    /// made from now (those made stay until their item goes or changes).
+    ///
+    /// An error names the program missing: thumbnails stay on, and none is attempted until
+    /// it is there (looked for again every [`RESCAN_EVERY`]); [`space`](Self::space)'s
+    /// `thumbnails` says so meanwhile (`"error"`).
+    pub fn make_thumbnails(&self, on: bool) -> Result<(), String> {
+        self.thumbs_on.store(on, Ordering::Relaxed);
+        if !on {
+            *self.thumbs_waiting.lock_ok() = None;
+            return Ok(());
+        }
+        self.thumbs_served.store(true, Ordering::Relaxed);
+        self.thumbs_recheck.store(true, Ordering::Relaxed);
+        // (The programs looked for now, so the caller hears at once what is missing.)
+        self.thumbs_ready()
+    }
+
+    /// Whether this library makes its thumbnails here
+    /// ([`make_thumbnails`](Self::make_thumbnails)): `None` not; `Some(Err(why))` on but
+    /// waiting for a program, named.
+    pub fn thumbnail_maker(&self) -> Option<Result<(), String>> {
+        self.thumbs_on
+            .load(Ordering::Relaxed)
+            .then(|| match &*self.thumbs_waiting.lock_ok() {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            })
+    }
+
+    /// Item `id`'s thumbnail (JPEG), when it has one: to serve it. Made here or by IDN
+    /// Data alike.
+    pub fn thumbnail_file(&self, id: &str) -> Option<PathBuf> {
+        let id = self.index.lock_ok().get(id)?.id.clone();
+        Some(super::thumb_file(&self.dir, &id)).filter(|p| p.is_file())
+    }
+
+    /// Whether thumbnails can be made here now: the programs they need there (none for a
+    /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
+    /// [`space`](Self::space).
+    fn thumbs_ready(&self) -> Result<(), String> {
+        let own = self.prober.lock_ok().is_some();
+        let r = if self.thumb_maker.lock_ok().is_some() {
+            Ok(())
+        } else {
+            make::can_thumb(!own)
+        };
+        if r.is_ok() && !own {
+            self.set_prober(Arc::new(make::probe));
+        }
+        *self.thumbs_waiting.lock_ok() = r.as_ref().err().cloned();
+        r
+    }
+
+    /// The next item whose thumbnail is to be made here: one whose facts are for this
+    /// very file and say nothing of a thumbnail yet, that wants one
+    /// ([`make::wants_thumb`]); those IDN Data has looked at left out (their thumbnails
+    /// are its own).
+    fn next_thumb(&self) -> Option<ThumbJob> {
+        let meta = self.meta();
+        let facts = self.facts.lock_ok();
+        let ix = self.index.lock_ok();
+        ix.items().find_map(|e| {
+            if e.away || e.kind == crate::recording::KIND {
+                return None;
+            }
+            let (size, mtime, f) = facts.get(&e.id)?;
+            if (*size, *mtime) != (e.size, e.mtime) || !f["thumb"].is_null() {
+                return None;
+            }
+            let kind = super::kind_of(e.path.rsplit('/').next().unwrap_or(&e.path))?;
+            if !make::wants_thumb(kind, f) {
+                return None;
+            }
+            let theirs = meta.get(&e.id).is_some_and(|m| {
+                m["size"].as_u64() == Some(e.size) && m["modified"].as_u64() == Some(e.mtime)
+            });
+            if theirs {
+                return None;
+            }
+            Some(ThumbJob {
+                id: e.id.clone(),
+                path: ix.full(&e.path)?,
+                kind,
+                duration: f["duration"].as_f64(),
+                file: (e.size, e.mtime),
+            })
+        })
+    }
+
+    /// Whether item `id`'s thumbnail was made (`made`), kept with its facts, only while
+    /// they are for `file` (else it changed meanwhile: nothing kept). Told on the feed.
+    fn thumb_made(&self, id: &str, file: (u64, u64), made: bool) {
+        {
+            let mut facts = self.facts.lock_ok();
+            let Some((size, mtime, f)) = facts.get_mut(id) else {
+                return;
+            };
+            if (*size, *mtime) != file {
+                return;
+            }
+            if !f.is_object() {
+                *f = json!({});
+            }
+            f["thumb"] = json!(made);
+        }
+        self.facts_dirty.store(true, Ordering::Relaxed);
+        let mut ix = self.index.lock_ok();
+        ix.note_changed(id);
+        self.touched(&ix);
+    }
+
+    /// [`kinds::THUMB`] for a library that makes its thumbnails here: the JPEG of an item
+    /// whose file is here.
+    fn thumb_answer(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.path_of(id).ok_or("no such item")?;
+        let file = self.thumbnail_file(id).ok_or("no thumbnail")?;
+        std::fs::read(file).map_err(|_| "no thumbnail".to_owned())
+    }
+
+    /// Serves play links to this library's items, its recordings' files and its preview
+    /// copies on `listener` (plain HTTP: the host binds it where the site's machines reach
+    /// it), as an IDN Node does for its library: `idn.library.link`,
+    /// `idn.library.recording_link` and `idn.library.proxy` from this library then answer
+    /// `{"url", "expires"}` (`"size"` too for a recording's file and a copy), and
+    /// `Library::link`, `recording_link` and `proxy_link` work. A link is
+    /// `BASE/lib/TOKEN/NAME`, `base_url` (`http://HOST:PORT` as clients reach the listener;
+    /// a path after it too) its start, its token 128 random bits good for
+    /// [`LINK_LIFE`](crate::LINK_LIFE), answered with byte ranges ([`crate::links`]). Until
+    /// this library closes (the listener's port free then). Once a run: a second call is
+    /// refused (`AlreadyExists`), as is a `base_url` that isn't `http://` or `https://`
+    /// and a host (`InvalidInput`).
+    pub fn serve_links(&self, listener: std::net::TcpListener, base_url: &str) -> io::Result<()> {
+        let base = base_url.trim().trim_end_matches('/');
+        let host = base
+            .strip_prefix("http://")
+            .or_else(|| base.strip_prefix("https://"));
+        if host.is_none_or(|h| h.is_empty() || h.starts_with('/')) {
+            return Err(idn_common::err::invalid_input(
+                "base_url: http://HOST:PORT (or https://), as clients reach the listener",
+            ));
+        }
+        let mut links = self.links.lock_ok();
+        if links.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "this library serves its links already",
+            ));
+        }
+        let l = Arc::new(crate::links::Links::new(base));
+        let answers = l.clone();
+        let w = idn_web::Server::default().start(
+            listener,
+            Arc::new(move |r: idn_web::Request| answers.answer(&r)),
+            self.stop.clone(),
+        )?;
+        *self.links_worker.lock_ok() = Some(w);
+        *links = Some(l);
+        Ok(())
+    }
+
+    /// A link to the file at `path` named `name` while this library serves links
+    /// ([`serve_links`](Self::serve_links)): `{"url", "expires"}`, `"size"` too when
+    /// `size`.
+    fn link_to(&self, name: &str, path: PathBuf, size: bool) -> Option<Value> {
+        let links = self.links.lock_ok().clone()?;
+        let bytes = size.then(|| std::fs::metadata(&path).map_or(0, |m| m.len()));
+        let mut v = links.make(name, path);
+        if let Some(b) = bytes {
+            v["size"] = json!(b);
+        }
+        Some(v)
     }
 
     /// The machine's name, as the catalog says it.
@@ -663,13 +1111,20 @@ impl LibraryServer {
     }
 
     /// The prober's facts of items gone for good (removed, or out of the trash) dropped,
-    /// in `facts.json` too at its next write (kept for ever).
+    /// in `facts.json` too at its next write (kept for ever), with the preview copies and
+    /// thumbnails made here of them.
     fn drop_stale_facts(&self) {
         // (The facts locked before the index, as everywhere.)
         let mut facts = self.facts.lock_ok();
         let ix = self.index.lock_ok();
         let before = facts.len();
-        facts.retain(|id, _| ix.known(id));
+        facts.retain(|id, (_, _, f)| {
+            let keep = ix.known(id);
+            if !keep {
+                forget_made_here(&self.dir, id, f);
+            }
+            keep
+        });
         if facts.len() != before {
             self.facts_dirty.store(true, Ordering::Relaxed);
         }
@@ -701,6 +1156,23 @@ impl LibraryServer {
         self.index.lock_ok().by_path(path).map(|e| e.id.clone())
     }
 
+    /// As [`id_of`](Self::id_of), and for a file that is in the library's folder but not
+    /// yet in its index (put there since the last look), after a look now. Nothing is
+    /// looked at for a path with no file.
+    pub fn id_at(&self, path: &str) -> Option<String> {
+        if let Some(id) = self.id_of(path) {
+            return Some(id);
+        }
+        // (A path leading out of the library never has it looked at.)
+        let inside = !path.split('/').any(|c| c == ".." || c.is_empty());
+        let there = inside && self.index.lock_ok().full(path).is_some_and(|p| p.is_file());
+        if !there {
+            return None;
+        }
+        self.rescan();
+        self.id_of(path)
+    }
+
     /// Changes after place `since`, waiting up to `wait` for one: (changes, next place,
     /// whether some were no longer kept).
     pub fn changes(&self, since: u64, wait: Duration) -> (Vec<index::Change>, u64, bool) {
@@ -721,15 +1193,24 @@ impl LibraryServer {
         ix.changes(since)
     }
 
-    /// The library's size, the disk's free and total bytes, and its settings.
+    /// The library's size, the disk's free and total bytes, and its settings; while it
+    /// makes its thumbnails here ([`make_thumbnails`](Self::make_thumbnails)),
+    /// `"thumbnails": {"made_here": true, "error"?}` (`error`: the program missing).
     pub fn space(&self) -> Value {
         let (free, total) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((0, 0));
         let ix = self.index.lock_ok();
-        json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
+        let mut v = json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
             "items": ix.items().count(), "trash": ix.trash().len(),
             "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
-            "previews": ix.previews().to_json(), "sync_max_mb": ix.sync_max_mb(),
-            "sync": self.sync.space(&ix)})
+            "previews": self.previews_json(&ix), "sync_max_mb": ix.sync_max_mb(),
+            "sync": self.sync.space(&ix)});
+        if let Some(r) = self.thumbnail_maker() {
+            v["thumbnails"] = json!({"made_here": true});
+            if let Err(e) = r {
+                v["thumbnails"]["error"] = json!(e);
+            }
+        }
+        v
     }
 
     /// Whether `size` more bytes fit (leaving [`KEEP_FREE`]).
@@ -785,6 +1266,7 @@ impl LibraryServer {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        let font = crate::filekinds::names_if_font(&index::kind_for(&name), &tmp);
         let mut ix = self.index.lock_ok();
         let to = index::free_place(&into, &name);
         if let Err(e) = std::fs::rename(&tmp, &to) {
@@ -801,7 +1283,7 @@ impl LibraryServer {
             let _ = std::fs::remove_file(path);
         }
         let rel = index::rel(&self.dir, &to).ok_or_else(|| bad("outside the library"))?;
-        let e = ix.add(&rel, sha)?;
+        let e = ix.add(&rel, sha, font)?;
         self.saved(&ix);
         Ok(e)
     }
@@ -936,12 +1418,24 @@ impl LibraryServer {
     ///   the library (the item already there when it has the same SHA-256) → `{"id",
     ///   "path"}`;
     /// - `previews` `{on?, height?, kbps?}`: the preview copies' settings changed (none
-    ///   given: as they are) → `{"on", "height", "kbps"}`;
+    ///   given: as they are) → `{"on", "height", "kbps", "made_here"?, "error"?}`;
     /// - `sync_max_mb` `{mb?}`: the sync's size limit changed (none given: as it is) →
-    ///   `{"sync_max_mb"}`.
+    ///   `{"sync_max_mb"}`;
+    /// - the sync of chosen sets with other campuses, the fields of its requests:
+    ///   `sync` `{}` → the sync's state ([`sync_status`](Self::sync_status)); `sync`
+    ///   `{set, mode?}` (`both` when none, `publish`, `take` or `off`) and `sync` `{name?,
+    ///   index_in_hours?, folder?, on_demand?}` change it (an administrator only) → its
+    ///   state then; `sync_place` `{}` → `{"sets": [{"set", "name", "campuses"}],
+    ///   "place"}`; `pins` `{holder, how, ids?, sets?}` → `{"count"}`; `fetch` `{ids}` →
+    ///   `{"fetching"}`; `choose` `{id, take: "theirs"|"mine"}` → the item (those three
+    ///   refused to a viewer);
+    /// - any other library request by its name without `idn.library.` (`sets`, `merge`,
+    ///   `fonts`…), with its fields.
     ///
-    /// (`rev`: the item's revision the change was made against, refused with
-    /// [`index::changed_elsewhere`] when it changed since, unless `overwrite`.)
+    /// Who the program acts for: `"as": {"role", "user"}` ([`Caller::local`]; an
+    /// administrator unless it says). (`rev`: the item's revision the change was made
+    /// against, refused with [`index::changed_elsewhere`] when it changed since, unless
+    /// `overwrite`.)
     pub fn local(&self, v: &Value) -> Result<Value, String> {
         let s = |k: &str| v[k].as_str().unwrap_or("");
         match s("op") {
@@ -967,16 +1461,17 @@ impl LibraryServer {
             "delete" => {
                 let (id, by) = (s("id"), s("by"));
                 let seen = crate::merge::Rev::of(v);
-                self.delete_rev(id, by, v["confirm"].as_str(), seen).map(|held| {
-                    if !held.is_empty() {
-                        idn_open_protocol::log::log(&format!(
-                            "library: {by} deleted {id}, held in use by {}: {}",
-                            held.join(", "),
-                            v["reason"].as_str().unwrap_or("(no reason given)")
-                        ));
-                    }
-                    json!({ "overridden": held })
-                })
+                self.delete_rev(id, by, v["confirm"].as_str(), seen)
+                    .map(|held| {
+                        if !held.is_empty() {
+                            idn_open_protocol::log::log(&format!(
+                                "library: {by} deleted {id}, held in use by {}: {}",
+                                held.join(", "),
+                                v["reason"].as_str().unwrap_or("(no reason given)")
+                            ));
+                        }
+                        json!({ "overridden": held })
+                    })
             }
             "previews" => self.set_previews(v),
             "sync_max_mb" => {
@@ -1002,13 +1497,24 @@ impl LibraryServer {
                     .map(|e| json!({"id": e.id, "path": e.path}))
                     .map_err(|e| e.to_string())
             }
-            other => self
-                .extended(&Caller::local(v), &format!("idn.library.{other}"), v)
-                .unwrap_or_else(|| {
-                    Err(format!(
-                        "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb or a library request's name (sets, merge…)"
-                    ))
-                }),
+            other => {
+                let who = Caller::local(v);
+                let kind = format!("idn.library.{other}");
+                let admin = || {
+                    if who.admin() {
+                        Ok(())
+                    } else {
+                        Err(LOCAL_ADMIN_ONLY.to_owned())
+                    }
+                };
+                self.sync_kinds(&who, &admin, &kind, v)
+                    .or_else(|| self.extended(&who, &kind, v))
+                    .unwrap_or_else(|| {
+                        Err(format!(
+                            "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb, sync, sync_place, pins, fetch, choose or a library request's name (sets, merge…)"
+                        ))
+                    })
+            }
         }
     }
 
@@ -1163,12 +1669,17 @@ impl LibraryServer {
     }
 
     /// Changes the preview copies' settings (`{"on"?, "height"?, "kbps"?}`; IDN Data makes
-    /// the copies, [`crate::proxy`]): the settings now.
+    /// the copies, or this library itself, [`make_previews`](Self::make_previews)): the
+    /// settings now, as [`space`](Self::space) tells them.
     pub fn set_previews(&self, v: &Value) -> Result<Value, String> {
         let mut ix = self.index.lock_ok();
         ix.set_previews(v)?;
         self.saved(&ix);
-        Ok(ix.previews().to_json())
+        if let Some(c) = self.copies.get() {
+            self.previews_replan.store(true, Ordering::Relaxed);
+            c.wake();
+        }
+        Ok(self.previews_json(&ix))
     }
 
     /// The sync's size limit in MB (0: none, else 1 to [`index::SYNC_MAX_MB_MOST`]): a file
@@ -1292,6 +1803,7 @@ impl LibraryServer {
             .ok_or("no such upload")?;
         let file = self.incoming(token);
         let sha = sha.to_ascii_lowercase();
+        let font = crate::filekinds::names_if_font(&index::kind_for(&u.name), &file);
         // Placed under the lock: two uploads of one name at once get "NAME (2)", not one
         // file over the other. (An indexed folder's write switch turned off since the
         // offer: refused.)
@@ -1305,7 +1817,7 @@ impl LibraryServer {
         let to = index::free_place(&into, &u.name);
         crate::merge::move_file(&file, &to).map_err(|e| e.to_string())?;
         let rel = index::in_folder(&folder, &to);
-        let e = ix.add(&rel, sha).map_err(|e| e.to_string())?;
+        let e = ix.add(&rel, sha, font).map_err(|e| e.to_string())?;
         self.saved(&ix);
         Ok((e.id, false))
     }
@@ -1385,10 +1897,17 @@ impl LibraryServer {
                 return Some(Reply::Ok(c.to_json_text()));
             }
             kinds::ITEM => {
-                let id = v["id"].as_str().map_or_else(text, str::to_owned);
-                self.item_json(&id).ok_or_else(|| "no such item".to_owned())
+                // By its path too (`{"path"}`): how a program finds the item of a file
+                // it knows was just put in the library (an export published there).
+                let id = match v["path"].as_str() {
+                    Some(p) => self.id_at(p),
+                    None => Some(v["id"].as_str().map_or_else(text, str::to_owned)),
+                };
+                id.and_then(|id| self.item_json(&id))
+                    .ok_or_else(|| "no such item".to_owned())
             }
             kinds::RECORDING => self.recording(v["id"].as_str().unwrap_or("")),
+            kinds::RECORDING_PUT => self.recording_put(from, payload),
             kinds::CHANGES => {
                 let (ch, next, missed) = self.changes(
                     v["since"].as_u64().unwrap_or(0),
@@ -1488,55 +2007,11 @@ impl LibraryServer {
                 };
                 r.map(|()| self.roots())
             }),
-            kinds::SYNC => self.sync_request(&v),
-            // (`place` false: none yet; one given by the site's cloud remote comes within a
-            // minute of this first ask: ask again then.)
-            kinds::SYNC_PLACE => self
-                .sync
-                .in_place()
-                .map(|s| json!({ "sets": s, "place": self.sync.has_place() }))
-                .map_err(|e| e.to_string()),
-            kinds::PINS | kinds::FETCH => {
+            // The sync: a set synced or the options changed by the site's administrators
+            // only, by the site token the request carries.
+            kinds::SYNC | kinds::SYNC_PLACE | kinds::PINS | kinds::FETCH | kinds::CHOOSE => {
                 let who = self.caller(from, &v);
-                if who.role == "viewer" {
-                    Err("a viewer doesn't change what is kept here".into())
-                } else if kind == kinds::FETCH {
-                    let n = self.sync.fetch(&self.index.lock_ok(), &ids(&v));
-                    Ok(json!({ "fetching": n }))
-                } else {
-                    let sets = ids(&json!({"ids": v["sets"]}));
-                    self.sync
-                        .pins(
-                            &self.index.lock_ok(),
-                            v["holder"].as_str().unwrap_or(""),
-                            v["how"].as_str().unwrap_or(""),
-                            &ids(&v),
-                            &sets,
-                        )
-                        .map(|n| json!({ "count": n }))
-                }
-            }
-            kinds::CHOOSE => {
-                let who = self.caller(from, &v);
-                let id = v["id"].as_str().unwrap_or("");
-                if who.role == "viewer" {
-                    Err("a viewer doesn't change items".into())
-                } else {
-                    let theirs = match v["take"].as_str() {
-                        Some("theirs") => Ok(true),
-                        Some("mine") => Ok(false),
-                        _ => Err("take: theirs or mine".to_owned()),
-                    };
-                    theirs
-                        .and_then(|t| {
-                            let mut ix = self.index.lock_ok();
-                            self.sync.choose(&mut ix, id, t)?;
-                            self.saved(&ix);
-                            self.sync.save_state();
-                            Ok(())
-                        })
-                        .and_then(|()| self.item_json(id).ok_or_else(|| "no such item".into()))
-                }
+                self.sync_kinds(&who, &|| self.admin_token(&v), kind, &v)?
             }
             kinds::SETTINGS => self
                 .admin_for(&v)
@@ -1557,6 +2032,45 @@ impl LibraryServer {
                     p => self.set_previews(p).map(drop),
                 })
                 .map(|()| self.space()),
+            // A preview copy made here ([`make_previews`](Self::make_previews)), or served
+            // by links here ([`serve_links`](Self::serve_links)): its state and size, and
+            // a link while links are served. (Otherwise the IDN Node's: a link of its own.)
+            kinds::PROXY if self.copies.get().is_some() || self.links.lock_ok().is_some() => {
+                self.preview_answer(&v["id"].as_str().map_or_else(text, str::to_owned))
+            }
+            // A thumbnail made here ([`make_thumbnails`](Self::make_thumbnails)), as the
+            // IDN Node answers it: the JPEG. (Otherwise the IDN Node's.)
+            kinds::THUMB if self.thumbs_served.load(Ordering::Relaxed) => {
+                let id = v["id"].as_str().map_or_else(text, str::to_owned);
+                return Some(match self.thumb_answer(&id) {
+                    Ok(b) => Reply::Ok(b),
+                    Err(e) => Reply::Error(e),
+                });
+            }
+            // Play links served here ([`serve_links`](Self::serve_links)), as the IDN Node
+            // gives them. (Otherwise the IDN Node's.)
+            kinds::LINK if self.links.lock_ok().is_some() => {
+                let id = v["id"].as_str().map_or_else(text, str::to_owned);
+                match (self.rel_path(&id), self.path_of(&id)) {
+                    (Some(rel), Some(path)) => {
+                        self.note_used(&id);
+                        self.link_to(&rel, path, false)
+                            .ok_or_else(|| "no links served".to_owned())
+                    }
+                    _ => Err("no such item".into()),
+                }
+            }
+            kinds::RECORDING_LINK if self.links.lock_ok().is_some() => {
+                let (id, file) = (
+                    v["id"].as_str().unwrap_or(""),
+                    v["file"].as_str().unwrap_or(""),
+                );
+                self.recording_file(id, file).and_then(|path| {
+                    self.note_used(id);
+                    self.link_to(file, path, true)
+                        .ok_or_else(|| "no links served".to_owned())
+                })
+            }
             _ => {
                 let who = self.caller(from, &v);
                 self.extended(&who, kind, &v)?
@@ -1582,35 +2096,167 @@ impl LibraryServer {
         Some(j)
     }
 
-    /// The sync's request ([`kinds::SYNC`]): its state, a set synced or not, its options
-    /// (those changes by administrators).
-    fn sync_request(&self, v: &Value) -> Result<Value, String> {
+    /// The sync's requests by `who` ([`kinds::SYNC`], [`kinds::SYNC_PLACE`],
+    /// [`kinds::PINS`], [`kinds::FETCH`], [`kinds::CHOOSE`]; `None`: not one of those),
+    /// over the site and from a program on the library's machine ([`local`](Self::local))
+    /// alike: reading is open to all; a viewer changes nothing kept here; a set synced or
+    /// the options changed only once `admin` allows it (checked before anything changes).
+    fn sync_kinds(
+        &self,
+        who: &Caller,
+        admin: &dyn Fn() -> Result<(), String>,
+        kind: &str,
+        v: &Value,
+    ) -> Option<Result<Value, String>> {
+        let strings = |x: &Value| -> Vec<String> {
+            x.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect()
+        };
+        let viewer = who.role == "viewer";
+        Some(match kind {
+            kinds::SYNC => self.sync_change(admin, v),
+            // (`place` false: none yet; one given by the site's cloud remote comes within a
+            // minute of this first ask: ask again then.)
+            kinds::SYNC_PLACE => self.sync_in_place(),
+            kinds::PINS | kinds::FETCH if viewer => {
+                Err("a viewer doesn't change what is kept here".into())
+            }
+            kinds::FETCH => Ok(json!({ "fetching": self.fetch_here(&strings(&v["ids"])) })),
+            kinds::PINS => self
+                .pins(
+                    v["holder"].as_str().unwrap_or(""),
+                    v["how"].as_str().unwrap_or(""),
+                    &strings(&v["ids"]),
+                    &strings(&v["sets"]),
+                )
+                .map(|n| json!({ "count": n })),
+            kinds::CHOOSE if viewer => Err("a viewer doesn't change items".into()),
+            kinds::CHOOSE => match v["take"].as_str() {
+                Some("theirs") => Ok(true),
+                Some("mine") => Ok(false),
+                _ => Err("take: theirs or mine".to_owned()),
+            }
+            .and_then(|theirs| self.choose(v["id"].as_str().unwrap_or(""), theirs)),
+            _ => return None,
+        })
+    }
+
+    /// [`kinds::SYNC`]: a set synced or not (`set`, `mode`; none given: `both`), the
+    /// options (`name`, `index_in_hours`, `folder`, `on_demand`), each change only once
+    /// `admin` allows it. The sync as it is then.
+    fn sync_change(
+        &self,
+        admin: &dyn Fn() -> Result<(), String>,
+        v: &Value,
+    ) -> Result<Value, String> {
         let options = !v["name"].is_null()
             || !v["index_in_hours"].is_null()
             || !v["folder"].is_null()
             || !v["on_demand"].is_null();
         if v["set"].is_string() || options {
-            self.admin_token(v)?;
+            admin()?;
         }
         if let Some(set) = v["set"].as_str() {
-            let mode = match v["mode"].as_str() {
-                Some("off") => None,
-                Some(m) => {
-                    Some(crate::sync::Mode::of(m).ok_or("mode: both, publish, take or off")?)
-                }
-                None => Some(crate::sync::Mode::Both),
-            };
-            self.sync.link(&self.index.lock_ok(), set, mode)?;
+            self.sync_set(set, v["mode"].as_str().unwrap_or("both"))?;
         }
         if options {
-            self.sync.set_options(
+            self.sync_options(
                 v["name"].as_str(),
                 v["index_in_hours"].as_bool(),
                 v["folder"].as_str(),
                 v["on_demand"].as_bool(),
             )?;
         }
-        Ok(self.sync.status())
+        Ok(self.sync_status())
+    }
+
+    /// The sync of chosen sets with other campuses, as [`kinds::SYNC`] answers it:
+    /// `{"campus", "name", "index_in_hours", "folder", "on_demand", "place", "sets": [{"set", "mode",
+    /// "campuses": [{"id", "name"}], "fetching", "failed", "needs_choice": [ids]}]}`.
+    pub fn sync_status(&self) -> Value {
+        self.sync.status()
+    }
+
+    /// Syncs top-level set `set` with the other campuses: `mode` `both`, `publish`, `take`
+    /// or `off` (stops: its state forgotten, its items stay). The sync as it is now. (This
+    /// program's own call: over the site, [`kinds::SYNC`] needs an administrator's token.)
+    pub fn sync_set(&self, set: &str, mode: &str) -> Result<Value, String> {
+        let mode = match mode {
+            "off" => None,
+            m => Some(crate::sync::Mode::of(m).ok_or("mode: both, publish, take or off")?),
+        };
+        self.sync.link(&self.index.lock_ok(), set, mode)?;
+        Ok(self.sync_status())
+    }
+
+    /// The sync's options (each `None` left as it is): this campus's name (shown at the
+    /// others), index changes only inside the place's hours, a plain folder as the place
+    /// (a full path; `Some("")`: none, the place given with
+    /// [`set_sync_place`](Self::set_sync_place) then), files held on demand only. The sync
+    /// as it is now. (Over the site, an administrator's token.)
+    pub fn sync_options(
+        &self,
+        name: Option<&str>,
+        index_in_hours: Option<bool>,
+        folder: Option<&str>,
+        on_demand: Option<bool>,
+    ) -> Result<Value, String> {
+        self.sync
+            .set_options(name, index_in_hours, folder, on_demand)?;
+        Ok(self.sync_status())
+    }
+
+    /// The synced sets in the place, to choose one to take, as [`kinds::SYNC_PLACE`]
+    /// answers it: `{"sets": [{"set", "name", "campuses"}], "place"}` (`place` false: no
+    /// place yet).
+    pub fn sync_in_place(&self) -> Result<Value, String> {
+        self.sync
+            .in_place()
+            .map(|s| json!({ "sets": s, "place": self.sync.has_place() }))
+            .map_err(|e| e.to_string())
+    }
+
+    /// `holder`'s pins when the library syncs on demand (kept on this machine, fetched
+    /// ahead): `how` `set` (all of them, as given), `add` or `remove`, items `ids` and sets
+    /// `sets` (a pinned set's items and the sets under it). The holder's count of pins.
+    pub fn pins(
+        &self,
+        holder: &str,
+        how: &str,
+        ids: &[String],
+        sets: &[String],
+    ) -> Result<usize, String> {
+        self.sync
+            .pins(&self.index.lock_ok(), holder, how, ids, sets)
+    }
+
+    /// Items here only as entries (`not_local`, `too_big` ones too) fetched now: how many
+    /// are on their way.
+    pub fn fetch_here(&self, ids: &[String]) -> usize {
+        self.sync.fetch(&self.index.lock_ok(), ids)
+    }
+
+    /// Settles item `id` another campus changed while this one did too (its state
+    /// `needs_choice`): `theirs` takes the other campus's version, else this one's stays;
+    /// either is sent on. The item as it is now, as [`kinds::CHOOSE`] answers it.
+    pub fn choose(&self, id: &str, theirs: bool) -> Result<Value, String> {
+        {
+            let mut ix = self.index.lock_ok();
+            self.sync.choose(&mut ix, id, theirs)?;
+            self.saved(&ix);
+            self.sync.save_state();
+        }
+        self.item_json(id).ok_or_else(|| "no such item".into())
+    }
+
+    /// Item `id`'s state as sync sees it: `{"state": "fetching"}` while its bytes come,
+    /// `{"state": "failed", "why"}`, `{"state": "needs_choice"}`; `None`: nothing to say
+    /// (whether its file is here the item says itself).
+    pub fn item_state(&self, id: &str) -> Option<Value> {
+        self.sync.item_state(id)
     }
 
     /// The place this library syncs its chosen sets through (a cloud remote; `None`: the
@@ -1630,8 +2276,12 @@ impl LibraryServer {
     }
 
     /// The file behind a channel file id (`lib:<id>`), if it is an item now: a fetch of it,
-    /// its last use kept ([`note_used`](Self::note_used)).
+    /// its last use kept ([`note_used`](Self::note_used)). An item's preview copy behind
+    /// `libproxy:<id>`, when it has one.
     pub fn file(&self, id: &str) -> Option<PathBuf> {
+        if let Some(item) = id.strip_prefix(PROXY_PREFIX) {
+            return self.preview_file(item);
+        }
         let id = id.strip_prefix(FILE_PREFIX)?;
         // A recording's file: `lib:<id>/<its path in the recording>`.
         if let Some((item, rel)) = id.split_once('/') {
@@ -1645,17 +2295,57 @@ impl LibraryServer {
     }
 
     /// Recording `id` ([`crate::recording`]) as [`kinds::RECORDING`] answers it: `{"id",
-    /// "path", "recording", "files": [{"file", "bytes"}]}`, its facts in full (the
-    /// catalog's item's and its `markers`) and its files by their path in it.
+    /// "path", "recording", "files": [{"file", "bytes", "mtime_ms"}]}`, its facts in full
+    /// (the catalog's item's and its `markers`) and its files by their path in it, each
+    /// with its modification time (Unix milliseconds; `null` when the disk doesn't say).
     pub fn recording(&self, id: &str) -> Result<Value, String> {
         let dir = self.recording_dir(id)?;
         let it = self.item(id).ok_or("no such item")?;
         let files: Vec<Value> = crate::recording::files(&dir)
             .into_iter()
-            .map(|(f, b)| json!({"file": f, "bytes": b}))
+            .map(|(f, b)| {
+                let ms = std::fs::metadata(dir.join(&f))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+                json!({"file": f, "bytes": b, "mtime_ms": ms})
+            })
             .collect();
         let facts = crate::recording::facts(&dir);
         Ok(json!({"id": it.id, "path": it.path, "recording": facts, "files": files}))
+    }
+
+    /// [`kinds::RECORDING_PUT`] from machine `from`: its payload the JSON `{"id", "file",
+    /// "token"?}`, a line end, then the file's bytes. Only a mix version's file of at
+    /// most [`crate::recording::PUT_MAX`] bytes is taken ([`crate::recording::put`]); a
+    /// read-only token's caller is refused. `{"id", "file", "bytes"}`. With `"remove":
+    /// true` (and no bytes) that file is taken out of the recording instead: `{"id",
+    /// "file", "removed"}`.
+    pub fn recording_put(&self, from: &Peer, payload: &[u8]) -> Result<Value, String> {
+        let at = payload
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("the request: {\"id\", \"file\"}, a line end, then the file's bytes")?;
+        let v: Value =
+            serde_json::from_slice(&payload[..at]).map_err(|e| format!("the request: {e}"))?;
+        let (id, file) = (
+            v["id"].as_str().unwrap_or(""),
+            v["file"].as_str().unwrap_or(""),
+        );
+        let bytes = &payload[at + 1..];
+        crate::recording::put_ok(file, bytes.len() as u64)?;
+        if self.caller(from, &v).role == "viewer" {
+            return Err("a read-only token doesn't change a recording".into());
+        }
+        let dir = self.recording_dir(id)?;
+        // (`"remove": true`: the version taken out of the recording.)
+        if v["remove"] == true {
+            let removed = crate::recording::take_out(&dir, file)?;
+            return Ok(json!({"id": id, "file": file, "removed": removed}));
+        }
+        crate::recording::put(&dir, file, bytes)?;
+        Ok(json!({"id": id, "file": file, "bytes": bytes.len()}))
     }
 
     /// File `file` of recording `id` (its path in the recording, as
@@ -1761,9 +2451,30 @@ impl LibraryServer {
 
 /// A library alone on a machine's channel (a program hosting the Site Manager): its
 /// requests, files and uploads.
+/// The refusal of a play link (`idn.library.link`, `recording_link`, `proxy`) by a library
+/// a program serves itself without [`LibraryServer::serve_links`]: there is a library,
+/// it gives no links (no IDN Node behind it gives them either).
+pub const NO_LINKS: &str = "this library serves no play links";
+
+impl LibraryServer {
+    /// The answer to a request of `from` when the program serves this library itself
+    /// (its channel, [`serve`](Self::serve), or its streams): [`request`](Self::request)'s,
+    /// a play link refused with [`NO_LINKS`] while none are served, anything else this
+    /// library doesn't answer [`Reply::Unknown`].
+    pub fn answer(&self, from: &Peer, kind: &str, payload: &[u8]) -> Reply {
+        match self.request(from, kind, payload) {
+            Some(r) => r,
+            None if matches!(kind, kinds::LINK | kinds::RECORDING_LINK | kinds::PROXY) => {
+                Reply::Error(NO_LINKS.into())
+            }
+            None => Reply::Unknown,
+        }
+    }
+}
+
 impl Handler for LibraryServer {
     fn on_request(&self, from: &Peer, kind: &str, payload: Vec<u8>) -> Reply {
-        self.request(from, kind, &payload).unwrap_or(Reply::Unknown)
+        self.answer(from, kind, &payload)
     }
 
     fn file(&self, _from: &Peer, id: &str) -> Option<PathBuf> {
@@ -1966,9 +2677,20 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
     let mut last_follow = Instant::now();
     let mut last_purge: Option<Instant> = None;
     let mut failed: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut no_names: std::collections::BTreeSet<String> = Default::default();
+    // (Files probed since the preview copies were last told: told once all are.)
+    let mut probed = false;
+    let mut probe_waits = make::ProbeWaits::default();
+    // (When the programs thumbnails need were last looked for.)
+    let mut thumbs_looked: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let Some(s) = lib.upgrade() else { return };
         if last_scan.elapsed() >= RESCAN_EVERY {
+            // Recordings a killed desk left: their headers put right first, so the look
+            // takes in their whole length.
+            for line in crate::recording::finish_abandoned_in(&s.dir) {
+                idn_open_protocol::log::log(&format!("library: {line}"));
+            }
             s.rescan();
             last_scan = Instant::now();
         }
@@ -1988,6 +2710,7 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             if ix.trash().len() != before {
                 s.saved(&ix);
             }
+            probe_waits.retain(|id| ix.known(id));
             drop(ix);
             s.drop_stale_facts();
             last_purge = Some(Instant::now());
@@ -2037,7 +2760,38 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             }
             continue;
         }
-        // One file probed at a time (a host that reads facts), outside the locks.
+        // A font that has no names yet (one added before they were read at once): read
+        // from its file, one at a time, outside the lock. One that can't be read is not
+        // tried again while this runs.
+        let nameless = s
+            .index
+            .lock_ok()
+            .items()
+            .find(|e| e.kind == "font" && e.font.is_none() && !e.away && !no_names.contains(&e.id))
+            .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime));
+        if let Some((id, path, size, mtime)) = nameless {
+            let file = s.index.lock_ok().full(&path).unwrap_or_default();
+            match crate::filekinds::font_names(&file) {
+                Some(n) => {
+                    let mut ix = s.index.lock_ok();
+                    if let Some(e) = ix.items.get_mut(&id)
+                        && (e.size, e.mtime) == (size, mtime)
+                        && e.font.is_none()
+                    {
+                        e.font = Some(n);
+                        ix.note("changed", &id);
+                        s.touched(&ix);
+                    }
+                }
+                None => {
+                    no_names.insert(id);
+                }
+            }
+            continue;
+        }
+        // One file probed at a time (a host that reads facts), outside the locks. One whose
+        // `ffprobe` ran out of time (a slow share, a disk spinning up) waits, longer each
+        // time, rather than being kept without details.
         let prober = s.prober.lock_ok().clone();
         if let Some(p) = prober {
             let todo = {
@@ -2052,15 +2806,31 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                             && facts
                                 .get(&e.id)
                                 .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))
+                            && !probe_waits.waiting(&e.id, (e.size, e.mtime))
                     })
                     .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime))
             };
             if let Some((id, path, size, mtime)) = todo {
                 let file = s.index.lock_ok().full(&path).unwrap_or_default();
                 drop(s);
-                let f = p(&file).unwrap_or(Value::Null);
+                make::forget_probe_timeout();
+                let got = p(&file);
+                let timed_out = got.is_none() && make::probe_timed_out();
                 let Some(s) = lib.upgrade() else { return };
-                s.facts.lock_ok().insert(id.clone(), (size, mtime, f));
+                if timed_out {
+                    probe_waits.timed_out(&id, (size, mtime));
+                    continue;
+                }
+                probe_waits.probed(&id);
+                let f = got.unwrap_or(Value::Null);
+                {
+                    let mut facts = s.facts.lock_ok();
+                    // A preview copy and a thumbnail of the file as it was: gone (under
+                    // the same hold as a copy made here is put in place).
+                    if let Some((_, _, o)) = facts.insert(id.clone(), (size, mtime, f)) {
+                        forget_made_here(&s.dir, &id, &o);
+                    }
+                }
                 s.facts_dirty.store(true, Ordering::Relaxed);
                 // (Written with the index, at most every SAVE_EVERY.)
                 if s.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
@@ -2069,8 +2839,48 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                 let mut ix = s.index.lock_ok();
                 ix.note_changed(&id);
                 s.touched(&ix);
+                probed = true;
                 continue;
             }
+        }
+        // One thumbnail made at a time once the files are probed (a host that makes them,
+        // [`LibraryServer::make_thumbnails`]), outside the locks; the programs looked for
+        // again every RESCAN_EVERY.
+        if s.thumbs_on.load(Ordering::Relaxed) {
+            if s.thumbs_recheck.swap(false, Ordering::Relaxed)
+                || thumbs_looked.is_none_or(|t| t.elapsed() >= RESCAN_EVERY)
+            {
+                thumbs_looked = Some(Instant::now());
+                let _ = s.thumbs_ready();
+            }
+            let next = if s.thumbs_waiting.lock_ok().is_none() {
+                s.next_thumb()
+            } else {
+                None
+            };
+            if let Some(j) = next {
+                let to = super::thumb_file(&s.dir, &j.id);
+                let maker = s.thumb_maker.lock_ok().clone();
+                drop(s);
+                let made = match maker {
+                    Some(m) => m(j.path.as_path(), j.kind, j.duration, to.as_path(), &stop),
+                    None => make::thumbnail(&j.path, j.kind, j.duration, &to, &stop),
+                };
+                let Some(s) = lib.upgrade() else { return };
+                // (Stopped part way: made at the next start.)
+                if !stop.load(Ordering::Relaxed) {
+                    s.thumb_made(&j.id, j.file, made);
+                }
+                continue;
+            }
+        }
+        // Files probed: the preview copies made here planned again now, not at their next
+        // look.
+        if std::mem::take(&mut probed)
+            && let Some(c) = s.copies.get()
+        {
+            s.previews_replan.store(true, Ordering::Relaxed);
+            c.wake();
         }
         // Nothing to do: what the background changed written now.
         if s.index_dirty.load(Ordering::Relaxed) {
@@ -2079,6 +2889,122 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         s.save_facts();
         drop(s);
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// An item whose thumbnail is to be made here ([`LibraryServer::make_thumbnails`]): its
+/// id, its file, its kind (by its file's ending), its length, and the file it was probed
+/// as (size, time).
+struct ThumbJob {
+    id: String,
+    path: PathBuf,
+    kind: &'static str,
+    duration: Option<f64>,
+    file: (u64, u64),
+}
+
+/// What was made here of item `id` whose facts were `f` (a preview copy, a thumbnail),
+/// removed: the item gone, or its file changed (its facts read again).
+fn forget_made_here(dir: &Path, id: &str, f: &Value) {
+    if !f["proxy"].is_null() {
+        let _ = std::fs::remove_file(super::proxy_file(dir, id));
+    }
+    if f["thumb"] == true {
+        let _ = std::fs::remove_file(super::thumb_file(dir, id));
+    }
+}
+
+/// The prober's facts of a file of `size` bytes and time `mtime`, as a [`CopyStore`] gives
+/// them: `{"size", "modified", …}`.
+fn copy_facts(size: u64, mtime: u64, f: &Value) -> Value {
+    let mut v = if f.is_object() { f.clone() } else { json!({}) };
+    v["size"] = json!(size);
+    v["modified"] = json!(mtime);
+    v
+}
+
+/// The facts of a library making its preview copies here: the prober's, a copy's state
+/// kept with them (in `facts.json`, gone with them when the file changes). Held weakly:
+/// a library dropped while a copy is made isn't kept open by it.
+struct HostFacts(Weak<LibraryServer>);
+
+impl CopyStore for HostFacts {
+    fn facts(&self, id: &str) -> Value {
+        let Some(s) = self.0.upgrade() else {
+            return Value::Null;
+        };
+        let facts = s.facts.lock_ok();
+        facts
+            .get(id)
+            .map_or(Value::Null, |(size, mtime, f)| copy_facts(*size, *mtime, f))
+    }
+
+    fn set_proxy(
+        &self,
+        id: &str,
+        file: (u64, u64),
+        v: Value,
+        place: Option<make::Place<'_>>,
+    ) -> bool {
+        let Some(s) = self.0.upgrade() else {
+            return false;
+        };
+        {
+            let mut facts = s.facts.lock_ok();
+            let Some((size, mtime, f)) = facts.get_mut(id) else {
+                return false;
+            };
+            if (*size, *mtime) != file {
+                return false;
+            }
+            if !f.is_object() {
+                *f = json!({});
+            }
+            f["proxy"] = make::placed(v, place);
+        }
+        s.facts_dirty.store(true, Ordering::Relaxed);
+        // (Told on the feed and in the catalog as the facts are; written with them.)
+        let mut ix = s.index.lock_ok();
+        ix.note_changed(id);
+        s.touched(&ix);
+        true
+    }
+}
+
+/// The preview copies made here ([`LibraryServer::make_previews`]): while on, the programs
+/// looked for and the videos planned every [`RESCAN_EVERY`] (at once when the settings
+/// change), then made one at a time; until the library closes.
+fn previews_loop(lib: Weak<LibraryServer>, copies: Arc<Copies>) {
+    copies.sweep_parts();
+    let store = HostFacts(lib.clone());
+    let mut planned: Option<Instant> = None;
+    loop {
+        let Some(s) = lib.upgrade() else { return };
+        if s.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !s.previews_on.load(Ordering::Relaxed) {
+            drop(s);
+            planned = None;
+            copies.clear();
+            copies.idle(Duration::from_secs(1));
+            continue;
+        }
+        if s.previews_replan.swap(false, Ordering::Relaxed) {
+            planned = None;
+        }
+        if planned.is_none_or(|t| t.elapsed() >= RESCAN_EVERY) {
+            planned = Some(Instant::now());
+            if s.previews_ready(&copies).is_ok() {
+                s.plan_previews(&copies, &store);
+            } else {
+                copies.clear();
+            }
+        }
+        drop(s);
+        if !copies.next(&store) {
+            copies.idle(Duration::from_secs(1));
+        }
     }
 }
 
@@ -2599,5 +3525,854 @@ mod tests {
         // Written so by the end at the latest.
         s.close().unwrap();
         assert_eq!(load_facts(&dir).into_keys().collect::<Vec<_>>(), want);
+    }
+
+    /// What a test's prober says: 60 s at 1080 lines, a short one 480 lines, a picture no
+    /// length.
+    fn test_prober() -> Prober {
+        Arc::new(|p: &Path| {
+            Some(match p.file_name()?.to_str()? {
+                "Short.mp4" => json!({"duration": 60.0, "width": 640, "height": 480}),
+                "Slide.png" => json!({"width": 1920, "height": 1080}),
+                _ => json!({"duration": 60.0, "width": 1920, "height": 1080}),
+            })
+        })
+    }
+
+    /// A stand-in for ffmpeg: writes "copy", or fails as told, or (`hold`) waits until it
+    /// is told to stop; counts its runs.
+    struct StandIn {
+        runs: Arc<AtomicU64>,
+        fail: Arc<Mutex<Option<make::CopyFailed>>>,
+        hold: Arc<AtomicBool>,
+        held: Arc<AtomicBool>,
+    }
+
+    fn stand_in(s: &Arc<LibraryServer>) -> StandIn {
+        let si = StandIn {
+            runs: Arc::default(),
+            fail: Arc::default(),
+            hold: Arc::default(),
+            held: Arc::default(),
+        };
+        let (runs, fail, hold, held) = (
+            si.runs.clone(),
+            si.fail.clone(),
+            si.hold.clone(),
+            si.held.clone(),
+        );
+        let maker: make::CopyMaker = Arc::new(
+            move |_from: &Path, to: &Path, plan: &make::CopyPlan, stop: &AtomicBool| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                assert!(plan.limit >= Duration::from_secs(300));
+                if hold.load(Ordering::SeqCst) {
+                    // (Part of it made so far.)
+                    let _ = std::fs::write(to, b"part");
+                    held.store(true, Ordering::SeqCst);
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    return Err(make::CopyFailed {
+                        error: "stopped".into(),
+                        again: true,
+                    });
+                }
+                if let Some(x) = fail.lock_ok().take() {
+                    return Err(x);
+                }
+                std::fs::write(to, b"copy").map_err(|e| make::CopyFailed {
+                    error: e.to_string(),
+                    again: true,
+                })
+            },
+        );
+        s.copies
+            .get_or_init(|| Arc::new(Copies::new(&s.dir, s.stop.clone())))
+            .set_maker(maker);
+        si
+    }
+
+    /// Waits until the prober has read every item's facts.
+    fn probed_all(s: &LibraryServer) {
+        assert!(
+            idn_common::testing::wait_until(Duration::from_secs(10), || {
+                let facts = s.facts.lock_ok();
+                let ix = s.index.lock_ok();
+                ix.items().all(|e| {
+                    facts
+                        .get(&e.id)
+                        .is_some_and(|(sz, mt, _)| (*sz, *mt) == (e.size, e.mtime))
+                })
+            }),
+            "never probed"
+        );
+    }
+
+    fn proxy_of(s: &LibraryServer, id: &str) -> Value {
+        s.item(id)
+            .and_then(|i| i.proxy)
+            .map_or(Value::Null, |p| p.to_json())
+    }
+
+    /// A library a program serves itself makes its own preview copies once asked: a video
+    /// higher than a copy gets one (in the catalog, answered by `idn.library.proxy` with
+    /// its size, its file to serve), a small one is its own preview, a picture gets none.
+    /// Made again for other settings, and when the video's file changes (the old copy gone
+    /// with its facts).
+    #[test]
+    fn an_item_is_found_by_the_path_of_a_file_just_put_there() {
+        let base = idn_common::testing::TempDir::new("lib-id-at");
+        let dir = base.join("library");
+        std::fs::create_dir_all(dir.join("Exports/Sunday")).unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        assert!(s.id_at("Exports/Sunday/main.wav").is_none());
+        assert!(s.id_at("../outside.wav").is_none());
+        std::fs::write(dir.join("Exports/Sunday/main.wav"), b"the mix").unwrap();
+        // Not looked at yet: found all the same, by the item request too.
+        let id = s.id_at("Exports/Sunday/main.wav").unwrap();
+        assert_eq!(s.id_of("Exports/Sunday/main.wav"), Some(id.clone()));
+        let peer = Peer {
+            fingerprint: "f".into(),
+            name: "Presenter".into(),
+            kind: "app".into(),
+        };
+        let ask = json!({"path": "Exports/Sunday/main.wav"}).to_string();
+        let Some(Reply::Ok(b)) = s.request(&peer, kinds::ITEM, ask.as_bytes()) else {
+            panic!("no answer")
+        };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(
+            (v["id"].as_str(), v["local_only"].as_bool()),
+            (Some(id.as_str()), Some(true))
+        );
+        drop(s);
+    }
+
+    #[test]
+    fn a_hosted_library_makes_its_own_preview_copies() {
+        let base = idn_common::testing::TempDir::new("lib-host-copies");
+        let dir = base.join("library");
+        std::fs::create_dir_all(dir.join("Sunday")).unwrap();
+        std::fs::write(dir.join("Sunday/Talk.mp4"), b"a long talk").unwrap();
+        std::fs::write(dir.join("Short.mp4"), b"small").unwrap();
+        std::fs::write(dir.join("Slide.png"), b"a picture").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        s.set_prober(test_prober());
+        let si = stand_in(&s);
+        let runs = || si.runs.load(Ordering::SeqCst);
+        let (talk, short, slide) = (
+            s.id_of("Sunday/Talk.mp4").unwrap(),
+            s.id_of("Short.mp4").unwrap(),
+            s.id_of("Slide.png").unwrap(),
+        );
+        probed_all(&s);
+        assert!(s.preview_maker().is_none());
+        s.make_previews(true).unwrap();
+        assert_eq!(s.preview_maker(), Some(Ok(())));
+        let ready = |height: u64| {
+            idn_common::testing::wait_until(Duration::from_secs(10), || {
+                let p = proxy_of(&s, &talk);
+                p["state"] == "ready" && p["height"] == height
+            })
+        };
+        assert!(ready(540), "{}", proxy_of(&s, &talk));
+        assert_eq!(runs(), 1);
+        assert_eq!(
+            proxy_of(&s, &talk),
+            json!({"state": "ready", "size": 4, "height": 540})
+        );
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(5),
+            || proxy_of(&s, &short) == json!({"state": "none"})
+        ));
+        assert!(proxy_of(&s, &slide).is_null());
+        let at = s.preview_file(&talk).unwrap();
+        assert_eq!(at, crate::proxy_file(&dir, &talk));
+        assert_eq!(std::fs::read(&at).unwrap(), b"copy");
+        assert!(s.preview_file(&short).is_none());
+        // Fetched by its own file id; the item's own stays the item.
+        assert_eq!(s.file(&format!("{PROXY_PREFIX}{talk}")), Some(at.clone()));
+        assert!(s.file(&format!("{PROXY_PREFIX}{short}")).is_none());
+        assert_eq!(
+            s.file(&format!("{FILE_PREFIX}{talk}")),
+            Some(dir.join("Sunday/Talk.mp4"))
+        );
+        // In the catalog; answered with its size, no link; the settings say who makes them.
+        assert_eq!(
+            s.catalog()
+                .item(&talk)
+                .unwrap()
+                .proxy
+                .as_ref()
+                .unwrap()
+                .state,
+            "ready"
+        );
+        let peer = Peer {
+            fingerprint: "f".into(),
+            name: "Presenter".into(),
+            kind: "app".into(),
+        };
+        let Some(Reply::Ok(b)) = s.request(&peer, kinds::PROXY, talk.as_bytes()) else {
+            panic!("no answer")
+        };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v, json!({"state": "ready", "size": 4, "height": 540}));
+        assert!(matches!(
+            s.request(&peer, kinds::PROXY, short.as_bytes()),
+            Some(Reply::Error(e)) if e.contains("no preview copy")
+        ));
+        assert_eq!(
+            s.space()["previews"],
+            json!({"on": true, "height": 540, "kbps": 1500, "made_here": true})
+        );
+        // Other settings: made again.
+        let p = s.set_previews(&json!({"height": 720})).unwrap();
+        assert_eq!(
+            (p["height"].as_u64(), p["made_here"].as_bool()),
+            (Some(720), Some(true))
+        );
+        assert!(ready(720), "{}", proxy_of(&s, &talk));
+        assert_eq!(runs(), 2);
+        // Its file changed: the old copy gone with its facts, made again once probed.
+        std::fs::write(dir.join("Sunday/Talk.mp4"), b"a longer talk now").unwrap();
+        s.rescan();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || runs() == 3 && proxy_of(&s, &talk)["state"] == "ready"
+        ));
+        assert_eq!(std::fs::read(&at).unwrap(), b"copy");
+        s.close().unwrap();
+        // Kept with the facts.
+        assert_eq!(load_facts(&dir)[&talk].2["proxy"]["state"], "ready");
+    }
+
+    /// A copy made here removed while the library was closed is made again at the next
+    /// start, not left told ready; one removed while it is open is not served, no longer
+    /// told ready, and made again at once.
+    #[test]
+    fn a_hosted_copy_removed_is_made_again() {
+        let base = idn_common::testing::TempDir::new("lib-host-copy-gone");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
+        let open = || {
+            let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+            s.set_prober(test_prober());
+            let si = stand_in(&s);
+            (s, si)
+        };
+        let (s, si) = open();
+        let talk = s.id_of("Talk.mp4").unwrap();
+        probed_all(&s);
+        s.make_previews(true).unwrap();
+        assert!(
+            idn_common::testing::wait_until(Duration::from_secs(10), || {
+                proxy_of(&s, &talk)["state"] == "ready"
+            }),
+            "{}",
+            proxy_of(&s, &talk)
+        );
+        assert_eq!(si.runs.load(Ordering::SeqCst), 1);
+        s.close().unwrap();
+        // Removed while closed: made again at the start.
+        let at = crate::proxy_file(&dir, &talk);
+        std::fs::remove_file(&at).unwrap();
+        let (s, si) = open();
+        probed_all(&s);
+        s.make_previews(true).unwrap();
+        assert!(
+            idn_common::testing::wait_until(Duration::from_secs(10), || {
+                si.runs.load(Ordering::SeqCst) == 1 && proxy_of(&s, &talk)["state"] == "ready"
+            }),
+            "{}",
+            proxy_of(&s, &talk)
+        );
+        assert_eq!(std::fs::read(&at).unwrap(), b"copy");
+        // Removed while open: not served, not told ready, made again.
+        std::fs::remove_file(&at).unwrap();
+        assert!(s.preview_file(&talk).is_none());
+        assert_ne!(
+            s.facts.lock_ok()[&talk].2["proxy"]["state"],
+            "ready",
+            "still told ready"
+        );
+        assert!(
+            idn_common::testing::wait_until(Duration::from_secs(10), || {
+                si.runs.load(Ordering::SeqCst) == 2 && proxy_of(&s, &talk)["state"] == "ready"
+            }),
+            "{}",
+            proxy_of(&s, &talk)
+        );
+        assert_eq!(s.preview_file(&talk), Some(at.clone()));
+        s.close().unwrap();
+    }
+
+    /// A copy that ran out of time is failed with its wait (an hour first), made once the
+    /// wait is over; one under way when the library closes is stopped at once and left
+    /// `making` (made again at the next start). Copies off in the settings: none made.
+    /// Turned off here: not made here, the settings say nothing of it.
+    #[test]
+    fn hosted_copies_wait_retry_and_stop_at_close() {
+        let base = idn_common::testing::TempDir::new("lib-host-copies-stop");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Long.mp4"), b"a long one").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        s.set_prober(test_prober());
+        let si = stand_in(&s);
+        let runs = || si.runs.load(Ordering::SeqCst);
+        let long = s.id_of("Long.mp4").unwrap();
+        probed_all(&s);
+        // Off in the settings: none made.
+        s.set_previews(&json!({"on": false})).unwrap();
+        s.make_previews(true).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(runs(), 0);
+        assert!(proxy_of(&s, &long).is_null());
+        // On, and out of time: failed, tried again after its wait.
+        *si.fail.lock_ok() = Some(make::CopyFailed {
+            error: "ffmpeg didn't finish within 390 s: stopped".into(),
+            again: true,
+        });
+        s.set_previews(&json!({"on": true})).unwrap();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || proxy_of(&s, &long)["state"] == "failed"
+        ));
+        let p = s.facts.lock_ok()[&long].2["proxy"].clone();
+        let wait = p["retry_at"].as_u64().unwrap() - idn_common::epoch::secs();
+        assert!((3590..=3600).contains(&wait), "{p}");
+        assert_eq!(p["tries"], 1);
+        assert_eq!(
+            proxy_of(&s, &long),
+            json!({"state": "failed", "error": "ffmpeg didn't finish within 390 s: stopped"})
+        );
+        s.set_previews(&json!({})).unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(runs(), 1, "waiting");
+        // Its wait over (as if an hour went by): made.
+        s.facts.lock_ok().get_mut(&long).unwrap().2["proxy"]["retry_at"] = json!(1);
+        s.set_previews(&json!({})).unwrap();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || proxy_of(&s, &long)["state"] == "ready"
+        ));
+        assert_eq!(runs(), 2);
+        // Made again for other settings, held until the library closes: stopped at once,
+        // left `making`, no copy left half made.
+        si.hold.store(true, Ordering::SeqCst);
+        s.set_previews(&json!({"kbps": 800})).unwrap();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || si.held.load(Ordering::SeqCst)
+        ));
+        // Being made: the bytes made so far.
+        assert_eq!(proxy_of(&s, &long), json!({"state": "making", "size": 4}));
+        let t0 = Instant::now();
+        s.close().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        let p = load_facts(&dir)[&long].2["proxy"].clone();
+        assert_eq!(
+            (&p["state"], &p["made_for"]),
+            (&json!("making"), &json!([540, 800])),
+            "{p}"
+        );
+        assert!(
+            p["part"].as_str().is_some_and(|n| n.ends_with(".part")),
+            "{p}"
+        );
+        let parts = std::fs::read_dir(dir.join(META_DIR).join(crate::proxy::DIR))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .count();
+        assert_eq!(parts, 0);
+        // Turned off here: the settings say nothing of who makes them.
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        s.make_previews(false).unwrap();
+        assert!(s.preview_maker().is_none());
+        assert!(s.space()["previews"]["made_here"].is_null());
+        // (Not turned on in this run: `idn.library.proxy` is left to the IDN Node.)
+        let peer = Peer {
+            fingerprint: "f".into(),
+            name: "Presenter".into(),
+            kind: "app".into(),
+        };
+        assert!(s.request(&peer, kinds::PROXY, long.as_bytes()).is_none());
+    }
+
+    /// Without ffmpeg on this machine: turning copies on says which program is missing,
+    /// and so do the settings; none is attempted. (Nothing to check where ffmpeg is.)
+    #[test]
+    fn a_missing_ffmpeg_is_named_when_copies_are_turned_on() {
+        if idn_common::paths::find_program("ffmpeg", true).is_some() {
+            return;
+        }
+        let base = idn_common::testing::TempDir::new("lib-host-copies-noff");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        s.set_prober(test_prober());
+        let e = s.make_previews(true).unwrap_err();
+        assert!(e.starts_with("no ffmpeg in IDN's programs folder"), "{e}");
+        assert_eq!(s.preview_maker(), Some(Err(e.clone())));
+        let p = s.space()["previews"].clone();
+        assert_eq!(
+            (p["made_here"].as_bool(), p["error"].as_str()),
+            (Some(true), Some(e.as_str()))
+        );
+        probed_all(&s);
+        std::thread::sleep(Duration::from_millis(1500));
+        let id = s.id_of("Talk.mp4").unwrap();
+        assert!(proxy_of(&s, &id).is_null());
+        // Thumbnails the same: the program named, and none attempted.
+        let e = s.make_thumbnails(true).unwrap_err();
+        assert!(e.starts_with("no ffmpeg in IDN's programs folder"), "{e}");
+        assert_eq!(s.thumbnail_maker(), Some(Err(e.clone())));
+        assert_eq!(
+            s.space()["thumbnails"],
+            json!({"made_here": true, "error": e})
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!s.item(&id).unwrap().thumb);
+        assert!(s.facts.lock_ok()[&id].2["thumb"].is_null());
+    }
+
+    /// A stand-in for ffmpeg's thumbnails: writes "jpeg"; counts its runs.
+    fn thumb_stand_in(s: &LibraryServer) -> Arc<AtomicU64> {
+        let runs = Arc::new(AtomicU64::new(0));
+        let r = runs.clone();
+        let maker: make::ThumbMaker = Arc::new(
+            move |_from: &Path, kind: &str, _d: Option<f64>, to: &Path, _stop: &AtomicBool| {
+                r.fetch_add(1, Ordering::SeqCst);
+                assert!(kind == "video" || kind == "picture", "{kind}");
+                std::fs::create_dir_all(to.parent().unwrap()).is_ok()
+                    && std::fs::write(to, b"jpeg").is_ok()
+            },
+        );
+        *s.thumb_maker.lock_ok() = Some(maker);
+        runs
+    }
+
+    fn peer() -> Peer {
+        Peer {
+            fingerprint: "f".into(),
+            name: "Presenter".into(),
+            kind: "app".into(),
+        }
+    }
+
+    /// A library a program serves itself makes its own thumbnails once asked: a video's
+    /// and a picture's, none of a sound file without a cover; in the catalog (`thumb`),
+    /// answered by `idn.library.thumb`, kept by the item's id. Made again when the item's
+    /// file changes. Not asked: none, and `idn.library.thumb` is left to the IDN Node.
+    #[test]
+    fn a_hosted_library_makes_its_own_thumbnails() {
+        let base = idn_common::testing::TempDir::new("lib-host-thumbs");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
+        std::fs::write(dir.join("Slide.png"), b"a picture").unwrap();
+        std::fs::write(dir.join("Song.mp3"), b"a song").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        s.set_prober(test_prober());
+        let runs = thumb_stand_in(&s);
+        let runs = || runs.load(Ordering::SeqCst);
+        let (talk, slide, song) = (
+            s.id_of("Talk.mp4").unwrap(),
+            s.id_of("Slide.png").unwrap(),
+            s.id_of("Song.mp3").unwrap(),
+        );
+        probed_all(&s);
+        assert!(s.thumbnail_maker().is_none());
+        assert!(s.request(&peer(), kinds::THUMB, talk.as_bytes()).is_none());
+        assert!(s.space()["thumbnails"].is_null());
+        s.make_thumbnails(true).unwrap();
+        assert_eq!(s.thumbnail_maker(), Some(Ok(())));
+        assert_eq!(s.space()["thumbnails"], json!({"made_here": true}));
+        let thumbed = |id: &str| s.item(id).is_some_and(|i| i.thumb);
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || thumbed(&talk) && thumbed(&slide)
+        ));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(runs(), 2);
+        assert!(!thumbed(&song));
+        let at = s.thumbnail_file(&talk).unwrap();
+        assert_eq!(at, crate::thumb_file(&dir, &talk));
+        assert!(s.thumbnail_file(&song).is_none());
+        let Some(Reply::Ok(b)) = s.request(&peer(), kinds::THUMB, talk.as_bytes()) else {
+            panic!("no thumbnail")
+        };
+        assert_eq!(b, b"jpeg");
+        assert!(matches!(
+            s.request(&peer(), kinds::THUMB, song.as_bytes()),
+            Some(Reply::Error(e)) if e == "no thumbnail"
+        ));
+        assert!(matches!(
+            s.request(&peer(), kinds::THUMB, b"no-such-id"),
+            Some(Reply::Error(e)) if e == "no such item"
+        ));
+        // Its file changed: made again once probed.
+        std::fs::write(dir.join("Talk.mp4"), b"a longer talk now").unwrap();
+        s.rescan();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || runs() == 3 && thumbed(&talk)
+        ));
+        // Off: the settings say nothing of it; those made stay.
+        s.make_thumbnails(false).unwrap();
+        assert!(s.thumbnail_maker().is_none());
+        assert!(s.space()["thumbnails"].is_null());
+        assert!(at.is_file());
+        s.close().unwrap();
+        assert_eq!(load_facts(&dir)[&talk].2["thumb"], true);
+    }
+
+    /// A probe that runs out of time is not kept as an item without details: it waits
+    /// (20 s at first, longer each time), the other files probed meanwhile.
+    #[test]
+    fn a_hosted_probe_out_of_time_waits() {
+        let base = idn_common::testing::TempDir::new("lib-host-probe-wait");
+        let dir = base.join("library");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Slow.mp4"), b"on a slow share").unwrap();
+        std::fs::write(dir.join("Talk.mp4"), b"a long talk").unwrap();
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let slow_asks = Arc::new(AtomicU64::new(0));
+        let asks = slow_asks.clone();
+        let inner = test_prober();
+        s.set_prober(Arc::new(move |p: &Path| {
+            if p.ends_with("Slow.mp4") {
+                asks.fetch_add(1, Ordering::SeqCst);
+                make::probe_ran_out();
+                return None;
+            }
+            inner(p)
+        }));
+        let (slow, talk) = (s.id_of("Slow.mp4").unwrap(), s.id_of("Talk.mp4").unwrap());
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(10),
+            || s.facts.lock_ok().contains_key(&talk) && slow_asks.load(Ordering::SeqCst) == 1
+        ));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(slow_asks.load(Ordering::SeqCst), 1, "asked again at once");
+        assert!(!s.facts.lock_ok().contains_key(&slow));
+        assert_eq!(s.item(&talk).unwrap().duration, Some(60.0));
+        assert_eq!(s.item(&slow).unwrap().duration, None);
+    }
+
+    /// An HTTP request to `addr`: the answer's head (status line and headers) and body.
+    fn http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        range: Option<&str>,
+    ) -> (String, Vec<u8>) {
+        use std::io::{Read as _, Write as _};
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+        if let Some(r) = range {
+            req.push_str(&format!("Range: {r}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        c.write_all(req.as_bytes()).unwrap();
+        let mut b = Vec::new();
+        c.read_to_end(&mut b).unwrap();
+        let at = b
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("an answer's head");
+        (
+            String::from_utf8_lossy(&b[..at]).into_owned(),
+            b[at + 4..].to_vec(),
+        )
+    }
+
+    /// With links served, `idn.library.link`, `recording_link` and `proxy` from a library
+    /// a program serves itself answer links as an IDN Node's library does, played over
+    /// plain HTTP with byte ranges (a range, a HEAD, past the end, a token never given).
+    /// Not served: left to the IDN Node, as before. Its port free once the library closes.
+    #[test]
+    fn a_hosted_library_serves_play_links() {
+        let base = idn_common::testing::TempDir::new("lib-host-links");
+        let dir = base.join("library");
+        std::fs::create_dir_all(dir.join("Sunday")).unwrap();
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        std::fs::write(dir.join("Sunday/Welcome Talk.mp4"), &bytes).unwrap();
+        let rec = crate::recording::fake(&dir, "Sunday", 48);
+        let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let talk = s.id_of("Sunday/Welcome Talk.mp4").unwrap();
+        let take = s.id_of("Recordings/Sunday").unwrap();
+        let rec_ask = json!({"id": take, "file": "01 Vox.wav"}).to_string();
+        // Not served: left to the IDN Node; served by its program alone, refused as no
+        // links served (not as no library).
+        for (kind, payload) in [
+            (kinds::LINK, talk.as_bytes()),
+            (kinds::PROXY, talk.as_bytes()),
+            (kinds::RECORDING_LINK, rec_ask.as_bytes()),
+        ] {
+            assert!(s.request(&peer(), kind, payload).is_none(), "{kind}");
+            assert!(
+                matches!(s.answer(&peer(), kind, payload), Reply::Error(e) if e == NO_LINKS),
+                "{kind}"
+            );
+        }
+        assert!(matches!(
+            s.answer(&peer(), "idn.library.no_such_kind", b""),
+            Reply::Unknown
+        ));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let spare = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(
+            s.serve_links(spare(), "ftp://somewhere")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        s.serve_links(l, &format!("http://{addr}/")).unwrap();
+        assert_eq!(
+            s.serve_links(spare(), &format!("http://{addr}"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let ask = |kind: &str, payload: &[u8]| -> Value {
+            match s.request(&peer(), kind, payload) {
+                Some(Reply::Ok(b)) => serde_json::from_slice(&b).unwrap(),
+                other => panic!("{kind}: {other:?}"),
+            }
+        };
+        let v = ask(kinds::LINK, talk.as_bytes());
+        let url = v["url"].as_str().unwrap().to_owned();
+        let start = format!("http://{addr}");
+        assert!(url.starts_with(&format!("{start}/lib/")), "{url}");
+        assert!(url.ends_with("/Welcome%20Talk.mp4"), "{url}");
+        let life = crate::LINK_LIFE.as_secs();
+        assert!(
+            v["expires"]
+                .as_u64()
+                .unwrap()
+                .abs_diff(idn_common::epoch::secs() + life)
+                <= 5,
+            "{v}"
+        );
+        let path = url.strip_prefix(&start).unwrap().to_owned();
+        // A range; a HEAD, the whole length; past the end.
+        let (head, body) = http(addr, "GET", &path, Some("bytes=10-19"));
+        assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+        assert!(head.contains("Content-Range: bytes 10-19/1000"), "{head}");
+        assert!(head.contains("Content-Type: video/mp4"), "{head}");
+        assert_eq!(body, &bytes[10..20]);
+        let (head, body) = http(addr, "HEAD", &path, None);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Content-Length: 1000"), "{head}");
+        assert!(body.is_empty());
+        let (head, _) = http(addr, "GET", &path, Some("bytes=2000-"));
+        assert!(head.starts_with("HTTP/1.1 416"), "{head}");
+        let never = format!("/lib/{}/Welcome%20Talk.mp4", "0".repeat(32));
+        let (head, _) = http(addr, "GET", &never, None);
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        // A recording's file: with its size.
+        let v = ask(kinds::RECORDING_LINK, rec_ask.as_bytes());
+        let vox = std::fs::metadata(rec.join("01 Vox.wav")).unwrap().len();
+        assert_eq!(v["size"].as_u64(), Some(vox));
+        let rec_path = v["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&start)
+            .unwrap()
+            .to_owned();
+        let (head, body) = http(addr, "GET", &rec_path, Some("bytes=0-3"));
+        assert!(head.contains("Content-Type: audio/wav"), "{head}");
+        assert_eq!(body, b"RIFF");
+        // A preview copy: none yet, then one (as IDN Data or the library itself makes it).
+        assert!(matches!(
+            s.request(&peer(), kinds::PROXY, talk.as_bytes()),
+            Some(Reply::Error(e)) if e.contains("no preview copy")
+        ));
+        let copy = crate::proxy_file(&dir, &talk);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, b"a small copy").unwrap();
+        let v = ask(kinds::PROXY, talk.as_bytes());
+        assert_eq!(
+            (v["state"].as_str(), v["size"].as_u64()),
+            (Some("ready"), Some(12))
+        );
+        let u = v["url"].as_str().unwrap();
+        assert!(u.ends_with("/Welcome%20Talk.mp4"), "{u}");
+        let (_, body) = http(addr, "GET", u.strip_prefix(&start).unwrap(), None);
+        assert_eq!(body, b"a small copy");
+        // No such item.
+        assert!(matches!(
+            s.request(&peer(), kinds::LINK, b"no-such-id"),
+            Some(Reply::Error(e)) if e == "no such item"
+        ));
+        // Closed: the port free.
+        s.close().unwrap();
+        assert!(std::net::TcpListener::bind(addr).is_ok());
+    }
+
+    /// Both kinds of sync step, as the library's threads run them (those may run one
+    /// meanwhile: each kind runs one at a time).
+    fn sync_round(s: &LibraryServer) {
+        s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
+        s.sync.files_step(&s.index, &|ix| s.saved(ix)).unwrap();
+        s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
+    }
+
+    /// A program hosting its own library drives its sync itself, with no site: through
+    /// the typed calls and through `local` alike, the campus named and a folder as the
+    /// place, a set synced, the state read, items pinned and fetched; an operator and a
+    /// viewer refused what they may not change.
+    #[test]
+    fn a_host_drives_its_own_sync() {
+        let base = idn_common::testing::TempDir::new("lib-host-sync");
+        let (la, lb, place, files) = (
+            base.join("north"),
+            base.join("south"),
+            base.join("place"),
+            base.join("files"),
+        );
+        for d in [&la, &lb, &place, &files] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(files.join("Welcome.mp4"), b"welcome").unwrap();
+        std::fs::write(files.join("Outro.mp4"), b"outro").unwrap();
+        let folder = place.to_str().unwrap();
+        let a = LibraryServer::open(&la, "North").unwrap();
+        let b = LibraryServer::open(&lb, "South").unwrap();
+        // (The disk's free room not looked at for the files fetched.)
+        b.sync.set_keep_free(0);
+        // (Imported: hashed at once.)
+        let w = a.import(&files.join("Welcome.mp4"), "", true).unwrap().id;
+        let o = a.import(&files.join("Outro.mp4"), "", true).unwrap().id;
+        let top = a
+            .local(&json!({"op": "set_make", "name": "Easter"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [w, o]}))
+            .unwrap();
+
+        // The campus named and the folder as the place: through `local` at one, the
+        // typed call at the other (on demand there: entries only until asked for).
+        let st = a
+            .local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
+            .unwrap();
+        assert_eq!(st["name"], "North campus");
+        assert_eq!(st["folder"], folder);
+        assert_eq!(st["place"], true);
+        let st = b
+            .sync_options(Some("South campus"), None, Some(folder), Some(true))
+            .unwrap();
+        assert_eq!(st["name"], "South campus");
+        assert_eq!(st["place"], true);
+        assert!(
+            b.sync_options(None, None, Some("not/a/full/path"), None)
+                .is_err()
+        );
+
+        // The set synced: published by the typed call, taken through `local`.
+        let st = a.sync_set(&top, "publish").unwrap();
+        assert_eq!(st["sets"][0]["set"], top.as_str());
+        assert_eq!(st["sets"][0]["mode"], "publish");
+        assert!(a.sync_set(&top, "sideways").is_err());
+        let st = b
+            .local(&json!({"op": "sync", "set": top, "mode": "take"}))
+            .unwrap();
+        assert_eq!(st["sets"][0]["mode"], "take");
+        sync_round(&a);
+        sync_round(&b);
+        let st = b.local(&json!({"op": "sync"})).unwrap();
+        assert_eq!(st["sets"][0]["campuses"][0]["name"], "North campus");
+        assert_eq!(b.sync_status()["sets"][0]["set"], top.as_str());
+        assert!(b.item(&w).unwrap().away && b.item(&o).unwrap().away);
+        assert!(b.item_state(&w).is_none());
+        // The place's sets, to choose one to take.
+        let p = b.local(&json!({"op": "sync_place"})).unwrap();
+        assert_eq!(p["place"], true);
+        assert_eq!(p["sets"][0]["set"], top.as_str());
+        assert_eq!(p["sets"][0]["name"], "Easter");
+        assert_eq!(b.sync_in_place().unwrap(), p);
+
+        // Reading is open to all; a viewer changes nothing kept here, an operator not the
+        // sets synced nor the options.
+        let as_role = |role: &str, mut v: Value| {
+            v["as"] = json!({"role": role, "user": "desk"});
+            b.local(&v)
+        };
+        assert_eq!(
+            as_role("viewer", json!({"op": "sync"})).unwrap()["sets"][0]["mode"],
+            "take"
+        );
+        assert!(as_role("viewer", json!({"op": "sync_place"})).is_ok());
+        let pin = json!({"op": "pins", "holder": "show", "how": "add", "ids": [w]});
+        assert_eq!(
+            as_role("viewer", pin.clone()).unwrap_err(),
+            "a viewer doesn't change what is kept here"
+        );
+        assert_eq!(
+            as_role("viewer", json!({"op": "fetch", "ids": [o]})).unwrap_err(),
+            "a viewer doesn't change what is kept here"
+        );
+        assert_eq!(
+            as_role("viewer", json!({"op": "choose", "id": w, "take": "mine"})).unwrap_err(),
+            "a viewer doesn't change items"
+        );
+        for role in ["viewer", "operator"] {
+            let off = json!({"op": "sync", "set": top, "mode": "off"});
+            assert_eq!(as_role(role, off).unwrap_err(), LOCAL_ADMIN_ONLY);
+            let opt = json!({"op": "sync", "on_demand": false});
+            assert_eq!(as_role(role, opt).unwrap_err(), LOCAL_ADMIN_ONLY);
+        }
+        let st = b.sync_status();
+        assert_eq!(st["sets"][0]["mode"], "take");
+        assert_eq!(st["name"], "South campus");
+
+        // An operator pins one item and asks for another: both fetched.
+        assert_eq!(as_role("operator", pin).unwrap()["count"], 1);
+        assert!(b.pins("show", "nope", &[], &[]).is_err());
+        assert_eq!(
+            as_role("operator", json!({"op": "fetch", "ids": [o]})).unwrap()["fetching"],
+            1
+        );
+        sync_round(&b);
+        assert!(!b.item(&w).unwrap().away && !b.item(&o).unwrap().away);
+        assert!(b.item_state(&w).is_none() && b.item_state(&o).is_none());
+        assert_eq!(
+            std::fs::read(lb.join("Easter/Welcome.mp4")).unwrap(),
+            b"welcome"
+        );
+        // The typed calls: nothing left to fetch; a pin let go of; no choice waiting.
+        assert_eq!(b.fetch_here(std::slice::from_ref(&w)), 0);
+        assert_eq!(
+            b.pins("show", "remove", std::slice::from_ref(&w), &[])
+                .unwrap(),
+            0
+        );
+        assert!(b.choose(&w, true).is_err());
+        assert_eq!(
+            b.local(&json!({"op": "choose", "id": w, "take": "both"}))
+                .unwrap_err(),
+            "take: theirs or mine"
+        );
+
+        // Stopped: its state forgotten, its items stay.
+        let st = b.sync_set(&top, "off").unwrap();
+        assert!(st["sets"].as_array().unwrap().is_empty());
+        assert!(b.item(&w).is_some());
+        assert!(
+            b.local(&json!({"op": "nothing"}))
+                .unwrap_err()
+                .contains("sync, sync_place, pins, fetch, choose")
+        );
+        drop(a);
+        drop(b);
     }
 }

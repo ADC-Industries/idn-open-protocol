@@ -6,14 +6,23 @@ use super::*;
 impl Sender {
     /// Listens on `port` (0: the next free port of IDN's media range whose UDP twin is
     /// free too, for the link; idn_common::ports).
-    pub fn start(port: u16, mut cfg: SenderConfig) -> io::Result<Self> {
-        let (l, mut twin) = if port == 0 {
+    pub fn start(port: u16, cfg: SenderConfig) -> io::Result<Self> {
+        Self::start_on(std::net::Ipv4Addr::UNSPECIFIED, port, cfg)
+    }
+
+    /// As [`Sender::start`], listening on the address `on` of this machine only. On the
+    /// loopback address with `port` 0 the system picks the port (none of IDN's media
+    /// range is taken) and there is no link.
+    pub fn start_on(on: std::net::Ipv4Addr, port: u16, mut cfg: SenderConfig) -> io::Result<Self> {
+        if on.is_loopback() {
+            cfg.link = None;
+        }
+        let (l, mut twin) = if on.is_loopback() {
+            (TcpListener::bind((on, port))?, None)
+        } else if port == 0 {
             media_listener(cfg.link.is_some())?
         } else {
-            (
-                TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))?,
-                None,
-            )
+            (TcpListener::bind((on, port))?, None)
         };
         let port = l.local_addr()?.port();
         l.set_nonblocking(true)?;
@@ -27,7 +36,7 @@ impl Sender {
                 // it in between, and the sender ran without the link.)
                 let sock = match twin.take() {
                     Some(s) => Ok(s),
-                    None => std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)),
+                    None => std::net::UdpSocket::bind((on, port)),
                 };
                 match sock.and_then(|sock| {
                     crate::link::LinkServer::bind_socket(

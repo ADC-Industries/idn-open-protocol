@@ -21,8 +21,8 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
                  [--network-audio DEVICE [--network-audio-first CH] [--network-audio-outputs N]]
                  [--osc PORT] [--osc-allow IP,IP…]
                  [--recordings DIR] [--library DIR] [--tracks DIR] [--iem-port N | --no-iem-net] [--iem-interface IPV4]
-       idn-mixer --offline RECORDING-FOLDER [--state DIR] [--exports DIR] [--card-out DEVICE]
-                 [--port N] [--lan-port N] [--name NAME] [--block N]
+       idn-mixer --offline RECORDING-FOLDER [--state DIR] [--exports DIR] [--library DIR]
+                 [--card-out DEVICE] [--mix NAME] [--port N] [--lan-port N] [--name NAME] [--block N]
 
   A mixing desk on the IDN routing matrix: the routable receiver NAME (default \"Mixer\")
   on this machine's IDN Node with --inputs desk inputs (default 64), patched to N
@@ -74,8 +74,13 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   --tracks: the track player's tracks, a folder each (default: tracks in the state
   directory).
   --offline: an offline desk on a recording's folder: it plays the recording through its
-  channels on the settings saved with it, and makes exports (--exports: their folder;
-  default: exports in its state folder). It takes no inputs and sends nothing to the
+  channels on the settings saved with it, and makes exports (--exports: their folder on
+  this machine, outside the media library; default: exports in its state folder;
+  --library: the media library's root folder, whose Exports they are stored in when
+  asked). --mix: the mix version it opens (its
+  own mix over the recording's moves: where the recording has it, else a new one kept on
+  this machine only, in its state folder; a recording still being made is always mixed
+  in one, \"follow\" when none is named). It takes no inputs and sends nothing to the
   network but the output endpoints it is given. Its own state folder (--state; default:
   offline in the desk's), and its own ports beside a live desk (API 29226, network
   29227). In a site, its network port takes the site's tokens.
@@ -126,6 +131,8 @@ struct Args {
     offline: Option<std::path::PathBuf>,
     /// The state folder given (`--state`).
     state: Option<std::path::PathBuf>,
+    /// An offline desk's mix version (`--mix`).
+    mix: Option<String>,
     lan_password: Option<String>,
     lan_port: u16,
     no_lan: bool,
@@ -147,6 +154,7 @@ fn parse_args() -> Option<Args> {
         use_node: true,
         offline: None,
         state: None,
+        mix: None,
         lan_password: None,
         lan_port: idn_common::ports::DESK_LAN,
         no_lan: false,
@@ -205,6 +213,7 @@ fn parse_args() -> Option<Args> {
                 a.no_iem = true;
             }
             "--state" => a.state = Some(it.value::<String>(&arg).into()),
+            "--mix" => a.mix = Some(it.value::<String>(&arg)),
             "--exports" => cfg.exports = Some(it.value::<String>(&arg).into()),
             "--iem-port" => a.iem_port = Some(it.value(&arg)),
             "--no-iem-net" => a.no_iem = true,
@@ -412,6 +421,11 @@ fn complete_config(a: &mut Args) {
             }
             Err(e) => eprintln!("idn-mixer: no IDN Node ({e}): no inputs from the routing matrix"),
         }
+    }
+    // (One folder of local mix versions for the machine's desks; a desk given a state
+    // folder of its own keeps its own there.)
+    if a.state.is_none() {
+        cfg.versions = Some(state_dir(false).join("versions"));
     }
     cfg.state_dir = Some(match (&a.state, a.offline.is_some()) {
         (Some(d), _) => d.clone(),
@@ -624,6 +638,7 @@ pub fn main() {
         osc,
         osc_allow,
         offline,
+        mix,
         ..
     } = args;
     let started = match offline {
@@ -635,12 +650,15 @@ pub fn main() {
             state_dir: cfg.state_dir.clone(),
             card_out: cfg.card_out.clone(),
             exports: cfg.exports.clone(),
+            versions: cfg.versions.clone(),
+            library: cfg.library.clone(),
             plugin_host: cfg.plugin_host.clone(),
             block: cfg.block,
             token_check: cfg.token_check.clone(),
             secure: cfg.secure.clone(),
             mdns: cfg.mdns,
             discovery_server: cfg.discovery_server.clone(),
+            mix,
         }),
         None => Console::start(cfg.clone()),
     };

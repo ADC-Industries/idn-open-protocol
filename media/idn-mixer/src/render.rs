@@ -187,6 +187,36 @@ pub struct Fades {
     pub out_s: f64,
 }
 
+/// Where a render's files go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Store {
+    /// A new folder of the desk's exports folder, on this machine only.
+    #[default]
+    Local,
+    /// A new folder of the media library's `Exports/`: items of the library, which stay
+    /// on this campus.
+    Library,
+}
+
+impl Store {
+    fn of(v: &Value) -> Result<Store, String> {
+        match v.as_str() {
+            None if v.is_null() => Ok(Store::Local),
+            Some("local") => Ok(Store::Local),
+            Some("library") => Ok(Store::Library),
+            _ => Err("store: \"local\" or \"library\"".into()),
+        }
+    }
+
+    /// As a request names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Store::Local => "local",
+            Store::Library => "library",
+        }
+    }
+}
+
 /// The most tags a render takes, and the most text in one.
 const TAGS_MAX: usize = 32;
 const TAG_TEXT_MAX: usize = 1024;
@@ -209,12 +239,14 @@ pub struct Spec {
     pub tags: Vec<(String, String)>,
     /// The markers in the range as chapters.
     pub chapters: bool,
+    /// Where its files go.
+    pub store: Store,
 }
 
 impl Spec {
     /// From `render`'s fields: `{from?, to?, what, format?, loudness?, fades?, name?,
-    /// tags?, chapters?}`. `what` is one thing or a list; `format` defaults to float WAV,
-    /// `chapters` to on.
+    /// tags?, chapters?, store?}`. `what` is one thing or a list; `format` defaults to
+    /// float WAV, `chapters` to on, `store` to `"local"`.
     pub fn from_json(v: &Value) -> Result<Spec, String> {
         let mut what = match &v["what"] {
             Value::Array(a) => a.iter().map(What::of).collect::<Result<Vec<_>, _>>()?,
@@ -251,8 +283,9 @@ impl Spec {
             Value::Null => None,
             Value::String(s) => {
                 let s = s.trim();
-                if s.is_empty() || !plain_name(s) {
-                    return Err("name: a plain name (no folders)".into());
+                // (A hidden name: a folder the library's look never lists.)
+                if s.is_empty() || !plain_name(s) || s.starts_with('.') {
+                    return Err("name: a plain name (no folders, no leading dot)".into());
                 }
                 Some(s.to_owned())
             }
@@ -298,6 +331,7 @@ impl Spec {
             name,
             tags,
             chapters: v["chapters"].as_bool().unwrap_or(true),
+            store: Store::of(&v["store"])?,
         })
     }
 }
@@ -358,6 +392,7 @@ mod tests {
         assert_eq!(s.what, [What::Main]);
         assert_eq!(s.format, Format::Wav { float: true });
         assert!(s.chapters && s.loudness.is_none() && s.from.is_none());
+        assert_eq!(s.store, Store::Local);
         let s = Spec::from_json(&json!({
             "from": 12.5, "to": {"marker": 7},
             "what": ["stems", "main", {"bus": 3}, "main"],
@@ -367,6 +402,7 @@ mod tests {
             "name": "Sunday sermon",
             "tags": {"Title": "Hope", "year": 2026},
             "chapters": false,
+            "store": "library",
         }))
         .unwrap();
         assert_eq!(
@@ -392,6 +428,9 @@ mod tests {
             ]
         );
         assert!(!s.chapters);
+        assert_eq!(s.store, Store::Library);
+        let s = Spec::from_json(&json!({"store": "local"})).unwrap();
+        assert_eq!(s.store, Store::Local);
     }
 
     /// What can't be made is refused with the field's name.
@@ -411,6 +450,9 @@ mod tests {
             (json!({"name": "a/b"}), "name"),
             (json!({"tags": {"bad key": "x"}}), "tags"),
             (json!({"tags": ["x"]}), "tags"),
+            (json!({"name": ".hidden"}), "name"),
+            (json!({"store": "Exports"}), "store"),
+            (json!({"store": true}), "store"),
         ] {
             let e = Spec::from_json(&v).unwrap_err();
             assert!(e.contains(word), "{v}: {e}");

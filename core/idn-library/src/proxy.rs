@@ -1,9 +1,14 @@
 //! Preview copies of video items (idn-extensions.md §E.12.11.1): a small H.264 + AAC MP4
-//! of each library video that isn't small already, made by IDN Data on the library's
-//! machine for scrubbing and previewing in a program's library view (the item itself is
-//! what plays in a show). Here: where a copy is kept, the library's settings for them, the
-//! rule for an item that needs none, the state the catalog tells, and the answer with byte
-//! ranges that serves a copy (and the IDN Node's play links).
+//! of each library video that isn't small already, made on the library's machine for
+//! scrubbing and previewing in a program's library view (the item itself is what plays in
+//! a show): by IDN Data for the IDN Node's library, by the library itself for one a
+//! program serves ([`crate::server::LibraryServer::make_previews`]), both with [`make`].
+//! Here: where a copy is kept, the library's settings for them, the rule for an item that
+//! needs none, the state the catalog tells, and the answer with byte ranges that serves a
+//! copy (and the play links of the IDN Node and of a library a program serves itself,
+//! [`crate::links`]).
+
+pub mod make;
 
 use idn_web::Response;
 use serde_json::{Value, json};
@@ -115,7 +120,7 @@ pub struct Proxy {
     /// `ready`, `making`, `failed`, or `none` (not needed: the item is small enough to be
     /// its own preview).
     pub state: String,
-    /// Ready: its bytes.
+    /// Ready: its bytes. Making: the bytes made so far, when known ([`making_size`]).
     pub size: Option<u64>,
     /// Ready: its lines.
     pub height: Option<u32>,
@@ -149,6 +154,24 @@ impl Proxy {
             error: v["error"].as_str().map(str::to_owned),
         })
     }
+}
+
+/// The bytes made so far of a copy being made in the library at `dir`, by its state `v`
+/// as the maker writes it (`{"state": "making", "part"}`, [`make`]): its part file's
+/// size. `None` for any other state, or a part file not there (yet, or no longer).
+pub fn making_size(dir: &Path, v: &Value) -> Option<u64> {
+    if v["state"] != "making" {
+        return None;
+    }
+    let part = v["part"].as_str()?;
+    // (A plain name in the copies' folder, nothing else.)
+    if part.contains(['/', '\\', ':']) || part.starts_with('.') || !part.ends_with(".part") {
+        return None;
+    }
+    std::fs::metadata(dir.join(crate::META_DIR).join(DIR).join(part))
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
 }
 
 /// A `Range: bytes=A-B` / `bytes=A-` / `bytes=-N` of a file of `size` bytes, as (first,
@@ -309,6 +332,24 @@ mod tests {
         assert_eq!(failed.to_json(), json!({"state": "failed", "error": "no"}));
         assert!(Proxy::from_json(&Value::Null).is_none());
         assert!(Proxy::from_json(&json!({"size": 1})).is_none());
+    }
+
+    /// A copy being made tells the bytes of its part file so far; not another state, a
+    /// part file not there, or a name out of the copies' folder.
+    #[test]
+    fn a_copy_being_made_tells_its_bytes_so_far() {
+        let dir = idn_common::testing::TempDir::new("proxy-making");
+        let copies = dir.join(crate::META_DIR).join(DIR);
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::write(copies.join("abc.42.part"), vec![0u8; 1234]).unwrap();
+        std::fs::write(dir.join("x.part"), b"outside").unwrap();
+        let making = |part: &str| json!({"state": "making", "made_for": [540, 1500], "part": part});
+        assert_eq!(making_size(&dir, &making("abc.42.part")), Some(1234));
+        assert_eq!(making_size(&dir, &making("abc.43.part")), None);
+        assert_eq!(making_size(&dir, &making("../../x.part")), None);
+        assert_eq!(making_size(&dir, &json!({"state": "making"})), None);
+        let ready = json!({"state": "ready", "part": "abc.42.part"});
+        assert_eq!(making_size(&dir, &ready), None);
     }
 
     /// Byte ranges: one asked for, from a place to the end, the last bytes; none asked

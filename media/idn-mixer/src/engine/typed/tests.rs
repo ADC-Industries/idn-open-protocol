@@ -190,12 +190,20 @@ fn samples() -> Vec<Command> {
             recording: "Sunday".into(),
             to: "library".into(),
         },
+        Command::RecordingRename {
+            recording: "Sunday".into(),
+            name: "Sunday early".into(),
+        },
+        Command::RecordingDelete {
+            recording: "Sunday".into(),
+        },
         Command::Moves {
             recording: "Sunday".into(),
             from: Some(60.0),
             to: None,
             channel: Some(3),
             control: Some("fader".into()),
+            version: Some("podcast".into()),
         },
         Command::MovesSet {
             recording: "Sunday".into(),
@@ -203,6 +211,7 @@ fn samples() -> Vec<Command> {
                 at: None,
                 at_s: Some(61.5),
                 set: json!({"channels": {"2": {"fader": -6.0}}}),
+                release: vec!["channels.3.fader".into()],
             }],
             replace: Some(crate::record::moves::MovesSpan {
                 from: 60.0,
@@ -210,6 +219,21 @@ fn samples() -> Vec<Command> {
                 channel: Some(3),
                 control: Some("fader".into()),
             }),
+            version: None,
+        },
+        Command::MixOpen {
+            name: Some("podcast".into()),
+            store: Some("library".into()),
+        },
+        Command::MixDelete {
+            recording: "Sunday".into(),
+            name: "podcast".into(),
+        },
+        Command::MixStore {
+            recording: Some("Sunday".into()),
+            name: "podcast".into(),
+            to: "library".into(),
+            replace: Some(false),
         },
         Command::MovesPlay { on: true },
         Command::MovesRecord { on: false },
@@ -242,6 +266,7 @@ fn samples() -> Vec<Command> {
             name: None,
             tags: json!({"title": "Sunday"}),
             chapters: Some(true),
+            store: Some("library".into()),
         },
         Command::RenderCancel { id: None },
         Command::PlayerLoad {
@@ -753,4 +778,23 @@ fn the_typed_routing_reads_the_matrix() {
     assert_eq!(idle.lock, None);
     assert_eq!(v.network[0].channels, Some(16));
     assert_eq!(v.network[1].channels, None);
+}
+
+/// `talkback`'s mixes as the word "all": every mix, in the typed form as in the plain
+/// one; a list is taken as it is.
+#[test]
+fn talkback_takes_all_for_every_mix() {
+    let all = parse("talkback", &json!({"on": true, "iem_mixes": "all"})).unwrap();
+    assert!(matches!(&all, Command::Talkback { iem_mixes: Some(m), .. } if m.is_empty()));
+    let some = parse("talkback", &json!({"iem_mixes": ["drums"]})).unwrap();
+    assert!(matches!(&some, Command::Talkback { iem_mixes: Some(m), .. } if m == &["drums"]));
+    let none = parse("talkback", &json!({"on": false})).unwrap();
+    assert!(matches!(
+        &none,
+        Command::Talkback {
+            iem_mixes: None,
+            ..
+        }
+    ));
+    assert!(parse("talkback", &json!({"iem_mixes": "some"})).is_err());
 }

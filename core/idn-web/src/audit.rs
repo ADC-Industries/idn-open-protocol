@@ -50,12 +50,44 @@ pub const SECRET: &[&str] = &[
 
 /// Whether body field `k` is a secret: one of [`SECRET`], or named as one (`panel_pin`,
 /// `pairing_code`, `site_password`, `api_token`: the Node panel's simple-mode PIN was
-/// written in clear).
+/// written in clear; a storage's `secret_key`, `access_key` and `client_secret`), or a
+/// storage's connection string (`fs`: its sign-in is inside).
 fn secret(k: &str) -> bool {
     SECRET.contains(&k)
-        || ["_pin", "password", "passphrase", "_code", "token", "secret"]
-            .iter()
-            .any(|end| k.ends_with(end))
+        || k == "fs"
+        || k.contains("secret")
+        || [
+            "_pin",
+            "password",
+            "passphrase",
+            "_code",
+            "token",
+            "_key",
+            "_key_id",
+        ]
+        .iter()
+        .any(|end| k.ends_with(end))
+}
+
+/// Whether a text value carries a sign-in whatever its field is called: a connection
+/// string or a list of options with a secret among them (`…,secret_access_key=…`,
+/// `pass=…`).
+fn secret_text(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    [
+        "secret",
+        "password=",
+        "pass=",
+        "passphrase=",
+        "token=",
+        "_key=",
+        "key_id=",
+    ]
+    .iter()
+    .any(|m| {
+        l.find(m)
+            .is_some_and(|i| m.ends_with('=') || l[i..].contains('='))
+    })
 }
 
 /// The most bytes a line's `detail` keeps: a larger one (a refused command's whole body,
@@ -99,6 +131,7 @@ fn redact_at(v: &Value, depth: usize) -> Value {
         // (`rtmp://…/live2/KEY`), a camera's password in `user:pass@` or the query (the
         // switcher's audit kept them, readable with a read token).
         Value::String(s) if s.contains("://") => Value::String(url_host_only(s)),
+        Value::String(s) if secret_text(s) => Value::String("…".into()),
         Value::String(s) if s.chars().count() > 200 => {
             Value::String(s.chars().take(200).chain(['…']).collect())
         }
@@ -515,6 +548,42 @@ pub fn pushed(audit: &Audit, seen: &mut u64) -> Option<String> {
 
 #[cfg(test)]
 mod url_tests {
+    /// A storage's sign-in never reaches an audit: an S3 remote's keys, a Drive client's
+    /// secret, an rclone connection string, under any field name; what says where the
+    /// copies go stays.
+    #[test]
+    fn a_storages_sign_in_is_left_out() {
+        let v = serde_json::json!({
+            "folder": "church",
+            "remote": {"kind": "s3", "provider": "Minio", "bucket": "church-backup",
+                "endpoint": "http://s3.example.invalid:9000", "region": "us-east-1",
+                "access_key": "AKIAEXAMPLEKEY7890", "secret_key": "s3-secret-example-0123"},
+            "drive": {"kind": "drive", "client_id": "id-1", "client_secret": "drive-secret-1",
+                "folder": "Backups"},
+            "rclone": {"kind": "rclone", "fs": "sftp,host=h,user=u,pass=sftp-pass-1:backups"},
+            "note": ":s3,provider=Other,access_key_id=AKIA2,secret_access_key=inline-secret-2:b",
+            "plain": "a secret garden",
+        });
+        let text = super::detail_of(&v).to_string();
+        for gone in [
+            "AKIAEXAMPLEKEY7890",
+            "s3-secret-example-0123",
+            "drive-secret-1",
+            "sftp-pass-1",
+            "inline-secret-2",
+            "AKIA2",
+        ] {
+            assert!(!text.contains(gone), "{gone} in {text}");
+        }
+        let r = super::redact(&v);
+        assert_eq!(r["remote"]["bucket"], "church-backup");
+        assert_eq!(r["remote"]["kind"], "s3");
+        assert_eq!(r["remote"]["endpoint"], "http://s3.example.invalid:9000");
+        assert_eq!(r["drive"]["folder"], "Backups");
+        assert_eq!(r["folder"], "church");
+        assert_eq!(r["plain"], "a secret garden");
+    }
+
     #[test]
     fn addresses_keep_only_their_host() {
         let v = serde_json::json!({

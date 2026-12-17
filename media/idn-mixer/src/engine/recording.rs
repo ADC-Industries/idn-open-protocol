@@ -111,7 +111,8 @@ impl Console {
     }
 
     /// Plays recording `name` in place of the live inputs (§M.13), paused at its start;
-    /// `None` goes back to the live inputs.
+    /// `None` goes back to the live inputs. One another desk is still making is followed
+    /// as it grows (§M.36).
     pub fn soundcheck(&self, name: Option<&str>) -> Result<(), String> {
         let sh = &self.shared;
         let sc = match name {
@@ -119,6 +120,13 @@ impl Console {
             Some(n) => {
                 let dir = self.recording_dir(n)?;
                 self.not_moving(&dir)?;
+                if crate::record::made_here(&dir) {
+                    return Err(format!(
+                        "{n} is still being recorded by this desk: stop the recording first \
+                         (an offline desk follows one being made)"
+                    ));
+                }
+                self.finish_left(&dir);
                 // (Both would play in place of the same inputs.)
                 if sh.player.lock_ok().is_some() {
                     return Err(super::player::BUSY_PLAYER.into());
@@ -193,7 +201,7 @@ impl Console {
         use crate::record::{Section, Transport};
         use crate::stretch::{SPEED_MAX, SPEED_MIN};
         let sh = &self.shared;
-        let (dir, rate, frames, least) = {
+        let (dir, rate, frames, least, following) = {
             let g = sh.soundcheck.lock_ok();
             let sc = g.as_ref().ok_or("no soundcheck loaded")?;
             (
@@ -201,6 +209,7 @@ impl Console {
                 sc.rate(),
                 sc.frames(),
                 sc.section_min(),
+                sc.following(),
             )
         };
         let t = if v["on"].as_bool().unwrap_or(true) {
@@ -214,8 +223,17 @@ impl Console {
             // (The markers read with the soundcheck's lock let go: the clock takes it each
             // block.)
             let mut markers = None;
-            let from = section_end(&v["from"], "from", rate, &dir, &mut markers)?.min(frames);
-            let to = section_end(&v["to"], "to", rate, &dir, &mut markers)?.min(frames);
+            let from = section_end(&v["from"], "from", rate, &dir, &mut markers)?;
+            let to = section_end(&v["to"], "to", rate, &dir, &mut markers)?;
+            // A recording being made (§M.36): the section wholly in what is there (an end
+            // past a finished recording's is its end).
+            if following && to > frames {
+                return Err(format!(
+                    "the recording is being made: the section must lie in what is there ({:.3} s)",
+                    frames as f64 / f64::from(rate.max(1))
+                ));
+            }
+            let (from, to) = (from.min(frames), to.min(frames));
             if from >= to {
                 return Err("from: before to".into());
             }

@@ -84,8 +84,10 @@ test-group = 'net-timing'
 # The IEM receiver's loss test plays a tone through a lossy relay in real time and checks
 # no 5 ms of it went quiet: at a debug run's start, beside the rest, it heard a gap (15% of
 # the level, 2026-11-19), passing alone. With the real-time ones.
+# The binary's other tests play a desk's mix in real time too and check its level within
+# 4 s: eight at once on a loaded machine heard a tenth of it, each passing alone. All of it.
 [[profile.default.overrides]]
-filter = 'package(idn-iem) & binary(receiver) & test(/loss_reordering_and_a_dark_path/)'
+filter = 'package(idn-iem) & binary(receiver)'
 test-group = 'real-time'
 
 # sync/1's displays measured to the millisecond and the sound ring taken in order: beside
