@@ -17,6 +17,7 @@ use idn_library::{self as lib, recording};
 use idn_open_protocol::channel::Reply;
 use idn_open_protocol::xml::Element;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -731,16 +732,20 @@ fn keep_mirror(
             stop: stop.clone(),
         }),
     )?;
-    let send = |puts: &mut mirror::Puts, m: &mirror::Mirror<mirror::LibrarySource>| {
-        let mut put = |f: &str, b: Option<&[u8]>| m.source().put(f, b);
-        if let Err(x) = puts.send(&dir, &mut put) {
-            log(&format!(
-                "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
-            ));
+    // The edit lists open on other machines (name → machine), as the library last said,
+    // each marked here for the desk; and what was last said to the library.
+    let mut theirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut said: Option<(Vec<String>, Instant)> = None;
+    let mut logged = String::new();
+    let mut once = |line: String| {
+        if line != logged {
+            log(&line);
+            logged = line;
         }
     };
     let mut failing = false;
-    while !ended() {
+    loop {
+        let last = ended();
         let more = match m.step() {
             Ok(more) => {
                 failing = false;
@@ -756,18 +761,70 @@ fn keep_mirror(
             }
         };
         // (A version or edit list taken away at the library is no longer the recording's
-        // here.)
+        // here; one taken from it is in step with it.)
         puts.dropped(&dir, &m.take_dropped());
-        if puts.due() {
-            send(&mut puts, &m);
+        for (f, copy) in m.take_fetched() {
+            puts.fetched(&dir, &f, copy);
+        }
+        // The library told which edit lists the desk here has open, as soon as that
+        // changes and again while it lasts; those open elsewhere marked for the desk.
+        let open = recording::locked(&dir);
+        let again = said
+            .as_ref()
+            .is_none_or(|(o, at)| *o != open || at.elapsed() >= mirror::PUT_EVERY);
+        if again || last {
+            let now_open = if last { &[][..] } else { &open[..] };
+            match m.source().hold(now_open) {
+                Ok(held) => {
+                    let now: BTreeMap<String, String> = held
+                        .into_iter()
+                        .filter(|(_, _, mine)| !mine)
+                        .map(|(n, by, _)| (n, by))
+                        .collect();
+                    for n in theirs.keys().filter(|n| !now.contains_key(*n)) {
+                        recording::hold_clear(&dir, n);
+                    }
+                    for (n, by) in &now {
+                        recording::hold_mark(&dir, n, by);
+                    }
+                    theirs = now;
+                }
+                // (The library away: the marks here run out by themselves.)
+                Err(x) => once(format!("offline desk on {name:?}: {x}")),
+            }
+            said = Some((open.clone(), Instant::now()));
+        }
+        m.keep_only(puts.busy(&dir, &open));
+        if puts.due() || last {
+            let mut put =
+                |f: &str, b: Option<&[u8]>, from: mirror::From| m.source().put(f, b, from);
+            let held: BTreeSet<String> = theirs.keys().cloned().collect();
+            match puts.send(&dir, &open, &held, &mut put) {
+                Ok(sent) => {
+                    for (was, kept) in sent.aside {
+                        log(&format!(
+                            "offline desk on {name:?}: the edit list {was} was changed here \
+                             and in the library: this machine's is kept as {kept}"
+                        ));
+                    }
+                }
+                Err(x) => once(format!(
+                    "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
+                )),
+            }
+        }
+        // (The desk stopped: its versions and edit lists stored in the library as it
+        // left them, its lists let go.)
+        if last {
+            break;
         }
         if !more {
             pause();
         }
     }
-    // The desk stopped: its versions and edit lists stored in the library, as it left
-    // them.
-    send(&mut puts, &m);
+    for n in theirs.keys() {
+        recording::hold_clear(&dir, n);
+    }
     Ok(())
 }
 

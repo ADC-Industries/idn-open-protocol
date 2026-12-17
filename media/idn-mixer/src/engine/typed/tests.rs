@@ -243,6 +243,7 @@ fn samples() -> Vec<Command> {
         },
         Command::EditOpen {
             name: Some("podcast".into()),
+            store: Some("library".into()),
         },
         Command::EditGet {
             name: None,

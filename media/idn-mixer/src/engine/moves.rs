@@ -11,6 +11,7 @@
 //! `mix_stored {recording, name, store}`.
 
 use super::*;
+use crate::record::edit::{EditList, Lengths};
 use crate::record::moves::{
     self as mv, Coalescer, Keys, Log, Move, MoveChange, MovesSpan, Player, Select, Store, Version,
     VersionLine,
@@ -18,7 +19,9 @@ use crate::record::moves::{
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::Weak;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError, sync_channel,
+};
 use std::thread::JoinHandle;
 
 #[cfg(test)]
@@ -76,12 +79,29 @@ struct Change {
     after: Arc<Settings>,
 }
 
+/// Where a ripple of an edit list (§M.37) puts a control's sample: its keys and the
+/// sample, at the desk's rate.
+pub(super) type Place = Box<dyn Fn(&[String], u64) -> u64 + Send>;
+
+/// What the writer's thread is sent.
+enum Msg {
+    Change(Change),
+    /// An edit list's ripple: `first` (the mix versions on its timeline moved), then the
+    /// moves of the touch under way moved by `place`, on the thread (no save of the touch
+    /// between the two); then told on `done`.
+    Moved {
+        first: Box<dyn FnOnce() + Send>,
+        place: Place,
+        done: SyncSender<()>,
+    },
+}
+
 /// The moves being written: those of the recording being made, or those made by hand on
 /// an offline desk (kept until they are merged into the recording's).
 struct Writer {
     recording: String,
     dir: PathBuf,
-    tx: SyncSender<Change>,
+    tx: SyncSender<Msg>,
     thread: JoinHandle<Vec<Move>>,
 }
 
@@ -123,6 +143,9 @@ pub(super) struct Moves {
     turn: Mutex<()>,
     stop: AtomicBool,
     follower: Mutex<Option<JoinHandle<()>>>,
+    /// A touch's end and an edit list's ripple (§M.37) take turns here: a touch is never
+    /// written where its moves were before a ripple moved them.
+    touch_turn: Mutex<()>,
 }
 
 /// Where the moves of changes made now go: the recording's sample now (`None`: none).
@@ -176,7 +199,7 @@ pub(super) fn changed(sh: &Shared, before: &Arc<Settings>) {
         before: before.clone(),
         after,
     };
-    if let Err(TrySendError::Full(_)) = w.tx.try_send(c) {
+    if let Err(TrySendError::Full(_)) = w.tx.try_send(Msg::Change(c)) {
         m.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -243,7 +266,7 @@ impl Out {
 /// saw, so one dropped is in the next), coalesced, written; to the end of the queue.
 /// What it kept in memory.
 fn writing(
-    rx: Receiver<Change>,
+    rx: Receiver<Msg>,
     rate: u32,
     live: bool,
     touched: &Mutex<Touched>,
@@ -254,7 +277,16 @@ fn writing(
     let (mut synced, mut saved) = (Instant::now(), Instant::now());
     loop {
         match rx.recv_timeout(IDLE) {
-            Ok(c) => {
+            Ok(Msg::Moved { first, place, done }) => {
+                first();
+                out.kept = mv::moved(std::mem::take(&mut out.kept), &place);
+                co.moved(&place);
+                for (k, at) in touched.lock_ok().iter_mut() {
+                    *at = place(k.as_slice(), *at);
+                }
+                let _ = done.send(());
+            }
+            Ok(Msg::Change(c)) => {
                 let before = if live {
                     seen.take().unwrap_or(c.before)
                 } else {
@@ -359,8 +391,13 @@ fn due(
 }
 
 /// The recording in `dir`'s moves for playback: `None` when it has none. Its base: its
-/// `desk.json`, else the desk's settings as it was loaded (else now).
-fn load_player(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
+/// `desk.json`, else the desk's settings as it was loaded (else now). Read through the
+/// edit list `list` (§M.37) on what is recorded, when given; else as recorded.
+fn load_player(
+    sh: &Shared,
+    dir: &Path,
+    list: Option<(&EditList, &Lengths)>,
+) -> Result<Option<Player>, String> {
     let recorded = Log::load(dir, sh.rate).map_err(|e| format!("{}: {e}", mv::FILE))?;
     let open = sh.moves.version.lock_ok().clone();
     let version = match open {
@@ -397,12 +434,11 @@ fn load_player(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
         }
         Err(e) => return Err(format!("{file}: {e}")),
     };
-    // With an edit list open (§M.37) the moves are placed on its timeline: the recorded
+    // Through an edit list (§M.37) the moves are placed on its timeline: the recorded
     // ones through its lanes; a version made with that list open is on the timeline
     // already, any other is read through the lanes as the recorded moves are.
     let warp = crate::record::edit::warp::warp;
-    let list = super::edit::open_on_dir(sh, dir);
-    let log = match (version.map(|v| v.at_rate(sh.rate)), &list) {
+    let log = match (version.map(|v| v.at_rate(sh.rate)), list) {
         (Some(v), Some((l, g))) if v.edit.as_deref() == Some(l.edit.as_str()) => {
             v.over(&base, &warp(&base, &log, l, g))
         }
@@ -412,6 +448,12 @@ fn load_player(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
         (None, None) => log,
     };
     Ok(Some(Player::new(base, &log)))
+}
+
+/// The recording in `dir`'s moves for the playback: through the edit list open on it.
+fn load_playing(sh: &Shared, dir: &Path) -> Result<Option<Player>, String> {
+    let list = super::edit::open_on_dir(sh, dir);
+    load_player(sh, dir, list.as_ref().map(|(l, g)| (l, g)))
 }
 
 /// The moves played back are read again (an edit list changed where they fall).
@@ -552,7 +594,7 @@ fn follow_once(sh: &Shared, f: &mut Follow) {
         .is_none_or(|(d, g, _)| *d != dir || *g != generation)
     {
         f.said = false;
-        let player = load_player(sh, &dir).unwrap_or_else(|e| {
+        let player = load_playing(sh, &dir).unwrap_or_else(|e| {
             failed(&sh.events, &name, &e);
             f.said = true;
             None
@@ -573,7 +615,7 @@ fn follow_once(sh: &Shared, f: &mut Follow) {
         f.grown = Some((Instant::now(), size));
         if size != was
             && crate::record::being_made(&dir)
-            && let Ok(player) = load_player(sh, &dir)
+            && let Ok(player) = load_playing(sh, &dir)
             && let Some(l) = f.loaded.as_mut()
         {
             m.loaded.store(
@@ -648,15 +690,21 @@ pub(super) struct ExportMoves<'a> {
 }
 
 impl<'a> ExportMoves<'a> {
-    /// For a pass over the recording in `dir` from sample `from`: `None` when the moves
-    /// are not played (or it has none).
-    pub(super) fn start(sh: &'a Shared, dir: &Path, from: u64) -> Option<ExportMoves<'a>> {
+    /// For a pass over the recording in `dir` from sample `from`, through the edit list
+    /// the export is made through (`list`, on what is recorded; `None`: as recorded),
+    /// whichever is open: `None` when the moves are not played (or it has none).
+    pub(super) fn start(
+        sh: &'a Shared,
+        dir: &Path,
+        from: u64,
+        list: Option<(&EditList, &Lengths)>,
+    ) -> Option<ExportMoves<'a>> {
         let m = &sh.moves;
         if !sh.cfg.offline || !m.play.load(Ordering::Acquire) {
             return None;
         }
         let recording = name_of(dir);
-        let player = match load_player(sh, dir) {
+        let player = match load_player(sh, dir, list) {
             Ok(Some(p)) if !p.is_empty() => p,
             Ok(_) => return None,
             Err(e) => {
@@ -748,16 +796,17 @@ fn version_edit(
 /// (made with that list open, §M.37), in both places they are kept, changed by `f`
 /// (whether it changed one) and written whole, in turn with every other writer of them
 /// ([`EDITS`]); `rate`: the recording's, for a version whose file doesn't say. The
-/// playback reads them again when one changed. A failure is `moves_failed`.
+/// playback reads them again when one changed. A failure is `moves_failed`. How many
+/// were changed.
 pub(super) fn versions_on_list(
     sh: &Shared,
     dir: &Path,
     edit: &str,
     rate: u32,
-    f: impl Fn(&mut Version) -> bool,
-) {
+    mut f: impl FnMut(&mut Version) -> bool,
+) -> usize {
     let _turn = EDITS.lock_ok();
-    let mut any = false;
+    let mut any = 0;
     for store in [Store::Local, Store::Library] {
         let at = store_dir(sh, dir, store);
         for name in mv::versions(&at) {
@@ -775,13 +824,46 @@ pub(super) fn versions_on_list(
                 Err(e) => Err(format!("mix version {name}: {e}")),
             };
             match done {
-                Ok(changed) => any |= changed,
+                Ok(changed) => any += usize::from(changed),
                 Err(e) => failed(&sh.events, &name_of(dir), &e),
             }
         }
     }
-    if any {
+    if any > 0 {
         placed_again(sh);
+    }
+    any
+}
+
+/// The turn a touch's end takes ([`Moves::touch_turn`]), held while an edit list's
+/// ripple moves what lies on its timeline.
+pub(super) fn touch_turn(sh: &Shared) -> std::sync::MutexGuard<'_, ()> {
+    sh.moves.touch_turn.lock_ok()
+}
+
+/// `first` (the mix versions on an edit list's timeline moved by its ripple, §M.37), and
+/// a touch under way on the recording in `dir` moved with them by `place`: run by the
+/// touch's writer between two changes (no save of the touch comes between the two), and
+/// waited for. With none under way, `first` alone. The caller holds [`touch_turn`].
+pub(super) fn touch_moved(sh: &Shared, dir: &Path, first: Box<dyn FnOnce() + Send>, place: Place) {
+    let m = &sh.moves;
+    let tx = m
+        .writer
+        .lock_ok()
+        .as_ref()
+        .filter(|w| w.dir.as_path() == dir && !m.live.load(Ordering::Acquire))
+        .map(|w| w.tx.clone());
+    let Some(tx) = tx else {
+        return first();
+    };
+    let (done, told) = sync_channel(1);
+    match tx.send(Msg::Moved { first, place, done }) {
+        Ok(()) => {
+            let _ = told.recv();
+        }
+        // (Its writer gone meanwhile: no touch to move.)
+        Err(SendError(Msg::Moved { first, .. })) => first(),
+        Err(_) => {}
     }
 }
 
@@ -958,6 +1040,7 @@ impl Console {
         if self.shared.moves.live.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _turn = touch_turn(&self.shared);
         // (Where the hand lets go: a control set and held keeps its value to here.)
         let until = soundcheck_at(&self.shared).unwrap_or(0);
         let Some((recording, dir, kept)) = self.moves_writer_end() else {

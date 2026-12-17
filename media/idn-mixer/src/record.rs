@@ -1070,14 +1070,41 @@ struct TrackIn {
     number: u32,
 }
 
+/// What a stretched region's stretcher is fed: `feed(from, into)` fills `into` (a list
+/// a channel, silence) with what it is fed from frame `from` on (`from` below 0: before
+/// the start of it). Only the region's own recording: past its edges its own first and
+/// last samples repeated ([`Ends`]), never what is around it in the recording.
+type Feed<'a> = dyn FnMut(i64, &mut [Vec<f32>]) -> io::Result<()> + 'a;
+
+/// A region's place in what a group's stretcher is fed (frames of the group before the
+/// stretch): where it starts and ends, how far before and after its ends are repeated,
+/// and how far its recording lies from its place.
+type Span = (i64, i64, i64, i64, i64);
+
+/// How much output a stretcher makes and throws away before a stretched region's first
+/// sample when it starts afresh, in the stretcher's own frame lengths.
+const STRETCH_LEAD_FRAMES: usize = 2;
+
 /// A time-stretched region of an edit list being played (§M.37): its stretcher, where
-/// on the timeline its next frame goes, and the frame of the recording it is fed next.
+/// on the timeline its next frame goes, and the frame it is fed next.
+///
+/// The stretcher starts a little ahead of the region, and is fed past both its edges
+/// what the region's own first and last samples make when they go on (repeated: see
+/// [`Ends`]): its frames at the region's edges then hold sound all through, as in its
+/// middle, so its output is the region's sound from the first sample to the last and
+/// the fades put on it after are heard in full. Nothing from outside the region is fed,
+/// so nothing cut away comes back. (Started cold on the region's first sample, the
+/// frames that reach over its edges into silence come out late at one edge and short at
+/// the other, by an amount that goes with the speed.)
 struct Runner {
     sx: Stretch,
     next: Option<u64>,
-    src: u64,
+    src: i64,
+    /// Output frames still to be thrown away before the region's sound.
+    lead: usize,
     input: Vec<Vec<f32>>,
     made: Vec<Vec<f32>>,
+    spare: Vec<Vec<f32>>,
 }
 
 impl Runner {
@@ -1086,29 +1113,47 @@ impl Runner {
             sx: Stretch::new(channels, rate),
             next: None,
             src: 0,
+            lead: 0,
             input: vec![Vec::new(); channels],
             made: vec![Vec::new(); channels],
+            spare: vec![Vec::new(); channels],
         }
     }
 
+    /// The stretcher's frame length.
+    fn frame_len(&self) -> usize {
+        self.sx.latency() + self.sx.hop()
+    }
+
+    /// The output frames made ahead of a region's sound when it starts afresh.
+    fn lead_frames(&self) -> usize {
+        STRETCH_LEAD_FRAMES * self.frame_len()
+    }
+
+    /// How far past a region's edges (frames of what it is fed) the stretcher reads at
+    /// most, at any speed.
+    fn reach(&self) -> u64 {
+        (self.lead_frames() as f64 * SPEED_MAX).ceil() as u64
+    }
+
     /// The stretched sound for the `k` timeline frames from `a` (a list a channel): on
-    /// from where it was when `a` is where it stopped, else afresh at `ratio`, from
-    /// frame `first` of what it is fed. `fetch(from, into)` gives that from frame `from`
-    /// on (added into `into`, which is silence); it is fed up to frame `last`, silence
-    /// after.
+    /// from where it was when `a` is where it stopped, else afresh at `ratio` with frame
+    /// `first` of what it is fed at `a`.
     fn pull(
         &mut self,
         a: u64,
         k: usize,
         ratio: f64,
         first: u64,
-        last: u64,
-        fetch: &mut edit::play::Fetch<'_>,
+        feed: &mut Feed<'_>,
     ) -> io::Result<&[Vec<f32>]> {
         if self.next != Some(a) {
             self.sx.set_speed(ratio);
             self.sx.reset();
-            self.src = first;
+            // (Output frame `lead` plays input frame `lead × speed`: that one is `first`.)
+            self.lead = self.lead_frames();
+            let back = (self.lead as f64 * self.sx.speed()).round() as i64;
+            self.src = i64::try_from(first).unwrap_or(i64::MAX) - back;
         }
         for m in &mut self.made {
             m.clear();
@@ -1116,30 +1161,112 @@ impl Runner {
         }
         let mut off = 0;
         while off < k {
-            let want = self.sx.wanted(k - off);
+            let room = if self.lead > 0 { self.lead } else { k - off };
+            let want = self.sx.wanted(room);
             for i in &mut self.input {
                 i.clear();
                 i.resize(want, 0.0);
             }
-            if want > 0 && self.src < last {
-                fetch(self.src, &mut self.input)?;
-                let keep = (last - self.src).min(want as u64) as usize;
-                for i in &mut self.input {
-                    i[keep..].fill(0.0);
-                }
+            if want > 0 {
+                feed(self.src, &mut self.input)?;
             }
-            self.src += want as u64;
-            let mut dst: Vec<&mut [f32]> = self.made.iter_mut().map(|m| &mut m[off..]).collect();
-            let got = self.sx.process(&self.input, &mut dst[..]);
+            self.src += want as i64;
+            let got = if self.lead > 0 {
+                for s in &mut self.spare {
+                    s.resize(room, 0.0);
+                }
+                let got = self.sx.process(&self.input, &mut self.spare[..]);
+                self.lead -= got;
+                got
+            } else {
+                let mut dst: Vec<&mut [f32]> =
+                    self.made.iter_mut().map(|m| &mut m[off..]).collect();
+                let got = self.sx.process(&self.input, &mut dst[..]);
+                off += got;
+                got
+            };
             if got == 0 && want == 0 {
                 // (Not reached: it was given what it asked for.)
                 break;
             }
-            off += got;
         }
         self.next = Some(a + k as u64);
         Ok(&self.made)
     }
+}
+
+/// What a stretched region is fed past its edges, a list a channel: a stretch of its
+/// own first samples (`head`), repeated back before its start, and of its last
+/// (`tail`), repeated on after its end. Each is as long as the repeat that goes on most
+/// smoothly from the edge ([`repeat_len`]): a steady sound goes on steady, so the
+/// stretcher's frames over the edge see what they see in the region's middle. (Its
+/// samples mirrored about the edge play the sound backwards there, and the frames over
+/// the edge come out a good deal weaker or stronger than the sound.)
+#[derive(Default)]
+struct Ends {
+    head: Vec<Vec<f32>>,
+    tail: Vec<Vec<f32>>,
+}
+
+impl Ends {
+    /// The ends of the region holding the `source` samples of track `t` from `start`,
+    /// the track `len` long, for a stretcher of frame length `frame`.
+    fn read(t: &mut TrackIn, start: u64, source: u64, len: u64, frame: usize) -> io::Result<Ends> {
+        let (lo, hi, w) = (frame / 8, frame, frame / 4);
+        let source = source.min(len.saturating_sub(start));
+        let look = source.min((hi + w) as u64);
+        let ch = t.map.len();
+        let mut part = vec![vec![0f32; look as usize]; ch];
+        Session::fetch(t, start, &mut part)?;
+        let head = part
+            .iter()
+            .map(|x| x[..repeat_len(x, lo, hi, w)].to_vec())
+            .collect();
+        let mut part = vec![vec![0f32; look as usize]; ch];
+        Session::fetch(t, start + source - look, &mut part)?;
+        let tail = part
+            .iter()
+            .map(|x| {
+                let back: Vec<f32> = x.iter().rev().copied().collect();
+                x[x.len() - repeat_len(&back, lo, hi, w)..].to_vec()
+            })
+            .collect();
+        Ok(Ends { head, tail })
+    }
+}
+
+/// The repeat that goes on most smoothly from an edge, `x` the samples from it inward:
+/// the lag in `lo..=hi` whose `w` samples best match the first `w` (by normalised
+/// correlation: a steady sound's period, or a whole number of them); all of `x` when it
+/// is too short to look in.
+fn repeat_len(x: &[f32], lo: usize, hi: usize, w: usize) -> usize {
+    if x.len() < lo + w || w == 0 {
+        return x.len();
+    }
+    let hi = hi.min(x.len() - w);
+    let energy = |s: &[f32]| s.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
+    let a = &x[..w];
+    let ea = energy(a);
+    let mut eb = energy(&x[lo..lo + w]);
+    let (mut best, mut at) = (f64::NEG_INFINITY, lo);
+    for p in lo..=hi {
+        if p > lo {
+            // (The window slid on one sample.)
+            let (gone, came) = (f64::from(x[p - 1]), f64::from(x[p + w - 1]));
+            eb = (eb - gone * gone + came * came).max(0.0);
+        }
+        let dot: f64 = a
+            .iter()
+            .zip(&x[p..p + w])
+            .map(|(&u, &v)| f64::from(u) * f64::from(v))
+            .sum();
+        let d = (ea * eb).sqrt();
+        let c = if d > 0.0 { dot / d } else { 0.0 };
+        if c > best {
+            (best, at) = (c, p);
+        }
+    }
+    at
 }
 
 /// A recording to play: its files, which desk input each channel goes to, its length.
@@ -1156,6 +1283,8 @@ pub struct Session {
     plan: Option<Arc<edit::play::Plan>>,
     /// The stretchers of the list's time-stretched regions being played, by region.
     stretched: std::collections::HashMap<String, Runner>,
+    /// What those regions are fed past their edges, by region (read when first needed).
+    ends: std::collections::HashMap<String, Option<Ends>>,
     /// The frame the files are at (read up to): where a track whose file comes later is
     /// taken from.
     at: u64,
@@ -1280,6 +1409,7 @@ impl Session {
             recorded: 0,
             plan: None,
             stretched: std::collections::HashMap::new(),
+            ends: std::collections::HashMap::new(),
             at: 0,
             follow: None,
             whole: None,
@@ -1338,6 +1468,7 @@ impl Session {
     pub fn set_plan(&mut self, plan: Option<Arc<edit::play::Plan>>) {
         self.plan = plan;
         self.stretched.clear();
+        self.ends.clear();
         for t in &mut self.files {
             t.next = None;
         }
@@ -1371,6 +1502,82 @@ impl Session {
         }
         t.next = got.as_ref().ok().map(|g| from + *g as u64);
         got.map(|_| ())
+    }
+
+    /// A stretched region of track `t` as its stretcher is fed it, for `into`'s span
+    /// from frame `from` (in the stretcher's frames: the region's own samples are `x..y`
+    /// there, read from the recording `shift` frames on), added into `into`: inside it
+    /// the recording, past its edges (within `lo..hi`) its `ends` repeated, nothing
+    /// from around it. `ends` is read when first needed, the track `len` long, for a
+    /// stretcher of frame length `frame`.
+    #[allow(clippy::too_many_arguments)]
+    fn feed_region(
+        t: &mut TrackIn,
+        len: u64,
+        from: i64,
+        (x, y): (i64, i64),
+        (lo, hi): (i64, i64),
+        shift: i64,
+        ends: &mut Option<Ends>,
+        frame: usize,
+        into: &mut [Vec<f32>],
+    ) -> io::Result<()> {
+        let to = from + into.first().map_or(0, Vec::len) as i64;
+        Session::fetch_span(t, from + shift, (x + shift, y + shift), len, into)?;
+        let before = (from.max(lo), to.min(x));
+        let after = (from.max(y), to.min(hi));
+        if before.0 >= before.1 && after.0 >= after.1 {
+            return Ok(());
+        }
+        if ends.is_none() {
+            let start = u64::try_from(x + shift).unwrap_or(0);
+            let source = u64::try_from(y - x).unwrap_or(0);
+            *ends = Some(Ends::read(t, start, source, len, frame)?);
+        }
+        let Some(e) = ends.as_ref() else {
+            return Ok(());
+        };
+        for (c, o) in into.iter_mut().enumerate() {
+            for ((a, b), edge, tile) in [(before, x, e.head.get(c)), (after, y, e.tail.get(c))] {
+                let Some(tile) = tile.filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                let n = tile.len() as i64;
+                for q in a..b {
+                    o[(q - from) as usize] += tile[(q - edge).rem_euclid(n) as usize];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A track's samples of the recording for `into`'s span from frame `from` (before
+    /// the recording's start when negative) added into `into`, only those inside
+    /// `lo..hi` (and the recording, `0..len`); the rest of it left as it is.
+    fn fetch_span(
+        t: &mut TrackIn,
+        from: i64,
+        (lo, hi): (i64, i64),
+        len: u64,
+        into: &mut [Vec<f32>],
+    ) -> io::Result<()> {
+        let want = into.first().map_or(0, Vec::len) as i64;
+        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        let (x, y) = (from.max(lo).max(0), (from + want).min(hi).min(len));
+        if x >= y {
+            return Ok(());
+        }
+        let mut part = vec![vec![0f32; (y - x) as usize]; into.len()];
+        Session::fetch(t, x as u64, &mut part)?;
+        for (o, v) in into.iter_mut().zip(&part) {
+            for (o, v) in o[(x - from) as usize..(y - from) as usize]
+                .iter_mut()
+                .zip(v)
+            {
+                *o += *v;
+            }
+        }
+        Ok(())
     }
 
     /// The lengths of the tracks there.
@@ -1528,7 +1735,7 @@ impl Session {
         let any = self.at < self.frames;
         let (at, rate) = (self.at, self.rate);
         let lens: Vec<u64> = (0..self.files.len()).map(|i| self.lane_len(i)).collect();
-        let (files, runners) = (&mut self.files, &mut self.stretched);
+        let (files, runners, ends) = (&mut self.files, &mut self.stretched, &mut self.ends);
         let mut all: Vec<Vec<Vec<f32>>> = files
             .iter()
             .map(|t| vec![vec![0f32; n]; t.map.len()])
@@ -1553,14 +1760,20 @@ impl Session {
                     .or_insert_with(|| Runner::new(chans.len(), rate));
                 let source = p.source.unwrap_or(0);
                 let ratio = source as f64 / (p.end_now(len) - p.at).max(1) as f64;
-                let (first, last) = (p.source_at(a, len), p.start + source);
+                // (Fed the region's own samples alone, in the recording's frames, its
+                // ends repeated past its edges.)
+                let (x, frame) = (i64::try_from(p.start).unwrap_or(i64::MAX), r.frame_len());
+                let own = (x, x + i64::try_from(source).unwrap_or(0));
+                let end = ends.entry(p.id.clone()).or_default();
                 let made = r.pull(
                     a,
                     (b - a) as usize,
                     ratio,
-                    first,
-                    last,
-                    &mut |from, into| Session::fetch(t, from, into),
+                    p.source_at(a, len),
+                    &mut |from, into| {
+                        let every = (i64::MIN, i64::MAX);
+                        Session::feed_region(t, len, from, own, every, 0, end, frame, into)
+                    },
                 )?;
                 let off = (a - at) as usize;
                 for (o, m) in chans.iter_mut().zip(made) {
@@ -1603,32 +1816,68 @@ impl Session {
                 u64::try_from(u128::from(a - g.at) * u128::from(g.source) / u128::from(len))
                     .unwrap_or(u64::MAX);
             // (What the stretcher is fed: the group as it was before the stretch, every
-            // region's own recording at its place in it.)
-            let mut feed = |from: u64, into: &mut [Vec<f32>]| -> io::Result<()> {
-                let want = into.first().map_or(0, Vec::len) as u64;
+            // region's own recording at its place in it, its ends repeated on past its
+            // edges where nothing else of the track is: before the group, after it, and
+            // half way into a hole each side. Nothing from outside the regions. Where
+            // it is heard the regions' gains say after the stretch.)
+            let (reach, frame) = (i64::try_from(r.reach()).unwrap_or(i64::MAX), r.frame_len());
+            let spans: Vec<Vec<Span>> = members
+                .iter()
+                .map(|(_, pieces)| {
+                    let edge = |p: &edit::play::Piece| {
+                        let before = i64::try_from(p.group.map_or(0, |g| g.1)).unwrap_or(0);
+                        (
+                            before,
+                            before + i64::try_from(p.source.unwrap_or(0)).unwrap_or(0),
+                        )
+                    };
+                    (0..pieces.len())
+                        .map(|j| {
+                            let (x, y) = edge(pieces[j]);
+                            let lo = match j.checked_sub(1).map(|h| edge(pieces[h]).1) {
+                                Some(e) => x - (x - e - (x - e) / 2).clamp(0, reach),
+                                None => x - reach,
+                            };
+                            let hi = match pieces.get(j + 1).map(|&q| edge(q).0) {
+                                Some(s) => y + ((s - y) / 2).clamp(0, reach),
+                                None => y + reach,
+                            };
+                            let shift = i64::try_from(pieces[j].start).unwrap_or(i64::MAX) - x;
+                            (x, y, lo, hi, shift)
+                        })
+                        .collect()
+                })
+                .collect();
+            for (_, pieces) in &members {
+                for p in pieces {
+                    ends.entry(p.id.clone()).or_default();
+                }
+            }
+            let mut feed = |from: i64, into: &mut [Vec<f32>]| -> io::Result<()> {
                 let mut c0 = 0;
-                for (i, pieces) in &members {
+                for ((i, pieces), spans) in members.iter().zip(&spans) {
                     let ch = files[*i].map.len();
-                    for p in pieces {
-                        let (before, src) = (p.group.map_or(0, |g| g.1), p.source.unwrap_or(0));
-                        let (x, y) = (before.max(from), (before + src).min(from + want));
-                        if x >= y {
+                    for (p, &(x, y, lo, hi, shift)) in pieces.iter().zip(spans) {
+                        let Some(end) = ends.get_mut(&p.id) else {
                             continue;
-                        }
-                        let mut part = vec![vec![0f32; (y - x) as usize]; ch];
-                        Session::fetch(&mut files[*i], p.start + (x - before), &mut part)?;
-                        for (c, v) in part.iter().enumerate() {
-                            let o = &mut into[c0 + c][(x - from) as usize..(y - from) as usize];
-                            for (o, v) in o.iter_mut().zip(v) {
-                                *o += *v;
-                            }
-                        }
+                        };
+                        Session::feed_region(
+                            &mut files[*i],
+                            lens[*i],
+                            from,
+                            (x, y),
+                            (lo, hi),
+                            shift,
+                            end,
+                            frame,
+                            &mut into[c0..c0 + ch],
+                        )?;
                     }
                     c0 += ch;
                 }
                 Ok(())
             };
-            let made = r.pull(a, (b - a) as usize, ratio, first, g.source, &mut feed)?;
+            let made = r.pull(a, (b - a) as usize, ratio, first, &mut feed)?;
             let off = (a - at) as usize;
             let mut c0 = 0;
             for (i, pieces) in &members {

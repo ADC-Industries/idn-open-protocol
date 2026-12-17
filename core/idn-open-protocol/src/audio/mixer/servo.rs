@@ -71,11 +71,19 @@ pub(crate) fn relevel_step(
                 let cut = cut_front(ring, cut, rw, fade);
                 ring.cut += cut as u64;
             } else {
-                fade_in_front(ring, rw, fade, fade_left);
-                for _ in 0..n * rw {
-                    ring.push_front(0.0);
+                // (No quiet stretch in sound that is steady: the front played twice,
+                // crossfaded. Silence only when the ring holds too little to repeat.)
+                if repeat_front(ring, n, rw, fade) {
+                    // (Frames moved, and not as silence in front: a copy being played
+                    // from finds its place by what the front holds.)
+                    ring.moved += 1;
+                } else {
+                    fade_in_front(ring, rw, fade, fade_left);
+                    for _ in 0..n * rw {
+                        ring.push_front(0.0);
+                    }
+                    ring.padded += n as u64;
                 }
-                ring.padded += n as u64;
             }
             done = true;
         } else if done {
@@ -339,8 +347,7 @@ pub(crate) fn servo_second(
                     let rel = servo.update(lead, dt);
                     rate.set_relative(rel);
                     let steady = shared.through && !*starting;
-                    if let Some(d) =
-                        watch.watch(rate, steady, servo.ppm(), lead, now, false, false)
+                    if let Some(d) = watch.watch(rate, steady, servo.ppm(), lead, now, false, false)
                     {
                         stats.lock_ok().calm_drift_ppm = d;
                     }

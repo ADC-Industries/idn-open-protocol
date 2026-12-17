@@ -170,7 +170,7 @@ fn jobs(state: &Path, service: bool, library: bool, recordings: bool) -> Vec<Job
                     source: dir,
                     // (A recording being made: copied once it is done.)
                     // (And no desk's hold on an open edit list.)
-                    exclude: vec!["*.part".into(), "*.tmp".into(), "edit.*.lock".into()],
+                    exclude: vec!["*.part".into(), "*.tmp".into(), "edit.*.lock".into(), "edit.*.held".into()],
                 });
             }
         }

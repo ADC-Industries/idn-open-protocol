@@ -278,6 +278,55 @@ fn an_export_takes_the_list_as_it_was_asked_for() {
     );
 }
 
+/// The mix moves of an export are read through the list it is made through, whichever
+/// is open: the open one's timeline; as recorded with `"edit": false`; another list's
+/// named. (Channel 1's fader goes to -60 dB at 1.5 s; the open list cuts away 0.5 s to
+/// 1.5 s, so on its timeline the move is at 0.5 s.)
+#[test]
+fn an_exports_moves_go_through_the_list_it_names() {
+    let root = TempDir::new("mixer-edit-export-moves");
+    let dir = recording(root.path(), "Service", [ramp(0), ramp(7)], &[]);
+    let lines = [
+        json!({"at": 0, "rate": RATE, "base": "desk.json"}),
+        json!({"at": 3 * SECOND / 2, "set": {"channels": {"0": {"fader": -60.0}}}}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(dir.join(crate::record::moves::FILE), text).unwrap();
+    let c = offline(root.path(), &dir);
+    // (A list as recorded, then the one open.)
+    c.edit_open(Some("whole")).unwrap();
+    c.edit_open(Some("podcast")).unwrap();
+    c.edit_ops(&cut(SECOND / 2, 3 * SECOND / 2), None, None, None)
+        .unwrap();
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt();
+    // Channel 1's stem from 0.6 s to 1 s of an export of the first second.
+    let late = |edit: Value| {
+        let mut ask = json!({"what": "stems", "from": 0, "to": 1});
+        if !edit.is_null() {
+            ask["edit"] = edit;
+        }
+        let last = export(&c, &ask);
+        assert_eq!(last["ok"], true, "{last}");
+        let file = last["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["file"].as_str())
+            .find(|f| f.starts_with("stems/01"))
+            .unwrap_or_else(|| panic!("no stem of channel 1: {last}"))
+            .to_owned();
+        let s = read_wav(&PathBuf::from(last["folder"].as_str().unwrap()).join(file)).remove(0);
+        let r = RATE as usize;
+        rms(&s[3 * r / 5..r])
+    };
+    let open = late(Value::Null);
+    assert!(open < 0.005, "through the list open: {open}");
+    let recorded = late(json!(false));
+    assert!(recorded > 0.02, "as recorded: {recorded}");
+    let whole = late(json!("whole"));
+    assert!(whole > 0.02, "through the other list: {whole}");
+}
+
 /// Waveform data through a list: the timeline's (shorter), a muted region silent, the
 /// rest the recorded pairs where they now are; without the list as recorded, unchanged.
 #[test]

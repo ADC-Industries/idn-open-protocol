@@ -19,14 +19,16 @@
 
 pub(crate) mod cbor;
 mod journal;
+mod set_map;
 mod shared;
 
 pub use journal::{JOURNAL_FILE, OLD_JOURNAL_FILE};
+pub(crate) use set_map::{Sets, Touch};
 pub use shared::{LOCK_STALE, LOCK_WAIT};
 
 use super::META_DIR;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -139,11 +141,18 @@ pub struct Set {
     /// and media items, each in exactly one list ([`Set::settle`]). `items` is the media
     /// items in this order, each folder walked where it stands.
     pub layout: BTreeMap<String, Vec<String>>,
-    /// When the layout last changed (Unix ms; 0 never).
+    /// When the layout last changed (Unix ms; 0 never): the newest of `placed`, `ordered`
+    /// and the folders' `changed`.
     pub layout_at: u64,
     /// Who made that change: `{"holder"?, "user"?}` at this site, `{"campus"}` from
     /// another.
     pub layout_by: Option<Value>,
+    /// When each entry, folder and media item was last put in the list it is in (Unix
+    /// ms), by id ([`Set::placed_at`]); one not known: `layout_at` ([`Set::settle`]).
+    pub placed: BTreeMap<String, u64>,
+    /// When each list's order was last given (Unix ms), by folder ("" the top)
+    /// ([`Set::ordered_at`]); one not known: `layout_at`.
+    pub ordered: BTreeMap<String, u64>,
 }
 
 /// An entry in a set: a program's own thing (a presentation, a playlist), with a name,
@@ -168,9 +177,13 @@ pub struct SetEntry {
     /// The entry this one was changed beside at the same time (two campuses): both kept
     /// until either changes or goes.
     pub conflict_of: Option<String>,
+    /// When a choice between it and the entry kept beside it last settled it (Unix ms; 0
+    /// never): of two choices, the newer holds.
+    pub chosen_at: u64,
 }
 
-/// A folder in a set: a name, and the folder it is in (`None`: the set's top).
+/// A folder in a set: a name, the folder it is in (`None`: the set's top), and a small
+/// block of the program's JSON (optional).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SetFolder {
     /// Its lasting id (16 hex digits).
@@ -178,6 +191,10 @@ pub struct SetFolder {
     /// 1 to [`MAX_SET_ENTRY_NAME`] characters.
     pub name: String,
     pub parent: Option<String>,
+    /// The program's own JSON (an entry's limits).
+    pub data: Option<Value>,
+    /// When its name or data last changed (Unix ms; 0 not known: the set's `layout_at`).
+    pub changed: u64,
 }
 
 /// Who may see and change a top-level set: roles (`admin`, `operator`, `viewer`) and user
@@ -223,6 +240,16 @@ pub const MAX_SET_FOLDER_DEPTH: usize = 8;
 pub const MAX_SET_ENTRY_NAME: usize = 200;
 /// An entry's kind: at most this many characters.
 pub const MAX_SET_ENTRY_KIND: usize = 32;
+/// A file's bytes sent inline, as base64 in the request (`replace {"content"}`, an entry's
+/// `content` `{"base64"}`): at most this many (larger files are pushed as an upload is).
+pub const MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
+/// At most this many entries asked for by id in one request (`set_entries {"ids"}`).
+pub const MAX_SET_ENTRIES_ASKED: usize = 1000;
+/// One `set_changed` event names at most this many ids; a bigger change is told as
+/// several (all but the last with `"more": true`).
+pub const MAX_SET_EVENT_IDS: usize = 1000;
+/// The sets' events kept for catching up (`set_changes`; not kept in the file).
+pub const SET_EVENTS_KEPT: usize = 20_000;
 
 /// The start of a refusal for a change sent against an older revision: then a space and
 /// the thing as it is now, as JSON ([`changed_elsewhere`]).
@@ -274,8 +301,19 @@ pub struct Replaced {
 
 impl Replaced {
     pub(crate) fn to_json(&self) -> Value {
-        json!({"id": self.id, "what": self.what, "of": self.of, "was": self.was,
-            "at": self.at, "by": self.by})
+        let mut v = json!({"id": self.id, "what": self.what, "of": self.of, "was": self.was,
+            "at": self.at, "by": self.by});
+        if self.file() {
+            v["file"] = json!(true);
+            v["size"] = self.was["size"].clone();
+        }
+        v
+    }
+
+    /// Whether it is an item's bytes as they were before new ones came
+    /// ([`crate::replace`]): its file is kept in the trash under the version's id.
+    pub fn file(&self) -> bool {
+        self.what == "item" && self.was["file"] == true
     }
 
     pub(crate) fn from_json(v: &Value) -> Option<Replaced> {
@@ -362,8 +400,9 @@ pub struct Index {
     pub(crate) aliases: BTreeMap<String, String>,
     /// The other way: an item's id → its aliases (kept with `aliases`; not in the file).
     pub(crate) alias_of: HashMap<String, BTreeSet<String>>,
-    /// The sets, by id, and the top-level ones in order.
-    pub(crate) sets: BTreeMap<String, Set>,
+    /// The sets, by id (with what changed in them since the last write: [`Sets`]), and the
+    /// top-level ones in order.
+    pub(crate) sets: Sets,
     pub(crate) top_sets: Vec<String>,
     /// What the files on disk hold now ([`journal`]).
     pub(crate) written: std::cell::RefCell<journal::Written>,
@@ -372,6 +411,15 @@ pub struct Index {
     /// Holders' marks at other campuses on synced items, as `HOLDER@CAMPUS` → ids
     /// ([`crate::sync`]; not kept in the file).
     pub(crate) far_marks: BTreeMap<String, BTreeSet<String>>,
+    /// Per item, set or entry, the campuses that no longer have it while it stays here
+    /// (`[{"campus", "name", "at"}]`; the sync's, not kept in the index).
+    pub(crate) far_gone: BTreeMap<String, Value>,
+    /// The sets' events (`set_changed`), the last [`SET_EVENTS_KEPT`], for catching up
+    /// ([`Index::set_changes`]; not kept in the file).
+    pub(crate) set_events: VecDeque<Change>,
+    /// Every set event after this place is in `set_events` (the place at the open, or of
+    /// the last one let go of).
+    pub(crate) set_events_from: u64,
 }
 
 /// An indexed folder's name ([`Index::add_root`]): 1–32 letters, digits, `-`, `_`.
@@ -605,6 +653,9 @@ impl SetEntry {
         if let Some(c) = &self.conflict_of {
             v["conflict_of"] = json!(c);
         }
+        if self.chosen_at != 0 {
+            v["chosen_at"] = json!(self.chosen_at);
+        }
         v
     }
 
@@ -618,16 +669,24 @@ impl SetEntry {
             data: v.get("data").filter(|d| !d.is_null()).cloned(),
             rev: v["rev"].as_u64().unwrap_or(0),
             conflict_of: id_field(v, "conflict_of"),
+            chosen_at: v["chosen_at"].as_u64().unwrap_or(0),
         })
     }
 }
 
 impl SetFolder {
-    /// As the library answers and keeps it: `{"id", "name", "parent"?}`.
+    /// As the library answers and keeps it: `{"id", "name", "parent"?, "data"?,
+    /// "changed"?}`.
     pub fn to_json(&self) -> Value {
         let mut v = json!({"id": self.id, "name": self.name});
         if let Some(p) = &self.parent {
             v["parent"] = json!(p);
+        }
+        if let Some(d) = &self.data {
+            v["data"] = d.clone();
+        }
+        if self.changed != 0 {
+            v["changed"] = json!(self.changed);
         }
         v
     }
@@ -638,8 +697,30 @@ impl SetFolder {
             id: id_field(v, "id")?,
             name: v["name"].as_str().unwrap_or("").to_owned(),
             parent: id_field(v, "parent"),
+            data: v.get("data").filter(|d| !d.is_null()).cloned(),
+            changed: v["changed"].as_u64().unwrap_or(0),
         })
     }
+}
+
+/// The times of JSON object `v` by key (`""` or an id), others left out.
+fn times_of(v: &Value) -> BTreeMap<String, u64> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.is_empty() || is_id(k))
+        .filter_map(|(k, t)| Some((k.clone(), t.as_u64()?)))
+        .collect()
+}
+
+/// What [`Set::stamp_since`] found and stamped: things put in another list than they
+/// were in, and lists whose order changed (both of those that were there before), and
+/// whether anything was stamped at all (new ones and new lists too).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stamped {
+    pub moved: Vec<String>,
+    pub ordered: Vec<String>,
+    pub any: bool,
 }
 
 /// The ids `media` says are media items in `layout`, from list `key` on, each folder's
@@ -669,7 +750,8 @@ impl Set {
             "rights": self.rights.as_ref().map(Rights::to_json), "rev": self.rev,
             "entries": self.entries.values().map(SetEntry::to_json).collect::<Vec<_>>(),
             "folders": self.folders.values().map(SetFolder::to_json).collect::<Vec<_>>(),
-            "layout": self.layout, "layout_at": self.layout_at});
+            "layout": self.layout, "layout_at": self.layout_at,
+            "placed": self.placed, "ordered": self.ordered});
         if let Some(b) = &self.layout_by {
             v["layout_by"] = b.clone();
         }
@@ -711,6 +793,8 @@ impl Set {
                 .collect(),
             layout_at: v["layout_at"].as_u64().unwrap_or(0),
             layout_by: v.get("layout_by").filter(|b| b.is_object()).cloned(),
+            placed: times_of(&v["placed"]),
+            ordered: times_of(&v["ordered"]),
         };
         s.settle();
         Some(s)
@@ -727,7 +811,10 @@ impl Set {
     /// - the media items inside each list are in the order `items` has them (a change to
     ///   `items` reorders them in place; a change to the layout calls
     ///   [`items_follow_layout`](Self::items_follow_layout) first, so its order holds);
-    /// - `items` is the media items in layout order, each folder walked where it stands.
+    /// - `items` is the media items in layout order, each folder walked where it stands;
+    /// - every thing in the layout has a time in `placed`, every list one in `ordered` and
+    ///   every folder its `changed` (one not known, as in a set kept before these were:
+    ///   `layout_at`); `layout_at` is the newest of them.
     ///
     /// A set with no entries and no folders: its layout is `{"": items}`.
     pub(crate) fn settle(&mut self) {
@@ -835,6 +922,29 @@ impl Set {
             &mut BTreeSet::new(),
             &mut items,
         );
+        // A time for each thing, each list and each folder (one not known: the layout's),
+        // none for what is gone; the layout's the newest of them.
+        let at = self.layout_at;
+        let mut was = std::mem::take(&mut self.placed);
+        self.placed = out
+            .values()
+            .flatten()
+            .map(|id| (id.clone(), was.remove(id).unwrap_or(at)))
+            .collect();
+        let mut was = std::mem::take(&mut self.ordered);
+        self.ordered = out
+            .keys()
+            .map(|k| (k.clone(), was.remove(k).unwrap_or(at)))
+            .collect();
+        for f in self.folders.values_mut().filter(|f| f.changed == 0) {
+            f.changed = at;
+        }
+        self.layout_at = self
+            .placed
+            .values()
+            .chain(self.ordered.values())
+            .chain(self.folders.values().map(|f| &f.changed))
+            .fold(at, |a, t| a.max(*t));
         self.layout = out;
         self.items = items;
     }
@@ -869,6 +979,99 @@ impl Set {
             .iter()
             .find(|(_, l)| l.iter().any(|x| x == id))
             .map(|(k, _)| k.as_str())
+    }
+
+    /// When entry, folder or media item `id` was last put in the list it is in (Unix ms;
+    /// one not known: `layout_at`).
+    pub fn placed_at(&self, id: &str) -> u64 {
+        self.placed.get(id).copied().unwrap_or(self.layout_at)
+    }
+
+    /// When list `list`'s order was last given (a folder's id, "" the top; Unix ms; one
+    /// not known: `layout_at`).
+    pub fn ordered_at(&self, list: &str) -> u64 {
+        self.ordered.get(list).copied().unwrap_or(self.layout_at)
+    }
+
+    /// When folder `id`'s name or data last changed (Unix ms; one not known:
+    /// `layout_at`).
+    pub fn folder_changed_at(&self, id: &str) -> u64 {
+        self.folders
+            .get(id)
+            .map(|f| f.changed)
+            .filter(|t| *t != 0)
+            .unwrap_or(self.layout_at)
+    }
+
+    /// `id` put where it is at `at` (`layout_at` raised to it when newer).
+    pub fn set_placed(&mut self, id: &str, at: u64) {
+        self.placed.insert(id.to_owned(), at);
+        self.layout_at = self.layout_at.max(at);
+    }
+
+    /// List `list`'s order given at `at` (`layout_at` raised to it when newer).
+    pub fn set_ordered(&mut self, list: &str, at: u64) {
+        self.ordered.insert(list.to_owned(), at);
+        self.layout_at = self.layout_at.max(at);
+    }
+
+    /// Folder `id`'s name or data changed at `at` (`layout_at` raised to it when newer).
+    pub fn set_folder_changed(&mut self, id: &str, at: u64) {
+        if let Some(f) = self.folders.get_mut(id) {
+            f.changed = at;
+            self.layout_at = self.layout_at.max(at);
+        }
+    }
+
+    /// The time for a change made now: Unix ms, later than every time the set holds.
+    pub fn time_now(&self) -> u64 {
+        idn_common::epoch::millis().max(self.layout_at + 1)
+    }
+
+    /// Stamps with time `at` what changed since the layout was `was`: each thing in
+    /// another list than it was (or new) as placed, each list whose order changed (or new)
+    /// as ordered. What it found ([`Stamped`]).
+    pub fn stamp_since(&mut self, was: &BTreeMap<String, Vec<String>>, at: u64) -> Stamped {
+        let list_was: HashMap<&str, &str> = was
+            .iter()
+            .flat_map(|(k, l)| l.iter().map(move |i| (i.as_str(), k.as_str())))
+            .collect();
+        let (mut put, mut st) = (Vec::new(), Stamped::default());
+        let mut lists = Vec::new();
+        for (k, l) in &self.layout {
+            for id in l {
+                match list_was.get(id.as_str()) {
+                    Some(w) if *w == k.as_str() => {}
+                    Some(_) => {
+                        st.moved.push(id.clone());
+                        put.push(id.clone());
+                    }
+                    None => put.push(id.clone()),
+                }
+            }
+            match was.get(k) {
+                None => lists.push(k.clone()),
+                Some(w) => {
+                    // (The order of those in the list both before and now.)
+                    let now: HashSet<&str> = l.iter().map(String::as_str).collect();
+                    let before: HashSet<&str> = w.iter().map(String::as_str).collect();
+                    let a = w.iter().filter(|i| now.contains(i.as_str()));
+                    let b = l.iter().filter(|i| before.contains(i.as_str()));
+                    if a.ne(b) {
+                        st.ordered.push(k.clone());
+                        lists.push(k.clone());
+                    }
+                }
+            }
+        }
+        st.any = !put.is_empty() || !lists.is_empty();
+        for id in &put {
+            self.set_placed(id, at);
+        }
+        for k in &lists {
+            self.set_ordered(k, at);
+        }
+        st
     }
 
     /// How deep folder `id` is (a folder at the top: 1; the top itself, "": 0).
@@ -989,6 +1192,7 @@ impl Index {
                 }
                 None => {
                     journal::replay(&mut ix, false)?;
+                    ix.set_events_start();
                     ix.follow_all();
                     return Ok(ix);
                 }
@@ -1031,8 +1235,15 @@ impl Index {
         }
         // The changes since the snapshot, from the journal.
         journal::replay(&mut ix, old)?;
+        ix.set_events_start();
         ix.follow_all();
         Ok(ix)
+    }
+
+    /// The sets' events kept from the place now on (those before it are not known here).
+    fn set_events_start(&mut self) {
+        self.set_events.clear();
+        self.set_events_from = self.seq;
     }
 
     /// The settings and counters kept beside the items ("meta" in the file and journal).
@@ -1096,6 +1307,12 @@ impl Index {
 
     /// The whole index as its snapshot file holds it.
     fn snapshot(&self) -> Value {
+        self.snapshot_with(&self.sets)
+    }
+
+    /// [`snapshot`](Self::snapshot), with `sets` as its sets (the library's own part of an
+    /// index with shares: [`Index::part`]).
+    fn snapshot_with(&self, sets: &Sets) -> Value {
         let mut v = self.meta_json();
         v["items"] = json!(self.items.values().map(Entry::to_json).collect::<Vec<_>>());
         v["trash"] = json!(
@@ -1106,7 +1323,7 @@ impl Index {
         );
         v["marks"] = json!(self.marks);
         v["gone"] = self.gone_json();
-        v["sets"] = json!(self.sets.values().map(Set::to_json).collect::<Vec<_>>());
+        v["sets"] = json!(sets.values().map(Set::to_json).collect::<Vec<_>>());
         v["aliases"] = json!(self.aliases);
         v["replaced"] = json!(
             self.replaced
@@ -1139,16 +1356,26 @@ impl Index {
         self.save_parts(true)
     }
 
+    /// [`save`](Self::save), what changed written as one journal record where each part of
+    /// it is a different kind of thing (an item, a version, a set): a stop mid-write leaves
+    /// all of it or none. (Write what was there before first, so only the change is in it.)
+    pub fn save_as_one(&self) -> io::Result<()> {
+        self.written.borrow_mut().together = true;
+        let r = self.save_parts(false);
+        self.written.borrow_mut().together = false;
+        r
+    }
+
     fn save_parts(&self, whole: bool) -> io::Result<()> {
         let shares = self.shared_roots();
         if shares.is_empty() {
-            return journal::save(self, whole);
+            return journal::save(self, &self.sets, whole);
         }
-        // The library's own part, then each share's (one out of reach or busy now: kept
-        // for the next write).
+        // The library's own part (its sets this index's own, not copied), then each
+        // share's (one out of reach or busy now: kept for the next write).
         let own = self.part(None);
         own.written.swap(&self.written);
-        let wrote = journal::save(&own, whole);
+        let wrote = journal::save(&own, &self.sets, whole);
         own.written.swap(&self.written);
         wrote?;
         for n in shares {
@@ -1277,6 +1504,20 @@ impl Index {
     /// [`shared`]).
     pub(crate) fn tell(&mut self, kind: &'static str, id: &str, detail: Option<Value>) {
         self.seq += 1;
+        if kind == "set_changed" {
+            // (Kept apart too, for catching up.)
+            self.set_events.push_back(Change {
+                seq: self.seq,
+                kind,
+                id: id.to_owned(),
+                detail: detail.clone(),
+            });
+            while self.set_events.len() > SET_EVENTS_KEPT {
+                if let Some(c) = self.set_events.pop_front() {
+                    self.set_events_from = c.seq;
+                }
+            }
+        }
         self.changes.push_back(Change {
             seq: self.seq,
             kind,
@@ -1286,6 +1527,17 @@ impl Index {
         while self.changes.len() > CHANGES_KEPT {
             self.changes.pop_front();
         }
+    }
+
+    /// The sets' events after place `since` (`set_changed`, oldest first), or `None` when
+    /// some after it are no longer kept (or were before this start, or `since` is past the
+    /// newest): read the sets again then.
+    pub fn set_changes(&self, since: u64) -> Option<Vec<&Change>> {
+        if since > self.seq || since < self.set_events_from {
+            return None;
+        }
+        let from = self.set_events.partition_point(|c| c.seq <= since);
+        Some(self.set_events.range(from..).collect())
     }
 
     /// Item `id` changed in a way the folder doesn't show (its facts read): told as a
@@ -2109,10 +2361,21 @@ impl Index {
             let _ = std::fs::remove_dir_all(dir);
             self.trash.remove(&id);
         }
+        // (An item's bytes kept as a version go with it.)
+        let files: Vec<String> = self
+            .replaced
+            .values()
+            .filter(|r| r.at < old && r.file())
+            .map(|r| r.id.clone())
+            .collect();
+        for id in files {
+            self.drop_version_file(&id);
+        }
         self.replaced.retain(|_, r| r.at >= old);
     }
 
-    /// The bytes the library's items and trash take.
+    /// The bytes the library's items and trash take (items' bytes kept as versions count
+    /// as trash).
     pub fn bytes(&self) -> u64 {
         // (Not the items whose file isn't on this machine: on-demand, they take no room.)
         self.items
@@ -2121,6 +2384,12 @@ impl Index {
             .map(|e| e.size)
             .sum::<u64>()
             + self.trash.values().map(|t| t.entry.size).sum::<u64>()
+            + self
+                .replaced
+                .values()
+                .filter(|r| r.file())
+                .map(|r| r.was["size"].as_u64().unwrap_or(0))
+                .sum::<u64>()
     }
 }
 
@@ -3016,6 +3285,7 @@ mod tests {
                     id: id(f),
                     name: "f".into(),
                     parent: Some(id(32)),
+                    ..Default::default()
                 },
             );
         }
@@ -3075,9 +3345,81 @@ mod tests {
         assert!(o.entries.is_empty() && o.folders.is_empty() && o.layout_by.is_none());
         let mut back = o.to_json();
         assert_eq!(back["layout"], json!({"": ids(&[11, 10])}));
-        for k in ["entries", "folders", "layout", "layout_at"] {
+        for k in [
+            "entries",
+            "folders",
+            "layout",
+            "layout_at",
+            "placed",
+            "ordered",
+        ] {
             back.as_object_mut().unwrap().remove(k);
         }
         assert_eq!(back, old);
+    }
+
+    /// A set kept without its things' times (as before they were kept) takes its layout's
+    /// for all of them; one stamped keeps its own through being kept and read back, and
+    /// loses those of what is gone; [`Set::stamp_since`] stamps what moved and the lists
+    /// whose order changed, nothing else.
+    #[test]
+    fn a_set_kept_without_times_takes_its_layouts() {
+        let id = |n: u32| format!("{n:016x}");
+        let ids = |ns: &[u32]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+        let old = json!({"id": id(1), "name": "Old", "items": ids(&[10, 11]),
+            "entries": [{"id": id(20), "kind": "show", "name": "x"}],
+            "folders": [{"id": id(30), "name": "f"}],
+            "layout": {"": ids(&[30, 10]), id(30): ids(&[20, 11])},
+            "layout_at": 1234, "rev": 2});
+        let mut s = Set::from_json(&old).unwrap();
+        assert_eq!(s.placed.len(), 4);
+        assert!(s.placed.values().all(|t| *t == 1234));
+        assert_eq!(
+            s.ordered,
+            BTreeMap::from([(String::new(), 1234), (id(30), 1234)])
+        );
+        assert_eq!(s.folders[&id(30)].changed, 1234);
+        assert_eq!(s.folder_changed_at(&id(30)), 1234);
+        assert_eq!((s.placed_at(&id(99)), s.ordered_at(&id(99))), (1234, 1234));
+
+        // Stamped one at a time: the layout's time the newest.
+        s.set_placed(&id(20), 2000);
+        s.set_ordered(&id(30), 1500);
+        s.set_folder_changed(&id(30), 1800);
+        assert_eq!(s.layout_at, 2000);
+        assert!(s.time_now() > 2000);
+        let back = Set::from_json(&s.to_json()).unwrap();
+        assert_eq!(back, s);
+
+        // What moved, and the lists whose order changed.
+        let was = s.layout.clone();
+        s.layout.insert(String::new(), ids(&[11, 30, 10]));
+        s.layout.insert(id(30), ids(&[20]));
+        s.items_follow_layout();
+        s.settle();
+        let st = s.stamp_since(&was, 3000);
+        assert_eq!(st.moved, [id(11)]);
+        assert!(st.ordered.is_empty(), "{:?}", st.ordered);
+        assert!(st.any);
+        assert_eq!((s.placed_at(&id(11)), s.placed_at(&id(10))), (3000, 1234));
+        let was = s.layout.clone();
+        s.layout.insert(String::new(), ids(&[30, 11, 10]));
+        s.items_follow_layout();
+        s.settle();
+        let st = s.stamp_since(&was, 4000);
+        assert!(st.moved.is_empty());
+        assert_eq!(st.ordered, [String::new()]);
+        assert_eq!((s.ordered_at(""), s.ordered_at(&id(30))), (4000, 1500));
+        assert_eq!(s.layout_at, 4000);
+        let same = s.layout.clone();
+        let st = s.stamp_since(&same, 5000);
+        assert!(!st.any && s.layout_at == 4000);
+
+        // What is gone: its times with it.
+        s.entries.clear();
+        s.folders.clear();
+        s.settle();
+        assert_eq!(s.placed.keys().collect::<Vec<_>>(), [&id(10), &id(11)]);
+        assert_eq!(s.ordered.keys().collect::<Vec<_>>(), [&String::new()]);
     }
 }

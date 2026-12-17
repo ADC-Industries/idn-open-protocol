@@ -35,6 +35,153 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.35-Beta70] — 2026-12-17 (pre-release)
+
+Crates 0.4.35. Built on v0.4.34-Beta69. Sets between campuses: deletes stay at their
+campus unless asked for every campus, sets merge by the thing, a large set goes in
+parts and a change to it as what changed, and is saved by what changed. New bytes for a
+library item. An edit list open on one machine is that machine's while it is open. One
+fix for sets over about 10 000 entries, which did not reach the other campuses.
+
+### Added
+
+- **New bytes for a library item.** `idn.library.replace` (`Library::replace`,
+  `replace_bytes`) gives an item new bytes, inline up to 4 MB or pushed as an upload,
+  keeping its id, name, place, title, tags, sets, entries and data; a stale `rev` is
+  refused as `changed_elsewhere`. The old bytes stay as a version for the trash's days
+  (`replaced`, `replaced_restore`).
+- **A set entry and its file in one call.** `set_entry_make` and `set_entry_change` take
+  `"content"` (inline base64, written with the entry as one record, or a size to push);
+  a pushed entry appears only once its file is in. `set_entry_delete {"with_items":
+  true}` also trashes the items no other entry or set holds.
+- **Set entries by id.** `set_entries {"ids"}` (up to 1 000, of any sets) answers each
+  with its set and folder, and the ids not found or not visible as `missing`
+  (`Library::set_entries_by_id`).
+- **Sets in brief.** `sets {"brief": true}` answers sets without what they hold, with
+  `counts` of items, entries, folders and entries by kind (`Library::sets_brief`,
+  `set_brief`).
+- **Folder data.** A set's folder carries a program's JSON `data` (as an entry's limits);
+  `set_folder_make` and `set_folder_change` take it, `null` removes it.
+- **An entry kept twice, settled.** `set_entry_choose {"set", "id", "take": "theirs" |
+  "mine"}` keeps one content under the first entry's id, removes the second, and keeps
+  the other content as a version that `replaced_restore` gives back. On the feed as
+  `chosen`.
+- **Deletes that stay at their campus.** `idn.library.sync {"set", "deletes":
+  "local"|"travel"}`, `local` for a set newly synced: an item, a set under the synced
+  one or a set entry deleted at another campus stays here, and one deleted here is
+  deleted nowhere else (either campus having `local` is enough). What stays answers
+  `gone_at` (which campuses no longer have it); bytes that were only at the campus that
+  deleted them show as `unavailable`, not `failed`. What a campus deleted does not come
+  back by itself: restoring it from the trash or `sync {"rejoin": [ids]}` takes it
+  again, and `idn.library.sync_left` lists it. `sync {}` says `deletes`, `left`,
+  `gone_elsewhere`, `unavailable` per set.
+- **A folder deleted stays at the other campuses** when deletes stay local: with what it
+  holds there, what it held a level up here; `rejoin` brings it back, `sync_left` lists
+  it.
+- **A delete for every campus.** `"everywhere": true` on `delete`, `set_delete`,
+  `set_entry_delete` and `set_folder_delete` makes that one delete travel whatever the
+  campus's `deletes`. Per synced set a campus accepts those (into its trash; the
+  default) or refuses them: `sync {"set", "everywhere": "accept"|"refuse"}`. Event
+  `deleted_elsewhere` names the campus a delete came from. An item changed or held in
+  use where it arrives stays there, and so does an entry whose item is held in use
+  there, with the folders it is in.
+- **A large set between campuses goes by what changed**: one entry's change in a set of
+  50,000 is a few hundred bytes in the place, not the whole set again.
+- **A set under a synced set left out.** `sync {"set": CHILD, "mode": "off"|"with"}`:
+  nothing of that set, or of the sets under it, is sent or taken at this campus.
+- **Catching up on sets.** `set_changes {"since", "set"?}` gives the sets' events since a
+  place (the last 20 000 kept in memory), or `reset` when some are gone
+  (`Library::set_changes`).
+- **Times in a set's layout.** Each entry, folder and media item keeps when it was put in
+  its list, each list when its order was given, each folder when it changed;
+  `layout_at` is the newest of them. A set kept by an earlier release loads with its
+  `layout_at` for all of them.
+- **Moving an entry.** `set_entry_change` takes `"folder"` and `"at"`; a move alone does
+  not raise the entry's `rev`.
+
+### Changed
+
+- **Sets between campuses merge by the thing.** Which folder an entry, folder or media
+  item is in is no longer part of a layout that holds whole: each is where it was put
+  last, at whichever campus, and each list's order is the one given last. A move into a
+  folder at one campus holds through a newer order from another. `replaced` on the
+  `layout` event names the one list (`folder`) whose order was dropped.
+- **New bytes between campuses keep the old.** An item's new bytes arriving from another
+  campus keep the bytes it had here as a version, as a replace made here does.
+- **Set events.** Every `set_changed` names its `set`, `rev` and `seq`. Entries events
+  give `added` and `changed` as `[{"id", "rev"}]` and `conflicts` as `[{"id",
+  "conflict_of"}]`; layout events give `moved`, `ordered`, `folders` (`added`,
+  `changed`, `removed`) and `replaced`. More than 1 000 ids are split over several
+  events, all but the last with `"more": true`.
+- **A change to a large set is saved by what changed.** One entry made, changed, moved
+  or deleted writes that entry and the lists it touched, not the set: about 1 ms for a
+  set of 50 000 entries (it was about 270 ms). An index saved by an older build loads
+  as before.
+- **Synced sets as agreed are not looked through at every step.** A large set with
+  nothing changed since it was last agreed costs a comparison, not a full pass.
+- **A campus's sync state holds a large set once.** The earlier states it keeps of a
+  set are written as what differs from the agreed one: 9 MB for a set of 50 000 entries,
+  where it was 27 MB. A state file of before is read as it is.
+- **Folders answer `gone_at`.** A folder another campus deleted and this one keeps
+  answers `gone_at`, as an item, set or entry does.
+- **Layout replaced.** `set_layout`'s `replaced` names the list (`folder`) whose newer
+  order it replaced; a move alone replaces nothing.
+- **Entries name their folder.** Set entries are answered with the `folder` they are in.
+- **Folder change.** `set_folder_change` no longer needs a name;
+  `Library::set_folder_change(set, id, change)` takes `{"name"?, "data"?, "holder"?}`.
+
+### Fixed
+
+- **A set of very many entries syncs.** A set whose record was over 1 MiB (about 10,000
+  entries) was never sent to the other campuses, with one line in the log and the
+  sending campus taking it as sent. Such a record now goes in parts and is put together
+  where it is read; a set of 50,000 entries in 2,000 folders arrives whole.
+- **No dropout when a lane's level is set right in steady sound.** A lane playing early
+  by a millisecond or more with no quiet stretch to use got that much silence put in
+  front of its sound after 5 s: a short gap on every channel of that sender, counted
+  nowhere. The front is now played twice, crossfaded, so steady sound stays sound.
+- **A library edit list is one machine's while it is open.** A list kept with a recording
+  in the library could be opened on two machines at once, and the last one to send its
+  copy won without a word. The library now keeps who has each list open
+  (`idn.library.recording_hold`); on every other machine `edit_open`, `edit_rename`,
+  `edit_delete` and `edit_store` of it are refused ("the edit list NAME is open on
+  MACHINE") and nothing of it is sent. Two machines opening one at the same moment: the
+  later one's is closed again (event `edit_opened` with `closed` and `held_by`). A list
+  not open on a machine follows the library's copy. A copy made from an older one than
+  the library has is refused by the library (`"was"` on `recording_put`) and kept on its
+  machine as a list of its own, `NAME-kept`, never written over the newer one.
+- **No access key in the log from rclone's own lines.** The lines the cloud backup's
+  rclone (and the library sync's) writes to its error output, and the last line kept
+  for an error, are hidden like its answers: an access key ID or secret it was given,
+  or one inline in a connection string, shows as `***` in the Node's log file
+  (`ChildSpec::mask`).
+- **Clip editing and mix versions.** A control being touched while a ripple moves the
+  timeline moves with it, as the moves already written do. An export made without an
+  edit list, or through another list than the one open, reads the recorded moves through
+  the list it names. A mix version made on a list that is then deleted names no list
+  (`edit_delete` answers `{"versions": n}`, how many). An undo of a step that closed a
+  gap puts the mix versions' lines back where they were, not at the cut.
+- **Docs.** A time-stretched region plays (the API notes and the mixer's README still
+  said it was silent).
+- **No click at the edges of a time-stretched region.** Its stretcher started cold on the
+  region's first sample and was fed silence past its last, so the sound came out late at
+  one edge (a few ms of near silence, then a step) and stopped short at the other, by an
+  amount that went with the speed, and the fades missed it. The stretcher now starts a
+  little ahead, its first output dropped, and is fed past the region's edges the
+  region's own first and last samples repeated (a track's region and a span stretched on
+  every lane alike; never the recording around it, so nothing cut away comes back): the
+  region's sound runs from its first sample to its last, its fades heard in full.
+- **`edit_open {name, store: "library"}` makes a new list with the recording.** `store`
+  was not read and a new list was always made on this machine; it now says where a new
+  list is made (`"local"`, the default, or `"library"`), as `mix_open`'s does. For a list
+  that exists, a `store` that isn't where it is kept is refused (`edit_store` moves it).
+  `Command::EditOpen` has `store`; `Console::edit_open_in` takes it.
+- **The push channel no longer drops a client that only listens.** `GET /api/v1/events`
+  pinged only after 15 s with nothing else sent, so a busy desk never pinged, a client
+  that sends nothing had nothing to answer, and the channel was closed after 45 s. The
+  server now pings every 15 s on its own clock (`web::events`); a client need send
+  nothing but its pongs, and one that answers nothing for 45 s is let go.
+
 ## [v0.4.34-Beta69] — 2026-12-17 (pre-release)
 
 Crates 0.4.34. Built on v0.4.33-Beta68. Clip editing: an offline desk keeps edit lists of

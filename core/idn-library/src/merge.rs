@@ -261,15 +261,19 @@ impl LibraryServer {
 
     /// The versions overwrites replaced, of item or set `of` only when given (an item
     /// through its aliases), newest first: `{"versions": [{"id", "what", "of", "at", "by",
-    /// "was"}]}`. A set's only when `who` may see the set (a set no longer there: only an
-    /// administrator).
+    /// "was"}]}`. A set's, or a set's entry's, only when `who` may see the set (a set no
+    /// longer there: only an administrator).
     pub fn replaced(&self, who: &Caller, of: Option<&str>) -> Value {
         let ix = self.index.lock_ok();
         let versions: Vec<Value> = ix
             .replaced(None)
             .into_iter()
             .filter(|r| of.is_none_or(|o| r.of == o || ix.resolve(&r.of) == ix.resolve(o)))
-            .filter(|r| r.what != "set" || ix.version_seen(who, &r.of))
+            .filter(|r| match r.what.as_str() {
+                "set" => ix.version_seen(who, &r.of),
+                "entry" => ix.version_seen(who, r.was["set"].as_str().unwrap_or("")),
+                _ => true,
+            })
             .map(Replaced::to_json)
             .collect();
         json!({ "versions": versions })
@@ -278,8 +282,9 @@ impl LibraryServer {
     /// Gives the item or set version `id` is of back what the version had: an item its
     /// title, tags, kind and programs' data (not its place or file); a set its name,
     /// items, entries, folders, layout, rights (while it is a top-level set) and holder
-    /// (not its place in the tree). Refused when it is no longer there, or `who` may not change it as for any
-    /// change to it (a viewer never; an owned set only with its `holder`, or by an
+    /// (not its place in the tree); a set's entry its kind, name, item and data. Refused
+    /// when it is no longer there, or `who` may not change it as for any change to it (a
+    /// viewer never; an owned set only with its `holder`, or by an
     /// administrator), or it changed since `seen`. What it replaces is kept as a version in
     /// turn; the version given back is no longer kept. The item or set now; on the feed
     /// `changed` (an item), `set_changed {what: "restored"}` (a set).
@@ -301,6 +306,12 @@ impl LibraryServer {
                 return Err(NO_SUCH_VERSION.into());
             }
             ix.set_put_back(who, &r, seen, holder, &by)?
+        } else if r.what == "entry" {
+            // (An entry of a set: given back over the entry, as a change of it.)
+            if !ix.version_seen(who, r.was["set"].as_str().unwrap_or("")) {
+                return Err(NO_SUCH_VERSION.into());
+            }
+            ix.entry_put_back(who, &r, seen, holder, &by)?
         } else {
             if who.role == "viewer" {
                 return Err("a viewer can't change items".into());
@@ -314,7 +325,13 @@ impl LibraryServer {
                 });
             }
             check_rev(&ix, &of, seen, &meta, &facts)?;
-            ix.item_put_back(&of, &r.was, &by)?;
+            // (An item's bytes as they were: given back as new bytes are, those of now
+            // kept as a version in turn.)
+            if r.file() {
+                ix.file_put_back(&of, &r, &by)?;
+            } else {
+                ix.item_put_back(&of, &r.was, &by)?;
+            }
             let e = ix.items.get(&of).ok_or("no such item")?;
             entry_item(&ix, e, &meta, &facts).map_or(Value::Null, |i| i.to_json())
         };
@@ -1882,9 +1899,18 @@ mod tests {
                 .map(crate::server::event_json)
                 .collect()
         };
+        // (The entries an event says changed: `[{"id", "rev"}]`.)
+        let changed = |v: &Value| -> Vec<String> {
+            v["changed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["id"].as_str().map(str::to_owned))
+                .collect()
+        };
         let last = told(&s).last().unwrap().clone();
         assert_eq!(
-            (&last["what"], ids(&last["changed"])),
+            (&last["what"], changed(&last)),
             (&json!("entries"), vec![e.clone()])
         );
 
@@ -1896,7 +1922,7 @@ mod tests {
         assert_eq!(ids(&now["items"]), [b.clone(), a.clone()]);
         let last = told(&s).last().unwrap().clone();
         assert_eq!(
-            (&last["what"], ids(&last["changed"])),
+            (&last["what"], changed(&last)),
             (&json!("entries"), vec![e.clone()])
         );
         drop(s);

@@ -1050,6 +1050,56 @@ fn steps_are_undone_and_redone_through_a_restart() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What a step's ripple took to the cut is kept with the step through a restart: an undo
+/// turns it back with it, a redo keeps it again; kept only while the list is at the rev
+/// it was told for.
+#[test]
+fn what_a_ripple_took_is_kept_with_its_step() {
+    let d = folder("taken");
+    let g = ground();
+    let mut e = Edit::open(&d, "cut", RATE, &g, 500).expect("opens");
+    let cut = op(
+        json!({"op": "delete", "from": 10_000, "to": 20_000, "lanes": "all",
+        "ripple": true}),
+    );
+    let a = e.apply(&[cut], None, None, None, &g).expect("done");
+    let n = a.ripples.len();
+    assert!(n > 0);
+    let forth: Vec<Turn> = (0..n)
+        .map(|ripple| Turn::Forth { step: 0, ripple })
+        .collect();
+    assert_eq!(a.turns, forth);
+    let t = Taken {
+        ripple: 0,
+        version: "podcast".into(),
+        lines: vec![json!({"at": 15_000, "set": {"channels": {"0": {"fader": -3.0}}}})],
+    };
+    // (Told for an older rev: left as it is.)
+    e.keep_taken(0, BTreeMap::from([(0, vec![t.clone()])]))
+        .expect("kept");
+    assert!(e.history.last().expect("a step").taken.is_empty());
+    e.keep_taken(a.rev, BTreeMap::from([(0, vec![t.clone()])]))
+        .expect("kept");
+    drop(e);
+    let mut e = Edit::open(&d, "cut", RATE, &g, 500).expect("opens");
+    assert_eq!(
+        e.history.last().expect("a step").taken,
+        std::slice::from_ref(&t)
+    );
+    let u = e.undo(1).expect("undone");
+    assert_eq!(u.turns.len(), n);
+    assert_eq!(u.turns.last(), Some(&Turn::Back(vec![t.clone()])));
+    let r = e.redo(1).expect("redone");
+    assert_eq!(r.turns, forth);
+    // (Taken again by the redo: none this time.)
+    e.keep_taken(r.rev, BTreeMap::from([(0, Vec::new())]))
+        .expect("kept");
+    drop(e);
+    let e = Edit::open(&d, "cut", RATE, &g, 500).expect("opens");
+    assert!(e.history.last().expect("a step").taken.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_gesture_is_one_step() {
     let d = folder("gesture");

@@ -93,6 +93,19 @@ const KEYS: &[&str] = &[
     "layout_by",
     "conflict_of",
     "user",
+    // When each thing in a set was put where it is, each list ordered, a folder changed,
+    // a choice made.
+    "placed",
+    "ordered",
+    "changed",
+    "chosen_at",
+    // The parts of a set that changed, written on their own.
+    "set_parts",
+    "head",
+    "lists",
+    "entries_gone",
+    "folders_gone",
+    "lists_gone",
 ];
 
 /// How deep lists and maps may nest (well above what programs' data may nest, its own

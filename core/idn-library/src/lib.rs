@@ -29,6 +29,7 @@ pub mod links;
 pub mod merge;
 pub mod proxy;
 pub mod recording;
+pub mod replace;
 pub mod server;
 pub mod sets;
 pub mod stream;
@@ -101,8 +102,14 @@ pub mod kinds {
     /// `{"name", "folder", "size"}` → `{"token", "file_id"}`; then the file pushed as
     /// `file_id`.
     pub const UPLOAD: &str = "idn.library.upload";
-    /// `{"token"}` → `{"state", "done", "total", "item", "existing", "error"}`.
+    /// `{"token"}` → `{"state", "done", "total", "item", "existing", "error"}`, and
+    /// `"entry"` once an entry made or changed with the file is in.
     pub const UPLOAD_STATE: &str = "idn.library.upload_state";
+    /// `{"id", "rev"?, "size", "overwrite"?}` → `{"token", "file_id"}`, then the file
+    /// pushed as an upload's; or `{"id", "rev"?, "content": BASE64, "overwrite"?}` (at most
+    /// [`MAX_INLINE_BYTES`](crate::index::MAX_INLINE_BYTES)) → the item: the item's new
+    /// bytes, the old ones kept as a version ([`crate::replace`]).
+    pub const REPLACE: &str = "idn.library.replace";
     /// `{"id", "by", "confirm"?, "reason"?, "rev"?, "overwrite"?}` → `{"ok", "overridden"}`
     /// (into the trash). `rev`: the item's revision the caller last saw; a newer one is
     /// refused with `changed_elsewhere {item}` unless `overwrite`.
@@ -130,6 +137,10 @@ pub mod kinds {
     /// place, to choose one to take. `place` false: no place yet (a library that syncs
     /// nothing yet is given the site's cloud remote within a minute of asking: ask again).
     pub const SYNC_PLACE: &str = "idn.library.sync_place";
+    /// `{"set"}` → `{"left": [{"id", "what": "item"|"set"|"entry", "name", "at"}]}`: what
+    /// this campus deleted in a synced set while deletes stay local, and the other
+    /// campuses may still have ([`SYNC`] with `"rejoin": [ids]` takes them again).
+    pub const SYNC_LEFT: &str = "idn.library.sync_left";
     /// `{"id", "take": "theirs"|"mine"}` → the item as it is now: settles an item another
     /// campus changed while this one did too (`needs_choice`).
     pub const CHOOSE: &str = "idn.library.choose";
@@ -156,7 +167,9 @@ pub mod kinds {
     pub const MOVE: &str = "idn.library.move";
     // Sets, duplicates and merges, attachments, programs' data, fonts.
     /// `{}` → `{"sets": [set…], "top": [ids]}`; `{"id"}` → one set. `"kinds"`: only
-    /// the entries of those kinds (and `"entries_all"`, how many it has).
+    /// the entries of those kinds (and `"entries_all"`, how many it has). `"brief": true`:
+    /// each set without `items`, `entries`, `folders` and `layout`, with `"counts":
+    /// {"items", "entries", "folders", "kinds": {KIND: n}}`.
     pub const SETS: &str = "idn.library.sets";
     /// `{"name", "parent"?, "holder"?, "rights"?, "at"?}` → the set.
     pub const SET_MAKE: &str = "idn.library.set_make";
@@ -171,25 +184,39 @@ pub mod kinds {
     // What a set holds beside media items: entries and folders (each request takes the
     // set as `"set"`, and `"holder"?`).
     /// `{"set", "kinds"?, "folder"?}` → `{"entries": [entry…]}`: in layout order (of those
-    /// kinds; only those directly in that folder, "" the set's top).
+    /// kinds; only those directly in that folder, "" the set's top). `{"ids": [..]}` (at
+    /// most 1000, of any sets) → `{"entries": [entry + "set"], "missing": [ids]}`.
     pub const SET_ENTRIES: &str = "idn.library.set_entries";
-    /// `{"set", "kind", "name", "item"?, "data"?, "folder"?, "at"?}` → the entry.
+    /// `{"set", "kind", "name", "item"?, "data"?, "folder"?, "at"?}` → the entry. With
+    /// `"content": {"name", "folder"?, "base64"}` in place of `item` (here and in
+    /// [`SET_ENTRY_CHANGE`]): its file and it in one step; `{"name", "folder"?, "size"}` →
+    /// `{"token", "file_id"}`, the entry made once the pushed file is in
+    /// ([`crate::replace`]).
     pub const SET_ENTRY_MAKE: &str = "idn.library.set_entry_make";
-    /// `{"set", "id", "rev"?, "overwrite"?, "name"?, "kind"?, "item"?, "data"?}` → the
-    /// entry (`item` or `data` `null`: taken away).
+    /// `{"set", "id", "rev"?, "overwrite"?, "name"?, "kind"?, "item"?, "data"?, "folder"?,
+    /// "at"?}` → the entry (`item` or `data` `null`: taken away; `folder`: moved there).
     pub const SET_ENTRY_CHANGE: &str = "idn.library.set_entry_change";
-    /// `{"set", "ids"}` → `{"deleted": [ids]}` (their items stay in the library).
+    /// `{"set", "ids"}` → `{"deleted": [ids]}` (their items stay in the library). With
+    /// `"with_items": true` also `"trashed"`: the items no entry and no set holds then, put
+    /// into the trash (`"kept": [{"id", "why"}]` those refused).
     pub const SET_ENTRY_DELETE: &str = "idn.library.set_entry_delete";
-    /// `{"set", "name", "parent"?, "at"?}` → the folder.
+    /// `{"set", "id", "take": "theirs"|"mine"}` → the entry: one of two entries kept
+    /// twice (`id` either) chosen, under the first's id; the other kept as a version.
+    pub const SET_ENTRY_CHOOSE: &str = "idn.library.set_entry_choose";
+    /// `{"set", "name", "parent"?, "data"?, "at"?}` → the folder.
     pub const SET_FOLDER_MAKE: &str = "idn.library.set_folder_make";
-    /// `{"set", "id", "name"}` → the folder.
+    /// `{"set", "id", "name"?, "data"?}` → the folder (`data` `null`: taken away).
     pub const SET_FOLDER_CHANGE: &str = "idn.library.set_folder_change";
     /// `{"set", "id", "with_contents"?}` → `{"deleted": [ids], "removed": [ids]}`.
     pub const SET_FOLDER_DELETE: &str = "idn.library.set_folder_delete";
     /// `{"set", "move": [ids], "to", "at"?, "layout_at"?}` or `{"set", "folder", "order":
-    /// [ids], "layout_at"?}` → the set, with `"replaced": {"at", "by"}` when it replaced
-    /// a layout made since `layout_at`.
+    /// [ids], "layout_at"?}` → the set, with `"replaced": {"at", "by", "folder"}` when it
+    /// replaced that list's order given since `layout_at`.
     pub const SET_LAYOUT: &str = "idn.library.set_layout";
+    /// `{"since", "set"?}` → `{"events": [..], "seq"}`: the sets' events after `since`
+    /// (of that set only, when given), or `{"reset": true, "seq"}` when some are no longer
+    /// kept (read the sets again).
+    pub const SET_CHANGES: &str = "idn.library.set_changes";
     /// `{"prefer_holder"?, "kinds"?}` → `{"groups": [{"sha256", "suggest", "items"}],
     /// "unhashed"}`.
     pub const DUPLICATES: &str = "idn.library.duplicates";
@@ -208,8 +235,10 @@ pub mod kinds {
     /// from its file's ending).
     pub const KIND: &str = "idn.library.kind";
     /// `{"of"?}` → `{"versions": [{"id", "what", "of", "at", "by", "was"}]}`, newest
-    /// first: what overwrites replaced (`what`: `item` or `set`; `was`: it as it was), kept
-    /// for the trash's days. A set's only to those who may see it.
+    /// first: what overwrites replaced (`what`: `item` or `set`; `was`: it as it was), and
+    /// what a choice between two entries kept twice left (`what`: `entry`, `of` the entry,
+    /// `was` with its `"set"`), kept for the trash's days. A set's, or its entry's, only
+    /// to those who may see the set.
     pub const REPLACED: &str = "idn.library.replaced";
     /// `{"id", "rev"?, "holder"?}` → the item or set as it is now, given back what version
     /// `id` had (an item its title, tags, kind and programs' data; a set its name, items,
@@ -227,6 +256,12 @@ pub mod kinds {
     /// mix version (`mix.NAME.jsonl`) put into a recording, the only file a recording
     /// takes from outside ([`recording::put`]).
     pub const RECORDING_PUT: &str = "idn.library.recording_put";
+    /// `{"id", "open": [names]}` → `{"held": [{"name", "by", "mine"}]}`: the edit lists
+    /// of a recording the asking machine has open now (said again within
+    /// [`recording::HOLD_FOR`] while it has; a list not named is let go), and every list
+    /// held, by whom. A list another machine holds, or a desk on the library's own
+    /// machine has open, is not taken: it answers `"mine": false`.
+    pub const RECORDING_HOLD: &str = "idn.library.recording_hold";
 }
 
 /// What an item is, by its file's ending.
@@ -483,6 +518,26 @@ pub struct Change {
     /// The event's other fields (`merged`: `{"into"}`; `set_changed`: `{"what", "rev",
     /// …}`; `data_changed`: `{"holder"}`), if any.
     pub detail: Option<Value>,
+}
+
+impl Change {
+    /// An event as the feed sends it: `{"seq", "kind", "id"}`, its other fields the
+    /// detail.
+    pub(crate) fn from_event(e: &Value) -> Change {
+        Change {
+            seq: e["seq"].as_u64().unwrap_or(0),
+            kind: e["kind"].as_str().unwrap_or("").to_owned(),
+            id: e["id"].as_str().unwrap_or("").to_owned(),
+            detail: e.as_object().and_then(|o| {
+                let rest: serde_json::Map<String, Value> = o
+                    .iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "seq" | "kind" | "id"))
+                    .map(|(k, x)| (k.clone(), x.clone()))
+                    .collect();
+                (!rest.is_empty()).then_some(Value::Object(rest))
+            }),
+        }
+    }
 }
 
 /// The library's contents.
@@ -1126,19 +1181,7 @@ impl Library {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|e| Change {
-                seq: e["seq"].as_u64().unwrap_or(0),
-                kind: e["kind"].as_str().unwrap_or("").to_owned(),
-                id: e["id"].as_str().unwrap_or("").to_owned(),
-                detail: e.as_object().and_then(|o| {
-                    let rest: serde_json::Map<String, Value> = o
-                        .iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "seq" | "kind" | "id"))
-                        .map(|(k, x)| (k.clone(), x.clone()))
-                        .collect();
-                    (!rest.is_empty()).then_some(Value::Object(rest))
-                }),
-            })
+            .map(Change::from_event)
             .collect();
         Ok((
             events,
@@ -1171,9 +1214,23 @@ impl Library {
                 .to_string()
                 .as_bytes(),
         )?;
+        self.push_offered(path, size, &v, progress)
+            .map(|s| upload_done(&s))
+    }
+
+    /// The file at `path` (`size` bytes) pushed for the upload `offer` gave (`{"token",
+    /// "file_id"}`: an upload, an item's new bytes, an entry's file), as
+    /// [`upload`](Self::upload) pushes it: its `upload_state` once done.
+    pub(crate) fn push_offered(
+        &self,
+        path: &Path,
+        size: u64,
+        offer: &Value,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<Value> {
         let (token, file_id) = (
-            v["token"].as_str().unwrap_or("").to_owned(),
-            v["file_id"].as_str().unwrap_or("").to_owned(),
+            offer["token"].as_str().unwrap_or("").to_owned(),
+            offer["file_id"].as_str().unwrap_or("").to_owned(),
         );
         let tries = self.upload_retries.load(Ordering::Relaxed);
         let mut cuts = 0;
@@ -1205,7 +1262,7 @@ impl Library {
                     // (What the library made of it first: in already, or failed for good.)
                     if let Ok(s) = self.upload_state(&token) {
                         match s["state"].as_str().unwrap_or("") {
-                            "done" => return Ok(upload_done(&s)),
+                            "done" => return Ok(s),
                             "failed" => return Err(upload_failed(&s)),
                             _ => {}
                         }
@@ -1233,15 +1290,15 @@ impl Library {
         )
     }
 
-    /// An upload's state followed until it is in (the item), failed (the error) or cut
-    /// (`None`, after `again`: to be pushed again).
+    /// An upload's state followed until it is in (its state then), failed (the error) or
+    /// cut (`None`, after `again`: to be pushed again).
     fn upload_watch(
         &self,
         token: &str,
         size: u64,
         progress: &mut dyn FnMut(u64, u64),
         again: &mut dyn FnMut(io::Error) -> io::Result<()>,
-    ) -> io::Result<Option<(String, bool)>> {
+    ) -> io::Result<Option<Value>> {
         let mut quiet = Instant::now();
         let mut last = 0;
         loop {
@@ -1257,7 +1314,7 @@ impl Library {
             let done = s["done"].as_u64().unwrap_or(0);
             progress(done, size);
             match s["state"].as_str().unwrap_or("") {
-                "done" => return Ok(Some(upload_done(&s))),
+                "done" => return Ok(Some(s)),
                 "failed" => return Err(upload_failed(&s)),
                 // Stopped part way, what arrived kept: pushed again.
                 "cut" => {
@@ -1492,7 +1549,12 @@ impl Library {
             .map(|_| ())
     }
 
-    fn ask_long(&self, kind: &str, payload: Value, timeout: Duration) -> io::Result<Value> {
+    pub(crate) fn ask_long(
+        &self,
+        kind: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> io::Result<Value> {
         match self.way.request(
             &self.host,
             kind,
@@ -1651,17 +1713,65 @@ impl Library {
     /// ([`recording::edit_file`]) of at most [`recording::PUT_MAX`] bytes; it replaces
     /// one of that name whole.
     pub fn recording_put(&self, id: &str, file: &str, bytes: &[u8]) -> io::Result<()> {
-        self.recording_change(id, file, Some(bytes))
+        self.recording_change(id, file, Some(bytes), None).map(drop)
+    }
+
+    /// As [`recording_put`](Self::recording_put) (`bytes`) or
+    /// [`recording_take_out`](Self::recording_take_out) (none), only when the recording
+    /// has the copy `was` of the file now (its bytes and time as
+    /// [`recording`](Self::recording) lists them; `None`: no such file): refused with
+    /// [`recording::CHANGED_SINCE`] otherwise. The copy it has from now.
+    pub fn recording_change_from(
+        &self,
+        id: &str,
+        file: &str,
+        bytes: Option<&[u8]>,
+        was: Option<(u64, u64)>,
+    ) -> io::Result<Option<(u64, u64)>> {
+        self.recording_change(id, file, bytes, Some(was))
+    }
+
+    /// Says which edit lists of recording `id` this machine has open now (`open`; said
+    /// again within [`recording::HOLD_FOR`] while it has), and answers every list held:
+    /// its name, the machine it is open on, and whether that is this one
+    /// ([`kinds::RECORDING_HOLD`]).
+    pub fn recording_hold(
+        &self,
+        id: &str,
+        open: &[String],
+    ) -> io::Result<Vec<(String, String, bool)>> {
+        let v = self.ask_json(
+            kinds::RECORDING_HOLD,
+            json!({"id": id, "open": open}).to_string().as_bytes(),
+        )?;
+        Ok(v["held"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| {
+                Some((
+                    h["name"].as_str()?.to_owned(),
+                    h["by"].as_str().unwrap_or("").to_owned(),
+                    h["mine"] == true,
+                ))
+            })
+            .collect())
     }
 
     /// Takes the mix version or edit list file `file` out of recording `id` at the
     /// library (one stored in the library that its operator now keeps on a machine only,
     /// or deleted).
     pub fn recording_take_out(&self, id: &str, file: &str) -> io::Result<()> {
-        self.recording_change(id, file, None)
+        self.recording_change(id, file, None, None).map(drop)
     }
 
-    fn recording_change(&self, id: &str, file: &str, bytes: Option<&[u8]>) -> io::Result<()> {
+    fn recording_change(
+        &self,
+        id: &str,
+        file: &str,
+        bytes: Option<&[u8]>,
+        was: Option<Option<(u64, u64)>>,
+    ) -> io::Result<Option<(u64, u64)>> {
         let remove = bytes.is_none();
         let bytes = bytes.unwrap_or_default();
         // (Said here too: a file that can't be taken isn't sent.)
@@ -1670,6 +1780,9 @@ impl Library {
         let mut ask = json!({"id": id, "file": file});
         if remove {
             ask["remove"] = json!(true);
+        }
+        if let Some(was) = was {
+            ask["was"] = was.map_or(Value::Null, |(b, ms)| json!({"bytes": b, "mtime_ms": ms}));
         }
         let head = self.with_token(ask.to_string().as_bytes()).into_owned();
         let mut payload = Vec::with_capacity(head.len() + 1 + bytes.len());
@@ -1680,7 +1793,9 @@ impl Library {
             .way
             .request(&self.host, kinds::RECORDING_PUT, &payload, PUT_WAIT)?
         {
-            Reply::Ok(_) => Ok(()),
+            Reply::Ok(b) => Ok(serde_json::from_slice::<Value>(&b)
+                .ok()
+                .and_then(|v| v["bytes"].as_u64().zip(v["mtime_ms"].as_u64()))),
             Reply::Error(e) => Err(io::Error::other(e)),
             Reply::Refused => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -2117,6 +2232,85 @@ mod tests {
         assert!(put(json!({"id": &id, "file": "mix.b.jsonl"}), &big).is_err());
         assert_eq!(std::fs::read(rec.join("mix.b.jsonl")).unwrap(), b"ok");
         assert!(server.recording_put(&peer, b"{\"id\": 1}").is_err());
+        // An edit list open on one machine is that machine's alone: a second one is
+        // told who has it, and nothing of the list is taken from it meanwhile.
+        let stage = idn_open_protocol::channel::Peer {
+            fingerprint: "CD".into(),
+            name: "STAGE".into(),
+            kind: "app".into(),
+        };
+        let put_from = |who: &idn_open_protocol::channel::Peer, head: Value, body: &[u8]| {
+            let mut p = head.to_string().into_bytes();
+            p.push(b'\n');
+            p.extend_from_slice(body);
+            server.recording_put(who, &p)
+        };
+        let cut = json!({"id": &id, "file": "edit.cut.json"});
+        let v = put_from(&peer, cut.clone(), b"one").unwrap();
+        let first = json!({"bytes": 3, "mtime_ms": v["mtime_ms"]});
+        let hold = |who: &idn_open_protocol::channel::Peer, open: Value| {
+            server
+                .recording_hold(who, &json!({"id": &id, "open": open}))
+                .unwrap()
+        };
+        let v = hold(&peer, json!(["cut"]));
+        assert_eq!(
+            v["held"],
+            json!([{"name": "cut", "by": "BOOTH", "mine": true}])
+        );
+        let v = hold(&stage, json!(["cut"]));
+        assert_eq!(
+            v["held"],
+            json!([{"name": "cut", "by": "BOOTH", "mine": false}])
+        );
+        assert_eq!(recording::held_by(&rec, "cut").as_deref(), Some("BOOTH"));
+        let e = put_from(&stage, cut.clone(), b"stage's").unwrap_err();
+        assert!(e.contains("is open on BOOTH"), "{e}");
+        let mut out = cut.clone();
+        out["remove"] = json!(true);
+        assert!(put_from(&stage, out, b"").is_err());
+        assert!(put_from(&peer, cut.clone(), b"two!").is_ok());
+        // The mark is the library's own: never listed, read or put.
+        assert!(
+            !lib.recording_files(&id)
+                .unwrap()
+                .iter()
+                .any(|(f, _)| f.ends_with(".held"))
+        );
+        assert!(put_from(&peer, json!({"id": &id, "file": "edit.cut.held"}), b"{}").is_err());
+        // Let go (named no more): free again, the mark gone.
+        let v = hold(&peer, json!([]));
+        assert_eq!(v["held"], json!([]));
+        assert_eq!(recording::held_by(&rec, "cut"), None);
+        // A copy made from another one than the library has now is not written over it.
+        let mut stale = cut.clone();
+        stale["was"] = first;
+        let e = put_from(&stage, stale.clone(), b"from the first").unwrap_err();
+        assert!(e.contains(recording::CHANGED_SINCE), "{e}");
+        stale["remove"] = json!(true);
+        assert!(put_from(&stage, stale, b"").is_err());
+        assert_eq!(std::fs::read(rec.join("edit.cut.json")).unwrap(), b"two!");
+        let (b, ms) = recording::stamp(&rec, "edit.cut.json").unwrap();
+        let mut fresh = cut.clone();
+        fresh["was"] = json!({"bytes": b, "mtime_ms": ms});
+        assert!(put_from(&stage, fresh, b"from the second").is_ok());
+        let mut new = json!({"id": &id, "file": "edit.new.json", "was": null});
+        assert!(put_from(&stage, new.clone(), b"made here").is_ok());
+        assert!(put_from(&stage, new.clone(), b"made twice").is_err());
+        new["file"] = json!("edit.cut.json");
+        assert!(put_from(&stage, new, b"over one there").is_err());
+        // A list a desk on the library's own machine has open (its lock held) is that
+        // desk's; a lock a stopped desk left behind holds nothing.
+        let lock = std::fs::File::create(rec.join("edit.cut.lock")).unwrap();
+        assert!(recording::locked(&rec).is_empty());
+        assert!(put_from(&stage, cut.clone(), b"free").is_ok());
+        lock.try_lock().unwrap();
+        assert_eq!(recording::locked(&rec), ["cut"]);
+        assert!(put_from(&stage, cut.clone(), b"held here").is_err());
+        let v = hold(&stage, json!(["cut"]));
+        assert_eq!(v["held"][0]["mine"], false, "{v}");
+        drop(lock);
+        assert!(put_from(&stage, cut, b"free again").is_ok());
         drop(lib);
         drop(server);
     }

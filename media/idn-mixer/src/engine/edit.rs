@@ -1,7 +1,8 @@
 //! Clip editing (§M.37): an offline desk's edit list of the loaded recording, with its
 //! history ([`crate::record::edit`]), as commands, the state's `edit` and events. A list
 //! is kept locally (in the desk's folder of local versions for the recording, on this
-//! machine only: where a new one starts) or with the recording (its folder), as mix
+//! machine only: where a new one starts unless `edit_open` gives `store`) or with the
+//! recording (its folder), as mix
 //! versions are (§M.36); a name kept in both places is the local one. Each step, undo
 //! and redo that changed a list is `edit_changed {edit, rev, changed, removed, added,
 //! markers, description, by}` on the push channel; a list opened or closed is
@@ -11,10 +12,12 @@
 //! lines of the mix versions made on the list's timeline with it.
 
 use super::*;
-use crate::record::edit::{self as ed, Done, Edit, EditList, Ground, Lane, Lengths, Op};
+use crate::record::edit::{
+    self as ed, Done, Edit, EditList, Ground, Lane, Lengths, Op, Taken, Turn,
+};
 use crate::record::moves::Store;
 use crate::record::{LOOK_EVERY, Parts, Session};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -99,7 +102,14 @@ impl Hold {
         let file = ed::lock_file(name).ok_or_else(|| format!("name: {NAME_WORDS}"))?;
         let path = dir.join(file);
         let failed = |e: io::Error| format!("the edit list's lock: {e}");
+        // (One stored in the library that another machine has open is that machine's.)
+        if let Some(by) = idn_library::recording::held_by(dir, name) {
+            return Err(held_on(name, &by));
+        }
         std::fs::create_dir_all(dir).map_err(failed)?;
+        // (A lock found held is looked at once more: the Node asks for a moment who
+        // holds it.)
+        let mut again = true;
         // (Taken again on the file there now when the desk that held it let it go, and
         // removed it, as it was opened here.)
         for _ in 0..3 {
@@ -111,6 +121,11 @@ impl Hold {
                 .map_err(failed)?;
             match f.try_lock() {
                 Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) if again => {
+                    again = false;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    continue;
+                }
                 Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
                 Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
             }
@@ -151,6 +166,33 @@ fn still_there(_: &File, path: &Path) -> bool {
 /// Said when another desk holds the list `name`.
 fn held_elsewhere(name: &str) -> String {
     format!("the edit list {name} is open on another desk of this machine")
+}
+
+/// Said when another machine has the list `name` open (`by`: its name).
+fn held_on(name: &str, by: &str) -> String {
+    format!("the edit list {name} is open on {by}")
+}
+
+/// The list open here found open on another machine too (marked so beside it by the
+/// Node, for one stored in the library; §M.37): that machine was first, so it is closed
+/// here, the recording played as recorded; event `edit_opened {name: null, closed,
+/// held_by}`. The list and the machine, when there was one.
+pub(super) fn held_look(sh: &Shared) -> Option<(String, String)> {
+    let mut slot = sh.edits.open.lock_ok();
+    let o = slot.as_ref()?;
+    let name = o.edit.list.edit.clone();
+    let by = idn_library::recording::held_by(o.hold.path.parent()?, &name)?;
+    drop(slot.take());
+    drop(slot);
+    plays(sh, &[]);
+    sh.events.put(idn_web::problems::event(
+        "edit_opened",
+        "warning",
+        &format!("Edit list {name} closed here: it is open on {by}"),
+        json!({ "name": null, "closed": name, "held_by": by }),
+    ));
+    sh.version.bump();
+    Some((name, by))
 }
 
 /// The recording the soundcheck has loaded: its folder, its folder's name and its rate.
@@ -289,19 +331,22 @@ pub(super) enum EditAsked<'a> {
 }
 
 /// An edit list an export or waveform data goes through: as its file holds it (its
-/// markers, where the recorded ones show), and made ready to play.
+/// markers, where the recorded ones show), made ready to play, and what is recorded
+/// (what the mix moves are read through it on).
 pub(super) struct Through {
     pub(super) list: EditList,
     pub(super) plan: Arc<ed::play::Plan>,
+    pub(super) lengths: Lengths,
 }
 
 impl Through {
     /// `list` on what is recorded (`g`), its cut edges faded over `fade_ms`.
-    fn of(list: EditList, g: &dyn Ground, fade_ms: u64) -> Through {
+    fn of(list: EditList, g: &Loaded, fade_ms: u64) -> Through {
         let plan = ed::play::Plan::new(&list, g, cut_fade(list.rate, fade_ms));
         Through {
             list,
             plan: Arc::new(plan),
+            lengths: g.lengths.clone(),
         }
     }
 }
@@ -441,35 +486,95 @@ pub(super) fn let_go(sh: &Shared) {
     drop(was);
 }
 
-/// What a ripple moves in a mix version on a list's timeline (§M.37): with the cut lane,
-/// every control; else the controls of the channels whose tracks' lanes it moved (`lanes`:
-/// the list's).
+/// Sample `x` of a list at `rate` at another rate, `own`.
+fn at_rate(x: u64, own: u32, rate: u32) -> u64 {
+    if own == rate || rate == 0 {
+        x
+    } else {
+        u64::try_from(u128::from(x) * u128::from(own) / u128::from(rate)).unwrap_or(u64::MAX)
+    }
+}
+
+/// A ripple's place and length at rate `own` (the list's at `rate`).
+fn ripple_at(r: &ed::Ripple, own: u32, rate: u32) -> (u64, i64) {
+    let by = i64::try_from(at_rate(r.by.unsigned_abs(), own, rate)).unwrap_or(i64::MAX);
+    (at_rate(r.from, own, rate), if r.by < 0 { -by } else { by })
+}
+
+/// Whether a ripple moves the control at `keys` (§M.37): with the cut lane, every
+/// control; else the controls of the channels whose tracks' lanes it moved (`lanes`: the
+/// list's).
+fn ripple_moves(r: &ed::Ripple, keys: &[String], lanes: &BTreeSet<Lane>) -> bool {
+    r.lanes.contains(&Lane::All) || r.lanes.contains(&ed::warp::lane_of(keys, lanes))
+}
+
+/// What `ripples` move in a mix version on a list's timeline (`rate`: the list's), as
+/// `turns` say: what one done takes to a cut is answered (with its step's place in the
+/// history), what one turned back took is put back where it was. Whether a line moved.
 fn version_rippled(
     v: &mut crate::record::moves::Version,
     rate: u32,
     ripples: &[ed::Ripple],
+    turns: &[Turn],
     lanes: &BTreeSet<Lane>,
-) -> bool {
-    // (The version's samples at its own rate.)
-    let own = v.rate;
-    let at = |x: u64| {
-        if own == rate || rate == 0 {
-            x
-        } else {
-            u64::try_from(u128::from(x) * u128::from(own) / u128::from(rate)).unwrap_or(u64::MAX)
-        }
-    };
+) -> (bool, Vec<(usize, Taken)>) {
+    use crate::record::moves::VersionLine;
     let mut moved = false;
-    for r in ripples {
-        let by = i64::try_from(at(r.by.unsigned_abs())).unwrap_or(i64::MAX);
-        let by = if r.by < 0 { -by } else { by };
-        let all = r.lanes.contains(&Lane::All);
-        let from = at(r.from);
-        moved |= v.rippled(from, by, |k| {
-            all || r.lanes.contains(&ed::warp::lane_of(k, lanes))
-        });
+    let mut taken = Vec::new();
+    for (i, r) in ripples.iter().enumerate() {
+        // (The version's samples at its own rate.)
+        let (from, by) = ripple_at(r, v.rate, rate);
+        let goes = |k: &[String]| ripple_moves(r, k, lanes);
+        match turns.get(i) {
+            Some(Turn::Forth { step, ripple }) => {
+                let (m, lines) = v.rippled_taking(from, by, goes);
+                moved |= m;
+                if !lines.is_empty() {
+                    let t = Taken {
+                        ripple: *ripple,
+                        version: v.name.clone(),
+                        lines: lines.iter().map(VersionLine::json).collect(),
+                    };
+                    taken.push((*step, t));
+                }
+            }
+            Some(Turn::Back(t)) => {
+                let lines: Vec<VersionLine> = t
+                    .iter()
+                    .filter(|t| t.version == v.name)
+                    .flat_map(|t| t.lines.iter().filter_map(VersionLine::of))
+                    .collect();
+                moved |= v.unrippled(from, by, &lines, goes);
+            }
+            None => moved |= v.rippled(from, by, goes),
+        }
     }
-    moved
+    (moved, taken)
+}
+
+/// Where `ripples` put sample `at` (at rate `own`; the list's at `rate`) of the control at
+/// `keys`, as they move a version's line of it.
+fn ripple_place(
+    keys: &[String],
+    at: u64,
+    (own, rate): (u32, u32),
+    ripples: &[ed::Ripple],
+    lanes: &BTreeSet<Lane>,
+) -> u64 {
+    ripples.iter().fold(at, |at, r| {
+        if !ripple_moves(r, keys, lanes) {
+            return at;
+        }
+        let (from, by) = ripple_at(r, own, rate);
+        let cut = from.saturating_add_signed(by.min(0));
+        if at >= from {
+            at.saturating_add_signed(by)
+        } else if at >= cut {
+            cut
+        } else {
+            at
+        }
+    })
 }
 
 /// The edit list open on the recording in `dir`, with what is recorded there: what its
@@ -513,15 +618,24 @@ impl Console {
             .find(|s| self.edit_folder(here, *s).join(&file).is_file())
     }
 
-    /// The edit list an offline desk edits on the loaded recording (§M.37): `name`,
-    /// opened where it is kept (this machine first, then the recording's folder), or made
-    /// locally (on this machine only) when the recording has none of that name; `None`:
-    /// none, the recording as recorded. Refused while another desk of the machine has
-    /// that list open; held by this one until it lets it go. Ends a gesture. Event
-    /// `edit_opened {name}`.
+    /// [`Self::edit_open_in`] with no store asked for: a new list made locally.
     pub fn edit_open(&self, name: Option<&str>) -> Result<(), String> {
+        self.edit_open_in(name, None)
+    }
+
+    /// The edit list an offline desk edits on the loaded recording (§M.37): `name`,
+    /// opened where it is kept (this machine first, then the recording's folder; a
+    /// `store` that isn't that is refused: [`Self::edit_store`] moves it), or made in
+    /// `store` when the recording has none of that name (default [`Store::Local`]: on
+    /// this machine only); `None`: none, the recording as recorded. Refused while
+    /// another desk of the machine has that list open; held by this one until it lets
+    /// it go. Ends a gesture. Event `edit_opened {name}`.
+    pub fn edit_open_in(&self, name: Option<&str>, store: Option<Store>) -> Result<(), String> {
         let here = self.edit_here()?;
         let Some(n) = name else {
+            if store.is_some() {
+                return Err("store: a list's (give name)".into());
+            }
             let was = self.shared.edits.open.lock_ok().take();
             if was.is_some() {
                 self.edit_plays(&[]);
@@ -535,14 +649,27 @@ impl Console {
         }
         let max = self.shared.desk.lock_ok().settings().edit_history_max;
         let mut slot = self.shared.edits.open.lock_ok();
+        let elsewhere = |at: Store| {
+            format!(
+                "the edit list {n} is stored {} (edit_store moves it)",
+                super::moves::stored(at)
+            )
+        };
         if let Some(o) = slot
             .as_mut()
             .filter(|o| o.ground.dir == here.dir && o.edit.list.edit == n)
         {
+            if store.is_some_and(|s| s != o.store) {
+                return Err(elsewhere(o.store));
+            }
             o.edit.gesture_end();
             return Ok(());
         }
-        let store = self.edit_found(&here, n).unwrap_or(Store::Local);
+        let store = match (self.edit_found(&here, n), store) {
+            (Some(f), Some(s)) if f != s => return Err(elsewhere(f)),
+            (Some(f), _) => f,
+            (None, s) => s.unwrap_or(Store::Local),
+        };
         let folder = self.edit_folder(&here, store);
         let hold = Hold::take(&folder, n)?.ok_or_else(|| held_elsewhere(n))?;
         let ground = Loaded::read(&here.dir)?;
@@ -607,28 +734,78 @@ impl Console {
     }
 
     /// What a step, an undo or a redo did, told when it changed the list; the mix
-    /// versions on its timeline moved with what it moved along the timeline (§M.37).
+    /// versions on its timeline, a touch under way and the place played moved with what
+    /// it moved along the timeline (§M.37).
     fn edit_told(&self, here: &Here, told: &Told, done: &Done, was: u64, by: Option<&str>) {
-        if done.rev != was {
+        if done.rev == was {
+            return;
+        }
+        // (What moved every lane along the timeline: the place played goes with it.)
+        let moved: Vec<(u64, i64)> = done
+            .ripples
+            .iter()
+            .filter(|r| r.lanes.contains(&Lane::All))
+            .map(|r| (r.from, r.by))
+            .collect();
+        {
+            // (A touch's end waits: it is written where it is once all has moved.)
+            let _turn = super::moves::touch_turn(&self.shared);
             if !done.ripples.is_empty() {
-                super::moves::versions_on_list(
-                    &self.shared,
-                    &here.dir,
-                    &told.name,
-                    told.rate,
-                    |v| version_rippled(v, told.rate, &done.ripples, &told.lanes),
-                );
+                self.edit_ripple(here, told, done);
             }
-            // (What moved every lane along the timeline: the place played goes with it.)
-            let moved: Vec<(u64, i64)> = done
-                .ripples
-                .iter()
-                .filter(|r| r.lanes.contains(&Lane::All))
-                .map(|r| (r.from, r.by))
-                .collect();
             self.edit_plays(&moved);
-            say_changed(&self.shared, &told.name, done, by);
-            self.bump();
+        }
+        say_changed(&self.shared, &told.name, done, by);
+        self.bump();
+    }
+
+    /// The mix versions on the timeline of the list `told`, and a touch under way, moved
+    /// with what `done` moved along it; what its ripples took to a cut kept with their
+    /// steps, so an undo puts it back where it was. The caller holds the touch's turn.
+    fn edit_ripple(&self, here: &Here, told: &Told, done: &Done) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = {
+            let (sh, dir) = (self.shared.clone(), here.dir.clone());
+            let (name, rate, lanes) = (told.name.clone(), told.rate, told.lanes.clone());
+            let (ripples, turns) = (done.ripples.clone(), done.turns.clone());
+            Box::new(move || {
+                let mut taken = Vec::new();
+                super::moves::versions_on_list(&sh, &dir, &name, rate, |v| {
+                    let (moved, mut t) = version_rippled(v, rate, &ripples, &turns, &lanes);
+                    taken.append(&mut t);
+                    moved
+                });
+                let _ = tx.send(taken);
+            })
+        };
+        let place = {
+            let rates = (self.shared.rate, told.rate);
+            let (ripples, lanes) = (done.ripples.clone(), told.lanes.clone());
+            Box::new(move |k: &[String], at: u64| ripple_place(k, at, rates, &ripples, &lanes))
+        };
+        super::moves::touch_moved(&self.shared, &here.dir, first, place);
+        // (Each step done keeps what its ripples took now: nothing, when they took none.)
+        let mut steps: BTreeMap<usize, Vec<Taken>> = done
+            .turns
+            .iter()
+            .filter_map(|t| match t {
+                Turn::Forth { step, .. } => Some((*step, Vec::new())),
+                Turn::Back(_) => None,
+            })
+            .collect();
+        for (step, t) in rx.recv().unwrap_or_default() {
+            steps.entry(step).or_default().push(t);
+        }
+        if steps.is_empty() {
+            return;
+        }
+        let mut slot = self.shared.edits.open.lock_ok();
+        if let Some(o) = slot
+            .as_mut()
+            .filter(|o| o.ground.dir == here.dir && o.edit.list.edit == told.name)
+        {
+            // (Not kept: an undo leaves those lines where the cut put them.)
+            let _ = o.edit.keep_taken(done.rev, steps);
         }
     }
 
@@ -808,9 +985,9 @@ impl Console {
     }
 
     /// The loaded recording's list `from` renamed `to`, where it is kept, its history
-    /// with it, and the mix versions made on it following (they name their list). The one open goes on under its new name (event `edit_opened`), held by
-    /// this desk. Refused when the recording has a list `to`, and for a list another desk
-    /// has open.
+    /// with it, and the mix versions made on it following (they name their list). The one
+    /// open goes on under its new name (event `edit_opened`), held by this desk. Refused
+    /// when the recording has a list `to`, and for a list another desk has open.
     pub fn edit_rename(&self, from: &str, to: &str) -> Result<(), String> {
         let here = self.edit_here()?;
         names_ok(from, to)?;
@@ -858,9 +1035,10 @@ impl Console {
         Ok(())
     }
 
-    /// The loaded recording's list `name` deleted where it is kept, with its history.
-    /// Refused for the one open, here or on another desk.
-    pub fn edit_delete(&self, name: &str) -> Result<(), String> {
+    /// The loaded recording's list `name` deleted where it is kept, with its history; the
+    /// mix versions made on it name no list from then on (read as made with none open).
+    /// Refused for the one open, here or on another desk. How many versions that changed.
+    pub fn edit_delete(&self, name: &str) -> Result<usize, String> {
         let here = self.edit_here()?;
         if !ed::list_name_ok(name) {
             return Err(format!("name: {NAME_WORDS}"));
@@ -883,8 +1061,14 @@ impl Console {
             let _ = std::fs::remove_dir(&at);
         }
         drop(slot);
+        // (The mix versions on its timeline name a list that is gone no more.)
+        let versions =
+            super::moves::versions_on_list(&self.shared, &here.dir, name, here.rate, |v| {
+                v.edit = None;
+                true
+            });
         self.bump();
-        Ok(())
+        Ok(versions)
     }
 
     /// The loaded recording's list `name` moved with its history to `to` (§M.37): the one
@@ -1036,7 +1220,8 @@ impl Console {
 
     /// An edit command by name and JSON body (`POST /api/v1/<cmd>`), `by` the caller's
     /// name when known: its answer (a step's for `edit`, `edit_undo` and `edit_redo`, the
-    /// list for `edit_get`, the steps for `edit_history`, else `{}`).
+    /// list for `edit_get`, the steps for `edit_history`, `{versions}` for `edit_delete`
+    /// (the mix versions made on the list, that name it no more), else `{}`).
     pub(super) fn edit_command(
         &self,
         cmd: &str,
@@ -1044,6 +1229,11 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Value, String> {
         use typed::Command as C;
+        if !works_locked(cmd)
+            && let Some((name, by)) = held_look(&self.shared)
+        {
+            return Err(format!("{}: closed here", held_on(&name, &by)));
+        }
         match typed::parse(cmd, v)? {
             C::Edit {
                 ops,
@@ -1057,7 +1247,14 @@ impl Console {
                 gesture.as_deref(),
                 by,
             ),
-            C::EditOpen { name } => self.edit_open(name.as_deref()).map(|()| json!({})),
+            C::EditOpen { name, store } => {
+                let store = match store.as_deref() {
+                    Some(s) => Some(Store::parse(s).ok_or("store: \"local\" or \"library\"")?),
+                    None => None,
+                };
+                self.edit_open_in(name.as_deref(), store)
+                    .map(|()| json!({}))
+            }
             C::EditGet {
                 name,
                 lanes,
@@ -1077,7 +1274,7 @@ impl Console {
             C::EditHistory {} => self.edit_history(),
             C::EditCopy { from, to } => self.edit_copy(&from, &to).map(|()| json!({})),
             C::EditRename { from, to } => self.edit_rename(&from, &to).map(|()| json!({})),
-            C::EditDelete { name } => self.edit_delete(&name).map(|()| json!({})),
+            C::EditDelete { name } => self.edit_delete(&name).map(|n| json!({ "versions": n })),
             C::EditStore { name, to, replace } => {
                 let to = Store::parse(&to).ok_or("to: \"library\" or \"local\"")?;
                 self.edit_store(&name, to, replace.unwrap_or(false))

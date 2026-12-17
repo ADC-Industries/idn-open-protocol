@@ -274,6 +274,86 @@ struct Link {
     /// Of those, the files (SHA-256s) the place hasn't got: asked for in this campus's
     /// `about`, so the campus that has one sends it (one over its size limit too).
     missing: BTreeSet<String>,
+    /// Deletes stay local: one made at another campus deletes nothing here, one made
+    /// here nothing anywhere else.
+    local: bool,
+    /// What this campus deleted while deletes stay local (an item, a set under the top,
+    /// an entry): `{"what", "name", "at", "set"?}`. The other campuses keep theirs; a
+    /// change of theirs to it is passed over here until it is taken again.
+    left: BTreeMap<String, Value>,
+    /// What another campus deleted and this one kept (deletes local here, travelling
+    /// there): this campus's own from then on, no longer sent or taken (`{"what"}`).
+    own: BTreeMap<String, Value>,
+    /// Per item, set or entry, the campuses that no longer have it, and since when
+    /// (Unix ms).
+    gone: BTreeMap<String, BTreeMap<String, u64>>,
+    /// The last change another campus made to what isn't taken here now (something left,
+    /// or in a set left out): `{"from", "r"}`, taken in when it is taken again.
+    parked: BTreeMap<String, Value>,
+    /// Sets under the top left out here: nothing of them, nor of the sets under them, is
+    /// sent or taken.
+    out: BTreeSet<String>,
+    /// Notes still to send (`back`: a thing taken again).
+    notes: Vec<Value>,
+    /// What was deleted here for every campus (asked so with that delete): sent as a
+    /// delete that travels, whatever `local` says, then forgotten.
+    ev: BTreeSet<String>,
+    /// A delete another campus made for every campus is refused here (the thing kept
+    /// as this campus's own); not so: it is deleted here too, into this campus's trash.
+    refuse: bool,
+    /// Sets of which a change came as what changed only ([`changes`]) and the state it
+    /// was made from isn't known here (its hash): asked for whole in this campus's
+    /// `about`.
+    need: BTreeMap<String, String>,
+    /// The asks for a whole set answered (campus, set and hash, as one string): not
+    /// kept through a restart, when one is answered once more.
+    answered: BTreeSet<String>,
+    /// Goes up whenever anything of this link changes that says how a set is seen by
+    /// the other campuses (what is agreed, left, kept apart, taken in).
+    turn: u64,
+    /// Large sets found as agreed, each as it was then and the `turn` it was found in:
+    /// one that is still the same in the same turn has nothing to send, and is not
+    /// looked through again ([`SAME_FROM`]). Not kept through a restart.
+    same: std::cell::RefCell<BTreeMap<String, (u64, Set)>>,
+}
+
+impl Link {
+    /// Whether nothing is kept from the other campuses here or held back from them (the
+    /// plain case: no views to make).
+    fn plain(&self) -> bool {
+        self.left.is_empty() && self.own.is_empty() && self.out.is_empty()
+    }
+
+    /// The campuses that no longer have `id`: `[{"campus", "name", "at"}]`.
+    fn gone_at(&self, id: &str) -> Option<Value> {
+        let g = self.gone.get(id).filter(|g| !g.is_empty())?;
+        Some(Value::Array(
+            g.iter()
+                .map(|(c, at)| {
+                    let name = self.far.get(c).map_or(Value::Null, |a| a["name"].clone());
+                    json!({"campus": c, "name": name, "at": at})
+                })
+                .collect(),
+        ))
+    }
+
+    /// Whether the bytes `sha` of item `id`, not here, can no longer come: not in the
+    /// place, and every other campus has let the item go.
+    fn unavailable(&self, id: &str, sha: &str) -> bool {
+        let Some(g) = self.gone.get(id) else {
+            return false;
+        };
+        !self.files.contains(sha)
+            && !self.far.is_empty()
+            && self.far.keys().all(|c| g.contains_key(c))
+    }
+}
+
+/// Now, in Unix ms.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// One holder's pins.
@@ -475,6 +555,19 @@ impl SetSync {
     /// items stay). A set sent from here must be a top-level set here; one only taken
     /// may not be here yet (it comes).
     pub fn link(&self, ix: &Index, set: &str, mode: Option<Mode>) -> Result<(), String> {
+        self.link_with(ix, set, mode, None)
+    }
+
+    /// As [`link`](Self::link), with whether deletes stay local (`Some(true)`: one made at
+    /// another campus deletes nothing here and one made here nothing elsewhere;
+    /// `Some(false)`: they travel; `None`: as it is, local for a set newly synced).
+    pub fn link_with(
+        &self,
+        ix: &Index,
+        set: &str,
+        mode: Option<Mode>,
+        local: Option<bool>,
+    ) -> Result<(), String> {
         let mut st = self.state.lock_ok();
         let Some(mode) = mode else {
             st.links.remove(set);
@@ -491,9 +584,112 @@ impl SetSync {
             None if mode.sends() && !mode.takes() => return Err("no such set".into()),
             _ => {}
         }
-        st.links.entry(set.to_owned()).or_default().mode = mode;
+        let new = !st.links.contains_key(set);
+        let l = st.links.entry(set.to_owned()).or_default();
+        l.turn += 1;
+        l.mode = mode;
+        if let Some(local) = local.or(new.then_some(true)) {
+            l.local = local;
+        }
         self.save(&st);
         Ok(())
+    }
+
+    /// Leaves set `set`, under a synced top-level set, out of the sync here (`with`
+    /// false: nothing of it or of the sets under it is sent or taken), or takes it along
+    /// again as its parent (what the others changed meanwhile merged in).
+    pub fn child(&self, ix: &mut Index, set: &str, with: bool) -> Result<(), String> {
+        let mut st = self.state.lock_ok();
+        let me = st.campus.clone();
+        let top = st
+            .links
+            .keys()
+            .find(|t| t.as_str() != set && under_top(ix, t, set))
+            .cloned()
+            .ok_or("set: a set under a synced set")?;
+        let l = st.links.get_mut(&top).expect("found");
+        l.turn += 1;
+        if with {
+            if l.out.remove(set) {
+                unpark(ix, &top, &me, l);
+            }
+        } else {
+            l.out.insert(set.to_owned());
+        }
+        self.save(&st);
+        Ok(())
+    }
+
+    /// What was just deleted here (`ids`: items, sets, entries, folders) is deleted for
+    /// every campus: sent as a delete that travels, whatever this campus's own deletes
+    /// do. What a campus does with it is that campus's choice
+    /// ([`take_everywhere`](Self::take_everywhere)).
+    pub fn everywhere(&self, ids: &[String]) {
+        let mut st = self.state.lock_ok();
+        for l in st.links.values_mut() {
+            l.turn += 1;
+            l.ev.extend(ids.iter().cloned());
+        }
+        self.save(&st);
+    }
+
+    /// Whether a delete another campus made for every campus is taken in synced set
+    /// `set` here (the thing into this campus's trash, unless it is used here) or
+    /// refused (kept as this campus's own).
+    pub fn take_everywhere(&self, set: &str, accept: bool) -> Result<(), String> {
+        let mut st = self.state.lock_ok();
+        let l = st.links.get_mut(set).ok_or("set: a synced set")?;
+        l.turn += 1;
+        l.refuse = !accept;
+        self.save(&st);
+        Ok(())
+    }
+
+    /// Takes again what this campus deleted in synced set `set` while deletes stayed
+    /// local (`ids`), as the other campuses have it now. How many were.
+    pub fn rejoin(&self, ix: &mut Index, set: &str, ids: &[String]) -> Result<usize, String> {
+        let mut st = self.state.lock_ok();
+        let me = st.campus.clone();
+        let l = st.links.get_mut(set).ok_or("set: a synced set")?;
+        let n = rejoin(ix, set, &me, l, ids);
+        self.save(&st);
+        Ok(n)
+    }
+
+    /// What this campus deleted in synced set `set` while deletes stayed local, and the
+    /// others may still have: `[{"id", "what": "item"|"set"|"entry", "name", "at"}]`.
+    pub fn left(&self, set: &str) -> Result<Vec<Value>, String> {
+        let st = self.state.lock_ok();
+        let l = st.links.get(set).ok_or("set: a synced set")?;
+        Ok(l.left
+            .iter()
+            .map(|(id, k)| json!({"id": id, "what": k["what"], "name": k["name"], "at": k["at"]}))
+            .collect())
+    }
+
+    /// How set `set` is synced, if it is.
+    pub fn mode(&self, set: &str) -> Option<Mode> {
+        self.state.lock_ok().links.get(set).map(|l| l.mode)
+    }
+
+    /// What stays here that other campuses no longer have, for the index to answer with
+    /// (kept there after a change made through this, as a step keeps it).
+    pub fn tell_gone(&self, ix: &mut Index) {
+        ix.far_gone = far_gone(&self.state.lock_ok());
+    }
+
+    /// The campuses that no longer have item, set or entry `id`, deletes staying local
+    /// (`[{"campus", "name", "at"}]`); `None`: every campus has it.
+    pub fn gone_at(&self, id: &str) -> Option<Value> {
+        let st = self.state.lock_ok();
+        st.links.values().find_map(|l| l.gone_at(id))
+    }
+
+    /// Whether the bytes `sha` of item `id`, not here, can no longer come: not in the
+    /// place, and every other campus has let the item go.
+    pub fn unavailable(&self, id: &str, sha: &str) -> bool {
+        let st = self.state.lock_ok();
+        st.links.values().any(|l| l.unavailable(id, sha))
     }
 
     /// The synced sets with their state: `{"campus", "name", "index_in_hours", "folder",
@@ -511,10 +707,19 @@ impl SetSync {
                     .iter()
                     .map(|(c, a)| json!({"id": c, "name": a["name"]}))
                     .collect();
+                let unavailable = l
+                    .fetch
+                    .iter()
+                    .filter(|(i, f)| l.unavailable(i, &f.sha256))
+                    .count();
                 json!({"set": id, "mode": l.mode.name(), "campuses": campuses,
-                    "fetching": l.fetch.len(),
+                    "fetching": l.fetch.len() - unavailable,
                     "failed": l.fetch.values().filter(|f| !f.why.is_empty()).count(),
-                    "needs_choice": l.choices.keys().collect::<Vec<_>>()})
+                    "needs_choice": l.choices.keys().collect::<Vec<_>>(),
+                    "deletes": if l.local { "local" } else { "travel" },
+                    "everywhere": if l.refuse { "refuse" } else { "accept" },
+                    "left": l.left.len(), "gone_elsewhere": l.gone.len(),
+                    "unavailable": unavailable, "out": l.out})
             })
             .collect();
         json!({"campus": st.campus, "name": st.name, "index_in_hours": st.index_in_hours,
@@ -543,6 +748,9 @@ impl SetSync {
                 return Some(json!({"state": "needs_choice"}));
             }
             if let Some(f) = l.fetch.get(id) {
+                if l.unavailable(id, &f.sha256) {
+                    return Some(json!({"state": "not_local", "unavailable": true}));
+                }
                 return Some(if f.why.is_empty() {
                     json!({"state": "fetching"})
                 } else {
@@ -571,6 +779,7 @@ impl SetSync {
             return Err("nothing to choose for that item".into());
         };
         let l = st.links.get_mut(&top).expect("found");
+        l.turn += 1;
         l.choices.remove(id);
         let mine = ix.items.get(id).map(|e| hash(&item_json(e)));
         if theirs {
@@ -824,6 +1033,7 @@ impl SetSync {
                 place.put(&format!("{top}/c/{campus}/about"), &encode(about))?;
             }
             let told = out.about.is_some();
+            let moved = !out.sets.is_empty() || !out.left.is_empty();
             let mut st = self.state.lock_ok();
             if let Some(l) = st.links.get_mut(&top) {
                 l.next = n;
@@ -847,6 +1057,20 @@ impl SetSync {
                 }
                 if let Some((h, _)) = out.about {
                     l.told = h;
+                }
+                l.notes.drain(..out.notes.min(l.notes.len()));
+                if moved || !l.ev.is_empty() {
+                    l.turn += 1;
+                }
+                // (What was deleted for every campus has been said.)
+                l.ev.clear();
+                l.answered.extend(out.answered);
+                for (id, kept, as_was) in out.left {
+                    l.gone.remove(&id);
+                    if let Some(r) = as_was {
+                        l.parked.insert(id.clone(), json!({"from": "", "r": r}));
+                    }
+                    l.left.insert(id, kept);
                 }
                 dirty |= n != next || told;
             }
@@ -881,7 +1105,7 @@ impl SetSync {
                     .filter(|n| after.is_none_or(|a| *n > a))
                     .collect();
                 nums.sort_unstable();
-                let mut recs = VecDeque::new();
+                let mut whole = Whole::default();
                 let mut last = after;
                 for n in nums {
                     // (Batches are written whole: one missing is one not there yet.)
@@ -892,12 +1116,17 @@ impl SetSync {
                         idn_open_protocol::log::log(&format!(
                             "library: sync: {dir}/{n:012} can't be read: left out"
                         ));
+                        // (What was half here can no longer be finished.)
+                        whole.open = None;
+                        whole.batch(Vec::new());
                         last = Some(n);
                         continue;
                     };
-                    recs.extend(rs);
-                    last = Some(n);
+                    if whole.batch(rs) {
+                        last = Some(n);
+                    }
                 }
+                let recs = whole.recs;
                 let about = place.get(&format!("{dir}/about"))?.and_then(|b| decode(&b));
                 inc.campuses.push((c, recs, last, about));
             }
@@ -916,11 +1145,24 @@ impl SetSync {
                     || (last.is_some() && l.read.get(c) != last.as_ref())
                     || about.as_ref().is_some_and(|a| l.far.get(c) != Some(a))
             });
+            // An item this campus left, put back from the trash: taken again.
+            let back: Vec<String> = l
+                .left
+                .iter()
+                .filter(|(id, k)| k["what"] == "item" && ix.items.contains_key(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !back.is_empty() {
+                rejoin(&mut ix, &top, &campus, l, &back);
+                changed = true;
+                dirty = true;
+            }
             changed |= take_in(&mut ix, &top, &campus, l, inc);
         }
         if changed || dirty {
             // Marks other campuses hold: a delete here warns about them.
             ix.far_marks = far_marks(&st);
+            ix.far_gone = far_gone(&st);
         }
         dirty |= settle_fetches(&ix, &mut st);
         drop(st);
@@ -1342,21 +1584,27 @@ impl crate::Library {
     }
 }
 
-/// `records` in batches of at most [`BATCH_MAX`] records and [`BATCH_BYTES`] bytes (one
-/// record larger than that alone is left out, said in the log: no campus could read it).
+/// `records` in batches of at most [`BATCH_MAX`] records and [`BATCH_BYTES`] bytes. One
+/// record larger than that alone (a set of very many entries) goes as parts
+/// ([`parts`]), each a record of its own, put together again where they are read
+/// ([`Whole`]).
 fn batches(records: &[Value]) -> Vec<Vec<Value>> {
     let mut out: Vec<Vec<Value>> = Vec::new();
     let mut cur: Vec<Value> = Vec::new();
     let mut bytes = 0;
-    for r in records {
+    let split: Vec<Value> = records
+        .iter()
+        .flat_map(|r| {
+            let b = encode(r);
+            if b.len() > BATCH_BYTES {
+                parts(r["id"].as_str().unwrap_or(""), &b)
+            } else {
+                vec![r.clone()]
+            }
+        })
+        .collect();
+    for r in &split {
         let size = encode(r).len();
-        if size > BATCH_BYTES {
-            idn_open_protocol::log::log(&format!(
-                "library: sync: a change of {size} bytes left out (too large to send): {}",
-                r["id"].as_str().unwrap_or("")
-            ));
-            continue;
-        }
         if !cur.is_empty() && (cur.len() >= BATCH_MAX || bytes + size > BATCH_BYTES) {
             out.push(std::mem::take(&mut cur));
             bytes = 0;
@@ -1368,6 +1616,200 @@ fn batches(records: &[Value]) -> Vec<Vec<Value>> {
         out.push(cur);
     }
     out
+}
+
+/// The bytes of one part of a record sent in parts (as base64 they stay well inside a
+/// batch).
+const PART_BYTES: usize = 384 << 10;
+
+/// A record too large for one batch (its encoded `bytes`; `id`: what it is about, for a
+/// reader's log) as parts in order: `{"t": "part", "id", "key", "i", "n", "b"}`, `key`
+/// the same on all of one record, `b` the part's bytes as base64.
+fn parts(id: &str, bytes: &[u8]) -> Vec<Value> {
+    use sha2::{Digest, Sha256};
+    let key = idn_common::hex::hex(&Sha256::digest(bytes)[..8]);
+    let n = bytes.len().div_ceil(PART_BYTES);
+    bytes
+        .chunks(PART_BYTES)
+        .enumerate()
+        .map(|(i, c)| {
+            json!({"t": "part", "id": id, "key": key, "i": i, "n": n,
+                   "b": idn_common::text::base64(c)})
+        })
+        .collect()
+}
+
+/// A campus's records as they are read from its batches, those sent in parts
+/// ([`parts`]) put together again. Records count as read only up to a batch that ends
+/// with no record half here: one whose last parts are not in the place yet is read
+/// again, whole, when they are.
+#[derive(Default)]
+struct Whole {
+    /// The records read whole, up to the last batch that ended between records.
+    recs: VecDeque<Value>,
+    /// Those read since, and the parts of the record being put together (its key).
+    since: Vec<Value>,
+    open: Option<(String, Vec<u8>, u64)>,
+}
+
+impl Whole {
+    /// One batch's records read. Whether everything so far is whole (the batch counts
+    /// as read).
+    fn batch(&mut self, records: Vec<Value>) -> bool {
+        for r in records {
+            if r["t"] != "part" {
+                // (A record between the parts of another: that one was never finished.)
+                self.open = None;
+                self.since.push(r);
+                continue;
+            }
+            let (key, i) = (
+                r["key"].as_str().unwrap_or(""),
+                r["i"].as_u64().unwrap_or(0),
+            );
+            let Some(b) = r["b"].as_str().and_then(idn_common::text::unbase64) else {
+                self.open = None;
+                continue;
+            };
+            match &mut self.open {
+                Some((k, bytes, next)) if k == key && *next == i => {
+                    bytes.extend_from_slice(&b);
+                    *next += 1;
+                }
+                _ if i == 0 => self.open = Some((key.to_owned(), b, 1)),
+                // (Not the part that comes next: what was begun is left.)
+                _ => self.open = None,
+            }
+            if let Some((_, bytes, next)) = &self.open
+                && Some(*next) == r["n"].as_u64()
+            {
+                match decode(bytes) {
+                    Some(v) => self.since.push(v),
+                    None => idn_open_protocol::log::log(&format!(
+                        "library: sync: a change sent in parts can't be read: left out: {}",
+                        r["id"].as_str().unwrap_or("")
+                    )),
+                }
+                self.open = None;
+            }
+        }
+        if self.open.is_some() {
+            return false;
+        }
+        self.recs.extend(self.since.drain(..));
+        true
+    }
+}
+
+/// A set whose state is larger than this (encoded) has only its last two states kept…
+const HIST_LARGE: usize = 256 << 10;
+/// …and one larger than this is sent as what changed ([`changes`]) when that is less
+/// than half of it.
+const WHOLE_UNDER: usize = 16 << 10;
+
+/// A set holding at least this many items and entries is remembered when it is found
+/// as agreed ([`Link::same`]).
+const SAME_FROM: usize = 2000;
+
+/// The maps of a set's state that hold one thing a key.
+const BY_THING: [&str; 5] = ["entries", "folders", "layout", "placed", "ordered"];
+
+/// What changed from set state `a` to `b`: `{"top": {field: value}, "gone": [fields],
+/// MAP: {"set": {key: value}, "del": [keys]}}` for each of [`BY_THING`] that both hold
+/// as maps. [`changed`] makes `b` of `a` and it.
+fn changes(a: &Value, b: &Value) -> Value {
+    let (Some(am), Some(bm)) = (a.as_object(), b.as_object()) else {
+        return json!({"top": b});
+    };
+    let mut d = Map::new();
+    let (mut top, mut gone) = (Map::new(), Vec::new());
+    for (k, v) in bm {
+        let was = am.get(k);
+        if was == Some(v) {
+            continue;
+        }
+        match (was.and_then(Value::as_object), v.as_object()) {
+            (Some(x), Some(y)) if BY_THING.contains(&k.as_str()) => {
+                let set: Map<String, Value> = y
+                    .iter()
+                    .filter(|(i, t)| x.get(*i) != Some(*t))
+                    .map(|(i, t)| (i.clone(), t.clone()))
+                    .collect();
+                let del: Vec<&String> = x.keys().filter(|i| !y.contains_key(*i)).collect();
+                d.insert(k.clone(), json!({"set": set, "del": del}));
+            }
+            _ => {
+                top.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    gone.extend(am.keys().filter(|k| !bm.contains_key(*k)).cloned());
+    d.insert("top".into(), Value::Object(top));
+    d.insert("gone".into(), json!(gone));
+    Value::Object(d)
+}
+
+/// Set state `a` with the changes `d` ([`changes`]) made.
+fn changed(a: &Value, d: &Value) -> Value {
+    let mut out = a.clone();
+    let Some(o) = out.as_object_mut() else {
+        return d["top"].clone();
+    };
+    for k in strs(&d["gone"]) {
+        o.remove(&k);
+    }
+    for (k, v) in d["top"].as_object().into_iter().flatten() {
+        o.insert(k.clone(), v.clone());
+    }
+    for k in BY_THING {
+        let Some(c) = d.get(k) else { continue };
+        let Some(m) = o.get_mut(k).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for i in strs(&c["del"]) {
+            m.remove(&i);
+        }
+        for (i, t) in c["set"].as_object().into_iter().flatten() {
+            m.insert(i.clone(), t.clone());
+        }
+    }
+    out
+}
+
+/// A set's change `r` with the set's whole state in it (`now`): as it came, or, when it
+/// came as what changed (`d`, made from the state with hash `was`, giving the state
+/// with hash `h`), made from that state as this campus keeps it. `None`: that state
+/// isn't kept here, or doesn't give `h`; the set is asked for whole ([`Link::need`]).
+fn whole(l: &mut Link, r: &Value) -> Option<Value> {
+    if r["k"] != "set" {
+        return Some(r.clone());
+    }
+    let id = r["id"].as_str().unwrap_or("");
+    if r["d"].is_null() {
+        l.need.remove(id);
+        return Some(r.clone());
+    }
+    let was = r["was"].as_str().unwrap_or("");
+    let from = l
+        .sets
+        .get(id)
+        .into_iter()
+        .chain(l.hist.get(id).into_iter().flatten())
+        .find(|v| hash(v) == was);
+    let now = from
+        .map(|a| changed(a, &r["d"]))
+        .filter(|n| r["h"].as_str() == Some(hash(n).as_str()));
+    let Some(now) = now else {
+        l.need.insert(id.to_owned(), was.to_owned());
+        return None;
+    };
+    let mut out = r.clone();
+    if let Some(m) = out.as_object_mut() {
+        m.remove("d");
+        m.remove("h");
+        m.insert("now".into(), now);
+    }
+    Some(out)
 }
 
 /// A batch's path in the place.
@@ -1470,6 +1912,9 @@ fn set_json(s: &Set) -> Value {
     v["folders"] = Value::Object(folders);
     v["layout"] = json!(s.layout);
     v["layout_at"] = json!(s.layout_at);
+    // (When each thing was put where it is, and each list's order given.)
+    v["placed"] = json!(s.placed);
+    v["ordered"] = json!(s.ordered);
     v
 }
 
@@ -1498,6 +1943,454 @@ fn descendants(ix: &Index, top: &str) -> Vec<String> {
         out.push(s);
     }
     out
+}
+
+/// As [`descendants`], without the sets this campus keeps to itself (kept when another
+/// campus deleted them, or left out) and the sets under those.
+fn synced_sets(ix: &Index, top: &str, l: &Link) -> Vec<String> {
+    if l.own.is_empty() && l.out.is_empty() {
+        return descendants(ix, top);
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = VecDeque::from([top.to_owned()]);
+    while let Some(s) = todo.pop_front() {
+        let Some(set) = ix.sets.get(&s) else { continue };
+        if l.own.contains_key(&s) || l.out.contains(&s) || !seen.insert(s.clone()) {
+            continue;
+        }
+        todo.extend(set.children.iter().cloned());
+        out.push(s);
+    }
+    out
+}
+
+/// Whether set `id` here is one this campus keeps to itself, or under one.
+fn kept_apart(ix: &Index, l: &Link, id: &str) -> bool {
+    let mut at = id;
+    for _ in 0..=index::MAX_SET_DEPTH {
+        if l.own.contains_key(at) || l.out.contains(at) {
+            return true;
+        }
+        match ix.sets.get(at).and_then(|s| s.parent.as_deref()) {
+            Some(p) => at = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The strings of a JSON list.
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `id` put into `into` where it stands in `src`: after the nearest one before it there
+/// that `into` has, else first.
+fn put_as_in(src: &[String], id: &str, into: &mut Vec<String>) {
+    if into.iter().any(|x| x == id) {
+        return;
+    }
+    let i = src.iter().position(|x| x == id).unwrap_or(src.len());
+    let at = src[..i.min(src.len())]
+        .iter()
+        .rev()
+        .find_map(|b| into.iter().position(|x| x == b))
+        .map_or(0, |p| p + 1);
+    into.insert(at, id.to_owned());
+}
+
+/// A set's state `v` given entries, folders and a layout, when it has media items alone.
+fn with_layout(v: &mut Value, layout_at: &Value) {
+    if v["layout"].is_null() {
+        v["layout"] = json!(lists(v));
+        v["entries"] = json!({});
+        v["folders"] = json!({});
+        v["layout_at"] = layout_at.clone();
+        v["placed"] = json!({});
+        v["ordered"] = json!({});
+    }
+}
+
+/// Entry `id` of set state `from` put into `v`, in the list it is in there (the top's
+/// when `v` has no such folder), where it stands there.
+fn put_entry(v: &mut Value, from: &Value, id: &str) {
+    let Some(e) = from["entries"].get(id).cloned() else {
+        return;
+    };
+    with_layout(v, &from["layout_at"]);
+    v["entries"][id] = e;
+    let src = lists(from);
+    let f = list_of(&src, id).unwrap_or("").to_owned();
+    let to = if f.is_empty() || v["folders"].get(&f).is_some() {
+        f.clone()
+    } else {
+        String::new()
+    };
+    let mut list = strs(&v["layout"][&to]);
+    put_as_in(src.get(&f).map_or(&[][..], Vec::as_slice), id, &mut list);
+    v["layout"][&to] = json!(list);
+    if let Some(t) = from["placed"].get(id).filter(|_| v["placed"].is_object()) {
+        v["placed"][id] = t.clone();
+    }
+}
+
+/// Entry `id` taken out of set state `v` (its entries and its layout).
+fn drop_entry(v: &mut Value, id: &str) {
+    if let Some(m) = v["entries"].as_object_mut() {
+        m.remove(id);
+    }
+    if let Some(m) = v["layout"].as_object_mut() {
+        for l in m.values_mut().filter_map(Value::as_array_mut) {
+            l.retain(|x| x.as_str() != Some(id));
+        }
+    }
+    if let Some(m) = v["placed"].as_object_mut() {
+        m.remove(id);
+    }
+}
+
+/// Folder `f` taken out of set state `v`, what it holds put into the list it was in:
+/// where `order` (a state that holds them so already) has them, else in the folder's
+/// place.
+fn dissolve(v: &mut Value, f: &str, order: Option<&Value>) {
+    if v["folders"].get(f).is_none() {
+        return;
+    }
+    let parent = v["folders"][f]["parent"].as_str().unwrap_or("").to_owned();
+    let members = strs(&v["layout"][f]);
+    let mut list = strs(&v["layout"][&parent]);
+    let at = list.iter().position(|x| x == f).unwrap_or(list.len());
+    list.retain(|x| x != f);
+    let theirs = order.map(lists).unwrap_or_default();
+    let as_there = theirs.get(&parent);
+    let mut next = at.min(list.len());
+    for m in &members {
+        match as_there.filter(|o| o.contains(m)) {
+            Some(o) => put_as_in(o, m, &mut list),
+            None => {
+                list.insert(next.min(list.len()), m.clone());
+                next += 1;
+            }
+        }
+        if let Some(t) = order.and_then(|o| o["placed"].get(m)) {
+            v["placed"][m.as_str()] = t.clone();
+        }
+        if v["folders"].get(m).is_some() {
+            v["folders"][m.as_str()]["parent"] = if parent.is_empty() {
+                Value::Null
+            } else {
+                json!(parent)
+            };
+        }
+    }
+    v["layout"][&parent] = json!(list);
+    for k in ["folders", "layout", "placed", "ordered"] {
+        if let Some(m) = v[k].as_object_mut() {
+            m.remove(f);
+        }
+    }
+}
+
+/// Folder `f` put back into set state `v` as state `src` has it. Of what `src` has in
+/// it, the things `v` holds elsewhere for which `pull` says so come into it again, in
+/// `src`'s order; the items `back` (taken out of the set with the folder) are in the
+/// set and in it again.
+fn restore(v: &mut Value, src: &Value, f: &str, pull: &dyn Fn(&str) -> bool, back: &[String]) {
+    if src["folders"].get(f).is_none() || v["folders"].get(f).is_some() {
+        return;
+    }
+    with_layout(v, &src["layout_at"]);
+    let mut folder = src["folders"][f].clone();
+    let mut parent = folder["parent"].as_str().unwrap_or("").to_owned();
+    if !parent.is_empty() && v["folders"].get(&parent).is_none() {
+        parent.clear();
+        folder["parent"] = Value::Null;
+    }
+    v["folders"][f] = folder;
+    let from = lists(src);
+    let mut up = strs(&v["layout"][&parent]);
+    let src_parent = src["folders"][f]["parent"].as_str().unwrap_or("");
+    put_as_in(
+        from.get(src_parent).map_or(&[][..], Vec::as_slice),
+        f,
+        &mut up,
+    );
+    v["layout"][&parent] = json!(up);
+    let mut items = strs(&v["items"]);
+    let mut list: Vec<String> = Vec::new();
+    for m in from.get(f).into_iter().flatten() {
+        if back.contains(m) && !items.contains(m) {
+            put_as_in(&strs(&src["items"]), m, &mut items);
+            list.push(m.clone());
+            continue;
+        }
+        let now = lists(v);
+        let Some(at) = list_of(&now, m).map(str::to_owned) else {
+            continue;
+        };
+        if at == f || !pull(m) {
+            continue;
+        }
+        let mut l = strs(&v["layout"][&at]);
+        l.retain(|x| x != m);
+        v["layout"][&at] = json!(l);
+        list.push(m.clone());
+        if let Some(t) = src["placed"].get(m) {
+            v["placed"][m.as_str()] = t.clone();
+        }
+        if v["folders"].get(m).is_some() {
+            v["folders"][m.as_str()]["parent"] = json!(f);
+        }
+    }
+    v["items"] = json!(items);
+    v["layout"][f] = json!(list);
+    for k in ["placed", "ordered"] {
+        if let Some(t) = src[k].get(f) {
+            v[k][f] = t.clone();
+        }
+    }
+}
+
+/// The folders `ids` of set state `v`, those nearer the top first.
+fn top_down(v: &Value, mut ids: Vec<String>) -> Vec<String> {
+    let depth = |f: &str| {
+        let (mut n, mut at) = (0, f.to_owned());
+        while let Some(p) = v["folders"][&at]["parent"].as_str() {
+            n += 1;
+            at = p.to_owned();
+            if n > 64 {
+                break;
+            }
+        }
+        n
+    };
+    ids.sort_by_key(|f| depth(f));
+    ids
+}
+
+/// What decides, for a folder this campus deleted (deletes staying local) and a thing
+/// that was in it, whether the thing is still where the delete put it (so the other
+/// campuses keep it in the folder), and which media items left the set with the folder.
+struct Folders<'a> {
+    still: &'a dyn Fn(&str, &str) -> bool,
+    back: &'a dyn Fn(&str) -> Vec<String>,
+}
+
+/// Set state `v` of this campus ([`set_json`]) as the other campuses are to see it,
+/// `agreed` being what was last agreed: with what this campus `left` (deleted, deletes
+/// staying local) still in it as agreed, and without what is its `own` (kept when another
+/// campus deleted it) or left `out` and never shared.
+fn shared(
+    mut v: Value,
+    agreed: Option<&Value>,
+    left: &dyn Fn(&str) -> bool,
+    own: &dyn Fn(&str) -> bool,
+    out: &dyn Fn(&str) -> bool,
+    folders: &Folders<'_>,
+) -> Value {
+    // Folders first: one this campus deleted is there as agreed, with what the delete
+    // moved out of it; one that is this campus's own is not there, what it holds a
+    // level up.
+    if let Some(a) = agreed {
+        let gone: Vec<String> = a["folders"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter(|f| left(f) && v["folders"].get(*f).is_none())
+            .cloned()
+            .collect();
+        for f in top_down(a, gone) {
+            restore(
+                &mut v,
+                a,
+                &f,
+                &|m| (folders.still)(&f, m),
+                &(folders.back)(&f),
+            );
+        }
+    }
+    let mine: Vec<String> = v["folders"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|f| own(f))
+        .cloned()
+        .collect();
+    for f in mine {
+        dissolve(&mut v, &f, agreed);
+    }
+    let was = agreed.map(|a| strs(&a["children"])).unwrap_or_default();
+    let mut ch = strs(&v["children"]);
+    ch.retain(|c| !own(c) && (!out(c) || was.contains(c)));
+    for c in &was {
+        if left(c) {
+            put_as_in(&was, c, &mut ch);
+        }
+    }
+    v["children"] = json!(ch);
+    let mine: Vec<String> = v["entries"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|id| own(id))
+        .cloned()
+        .collect();
+    for id in mine {
+        drop_entry(&mut v, &id);
+    }
+    let Some(a) = agreed else {
+        return v;
+    };
+    // (In the order they stand in what was agreed: each finds the one before it.)
+    let order = lists(a);
+    for id in order.values().flatten() {
+        if left(id) && a["entries"].get(id).is_some() && v["entries"].get(id).is_none() {
+            put_entry(&mut v, a, id);
+        }
+    }
+    v
+}
+
+/// Set state `v` as the campuses share it, as this campus is to hold it, `local` being
+/// what it holds now: without what it left, and with what is its own or left out as it
+/// has them.
+fn held(mut v: Value, local: Option<&Value>, l: &Link) -> Value {
+    if l.plain() {
+        return v;
+    }
+    let mut ch = strs(&v["children"]);
+    ch.retain(|c| !l.left.contains_key(c));
+    let here = local.map(|s| strs(&s["children"])).unwrap_or_default();
+    for c in &here {
+        if l.own.contains_key(c) || l.out.contains(c) {
+            put_as_in(&here, c, &mut ch);
+        }
+    }
+    v["children"] = json!(ch);
+    // Folders this campus deleted are not here, what they hold a level up (also what
+    // the others put into them since); the media items that left the set with one stay
+    // out. Folders that are this campus's own are here as it has them.
+    loop {
+        let f = v["folders"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .find(|f| l.left.contains_key(*f))
+            .cloned();
+        let Some(f) = f else { break };
+        let had = local.map(|s| strs(&s["items"])).unwrap_or_default();
+        let out: Vec<String> = strs(&l.left[&f]["out"])
+            .into_iter()
+            .filter(|i| !had.contains(i))
+            .collect();
+        dissolve(&mut v, &f, local);
+        if !out.is_empty() {
+            let mut items = strs(&v["items"]);
+            items.retain(|i| !out.contains(i));
+            v["items"] = json!(items);
+            if let Some(m) = v["layout"].as_object_mut() {
+                for list in m.values_mut().filter_map(Value::as_array_mut) {
+                    list.retain(|x| x.as_str().is_none_or(|x| !out.iter().any(|o| o == x)));
+                }
+            }
+        }
+    }
+    if let Some(s) = local {
+        let own: Vec<String> = s["folders"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter(|f| l.own.contains_key(*f) && v["folders"].get(*f).is_none())
+            .cloned()
+            .collect();
+        for f in top_down(s, own) {
+            restore(&mut v, s, &f, &|_| true, &[]);
+        }
+    }
+    let gone: Vec<String> = v["entries"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys())
+        .filter(|id| l.left.contains_key(*id))
+        .cloned()
+        .collect();
+    for id in gone {
+        drop_entry(&mut v, &id);
+    }
+    if let Some(s) = local {
+        let order = lists(s);
+        for id in order.values().flatten() {
+            if l.own.contains_key(id) && s["entries"].get(id).is_some() {
+                put_entry(&mut v, s, id);
+            }
+        }
+    }
+    v
+}
+
+/// This campus's set `s` as the other campuses are to see it ([`shared`]).
+fn seen(s: &Set, id: &str, l: &Link) -> Value {
+    let v = set_json(s);
+    if l.plain() {
+        return v;
+    }
+    let at = where_now(&v);
+    shared(
+        v,
+        l.sets.get(id),
+        &|x| l.left.contains_key(x),
+        &|x| l.own.contains_key(x),
+        &|x| l.out.contains(x),
+        &Folders {
+            still: &|f, m| still_there(l, &at, l.sets.get(id), f, m),
+            back: &|f| l.left.get(f).map(|k| strs(&k["out"])).unwrap_or_default(),
+        },
+    )
+}
+
+/// Where each thing of set state `v` is now: the list it is in and when it was put
+/// there.
+fn where_now(v: &Value) -> BTreeMap<String, Value> {
+    lists(v)
+        .into_iter()
+        .flat_map(|(list, ids)| {
+            ids.into_iter()
+                .map(move |id| (id, list.clone()))
+                .collect::<Vec<_>>()
+        })
+        .map(|(id, list)| {
+            let t = v["placed"][&id].clone();
+            (id, json!([list, t]))
+        })
+        .collect()
+}
+
+/// Whether thing `m`, in folder `f` when this campus deleted the folder, is still where
+/// the delete put it (`at`: where each thing is now): not put anywhere by hand since.
+/// One the other campuses put into the folder later (`agreed`: the set as last agreed)
+/// counts while it is as it came.
+fn still_there(
+    l: &Link,
+    at: &BTreeMap<String, Value>,
+    agreed: Option<&Value>,
+    f: &str,
+    m: &str,
+) -> bool {
+    let Some(kept) = l.left.get(f) else {
+        return false;
+    };
+    match &kept["members"][m] {
+        Value::Null => {
+            let came = agreed.map_or(&Value::Null, |a| &a["placed"][m]);
+            at.get(m).is_some_and(|w| &w[1] == came)
+        }
+        w => at.get(m) == Some(w),
+    }
 }
 
 /// The items in sets `sets` (through their aliases; those in the trash left out), with
@@ -1537,6 +2430,13 @@ struct Out {
     sets: Vec<(String, Option<Value>)>,
     /// What this campus says of itself, when it changed (with its hash).
     about: Option<(String, Value)>,
+    /// What this campus deleted, deletes staying local: each with what is kept of it
+    /// ([`Link::left`]) and, for an item or a set, as it was (to take it again from).
+    left: Vec<(String, Value, Option<Value>)>,
+    /// How many of the link's notes went along.
+    notes: usize,
+    /// The asks for a whole set answered ([`Link::answered`]).
+    answered: Vec<String>,
 }
 
 /// What changed in synced set `top` since it was last agreed.
@@ -1546,28 +2446,216 @@ fn outgoing(ix: &Index, top: &str, l: &Link, st: &State) -> Out {
         return out;
     };
     let folder = top_set.name.clone();
-    let sets = descendants(ix, top);
+    let at = now_ms();
+    out.records.extend(l.notes.iter().cloned());
+    out.notes = l.notes.len();
+    let sets = synced_sets(ix, top, l);
+    // (Sets under the top deleted here, deletes staying local: left, as said below.)
+    let sets_gone: Vec<&String> = l
+        .sets
+        .keys()
+        .filter(|s| l.local && !ix.sets.contains_key(*s) && !l.ev.contains(*s))
+        .collect();
     for s in &sets {
-        let j = set_json(&ix.sets[s]);
-        if l.sets.get(s) != Some(&j) {
-            out.records
-                .push(json!({"k": "set", "id": s, "was": l.sets.get(s).map(hash),
-                "now": j}));
+        let set = &ix.sets[s];
+        let agreed = l.sets.get(s);
+        // (A large set found as agreed before, nothing of it or of the link changed
+        // since: nothing to send.)
+        let large = set.items.len() + set.entries.len() >= SAME_FROM;
+        if large
+            && sets_gone.is_empty()
+            && l.ev.is_empty()
+            && l.same
+                .borrow()
+                .get(s)
+                .is_some_and(|(t, was)| *t == l.turn && was == set)
+        {
+            continue;
+        }
+        // Entries deleted here since, deletes staying local: left, the others keep
+        // theirs. (The second of an entry kept twice goes everywhere: a choice made.)
+        let mut gone: Vec<&String> = Vec::new();
+        if l.local {
+            let was = agreed.and_then(|a| a["entries"].as_object());
+            for (id, e) in was.into_iter().flatten() {
+                if !set.entries.contains_key(id)
+                    && e["conflict_of"].is_null()
+                    && !l.left.contains_key(id)
+                    && !l.own.contains_key(id)
+                    && !l.ev.contains(id)
+                {
+                    gone.push(id);
+                    out.records
+                        .push(json!({"k": "let_go", "id": id, "what": "entry", "at": at}));
+                    out.left.push((
+                        id.clone(),
+                        json!({"what": "entry", "name": e["name"], "at": at, "set": s}),
+                        None,
+                    ));
+                }
+            }
+        }
+        // Folders deleted here since, deletes staying local: left too, the others keep
+        // each with what it holds. Kept with it: where the delete put what it held
+        // (a thing put elsewhere by hand later travels), and the media items that left
+        // the set with it.
+        let mine = set_json(set);
+        let at_now = where_now(&mine);
+        let mut fresh: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if l.local {
+            let was = agreed.and_then(|a| a["folders"].as_object());
+            for (f, fv) in was.into_iter().flatten() {
+                if set.folders.contains_key(f)
+                    || l.left.contains_key(f)
+                    || l.own.contains_key(f)
+                    || l.ev.contains(f)
+                {
+                    continue;
+                }
+                let a = agreed.expect("has folders");
+                let held = strs(&a["layout"][f]);
+                let members: Map<String, Value> = held
+                    .iter()
+                    .filter_map(|m| Some((m.clone(), at_now.get(m)?.clone())))
+                    .collect();
+                let had = strs(&a["items"]);
+                let back: Vec<String> = held
+                    .iter()
+                    .filter(|m| had.contains(m) && !set.items.contains(m))
+                    .cloned()
+                    .collect();
+                gone.push(f);
+                out.records
+                    .push(json!({"k": "let_go", "id": f, "what": "folder", "at": at}));
+                out.left.push((
+                    f.clone(),
+                    json!({"what": "folder", "name": fv["name"], "at": at, "set": s,
+                        "members": members, "out": back}),
+                    None,
+                ));
+                fresh.insert(f.clone(), back);
+            }
+        }
+        let j = if gone.is_empty() && sets_gone.is_empty() {
+            seen(set, s, l)
+        } else {
+            shared(
+                mine,
+                agreed,
+                &|x| {
+                    l.left.contains_key(x)
+                        || gone.iter().any(|g| *g == x)
+                        || sets_gone.iter().any(|g| *g == x)
+                },
+                &|x| l.own.contains_key(x),
+                &|x| l.out.contains(x),
+                &Folders {
+                    still: &|f, m| fresh.contains_key(f) || still_there(l, &at_now, agreed, f, m),
+                    back: &|f| match fresh.get(f) {
+                        Some(b) => b.clone(),
+                        None => l.left.get(f).map(|k| strs(&k["out"])).unwrap_or_default(),
+                    },
+                },
+            )
+        };
+        if agreed != Some(&j) {
+            let mut r = json!({"k": "set", "id": s, "was": agreed.map(hash)});
+            // A large set goes as what changed, when that is much less than all of it
+            // (a campus that can't make the set of that asks for it whole).
+            let size = encode(&j).len();
+            let d = agreed
+                .filter(|_| size > WHOLE_UNDER)
+                .map(|a| changes(a, &j))
+                .filter(|d| encode(d).len() < size / 2);
+            match d {
+                Some(d) => {
+                    r["d"] = d;
+                    r["h"] = json!(hash(&j));
+                }
+                None => r["now"] = j.clone(),
+            }
+            // What was deleted here for every campus, of what the set held.
+            let ev: Vec<&String> =
+                l.ev.iter()
+                    .filter(|x| {
+                        agreed.is_some_and(|a| {
+                            a["entries"].get(*x).is_some() || a["folders"].get(*x).is_some()
+                        })
+                    })
+                    .collect();
+            if !ev.is_empty() {
+                r["ev"] = json!(ev);
+            }
+            out.records.push(r);
             out.sets.push((s.clone(), Some(j)));
+        } else if large && sets_gone.is_empty() && gone.is_empty() {
+            l.same.borrow_mut().insert(s.clone(), (l.turn, set.clone()));
         }
     }
     for (s, was) in &l.sets {
-        if !sets.contains(s) {
+        if sets.contains(s) {
+            continue;
+        }
+        // (One kept apart here stays as it was agreed: nothing said of it.)
+        if ix.sets.contains_key(s) && kept_apart(ix, l, s) {
+            continue;
+        }
+        if l.local && !ix.sets.contains_key(s) && !l.ev.contains(s) {
+            // Deleted here, deletes staying local: the others keep theirs.
             out.records
-                .push(json!({"k": "set_gone", "id": s, "was": hash(was)}));
-            out.sets.push((s.clone(), None));
+                .push(json!({"k": "let_go", "id": s, "what": "set", "at": at}));
+            out.left.push((
+                s.clone(),
+                json!({"what": "set", "name": was["name"], "at": at}),
+                Some(json!({"k": "set", "id": s, "now": was})),
+            ));
+        } else {
+            let mut r = json!({"k": "set_gone", "id": s, "was": hash(was)});
+            if l.ev.contains(s) {
+                r["ev"] = json!(true);
+            }
+            out.records.push(r);
+        }
+        out.sets.push((s.clone(), None));
+    }
+    // A campus that couldn't make a set of what changed is sent it whole, as agreed
+    // here, once.
+    for (c, a) in &l.far {
+        for (s, h) in a["need"].as_object().into_iter().flatten() {
+            let key = format!("{c}/{s}/{}", h.as_str().unwrap_or(""));
+            if l.answered.contains(&key) || out.sets.iter().any(|(x, _)| x == s) {
+                continue;
+            }
+            if let Some(now) = l.sets.get(s) {
+                out.records
+                    .push(json!({"k": "set", "id": s, "now": now, "again": true}));
+                out.answered.push(key);
+            }
         }
     }
     let items = link_items(ix, &sets);
+    // (The items of sets left out here: not said to have left.)
+    let apart: BTreeSet<String> = if l.out.is_empty() {
+        BTreeSet::new()
+    } else {
+        let all = descendants(ix, top);
+        let out_sets: Vec<String> = all
+            .into_iter()
+            .filter(|s| !sets.contains(s) && !l.own.contains_key(s))
+            .collect();
+        link_items(ix, &out_sets)
+    };
     for id in &items {
         let e = &ix.items[id];
-        // (Not yet hashed, its bytes on their way in, or waiting for a choice: later.)
-        if e.sha256.is_none() || l.fetch.contains_key(id) || l.choices.contains_key(id) {
+        // (Not yet hashed, its bytes on their way in, or waiting for a choice: later.
+        // One kept when another campus deleted it is this campus's own; one put back
+        // from the trash is taken again first.)
+        if e.sha256.is_none()
+            || l.fetch.contains_key(id)
+            || l.choices.contains_key(id)
+            || l.own.contains_key(id)
+            || l.left.contains_key(id)
+        {
             continue;
         }
         let j = item_json(e);
@@ -1582,15 +2670,34 @@ fn outgoing(ix: &Index, top: &str, l: &Link, st: &State) -> Out {
         }
     }
     for (id, was) in &l.base {
-        if items.contains(id) {
+        if items.contains(id) || apart.contains(id) {
             continue;
         }
         if let Some(to) = ix.aliases.get(id) {
             out.records
                 .push(json!({"k": "alias", "from": id, "to": to}));
         } else if ix.trash.contains_key(id) || !ix.items.contains_key(id) {
-            out.records
-                .push(json!({"k": "item_gone", "id": id, "was": was}));
+            if l.local && !l.ev.contains(id) {
+                // Deleted here, deletes staying local: the others keep theirs.
+                let t = ix.trash.get(id).map(|t| &t.entry);
+                let name = t.map(|e| e.path.rsplit('/').next().unwrap_or(&e.path).to_owned());
+                out.records
+                    .push(json!({"k": "let_go", "id": id, "what": "item", "at": at}));
+                out.left.push((
+                    id.clone(),
+                    json!({"what": "item", "name": name, "at": at}),
+                    t.map(|e| {
+                        json!({"k": "item", "id": id, "now": item_json(e), "name": name,
+                            "folder": folder})
+                    }),
+                ));
+            } else {
+                let mut r = json!({"k": "item_gone", "id": id, "was": was});
+                if l.ev.contains(id) {
+                    r["ev"] = json!(true);
+                }
+                out.records.push(r);
+            }
         } else {
             out.records.push(json!({"k": "item_left", "id": id}));
         }
@@ -1610,6 +2717,10 @@ fn outgoing(ix: &Index, top: &str, l: &Link, st: &State) -> Out {
     let wants: Vec<&String> = l.missing.iter().take(MAX_WANTS).collect();
     if !wants.is_empty() {
         about["wants"] = json!(wants);
+    }
+    // Sets this campus must be sent whole (it couldn't make them of what changed).
+    if !l.need.is_empty() {
+        about["need"] = json!(l.need);
     }
     let h = hash(&about);
     if h != l.told {
@@ -1634,6 +2745,9 @@ struct Incoming {
 fn take_in(ix: &mut Index, top: &str, me: &str, l: &mut Link, inc: Incoming) -> bool {
     let mut changed = false;
     let mut queues: Vec<(String, VecDeque<Value>)> = Vec::new();
+    if inc.campuses.iter().any(|(_, recs, ..)| !recs.is_empty()) {
+        l.turn += 1;
+    }
     for (c, recs, last, about) in inc.campuses {
         if let Some(n) = last {
             l.read.insert(c.clone(), n);
@@ -1647,7 +2761,14 @@ fn take_in(ix: &mut Index, top: &str, me: &str, l: &mut Link, inc: Incoming) -> 
         let mut moved = false;
         for (c, q) in &mut queues {
             while let Some(r) = q.front() {
-                match take_one(ix, top, me, l, c, r, false) {
+                // (A set's change with the whole set in it; one that can't be made
+                // here is passed over, the set asked for whole.)
+                let Some(r) = whole(l, r) else {
+                    q.pop_front();
+                    moved = true;
+                    continue;
+                };
+                match take_one(ix, top, me, l, c, &r, false) {
                     Some(ch) => {
                         changed |= ch;
                         q.pop_front();
@@ -1665,7 +2786,9 @@ fn take_in(ix: &mut Index, top: &str, me: &str, l: &mut Link, inc: Incoming) -> 
             break;
         };
         let r = q.pop_front().expect("not empty");
-        changed |= take_one(ix, top, me, l, c, &r, true).unwrap_or(false);
+        if let Some(r) = whole(l, &r) {
+            changed |= take_one(ix, top, me, l, c, &r, true).unwrap_or(false);
+        }
     }
     changed
 }
@@ -1687,7 +2810,49 @@ fn take_one(
     if !index::is_id(&id) {
         return Some(false);
     }
+    let park = |l: &mut Link| {
+        l.parked.insert(id.clone(), json!({"from": from, "r": r}));
+        Some(false)
+    };
+    // A delete made for every campus, and taken as one here.
+    let everywhere = r["ev"] == true && !l.refuse;
+    let by = |l: &Link| {
+        let name = l.far.get(from).map_or(Value::Null, |a| a["name"].clone());
+        json!({"campus": from, "name": name})
+    };
     match r["k"].as_str().unwrap_or("") {
+        // Another campus no longer has it (deletes staying local there): said, kept here.
+        "let_go" => {
+            let at = r["at"].as_u64().unwrap_or(0);
+            l.gone
+                .entry(id.clone())
+                .or_default()
+                .insert(from.to_owned(), at);
+            said_gone(ix, l, &id);
+            Some(true)
+        }
+        // …and has it again.
+        "back" => {
+            let had = l
+                .gone
+                .get_mut(&id)
+                .is_some_and(|g| g.remove(from).is_some());
+            if l.gone.get(&id).is_some_and(BTreeMap::is_empty) {
+                l.gone.remove(&id);
+            }
+            if had {
+                said_gone(ix, l, &id);
+            }
+            Some(had)
+        }
+        "item" if l.own.contains_key(&id) => Some(false),
+        // (Left here: the others' changes wait until it is taken again. So does a change
+        // to an item only in sets not taken here now.)
+        "item" if l.left.contains_key(&id) => park(l),
+        "item" if !l.plain() && !taken_here(ix, top, l, &id, &r["now"]) => park(l),
+        "set" if l.own.contains_key(&id) => Some(false),
+        "set" if l.left.contains_key(&id) => park(l),
+        "set" if !l.plain() && set_apart(ix, l, &id, &r["now"]) => park(l),
         "item" => {
             let now = &r["now"];
             let sha_ok =
@@ -1741,11 +2906,36 @@ fn take_one(
             let Some(mine) = mine else {
                 return Some(false);
             };
+            let kept = Some(&mine) != base.as_ref() || used_here(ix, top, l, &id);
+            if l.local && (!everywhere || kept) {
+                // Deletes stay local here (or it is used here): kept, this campus's own
+                // from now on.
+                l.gone
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(from.to_owned(), now_ms());
+                l.own.insert(id.clone(), json!({"what": "item"}));
+                said_gone(ix, l, &id);
+                return Some(true);
+            }
             // (Changed here meanwhile, or used here: kept, and sent again as new.)
-            if Some(&mine) != base.as_ref() || used_here(ix, top, l, &id) {
+            if kept {
                 return Some(false);
             }
-            Some(trash(ix, &id, None).is_ok())
+            if trash(ix, &id, None).is_err() {
+                return Some(false);
+            }
+            if l.local {
+                // (Put back from the trash here, it is back here only: this campus's
+                // own, the others still without it.)
+                l.gone
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(from.to_owned(), now_ms());
+                l.own.insert(id.clone(), json!({"what": "item"}));
+            }
+            ix.tell("deleted_elsewhere", &id, Some(json!({"by": by(l)})));
+            Some(true)
         }
         "item_left" => {
             l.base.remove(&id);
@@ -1778,7 +2968,8 @@ fn take_one(
         }
         "set" => {
             let now = &r["now"];
-            let mine = ix.sets.get(&id).map(set_json);
+            let here = ix.sets.get(&id).map(set_json);
+            let mine = ix.sets.get(&id).map(|s| seen(s, &id, l));
             let base = l.sets.get(&id).cloned();
             // (A set here this sync never agreed nor holds under its top is left alone.)
             if mine.is_some() && base.is_none() && !under_top(ix, top, &id) {
@@ -1790,39 +2981,96 @@ fn take_one(
                 return Some(false);
             }
             let was = r["was"].as_str();
-            // (Whether this campus made a layout of its own since both last agreed.)
-            let mut own_layout = false;
+            // (Where both started from, when this campus changed the set since.)
+            let mut started: Option<Value> = None;
             let taken = match &mine {
                 // Changed here since (sent or not): merged from where both started, what
                 // each side added and removed kept. The same at both campuses: the one
                 // with the lower id's version first.
+                // (One sent whole because this campus asked, nothing changed here since:
+                // as it is there.)
                 Some(m)
-                    if base.as_ref() != Some(m) || was != base.as_ref().map(hash).as_deref() =>
+                    if (base.as_ref() != Some(m) || was != base.as_ref().map(hash).as_deref())
+                        && !(r["again"] == true && base.as_ref() == Some(m)) =>
                 {
                     let anc = was
                         .and_then(|w| l.hist.get(&id)?.iter().find(|h| hash(h) == w).cloned())
                         .unwrap_or_else(|| common(m, now));
-                    own_layout = !m["layout"].is_null() && lists(&anc) != lists(m);
-                    if me < from {
+                    let taken = if me < from {
                         merge_sets(&anc, now, m)
                     } else {
                         merge_sets(&anc, m, now)
-                    }
+                    };
+                    started = Some(anc);
+                    taken
                 }
                 _ => now.clone(),
             };
+            // Entries another campus deleted, deletes staying local here: kept, this
+            // campus's own from now on. (Not the second of an entry kept twice.)
+            // (Not one deleted there for every campus, unless that is refused here.) The
+            // same for folders: one deleted there stays here, with what it holds.
+            let ev = if l.refuse { Vec::new() } else { strs(&r["ev"]) };
+            let mut went: Vec<String> = Vec::new();
+            if let Some(m) = &mine {
+                // (Of those: an entry whose item is held in use here stays, with the
+                // folders it is in.)
+                let marked = |x: &str| ix.holders(x).iter().any(|h| !h.contains('@'));
+                let at = where_now(m);
+                let mut stays: BTreeSet<String> = BTreeSet::new();
+                for (e, v) in m["entries"].as_object().into_iter().flatten() {
+                    if ev.contains(e)
+                        && taken["entries"].get(e).is_none()
+                        && v["item"].as_str().is_some_and(marked)
+                    {
+                        let mut up = e.clone();
+                        for _ in 0..=index::MAX_SET_DEPTH + 1 {
+                            if !stays.insert(up.clone()) {
+                                break;
+                            }
+                            match at.get(&up).and_then(|w| w[0].as_str()) {
+                                Some(f) if !f.is_empty() => up = f.to_owned(),
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                for (k, what) in [("entries", "entry"), ("folders", "folder")] {
+                    for (e, v) in m[k].as_object().into_iter().flatten() {
+                        if taken[k].get(e).is_some() {
+                            continue;
+                        }
+                        if ev.contains(e) && !stays.contains(e) {
+                            went.push(e.clone());
+                        } else if (l.local || stays.contains(e)) && v["conflict_of"].is_null() {
+                            l.gone
+                                .entry(e.clone())
+                                .or_default()
+                                .insert(from.to_owned(), now_ms());
+                            l.own.insert(e.clone(), json!({"what": what, "set": id}));
+                        }
+                    }
+                }
+            }
             // (Not taken in, the library full of sets: not agreed either, so this campus
             // never sends it on as deleted.)
-            if mine.as_ref() != Some(&taken) && !put_set(ix, &id, &taken, top) {
-                return Some(false);
+            if mine.as_ref() != Some(&taken) {
+                let put = held(taken.clone(), here.as_ref(), l);
+                if here.as_ref() != Some(&put) && !put_set(ix, &id, &put, top) {
+                    return Some(false);
+                }
             }
-            // A layout made here since both agreed, and the other campus's newer one
-            // held: said, so whoever made the one here can be told.
-            if let Some(m) = &mine
-                && own_layout
-                && taken["layout_at"] != m["layout_at"]
-                && lists(&taken) != lists(m)
+            // A list's order given here since both agreed, and the other campus's newer
+            // one held: said, so whoever gave the one here can be told.
+            if let (Some(m), Some(anc)) = (&mine, &started)
+                && !m["layout"].is_null()
             {
+                let (was, own, got) = (lists(anc), lists(m), lists(&taken));
+                let at = |v: &Value, l: &str| {
+                    v["ordered"][l]
+                        .as_u64()
+                        .unwrap_or_else(|| v["layout_at"].as_u64().unwrap_or(0))
+                };
                 let campus = l
                     .far
                     .get(from)
@@ -1830,11 +3078,32 @@ fn take_one(
                     .filter(|n| !n.is_empty())
                     .unwrap_or(from);
                 let rev = ix.sets.get(&id).map_or(0, |s| s.rev);
-                ix.note_with(
-                    "set_changed",
+                for (list, order) in &own {
+                    // (As far as both still hold the same things in it.)
+                    let Some(now) = got.get(list) else { continue };
+                    let both = |a: &Vec<String>, b: &Vec<String>| -> Vec<String> {
+                        a.iter().filter(|x| b.contains(x)).cloned().collect()
+                    };
+                    if was.get(list) != Some(order)
+                        && at(m, list) > at(anc, list)
+                        && at(&taken, list) != at(m, list)
+                        && both(order, now) != both(now, order)
+                    {
+                        ix.note_with(
+                            "set_changed",
+                            &id,
+                            Some(json!({"what": "layout", "rev": rev,
+                                "replaced": {"at": at(m, list), "by": {"campus": campus},
+                                    "folder": list}})),
+                        );
+                    }
+                }
+            }
+            if !went.is_empty() {
+                ix.tell(
+                    "deleted_elsewhere",
                     &id,
-                    Some(json!({"what": "layout", "rev": rev,
-                        "replaced": {"at": m["layout_at"], "by": {"campus": campus}}})),
+                    Some(json!({"ids": went, "by": by(l)})),
                 );
             }
             // (Agreed as theirs: what the merge added is sent on against it.)
@@ -1846,10 +3115,230 @@ fn take_one(
             if l.sets.remove(&id).is_none() {
                 return Some(false);
             }
-            Some(drop_set(ix, &id))
+            if l.local && ix.sets.contains_key(&id) && !everywhere {
+                // Deletes stay local here: kept, this campus's own from now on.
+                l.gone
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(from.to_owned(), now_ms());
+                l.own.insert(id.clone(), json!({"what": "set"}));
+                return Some(true);
+            }
+            let dropped = drop_set(ix, &id);
+            if dropped {
+                ix.tell("deleted_elsewhere", &id, Some(json!({"by": by(l)})));
+            }
+            Some(dropped)
         }
         _ => Some(false),
     }
+}
+
+/// Says on the feed which campuses no longer have item `id` (none: all have it again).
+fn said_gone(ix: &mut Index, l: &Link, id: &str) {
+    if ix.items.contains_key(id) {
+        let g = l.gone_at(id).unwrap_or_else(|| json!([]));
+        ix.note_with("changed", id, Some(json!({"gone_at": g})));
+    }
+}
+
+/// Whether item `id` (as another campus says it, `now`) is in a set this campus takes
+/// of synced set `top`, or attached to one that is.
+fn taken_here(ix: &Index, top: &str, l: &Link, id: &str, now: &Value) -> bool {
+    // (No set kept from here: every item of the synced set is.)
+    let sets = |m: &BTreeMap<String, Value>| m.values().any(|k| k["what"] == "set");
+    if l.out.is_empty() && !sets(&l.left) && !sets(&l.own) {
+        return true;
+    }
+    let of = |id: &str| {
+        synced_sets(ix, top, l).iter().any(|s| {
+            let s = &ix.sets[s];
+            s.items.iter().any(|i| ix.resolve(i) == id)
+                || s.entries
+                    .values()
+                    .any(|e| e.item.as_deref().is_some_and(|i| ix.resolve(i) == id))
+        })
+    };
+    let id = ix.resolve(id);
+    of(id)
+        || now["attached_to"]
+            .as_str()
+            .is_some_and(|a| of(ix.resolve(a)))
+}
+
+/// Whether set `id` (as another campus says it, `now`) is one not taken here now: kept
+/// apart here, or under a set this campus left, keeps apart or waits for.
+fn set_apart(ix: &Index, l: &Link, id: &str, now: &Value) -> bool {
+    if ix.sets.contains_key(id) {
+        return kept_apart(ix, l, id);
+    }
+    now["parent"].as_str().is_some_and(|p| {
+        l.left.contains_key(p)
+            || l.parked.contains_key(p)
+            || (ix.sets.contains_key(p) && kept_apart(ix, l, p))
+    })
+}
+
+/// Takes in what waited (`parked`) and no longer needs to: sets first, each once what
+/// it is under is here, then items. Whether the index changed.
+fn unpark(ix: &mut Index, top: &str, me: &str, l: &mut Link) -> bool {
+    l.turn += 1;
+    let mut changed = false;
+    loop {
+        let ready: Vec<String> = l
+            .parked
+            .iter()
+            .filter(|(id, p)| {
+                let r = &p["r"];
+                !l.left.contains_key(*id)
+                    && match r["k"].as_str() {
+                        Some("set") => !set_apart_but(ix, l, id, &r["now"]),
+                        _ => taken_here(ix, top, l, id, &r["now"]),
+                    }
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ready.is_empty() {
+            return changed;
+        }
+        // (Sets before items: an item is taken once its set is here.)
+        let sets: Vec<&String> = ready
+            .iter()
+            .filter(|id| l.parked[*id]["r"]["k"] == "set")
+            .collect();
+        let now: Vec<String> = if sets.is_empty() {
+            ready.clone()
+        } else {
+            sets.into_iter().cloned().collect()
+        };
+        for id in now {
+            let Some(p) = l.parked.remove(&id) else {
+                continue;
+            };
+            let from = p["from"].as_str().unwrap_or("").to_owned();
+            changed |= take_one(ix, top, me, l, &from, &p["r"], true).unwrap_or(false);
+        }
+    }
+}
+
+/// As [`set_apart`], a set waiting itself not counted as waited for.
+fn set_apart_but(ix: &Index, l: &Link, id: &str, now: &Value) -> bool {
+    if ix.sets.contains_key(id) {
+        return kept_apart(ix, l, id);
+    }
+    now["parent"].as_str().is_some_and(|p| {
+        l.left.contains_key(p)
+            || (p != id && l.parked.contains_key(p))
+            || (ix.sets.contains_key(p) && kept_apart(ix, l, p))
+    })
+}
+
+/// Takes again what this campus left (`ids`: items, sets under the top, entries), as the
+/// other campuses have it now. How many were.
+fn rejoin(ix: &mut Index, top: &str, me: &str, l: &mut Link, ids: &[String]) -> usize {
+    l.turn += 1;
+    let mut n = 0;
+    let mut todo: VecDeque<String> = ids.iter().cloned().collect();
+    while let Some(id) = todo.pop_front() {
+        let Some(kept) = l.left.remove(&id) else {
+            continue;
+        };
+        n += 1;
+        l.notes.push(json!({"k": "back", "id": id}));
+        match kept["what"].as_str().unwrap_or("") {
+            "item" => {
+                if !ix.items.contains_key(&id) && ix.trash.contains_key(&id) {
+                    let _ = ix.restore(&id);
+                }
+                if let Some(p) = l.parked.remove(&id) {
+                    let r = &p["r"];
+                    put_item(ix, l, &id, r);
+                    l.base.insert(id.clone(), hash(&r["now"]));
+                }
+            }
+            "folder" => {
+                let Some(s) = kept["set"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let (Some(set), Some(agreed)) = (ix.sets.get(&s), l.sets.get(&s)) else {
+                    continue;
+                };
+                // (As the others have it now, with what is still where the delete put
+                // it, and the media items that left the set with it.)
+                let mut v = set_json(set);
+                let at = where_now(&v);
+                let still = |m: &str| {
+                    let w = &kept["members"][m];
+                    !w.is_null() && at.get(m) == Some(w)
+                };
+                // (What the others put into it since is a level up here: in it again.)
+                let theirs = strs(&agreed["layout"][&id]);
+                let pull = |m: &str| {
+                    still(m) || (kept["members"][m].is_null() && theirs.iter().any(|x| x == m))
+                };
+                restore(&mut v, agreed, &id, &pull, &strs(&kept["out"]));
+                put_set(ix, &s, &v, top);
+            }
+            "entry" => {
+                let Some(s) = kept["set"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let (Some(set), Some(agreed)) = (ix.sets.get(&s), l.sets.get(&s)) else {
+                    continue;
+                };
+                let v = shared(
+                    set_json(set),
+                    Some(agreed),
+                    &|x| x == id,
+                    &|_| false,
+                    &|_| false,
+                    &Folders {
+                        still: &|_, _| true,
+                        back: &|_| Vec::new(),
+                    },
+                );
+                put_set(ix, &s, &v, top);
+            }
+            _ => {
+                // The set as it waits, then under its parent again; the sets deleted
+                // with it come too.
+                let Some(p) = l.parked.remove(&id) else {
+                    continue;
+                };
+                let from = p["from"].as_str().unwrap_or("").to_owned();
+                take_one(ix, top, me, l, &from, &p["r"], true);
+                if let Some(pid) = p["r"]["now"]["parent"].as_str()
+                    && let (Some(set), Some(agreed)) = (ix.sets.get(pid), l.sets.get(pid))
+                {
+                    let v = shared(
+                        set_json(set),
+                        Some(agreed),
+                        &|x| x == id,
+                        &|_| false,
+                        &|_| false,
+                        &Folders {
+                            still: &|_, _| true,
+                            back: &|_| Vec::new(),
+                        },
+                    );
+                    let v = held(v, None, l);
+                    put_set(ix, pid, &v, top);
+                }
+                todo.extend(
+                    l.left
+                        .iter()
+                        .filter(|(c, k)| {
+                            k["what"] == "set" && l.parked[*c]["r"]["now"]["parent"] == id.as_str()
+                        })
+                        .map(|(c, _)| c.clone()),
+                );
+            }
+        }
+    }
+    if n > 0 {
+        unpark(ix, top, me, l);
+    }
+    n
 }
 
 /// Item `id` as change `r` says (`now`, and its file's `name` and the set's `folder` for
@@ -2010,6 +3499,22 @@ fn place_file(
         );
     }
     let to = ix.full(&e.path).ok_or("its folder is no longer indexed")?;
+    if !e.away && to.is_file() {
+        // New bytes for a file that is here: the bytes it had kept as a version, as a
+        // replace made here keeps them. (Its SHA-256 is the new one's already: put by
+        // for the moment, so the bytes here aren't taken for those.)
+        let kind = e.kind.clone();
+        ix.items.get_mut(id).expect("there").sha256 = None;
+        if let Err(x) = ix.replace_file(id, part, sha, BY) {
+            ix.items.get_mut(id).expect("there").sha256 = Some(sha.to_owned());
+            return Err(x);
+        }
+        if kind == "font" && font.is_some() {
+            ix.items.get_mut(id).expect("there").font = font;
+        }
+        ix.note_with("changed", id, Some(json!({"state": "local"})));
+        return Ok(true);
+    }
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d).map_err(|x| x.to_string())?;
     }
@@ -2168,6 +3673,8 @@ fn put_set(ix: &mut Index, id: &str, v: &Value, top: &str) -> bool {
             // (A set of media items alone has no layout of its own to be newer.)
             layout_at: v["layout_at"].as_u64().unwrap_or(0),
             layout_by: old.as_ref().and_then(|o| o.layout_by.clone()),
+            placed: times(&v["placed"]),
+            ordered: times(&v["ordered"]),
         },
     );
     if let Some(s) = ix.sets.get_mut(id) {
@@ -2258,9 +3765,58 @@ fn remember(l: &mut Link, id: &str, v: &Value) {
     let h = l.hist.entry(id.to_owned()).or_default();
     if !h.contains(v) {
         h.push_back(v.clone());
-        while h.len() > 8 {
+        // (Of a large set fewer are kept: each is the whole set.)
+        let most = if encode(v).len() > HIST_LARGE { 2 } else { 8 };
+        while h.len() > most {
             h.pop_front();
         }
+    }
+}
+
+/// A set holding at least this many entries and items has its earlier states kept in
+/// the state file as what differs from the agreed one ([`hist_kept`]).
+const HIST_BY_CHANGE_FROM: usize = 200;
+
+/// The key of an earlier state kept as what differs from the agreed one (`true`: the
+/// agreed one itself). Never a field of a set's state.
+const HIST_AS_CHANGE: &str = "~from_agreed";
+
+/// A link's earlier set states as the state file keeps them: those of a large set not
+/// whole, each as what differs from the set's agreed state, so the file holds the set
+/// once. [`hist_read`] makes each whole again.
+fn hist_kept(l: &Link) -> Value {
+    let kept: Map<String, Value> = l
+        .hist
+        .iter()
+        .map(|(id, h)| {
+            let agreed = l.sets.get(id);
+            let states: Vec<Value> = h
+                .iter()
+                .map(|v| {
+                    let n = v["entries"].as_object().map_or(0, Map::len)
+                        + v["items"].as_array().map_or(0, Vec::len);
+                    match agreed {
+                        Some(a) if a == v => json!({HIST_AS_CHANGE: true}),
+                        Some(a) if n >= HIST_BY_CHANGE_FROM => {
+                            json!({HIST_AS_CHANGE: changes(a, v)})
+                        }
+                        _ => v.clone(),
+                    }
+                })
+                .collect();
+            (id.clone(), Value::Array(states))
+        })
+        .collect();
+    Value::Object(kept)
+}
+
+/// An earlier set state read from the state file, `agreed` being the set's agreed state
+/// there ([`hist_kept`]).
+fn hist_read(agreed: &Value, v: Value) -> Value {
+    match v.get(HIST_AS_CHANGE) {
+        Some(Value::Bool(true)) => agreed.clone(),
+        Some(d) => changed(agreed, d),
+        None => v,
     }
 }
 
@@ -2308,8 +3864,20 @@ fn common(a: &Value, b: &Value) -> Value {
         }
         out["layout"] = json!(layout);
         out["layout_at"] = json!(0);
+        out["placed"] = json!({});
+        out["ordered"] = json!({});
     }
     out
+}
+
+/// Times by id, as a set's state carries them (`placed`, `ordered`).
+fn times(v: &Value) -> BTreeMap<String, u64> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.is_empty() || index::is_id(k))
+        .filter_map(|(k, t)| Some((k.clone(), t.as_u64()?)))
+        .collect()
 }
 
 /// A set's layout as sync carries it: its lists by folder (`""`: its top). One without
@@ -2363,10 +3931,17 @@ fn merge_entries(
     for id in ids {
         let of = |v: &Value| v["entries"].get(id.as_str()).cloned();
         let (b, m, t) = (of(base), of(mine), of(theirs));
+        let chosen = |e: &Option<Value>| {
+            e.as_ref()
+                .map_or(0, |e| e["chosen_at"].as_u64().unwrap_or(0))
+        };
         let one = if m == b || m == t {
             t
         } else if t == b {
             m
+        } else if chosen(&m) != chosen(&t) && m.is_some() && t.is_some() {
+            // (A choice between two made at one campus, or at both: the newer holds.)
+            if chosen(&m) > chosen(&t) { m } else { t }
         } else {
             match (m, t) {
                 (Some(m), Some(t)) => {
@@ -2390,77 +3965,186 @@ fn merge_entries(
     (out, seconds)
 }
 
-/// The layout and folders of `mine` and `theirs` as one: the newest whole (`layout_at`;
-/// `theirs` when they are as new), and what the older side made since `base` that the
-/// newest doesn't place put at the end of the folder it was made in, or of the top when
-/// the newest has no such folder; a folder only the older side has is kept, at the end
-/// of its parent, when it holds any of those. Into `out` (`folders`, `layout`,
-/// `layout_at`).
+/// The folders and layout of `mine` and `theirs` as one, thing by thing, for the entries
+/// and items `out` holds: a folder both have is as the side that changed it last has it;
+/// one a side took away since `base` stays away unless the other changed it or put
+/// something in it since. Each thing is in the list the side that put it last has it in
+/// (the top when that folder is gone); two moves that would put a folder under itself:
+/// the older undone. Each list's order is the one given last, what it doesn't name
+/// following in the other side's order. `theirs` holds where both are as new. Into `out`
+/// (`folders`, `layout`, `placed`, `ordered`, `layout_at`).
 fn merge_layout(out: &mut Value, base: &Value, mine: &Value, theirs: &Value) {
     let at = |v: &Value| v["layout_at"].as_u64().unwrap_or(0);
-    let (new, old) = if at(mine) > at(theirs) {
-        (mine, theirs)
-    } else {
-        (theirs, mine)
+    let time = |v: &Value, k: &str, id: &str| v[k][id].as_u64().unwrap_or_else(|| at(v));
+    let changed = |v: &Value, id: &str| {
+        v["folders"][id]["changed"]
+            .as_u64()
+            .unwrap_or_else(|| at(v))
     };
-    let mut layout = lists(new);
-    let mut folders: Map<String, Value> = new["folders"].as_object().cloned().unwrap_or_default();
-    let was = placed(base);
-    let now: BTreeSet<String> = layout.values().flatten().cloned().collect();
-    let old_lists = lists(old);
-    let old_folder = |id: &str| old["folders"].get(id).filter(|f| f.is_object());
-    // What the older side placed since, and the newest places nowhere.
-    let made: Vec<(&String, &String)> = old_lists
+    let folder = |v: &Value, id: &str| v["folders"].get(id).filter(|f| f.is_object()).cloned();
+    let (lm, lt, lb) = (lists(mine), lists(theirs), lists(base));
+
+    // The folders.
+    let ids: BTreeSet<String> = [mine, theirs]
         .iter()
-        .flat_map(|(f, l)| l.iter().map(move |x| (f, x)))
-        .filter(|(_, x)| !was.contains(*x) && !now.contains(*x))
+        .filter_map(|v| v["folders"].as_object())
+        .flat_map(|m| m.keys().cloned())
         .collect();
-    // The older side's own folders that hold any of it (and those they are in).
-    let mut kept: Vec<String> = Vec::new();
-    for (f, x) in &made {
-        if old_folder(x).is_some() {
-            continue;
-        }
-        let mut at = f.as_str();
-        while !at.is_empty() && !folders.contains_key(at) && !kept.iter().any(|k| k == at) {
-            // (One both had, that the newest took away, stays away.)
-            if old_folder(at).is_none() || was.contains(at) || kept.len() > index::MAX_SET_FOLDERS {
-                break;
+    let mut folders: Map<String, Value> = Map::new();
+    for id in &ids {
+        let one = match (folder(mine, id), folder(theirs, id)) {
+            (Some(m), Some(t)) => Some(if changed(mine, id) > changed(theirs, id) {
+                m
+            } else {
+                t
+            }),
+            (m, t) => {
+                let (has, v, l) = if m.is_some() {
+                    (m, mine, &lm)
+                } else {
+                    (t, theirs, &lt)
+                };
+                // (One the other side took away: kept only when changed, or given
+                // something, since both agreed.)
+                let was = folder(base, id);
+                let same = |a: &Option<Value>, b: &Option<Value>| {
+                    let f = |x: &Option<Value>| {
+                        x.as_ref().map(|x| (x["name"].clone(), x["data"].clone()))
+                    };
+                    f(a) == f(b)
+                };
+                let given = l.get(id).is_some_and(|now| {
+                    now.iter()
+                        .any(|x| !lb.get(id).is_some_and(|b| b.contains(x)))
+                });
+                (was.is_none()
+                    || !same(&has, &was)
+                    || given
+                    || time(v, "placed", id) > time(base, "placed", id))
+                .then_some(has)
+                .flatten()
             }
-            kept.push(at.to_owned());
-            at = list_of(&old_lists, at).unwrap_or("");
+        };
+        if let Some(f) = one {
+            folders.insert(id.clone(), f);
         }
     }
-    for f in kept.iter().rev() {
-        let parent = list_of(&old_lists, f)
-            .filter(|p| p.is_empty() || folders.contains_key(*p))
+
+    // Where each thing is: the entries and items of the merged set, and its folders.
+    let things: Vec<String> = out["entries"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.keys().cloned())
+        .chain(strs(&out["items"]))
+        .chain(folders.keys().cloned())
+        .collect();
+    let mut place: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    for id in &things {
+        let (m, t) = (list_of(&lm, id), list_of(&lt, id));
+        let (to, when) = match (m, t) {
+            (Some(m), Some(t)) if m == t => {
+                (t, time(mine, "placed", id).max(time(theirs, "placed", id)))
+            }
+            (Some(m), Some(t)) => {
+                if time(mine, "placed", id) > time(theirs, "placed", id) {
+                    (m, time(mine, "placed", id))
+                } else {
+                    (t, time(theirs, "placed", id))
+                }
+            }
+            (Some(m), None) => (m, time(mine, "placed", id)),
+            (None, Some(t)) => (t, time(theirs, "placed", id)),
+            (None, None) => ("", at(mine).max(at(theirs))),
+        };
+        let to = if to.is_empty() || (folders.contains_key(to) && to != id) {
+            to
+        } else {
+            ""
+        };
+        place.insert(id.clone(), (to.to_owned(), when));
+    }
+    // A folder under itself: of the moves that make the ring, the oldest undone (back
+    // where it was, or to the top).
+    for _ in 0..=index::MAX_SET_FOLDERS {
+        let ring = folders.keys().find_map(|f| {
+            let mut seen = vec![f.clone()];
+            let mut cur = place.get(f)?.0.clone();
+            while !cur.is_empty() {
+                if cur == *f {
+                    return Some(seen);
+                }
+                if seen.contains(&cur) || seen.len() > index::MAX_SET_FOLDERS {
+                    return None;
+                }
+                seen.push(cur.clone());
+                cur = place.get(&cur)?.0.clone();
+            }
+            None
+        });
+        let Some(ring) = ring else { break };
+        let oldest = ring
+            .iter()
+            .min_by_key(|f| (place[*f].1, (*f).clone()))
+            .expect("not empty")
+            .clone();
+        let back = list_of(&lb, &oldest)
+            .filter(|b| folders.contains_key(*b) && !ring.iter().any(|r| r == b))
             .unwrap_or("")
             .to_owned();
-        let mut folder = old_folder(f).cloned().unwrap_or_default();
-        folder["parent"] = if parent.is_empty() {
+        place.get_mut(&oldest).expect("placed").0 = back;
+    }
+
+    // Each list's order.
+    let mut layout: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ordered: BTreeMap<String, u64> = BTreeMap::new();
+    let empty: Vec<String> = Vec::new();
+    for list in std::iter::once(String::new()).chain(folders.keys().cloned()) {
+        let mut members: BTreeSet<&String> = place
+            .iter()
+            .filter(|(_, (to, _))| *to == list)
+            .map(|(id, _)| id)
+            .collect();
+        let (m, t) = (lm.get(&list), lt.get(&list));
+        let (tm, tt) = (time(mine, "ordered", &list), time(theirs, "ordered", &list));
+        let (first, then, when) = match (m, t) {
+            (Some(m), Some(t)) if tm > tt => (m, t, tm),
+            (Some(m), Some(t)) => (t, m, tt.max(if m == t { tm } else { 0 })),
+            (Some(m), None) => (m, &empty, tm),
+            (None, Some(t)) => (t, &empty, tt),
+            (None, None) => (&empty, &empty, at(mine).max(at(theirs))),
+        };
+        let mut l: Vec<String> = Vec::with_capacity(members.len());
+        for id in first.iter().chain(then) {
+            if members.remove(id) {
+                l.push(id.clone());
+            }
+        }
+        l.extend(members.into_iter().cloned());
+        layout.insert(list.clone(), l);
+        ordered.insert(list, when);
+    }
+    for (id, f) in &mut folders {
+        let to = &place[id].0;
+        f["parent"] = if to.is_empty() {
             Value::Null
         } else {
-            json!(parent)
+            json!(to)
         };
-        folders.insert(f.clone(), folder);
-        layout.entry(parent).or_default().push(f.clone());
-        layout.entry(f.clone()).or_default();
     }
-    for (f, x) in made {
-        if old_folder(x).is_some() {
-            // (A folder of the older side's with nothing new in it goes with its layout.)
-            continue;
-        }
-        let to = if f.is_empty() || folders.contains_key(f.as_str()) {
-            f.clone()
-        } else {
-            String::new()
-        };
-        layout.entry(to).or_default().push(x.clone());
-    }
+    let placed: BTreeMap<&String, u64> = place.iter().map(|(id, (_, t))| (id, *t)).collect();
+    let newest = placed
+        .values()
+        .chain(ordered.values())
+        .copied()
+        .chain(folders.values().filter_map(|f| f["changed"].as_u64()))
+        .chain([at(mine), at(theirs)])
+        .max()
+        .unwrap_or(0);
     out["folders"] = Value::Object(folders);
     out["layout"] = json!(layout);
-    out["layout_at"] = json!(at(new));
+    out["placed"] = json!(placed);
+    out["ordered"] = json!(ordered);
+    out["layout_at"] = json!(newest);
 }
 
 /// Set `theirs` with what this campus changed since `base` (`mine`): its name and place
@@ -2529,6 +4213,18 @@ fn merge_sets(base: &Value, mine: &Value, theirs: &Value) -> Value {
     out
 }
 
+/// What stays here that other campuses no longer have, with those campuses.
+fn far_gone(st: &State) -> BTreeMap<String, Value> {
+    st.links
+        .values()
+        .flat_map(|l| {
+            l.gone
+                .keys()
+                .filter_map(|id| Some((id.clone(), l.gone_at(id)?)))
+        })
+        .collect()
+}
+
 /// Holders' marks at the other campuses, as `HOLDER@CAMPUS` → ids.
 fn far_marks(st: &State) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2562,9 +4258,12 @@ impl State {
                 (
                     t.clone(),
                     json!({"mode": l.mode.name(), "next": l.next, "read": l.read,
-                        "base": l.base, "sets": l.sets, "hist": l.hist, "choices": l.choices,
+                        "base": l.base, "sets": l.sets, "hist": hist_kept(l), "choices": l.choices,
                         "far": l.far,
-                        "told": l.told, "files": l.files, "fetch": fetch, "missing": l.missing}),
+                        "told": l.told, "files": l.files, "fetch": fetch, "missing": l.missing,
+                        "local": l.local, "left": l.left, "own": l.own, "gone": l.gone,
+                        "parked": l.parked, "out": l.out, "notes": l.notes, "ev": l.ev,
+                        "refuse": l.refuse, "need": l.need}),
                 )
             })
             .collect();
@@ -2594,7 +4293,11 @@ impl State {
                     sets: map(&l["sets"]).into_iter().collect(),
                     hist: map(&l["hist"])
                         .into_iter()
-                        .map(|(i, h)| (i, h.as_array().cloned().unwrap_or_default().into()))
+                        .map(|(i, h)| {
+                            let agreed = &l["sets"][&i];
+                            let h = h.as_array().cloned().unwrap_or_default();
+                            (i, h.into_iter().map(|v| hist_read(agreed, v)).collect())
+                        })
                         .collect(),
                     choices: map(&l["choices"]).into_iter().collect(),
                     far: map(&l["far"]).into_iter().collect(),
@@ -2623,6 +4326,37 @@ impl State {
                         .flatten()
                         .filter_map(|s| s.as_str().map(str::to_owned))
                         .collect(),
+                    // (A set synced before deletes could stay local: they travel.)
+                    local: l["local"] == true,
+                    left: map(&l["left"]).into_iter().collect(),
+                    own: map(&l["own"]).into_iter().collect(),
+                    gone: map(&l["gone"])
+                        .into_iter()
+                        .map(|(i, g)| {
+                            let g = map(&g)
+                                .into_iter()
+                                .filter_map(|(c, at)| Some((c, at.as_u64()?)))
+                                .collect();
+                            (i, g)
+                        })
+                        .collect(),
+                    parked: map(&l["parked"]).into_iter().collect(),
+                    out: l["out"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect(),
+                    notes: l["notes"].as_array().cloned().unwrap_or_default(),
+                    ev: strs(&l["ev"]).into_iter().collect(),
+                    refuse: l["refuse"] == true,
+                    need: map(&l["need"])
+                        .into_iter()
+                        .filter_map(|(i, h)| Some((i, h.as_str()?.to_owned())))
+                        .collect(),
+                    answered: BTreeSet::new(),
+                    turn: 0,
+                    same: Default::default(),
                 };
                 (t, link)
             })
@@ -2762,7 +4496,7 @@ mod tests {
             (w, o, top)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         a.round();
         a.ix.lock_ok().save().unwrap();
@@ -2820,7 +4554,7 @@ mod tests {
             (w, other, top, private)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         a.round();
         let forged = json!([
@@ -2867,7 +4601,7 @@ mod tests {
         b.ix.lock_ok().set_sync_max_mb(0).unwrap();
         for c in [&a, &b] {
             c.sync
-                .link(&c.ix.lock_ok(), &top, Some(Mode::Both))
+                .link_with(&c.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
                 .unwrap();
         }
         for _ in 0..2 {
@@ -2957,7 +4691,9 @@ mod tests {
         };
         for c in [&a, &b] {
             for s in [&top, &named] {
-                c.sync.link(&c.ix.lock_ok(), s, Some(Mode::Both)).unwrap();
+                c.sync
+                    .link_with(&c.ix.lock_ok(), s, Some(Mode::Both), Some(false))
+                    .unwrap();
             }
         }
         for _ in 0..2 {
@@ -3028,10 +4764,10 @@ mod tests {
             (w, o, top)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         a.round();
         // The entries first: here, not yet with their files.
@@ -3105,10 +4841,10 @@ mod tests {
             (w, o, top)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Publish), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Take), Some(false))
             .unwrap();
         a.round();
         b.round();
@@ -3185,10 +4921,10 @@ mod tests {
             (s.clone(), make_set(&mut ix, "Songs", &[&s]))
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         a.round();
         b.round();
@@ -3229,10 +4965,10 @@ mod tests {
             (l.clone(), x, make_set(&mut ix, "Loops", &[&l]))
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Both))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
             .unwrap();
         a.round();
         b.round();
@@ -3305,11 +5041,11 @@ mod tests {
             (one, two, three, top, sub)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Publish), Some(false))
             .unwrap();
         b.sync.set_options(None, None, None, Some(true)).unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Take), Some(false))
             .unwrap();
         a.round();
         b.round();
@@ -3356,10 +5092,10 @@ mod tests {
             make_set(&mut ix, "All", &refs)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Publish), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Take), Some(false))
             .unwrap();
         a.round();
         b.round();
@@ -3422,10 +5158,10 @@ mod tests {
         let sha = a.ix.lock_ok().get(&big).unwrap().sha256.clone().unwrap();
         let in_place = |sha: &str| place.join(&top).join("f").join(sha).is_file();
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Publish), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Take), Some(false))
             .unwrap();
         for _ in 0..2 {
             a.round();
@@ -3492,10 +5228,10 @@ mod tests {
             (mid, large, top)
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Publish), Some(false))
             .unwrap();
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Take), Some(false))
             .unwrap();
         a.round();
         b.round();
@@ -3528,7 +5264,7 @@ mod tests {
             make_set(&mut ix, "Shared", &[&i])
         };
         a.sync
-            .link(&a.ix.lock_ok(), &top, Some(Mode::Publish))
+            .link_with(&a.ix.lock_ok(), &top, Some(Mode::Publish), Some(false))
             .unwrap();
         a.round();
         let b = Campus::new(&lb, "South", &place);
@@ -3539,7 +5275,7 @@ mod tests {
                 .is_err()
         );
         b.sync
-            .link(&b.ix.lock_ok(), &top, Some(Mode::Take))
+            .link_with(&b.ix.lock_ok(), &top, Some(Mode::Take), Some(false))
             .unwrap();
         b.round();
         assert_eq!(b.ix.lock_ok().top_sets, vec![top.clone()]);
@@ -3646,58 +5382,191 @@ mod tests {
         );
     }
 
-    /// The newest layout holds whole; what the older side made since is put at the end
-    /// of its folder, or of the top when the newest has no such folder, and a folder
-    /// only the older side has is kept when it holds any of it.
+    /// [`rich`] with when each thing was put where it is and each list's order given:
+    /// `at` for all but those in `placed` and `ordered`.
+    fn timed(
+        entries: &[Value],
+        folders: &[(&str, &str)],
+        layout: Value,
+        at: u64,
+        placed: Value,
+        ordered: Value,
+    ) -> Value {
+        let mut v = rich(entries, folders, layout, at);
+        let lists = lists(&v);
+        let mut p: Map<String, Value> = lists
+            .values()
+            .flatten()
+            .map(|id| (id.clone(), json!(at)))
+            .collect();
+        let mut o: Map<String, Value> = lists.keys().map(|l| (l.clone(), json!(at))).collect();
+        p.extend(placed.as_object().cloned().unwrap_or_default());
+        o.extend(ordered.as_object().cloned().unwrap_or_default());
+        let newest = p.values().chain(o.values()).filter_map(Value::as_u64).max();
+        v["layout_at"] = json!(newest.unwrap_or(at).max(at));
+        v["placed"] = Value::Object(p);
+        v["ordered"] = Value::Object(o);
+        v
+    }
+
+    /// Where a thing is merges by the thing: a move into a folder at one campus holds
+    /// through a newer order from the other; the same thing moved at both goes where it
+    /// was put last; each list's order is the one given last; a folder taken away stays
+    /// away unless the other side gave it something since; two moves that would put a
+    /// folder under itself: the older undone. The same whichever campus merges.
     #[test]
-    fn the_newest_layout_holds_and_nothing_made_is_lost() {
-        let base = rich(
-            &[entry(E1, "One"), entry(E2, "Two")],
-            &[(F1, "Songs")],
+    fn where_a_thing_is_merges_by_the_thing() {
+        let es = [entry(E1, "One"), entry(E2, "Two")];
+        let fs = [(F1, "Songs")];
+        let none = || json!({});
+        let base = timed(
+            &es,
+            &fs,
+            json!({"": [F1, M1, E1, E2], F1: []}),
+            10,
+            none(),
+            none(),
+        );
+        // Here: an entry moved into the folder. There, later: the top's order given.
+        let mine = timed(
+            &es,
+            &fs,
+            json!({"": [F1, M1, E2], F1: [E1]}),
+            10,
+            json!({E1: 20}),
+            none(),
+        );
+        let theirs = timed(
+            &es,
+            &fs,
+            json!({"": [E2, E1, M1, F1], F1: []}),
+            10,
+            none(),
+            json!({"": 30}),
+        );
+        for got in [
+            merge_sets(&base, &mine, &theirs),
+            merge_sets(&base, &theirs, &mine),
+        ] {
+            assert_eq!(got["layout"], json!({"": [E2, M1, F1], F1: [E1]}));
+            assert_eq!(got["placed"][E1], 20);
+            assert_eq!(got["ordered"][""], 30);
+            assert_eq!(got["layout_at"], 30);
+            assert_eq!(got["folders"][F1]["name"], "Songs");
+        }
+        // The same entry moved at both: where it was put last.
+        let fs2 = [(F1, "Songs"), (F2, "Readings")];
+        let base2 = timed(
+            &es,
+            &fs2,
+            json!({"": [F1, F2, M1, E1, E2], F1: [], F2: []}),
+            10,
+            none(),
+            none(),
+        );
+        let a = timed(
+            &es,
+            &fs2,
+            json!({"": [F1, F2, M1, E2], F1: [E1], F2: []}),
+            10,
+            json!({E1: 20}),
+            none(),
+        );
+        let b = timed(
+            &es,
+            &fs2,
+            json!({"": [F1, F2, M1, E2], F1: [], F2: [E1]}),
+            10,
+            json!({E1: 25}),
+            none(),
+        );
+        for got in [merge_sets(&base2, &a, &b), merge_sets(&base2, &b, &a)] {
+            assert_eq!(got["layout"][F2], json!([E1]));
+            assert_eq!(got["layout"][F1], json!([]));
+        }
+        // A folder taken away there (what it held moved up), while here it was given an
+        // entry: kept, with that entry; what the other side moved up stays up.
+        let held = timed(
+            &es,
+            &fs,
+            json!({"": [F1, M1, E2], F1: [E1]}),
+            10,
+            none(),
+            none(),
+        );
+        let given = timed(
+            &es,
+            &fs,
             json!({"": [F1, M1], F1: [E1, E2]}),
             10,
+            json!({E2: 20}),
+            none(),
         );
-        // Here, later: the folder's order turned round, the item moved into it.
-        let mine = rich(
-            &[entry(E1, "One"), entry(E2, "Two")],
-            &[(F1, "Songs")],
-            json!({"": [F1], F1: [E2, E1, M1]}),
-            30,
-        );
-        // There, earlier: a new entry in the folder, and a new folder with one in it.
-        let theirs = rich(
-            &[entry(E1, "One"), entry(E2, "Two"), entry(E3, "Three")],
-            &[(F1, "Songs"), (F2, "Readings")],
-            json!({"": [M1, F1, F2], F1: [E1, E2], F2: [E3]}),
-            20,
-        );
-        let got = merge_sets(&base, &mine, &theirs);
-        assert_eq!(got["layout_at"], 30);
-        assert_eq!(got["layout"][F1], json!([E2, E1, M1]));
-        assert_eq!(got["layout"][""], json!([F1, F2]));
-        assert_eq!(got["layout"][F2], json!([E3]));
-        assert_eq!(got["folders"][F2]["name"], "Readings");
-        assert!(got["entries"].get(E3).is_some());
-        // The other way round (theirs the newest): the same holds.
-        let got = merge_sets(&base, &theirs, &mine);
-        assert_eq!(got["layout"][F1], json!([E2, E1, M1]));
-        assert_eq!(got["layout"][F2], json!([E3]));
-        // Made in a folder the newest took away: at the end of the top.
-        let no_folder = rich(
-            &[entry(E1, "One"), entry(E2, "Two")],
+        let away = timed(
+            &es,
             &[],
-            json!({"": [M1, E1, E2]}),
-            40,
+            json!({"": [E1, M1, E2]}),
+            10,
+            json!({E1: 30}),
+            json!({"": 30}),
         );
-        let into_folder = rich(
-            &[entry(E1, "One"), entry(E2, "Two"), entry(E3, "Three")],
-            &[(F1, "Songs")],
-            json!({"": [F1, M1], F1: [E1, E2, E3]}),
-            20,
-        );
-        let got = merge_sets(&base, &no_folder, &into_folder);
-        assert_eq!(got["layout"], json!({"": [M1, E1, E2, E3]}));
+        for got in [
+            merge_sets(&held, &given, &away),
+            merge_sets(&held, &away, &given),
+        ] {
+            assert_eq!(got["layout"], json!({"": [E1, M1, F1], F1: [E2]}));
+        }
+        // Untouched here: it stays away, and what it held is where the other side put it.
+        let got = merge_sets(&held, &held, &away);
         assert_eq!(got["folders"], json!({}));
+        assert_eq!(got["layout"], json!({"": [E1, M1, E2]}));
+        // Each folder put under the other: the older move undone.
+        let under = |f: &str, into: &str, at: u64| {
+            let mut l = json!({"": [M1, E1, E2], F1: [], F2: []});
+            l[into] = json!([f]);
+            let top = if f == F1 { F2 } else { F1 };
+            l[""] = json!([top, M1, E1, E2]);
+            timed(&es, &fs2, l, 10, json!({f: at}), none())
+        };
+        let flat = timed(
+            &es,
+            &fs2,
+            json!({"": [F1, F2, M1, E1, E2], F1: [], F2: []}),
+            10,
+            none(),
+            none(),
+        );
+        let (a, b) = (under(F1, F2, 20), under(F2, F1, 30));
+        for got in [merge_sets(&flat, &a, &b), merge_sets(&flat, &b, &a)] {
+            assert_eq!(got["layout"][F1], json!([F2]));
+            assert_eq!(got["layout"][F2], json!([]));
+            assert!(strs(&got["layout"][""]).contains(&F1.to_owned()));
+            assert_eq!(got["folders"][F2]["parent"], F1);
+        }
+        // What one side made while the other gave an order: kept, after what was ordered.
+        let more = [entry(E1, "One"), entry(E2, "Two"), entry(E3, "Three")];
+        let made = timed(
+            &more,
+            &fs,
+            json!({"": [F1, M1, E1, E2, E3], F1: []}),
+            10,
+            json!({E3: 20}),
+            none(),
+        );
+        let turned = timed(
+            &es,
+            &fs,
+            json!({"": [E2, E1, M1, F1], F1: []}),
+            10,
+            none(),
+            json!({"": 30}),
+        );
+        for got in [
+            merge_sets(&base, &made, &turned),
+            merge_sets(&base, &turned, &made),
+        ] {
+            assert_eq!(got["layout"][""], json!([E2, E1, M1, F1, E3]));
+        }
         // A set of media items alone merges as it always did: no layout made for it.
         let plain = |items: Value| {
             json!({"name": "P", "parent": null, "holder": null,
@@ -3711,10 +5580,41 @@ mod tests {
         assert_eq!(got, plain(json!([M1, E1])));
     }
 
+    /// A choice between an entry kept twice travels: the entry as chosen, its second
+    /// gone; of two choices the newer holds.
+    #[test]
+    fn a_choice_for_an_entry_kept_twice_travels() {
+        let second = "00000000000000e9";
+        let mut s = entry(second, "Two here");
+        s["conflict_of"] = json!(E2);
+        let base = rich(
+            &[entry(E2, "Two there"), s],
+            &[],
+            json!({"": [E2, second, M1]}),
+            10,
+        );
+        let chose = |name: &str, at: u64| {
+            let mut e = entry(E2, name);
+            e["chosen_at"] = json!(at);
+            rich(&[e], &[], json!({"": [E2, M1]}), 10)
+        };
+        // Chosen at one campus only: as chosen, at both.
+        let got = merge_sets(&base, &chose("Two here", 20), &base);
+        assert_eq!(got["entries"][E2]["name"], "Two here");
+        assert!(got["entries"].get(second).is_none());
+        assert_eq!(got["layout"][""], json!([E2, M1]));
+        // Chosen at both, each its way: the newer choice, and no second again.
+        let (a, b) = (chose("Two here", 20), chose("Two there", 30));
+        for got in [merge_sets(&base, &a, &b), merge_sets(&base, &b, &a)] {
+            assert_eq!(got["entries"][E2]["name"], "Two there");
+            assert_eq!(got["entries"].as_object().unwrap().len(), 1);
+        }
+    }
+
     /// A set's entries, folders and layout travel with it, an entry's item as an item
     /// of the set does; an entry changed at both campuses is kept twice at both, the
-    /// same; the newest layout holds at both, what the other campus made put at its end,
-    /// and the campus whose layout was dropped is told.
+    /// same; a folder's newest order holds at both, what the other campus made put at
+    /// its end, and the campus whose order was dropped is told.
     #[test]
     fn entries_folders_and_layout_between_campuses() {
         let (la, lb, place) = (dir("rich-a"), dir("rich-b"), dir("rich-place"));
@@ -3745,6 +5645,7 @@ mod tests {
                     id: F1.into(),
                     name: "First half".into(),
                     parent: None,
+                    ..Default::default()
                 },
             );
             s.layout = [
@@ -3758,7 +5659,7 @@ mod tests {
         };
         for c in [&a, &b] {
             c.sync
-                .link(&c.ix.lock_ok(), &top, Some(Mode::Both))
+                .link_with(&c.ix.lock_ok(), &top, Some(Mode::Both), Some(false))
                 .unwrap();
         }
         let rounds = || {
@@ -3834,31 +5735,33 @@ mod tests {
             );
         }
 
-        // South turns the folder's order round; North, earlier, adds an entry to it.
+        // South turns the folder's order round; North, earlier, adds an entry to it
+        // and gives its order too.
         {
             let mut ix = a.ix.lock_ok();
             let s = ix.sets.get_mut(&top).unwrap();
             s.entries.insert(E3.into(), entry(E3, "Reading", None));
             s.layout.get_mut(F1).unwrap().insert(0, E3.to_owned());
-            s.layout_at = 200;
             s.settle();
+            s.set_placed(E3, 200);
+            s.set_ordered(F1, 200);
         }
         {
             let mut ix = b.ix.lock_ok();
             let s = ix.sets.get_mut(&top).unwrap();
             s.layout.get_mut(F1).unwrap().reverse();
-            s.layout_at = 300;
             s.settle();
+            s.set_ordered(F1, 300);
         }
         rounds();
         assert_eq!(agreed(&a), agreed(&b));
         {
             let ix = a.ix.lock_ok();
             let s = &ix.sets[&top];
-            // South's order whole, North's new entry at the folder's end.
+            // South's order of the folder, North's new entry at its end.
             assert_eq!(s.layout[F1], [E2, second.as_str(), E1, E3]);
             assert_eq!(s.layout_at, 300);
-            // North, whose order was dropped, is told whose holds.
+            // North, whose order of that folder was dropped, is told whose holds.
             let (changes, _, _) = ix.changes(0);
             let told = changes
                 .iter()
@@ -3867,7 +5770,7 @@ mod tests {
                 .expect("the dropped layout said");
             assert_eq!(
                 told["replaced"],
-                json!({"at": 200, "by": {"campus": "South"}})
+                json!({"at": 200, "by": {"campus": "South"}, "folder": F1})
             );
         }
         // South's own layout held: nothing dropped there.
@@ -3878,5 +5781,1296 @@ mod tests {
                 .filter_map(|x| x.detail.as_ref())
                 .any(|d| !d["replaced"].is_null())
         );
+    }
+    /// Two campuses syncing `Easter` with `Welcome.mp4` and `Outro.mp4`, deletes as
+    /// `local` says at each: the campuses, the items' ids, the set's.
+    fn pair(t: &str, local: [bool; 2]) -> (TempDir, TempDir, TempDir, Campus, Campus, [String; 3]) {
+        let (la, lb, place) = (
+            dir(&format!("{t}-a")),
+            dir(&format!("{t}-b")),
+            dir(&format!("{t}-place")),
+        );
+        std::fs::write(la.join("Welcome.mp4"), b"welcome").unwrap();
+        std::fs::write(la.join("Outro.mp4"), b"outro").unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        let (w, o, top) = {
+            let mut ix = a.ix.lock_ok();
+            let (w, o) = (id_of(&ix, "Welcome.mp4"), id_of(&ix, "Outro.mp4"));
+            let top = make_set(&mut ix, "Easter", &[&w, &o]);
+            (w, o, top)
+        };
+        for (c, local) in [(&a, local[0]), (&b, local[1])] {
+            c.sync
+                .link_with(&c.ix.lock_ok(), &top, Some(Mode::Both), Some(local))
+                .unwrap();
+        }
+        both(&a, &b);
+        (la, lb, place, a, b, [w, o, top])
+    }
+
+    fn both(a: &Campus, b: &Campus) {
+        for _ in 0..3 {
+            a.round();
+            b.round();
+        }
+    }
+
+    /// Deletes staying local at both campuses: an item deleted at one stays at the
+    /// other, which is told; the other's later change does not bring it back; put back
+    /// from the trash, it comes as the other has it now.
+    #[test]
+    fn a_delete_stays_at_its_campus() {
+        let (_la, lb, _p, a, b, [w, o, top]) = pair("local", [true, true]);
+        assert_eq!(a.sync.status()["sets"][0]["deletes"], "local");
+        a.ix.lock_ok().delete(&o, "x").unwrap();
+        both(&a, &b);
+        {
+            let ix = b.ix.lock_ok();
+            assert!(ix.get(&o).is_some() && ix.trash().is_empty());
+            assert_eq!(ix.sets[&top].items, vec![w.clone(), o.clone()]);
+            assert!(lb.join("Easter/Outro.mp4").exists());
+        }
+        let g = b.sync.gone_at(&o).expect("told");
+        assert_eq!(g[0]["name"], "North");
+        assert!(
+            b.sync.item_state(&o).is_none(),
+            "neither failed nor a choice"
+        );
+        assert_eq!(b.sync.status()["sets"][0]["gone_elsewhere"], 1);
+        let left = a.sync.left(&top).unwrap();
+        assert_eq!(
+            (left.len(), &left[0]["id"], &left[0]["what"]),
+            (1, &json!(o), &json!("item"))
+        );
+        assert_eq!(left[0]["name"], "Outro.mp4");
+
+        // Changed where it stayed: not back where it was deleted.
+        b.ix.lock_ok().items.get_mut(&o).unwrap().title = "The end".into();
+        both(&a, &b);
+        assert!(a.ix.lock_ok().get(&o).is_none());
+        assert!(b.sync.item_state(&o).is_none());
+
+        // Put back from the trash: as the other campus has it now, and said there.
+        a.ix.lock_ok().restore(&o).unwrap();
+        both(&a, &b);
+        assert_eq!(a.ix.lock_ok().get(&o).unwrap().title, "The end");
+        assert!(a.sync.left(&top).unwrap().is_empty());
+        assert!(b.sync.gone_at(&o).is_none());
+        // And synced again from then on.
+        a.ix.lock_ok().items.get_mut(&o).unwrap().title = "Goodbye".into();
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().get(&o).unwrap().title, "Goodbye");
+        assert!(b.sync.item_state(&o).is_none());
+    }
+
+    /// Two campuses with a set of two entries in a folder and one media item beside
+    /// it, synced with deletes as `local` says at each.
+    fn folder_pair(
+        t: &str,
+        local: [bool; 2],
+    ) -> (TempDir, TempDir, TempDir, Campus, Campus, String) {
+        let (la, lb, place) = (
+            dir(&format!("{t}-a")),
+            dir(&format!("{t}-b")),
+            dir(&format!("{t}-place")),
+        );
+        std::fs::write(la.join("Loop.mp4"), b"loop").unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        let entry = |id: &str, name: &str| index::SetEntry {
+            id: id.to_owned(),
+            kind: "song".to_owned(),
+            name: name.to_owned(),
+            rev: 1,
+            ..Default::default()
+        };
+        let top = {
+            let mut ix = a.ix.lock_ok();
+            let l = id_of(&ix, "Loop.mp4");
+            let top = make_set(&mut ix, "Sunday", &[&l]);
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.entries.insert(E1.into(), entry(E1, "Welcome"));
+            s.entries.insert(E2.into(), entry(E2, "Songs"));
+            s.folders.insert(
+                F1.into(),
+                index::SetFolder {
+                    id: F1.into(),
+                    name: "First half".into(),
+                    ..Default::default()
+                },
+            );
+            s.layout = [
+                (String::new(), vec![F1.to_owned(), l]),
+                (F1.to_owned(), vec![E1.to_owned(), E2.to_owned()]),
+            ]
+            .into();
+            s.layout_at = 100;
+            s.settle();
+            top
+        };
+        for (c, local) in [(&a, local[0]), (&b, local[1])] {
+            c.sync
+                .link_with(&c.ix.lock_ok(), &top, Some(Mode::Both), Some(local))
+                .unwrap();
+        }
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().sets[&top].layout[F1], [E1, E2]);
+        (la, lb, place, a, b, top)
+    }
+
+    /// Folder `f` of set `top` deleted as the library deletes one: what it holds a level
+    /// up, in its place.
+    fn delete_folder(c: &Campus, top: &str, f: &str) {
+        let mut ix = c.ix.lock_ok();
+        let s = ix.sets.get_mut(top).unwrap();
+        let was = s.layout.clone();
+        let held = s.layout.remove(f).unwrap_or_default();
+        s.folders.remove(f);
+        let root = s.layout.entry(String::new()).or_default();
+        let at = root.iter().position(|x| x == f).unwrap();
+        root.splice(at..=at, held);
+        let t = s.time_now();
+        s.stamp_since(&was, t);
+        s.settle();
+    }
+
+    /// Deletes staying local: a folder deleted at one campus stays at the other with
+    /// what it holds; what it held is a level up where it was deleted, also what the
+    /// other campus puts into it later; the folder is not seen there again until it is
+    /// taken again. A thing put elsewhere by hand after the delete travels.
+    #[test]
+    fn a_folder_deleted_stays_at_the_other_campus() {
+        let (_la, _lb, _p, a, b, top) = folder_pair("folder-local", [true, true]);
+        delete_folder(&a, &top, F1);
+        both(&a, &b);
+        {
+            let ix = b.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert_eq!(s.folders[F1].name, "First half");
+            assert_eq!(s.layout[F1], [E1, E2]);
+            assert_eq!(s.layout[""].len(), 2);
+            // (Said of it there: deleted at the other campus.)
+            let said = ix.folder_json(&s.folders[F1]);
+            assert!(said["gone_at"].is_array(), "{said}");
+        }
+        {
+            let ix = a.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert!(s.folders.is_empty());
+            assert_eq!(s.layout[""][..2], [E1.to_owned(), E2.to_owned()]);
+        }
+        let left = a.sync.left(&top).unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(
+            (&left[0]["id"], &left[0]["what"]),
+            (&json!(F1), &json!("folder"))
+        );
+        assert_eq!(left[0]["name"], "First half");
+        // Renamed there, an entry made in it there, an entry changed here: the folder
+        // is not seen here, the new entry is a level up here, the change arrives there
+        // in the folder.
+        {
+            let mut ix = b.ix.lock_ok();
+            let s = ix.sets.get_mut(&top).unwrap();
+            let was = s.layout.clone();
+            s.folders.get_mut(F1).unwrap().name = "Opening".into();
+            let t = s.time_now();
+            s.set_folder_changed(F1, t);
+            s.entries.insert(
+                E3.into(),
+                index::SetEntry {
+                    id: E3.into(),
+                    kind: "song".into(),
+                    name: "Sermon".into(),
+                    rev: 1,
+                    ..Default::default()
+                },
+            );
+            s.layout.get_mut(F1).unwrap().push(E3.into());
+            s.stamp_since(&was, t);
+            s.settle();
+        }
+        a.ix.lock_ok()
+            .sets
+            .get_mut(&top)
+            .unwrap()
+            .entries
+            .get_mut(E1)
+            .unwrap()
+            .name = "Hello".into();
+        both(&a, &b);
+        {
+            let ix = a.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert!(s.folders.is_empty(), "{:?}", s.folders);
+            assert!(s.layout[""].contains(&E3.to_owned()), "{:?}", s.layout);
+            assert_eq!(s.entries[E3].name, "Sermon");
+        }
+        {
+            let ix = b.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert_eq!(s.layout[F1], [E1, E2, E3]);
+            assert_eq!(s.entries[E1].name, "Hello");
+            assert_eq!(s.folders[F1].name, "Opening");
+        }
+        // Nothing goes back and forth once both have what the other said.
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().sets[&top].layout[F1], [E1, E2, E3]);
+        // Taken again: as the other campus has it now, with what it holds.
+        assert_eq!(
+            a.sync
+                .rejoin(&mut a.ix.lock_ok(), &top, &[F1.to_owned()])
+                .unwrap(),
+            1
+        );
+        {
+            let ix = a.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert_eq!(s.folders[F1].name, "Opening");
+            assert_eq!(s.layout[F1], [E1, E2, E3]);
+        }
+        both(&a, &b);
+        assert!(a.sync.left(&top).unwrap().is_empty());
+        assert_eq!(b.ix.lock_ok().sets[&top].layout[F1], [E1, E2, E3]);
+        assert_eq!(a.ix.lock_ok().sets[&top].layout[F1], [E1, E2, E3]);
+    }
+
+    /// A folder deleted where deletes travel stays where they stay local, as that
+    /// campus's own; a delete made for every campus crosses whatever the campuses' own
+    /// deletes do, unless the campus it arrives at refuses those.
+    #[test]
+    fn a_delete_for_every_campus_crosses_unless_refused() {
+        // Travelling there, local here: kept here.
+        let (_la, _lb, _p, a, b, top) = folder_pair("folder-far", [false, true]);
+        delete_folder(&a, &top, F1);
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().sets[&top].layout[F1], [E1, E2]);
+        both(&a, &b);
+        assert!(a.ix.lock_ok().sets[&top].folders.is_empty(), "not back");
+        assert_eq!(b.ix.lock_ok().sets[&top].layout[F1], [E1, E2]);
+
+        // Local at both, the delete made for every campus: gone at both, and said.
+        let (_la, _lb, _p, a, b, top) = folder_pair("everywhere", [true, true]);
+        assert_eq!(b.sync.status()["sets"][0]["everywhere"], "accept");
+        delete_folder(&a, &top, F1);
+        a.ix.lock_ok()
+            .sets
+            .get_mut(&top)
+            .unwrap()
+            .entries
+            .remove(E2);
+        a.ix.lock_ok().sets.get_mut(&top).unwrap().settle();
+        a.sync.everywhere(&[F1.to_owned(), E2.to_owned()]);
+        both(&a, &b);
+        {
+            let ix = b.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert!(s.folders.is_empty(), "{:?}", s.folders);
+            assert!(!s.entries.contains_key(E2));
+            assert!(s.entries.contains_key(E1));
+        }
+        assert!(a.sync.left(&top).unwrap().is_empty());
+        // The item too: into the trash there; put back, it is back there only.
+        let l = id_of(&a.ix.lock_ok(), "Loop.mp4");
+        a.ix.lock_ok().delete(&l, "x").unwrap();
+        a.sync.everywhere(std::slice::from_ref(&l));
+        both(&a, &b);
+        assert!(b.ix.lock_ok().get(&l).is_none());
+        assert!(b.ix.lock_ok().trash().iter().any(|t| t.entry.id == l));
+        b.ix.lock_ok().restore(&l).unwrap();
+        both(&a, &b);
+        assert!(b.ix.lock_ok().get(&l).is_some());
+        assert!(a.ix.lock_ok().get(&l).is_none(), "back there only");
+        assert_eq!(b.sync.gone_at(&l).expect("told")[0]["name"], "North");
+
+        // Refused where it arrives: kept there as that campus's own.
+        let (_la, _lb, _p, a, b, top) = folder_pair("everywhere-no", [true, true]);
+        b.sync.take_everywhere(&top, false).unwrap();
+        assert_eq!(b.sync.status()["sets"][0]["everywhere"], "refuse");
+        delete_folder(&a, &top, F1);
+        let l = id_of(&a.ix.lock_ok(), "Loop.mp4");
+        a.ix.lock_ok().delete(&l, "x").unwrap();
+        a.sync.everywhere(&[F1.to_owned(), l.clone()]);
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().sets[&top].layout[F1], [E1, E2]);
+        assert!(b.ix.lock_ok().get(&l).is_some());
+        assert_eq!(b.sync.gone_at(&l).expect("told")[0]["name"], "North");
+        both(&a, &b);
+        assert!(a.ix.lock_ok().sets[&top].folders.is_empty());
+        assert!(a.ix.lock_ok().get(&l).is_none());
+    }
+
+    /// An entry whose item is held in use where a delete for every campus arrives
+    /// stays there, with the folder it is in; the rest of what was deleted goes.
+    #[test]
+    fn an_entry_in_use_stays_through_a_delete_for_every_campus() {
+        for local in [true, false] {
+            let (_la, _lb, _p, a, b, top) = folder_pair(
+                if local { "ev-used" } else { "ev-used-travel" },
+                [local, local],
+            );
+            let l = id_of(&a.ix.lock_ok(), "Loop.mp4");
+            {
+                let mut ix = a.ix.lock_ok();
+                let e = ix.sets.get_mut(&top).unwrap().entries.get_mut(E2).unwrap();
+                e.item = Some(l.clone());
+                e.rev += 1;
+            }
+            both(&a, &b);
+            assert_eq!(
+                b.ix.lock_ok().mark("show", "add", std::slice::from_ref(&l)),
+                Ok(1)
+            );
+            delete_folder(&a, &top, F1);
+            {
+                let mut ix = a.ix.lock_ok();
+                let s = ix.sets.get_mut(&top).unwrap();
+                s.entries.remove(E1);
+                s.entries.remove(E2);
+                s.settle();
+            }
+            a.sync
+                .everywhere(&[F1.to_owned(), E1.to_owned(), E2.to_owned()]);
+            both(&a, &b);
+            both(&a, &b);
+            {
+                let ix = b.ix.lock_ok();
+                let s = &ix.sets[&top];
+                assert!(!s.entries.contains_key(E1), "local {local}");
+                assert!(s.entries.contains_key(E2), "local {local}");
+                assert_eq!(s.layout[F1], [E2], "local {local}");
+                assert!(ix.far_gone.contains_key(E2));
+            }
+            let ix = a.ix.lock_ok();
+            let s = &ix.sets[&top];
+            assert!(
+                s.folders.is_empty() && s.entries.is_empty(),
+                "local {local}"
+            );
+        }
+    }
+
+    /// Either campus having deletes local is enough: the delete does not cross, either
+    /// way round, and what stayed is not brought back where it was deleted.
+    #[test]
+    fn one_campus_with_deletes_local_is_enough() {
+        // Deleted where they travel; kept where they stay local.
+        let (_la, _lb, _p, a, b, [_w, o, top]) = pair("local-far", [false, true]);
+        a.ix.lock_ok().delete(&o, "x").unwrap();
+        both(&a, &b);
+        assert!(b.ix.lock_ok().get(&o).is_some());
+        assert!(b.ix.lock_ok().sets[&top].items.contains(&o));
+        assert_eq!(b.sync.gone_at(&o).expect("told")[0]["name"], "North");
+        b.ix.lock_ok().items.get_mut(&o).unwrap().title = "Kept".into();
+        both(&a, &b);
+        assert!(a.ix.lock_ok().get(&o).is_none(), "not back");
+        assert!(b.sync.item_state(&o).is_none());
+
+        // Deleted where they stay local; kept where they travel.
+        let (_la, _lb, _p, a, b, [_w, o, _top]) = pair("local-near", [true, false]);
+        a.ix.lock_ok().delete(&o, "x").unwrap();
+        both(&a, &b);
+        assert!(b.ix.lock_ok().get(&o).is_some() && b.ix.lock_ok().trash().is_empty());
+        // A delete where they travel still reaches a campus that has the item.
+        let (_la, _lb, _p, a, b, [w, _o, _top]) = pair("travel", [false, false]);
+        a.ix.lock_ok().delete(&w, "x").unwrap();
+        both(&a, &b);
+        assert!(b.ix.lock_ok().get(&w).is_none());
+    }
+
+    /// A set under the synced one, and an entry, deleted at one campus stay at the
+    /// other; taken again, they are as the other has them now.
+    #[test]
+    fn a_deleted_set_and_entry_stay_elsewhere_and_can_be_taken_again() {
+        let (_la, _lb, _p, a, b, [w, o, top]) = pair("local-set", [true, true]);
+        let child = index::new_id();
+        {
+            let mut ix = a.ix.lock_ok();
+            ix.sets.insert(
+                child.clone(),
+                Set {
+                    id: child.clone(),
+                    name: "Songs".into(),
+                    parent: Some(top.clone()),
+                    items: vec![o.clone()],
+                    ..Default::default()
+                },
+            );
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.children.push(child.clone());
+            s.entries.insert(
+                E1.into(),
+                index::SetEntry {
+                    id: E1.into(),
+                    kind: "presentation".into(),
+                    name: "Welcome".into(),
+                    rev: 1,
+                    ..Default::default()
+                },
+            );
+            s.layout = [(String::new(), vec![w.clone(), E1.to_owned(), o.clone()])].into();
+            s.layout_at = 100;
+            s.settle();
+        }
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().sets[&child].name, "Songs");
+        assert!(b.ix.lock_ok().sets[&top].entries.contains_key(E1));
+
+        // Deleted at one campus: both stay at the other.
+        {
+            let mut ix = a.ix.lock_ok();
+            ix.sets.remove(&child);
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.children.clear();
+            s.entries.remove(E1);
+            for l in s.layout.values_mut() {
+                l.retain(|x| x != E1);
+            }
+            s.rev += 1;
+        }
+        both(&a, &b);
+        {
+            let ix = b.ix.lock_ok();
+            assert_eq!(ix.sets[&child].items, vec![o.clone()]);
+            assert_eq!(ix.sets[&top].children, vec![child.clone()]);
+            assert_eq!(
+                ix.sets[&top].layout[""],
+                [w.clone(), E1.to_owned(), o.clone()]
+            );
+        }
+        assert!(b.sync.gone_at(&child).is_some() && b.sync.gone_at(E1).is_some());
+        assert_eq!(a.sync.left(&top).unwrap().len(), 2);
+
+        // Changed where they stayed: nothing comes back where they were deleted.
+        {
+            let mut ix = b.ix.lock_ok();
+            ix.sets.get_mut(&child).unwrap().name = "Hymns".into();
+            let s = ix.sets.get_mut(&top).unwrap();
+            let e = s.entries.get_mut(E1).unwrap();
+            e.name = "Welcome all".into();
+            e.rev += 1;
+        }
+        both(&a, &b);
+        {
+            let ix = a.ix.lock_ok();
+            assert!(!ix.sets.contains_key(&child));
+            assert!(ix.sets[&top].entries.is_empty() && ix.sets[&top].children.is_empty());
+        }
+        assert_eq!(b.ix.lock_ok().sets[&top].entries[E1].name, "Welcome all");
+
+        // Taken again: as the other campus has them now.
+        let n = a
+            .sync
+            .rejoin(&mut a.ix.lock_ok(), &top, &[child.clone(), E1.to_owned()])
+            .unwrap();
+        assert_eq!(n, 2);
+        {
+            let ix = a.ix.lock_ok();
+            assert_eq!(ix.sets[&child].name, "Hymns");
+            assert_eq!(ix.sets[&top].children, vec![child.clone()]);
+            assert_eq!(ix.sets[&top].entries[E1].name, "Welcome all");
+            assert_eq!(
+                ix.sets[&top].layout[""],
+                [w.clone(), E1.to_owned(), o.clone()]
+            );
+        }
+        both(&a, &b);
+        assert!(a.sync.left(&top).unwrap().is_empty());
+        assert!(b.sync.gone_at(&child).is_none() && b.sync.gone_at(E1).is_none());
+        assert!(b.ix.lock_ok().sets[&top].entries[E1].conflict_of.is_none());
+        assert_eq!(b.ix.lock_ok().sets[&top].entries.len(), 1);
+    }
+
+    /// A set under the synced one left out at a campus: nothing of it is sent or taken;
+    /// taken along again, it comes with what was made meanwhile.
+    #[test]
+    fn a_set_left_out_is_neither_sent_nor_taken() {
+        let (la, _lb, _p, a, b, [_w, _o, top]) = pair("out", [true, true]);
+        std::fs::write(la.join("Song.mp4"), b"song").unwrap();
+        a.look();
+        let child = index::new_id();
+        let song = {
+            let mut ix = a.ix.lock_ok();
+            let song = id_of(&ix, "Song.mp4");
+            ix.sets.insert(
+                child.clone(),
+                Set {
+                    id: child.clone(),
+                    name: "Playlists".into(),
+                    parent: Some(top.clone()),
+                    items: vec![song.clone()],
+                    ..Default::default()
+                },
+            );
+            ix.sets.get_mut(&top).unwrap().children.push(child.clone());
+            song
+        };
+        a.sync.child(&mut a.ix.lock_ok(), &child, false).unwrap();
+        assert!(a.sync.child(&mut a.ix.lock_ok(), &top, false).is_err());
+        both(&a, &b);
+        {
+            let ix = b.ix.lock_ok();
+            assert!(!ix.sets.contains_key(&child) && ix.get(&song).is_none());
+            assert!(ix.sets[&top].children.is_empty());
+        }
+        assert_eq!(a.sync.status()["sets"][0]["out"], json!([child]));
+        assert_eq!(a.ix.lock_ok().sets[&top].children, vec![child.clone()]);
+
+        // Taken along again: it comes, with its item.
+        a.sync.child(&mut a.ix.lock_ok(), &child, true).unwrap();
+        both(&a, &b);
+        {
+            let ix = b.ix.lock_ok();
+            assert_eq!(ix.sets[&child].items, vec![song.clone()]);
+            assert!(ix.get(&song).is_some());
+        }
+
+        // Left out at the other campus now: what either changes stays where it is made.
+        b.sync.child(&mut b.ix.lock_ok(), &child, false).unwrap();
+        a.ix.lock_ok().sets.get_mut(&child).unwrap().name = "Lists".into();
+        b.ix.lock_ok().sets.get_mut(&child).unwrap().items.clear();
+        both(&a, &b);
+        assert_eq!(b.ix.lock_ok().sets[&child].name, "Playlists");
+        assert_eq!(a.ix.lock_ok().sets[&child].items, vec![song.clone()]);
+        assert!(a.ix.lock_ok().get(&song).is_some());
+        // With it again: both changes hold at both.
+        b.sync.child(&mut b.ix.lock_ok(), &child, true).unwrap();
+        both(&a, &b);
+        for c in [&a, &b] {
+            let ix = c.ix.lock_ok();
+            assert_eq!(ix.sets[&child].name, "Lists");
+            assert!(ix.sets[&child].items.is_empty());
+        }
+    }
+
+    /// Bytes that were only at the campus that deleted the item: said plainly, not as a
+    /// failure.
+    #[test]
+    fn bytes_only_at_the_campus_that_deleted_are_unavailable() {
+        let (la, lb, place) = (dir("unav-a"), dir("unav-b"), dir("unav-place"));
+        std::fs::write(la.join("Big.mp4"), b"a big file").unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        let (big, top) = {
+            let mut ix = a.ix.lock_ok();
+            let big = id_of(&ix, "Big.mp4");
+            let top = make_set(&mut ix, "Easter", &[&big]);
+            // (Over the size limit: only its entry travels by itself.)
+            ix.set_sync_max_mb(1).unwrap();
+            ix.items.get_mut(&big).unwrap().size = 5 << 20;
+            (big, top)
+        };
+        for c in [&a, &b] {
+            c.sync
+                .link(&c.ix.lock_ok(), &top, Some(Mode::Both))
+                .unwrap();
+        }
+        a.sync.step(&a.ix, &|_| {}).unwrap();
+        b.sync.step(&b.ix, &|_| {}).unwrap();
+        assert!(b.ix.lock_ok().get(&big).is_some_and(|e| e.away));
+        a.ix.lock_ok().delete(&big, "x").unwrap();
+        a.sync.step(&a.ix, &|_| {}).unwrap();
+        b.sync.step(&b.ix, &|_| {}).unwrap();
+        let ix = b.ix.lock_ok();
+        let e = ix.get(&big).expect("still listed");
+        assert!(b.sync.unavailable(&big, e.sha256.as_deref().unwrap()));
+        assert_ne!(
+            b.sync.item_state(&big).map(|s| s["state"].clone()),
+            Some(json!("failed"))
+        );
+    }
+
+    /// A large set's change goes as what changed, a small record, and makes the same
+    /// set at the other campus; a campus that no longer has the state the change was
+    /// made from asks for the set whole and gets it.
+    #[test]
+    fn earlier_states_of_a_large_set_are_kept_as_what_differs() {
+        let state = |n: usize, name: &str| {
+            let entries: Map<String, Value> = (0..n)
+                .map(|i| {
+                    (
+                        format!("{i:04}"),
+                        json!({"name": format!("Song {i}"), "rev": 1}),
+                    )
+                })
+                .collect();
+            let order: Vec<String> = entries.keys().cloned().collect();
+            json!({"name": name, "items": [], "entries": entries, "layout": {"": order},
+                "layout_at": 5})
+        };
+        let mut l = Link::default();
+        let (old, mid, now) = (state(300, "Old"), state(301, "Mid"), state(302, "Now"));
+        let small = [state(3, "A"), state(4, "B")];
+        l.sets.insert("big".into(), now.clone());
+        l.hist.insert("big".into(), [old, mid, now.clone()].into());
+        l.sets.insert("small".into(), small[1].clone());
+        l.hist.insert("small".into(), small.clone().into());
+        // (One never agreed: whole.)
+        l.hist.insert("alone".into(), [state(300, "Alone")].into());
+        let mut st = State::default();
+        st.links.insert("big".into(), l);
+        let v = st.to_json();
+        let kept = &v["links"]["big"]["hist"];
+        assert_eq!(kept["big"][2], json!({HIST_AS_CHANGE: true}));
+        assert!(encode(&kept["big"]).len() < encode(&now).len() / 2);
+        assert_eq!(kept["small"][0], small[0]);
+        assert_eq!(kept["alone"][0]["name"], "Alone");
+        let back =
+            State::from_json(&serde_json::from_slice(&serde_json::to_vec(&v).unwrap()).unwrap());
+        assert_eq!(back.links["big"].hist, st.links["big"].hist);
+        assert_eq!(back.links["big"].sets, st.links["big"].sets);
+        // (A file of before, the states whole: read as they are.)
+        let mut before = v.clone();
+        before["links"]["big"]["hist"] = json!(st.links["big"].hist);
+        assert_eq!(
+            State::from_json(&before).links["big"].hist,
+            st.links["big"].hist
+        );
+    }
+
+    #[test]
+    fn a_large_set_as_agreed_is_not_looked_through_again() {
+        let (la, lb, place) = (dir("same-a"), dir("same-b"), dir("same-place"));
+        std::fs::write(la.join("Loop.mp4"), b"loop").unwrap();
+        let ca = Campus::new(&la, "North", &place);
+        let cb = Campus::new(&lb, "South", &place);
+        let top = {
+            let mut ix = ca.ix.lock_ok();
+            let l = id_of(&ix, "Loop.mp4");
+            let top = make_set(&mut ix, "Sunday", &[&l]);
+            let s = ix.sets.get_mut(&top).unwrap();
+            let mut order = vec![l];
+            for i in 0..SAME_FROM {
+                let id = format!("{i:016x}");
+                s.entries.insert(
+                    id.clone(),
+                    index::SetEntry {
+                        id: id.clone(),
+                        kind: "song".into(),
+                        name: format!("Song {i}"),
+                        rev: 1,
+                        ..Default::default()
+                    },
+                );
+                order.push(id);
+            }
+            s.layout = [(String::new(), order)].into();
+            s.layout_at = 100;
+            s.settle();
+            top
+        };
+        for c in [&ca, &cb] {
+            c.sync
+                .link_with(&c.ix.lock_ok(), &top, Some(Mode::Both), Some(true))
+                .unwrap();
+        }
+        both(&ca, &cb);
+        both(&ca, &cb);
+        let known = |c: &Campus| {
+            let st = c.sync.state.lock_ok();
+            let l = &st.links[&top];
+            l.same.borrow().get(&top).is_some_and(|(t, _)| *t == l.turn)
+        };
+        assert!(known(&ca) && known(&cb));
+        // A change here is still sent; one taken in is not sent back, and a change
+        // made after it goes.
+        let one = format!("{:016x}", 7);
+        let rename = |c: &Campus, to: &str| {
+            let mut ix = c.ix.lock_ok();
+            let e = ix
+                .sets
+                .get_mut(&top)
+                .unwrap()
+                .entries
+                .get_mut(&one)
+                .unwrap();
+            e.name = to.into();
+            e.rev += 1;
+        };
+        rename(&ca, "First");
+        both(&ca, &cb);
+        assert_eq!(cb.ix.lock_ok().sets[&top].entries[&one].name, "First");
+        both(&ca, &cb);
+        assert!(known(&ca) && known(&cb));
+        rename(&cb, "Second");
+        both(&ca, &cb);
+        assert_eq!(ca.ix.lock_ok().sets[&top].entries[&one].name, "Second");
+        // An entry deleted here, deletes staying local: said once, kept there.
+        let two = format!("{:016x}", 9);
+        {
+            let mut ix = ca.ix.lock_ok();
+            let s = ix.sets.get_mut(&top).unwrap();
+            s.entries.remove(&two);
+            s.settle();
+        }
+        both(&ca, &cb);
+        both(&ca, &cb);
+        assert!(known(&ca) && known(&cb));
+        assert!(cb.ix.lock_ok().sets[&top].entries.contains_key(&two));
+        assert!(!ca.ix.lock_ok().sets[&top].entries.contains_key(&two));
+        // Taken again: back here.
+        ca.sync
+            .rejoin(&mut ca.ix.lock_ok(), &top, std::slice::from_ref(&two))
+            .unwrap();
+        both(&ca, &cb);
+        both(&ca, &cb);
+        assert!(ca.ix.lock_ok().sets[&top].entries.contains_key(&two));
+    }
+
+    #[test]
+    fn a_large_sets_change_goes_as_what_changed() {
+        // (What changed, and back.)
+        let a = json!({"name": "A", "items": ["x"], "entries": {"1": {"n": 1}, "2": {"n": 2}},
+            "layout": {"": ["1", "2"]}, "old": true});
+        let b = json!({"name": "B", "items": ["x"], "entries": {"2": {"n": 3}, "3": {"n": 4}},
+            "layout": {"": ["2", "3"], "f": []}});
+        assert_eq!(changed(&a, &changes(&a, &b)), b);
+        assert_eq!(changed(&b, &changes(&b, &a)), a);
+        assert_eq!(changes(&a, &a)["top"], json!({}));
+
+        let (la, lb, place) = (dir("delta-a"), dir("delta-b"), dir("delta-place"));
+        std::fs::write(la.join("Loop.mp4"), b"loop").unwrap();
+        let ca = Campus::new(&la, "North", &place);
+        let cb = Campus::new(&lb, "South", &place);
+        let top = {
+            let mut ix = ca.ix.lock_ok();
+            let l = id_of(&ix, "Loop.mp4");
+            let top = make_set(&mut ix, "Sunday", &[&l]);
+            let s = ix.sets.get_mut(&top).unwrap();
+            let mut order = vec![l];
+            for i in 0..600 {
+                let id = format!("{i:016x}");
+                s.entries.insert(
+                    id.clone(),
+                    index::SetEntry {
+                        id: id.clone(),
+                        kind: "song".into(),
+                        name: format!("Song {i}"),
+                        rev: 1,
+                        ..Default::default()
+                    },
+                );
+                order.push(id);
+            }
+            s.layout = [(String::new(), order)].into();
+            s.layout_at = 100;
+            s.settle();
+            top
+        };
+        for c in [&ca, &cb] {
+            c.sync
+                .link_with(&c.ix.lock_ok(), &top, Some(Mode::Both), Some(true))
+                .unwrap();
+        }
+        both(&ca, &cb);
+        assert_eq!(cb.ix.lock_ok().sets[&top].entries.len(), 600);
+        let in_place = || -> u64 {
+            let d = place.join(&top).join("c");
+            let mut n = 0;
+            for c in std::fs::read_dir(&d).unwrap().flatten() {
+                for f in std::fs::read_dir(c.path()).unwrap().flatten() {
+                    n += f.metadata().unwrap().len();
+                }
+            }
+            n
+        };
+        let before = in_place();
+        assert!(before > WHOLE_UNDER as u64, "{before}");
+        let one = format!("{:016x}", 7);
+        let rename = |c: &Campus, to: &str| {
+            let mut ix = c.ix.lock_ok();
+            let e = ix
+                .sets
+                .get_mut(&top)
+                .unwrap()
+                .entries
+                .get_mut(&one)
+                .unwrap();
+            e.name = to.into();
+            e.rev += 1;
+        };
+        rename(&ca, "Changed");
+        both(&ca, &cb);
+        assert_eq!(cb.ix.lock_ok().sets[&top].entries[&one].name, "Changed");
+        let sent = in_place() - before;
+        assert!(sent < 2000, "{sent} bytes for one entry's change");
+        // A change made from a state the other campus doesn't keep: the set is asked
+        // for whole, and taken.
+        {
+            let mut st = ca.sync.state.lock_ok();
+            let l = st.links.get_mut(&top).unwrap();
+            l.sets.get_mut(&top).unwrap()["entries"][format!("{:016x}", 8)]["name"] =
+                json!("Never agreed");
+        }
+        rename(&ca, "Changed again");
+        both(&ca, &cb);
+        both(&ca, &cb);
+        assert_eq!(
+            cb.ix.lock_ok().sets[&top].entries[&one].name,
+            "Changed again"
+        );
+        assert!(cb.sync.state.lock_ok().links[&top].need.is_empty());
+        assert_eq!(cb.ix.lock_ok().sets[&top].entries.len(), 600);
+        // And on as before.
+        rename(&ca, "Third");
+        both(&ca, &cb);
+        assert_eq!(cb.ix.lock_ok().sets[&top].entries[&one].name, "Third");
+    }
+
+    /// A record larger than a batch goes as parts and is the same record where it is
+    /// read; batches count as read only once the record is whole, and one never
+    /// finished is passed over when another record follows.
+    #[test]
+    fn a_record_larger_than_a_batch_goes_in_parts() {
+        let big = json!({"t": "set", "id": "S1", "set": {"text": "x".repeat(3 * BATCH_BYTES)}});
+        let small = json!({"t": "item", "id": "A"});
+        let out = batches(&[small.clone(), big.clone(), small.clone()]);
+        assert!(out.len() >= 4, "{}", out.len());
+        for b in &out {
+            assert!(encode(&Value::from(b.clone())).len() <= BATCH_BYTES + 4096);
+        }
+        // Read all at once.
+        let mut w = Whole::default();
+        let all: Vec<bool> = out.iter().map(|b| w.batch(b.clone())).collect();
+        assert_eq!(all.last(), Some(&true));
+        assert!(all.contains(&false));
+        assert_eq!(w.recs, [small.clone(), big.clone(), small.clone()]);
+        // Read when only the first batches are in the place: nothing of the big one,
+        // and the batches it began in don't count as read.
+        let mut w = Whole::default();
+        let read: Vec<bool> = out[..2].iter().map(|b| w.batch(b.clone())).collect();
+        assert_eq!(read.last(), Some(&false));
+        assert!(w.recs.iter().all(|r| r["t"] != "set"));
+        // One never finished, another record after it: passed over.
+        let mut w = Whole::default();
+        w.batch(out[1].clone());
+        assert!(w.batch(vec![small.clone()]));
+        assert_eq!(w.recs.back(), Some(&small));
+        assert!(w.recs.iter().all(|r| r["t"] != "set" && r["t"] != "part"));
+    }
+
+    /// Figures for the docs: one set at its limits (as many entries as a set holds, as
+    /// many folders, two levels deep) through the sets' requests, the index's saving and
+    /// the sync. Each figure on a line of its own, starting `figures:`; run by hand with
+    /// the output shown. The set is put together in memory (one request an entry would
+    /// save the index after each); its last few entries are made by request, to time a
+    /// make at the limit.
+    #[test]
+    #[ignore = "measures; run by hand"]
+    fn figures_at_the_set_limits() {
+        use crate::kinds;
+        use crate::server::{Caller, LibraryServer};
+        use std::time::Instant;
+
+        const ENTRIES: usize = 50_000;
+        const FOLDERS: usize = 2_000;
+        // 40 folders at the set's top, 49 in each of them: 2,000; 25 entries in each.
+        const FOLDERS_TOP: usize = 40;
+        const FOLDERS_UNDER: usize = 49;
+        const PER_FOLDER: usize = 25;
+        // The entries made by request at the end, one each in the last folders.
+        const BY_REQUEST: usize = 10;
+        const FOLDER_IDS: u64 = 0xf0f0_0000_0000_0000;
+        const ENTRY_IDS: u64 = 0xe0e0_0000_0000_0000;
+        const KINDS: [&str; 3] = ["presentation", "playlist", "media-cue"];
+
+        /// The process's resident memory (kB), where the system says it.
+        fn rss_kb() -> Option<u64> {
+            if !cfg!(target_os = "linux") {
+                return None;
+            }
+            let s = std::fs::read_to_string("/proc/self/status").ok()?;
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|r| r.trim().trim_end_matches("kB").trim().parse().ok())
+        }
+        fn rss(at: &str) {
+            match rss_kb() {
+                Some(k) => eprintln!(
+                    "figures: resident memory {at}: {:.1} MiB",
+                    k as f64 / 1024.0
+                ),
+                None => eprintln!("figures: resident memory {at}: not known on this system"),
+            }
+        }
+        fn ms(d: Duration) -> f64 {
+            d.as_secs_f64() * 1000.0
+        }
+        /// The median, the shortest and the longest of `v`, in ms.
+        fn spread(mut v: Vec<Duration>) -> (f64, f64, f64) {
+            v.sort();
+            (ms(v[v.len() / 2]), ms(v[0]), ms(v[v.len() - 1]))
+        }
+        /// The bytes of every file under `p`.
+        fn bytes_in(p: &Path) -> u64 {
+            std::fs::read_dir(p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| {
+                    let t = e.file_type().unwrap();
+                    if t.is_dir() {
+                        bytes_in(&e.path())
+                    } else {
+                        e.metadata().map_or(0, |m| m.len())
+                    }
+                })
+                .sum()
+        }
+        /// Each file in the library's own folder, with its size.
+        fn files_in(p: &Path) -> String {
+            let mut out: Vec<String> = std::fs::read_dir(p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .map(|e| {
+                    let n = e.metadata().map_or(0, |m| m.len());
+                    format!("{} {n} bytes", e.file_name().to_string_lossy())
+                })
+                .collect();
+            out.sort();
+            out.join(", ")
+        }
+        let entry_id = |n: usize| format!("{:016x}", ENTRY_IDS + n as u64);
+
+        eprintln!(
+            "figures: a {} build",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+        let base = dir("figures");
+        let lib_dir = base.join("library");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib = LibraryServer::open(&lib_dir, "Figures").unwrap();
+        let op = Caller {
+            machine: String::new(),
+            user: "op".into(),
+            role: "operator".into(),
+        };
+        let ask = |kind: &str, v: Value| {
+            crate::sets::request(&lib, &op, kind, &v).expect("a sets request")
+        };
+        let sid = ask(kinds::SET_MAKE, json!({"name": "At the limits"})).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        rss("before the set");
+
+        // The set put together in memory: its folders, its entries (opaque: a kind, a
+        // name and a little data), its layout, settled once.
+        let started = Instant::now();
+        let short: Vec<String> = {
+            let mut ix = lib.index.lock_ok();
+            let s = ix.sets.get_mut(&sid).unwrap();
+            let mut layout: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut lists: Vec<String> = Vec::new();
+            for t in 0..FOLDERS_TOP {
+                let top = format!("{:016x}", FOLDER_IDS + (t * 100) as u64);
+                s.folders.insert(
+                    top.clone(),
+                    index::SetFolder {
+                        id: top.clone(),
+                        name: format!("Part {}", t + 1),
+                        ..Default::default()
+                    },
+                );
+                layout.entry(String::new()).or_default().push(top.clone());
+                lists.push(top.clone());
+                for u in 0..FOLDERS_UNDER {
+                    let f = format!("{:016x}", FOLDER_IDS + (t * 100 + u + 1) as u64);
+                    s.folders.insert(
+                        f.clone(),
+                        index::SetFolder {
+                            id: f.clone(),
+                            name: format!("Part {}.{}", t + 1, u + 1),
+                            parent: Some(top.clone()),
+                            ..Default::default()
+                        },
+                    );
+                    layout.entry(top.clone()).or_default().push(f.clone());
+                    lists.push(f);
+                }
+            }
+            let short = lists[lists.len() - BY_REQUEST..].to_vec();
+            let mut n = 0;
+            for f in &lists {
+                let here = if short.contains(f) {
+                    PER_FOLDER - 1
+                } else {
+                    PER_FOLDER
+                };
+                for _ in 0..here {
+                    let id = entry_id(n);
+                    s.entries.insert(
+                        id.clone(),
+                        index::SetEntry {
+                            id: id.clone(),
+                            kind: KINDS[n % KINDS.len()].into(),
+                            name: format!("Entry {}", n + 1),
+                            data: Some(json!({"slides": n % 40, "look": "plain"})),
+                            rev: 1,
+                            ..Default::default()
+                        },
+                    );
+                    layout.entry(f.clone()).or_default().push(id);
+                    n += 1;
+                }
+            }
+            s.layout = layout;
+            s.layout_at = idn_common::epoch::millis();
+            s.settle();
+            s.rev += 1;
+            short
+        };
+        eprintln!(
+            "figures: the set put together in memory (not a figure): {:.1} ms",
+            ms(started.elapsed())
+        );
+        rss("after the set, before the first save");
+        {
+            let ix = lib.index.lock_ok();
+            let t = Instant::now();
+            lib.saved(&ix);
+            eprintln!(
+                "figures: the first save after it (as the server saves): {:.1} ms",
+                ms(t.elapsed())
+            );
+            let t = Instant::now();
+            ix.save_whole().unwrap();
+            eprintln!(
+                "figures: the whole index serialized and written once: {:.1} ms",
+                ms(t.elapsed())
+            );
+        }
+        let meta = lib_dir.join(META_DIR);
+        eprintln!(
+            "figures: the saved index on disk ({}): {} bytes",
+            index::INDEX_FILE,
+            std::fs::metadata(meta.join(index::INDEX_FILE)).map_or(0, |m| m.len())
+        );
+        rss("after the set, saved");
+
+        // The last entries made by request, at the limit (the index saved after each).
+        let mut times = Vec::new();
+        for f in &short {
+            let t = Instant::now();
+            ask(
+                kinds::SET_ENTRY_MAKE,
+                json!({"set": sid, "kind": "presentation", "name": "Made by request",
+                    "folder": f}),
+            )
+            .unwrap();
+            times.push(t.elapsed());
+        }
+        let (m, lo, hi) = spread(times);
+        eprintln!(
+            "figures: set_entry_make by request at the limit, index saved: median {m:.1} ms \
+             (shortest {lo:.1}, longest {hi:.1}; {BY_REQUEST} calls)"
+        );
+        let more = ask(
+            kinds::SET_ENTRY_MAKE,
+            json!({"set": sid, "kind": "presentation", "name": "One too many"}),
+        );
+        eprintln!(
+            "figures: one more entry refused: {}",
+            more.err().unwrap_or_else(|| "NOT refused".into())
+        );
+        let brief = ask(kinds::SETS, json!({"id": sid, "brief": true})).unwrap();
+        assert_eq!(brief["counts"]["entries"], ENTRIES);
+        assert_eq!(brief["counts"]["folders"], FOLDERS);
+
+        // `set_entries {ids}`: as many ids as one call may ask for, spread over the set.
+        let ids: Vec<String> = (0..index::MAX_SET_ENTRIES_ASKED)
+            .map(|k| entry_id(k * 49))
+            .collect();
+        // (Once first, not timed.)
+        let mut answer = ask(kinds::SET_ENTRIES, json!({ "ids": ids })).unwrap();
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            answer = ask(kinds::SET_ENTRIES, json!({ "ids": ids })).unwrap();
+            times.push(t.elapsed());
+        }
+        let (m, lo, hi) = spread(times);
+        eprintln!(
+            "figures: set_entries for {} ids: median {m:.1} ms (shortest {lo:.1}, longest \
+             {hi:.1}; 20 calls); {} entries answered, {} bytes",
+            ids.len(),
+            answer["entries"].as_array().map_or(0, Vec::len),
+            answer.to_string().len()
+        );
+
+        // `set_entries {set}`: every entry of the set in layout order.
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            answer = ask(kinds::SET_ENTRIES, json!({ "set": sid })).unwrap();
+            times.push(t.elapsed());
+        }
+        let (m, _, hi) = spread(times);
+        eprintln!(
+            "figures: set_entries for the whole set: median {m:.1} ms (longest {hi:.1}; 5 \
+             calls); {} entries, {} bytes",
+            answer["entries"].as_array().map_or(0, Vec::len),
+            answer.to_string().len()
+        );
+
+        // The set's full answer.
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t = Instant::now();
+            answer = ask(kinds::SETS, json!({ "id": sid })).unwrap();
+            times.push(t.elapsed());
+        }
+        let (m, _, hi) = spread(times);
+        eprintln!(
+            "figures: the set's full answer (sets {{id}}): median {m:.1} ms (longest {hi:.1}; \
+             5 calls); {} bytes as JSON",
+            answer.to_string().len()
+        );
+
+        // The brief listing of the library's sets.
+        let mut times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            answer = ask(kinds::SETS, json!({ "brief": true })).unwrap();
+            times.push(t.elapsed());
+        }
+        let (m, lo, hi) = spread(times);
+        eprintln!(
+            "figures: sets {{brief}} over the library: median {m:.2} ms (shortest {lo:.2}, \
+             longest {hi:.2}; 20 calls); {} bytes",
+            answer.to_string().len()
+        );
+
+        // One entry changed by request: the change and the index saved as the server
+        // saves it.
+        let mut times = Vec::new();
+        for k in 0..50 {
+            let id = entry_id((k * 997) % (ENTRIES - BY_REQUEST));
+            let t = Instant::now();
+            ask(
+                kinds::SET_ENTRY_CHANGE,
+                json!({"set": sid, "id": id, "name": format!("Renamed {k}")}),
+            )
+            .unwrap();
+            times.push(t.elapsed());
+        }
+        let (m, lo, hi) = spread(times);
+        eprintln!(
+            "figures: set_entry_change by request, index saved: median {m:.1} ms (shortest \
+             {lo:.1}, longest {hi:.1}; 50 calls)"
+        );
+        eprintln!(
+            "figures: the library's own files after them: {}",
+            files_in(&meta)
+        );
+
+        // The same apart: the change in memory alone, then the save alone.
+        let (mut changes, mut saves) = (Vec::new(), Vec::new());
+        for k in 0..50 {
+            let id = entry_id((k * 991 + 7) % (ENTRIES - BY_REQUEST));
+            let mut held = lib.index.lock_ok();
+            let ix = &mut *held;
+            let t = Instant::now();
+            ix.set_entry_change_with(
+                &op,
+                &json!({"set": sid, "id": id, "name": format!("Changed {k}")}),
+                false,
+            )
+            .unwrap();
+            changes.push(t.elapsed());
+            if k < 10 {
+                let t = Instant::now();
+                lib.saved(ix);
+                saves.push(t.elapsed());
+            }
+        }
+        lib.saved(&lib.index.lock_ok());
+        let (m, lo, hi) = spread(changes);
+        eprintln!(
+            "figures: set_entry_change in memory alone: median {m:.2} ms (shortest {lo:.2}, \
+             longest {hi:.2}; 50 changes)"
+        );
+        let (m, lo, hi) = spread(saves);
+        eprintln!(
+            "figures: the save after one change alone: median {m:.1} ms (shortest {lo:.1}, \
+             longest {hi:.1}; 10 saves; a journal record or the whole index by turns)"
+        );
+        let set = lib.index.lock_ok().sets[&sid].clone();
+        lib.close().unwrap();
+
+        // The sync between two campuses: the set at one, nothing at the other.
+        let (la, lb, place) = (base.join("north"), base.join("south"), base.join("place"));
+        for d in [&la, &lb] {
+            std::fs::create_dir_all(d.join(META_DIR)).unwrap();
+        }
+        std::fs::create_dir_all(&place).unwrap();
+        let a = Campus::new(&la, "North", &place);
+        let b = Campus::new(&lb, "South", &place);
+        {
+            let mut ix = a.ix.lock_ok();
+            ix.sets.insert(sid.clone(), set);
+            ix.top_sets.push(sid.clone());
+        }
+        for c in [&a, &b] {
+            c.sync
+                .link_with(&c.ix.lock_ok(), &sid, Some(Mode::Both), Some(false))
+                .unwrap();
+        }
+        let record = encode(&json!({"k": "set", "id": sid, "was": null,
+            "now": set_json(&a.ix.lock_ok().sets[&sid])}))
+        .len();
+        eprintln!(
+            "figures: the set's sync record: {record} bytes, about {} an entry (one batch \
+             holds at most {BATCH_BYTES}; a larger record goes in parts)",
+            record / ENTRIES
+        );
+        let pass = |what: &str| {
+            let t = Instant::now();
+            a.sync.step(&a.ix, &|_| {}).unwrap();
+            let sent = t.elapsed();
+            let t = Instant::now();
+            b.sync.step(&b.ix, &|_| {}).unwrap();
+            let took = t.elapsed();
+            let there = match b.ix.lock_ok().sets.get(&sid) {
+                Some(s) => format!("the set with {} entries", s.entries.len()),
+                None => "no such set".into(),
+            };
+            eprintln!(
+                "figures: sync, {what}: sending campus {:.1} ms, taking campus {:.1} ms; the \
+                 place holds {} bytes; the other campus has {there}",
+                ms(sent),
+                ms(took),
+                bytes_in(&place)
+            );
+        };
+        pass("first pass");
+        let first = entry_id(0);
+        a.ix.lock_ok()
+            .set_entry_change_with(
+                &op,
+                &json!({"set": sid, "id": first, "name": "Changed for the sync"}),
+                false,
+            )
+            .unwrap();
+        pass("after one entry changed");
+        let name =
+            b.ix.lock_ok()
+                .sets
+                .get(&sid)
+                .and_then(|s| s.entries.get(&first))
+                .map(|e| e.name.clone());
+        eprintln!("figures: sync, the changed entry at the other campus: {name:?}");
+        eprintln!(
+            "figures: sync, the sending campus's own state file: {} bytes",
+            std::fs::metadata(la.join(META_DIR).join(STATE_FILE)).map_or(0, |m| m.len())
+        );
+        rss("at the end");
     }
 }

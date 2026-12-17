@@ -396,11 +396,14 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gesture: Option<String>,
     },
-    /// An offline desk opens an edit list of the loaded recording: one it has where it is kept (this machine first, then the recording's folder), else a new one made on this machine only. Refused while another desk of the machine has that list open. Without `name`: none, the recording as recorded. Event `edit_opened {name}`.
+    /// An offline desk opens an edit list of the loaded recording: one it has where it is kept (this machine first, then the recording's folder), else a new one made where `store` says (absent: on this machine only). Refused while another desk of the machine has that list open. Without `name`: none, the recording as recorded. Event `edit_opened {name}`.
     EditOpen {
         /// The list's name: 1 to 40 letters, digits, `-` or `_`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Where a new list is kept: `"local"` (on this machine only, in the desk's folder of local versions) or `"library"` (with the recording, in its folder); absent: `"local"`. For a list that exists, where it is (another is refused: `edit_store` moves it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store: Option<String>,
     },
     /// An edit list of the loaded recording, or its regions in a span; works while locked. Answered with `{"edit", "rate", "rev", "frames", "regions", "markers", "store"}`.
     EditGet {
@@ -451,7 +454,7 @@ pub enum Command {
         /// Its new name; refused when the recording has a list of that name.
         to: String,
     },
-    /// Deletes an edit list of the loaded recording where it is kept, with its history; not the one open (here, or on another desk of the machine).
+    /// Deletes an edit list of the loaded recording where it is kept, with its history; not the one open (here, or on another desk of the machine). The mix versions made on it name no list from then on (read as made with none open). Answered `{versions}`: how many were changed.
     EditDelete {
         /// The list's name.
         name: String,

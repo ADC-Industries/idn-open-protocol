@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::OfflineConfig;
+use crate::record::Transport;
 use crate::record::moves::{MoveChange, Version, VersionLine};
 use idn_common::pcm::Pcm;
 use idn_common::testing::TempDir;
@@ -142,6 +143,107 @@ fn a_list_is_stored_with_the_recording_and_back() {
     assert!(e.contains("to:"), "{e}");
 }
 
+/// A new list made where `edit_open` says: with the recording for `"store": "library"`,
+/// its history beside it; one that exists opened where it is, a `store` that isn't
+/// that refused (`edit_store` moves it), whether it is open or not.
+#[test]
+fn a_new_list_is_made_where_edit_open_says() {
+    let root = TempDir::new("mixer-edit-open-store");
+    let dir = recording(root.path(), "Service");
+    let c = desk(root.path(), &dir, "state", None);
+    let local = c.local_versions("Service");
+    let who = idn_web::Who::host("Booth");
+    let open = |v: Value| c.command_answer_as(&who, "edit_open", &v);
+    open(json!({"name": "cut", "store": "library"})).unwrap();
+    assert_eq!(c.edit_state()["store"], "library");
+    let split = json!([{"op": "split", "at": RATE, "lanes": "all"}]);
+    assert_eq!(c.edit_ops(&split, None, Some(0), None).unwrap()["rev"], 1);
+    for f in ["edit.cut.json", "edit.cut.undo.jsonl"] {
+        assert!(dir.join(f).is_file(), "{f}");
+        assert!(!local.join(f).exists(), "{f}");
+    }
+    assert_eq!(edits(&c), json!([{"name": "cut", "store": "library"}]));
+    // Open, asked for elsewhere: refused, still open where it is. Asked for where it is,
+    // or with no store: it.
+    let e = open(json!({"name": "cut", "store": "local"})).unwrap_err();
+    assert!(e.contains("edit_store"), "{e}");
+    assert_eq!(c.edit_state()["store"], "library");
+    open(json!({"name": "cut", "store": "library"})).unwrap();
+    open(json!({"name": "cut"})).unwrap();
+    // Not open: the same.
+    c.edit_open(None).unwrap();
+    let e = open(json!({"name": "cut", "store": "local"})).unwrap_err();
+    assert!(e.contains("stored with the recording"), "{e}");
+    assert_eq!(c.edit_state(), Value::Null);
+    open(json!({"name": "cut"})).unwrap();
+    assert_eq!(c.edit_state()["store"], "library");
+    // A new one with no store, or "local": on this machine.
+    open(json!({"name": "mine", "store": "local"})).unwrap();
+    assert_eq!(c.edit_state()["store"], "local");
+    open(json!({"name": "other"})).unwrap();
+    assert_eq!(c.edit_state()["store"], "local");
+    // A store that is none, or one with no list named.
+    let e = open(json!({"name": "x", "store": "away"})).unwrap_err();
+    assert!(e.contains("store:"), "{e}");
+    let e = open(json!({"store": "library"})).unwrap_err();
+    assert!(e.contains("store:"), "{e}");
+}
+
+/// A list stored with the recording that another machine has open (marked so beside
+/// it) is that machine's: not opened, renamed, deleted or moved here, and one open here
+/// when the mark comes is closed, the recording played as recorded. A list kept on
+/// this machine is never another's; the mark run out, the list is free.
+#[test]
+fn a_list_open_on_another_machine_is_not_opened_here() {
+    use idn_library::recording as rec;
+    let root = TempDir::new("mixer-edit-held");
+    let dir = recording(root.path(), "Service");
+    let c = desk(root.path(), &dir, "state", None);
+    let who = idn_web::Who::host("Booth");
+    let open = |v: Value| c.command_answer_as(&who, "edit_open", &v);
+    open(json!({"name": "cut", "store": "library"})).unwrap();
+    open(json!({"name": "mine", "store": "local"})).unwrap();
+    rec::hold_mark(&dir, "cut", "STAGE");
+    let e = open(json!({"name": "cut"})).unwrap_err();
+    assert_eq!(e, "the edit list cut is open on STAGE");
+    assert_eq!(c.edit_state()["name"], "mine");
+    for refused in [
+        c.edit_rename("cut", "other"),
+        c.edit_delete("cut").map(drop),
+        c.edit_store("cut", Store::Local, false),
+    ] {
+        assert_eq!(refused.unwrap_err(), "the edit list cut is open on STAGE");
+    }
+    assert!(dir.join("edit.cut.json").is_file());
+    // Let go there: free here.
+    rec::hold_clear(&dir, "cut");
+    open(json!({"name": "cut"})).unwrap();
+    let split = json!([{"op": "split", "at": RATE, "lanes": "all"}]);
+    assert_eq!(c.edit_ops(&split, None, None, None).unwrap()["rev"], 1);
+    // Both opened it at once, the other machine first: closed here by the next look,
+    // or at the next command, which is refused and changes nothing.
+    rec::hold_mark(&dir, "cut", "STAGE");
+    let v = json!({"ops": split});
+    let e = c.command_answer_as(&who, "edit", &v).unwrap_err();
+    assert_eq!(e, "the edit list cut is open on STAGE: closed here");
+    assert_eq!(c.edit_state(), Value::Null);
+    assert!(!dir.join("edit.cut.lock").exists());
+    let told = told(&c, "edit_opened").unwrap();
+    assert_eq!(told["closed"], "cut", "{told}");
+    assert_eq!(told["held_by"], "STAGE", "{told}");
+    assert_eq!(told["name"], Value::Null, "{told}");
+    let l = EditList::load(&dir, "cut").unwrap().unwrap();
+    assert_eq!(l.rev, 1);
+    // A mark run out holds nothing.
+    let old = json!({"by": "STAGE", "until": 1});
+    std::fs::write(dir.join("edit.cut.held"), old.to_string()).unwrap();
+    open(json!({"name": "cut"})).unwrap();
+    assert_eq!(c.edit_state()["name"], "cut");
+    // By the desk's own look, with no command: closed too.
+    rec::hold_mark(&dir, "cut", "STAGE");
+    until("closed", || c.edit_state() == Value::Null);
+}
+
 /// Two desks of one machine on one recording: the second is refused the list the first
 /// has open (opened, deleted, renamed, stored), and has it once the first lets it go; a
 /// list renamed or stored by the desk that has it open stays held. The lock's file is
@@ -162,7 +264,7 @@ fn a_second_desk_is_refused_the_list_open() {
     };
     refused(b.edit_open(Some("cut")));
     assert_eq!(b.edit_state(), Value::Null);
-    refused(b.edit_delete("cut"));
+    refused(b.edit_delete("cut").map(drop));
     refused(b.edit_rename("cut", "other"));
     refused(b.edit_store("cut", Store::Library, false));
     assert!(local.join("edit.cut.json").is_file());
@@ -286,6 +388,143 @@ fn mix_versions_ripple_with_the_list() {
     c.edit_undo(1).unwrap();
     let v = Version::load(&dir, "podcast", RATE).unwrap().unwrap();
     assert!(v.lines.iter().any(|l| l.at() == two), "{v:?}");
+}
+
+/// Lines of a mix version in a span a ripple closes wait at the cut, one at the cut
+/// itself too; an undo puts each back where it was (also after the list is opened
+/// again: its step keeps them), a redo takes them to the cut again.
+#[test]
+fn an_undo_puts_back_what_a_ripple_took_to_the_cut() {
+    let root = TempDir::new("mixer-edit-ripple-undo");
+    let dir = recording(root.path(), "Service");
+    let c = desk(root.path(), &dir, "state", Some("cut"));
+    let local = c.local_versions("Service");
+    let set = |at: u64, ch: usize, db: f64| MoveChange {
+        at: Some(at),
+        at_s: None,
+        set: json!({"channels": {ch.to_string(): {"fader": db}}}),
+        release: Vec::new(),
+    };
+    let s = u64::from(RATE);
+    c.moves_set(
+        "Service",
+        &[
+            set(s / 2, 0, -3.0),
+            set(s, 1, -9.0),
+            set(s + s / 5, 0, -4.0),
+            set(s + 2 * s / 5, 0, -5.0),
+            set(2 * s, 0, -6.0),
+        ],
+        None,
+        Some("podcast"),
+    )
+    .unwrap();
+    let ats = || -> Vec<(u64, String)> {
+        let v = Version::load(&local, "podcast", RATE).unwrap().unwrap();
+        let mut l: Vec<(u64, String)> = v
+            .lines
+            .iter()
+            .map(|l| (l.at(), l.json()["set"].to_string()))
+            .collect();
+        l.sort();
+        l
+    };
+    let was = ats();
+    // Half a second cut away at 1 s, the gap closed on every lane.
+    let cut = json!([{"op": "delete", "from": s, "to": s + s / 2, "lanes": "all",
+        "ripple": "all"}]);
+    c.edit_ops(&cut, None, None, None).unwrap();
+    let at: Vec<u64> = ats().iter().map(|(at, _)| *at).collect();
+    assert_eq!(at, [s / 2, s, s, s, 2 * s - s / 2]);
+    c.edit_undo(1).unwrap();
+    assert_eq!(ats(), was);
+    c.edit_redo(1).unwrap();
+    let at: Vec<u64> = ats().iter().map(|(at, _)| *at).collect();
+    assert_eq!(at, [s / 2, s, s, s, 2 * s - s / 2]);
+    // Opened again: the step read back keeps them.
+    c.edit_open(None).unwrap();
+    c.edit_open(Some("cut")).unwrap();
+    c.edit_undo(1).unwrap();
+    assert_eq!(ats(), was);
+}
+
+/// A list deleted: the mix versions made on it name no list from then on (in recording
+/// time), the answer says how many; one made with no list open is left as it is.
+#[test]
+fn a_deleted_lists_versions_name_no_list() {
+    let root = TempDir::new("mixer-edit-delete-versions");
+    let dir = recording(root.path(), "Service");
+    let c = desk(root.path(), &dir, "state", None);
+    let local = c.local_versions("Service");
+    let set = [MoveChange {
+        at: Some(u64::from(RATE)),
+        at_s: None,
+        set: json!({"channels": {"0": {"fader": -6.0}}}),
+        release: Vec::new(),
+    }];
+    c.moves_set("Service", &set, None, Some("plain")).unwrap();
+    c.edit_open(Some("cut")).unwrap();
+    c.moves_set("Service", &set, None, Some("podcast")).unwrap();
+    c.mix_store(Some("Service"), "podcast", Store::Library, false)
+        .unwrap();
+    c.moves_set("Service", &set, None, Some("notes")).unwrap();
+    let (dir, local) = (dir.as_path(), local.as_path());
+    let edit = |at: &Path, name: &str| Version::load(at, name, RATE).unwrap().unwrap().edit;
+    assert_eq!(edit(dir, "podcast").as_deref(), Some("cut"));
+    assert_eq!(edit(local, "notes").as_deref(), Some("cut"));
+    // (The one open is refused, as before.)
+    assert!(c.edit_delete("cut").unwrap_err().contains("open"));
+    c.edit_open(Some("other")).unwrap();
+    assert_eq!(c.edit_delete("cut").unwrap(), 2);
+    assert_eq!(edit(dir, "podcast"), None);
+    assert_eq!(edit(local, "notes"), None);
+    assert_eq!(edit(local, "plain"), None);
+    // Over the API: the answer says how many.
+    c.edit_copy("other", "spare").unwrap();
+    let who = idn_web::Who::host("Booth");
+    let a = c
+        .command_answer_as(&who, "edit_delete", &json!({"name": "spare"}))
+        .unwrap();
+    assert_eq!(a, json!({"versions": 0}));
+}
+
+/// A touch under way when a ripple closes a span before it: its moves go with the
+/// timeline as the version's lines do, so what the hand did is written where it was
+/// heard.
+#[test]
+fn a_touch_under_way_moves_with_a_ripple() {
+    let root = TempDir::new("mixer-edit-ripple-touch");
+    let dir = recording(root.path(), "Service");
+    let c = desk(root.path(), &dir, "state", Some("cut"));
+    let local = c.local_versions("Service");
+    c.mix_open(Some("podcast"), None).unwrap();
+    let sc = || c.state()["soundcheck"].clone();
+    c.soundcheck_transport(Transport::Locate(1.0)).unwrap();
+    c.soundcheck_transport(Transport::Play).unwrap();
+    until("the soundcheck playing", || sc()["playing"] == true);
+    c.moves_record(true).unwrap();
+    let was = sc()["position"].as_f64().unwrap();
+    c.set_fader(1, -10.0).unwrap();
+    // Half a second cut away before it, the gap closed on every lane.
+    let half = u64::from(RATE / 2);
+    let cut = json!([{"op": "delete", "from": half / 2, "to": half + half / 2, "lanes": "all",
+        "ripple": "all"}]);
+    c.edit_ops(&cut, None, None, None).unwrap();
+    c.moves_record(false).unwrap();
+    let v = Version::load(&local, "podcast", RATE).unwrap().unwrap();
+    assert_eq!(v.edit.as_deref(), Some("cut"));
+    let sets: Vec<u64> = v
+        .lines
+        .iter()
+        .filter(|l| matches!(l, VersionLine::Set { .. }))
+        .map(VersionLine::at)
+        .collect();
+    let was = (was * f64::from(RATE)) as u64;
+    assert_eq!(sets.len(), 1, "{v:?}");
+    assert!(
+        (was - half..was).contains(&sets[0]),
+        "{v:?}: the hand at {was} before the cut"
+    );
 }
 
 /// A list open on a recording still being made has open-ended regions; once the

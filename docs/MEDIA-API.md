@@ -890,8 +890,8 @@ that says which part of which track plays where on the timeline (samples at the
 recording's rate from 0); the recorded files are never changed. With a list open the
 soundcheck plays the timeline (place, `soundcheck.seconds`, locate and loops on it; an edit
 is heard within a few blocks), `render` exports through it and the waveform data can be
-read on it (below). **Not yet in this build:** a time-stretched region is silent (its
-peaks are the recorded ones spread over its length).
+read on it (below). A time-stretched region plays slower or faster with its pitch kept
+(its peaks are the recorded ones spread over its length).
 The recorded mix moves follow the sound: a channel's own controls go with its track's regions, the others (main, buses, groups) with the cut lane's; a mix version made with a list open is on that list's timeline (its first line says `edit`).
 Such a version moves with the sound when a ripple moves it, after each step, undo and
 redo, wherever it is kept: a ripple of every lane (`"all"`, or a cut-lane region's)
@@ -907,7 +907,8 @@ for what belongs to no one track); a lane holds **regions** (`{"id", "lane", "in
 "at", "gain_db"?, "mute"?, "name"?, "colour"?, "fade_in"?, "fade_out"?, "speed"?,
 "markers"?}`: `in`/`out` in the lane's recording, `out: null` growing with a recording
 still being made, `at` on the timeline). A new list holds one region a lane, the whole of
-it. Lists are kept as mix versions are: a new one on this machine only (the machine's
+it. Lists are kept as mix versions are: a new one on this machine only unless
+`edit_open` asks for `"store": "library"` (the machine's
 versions folder, `versions/RECORDING/edit.NAME.json`, its history beside it as
 `edit.NAME.undo.jsonl`), one kept with the recording (its folder) opened there; a name in
 both places is the local one. Nothing goes to the library by itself: `edit_store` moves a
@@ -915,14 +916,33 @@ list. **One desk edits a list:** the desk that has a list open holds it (an advi
 on `edit.NAME.lock` beside it, let go when the list is closed, another is opened, another
 recording is loaded or the desk stops; a desk killed holds nothing): another desk of the
 machine is refused `edit_open`, `edit_rename`, `edit_delete` and `edit_store` of it
-meanwhile ("the edit list NAME is open on another desk of this machine"). Commands, all
+meanwhile ("the edit list NAME is open on another desk of this machine"). **One machine
+edits a library list:** a list kept with the recording in the library is held by the
+machine that has it open; the library keeps who that is. On every other machine
+`edit_open`, `edit_rename`, `edit_delete` and `edit_store` of it are refused meanwhile
+("the edit list NAME is open on MACHINE"), and nothing of the list is sent to the library
+from there. It is free again when that machine closes it, or 45 s after that machine
+was last heard. Two machines that open one list within about a second of each other:
+the later one's is closed again (event `edit_opened {"name": null, "closed": NAME,
+"held_by": MACHINE}`; an edit command in that moment answers "the edit list NAME is open
+on MACHINE: closed here"). A list not open on a machine follows the library's copy, so
+it opens as the last machine left it. A list changed on two machines while one could not
+reach the library is never written over: the machine whose copy the library refuses
+keeps its own as a list of its own, `NAME-kept` (`NAME-kept2`, …), stored like any
+other, and takes the library's under the old name; the IDN Node's log says so. Commands, all
 an offline desk's on its loaded recording (a live desk refuses them; with no recording
 loaded they are refused):
 
-- `edit_open {name}` (`Console::edit_open`, `OfflineConfig::edit`, `idn mixer --offline DIR
-  --edit NAME`): opens a list, made if the recording has none of that name; `{}` or
-  `{"name": null}`: none, the recording as recorded. Event `edit_opened {name}`. Loading
-  another recording closes it (`edit_opened {name: null}`). A list opened while the
+- `edit_open {name, store?}` (`Console::edit_open`, `edit_open_in`, `OfflineConfig::edit`,
+  `idn mixer --offline DIR --edit NAME`): opens a list, made if the recording has none of
+  that name, where `store` says: `"local"` (on this machine only; the default) or
+  `"library"` (with the recording, in its folder, as `edit_store` puts it there). For a
+  list that exists, `store` is where it is kept: another is refused ("the edit list NAME
+  is stored … (edit_store moves it)"). `{}` or `{"name": null}`: none, the recording as
+  recorded. Event `edit_opened {name}`. Loading
+  another recording closes it (`edit_opened {name: null}`). A desk started again has no
+  list open until `edit_open` (one the IDN Node starts too; `--edit NAME` opens one at
+  the start). A list opened while the
   recording was being made has its open-ended regions closed at what was recorded when
   the recording finishes (saved, no step of the history, its `rev` the same).
 - `edit {ops: [OP, …], description?, rev?, gesture?}` (`Console::edit_ops`): the ops all
@@ -1251,20 +1271,33 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     keeps presentations, playlists and the like in the library: an entry is `{"id",
     "kind", "name", "item"?, "data"?, "rev"}` (`kind` your word, 1–32 of `a-z 0-9 -`;
     `item` the library item that is its content, uploaded as any file; `data` your JSON,
-    8 KB, 16 deep); folders `{"id", "name", "parent"?}` (8 deep, 2 000 in a set). A set
+    8 KB, 16 deep); folders `{"id", "name", "parent"?, "data"?, "changed"}` (`data` as an
+    entry's; 8 deep, 2 000 in a set). An entry answers the `folder` it is in. A set
     answers `entries`, `folders`, `layout` (`{"": [ids], FOLDER: [ids]}`: every entry,
     folder and media item in one list) and `layout_at` (Unix ms); its `items` stay the
     media items, in layout order. Entries and media items together: at most 50 000 in a
-    set. `Library::set_entry_make(set, kind, name, {"item", "data", "folder", "at"})`,
-    `set_entry_change(set, id, {"rev", "overwrite", "name", "kind", "item", "data"})`
-    (`null` takes `item` or `data` away; a stale `rev` is `changed_elsewhere` with the
-    entry as it is now), `set_entry_delete(set, ids, holder)` (the items stay),
-    `set_folder_make(set, name, {"parent", "at"})`, `set_folder_change(set, id, name,
-    holder)`, `set_folder_delete(set, id, with_contents, holder)` (by default what is in
-    it moves up a level, in its place), `set_layout(set, {"move": [ids], "to", "at"?})`
-    or `set_layout(set, {"folder", "order": [ids]})` (no `rev`: the last one holds; send
-    the `layout_at` you saw and a layout made since comes back as `"replaced": {"at",
-    "by"}`, so you can tell the person) and `set_entries(set, kinds, folder)`; requests
+    set. **At those limits** (measured: one set of 50 000 small entries in 2 000
+    folders, a release build on a small desktop processor with an SSD): `set_entries`
+    for 1 000 ids 11 ms (163 kB answered), for the whole set 115 ms (6.9 MB); the set's
+    full answer 250 ms (8.1 MB); the brief list of sets 2 ms; one entry made or changed
+    about 1 ms, saved (only what changed of the set is written; the index is 4.5 MB on
+    disk); the Node holds about 130 MB more for such a set. Between
+    campuses the set first sent takes about 1 s at each end and 6.5 MB in the place,
+    and a later change to it sends only what changed (a few hundred bytes for one
+    entry). Times grow with the set, roughly in step with its size.
+    `Library::set_entry_make(set, kind, name, {"item", "data", "folder", "at"})`,
+    `set_entry_change(set, id, {"rev", "overwrite", "name", "kind", "item", "data",
+    "folder", "at"})` (`null` takes `item` or `data` away; `folder` moves it there, at
+    `at` or the end, without raising its `rev`; a stale `rev` is `changed_elsewhere` with
+    the entry as it is now), `set_entry_delete(set, ids, holder)` (the items stay),
+    `set_folder_make(set, name, {"parent", "data", "at"})`, `set_folder_change(set, id,
+    {"name"?, "data"?, "holder"?})` (`data` `null` takes it away),
+    `set_folder_delete(set, id, with_contents, holder)` (by default what is in it moves
+    up a level, in its place), `set_layout(set, {"move": [ids], "to", "at"?})` or
+    `set_layout(set, {"folder", "order": [ids]})` (no `rev`: the last one holds; send the
+    `layout_at` you saw and a list's order given since comes back as `"replaced": {"at",
+    "by", "folder"}`, so you can tell the person; a move alone replaces nothing) and
+    `set_entries(set, kinds, folder)`; requests
     `idn.library.set_entry_make`, `set_entry_change`, `set_entry_delete`,
     `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout` and
     `set_entries`, each with `"set"` and `"holder"?` (rights and holder as for the set's
@@ -1272,10 +1305,55 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     kinds (and `entries_all`); `set_items` takes `"folder"` for where `add` puts new items.
     An entry whose item is in the trash answers `"missing": true`; a merged item's
     entries follow the kept item; the item's `sets` (in `duplicates`) name the sets where
-    it is an entry's content. Feed: `set_changed {"what": "entries", "added", "removed",
-    "changed", "conflicts"?}` and `{"what": "layout", "replaced"?}`. A set kept by an
-    overwrite keeps its entries, folders and layout, and `replaced_restore` gives them
-    back.
+    it is an entry's content. A set kept by an overwrite keeps its entries, folders and
+    layout, and `replaced_restore` gives them back.
+  - Sets for a program that keeps many (idn-extensions.md §E.12.11.7):
+    `idn.library.set_entries {"ids"}` (at most 1 000, of any sets) answers `{"entries":
+    [entry + "set"], "missing": [ids]}` (`Library::set_entries_by_id`; an entry of a set
+    you may not see is missing). `sets {"brief": true}` (with or without `"id"`) answers
+    each set without `items`, `entries`, `folders` and `layout`, with `"counts":
+    {"items", "entries", "folders", "kinds": {KIND: n}}` (`Library::sets_brief`,
+    `set_brief(id)` with a `SetCounts`). Each thing in a set keeps when it was put in its
+    list, each list when its order was given, each folder when it changed
+    (`Set::placed_at`, `ordered_at`, `folder_changed_at`); `layout_at` is the newest of
+    them. Two entries kept twice (`conflict_of`) are settled by
+    `idn.library.set_entry_choose {"set", "id",
+    "take": "theirs" | "mine"}` (`Library::set_entry_choose`; `id` either of the two, the
+    first when only one is beside it): the content taken stays under the first's id, the
+    second goes, the other content is kept as a version (`replaced`, `"what": "entry"`;
+    `replaced_restore` gives it back). Feed: every `set_changed` carries `"set"`, `"rev"`
+    and `"seq"`; `{"what": "entries", "added": [{"id", "rev"}], "removed": [ids],
+    "changed": [{"id", "rev"}], "conflicts"?: [{"id", "conflict_of"}], "chosen"?}` and
+    `{"what": "layout", "moved"?, "ordered"?, "folders"?: {"added", "changed",
+    "removed"}, "replaced"?}`; more than 1 000 ids come as several events, all but the
+    last with `"more": true`. `idn.library.set_changes {"since", "set"?}` answers the
+    sets' events after `since` (`{"events", "seq"}`), or `{"reset": true, "seq"}` when
+    some are no longer kept (the last 20 000, not kept through a restart): read the sets
+    again then (`Library::set_changes(since, set)`).
+  - New bytes for an item (idn-extensions.md §E.12.11.7): `Library::replace(id, path,
+    rev, overwrite, progress)` and `replace_bytes(id, bytes, rev, overwrite)`; request
+    `idn.library.replace {"id", "rev"?, "overwrite"?, "content": BASE64}` (at most
+    `MAX_INLINE_BYTES`, 4 MB) answers the item, or `{"id", "rev"?, "overwrite"?, "size"}`
+    answers `{"token", "file_id"}` and the file is pushed as an upload is. The item keeps
+    its id, name, place, title, tags, kind, sets, entries and data; its size and SHA-256
+    change and its `rev` goes up (feed `changed {"what": "file"}`). `rev` is checked when
+    asked and again once the bytes are in (stale: `changed_elsewhere`, the pushed bytes
+    dropped, unless `overwrite`). The old bytes stay as a version for the trash's days
+    (`replaced` lists it with `"file": true, "size"`; `replaced_restore` puts them back,
+    itself a replace) and count as trash for room. The same bytes as now change nothing.
+    Not for a recording, nor in a share whose `write` is off; a viewer may not. The host:
+    `LibraryServer::replace_from(id, path, rev, by)`.
+  - An entry and its file at once: `set_entry_make` and `set_entry_change` take
+    `"content": {"name", "folder"?, "base64"}` (item and entry written together, as one
+    journal record) or `{"name", "folder"?, "size"}` (answers `{"token", "file_id"}`; the
+    entry is made or changed only once the pushed file is in, and `upload_state` then
+    answers `"entry"`; a push given up leaves neither). A change of an entry that has an
+    item replaces that item's bytes, the entry's `rev` the check; otherwise a new item is
+    made in `folder`. `Library::set_entry_make_with_file(set, kind, name, path, folder,
+    more, progress)` and `set_entry_change_with_file(set, id, path, folder, change,
+    progress)`. `set_entry_delete {"ids", "with_items": true}`
+    (`Library::set_entry_delete_with_items`) also puts into the trash each of their items
+    no entry or set holds then (`"trashed": [ids]`, `"kept": [{"id", "why"}]?`).
   - The index is kept as `.library/index.cbor` plus a journal `.library/index.log`
     (CBOR); an index from an earlier release is brought over at the next save, the old
     one kept as `index.json.old`. `idn-node library dump FOLDER` prints it as readable
@@ -1294,6 +1372,51 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     a program hosting a library itself gives a place with
     `LibraryServer::set_sync_place(Some(place))` (`idn_cloud::SyncPlace`);
     the `Place` trait and `FolderPlace` are public in `idn_library::sync`.
+  - Deletes that stay local (idn-extensions.md §E.12.11.7): `idn.library.sync {"set",
+    "mode"?, "deletes": "local"|"travel"}` (`local` for a set newly synced; a set synced
+    before keeps `travel` until changed; `sync {}` answers `"deletes"` per set). With
+    `local` at a campus, an item, a set under the synced one or a set entry deleted at
+    another campus stays here as it is, and one deleted here is deleted nowhere else;
+    either campus having `local` is enough. A folder deleted in a set stays at the other
+    campuses too, with what it holds; here what it held is a level up, and so is what
+    the others put into it later; the folder is not seen here again until it is taken
+    again. Taking a media item out of a set and moves still travel. **For every
+    campus:** `"everywhere": true` on `delete`, `set_delete`, `set_entry_delete` or
+    `set_folder_delete` makes that one delete travel whatever `deletes` says here. What
+    it does where it arrives is that campus's choice per synced set, `sync {"set",
+    "everywhere": "accept"|"refuse"}` (`accept` unless set; `sync {}` answers it):
+    accepted, the thing is deleted there too (an item into that campus's trash; one
+    changed or used there stays, and so does an entry whose item is held in use there,
+    with the folders it is in); refused, it stays. Where it stays it answers
+    `gone_at`. Put back from the trash at a campus that accepted, it is back at that
+    campus only. Event `deleted_elsewhere {"id", "by": {"campus", "name"}}` (for
+    entries and folders `{"id": SET, "ids": [...], "by"}`) where a delete from another
+    campus deleted something here. What this campus deleted does not come
+    back with a later change from elsewhere; it is taken again by restoring it from the
+    trash or with `sync {"set", "rejoin": [ids]}` (as the others have it now), and
+    listed by `idn.library.sync_left {"set"}` → `{"left": [{"id", "what":
+    "item"|"set"|"entry"|"folder", "name", "at"}]}`. Where it stays, the item, set, entry
+    or folder answers `"gone_at": [{"campus", "name", "at"}]` (feed: an item's `changed
+    {"gone_at"}`), and nothing else changes; an item here only as an entry whose bytes
+    are not in the place and which every other campus has let go answers `"state":
+    "not_local", "unavailable": true`, never `failed`. `sync {}` gains per set
+    `"left"`, `"gone_elsewhere"`, `"unavailable"` (counts) and `"out"`. From a program:
+    `LibraryServer::sync_set_with(set, mode, local)`, `sync_rejoin(set, ids)`,
+    `sync_left(set)`.
+  - A set under a synced set left out at a campus: `sync {"set": CHILD, "mode":
+    "off"|"with"}` (`LibraryServer::sync_child(set, with)`). `off`: this campus sends
+    nothing of it or of the sets under it and takes nothing of them; where the others
+    already have it, it stays theirs as it was, and one never shared is not seen there.
+    `with` again: what both sides changed meanwhile is merged.
+  - Between campuses, where a thing is in a set merges by the thing: an entry, folder
+    or media item is in the folder it was put in last, at whichever campus; each list's
+    order is the one given last (a `set_changed {"what": "layout", "replaced": {"at",
+    "by": {"campus"}, "folder"}}` tells the campus whose order of that list was
+    dropped); a folder taken away at one campus stays away unless the other changed it
+    or put something in it since; a choice for an entry kept twice
+    (`set_entry_choose`) travels, the newer of two holding. New bytes for an item
+    (`replace`) travel as a change to it, each campus keeping the bytes it had as a
+    version.
   - A host serving its own library drives its sync without the site: on
     `LibraryServer`, `sync_status()` (the JSON `idn.library.sync` answers),
     `sync_set(set, mode)` and `sync_options(name, index_in_hours, folder, on_demand)`

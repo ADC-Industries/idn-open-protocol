@@ -28,7 +28,7 @@ pub mod play;
 mod tests;
 pub mod warp;
 
-pub use history::{Delta, History, Step};
+pub use history::{Delta, History, Step, Taken, Turn};
 pub use ops::{Op, Outcome, Refused, Ripple};
 
 /// A list's file: `edit.<name>.json` (the library's names for it, so it knows which of a
@@ -725,6 +725,9 @@ pub struct Done {
     pub places: serde_json::Map<String, Value>,
     /// What moved later sound along the timeline, for what else lies on it.
     pub ripples: Vec<Ripple>,
+    /// For each of `ripples`: where what it takes to a cut is kept, or what it puts back
+    /// (none: nothing either way).
+    pub turns: Vec<Turn>,
 }
 
 impl Done {
@@ -785,7 +788,7 @@ impl Edit {
         dir.clone_into(&mut self.dir);
     }
 
-    fn done(&self, d: &Delta, out: Outcome, description: String) -> Done {
+    fn done(&self, d: &Delta, out: Outcome, turns: Vec<Turn>, description: String) -> Done {
         let (changed, removed, added) = d.ids();
         Done {
             rev: self.list.rev,
@@ -796,6 +799,7 @@ impl Edit {
             markers: d.markers.is_some(),
             places: out.places,
             ripples: out.ripples,
+            turns,
         }
     }
 
@@ -838,17 +842,20 @@ impl Edit {
         };
         if delta.is_empty() && !again {
             self.gesture = None;
-            return Ok(self.done(&delta, out, description));
+            return Ok(self.done(&delta, out, Vec::new(), description));
         }
         work.rev = self.list.rev + 1;
         let step = Step::new(&description, ops.len(), delta, out.ripples.clone());
         // (A gesture's next command: what its last one moved goes back first.)
         let mut out = out;
+        let mut turns = Vec::new();
         if again && let Some(last) = self.history.last() {
             let mut all = Ripple::all_back(&last.ripples);
             all.append(&mut out.ripples);
             out.ripples = all;
+            turns = last.turns_back();
         }
+        let fresh = step.ripples.len();
         work.save(&self.dir).map_err(Refused::io)?;
         // (What the client sees changed by this command: from the list as it had it.)
         let seen = Delta::between(&self.list, &work);
@@ -862,7 +869,9 @@ impl Edit {
             .save(&self.dir, &self.list.edit)
             .map_err(Refused::io)?;
         self.gesture = gesture.map(str::to_owned);
-        Ok(self.done(&seen, out, description))
+        let at = self.history.position() - 1;
+        turns.extend((0..fresh).map(|ripple| Turn::Forth { step: at, ripple }));
+        Ok(self.done(&seen, out, turns, description))
     }
 
     fn walk(&mut self, steps: usize, back: bool) -> Result<Done, Refused> {
@@ -870,6 +879,7 @@ impl Edit {
         let mut work = self.list.clone();
         let mut description = String::new();
         let mut ripples = Vec::new();
+        let mut turns = Vec::new();
         let mut n = 0;
         while n < steps.max(1) {
             let step = if back {
@@ -881,9 +891,11 @@ impl Edit {
             if back {
                 step.delta.back(&mut work);
                 ripples.extend(Ripple::all_back(&step.ripples));
+                turns.extend(step.turns_back());
             } else {
                 step.delta.forth(&mut work);
                 ripples.extend(step.ripples.iter().cloned());
+                turns.extend(step.turns_forth(self.history.position() - 1));
             }
             step.description.clone_into(&mut description);
             n += 1;
@@ -907,7 +919,24 @@ impl Edit {
             ripples,
             ..Outcome::default()
         };
-        Ok(self.done(&seen, out, description))
+        Ok(self.done(&seen, out, turns, description))
+    }
+
+    /// What the ripples of steps took to a cut (§M.37), kept with those steps (by their
+    /// place in the history) so an undo puts it back: while the list is still at `rev`
+    /// (a change made since leaves them as they are).
+    pub fn keep_taken(&mut self, rev: u64, taken: BTreeMap<usize, Vec<Taken>>) -> io::Result<()> {
+        if self.list.rev != rev {
+            return Ok(());
+        }
+        let mut any = false;
+        for (i, t) in taken {
+            any |= self.history.set_taken(i, t);
+        }
+        if any {
+            self.history.save(&self.dir, &self.list.edit)?;
+        }
+        Ok(())
     }
 
     /// The last `steps` steps (1 at least) turned back.

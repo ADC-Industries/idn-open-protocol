@@ -33,6 +33,10 @@ pub enum Event<'a> {
 /// Called with each [`Event`], on the keeper's threads (keep it short).
 type Watch = Arc<dyn Fn(&Kept, Event<'_>) + Send + Sync>;
 
+/// Takes the secrets out of a line of the program's output before it is logged or kept
+/// as its last line.
+type Mask = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// The program a [`Keeper`] runs, and how.
 #[derive(Clone)]
 pub struct ChildSpec {
@@ -43,6 +47,7 @@ pub struct ChildSpec {
     foreign: bool,
     goodbye: Option<Duration>,
     log_as: Option<String>,
+    mask: Option<Mask>,
     watch: Option<Watch>,
 }
 
@@ -57,6 +62,7 @@ impl ChildSpec {
             foreign: false,
             goodbye: None,
             log_as: None,
+            mask: None,
             watch: None,
         }
     }
@@ -96,6 +102,14 @@ impl ChildSpec {
     /// Each line of its error output, and why it ended, to the log as `"{prefix}: …"`.
     pub fn log_as(mut self, prefix: &str) -> ChildSpec {
         self.log_as = Some(prefix.to_owned());
+        self
+    }
+
+    /// `f` run over each line of its output, and over why it ended, before they reach the
+    /// log or its last line ([`BridgeState`]'s `line`): for a program that repeats secrets
+    /// it was given. ([`ChildSpec::watch`] still gets the line as it is.)
+    pub fn mask(mut self, f: impl Fn(&str) -> String + Send + Sync + 'static) -> ChildSpec {
+        self.mask = Some(Arc::new(f));
         self
     }
 
@@ -275,8 +289,13 @@ fn keep(spec: &ChildSpec, kept: &Arc<Kept>) {
             w(kept, e);
         }
     };
+    let masked = |t: &str| spec.mask.as_ref().map_or_else(|| t.to_owned(), |m| m(t));
     let log = |what: &str| {
         if let Some(p) = &spec.log_as {
+            let what = spec
+                .mask
+                .as_ref()
+                .map_or_else(|| what.to_owned(), |m| m(what));
             crate::log::log(&format!("{p}: {what}"));
         }
     };
@@ -292,7 +311,7 @@ fn keep(spec: &ChildSpec, kept: &Arc<Kept>) {
                     let mut n = kept.st.lock_ok();
                     n.up = false;
                     n.since = Instant::now();
-                    n.line = last_line(&why);
+                    n.line = last_line(&masked(&why));
                     n.next = Some(Instant::now() + NOT_STARTED_WAIT);
                 }
                 log(&why);
@@ -331,22 +350,24 @@ fn keep(spec: &ChildSpec, kept: &Arc<Kept>) {
             ),
         ] {
             let Some(out) = out else { continue };
-            let (k, w, prefix, tx) = (
+            let (k, w, prefix, tx, mask) = (
                 kept.clone(),
                 spec.watch.clone(),
                 spec.log_as.clone().filter(|_| error_output),
                 done_tx.clone(),
+                spec.mask.clone(),
             );
             read_lines(out, move |l| {
+                let shown = mask.as_ref().map_or_else(|| l.to_owned(), |m| m(l));
                 {
                     let mut n = k.st.lock_ok();
                     if error_output || !n.line_err {
-                        n.line = last_line(l);
+                        n.line = last_line(&shown);
                         n.line_err |= error_output;
                     }
                 }
                 if let Some(p) = &prefix {
-                    crate::log::log(&format!("{p}: {l}"));
+                    crate::log::log(&format!("{p}: {shown}"));
                 }
                 if let Some(w) = &w {
                     w(

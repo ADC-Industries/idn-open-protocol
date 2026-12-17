@@ -193,6 +193,62 @@ impl VersionLine {
             }
         }
     }
+
+    /// A line as [`Self::json`] gives it (`None`: not one).
+    pub fn of(v: &Value) -> Option<VersionLine> {
+        let at = v["at"].as_u64()?;
+        if let Some(set) = v.get("set") {
+            return Some(VersionLine::Set {
+                at,
+                set: set.clone(),
+            });
+        }
+        let paths: Vec<Keys> = v["release"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(keys_of)
+            .filter(|k| !k.is_empty())
+            .collect();
+        (!paths.is_empty()).then_some(VersionLine::Release { at, paths })
+    }
+
+    /// The line in two at its sample: the part of the controls `moves` names not, and
+    /// the part it names (a line all of one kind whole, on its side).
+    fn split(
+        self,
+        moves: impl Fn(&[String]) -> bool,
+    ) -> (Option<VersionLine>, Option<VersionLine>) {
+        match self {
+            VersionLine::Set { at, set } => {
+                let (go, stay): (Vec<_>, Vec<_>) =
+                    leaves(&set).into_iter().partition(|(k, _)| moves(k));
+                if go.is_empty() {
+                    (Some(VersionLine::Set { at, set }), None)
+                } else if stay.is_empty() {
+                    (None, Some(VersionLine::Set { at, set }))
+                } else {
+                    (
+                        Some(VersionLine::Set {
+                            at,
+                            set: from_leaves(stay),
+                        }),
+                        Some(VersionLine::Set {
+                            at,
+                            set: from_leaves(go),
+                        }),
+                    )
+                }
+            }
+            VersionLine::Release { at, paths } => {
+                let (go, stay): (Vec<Keys>, Vec<Keys>) = paths.into_iter().partition(|p| moves(p));
+                let part = |paths: Vec<Keys>| {
+                    (!paths.is_empty()).then_some(VersionLine::Release { at, paths })
+                };
+                (part(stay), part(go))
+            }
+        }
+    }
 }
 
 /// A mix version, as its file holds it.
@@ -445,8 +501,20 @@ impl Version {
     /// others is split in two, the others' part staying. Nothing goes before 0. Whether
     /// any line moved.
     pub fn rippled(&mut self, from: u64, by: i64, moves: impl Fn(&[String]) -> bool) -> bool {
+        self.rippled_taking(from, by, moves).0
+    }
+
+    /// As [`Self::rippled`]; with the parts of lines a ripple that closes a span took to
+    /// the cut (those in the span, of the controls it moves), where they were: what
+    /// [`Self::unrippled`] puts back.
+    pub fn rippled_taking(
+        &mut self,
+        from: u64,
+        by: i64,
+        moves: impl Fn(&[String]) -> bool,
+    ) -> (bool, Vec<VersionLine>) {
         if by == 0 {
-            return false;
+            return (false, Vec::new());
         }
         let cut = from.saturating_add_signed(by.min(0));
         let place = |at: u64| {
@@ -459,49 +527,78 @@ impl Version {
             }
         };
         let mut moved = false;
+        let mut taken = Vec::new();
         let mut out = Vec::with_capacity(self.lines.len());
         for l in std::mem::take(&mut self.lines) {
-            let Some(to) = place(l.at()).filter(|t| *t != l.at()) else {
+            let at = l.at();
+            let Some(to) = place(at) else {
                 out.push(l);
                 continue;
             };
-            match l {
-                VersionLine::Set { at, set } => {
-                    let (go, stay): (Vec<_>, Vec<_>) =
-                        leaves(&set).into_iter().partition(|(k, _)| moves(k));
-                    if go.is_empty() {
-                        out.push(VersionLine::Set { at, set });
-                    } else if stay.is_empty() {
-                        moved = true;
-                        out.push(VersionLine::Set { at: to, set });
-                    } else {
-                        moved = true;
-                        out.push(VersionLine::Set {
-                            at,
-                            set: from_leaves(stay),
-                        });
-                        out.push(VersionLine::Set {
-                            at: to,
-                            set: from_leaves(go),
-                        });
-                    }
+            let closed = (cut..from).contains(&at);
+            if to == at {
+                // (Where it is already: kept whole. In the span, its part taken all the same.)
+                if closed && let (_, Some(go)) = l.clone().split(&moves) {
+                    taken.push(go);
                 }
-                VersionLine::Release { at, paths } => {
-                    let (go, stay): (Vec<Keys>, Vec<Keys>) =
-                        paths.into_iter().partition(|p| moves(p));
-                    if !stay.is_empty() {
-                        out.push(VersionLine::Release { at, paths: stay });
-                    }
-                    if !go.is_empty() {
-                        moved = true;
-                        out.push(VersionLine::Release { at: to, paths: go });
-                    }
+                out.push(l);
+                continue;
+            }
+            let (stay, go) = l.split(&moves);
+            out.extend(stay);
+            if let Some(mut go) = go {
+                if closed {
+                    taken.push(go.clone());
                 }
+                *go.at_mut() = to;
+                out.push(go);
+                moved = true;
             }
         }
         self.lines = out;
         self.sort();
-        moved
+        (moved, taken)
+    }
+
+    /// A ripple that closed a span turned back (it opened again): the lines from sample
+    /// `from` (where it was cut) on moved by `by` (the span's length) as
+    /// [`Self::rippled`] moves them, but those of `taken` ([`Self::rippled_taking`]'s)
+    /// still at the cut put back where they were. Whether any line moved.
+    pub fn unrippled(
+        &mut self,
+        from: u64,
+        by: i64,
+        taken: &[VersionLine],
+        moves: impl Fn(&[String]) -> bool,
+    ) -> bool {
+        if taken.is_empty() {
+            return self.rippled(from, by, moves);
+        }
+        // (The lines at the cut split as the ripple split them: each taken is one line.)
+        let mut lines = Vec::with_capacity(self.lines.len() + taken.len());
+        for l in std::mem::take(&mut self.lines) {
+            if l.at() == from {
+                let (stay, go) = l.split(&moves);
+                lines.extend(stay);
+                lines.extend(go);
+            } else {
+                lines.push(l);
+            }
+        }
+        let mut back = Vec::new();
+        for t in taken {
+            let mut there = t.clone();
+            *there.at_mut() = from;
+            if let Some(i) = lines.iter().position(|l| *l == there) {
+                lines.remove(i);
+                back.push(t.clone());
+            }
+        }
+        self.lines = lines;
+        let moved = self.rippled(from, by, moves);
+        let put = !back.is_empty();
+        self.add(back);
+        moved || put
     }
 
     /// The moves to play: `recorded` with this version over them. A leaf the version
@@ -815,6 +912,83 @@ mod tests {
             !all.clone()
                 .rippled(200, 1000, |k| k.first().is_some_and(|t| t == "main"))
         );
+    }
+
+    /// A ripple that closes a span says what it took to the cut (a line's part of the
+    /// controls it moves, one at the cut itself too); turned back with that, every line
+    /// is where it was, also one of other controls and one that came from the span's end.
+    /// Turned back without it, what it took waits where the span ends.
+    #[test]
+    fn a_ripple_turned_back_puts_what_it_took_back() {
+        let mut all = Version::new("a", 48_000);
+        all.add([
+            VersionLine::Set {
+                at: 50,
+                set: fader(0, 0, -1.0).set,
+            },
+            VersionLine::Set {
+                at: 100,
+                set: json!({"channels": {"0": {"fader": -2.0}, "1": {"fader": -5.0}}}),
+            },
+            VersionLine::Set {
+                at: 150,
+                set: json!({"channels": {"0": {"fader": -3.0}, "1": {"fader": -6.0}}}),
+            },
+            VersionLine::Release {
+                at: 170,
+                paths: vec![keys_of("channels.0.fader")],
+            },
+            VersionLine::Set {
+                at: 200,
+                set: fader(0, 0, -4.0).set,
+            },
+            VersionLine::Set {
+                at: 250,
+                set: fader(0, 0, -7.0).set,
+            },
+        ]);
+        let ch0 = |k: &[String]| k.get(1).is_some_and(|n| n == "0");
+        // The first channel's controls: 100 to 200 cut away.
+        let mut v = all.clone();
+        let (moved, taken) = v.rippled_taking(200, -100, ch0);
+        assert!(moved);
+        assert_eq!(
+            taken,
+            [
+                VersionLine::Set {
+                    at: 100,
+                    set: json!({"channels": {"0": {"fader": -2.0}}})
+                },
+                VersionLine::Set {
+                    at: 150,
+                    set: json!({"channels": {"0": {"fader": -3.0}}})
+                },
+                VersionLine::Release {
+                    at: 170,
+                    paths: vec![keys_of("channels.0.fader")]
+                },
+            ]
+        );
+        let ats = |v: &Version| v.lines.iter().map(VersionLine::at).collect::<Vec<u64>>();
+        assert_eq!(ats(&v), [50, 100, 100, 100, 100, 150, 150]);
+        // (As a file keeps them.)
+        let taken: Vec<VersionLine> = taken
+            .iter()
+            .map(|l| VersionLine::of(&l.json()).unwrap())
+            .collect();
+        let mut back = v.clone();
+        assert!(back.unrippled(100, 100, &taken, ch0));
+        let want = Player::new(base(), &all.over(&base(), &recorded()));
+        let got = Player::new(base(), &back.over(&base(), &recorded()));
+        for t in [50, 99, 100, 149, 150, 169, 170, 199, 200, 249, 250, 400] {
+            assert_eq!(got.at(t), want.at(t), "at {t}");
+        }
+        // (The lines at 100 and 150 split as the ripple split them: one sample each.)
+        assert_eq!(ats(&back), [50, 100, 100, 150, 150, 170, 200, 250]);
+        // Without it: what it took waits where the span ends.
+        let mut plain = v.clone();
+        assert!(plain.rippled(100, 100, ch0));
+        assert_eq!(ats(&plain), [50, 100, 150, 200, 200, 200, 200, 250]);
     }
 
     #[test]

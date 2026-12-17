@@ -3,8 +3,14 @@
 //! by being in a set; an item may be in any number. Requests: `sets`, `set_make`,
 //! `set_change`, `set_items`, `set_delete`, and for what a set holds beside media items
 //! `set_entries`, `set_entry_make`, `set_entry_change`, `set_entry_delete`,
-//! `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout`
-//! ([`crate::kinds`]); changes on the feed as `set_changed`.
+//! `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout`,
+//! `set_entry_choose` ([`crate::kinds`]); changes on the feed as `set_changed`, and the
+//! sets' events alone, to catch up, from `set_changes`.
+//!
+//! Where a thing is, and each list's order, carry their own times ([`Set::placed`],
+//! [`Set::ordered`], [`SetFolder::changed`]): every call that puts a thing in a list
+//! stamps it, every call that gives a list's order stamps that list, so two changes
+//! elsewhere merge thing by thing ([`crate::sync`]).
 //!
 //! Entries and folders (idn-extensions.md §E.12.11.6): a set also holds a program's own
 //! entries ([`SetEntry`]: a presentation, a playlist; its content an item of the library)
@@ -25,9 +31,12 @@
 //!
 //! Every change raises the set's `rev` and is told on the feed as `set_changed` with
 //! `{"what", "rev", …}`: `what` one of `made`, `renamed`, `moved`, `items`, `order`,
-//! `rights`, `holder`, `restored`, `deleted`, `entries` (`added`, `removed`, `changed`,
-//! and `conflicts` when some are), `layout` (and `replaced` when it replaced a newer
-//! layout than its maker saw). A set whose child sets changed (one made,
+//! `rights`, `holder`, `restored`, `deleted`, `entries` (`added` and `changed` as
+//! `[{"id", "rev"}]`, `removed`, and `conflicts` and `chosen` when some are), `layout`
+//! (`moved`, `ordered`, `folders`, and `replaced` when it replaced a list's order made
+//! since its maker saw it). Each names its `set`; one names at most
+//! [`MAX_SET_EVENT_IDS`] ids, a bigger change told as several (all but the last with
+//! `"more": true`). A set whose child sets changed (one made,
 //! moved in or out, reordered, deleted) is told as `order` with its `children`; a set
 //! whose items only changed order as `order` with the items' `order`; `items` carries the
 //! ids `added` and `removed`; `restored`: given back what a version had
@@ -36,8 +45,9 @@
 //! kept as a version then.
 
 use crate::index::{
-    self, Index, MAX_SET_DEPTH, MAX_SET_ENTRY_KIND, MAX_SET_ENTRY_NAME, MAX_SET_FOLDER_DEPTH,
-    MAX_SET_FOLDERS, MAX_SET_ITEMS, MAX_SETS, Replaced, Rights, Set, SetEntry, SetFolder,
+    self, Index, MAX_SET_DEPTH, MAX_SET_ENTRIES_ASKED, MAX_SET_ENTRY_KIND, MAX_SET_ENTRY_NAME,
+    MAX_SET_EVENT_IDS, MAX_SET_FOLDER_DEPTH, MAX_SET_FOLDERS, MAX_SET_ITEMS, MAX_SETS, Replaced,
+    Rights, Set, SetEntry, SetFolder,
 };
 use crate::merge::Rev;
 use crate::server::{Caller, LibraryServer};
@@ -81,6 +91,8 @@ pub(crate) fn request(
             | kinds::SET_FOLDER_CHANGE
             | kinds::SET_FOLDER_DELETE
             | kinds::SET_LAYOUT
+            | kinds::SET_ENTRY_CHOOSE
+            | kinds::SET_CHANGES
     ) {
         return None;
     }
@@ -88,6 +100,8 @@ pub(crate) fn request(
     let r = match kind {
         kinds::SETS => return Some(ix.sets_answer(who, v)),
         kinds::SET_ENTRIES => return Some(ix.set_entries_answer(who, v)),
+        kinds::SET_CHANGES => return Some(ix.set_changes_answer(who, v)),
+        kinds::SET_ENTRY_CHOOSE => ix.set_entry_choose(who, v),
         kinds::SET_MAKE => ix.set_make(who, v),
         kinds::SET_ENTRY_MAKE => ix.set_entry_make(who, v),
         kinds::SET_ENTRY_CHANGE => {
@@ -396,18 +410,41 @@ fn layout_by(who: &Caller, v: &Value) -> Option<Value> {
 }
 
 /// Set `s`'s layout changed now by `who` with request `v`: its `layout_at` (always later
-/// than the one before) and `layout_by`.
-fn stamp_layout(s: &mut Set, who: &Caller, v: &Value) {
-    s.layout_at = idn_common::epoch::millis().max(s.layout_at + 1);
+/// than every time it holds) and `layout_by`. That time, to stamp what changed with.
+fn stamp_layout(s: &mut Set, who: &Caller, v: &Value) -> u64 {
+    let at = s.time_now();
+    s.layout_at = at;
     s.layout_by = layout_by(who, v);
+    at
+}
+
+/// Stamps what changed in set `s`'s layout since it was `was` ([`Set::stamp_since`]),
+/// and when anything did, who changed it (`who` with request `v`).
+fn stamp_moves(
+    s: &mut Set,
+    was: &BTreeMap<String, Vec<String>>,
+    who: &Caller,
+    v: &Value,
+) -> index::Stamped {
+    let at = s.time_now();
+    let st = s.stamp_since(was, at);
+    if st.any {
+        s.layout_by = layout_by(who, v);
+    }
+    st
 }
 
 /// Set `s`'s entries, folders and media items in layout order, each folder followed by
-/// what it holds.
-fn set_walk(s: &Set) -> Vec<&str> {
-    fn walk<'a>(s: &'a Set, key: &str, seen: &mut HashSet<&'a str>, out: &mut Vec<&'a str>) {
+/// what it holds, each with the list it is in ("" the top).
+fn set_walk_in(s: &Set) -> Vec<(&str, &str)> {
+    fn walk<'a>(
+        s: &'a Set,
+        key: &'a str,
+        seen: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a str, &'a str)>,
+    ) {
         for id in s.layout.get(key).into_iter().flatten() {
-            out.push(id);
+            out.push((id, key));
             if s.folders.contains_key(id) && seen.insert(id) {
                 walk(s, id, seen, out);
             }
@@ -416,6 +453,57 @@ fn set_walk(s: &Set) -> Vec<&str> {
     let mut out = Vec::new();
     walk(s, "", &mut HashSet::new(), &mut out);
     out
+}
+
+/// Lists `fields` (each a field's name and its values) cut into parts of at most
+/// [`MAX_SET_EVENT_IDS`] values all together, each part with every field (empty where
+/// none is left): what one event tells. One part at least.
+fn in_parts(fields: Vec<(&str, Vec<Value>)>) -> Vec<serde_json::Map<String, Value>> {
+    let empty: serde_json::Map<String, Value> = fields
+        .iter()
+        .map(|(k, _)| ((*k).to_owned(), json!([])))
+        .collect();
+    let (mut parts, mut part, mut n) = (Vec::new(), empty.clone(), 0);
+    for (k, values) in fields {
+        for x in values {
+            if n == MAX_SET_EVENT_IDS {
+                parts.push(std::mem::replace(&mut part, empty.clone()));
+                n = 0;
+            }
+            if let Some(Value::Array(a)) = part.get_mut(k) {
+                a.push(x);
+            }
+            n += 1;
+        }
+    }
+    parts.push(part);
+    parts
+}
+
+/// What a change of a set's layout tells on the feed ([`Index::set_tell_layout`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LayoutTold {
+    /// Things put in another list.
+    pub moved: Vec<String>,
+    /// Lists whose order was given ("" the top).
+    pub ordered: Vec<String>,
+    /// Folders made, changed (name or data) and deleted.
+    pub folders_added: Vec<String>,
+    pub folders_changed: Vec<String>,
+    pub folders_removed: Vec<String>,
+    /// A list's order given since the caller last saw the layout, that this change
+    /// replaced: `{"at", "by", "folder"}`.
+    pub replaced: Option<Value>,
+}
+
+impl From<index::Stamped> for LayoutTold {
+    fn from(st: index::Stamped) -> LayoutTold {
+        LayoutTold {
+            moved: st.moved,
+            ordered: st.ordered,
+            ..Default::default()
+        }
+    }
 }
 
 /// Entries of set `s` whose `conflict_of` is one of `ids`: their pairing ended (a
@@ -557,24 +645,85 @@ impl Index {
 
     /// Set `s` as answered: its items as they are now; its entries and folders in layout
     /// order, each entry's item through its aliases (`"missing": true` when that item is
-    /// in the trash or gone); its layout with its media items as they are now.
+    /// in the trash or gone) and the folder it is in; its layout with its media items as
+    /// they are now. (Not the times of each thing and list: the sync's.)
     pub(crate) fn set_json(&self, s: &Set) -> Value {
         let mut v = s.to_json();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("placed");
+            o.remove("ordered");
+        }
         v["items"] = json!(self.set_items_now(&s.items));
-        let walk = set_walk(s);
+        let walk = set_walk_in(s);
         v["entries"] = json!(
             walk.iter()
-                .filter_map(|x| s.entries.get(*x))
-                .map(|e| self.entry_json(e))
+                .filter_map(|(x, f)| Some((s.entries.get(*x)?, *f)))
+                .map(|(e, f)| self.entry_json_in(e, f))
                 .collect::<Vec<_>>()
         );
         v["folders"] = json!(
             walk.iter()
-                .filter_map(|x| s.folders.get(*x))
-                .map(SetFolder::to_json)
+                .filter_map(|(x, _)| s.folders.get(*x))
+                .map(|f| self.folder_json(f))
                 .collect::<Vec<_>>()
         );
         v["layout"] = self.layout_now(s);
+        if let Some(g) = self.far_gone.get(&s.id) {
+            v["gone_at"] = g.clone();
+        }
+        v
+    }
+
+    /// Folder `f` as answered: with the campuses that no longer have it, when it stays
+    /// here after a delete elsewhere (`"gone_at"`).
+    pub(crate) fn folder_json(&self, f: &SetFolder) -> Value {
+        let mut v = f.to_json();
+        if let Some(g) = self.far_gone.get(&f.id) {
+            v["gone_at"] = g.clone();
+        }
+        v
+    }
+
+    /// Set `s` as answered without what it holds (`items`, `entries`, `folders`,
+    /// `layout`), made without copying any of that.
+    fn set_head_json(&self, s: &Set) -> Value {
+        let mut v = json!({"id": s.id, "name": s.name, "parent": s.parent,
+            "holder": s.holder, "children": s.children,
+            "rights": s.rights.as_ref().map(Rights::to_json), "rev": s.rev,
+            "layout_at": s.layout_at});
+        if let Some(b) = &s.layout_by {
+            v["layout_by"] = b.clone();
+        }
+        if let Some(g) = self.far_gone.get(&s.id) {
+            v["gone_at"] = g.clone();
+        }
+        v
+    }
+
+    /// Set `s` as answered briefly: without what it holds, with how much it holds,
+    /// `"counts": {"items", "entries", "folders", "kinds": {KIND: n}}` (its items as they
+    /// are now; its entries by kind).
+    fn set_brief_json(&self, s: &Set) -> Value {
+        let mut kinds: BTreeMap<&str, u64> = BTreeMap::new();
+        for e in s.entries.values() {
+            *kinds.entry(e.kind.as_str()).or_default() += 1;
+        }
+        let mut v = self.set_head_json(s);
+        v["counts"] = json!({"items": self.set_items_now(&s.items).len(),
+            "entries": s.entries.len(), "folders": s.folders.len(), "kinds": kinds});
+        v
+    }
+
+    /// Entry `e` of set `s` as answered ([`entry_json`](Self::entry_json)), with the
+    /// folder it is in (`"folder"`, "" the top).
+    pub(crate) fn entry_in(&self, s: &Set, e: &SetEntry) -> Value {
+        self.entry_json_in(e, s.list_of(&e.id).unwrap_or(""))
+    }
+
+    /// Entry `e` as answered ([`entry_json`](Self::entry_json)), with `"folder"`.
+    fn entry_json_in(&self, e: &SetEntry, folder: &str) -> Value {
+        let mut v = self.entry_json(e);
+        v["folder"] = json!(folder);
         v
     }
 
@@ -582,6 +731,9 @@ impl Index {
     /// item isn't in the library now (in the trash, or gone).
     pub(crate) fn entry_json(&self, e: &SetEntry) -> Value {
         let mut v = e.to_json();
+        if let Some(g) = self.far_gone.get(&e.id) {
+            v["gone_at"] = g.clone();
+        }
         if let Some(i) = &e.item {
             let now = self.resolve(i);
             v["item"] = json!(now);
@@ -636,16 +788,26 @@ impl Index {
     }
 
     /// `sets {}`: every set `who` may see, parents before children, and the top-level
-    /// ones in order; `sets {"id"}`: that set. `"kinds"`: only entries of those kinds.
+    /// ones in order; `sets {"id"}`: that set. `"kinds"`: only entries of those kinds;
+    /// `"brief": true`: each without what it holds, with its counts
+    /// ([`set_brief_json`](Self::set_brief_json)).
     fn sets_answer(&self, who: &Caller, v: &Value) -> Result<Value, String> {
         let kinds = kinds_asked(v);
         let kinds = kinds.as_deref();
+        let brief = v["brief"] == true;
+        let answer = |s: &Set| {
+            if brief {
+                self.set_brief_json(s)
+            } else {
+                self.set_json_of(s, kinds)
+            }
+        };
         if let Some(id) = v["id"].as_str() {
             return self
                 .sets
                 .get(id)
                 .filter(|_| self.may_see_set(who, id))
-                .map(|s| self.set_json_of(s, kinds))
+                .map(answer)
                 .ok_or_else(|| NO_SUCH_SET.to_owned());
         }
         let mut seen = HashSet::new();
@@ -668,7 +830,7 @@ impl Index {
             .iter()
             .filter(|s| self.may_see_set(who, s))
             .filter_map(|s| self.sets.get(s))
-            .map(|s| self.set_json_of(s, kinds))
+            .map(answer)
             .collect();
         let top: Vec<&String> = self
             .top_sets
@@ -692,7 +854,7 @@ impl Index {
     /// Set `id`, which `who` changes with request `v` (its `rev` not looked at): refused
     /// when not there or not seen ("no such set"), not theirs to change, or owned by
     /// another holder.
-    fn set_to_edit(&self, who: &Caller, v: &Value, id: &str) -> Result<&Set, String> {
+    pub(crate) fn set_to_edit(&self, who: &Caller, v: &Value, id: &str) -> Result<&Set, String> {
         let s = self
             .sets
             .get(id)
@@ -722,7 +884,7 @@ impl Index {
     fn set_siblings(&mut self, parent: Option<&str>) -> Option<&mut Vec<String>> {
         match parent {
             None => Some(&mut self.top_sets),
-            Some(p) => self.sets.get_mut(p).map(|s| &mut s.children),
+            Some(p) => self.sets.edit(p).map(|(s, _)| &mut s.children),
         }
     }
 
@@ -739,7 +901,7 @@ impl Index {
 
     /// Set `id`'s `rev` raised by one: the new one (0: no such set).
     fn set_raise(&mut self, id: &str) -> u64 {
-        self.sets.get_mut(id).map_or(0, |s| {
+        self.sets.edit(id).map_or(0, |(s, _)| {
             s.rev += 1;
             s.rev
         })
@@ -888,13 +1050,13 @@ impl Index {
         let mut told: Vec<(&str, Value)> = Vec::new();
         let mut parents_changed: Vec<String> = Vec::new();
         if let Some(n) = name {
-            if let Some(x) = self.sets.get_mut(&id) {
+            if let Some((x, _)) = self.sets.edit(&id) {
                 x.name = n;
             }
             told.push(("renamed", json!({})));
         }
         if let Some(h) = new_holder {
-            if let Some(x) = self.sets.get_mut(&id) {
+            if let Some((x, _)) = self.sets.edit(&id) {
                 x.holder = h.clone();
             }
             told.push(("holder", json!({ "holder": h })));
@@ -919,7 +1081,7 @@ impl Index {
                 .cloned()
                 .unwrap_or_default();
             if old != new || before != after {
-                if let Some(x) = self.sets.get_mut(&id) {
+                if let Some((x, _)) = self.sets.edit(&id) {
                     x.parent = new.clone();
                 }
                 told.push(("moved", json!({ "parent": new })));
@@ -934,7 +1096,7 @@ impl Index {
             }
         }
         if let Some(r) = rights {
-            if let Some(x) = self.sets.get_mut(&id) {
+            if let Some((x, _)) = self.sets.edit(&id) {
                 x.rights = r;
             }
             told.push(("rights", json!({})));
@@ -1084,9 +1246,15 @@ impl Index {
                 .ne(now.iter().filter(|x| before.contains(x)));
             (added, removed, reordered)
         };
+        // (What was put in a list, and the lists whose order changed, stamped; the
+        // layout's time with them.)
+        let lists = self.sets[&id].layout.clone();
         self.set_items_put(&id, now, &folder, &added);
-        if reordered && let Some(x) = self.sets.get_mut(&id) {
-            stamp_layout(x, who, v);
+        if let Some(x) = self.sets.get_mut(&id) {
+            let st = stamp_moves(x, &lists, who, v);
+            if reordered && !st.any {
+                stamp_layout(x, who, v);
+            }
         }
         let rev = self.set_raise(&id);
         if added.is_empty() && removed.is_empty() {
@@ -1129,9 +1297,10 @@ impl Index {
     }
 
     /// Tells set `id`'s entries changed (at revision `rev`) on the feed: `{"what":
-    /// "entries", "rev", "added", "removed", "changed"}`, and `"conflicts"`: those added or
-    /// changed that are the second of two entries changed at once (their `conflict_of`),
-    /// when there are any.
+    /// "entries", "rev", "added", "removed", "changed"}` (`added` and `changed` as `[{"id",
+    /// "rev"}]`), and `"conflicts"`: those added or changed that are the second of two
+    /// entries changed at once (`[{"id", "conflict_of"}]`), when there are any. In parts
+    /// of at most [`MAX_SET_EVENT_IDS`] ids ([`set_tell_parts`](Self::set_tell_parts)).
     pub(crate) fn set_tell_entries(
         &mut self,
         id: &str,
@@ -1140,29 +1309,104 @@ impl Index {
         removed: &[String],
         changed: &[String],
     ) {
-        let conflicts: Vec<&String> = self.sets.get(id).map_or_else(Vec::new, |s| {
-            added
-                .iter()
-                .chain(changed)
-                .filter(|e| s.entries.get(*e).is_some_and(|e| e.conflict_of.is_some()))
+        self.set_tell_entries_chosen(id, rev, added, removed, changed, None);
+    }
+
+    /// [`set_tell_entries`](Self::set_tell_entries), and `"chosen"`: the entry a choice
+    /// between two kept twice settled ([`set_entry_choose`](Self::set_entry_choose)).
+    pub(crate) fn set_tell_entries_chosen(
+        &mut self,
+        id: &str,
+        rev: u64,
+        added: &[String],
+        removed: &[String],
+        changed: &[String],
+        chosen: Option<&str>,
+    ) {
+        let s = self.sets.get(id);
+        let with_rev = |ids: &[String]| -> Vec<Value> {
+            ids.iter()
+                .map(|e| {
+                    let r = s.and_then(|s| s.entries.get(e)).map_or(0, |e| e.rev);
+                    json!({"id": e, "rev": r})
+                })
                 .collect()
-        });
-        let mut more = json!({"added": added, "removed": removed, "changed": changed});
-        if !conflicts.is_empty() {
-            more["conflicts"] = json!(conflicts);
+        };
+        let fields = vec![
+            ("added", with_rev(added)),
+            ("removed", removed.iter().map(|r| json!(r)).collect()),
+            ("changed", with_rev(changed)),
+        ];
+        let mut parts = in_parts(fields);
+        for p in &mut parts {
+            let conflicts: Vec<Value> = ["added", "changed"]
+                .iter()
+                .flat_map(|k| p[*k].as_array().into_iter().flatten())
+                .filter_map(|x| {
+                    let e = x["id"].as_str()?;
+                    let c = s?.entries.get(e)?.conflict_of.as_ref()?;
+                    Some(json!({"id": e, "conflict_of": c}))
+                })
+                .collect();
+            if !conflicts.is_empty() {
+                p.insert("conflicts".into(), json!(conflicts));
+            }
         }
-        self.set_tell(id, rev, "entries", more);
+        if let (Some(c), Some(last)) = (chosen, parts.last_mut()) {
+            last.insert("chosen".into(), json!(c));
+        }
+        self.set_tell_parts(id, rev, "entries", parts);
     }
 
     /// Tells set `id`'s layout changed (at revision `rev`) on the feed: `{"what":
-    /// "layout", "rev"}`, and `"replaced": {"at", "by"}` when a newer layout than the one
-    /// its maker saw was replaced (that layout's time, and whose it was).
-    pub(crate) fn set_tell_layout(&mut self, id: &str, rev: u64, replaced: Option<Value>) {
-        let more = match replaced {
-            Some(r) => json!({ "replaced": r }),
-            None => json!({}),
-        };
-        self.set_tell(id, rev, "layout", more);
+    /// "layout", "rev", "moved", "ordered"}`, `"folders": {"added", "changed",
+    /// "removed"}` when folders were, and `"replaced": {"at", "by", "folder"}` when a
+    /// list's order given since its maker saw the layout was replaced (that order's time,
+    /// whose it was, and the list). In parts of at most [`MAX_SET_EVENT_IDS`] ids.
+    pub(crate) fn set_tell_layout(&mut self, id: &str, rev: u64, told: LayoutTold) {
+        let strs = |l: Vec<String>| l.into_iter().map(Value::String).collect::<Vec<_>>();
+        let folders = !(told.folders_added.is_empty()
+            && told.folders_changed.is_empty()
+            && told.folders_removed.is_empty());
+        let mut parts = in_parts(vec![
+            ("moved", strs(told.moved)),
+            ("ordered", strs(told.ordered)),
+            ("added", strs(told.folders_added)),
+            ("changed", strs(told.folders_changed)),
+            ("removed", strs(told.folders_removed)),
+        ]);
+        for p in &mut parts {
+            let f: serde_json::Map<String, Value> = ["added", "changed", "removed"]
+                .iter()
+                .filter_map(|k| Some(((*k).to_owned(), p.remove(*k)?)))
+                .collect();
+            if folders {
+                p.insert("folders".into(), Value::Object(f));
+            }
+        }
+        if let (Some(r), Some(last)) = (told.replaced, parts.last_mut()) {
+            last.insert("replaced".into(), r);
+        }
+        self.set_tell_parts(id, rev, "layout", parts);
+    }
+
+    /// Tells set `id`'s change `what` (at revision `rev`) in `parts`, one event each: all
+    /// but the last with `"more": true`, the last with `"more": false` when there are
+    /// several.
+    fn set_tell_parts(
+        &mut self,
+        id: &str,
+        rev: u64,
+        what: &str,
+        parts: Vec<serde_json::Map<String, Value>>,
+    ) {
+        let n = parts.len();
+        for (i, mut p) in parts.into_iter().enumerate() {
+            if n > 1 {
+                p.insert("more".into(), json!(i + 1 < n));
+            }
+            self.set_tell(id, rev, what, Value::Object(p));
+        }
     }
 
     /// The item request `v`'s `item` names, as it is now (`null`: none): one in the
@@ -1184,39 +1428,98 @@ impl Index {
 
     /// `set_entries {set, kinds?, folder?}` → `{"entries"}`: set `set`'s entries in layout
     /// order (of `kinds` only, when given; `folder`: only those directly in it, "" the
-    /// top).
+    /// top). `set_entries {ids}` → [`set_entries_by_id`](Self::set_entries_by_id).
     fn set_entries_answer(&self, who: &Caller, v: &Value) -> Result<Value, String> {
+        if has(v, "ids") {
+            return self.set_entries_by_id(who, v);
+        }
         let id = v["set"].as_str().unwrap_or("");
         let s = self
             .sets
             .get(id)
             .filter(|_| self.may_see_set(who, id))
             .ok_or(NO_SUCH_SET)?;
-        let ids: Vec<&str> = if v["folder"].is_null() {
-            set_walk(s)
+        let ids: Vec<(&str, &str)> = if v["folder"].is_null() {
+            set_walk_in(s)
         } else {
             let f = folder_in(s, v, "folder")?;
             s.layout
-                .get(&f)
+                .get_key_value(&f)
                 .into_iter()
-                .flatten()
-                .map(String::as_str)
+                .flat_map(|(k, l)| l.iter().map(move |x| (x.as_str(), k.as_str())))
                 .collect()
         };
         let kinds = kinds_asked(v);
         let entries: Vec<Value> = ids
             .iter()
-            .filter_map(|x| s.entries.get(*x))
-            .filter(|e| kinds.as_ref().is_none_or(|k| k.contains(&e.kind)))
-            .map(|e| self.entry_json(e))
+            .filter_map(|(x, f)| Some((s.entries.get(*x)?, *f)))
+            .filter(|(e, _)| kinds.as_ref().is_none_or(|k| k.contains(&e.kind)))
+            .map(|(e, f)| self.entry_json_in(e, f))
             .collect();
         Ok(json!({ "entries": entries }))
     }
 
+    /// `set_entries {ids}` (at most [`MAX_SET_ENTRIES_ASKED`], of any sets) →
+    /// `{"entries": [entry + "set"], "missing": [ids]}`, in the order asked; an id that is
+    /// no entry, or one of a set `who` may not see, is among `missing`.
+    fn set_entries_by_id(&self, who: &Caller, v: &Value) -> Result<Value, String> {
+        let Some(given) = v["ids"].as_array() else {
+            return Err("ids: a list of entries' ids".into());
+        };
+        if given.len() > MAX_SET_ENTRIES_ASKED {
+            return Err(format!("ids: at most {MAX_SET_ENTRIES_ASKED}"));
+        }
+        let mut asked: Vec<&str> = Vec::new();
+        let mut wanted: HashSet<&str> = HashSet::new();
+        for x in given {
+            let x = x.as_str().ok_or("ids: a list of entries' ids")?;
+            if wanted.insert(x) {
+                asked.push(x);
+            }
+        }
+        // (Each set looked through once: by its entries or by the ids, the fewer.)
+        let mut found: HashMap<&str, Vec<Value>> = HashMap::new();
+        for s in self.sets.values() {
+            let mine: Vec<&SetEntry> = if s.entries.len() < wanted.len() {
+                s.entries
+                    .values()
+                    .filter(|e| wanted.contains(e.id.as_str()))
+                    .collect()
+            } else {
+                asked.iter().filter_map(|i| s.entries.get(*i)).collect()
+            };
+            if mine.is_empty() || !self.may_see_set(who, &s.id) {
+                continue;
+            }
+            // (The lists of those found only, not of every id in the set.)
+            let lists: HashMap<&str, &str> = s
+                .layout
+                .iter()
+                .flat_map(|(k, l)| l.iter().map(move |i| (i.as_str(), k.as_str())))
+                .filter(|(i, _)| wanted.contains(i))
+                .collect();
+            for e in mine {
+                let mut j = self.entry_json_in(e, lists.get(e.id.as_str()).copied().unwrap_or(""));
+                j["set"] = json!(s.id);
+                found.entry(e.id.as_str()).or_default().push(j);
+            }
+        }
+        let (mut entries, mut missing) = (Vec::new(), Vec::new());
+        for i in asked {
+            match found.remove(i) {
+                Some(e) => entries.extend(e),
+                None => missing.push(i),
+            }
+        }
+        Ok(json!({"entries": entries, "missing": missing}))
+    }
+
     /// `set_entry_make {set, holder?, kind, name, item?, data?, folder?, at?}` → the entry:
     /// at place `at` in `folder` (as the caller sees it), else at its end.
-    fn set_entry_make(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
+    pub(crate) fn set_entry_make(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
+        // (Settled, so the new entry goes in its list without settling the whole set again.)
+        self.sets.settle_unknown(&sid);
         let s = self.set_to_edit(who, v, &sid)?;
         let kind = entry_kind_of(v)?;
         let name = part_name_of(v)?;
@@ -1229,7 +1532,7 @@ impl Index {
         let id = new_part_id(s);
         let list = s.layout.get(&folder).map_or(&[][..], Vec::as_slice);
         let at = place(list, v["at"].as_u64(), |x| self.layout_shows(s, x));
-        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
+        let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
         let e = SetEntry {
             id: id.clone(),
             kind,
@@ -1237,15 +1540,20 @@ impl Index {
             item,
             data,
             rev: 1,
-            conflict_of: None,
+            ..Default::default()
         };
         x.entries.insert(id.clone(), e);
-        let l = x.layout.entry(folder).or_default();
+        let l = x.layout.entry(folder.clone()).or_default();
         l.insert(at.min(l.len()), id.clone());
-        x.settle();
+        // (Put where it is now; the set stays settled: a new id in one list.)
+        let t = stamp_layout(x, who, v);
+        x.set_placed(&id, t);
+        touch.entry(&id);
+        touch.list(&folder);
         let rev = self.set_raise(&sid);
         self.set_tell_entries(&sid, rev, std::slice::from_ref(&id), &[], &[]);
-        Ok(self.entry_json(&self.sets[&sid].entries[&id]))
+        let s = &self.sets[&sid];
+        Ok(self.entry_json_in(&s.entries[&id], &folder))
     }
 
     /// `set_entry_change {set, holder?, id, rev?, overwrite?, name?, kind?, item?, data?}`
@@ -1253,7 +1561,23 @@ impl Index {
     /// with the entry as it is now, when it changed since `rev` (unless `overwrite`). A
     /// change ends a pairing of two entries changed at once, on both.
     fn set_entry_change(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
+        self.set_entry_change_with(who, v, false)
+    }
+
+    /// [`set_entry_change`](Self::set_entry_change); `content`: its item's bytes were
+    /// replaced along with it, a change of the entry even when nothing else of it changes
+    /// ([`crate::replace`]).
+    pub(crate) fn set_entry_change_with(
+        &mut self,
+        who: &Caller,
+        v: &Value,
+        content: bool,
+    ) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
+        if v["folder"].is_string() {
+            // (Settled, so a move changes only the list it leaves and the one it joins.)
+            self.sets.settle_unknown(&sid);
+        }
         let s = self.set_to_edit(who, v, &sid)?;
         let id = v["id"].as_str().unwrap_or("").to_owned();
         let e = s
@@ -1261,7 +1585,7 @@ impl Index {
             .get(&id)
             .ok_or_else(|| format!("no such entry in the set ({id})"))?;
         if !index::rev_ok(v, e.rev) {
-            return Err(index::changed_elsewhere(&self.entry_json(e)));
+            return Err(index::changed_elsewhere(&self.entry_in(s, e)));
         }
         let mut n = e.clone();
         if !v["name"].is_null() {
@@ -1281,32 +1605,91 @@ impl Index {
             .entries
             .values()
             .any(|o| o.conflict_of.as_deref() == Some(id.as_str()));
-        if n == *e && !paired {
-            return Ok(self.entry_json(e));
+        // A move: into folder `folder` ("" the top), at place `at` there (as the caller
+        // sees it), else at its end. (The list it is in, and the one it goes to as it
+        // will be.)
+        let moved = if v["folder"].is_string() {
+            let to = folder_in(s, v, "folder")?;
+            let from = s.list_of(&id).map(str::to_owned);
+            let mut l = s.layout.get(&to).cloned().unwrap_or_default();
+            l.retain(|x| *x != id);
+            let at = place(&l, v["at"].as_u64(), |x| self.layout_shows(s, x)).min(l.len());
+            l.insert(at, id.clone());
+            (from.as_deref() != Some(to.as_str()) || s.layout.get(&to) != Some(&l))
+                .then_some((from, to, l))
+        } else {
+            None
+        };
+        let changed_entry = n != *e || paired || content;
+        if !changed_entry && moved.is_none() {
+            return Ok(self.entry_in(s, e));
         }
         n.rev = e.rev + 1;
-        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
-        x.entries.insert(id.clone(), n);
-        let mut changed = vec![id.clone()];
-        changed.extend(end_conflicts(x, &BTreeSet::from([id.clone()])));
+        let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
+        let mut changed = Vec::new();
+        if changed_entry {
+            x.entries.insert(id.clone(), n);
+            changed.push(id.clone());
+            changed.extend(end_conflicts(x, &BTreeSet::from([id.clone()])));
+            touch.entries(&changed);
+        }
+        let told = moved.map(|(from, to, l)| {
+            // (As settling and stamping the whole layout would leave it, the set settled
+            // before: put in another list, it is stamped as placed there; moved inside its
+            // list, that list as ordered.)
+            let t = x.time_now();
+            let mut st = index::Stamped {
+                any: true,
+                ..Default::default()
+            };
+            if from.as_deref() == Some(to.as_str()) {
+                x.set_ordered(&to, t);
+                st.ordered.push(to.clone());
+            } else {
+                if let Some(f) = &from {
+                    if let Some(fl) = x.layout.get_mut(f) {
+                        fl.retain(|i| *i != id);
+                    }
+                    touch.list(f);
+                    st.moved.push(id.clone());
+                }
+                x.set_placed(&id, t);
+            }
+            if !x.layout.contains_key(&to) {
+                x.set_ordered(&to, t);
+            }
+            x.layout.insert(to.clone(), l);
+            touch.list(&to);
+            x.layout_by = layout_by(who, v);
+            LayoutTold::from(st)
+        });
         let rev = self.set_raise(&sid);
-        self.set_tell_entries(&sid, rev, &[], &[], &changed);
-        Ok(self.entry_json(&self.sets[&sid].entries[&id]))
+        if !changed.is_empty() {
+            self.set_tell_entries(&sid, rev, &[], &[], &changed);
+        }
+        if let Some(t) = told {
+            self.set_tell_layout(&sid, rev, t);
+        }
+        let s = &self.sets[&sid];
+        Ok(self.entry_in(s, &s.entries[&id]))
     }
 
     /// `set_entry_delete {set, holder?, ids}` → `{"deleted": [ids]}`. Their items stay in
     /// the library. Refused, nothing deleted, when one isn't an entry of the set.
-    fn set_entry_delete(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
+    pub(crate) fn set_entry_delete(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
+        // (Settled, so the entries leave their lists without settling the whole set again.)
+        self.sets.settle_unknown(&sid);
         let s = self.set_to_edit(who, v, &sid)?;
         let Some(given) = v["ids"].as_array() else {
             return Err("ids: a list of the set's entries' ids".into());
         };
         let mut ids: Vec<String> = Vec::new();
+        let mut once: HashSet<&str> = HashSet::new();
         let mut unknown = Vec::new();
         for x in given {
             match x.as_str().filter(|x| s.entries.contains_key(*x)) {
-                Some(x) if !ids.iter().any(|i| i == x) => ids.push(x.to_owned()),
+                Some(x) if once.insert(x) => ids.push(x.to_owned()),
                 Some(_) => {}
                 None => unknown.push(x.as_str().map_or_else(|| x.to_string(), str::to_owned)),
             }
@@ -1317,23 +1700,37 @@ impl Index {
         if ids.is_empty() {
             return Ok(json!({ "deleted": ids }));
         }
-        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
+        let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
         for i in &ids {
             x.entries.remove(i);
+            x.placed.remove(i);
+        }
+        // (Out of the lists they were in, as settling would take them: one look over the
+        // lists.)
+        for (k, l) in x.layout.iter_mut() {
+            let n = l.len();
+            l.retain(|i| !once.contains(i.as_str()));
+            if l.len() != n {
+                touch.list(k);
+            }
         }
         let changed = end_conflicts(x, &ids.iter().cloned().collect());
-        x.settle();
+        touch.entries(ids.iter().chain(&changed));
         let rev = self.set_raise(&sid);
         self.set_tell_entries(&sid, rev, &[], &ids, &changed);
         Ok(json!({ "deleted": ids }))
     }
 
-    /// `set_folder_make {set, holder?, name, parent?, at?}` → the folder: in folder
+    /// `set_folder_make {set, holder?, name, parent?, data?, at?}` → the folder: in folder
     /// `parent` ("" or none: the set's top), at place `at` there, else at its end.
     fn set_folder_make(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
+        // (Settled, so the new folder goes in its list without settling the whole set
+        // again.)
+        self.sets.settle_unknown(&sid);
         let s = self.set_to_edit(who, v, &sid)?;
         let name = part_name_of(v)?;
+        let data = entry_data_of(v)?;
         let parent = folder_in(s, v, "parent")?;
         if s.folders.len() >= MAX_SET_FOLDERS {
             return Err(format!("at most {MAX_SET_FOLDERS} folders in a set"));
@@ -1346,26 +1743,43 @@ impl Index {
         let id = new_part_id(s);
         let list = s.layout.get(&parent).map_or(&[][..], Vec::as_slice);
         let at = place(list, v["at"].as_u64(), |x| self.layout_shows(s, x));
-        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
+        let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
         x.folders.insert(
             id.clone(),
             SetFolder {
                 id: id.clone(),
                 name,
                 parent: (!parent.is_empty()).then(|| parent.clone()),
+                data,
+                changed: 0,
             },
         );
-        let l = x.layout.entry(parent).or_default();
+        let l = x.layout.entry(parent.clone()).or_default();
         l.insert(at.min(l.len()), id.clone());
         x.layout.insert(id.clone(), Vec::new());
-        x.settle();
-        stamp_layout(x, who, v);
+        // (It, its list and its name all new now; the set stays settled: a new folder in
+        // one list, with a list of its own.)
+        let t = stamp_layout(x, who, v);
+        x.set_placed(&id, t);
+        x.set_ordered(&id, t);
+        x.set_folder_changed(&id, t);
+        touch.folder(&id);
+        touch.list(&parent);
+        touch.list(&id);
         let rev = self.set_raise(&sid);
-        self.set_tell_layout(&sid, rev, None);
-        Ok(self.sets[&sid].folders[&id].to_json())
+        self.set_tell_layout(
+            &sid,
+            rev,
+            LayoutTold {
+                folders_added: vec![id.clone()],
+                ..Default::default()
+            },
+        );
+        Ok(self.folder_json(&self.sets[&sid].folders[&id]))
     }
 
-    /// `set_folder_change {set, holder?, id, name}` → the folder, renamed.
+    /// `set_folder_change {set, holder?, id, name?, data?}` → the folder: renamed, its data
+    /// changed (`null` takes it away).
     fn set_folder_change(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
         let s = self.set_to_edit(who, v, &sid)?;
@@ -1374,18 +1788,31 @@ impl Index {
             .folders
             .get(&id)
             .ok_or_else(|| format!("no such folder in the set ({id})"))?;
-        let name = part_name_of(v)?;
-        if f.name == name {
-            return Ok(f.to_json());
+        let mut n = f.clone();
+        if !v["name"].is_null() {
+            n.name = part_name_of(v)?;
         }
-        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
-        if let Some(f) = x.folders.get_mut(&id) {
-            f.name = name;
+        if has(v, "data") {
+            n.data = entry_data_of(v)?;
         }
-        stamp_layout(x, who, v);
+        if n == *f {
+            return Ok(self.folder_json(f));
+        }
+        let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
+        let t = stamp_layout(x, who, v);
+        n.changed = t;
+        x.folders.insert(id.clone(), n);
+        touch.folder(&id);
         let rev = self.set_raise(&sid);
-        self.set_tell_layout(&sid, rev, None);
-        Ok(self.sets[&sid].folders[&id].to_json())
+        self.set_tell_layout(
+            &sid,
+            rev,
+            LayoutTold {
+                folders_changed: vec![id.clone()],
+                ..Default::default()
+            },
+        );
+        Ok(self.folder_json(&self.sets[&sid].folders[&id]))
     }
 
     /// `set_folder_delete {set, holder?, id, with_contents?}` → `{"deleted": [ids],
@@ -1436,11 +1863,16 @@ impl Index {
         let changed = end_conflicts(&mut x, &gone_entries.iter().cloned().collect());
         x.items_follow_layout();
         x.settle();
-        stamp_layout(&mut x, who, v);
+        // (What moved up a level put there now.)
+        let t = stamp_layout(&mut x, who, v);
+        let mut told = LayoutTold::from(x.stamp_since(&s.layout, t));
+        told.folders_removed.clone_from(&deleted);
         let removed: Vec<String> = self.set_items_kept(&gone_items);
+        // (Compared whole at the next write: only the parts that differ are written.)
         self.sets.insert(sid.clone(), x);
+        self.sets.mark_settled(&sid);
         let rev = self.set_raise(&sid);
-        self.set_tell_layout(&sid, rev, None);
+        self.set_tell_layout(&sid, rev, told);
         if !gone_entries.is_empty() || !changed.is_empty() {
             self.set_tell_entries(&sid, rev, &[], &gone_entries, &changed);
         }
@@ -1455,9 +1887,11 @@ impl Index {
     /// and media items of the set into folder `to` ("" the top), at place `at` there (else
     /// at its end), in the order given; `set_layout {set, holder?, layout_at?, folder,
     /// order: [ids]}` gives one list whole (every id it shows, once). → the set. No `rev`:
-    /// the last to arrive holds; one sent with a `layout_at` older than the set's (a
-    /// layout made since its maker last looked) answers, and is told with, `"replaced":
-    /// {"at", "by"}`: the layout it replaced.
+    /// the last to arrive holds. What it put in another list is stamped as placed now, a
+    /// list whose order it changed as ordered now. One sent with a `layout_at` older than
+    /// the order it changed of a list (given since its maker last looked) answers, and is
+    /// told with, `"replaced": {"at", "by", "folder"}`: that list's order it replaced. A
+    /// move alone replaces nothing.
     fn set_layout(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         let sid = v["set"].as_str().unwrap_or("").to_owned();
         let s = self.set_to_edit(who, v, &sid)?;
@@ -1547,14 +1981,26 @@ impl Index {
         if n.layout == s.layout && n.items == s.items && n.folders == s.folders {
             return Ok(self.set_json(s));
         }
-        let replaced = v["layout_at"]
-            .as_u64()
-            .is_some_and(|seen| seen < s.layout_at)
-            .then(|| json!({"at": s.layout_at, "by": s.layout_by.clone().unwrap_or(json!({}))}));
-        stamp_layout(&mut n, who, v);
+        let t = stamp_layout(&mut n, who, v);
+        let mut told: LayoutTold = n.stamp_since(&s.layout, t).into();
+        // A list's order given since the caller saw the layout, that this one's replaces:
+        // said, with whose it was when it is the layout's newest change.
+        told.replaced = v["layout_at"].as_u64().and_then(|seen| {
+            let f = told.ordered.iter().find(|f| s.ordered_at(f) > seen)?;
+            let at = s.ordered_at(f);
+            let by = s
+                .layout_by
+                .clone()
+                .filter(|_| at == s.layout_at)
+                .unwrap_or_else(|| json!({}));
+            Some(json!({"at": at, "by": by, "folder": f}))
+        });
+        let replaced = told.replaced.clone();
+        // (Compared whole at the next write: only the parts that differ are written.)
         self.sets.insert(sid.clone(), n);
+        self.sets.mark_settled(&sid);
         let rev = self.set_raise(&sid);
-        self.set_tell_layout(&sid, rev, replaced.clone());
+        self.set_tell_layout(&sid, rev, told);
         let mut answer = self.set_json(&self.sets[&sid]);
         if let Some(r) = replaced {
             answer["replaced"] = r;
@@ -1562,10 +2008,150 @@ impl Index {
         Ok(answer)
     }
 
+    /// `set_entry_choose {set, holder?, id, take}` → the entry. Of two entries kept twice
+    /// (the first, and the second whose `conflict_of` names it; `id` either), `take`
+    /// `"theirs"` keeps the first's content, `"mine"` the second's: as the sync keeps them,
+    /// the first holds what came from the other campus, the second what this one had. What
+    /// is chosen ends under the first's id, without `conflict_of`, with `chosen_at` now;
+    /// the second is gone from the set; the content not chosen is kept as a version
+    /// (`replaced`, `"what": "entry"`, of the first; [`entry_put_back`](Self::entry_put_back)
+    /// gives it back). Told as `entries` with `changed`, `removed` and `chosen`.
+    pub(crate) fn set_entry_choose(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
+        const NOT_A_PAIR: &str = "not one of two entries kept twice";
+        let sid = v["set"].as_str().unwrap_or("").to_owned();
+        let s = self.set_to_edit(who, v, &sid)?;
+        let take = v["take"].as_str().unwrap_or("");
+        if !matches!(take, "theirs" | "mine") {
+            return Err("take: theirs or mine".into());
+        }
+        let id = v["id"].as_str().unwrap_or("");
+        let e = s
+            .entries
+            .get(id)
+            .ok_or_else(|| format!("no such entry in the set ({id})"))?;
+        let (first, second) = match &e.conflict_of {
+            Some(f) => (s.entries.get(f).ok_or(NOT_A_PAIR)?, e),
+            None => {
+                let mut beside = s
+                    .entries
+                    .values()
+                    .filter(|o| o.conflict_of.as_deref() == Some(id));
+                let second = beside.next().ok_or(NOT_A_PAIR)?;
+                if beside.next().is_some() {
+                    return Err(
+                        "more than one entry is kept beside it: name the one to choose".into(),
+                    );
+                }
+                (e, second)
+            }
+        };
+        let (kept, dropped) = if take == "theirs" {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let chosen = SetEntry {
+            id: first.id.clone(),
+            kind: kept.kind.clone(),
+            name: kept.name.clone(),
+            item: kept.item.clone(),
+            data: kept.data.clone(),
+            rev: first.rev.max(second.rev) + 1,
+            conflict_of: None,
+            chosen_at: idn_common::epoch::millis().max(first.chosen_at + 1),
+        };
+        let mut was = dropped.to_json();
+        was["set"] = json!(sid);
+        let (first, second) = (first.id.clone(), second.id.clone());
+        self.keep_replaced("entry", &first, was, &who.label());
+        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
+        x.entries.remove(&second);
+        x.entries.insert(first.clone(), chosen);
+        let mut changed = vec![first.clone()];
+        changed.extend(end_conflicts(
+            x,
+            &BTreeSet::from([first.clone(), second.clone()]),
+        ));
+        x.settle();
+        let rev = self.set_raise(&sid);
+        self.set_tell_entries_chosen(&sid, rev, &[], &[second], &changed, Some(first.as_str()));
+        let s = &self.sets[&sid];
+        Ok(self.entry_in(s, &s.entries[&first]))
+    }
+
+    /// Entry `r.of` of set `r.was["set"]` given back what version `r` (its [`SetEntry`]
+    /// JSON as kept, with `"set"`) had: its kind, name, item and data. Refused as any
+    /// change to it would be (`holder`: the set's owner; `seen`: the entry's `rev` as last
+    /// seen), or when it is gone. What it had is kept first as a version by `by`. Told as
+    /// `entries` `changed`. The entry now.
+    pub(crate) fn entry_put_back(
+        &mut self,
+        who: &Caller,
+        r: &Replaced,
+        seen: Rev,
+        holder: Option<&str>,
+        by: &str,
+    ) -> Result<Value, String> {
+        let sid = r.was["set"].as_str().unwrap_or("").to_owned();
+        if !self.sets.contains_key(&sid) {
+            return Err("the set is no longer in the library".into());
+        }
+        let s = self.set_to_edit(who, &json!({ "holder": holder }), &sid)?;
+        let e = s
+            .entries
+            .get(&r.of)
+            .ok_or("the entry is no longer in the set")?;
+        if !seen.ok(e.rev) {
+            return Err(index::changed_elsewhere(&self.entry_in(s, e)));
+        }
+        let was = SetEntry::from_json(&r.was).ok_or("the version can't be read")?;
+        let n = SetEntry {
+            kind: was.kind,
+            name: was.name,
+            item: was.item,
+            data: was.data,
+            rev: e.rev + 1,
+            conflict_of: None,
+            ..e.clone()
+        };
+        let mut now = e.to_json();
+        now["set"] = json!(sid);
+        let id = e.id.clone();
+        self.keep_replaced("entry", &id, now, by);
+        let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
+        x.entries.insert(id.clone(), n);
+        let mut changed = vec![id.clone()];
+        changed.extend(end_conflicts(x, &BTreeSet::from([id.clone()])));
+        touch.entries(&changed);
+        let rev = self.set_raise(&sid);
+        self.set_tell_entries(&sid, rev, &[], &[], &changed);
+        let s = &self.sets[&sid];
+        Ok(self.entry_in(s, &s.entries[&id]))
+    }
+
+    /// `set_changes {since, set?}` → `{"events": [..], "seq"}`: the sets' events after
+    /// place `since` that `who` may see (of set `set` only, when given), as the feed tells
+    /// them; or `{"reset": true, "seq"}` when some after it are no longer kept
+    /// ([`Index::set_changes`]): read the sets again then.
+    fn set_changes_answer(&self, who: &Caller, v: &Value) -> Result<Value, String> {
+        let since = v["since"].as_u64().unwrap_or(0);
+        let only = v["set"].as_str();
+        let Some(events) = self.set_changes(since) else {
+            return Ok(json!({"reset": true, "seq": self.seq()}));
+        };
+        let events: Vec<Value> = events
+            .into_iter()
+            .filter(|c| only.is_none_or(|s| c.id == s))
+            .filter(|c| self.may_see_set(who, &c.id))
+            .map(crate::server::event_json)
+            .collect();
+        Ok(json!({"events": events, "seq": self.seq()}))
+    }
+
     /// Set `v["set"]` as it is now kept (by `by`) as the version request `v` (a change of
     /// its entry `v["id"]`) replaces, when it overwrites a newer revision of that entry
     /// than it saw: the version's id.
-    fn keep_entry_overwritten(&mut self, v: &Value, by: &str) -> Option<String> {
+    pub(crate) fn keep_entry_overwritten(&mut self, v: &Value, by: &str) -> Option<String> {
         let sid = v["set"].as_str()?;
         let s = self.sets.get(sid)?;
         let e = s.entries.get(v["id"].as_str()?)?;
@@ -1644,8 +2230,19 @@ impl Index {
             x.entries = entries;
             x.folders = was.folders;
             x.layout = was.layout;
+            // (The times as they are now; what the version puts elsewhere, orders
+            // otherwise or names otherwise stamped now.)
+            x.placed.clone_from(&now.placed);
+            x.ordered.clone_from(&now.ordered);
             x.settle();
-            stamp_layout(x, who, &json!({ "holder": holder }));
+            let t = stamp_layout(x, who, &json!({ "holder": holder }));
+            x.stamp_since(&now.layout, t);
+            for f in x.folders.values_mut() {
+                f.changed = match now.folders.get(&f.id) {
+                    Some(n) if n.name == f.name && n.data == f.data => n.changed,
+                    _ => t,
+                };
+            }
         }
         let rev = self.set_raise(&r.of);
         self.set_tell(&r.of, rev, "restored", json!({}));
@@ -1708,7 +2305,7 @@ impl Index {
             self.set_tell(d, *rev, "deleted", json!({}));
         }
         for c in &moved_up {
-            if let Some(x) = self.sets.get_mut(c) {
+            if let Some((x, _)) = self.sets.edit(c) {
                 x.parent = into.clone();
                 if into.is_none() {
                     // (Now at the top level: who could see and change it stays.)
@@ -1903,18 +2500,13 @@ impl Library {
         to_folder(self.ask_sets(kinds::SET_FOLDER_MAKE, p)?)
     }
 
-    /// Renames folder `id` of set `set`.
-    pub fn set_folder_change(
-        &self,
-        set: &str,
-        id: &str,
-        name: &str,
-        holder: Option<&str>,
-    ) -> io::Result<SetFolder> {
-        to_folder(self.ask_sets(
-            kinds::SET_FOLDER_CHANGE,
-            json!({"set": set, "id": id, "name": name, "holder": holder}),
-        )?)
+    /// Changes folder `id` of set `set`: `change` holds `{"name", "data"}` as wanted
+    /// (`data` `null`: taken away), and `"holder"` as needed.
+    pub fn set_folder_change(&self, set: &str, id: &str, change: Value) -> io::Result<SetFolder> {
+        let mut p = payload(change);
+        p["set"] = json!(set);
+        p["id"] = json!(id);
+        to_folder(self.ask_sets(kinds::SET_FOLDER_CHANGE, p)?)
     }
 
     /// Deletes folder `id` of set `set`: what is in it moves up a level, in its place, or
@@ -1936,14 +2528,118 @@ impl Library {
 
     /// Changes set `set`'s layout: `how` is `{"move": [ids], "to": FOLDER or "", "at"?}`
     /// or `{"folder": FOLDER or "", "order": [ids]}`, with `"holder"` as needed and
-    /// `"layout_at"` (the set's as last seen). The set now, and `{"at", "by"}` when the
-    /// change replaced a layout made since `layout_at` (the person may want to know).
+    /// `"layout_at"` (the set's as last seen). The set now, and `{"at", "by", "folder"}`
+    /// when the change replaced that list's order given since `layout_at` (the person may
+    /// want to know).
     pub fn set_layout(&self, set: &str, how: Value) -> io::Result<(Set, Option<Value>)> {
         let mut p = payload(how);
         p["set"] = json!(set);
         let mut v = self.ask_sets(kinds::SET_LAYOUT, p)?;
         let replaced = v.as_object_mut().and_then(|o| o.remove("replaced"));
         Ok((to_set(v)?, replaced))
+    }
+
+    /// Entries `ids` of any sets (at most
+    /// [`MAX_SET_ENTRIES_ASKED`](crate::index::MAX_SET_ENTRIES_ASKED)), each with the id
+    /// of its set, in the order asked; and the ids that are no entry this caller may see.
+    pub fn set_entries_by_id(&self, ids: &[String]) -> io::Result<(Vec<EntryOf>, Vec<String>)> {
+        let v = self.ask_sets(kinds::SET_ENTRIES, json!({ "ids": ids }))?;
+        let entries = v["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some((e["set"].as_str()?.to_owned(), SetEntry::from_json(e)?)))
+            .collect();
+        Ok((entries, answer_ids(&v, "missing")))
+    }
+
+    /// Every set this caller may see without what it holds (its `items`, `entries`,
+    /// `folders` and `layout` empty), each with how much it holds; and the top-level
+    /// sets' ids in order.
+    pub fn sets_brief(&self) -> io::Result<(Vec<Brief>, Vec<String>)> {
+        let v = self.ask_sets(kinds::SETS, json!({ "brief": true }))?;
+        let sets = v["sets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some((Set::from_json(s)?, SetCounts::from_json(&s["counts"]))))
+            .collect();
+        Ok((sets, answer_ids(&v, "top")))
+    }
+
+    /// Set `id` without what it holds, and how much it holds ([`sets_brief`](Self::sets_brief)).
+    pub fn set_brief(&self, id: &str) -> io::Result<(Set, SetCounts)> {
+        let v = self.ask_sets(kinds::SETS, json!({"id": id, "brief": true}))?;
+        let counts = SetCounts::from_json(&v["counts"]);
+        Ok((to_set(v)?, counts))
+    }
+
+    /// Settles two entries of set `set` kept twice (`id` either of them): `take`
+    /// `"theirs"` keeps the first's content (what came from the other campus), `"mine"`
+    /// the second's (what this one had). The entry as chosen, under the first's id; the
+    /// other is kept as a version ([`replaced`](Self::replaced)). `holder`: the set's
+    /// owner, when it has one.
+    pub fn set_entry_choose(
+        &self,
+        set: &str,
+        id: &str,
+        take: &str,
+        holder: Option<&str>,
+    ) -> io::Result<SetEntry> {
+        to_entry(self.ask_sets(
+            kinds::SET_ENTRY_CHOOSE,
+            json!({"set": set, "id": id, "take": take, "holder": holder}),
+        )?)
+    }
+
+    /// The sets' events after place `since` (of set `set` only, when given) and the place
+    /// now; `true` when some after `since` are no longer kept (none given then: read the
+    /// sets again).
+    pub fn set_changes(
+        &self,
+        since: u64,
+        set: Option<&str>,
+    ) -> io::Result<(Vec<crate::Change>, u64, bool)> {
+        let v = self.ask_sets(kinds::SET_CHANGES, json!({"since": since, "set": set}))?;
+        let events = v["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(crate::Change::from_event)
+            .collect();
+        Ok((events, v["seq"].as_u64().unwrap_or(0), v["reset"] == true))
+    }
+}
+
+/// An entry with the id of the set it is in ([`Library::set_entries_by_id`]).
+pub type EntryOf = (String, SetEntry);
+
+/// A set without what it holds, with how much it holds ([`Library::sets_brief`]).
+pub type Brief = (Set, SetCounts);
+
+/// How much a set holds ([`Library::sets_brief`]): its media items (as they are now), its
+/// entries, its folders, and its entries by kind.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetCounts {
+    pub items: u64,
+    pub entries: u64,
+    pub folders: u64,
+    pub kinds: BTreeMap<String, u64>,
+}
+
+impl SetCounts {
+    fn from_json(v: &Value) -> SetCounts {
+        SetCounts {
+            items: v["items"].as_u64().unwrap_or(0),
+            entries: v["entries"].as_u64().unwrap_or(0),
+            folders: v["folders"].as_u64().unwrap_or(0),
+            kinds: v["kinds"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, n)| Some((k.clone(), n.as_u64()?)))
+                .collect(),
+        }
     }
 }
 
@@ -2008,11 +2704,13 @@ mod tests {
         ask(lib, w, kinds::SETS, json!({ "id": id })).unwrap()
     }
 
+    /// The ids of list `v`: its strings, and the `"id"` of each object in it (the feed's
+    /// `[{"id", "rev"}]`).
     fn strs(v: &Value) -> Vec<String> {
         v.as_array()
             .into_iter()
             .flatten()
-            .filter_map(|x| x.as_str().map(str::to_owned))
+            .filter_map(|x| x.as_str().or_else(|| x["id"].as_str()).map(str::to_owned))
             .collect()
     }
 
@@ -3324,6 +4022,7 @@ mod tests {
                         id,
                         name: "x".into(),
                         parent: None,
+                        ..Default::default()
                     },
                 );
             }
@@ -3433,27 +4132,41 @@ mod tests {
         assert_eq!(one(&lib, &ann, &s)["rev"], rev);
         assert_eq!(told(&lib, &s).len(), n);
 
-        // Ann saw this layout; Bob changes it; Ann's change still holds, and says Bob's
-        // was replaced.
+        // Ann saw this layout; Bob gives the folder's list an order; Ann's order of it
+        // still holds, and says Bob's was replaced. A move of hers replaces nothing.
         let seen = v["layout_at"].as_u64().unwrap();
         let bobs = lay(
             &bob,
-            json!({"set": s, "move": [e], "to": "", "at": 0, "layout_at": seen}),
+            json!({"set": s, "folder": g, "order": [c, b, e], "layout_at": seen}),
         )
         .unwrap();
         assert!(bobs.get("replaced").is_none());
         let bob_at = bobs["layout_at"].as_u64().unwrap();
         let v = lay(
             &ann,
-            json!({"set": s, "move": [a], "to": g, "layout_at": seen}),
+            json!({"set": s, "folder": g, "order": [e, c, b], "layout_at": seen}),
         )
         .unwrap();
-        assert_eq!(v["replaced"], json!({"at": bob_at, "by": {"user": "bob"}}));
-        assert_eq!(list(&v, &g), [b.clone(), c.clone(), a.clone()]);
-        assert_eq!(list(&v, "")[0], e);
+        assert_eq!(
+            v["replaced"],
+            json!({"at": bob_at, "by": {"user": "bob"}, "folder": g})
+        );
+        assert_eq!(list(&v, &g), [e.clone(), c.clone(), b.clone()]);
         let last = told(&lib, &s).last().unwrap().clone();
         assert_eq!(last["what"], "layout");
         assert_eq!(last["replaced"], v["replaced"]);
+        assert_eq!(strs(&last["ordered"]), std::slice::from_ref(&g));
+        assert!(strs(&last["moved"]).is_empty());
+        let v = lay(
+            &ann,
+            json!({"set": s, "move": [a], "to": g, "layout_at": seen}),
+        )
+        .unwrap();
+        assert!(v.get("replaced").is_none());
+        assert_eq!(list(&v, &g), [e.clone(), c.clone(), b.clone(), a.clone()]);
+        let last = told(&lib, &s).last().unwrap().clone();
+        assert_eq!(strs(&last["moved"]), std::slice::from_ref(a));
+        assert!(strs(&last["ordered"]).is_empty() && last.get("replaced").is_none());
         whole(&lib, &ann, &s);
         lib.close().unwrap();
     }
@@ -3524,7 +4237,15 @@ mod tests {
             .unwrap();
         assert_eq!(now["name"], "Bob's");
         assert_eq!(now["layout"], before["layout"]);
-        assert_eq!(now["folders"], before["folders"]);
+        // (As it was, but for when it last changed: now.)
+        let plain = |v: &Value| -> Vec<Value> {
+            let mut f = v["folders"].as_array().cloned().unwrap_or_default();
+            for x in &mut f {
+                x.as_object_mut().unwrap().remove("changed");
+            }
+            f
+        };
+        assert_eq!(plain(&now), plain(&before));
         assert_eq!(now["entries"][0]["id"], json!(e));
         assert_eq!(now["entries"][0]["missing"], true);
         assert!(now["layout_at"].as_u64() > before["layout_at"].as_u64());
@@ -3561,6 +4282,649 @@ mod tests {
         lib.close().unwrap();
         let lib = LibraryServer::open(&dir, "Sets").unwrap();
         assert_eq!(whole(&lib, &op, &s), before);
+        lib.close().unwrap();
+    }
+
+    /// Each change to a set's entries, folders and layout is written as the parts it
+    /// changed: the index read again from its files after each is the one in memory, and
+    /// one entry changed writes far less than the set.
+    #[test]
+    fn a_sets_changes_are_written_part_by_part() {
+        let base = idn_common::testing::TempDir::new("lib-sets-part-by-part");
+        let (lib, ids, dir) = library(&base);
+        let op = who("operator", "ann");
+        let s = make(&lib, &op, json!({"name": "Parts"}));
+        let same = |what: &str| {
+            let back = Index::load(&dir).unwrap();
+            let ix = lib.index.lock_ok();
+            assert_eq!(back.sets[&s], ix.sets[&s], "{what}");
+            assert!(back.sets == ix.sets, "{what}");
+        };
+        ask(
+            &lib,
+            &op,
+            kinds::SET_ITEMS,
+            json!({"id": s, "how": "add", "ids": [ids[0], ids[1]]}),
+        )
+        .unwrap();
+        let many: Vec<String> = (0..60)
+            .map(|n| {
+                entry(
+                    &lib,
+                    &op,
+                    json!({"set": s, "kind": "presentation", "name": format!("Entry {n}"),
+                        "data": {"n": n}}),
+                )
+            })
+            .collect();
+        same("entries made");
+        let f = folder(&lib, &op, &s, "Songs", "");
+        same("a folder made");
+        let g = folder(&lib, &op, &s, "Inner", &f);
+        same("a folder in a folder");
+        let journal = || {
+            std::fs::metadata(dir.join(crate::META_DIR).join(index::JOURNAL_FILE))
+                .map_or(0, |m| m.len())
+        };
+        let before = journal();
+        ask(
+            &lib,
+            &op,
+            kinds::SET_ENTRY_CHANGE,
+            json!({"set": s, "id": many[3], "name": "Renamed"}),
+        )
+        .unwrap();
+        same("an entry renamed");
+        let wrote = journal().saturating_sub(before);
+        assert!(wrote > 0 && wrote < 1500, "{wrote} bytes for one entry");
+        for (what, v) in [
+            (
+                "an entry moved into a folder",
+                json!({"set": s, "id": many[4], "folder": f}),
+            ),
+            (
+                "another after it",
+                json!({"set": s, "id": many[5], "folder": f}),
+            ),
+            (
+                "one moved inside its folder",
+                json!({"set": s, "id": many[5], "folder": f, "at": 0}),
+            ),
+            (
+                "one into the folder in it",
+                json!({"set": s, "id": many[6], "folder": g}),
+            ),
+            (
+                "one back to the top",
+                json!({"set": s, "id": many[4], "folder": ""}),
+            ),
+        ] {
+            ask(&lib, &op, kinds::SET_ENTRY_CHANGE, v).unwrap();
+            same(what);
+        }
+        ask(
+            &lib,
+            &op,
+            kinds::SET_FOLDER_CHANGE,
+            json!({"set": s, "id": f, "name": "Hymns"}),
+        )
+        .unwrap();
+        same("a folder renamed");
+        let mut top = list(&one(&lib, &op, &s), "");
+        top.reverse();
+        ask(
+            &lib,
+            &op,
+            kinds::SET_LAYOUT,
+            json!({"set": s, "folder": "", "order": top}),
+        )
+        .unwrap();
+        same("the top's order given");
+        ask(
+            &lib,
+            &op,
+            kinds::SET_LAYOUT,
+            json!({"set": s, "move": [many[7], ids[0]], "to": g}),
+        )
+        .unwrap();
+        same("moved by the layout");
+        ask(
+            &lib,
+            &op,
+            kinds::SET_ENTRY_DELETE,
+            json!({"set": s, "ids": [many[0], many[1]]}),
+        )
+        .unwrap();
+        same("entries deleted");
+        ask(
+            &lib,
+            &op,
+            kinds::SET_FOLDER_DELETE,
+            json!({"set": s, "id": g}),
+        )
+        .unwrap();
+        same("a folder deleted, what it held moved up");
+        ask(
+            &lib,
+            &op,
+            kinds::SET_FOLDER_DELETE,
+            json!({"set": s, "id": f, "with_contents": true}),
+        )
+        .unwrap();
+        same("a folder deleted with what it held");
+        ask(
+            &lib,
+            &op,
+            kinds::SET_CHANGE,
+            json!({"id": s, "name": "Easter"}),
+        )
+        .unwrap();
+        same("the set renamed");
+        entry(
+            &lib,
+            &op,
+            json!({"set": s, "kind": "playlist", "name": "Late"}),
+        );
+        same("one more entry made");
+        lib.close().unwrap();
+    }
+
+    /// Entries asked for by id, of any sets: each with its set and its folder, in the
+    /// order asked; unknown ones, and those of sets the caller may not see, missing; at
+    /// most [`MAX_SET_ENTRIES_ASKED`]. Sets answered briefly: without what they hold, with
+    /// how much.
+    #[test]
+    fn entries_by_id_and_sets_in_brief() {
+        let base = idn_common::testing::TempDir::new("lib-sets-by-id");
+        let (lib, ids, _) = library(&base);
+        let (ann, val) = (who("operator", "ann"), who("viewer", "val"));
+        let open = make(&lib, &ann, json!({"name": "Open"}));
+        let shut = make(
+            &lib,
+            &ann,
+            json!({"name": "Shut", "rights": {"see": ["ann"], "edit": ["ann"]}}),
+        );
+        let f = folder(&lib, &ann, &open, "Songs", "");
+        let e1 = entry(
+            &lib,
+            &ann,
+            json!({"set": open, "kind": "show", "name": "One", "folder": f}),
+        );
+        let e2 = entry(
+            &lib,
+            &ann,
+            json!({"set": open, "kind": "deck", "name": "Two"}),
+        );
+        let e3 = entry(
+            &lib,
+            &ann,
+            json!({"set": shut, "kind": "show", "name": "Three"}),
+        );
+        let unknown = "00000000000000aa";
+        let by_id =
+            |w: &Caller, ids: Value| ask(&lib, w, kinds::SET_ENTRIES, json!({ "ids": ids }));
+        let got = |v: &Value| -> Vec<(String, String, String)> {
+            v["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| {
+                    let s = |k: &str| e[k].as_str().unwrap().to_owned();
+                    (s("id"), s("set"), s("folder"))
+                })
+                .collect()
+        };
+        let v = by_id(&ann, json!([e2, unknown, e1, e3, e2])).unwrap();
+        assert_eq!(
+            got(&v),
+            [
+                (e2.clone(), open.clone(), String::new()),
+                (e1.clone(), open.clone(), f.clone()),
+                (e3.clone(), shut.clone(), String::new())
+            ]
+        );
+        assert_eq!(strs(&v["missing"]), [unknown]);
+        // (A set the viewer may not see: its entry is missing.)
+        let v = by_id(&val, json!([e3, e1])).unwrap();
+        assert_eq!(got(&v), [(e1.clone(), open.clone(), f.clone())]);
+        assert_eq!(strs(&v["missing"]), std::slice::from_ref(&e3));
+        let many: Vec<String> = (0..=MAX_SET_ENTRIES_ASKED)
+            .map(|n| format!("{n:016x}"))
+            .collect();
+        assert!(by_id(&ann, json!(many)).unwrap_err().contains("at most"));
+
+        // In brief: no items, entries, folders or layout; how many of each.
+        ask(
+            &lib,
+            &ann,
+            kinds::SET_ITEMS,
+            json!({"id": open, "how": "add", "ids": [ids[0], ids[1]]}),
+        )
+        .unwrap();
+        let b = ask(&lib, &ann, kinds::SETS, json!({"id": open, "brief": true})).unwrap();
+        for k in ["items", "entries", "folders", "layout"] {
+            assert!(b.get(k).is_none(), "{k}: {b}");
+        }
+        assert_eq!(
+            b["counts"],
+            json!({"items": 2, "entries": 2, "folders": 1, "kinds": {"deck": 1, "show": 1}})
+        );
+        let full = one(&lib, &ann, &open);
+        for k in ["name", "rev", "layout_at", "parent", "children"] {
+            assert_eq!(b[k], full[k], "{k}");
+        }
+        let all = ask(&lib, &val, kinds::SETS, json!({"brief": true})).unwrap();
+        let sets = all["sets"].as_array().unwrap();
+        assert_eq!(sets.len(), 1, "only the set the viewer may see: {all}");
+        assert_eq!(sets[0]["counts"]["entries"], 2);
+        assert!(sets[0].get("entries").is_none());
+        lib.close().unwrap();
+    }
+
+    /// A folder carries a program's data (an entry's limits), made with it or changed
+    /// without a name; `null` takes it away; a change that changes nothing is not told.
+    #[test]
+    fn a_folder_carries_data_and_changes_without_a_name() {
+        let base = idn_common::testing::TempDir::new("lib-sets-folder-data");
+        let (lib, _, dir) = library(&base);
+        let op = who("operator", "ann");
+        let s = make(&lib, &op, json!({"name": "Service"}));
+        let v = ask(
+            &lib,
+            &op,
+            kinds::SET_FOLDER_MAKE,
+            json!({"set": s, "name": "Songs", "data": {"colour": "blue"}}),
+        )
+        .unwrap();
+        assert_eq!(v["data"], json!({"colour": "blue"}));
+        let f = id_of(&v);
+        let made = v["changed"].as_u64().unwrap();
+        let last = told(&lib, &s).last().unwrap().clone();
+        assert_eq!(strs(&last["folders"]["added"]), std::slice::from_ref(&f));
+        let change = |c: Value| ask(&lib, &op, kinds::SET_FOLDER_CHANGE, c);
+        let v = change(json!({"set": s, "id": f, "data": {"colour": "red"}})).unwrap();
+        assert_eq!(
+            (&v["name"], &v["data"]),
+            (&json!("Songs"), &json!({"colour": "red"}))
+        );
+        assert!(v["changed"].as_u64().unwrap() > made);
+        let last = told(&lib, &s).last().unwrap().clone();
+        assert_eq!(last["what"], "layout");
+        assert_eq!(strs(&last["folders"]["changed"]), std::slice::from_ref(&f));
+        let v = change(json!({"set": s, "id": f, "data": null})).unwrap();
+        assert!(v.get("data").is_none());
+        // (Nothing new: nothing told.)
+        let n = told(&lib, &s).len();
+        change(json!({"set": s, "id": f, "name": "Songs"})).unwrap();
+        change(json!({"set": s, "id": f})).unwrap();
+        assert_eq!(told(&lib, &s).len(), n);
+        // Held to an entry's limits.
+        let big = "x".repeat(index::MAX_DATA);
+        let e = change(json!({"set": s, "id": f, "data": big})).unwrap_err();
+        assert!(e.contains("data"), "{e}");
+        let e = ask(
+            &lib,
+            &op,
+            kinds::SET_FOLDER_MAKE,
+            json!({"set": s, "name": "x", "data": big}),
+        )
+        .unwrap_err();
+        assert!(e.contains("data"), "{e}");
+        // Kept through a close and an open.
+        change(json!({"set": s, "id": f, "data": [1, 2]})).unwrap();
+        let before = one(&lib, &op, &s);
+        lib.close().unwrap();
+        let lib = LibraryServer::open(&dir, "Sets").unwrap();
+        let after = one(&lib, &op, &s);
+        assert_eq!(after["folders"], before["folders"]);
+        assert_eq!(after["folders"][0]["data"], json!([1, 2]));
+        lib.close().unwrap();
+    }
+
+    /// Each thing in a set carries when it was put in its list, each list when its order
+    /// was given: stamped by the calls that do so and by no others; `layout_at` the newest
+    /// of them; an entry answers the folder it is in and moves with `set_entry_change`.
+    #[test]
+    fn where_things_are_carries_its_own_times() {
+        let base = idn_common::testing::TempDir::new("lib-sets-placed");
+        let (lib, ids, _) = library(&base);
+        let (a, b, c) = (&ids[0], &ids[1], &ids[2]);
+        let op = who("operator", "ann");
+        let s = make(&lib, &op, json!({"name": "Service"}));
+        let times = || {
+            let ix = lib.index.lock_ok();
+            let x = &ix.sets[&s];
+            (x.placed.clone(), x.ordered.clone(), x.layout_at)
+        };
+        let it = |v: Value| ask(&lib, &op, kinds::SET_ITEMS, v).unwrap();
+        let lay = |v: Value| ask(&lib, &op, kinds::SET_LAYOUT, v).unwrap();
+        let change = |v: Value| ask(&lib, &op, kinds::SET_ENTRY_CHANGE, v).unwrap();
+        let f = folder(&lib, &op, &s, "Songs", "");
+        let e = entry(
+            &lib,
+            &op,
+            json!({"set": s, "kind": "show", "name": "One", "folder": f}),
+        );
+        it(json!({"id": s, "how": "add", "ids": [a, b]}));
+        it(json!({"id": s, "how": "add", "ids": [c], "folder": f}));
+        let (p0, o0, at0) = times();
+        assert_eq!(p0.len(), 5);
+        assert_eq!(o0.keys().collect::<Vec<_>>(), [&String::new(), &f]);
+        assert!(p0.values().chain(o0.values()).all(|t| *t <= at0));
+        assert_eq!(p0[c], at0, "the last put somewhere");
+
+        // A move: what moved stamped, nothing else.
+        lay(json!({"set": s, "move": [a], "to": f}));
+        let (p1, o1, at1) = times();
+        assert_eq!(p1[a], at1);
+        assert!(p1[a] > p0[a]);
+        for x in [&f, &e, b, c] {
+            assert_eq!(p1[x], p0[x]);
+        }
+        assert_eq!(o1, o0);
+        // An order: that list stamped, nothing moved.
+        lay(json!({"set": s, "folder": f, "order": [a, c, e]}));
+        let (p2, o2, at2) = times();
+        assert_eq!(p2, p1);
+        assert_eq!((o2[&f], o2[""]), (at2, o1[""]));
+        // The items' order through `set_items`: the lists whose order changed.
+        it(json!({"id": s, "how": "set", "ids": [c, a, b]}));
+        let (p3, o3, at3) = times();
+        assert_eq!(p3, p2);
+        assert_eq!((o3[&f], o3[""]), (at3, o2[""]));
+
+        // An entry moved by a change of it: to the top's end, its content and rev as
+        // they were; told as a move.
+        let v = change(json!({"set": s, "id": e, "folder": ""}));
+        assert_eq!((&v["folder"], &v["rev"]), (&json!(""), &json!(1)));
+        let (p4, _, at4) = times();
+        assert_eq!(p4[&e], at4);
+        let last = told(&lib, &s).last().unwrap().clone();
+        assert_eq!(last["what"], "layout");
+        assert_eq!(strs(&last["moved"]), std::slice::from_ref(&e));
+        // Back into the folder, at its start, renamed with it.
+        let v = change(json!({"set": s, "id": e, "folder": f, "at": 0, "name": "One!"}));
+        assert_eq!((&v["folder"], &v["rev"]), (&json!(f), &json!(2)));
+        let set = whole(&lib, &op, &s);
+        assert_eq!(list(&set, &f), [e.clone(), c.clone(), a.clone()]);
+        assert_eq!(set["entries"][0]["folder"], json!(f));
+        assert!(set.get("placed").is_none() && set.get("ordered").is_none());
+        let v = ask(
+            &lib,
+            &op,
+            kinds::SET_ENTRIES,
+            json!({"set": s, "folder": f}),
+        )
+        .unwrap();
+        assert_eq!(v["entries"][0]["folder"], json!(f));
+        // (Into a folder that isn't one: refused.)
+        let r = ask(
+            &lib,
+            &op,
+            kinds::SET_ENTRY_CHANGE,
+            json!({"set": s, "id": e, "folder": "00000000000000aa"}),
+        );
+        assert!(r.unwrap_err().contains("no such folder"));
+
+        // A folder deleted: what was in it moved up and stamped; its own times gone.
+        let (p5, _, _) = times();
+        ask(
+            &lib,
+            &op,
+            kinds::SET_FOLDER_DELETE,
+            json!({"set": s, "id": f}),
+        )
+        .unwrap();
+        let (p6, o6, at6) = times();
+        for x in [&e, a, c] {
+            assert_eq!(p6[x], at6);
+        }
+        assert_eq!(p6[b], p5[b]);
+        assert!(!p6.contains_key(&f) && !o6.contains_key(&f));
+        let last = told(&lib, &s)
+            .into_iter()
+            .rfind(|t| t["what"] == "layout")
+            .unwrap();
+        let mut moved = strs(&last["moved"]);
+        moved.sort();
+        let mut want = vec![e.clone(), a.clone(), c.clone()];
+        want.sort();
+        assert_eq!(moved, want);
+        assert_eq!(strs(&last["folders"]["removed"]), std::slice::from_ref(&f));
+        // An entry made: put somewhere now, the layout's time with it.
+        let e2 = entry(&lib, &op, json!({"set": s, "kind": "show", "name": "Two"}));
+        let (p7, _, at7) = times();
+        assert_eq!(p7[&e2], at7);
+        assert!(at7 > at6);
+        lib.close().unwrap();
+    }
+
+    /// Two entries kept twice settled by a choice: the content chosen under the first's
+    /// id, the second gone, the other content kept as a version that gives it back; told
+    /// with `chosen`. Refused for an entry not one of a pair, a bad `take`, or the first
+    /// of more than one pair.
+    #[test]
+    fn a_choice_settles_an_entry_kept_twice() {
+        let base = idn_common::testing::TempDir::new("lib-sets-choose");
+        let (lib, _, _) = library(&base);
+        let op = who("operator", "ann");
+        let s = make(&lib, &op, json!({"name": "Sunday"}));
+        let mk = |n: &str, data: Value| {
+            entry(
+                &lib,
+                &op,
+                json!({"set": s, "kind": "show", "name": n, "data": data}),
+            )
+        };
+        // (A second beside `first`, as the sync makes one.)
+        let pair = |first: &str, name: &str| -> String {
+            let second = mk(name, json!({ "mine": name }));
+            let mut ix = lib.index.lock_ok();
+            let x = ix.sets.get_mut(&s).unwrap();
+            x.entries.get_mut(&second).unwrap().conflict_of = Some(first.to_owned());
+            let rev = ix.set_raise(&s);
+            ix.set_tell_entries(&s, rev, std::slice::from_ref(&second), &[], &[]);
+            second
+        };
+        let choose = |v: Value| ask(&lib, &op, kinds::SET_ENTRY_CHOOSE, v);
+        let rev_of = |e: &str| lib.index.lock_ok().sets[&s].entries[e].rev;
+        let p1 = mk("Theirs", json!({"theirs": true}));
+        let lone = mk("Alone", Value::Null);
+        let e = choose(json!({"set": s, "id": lone, "take": "mine"})).unwrap_err();
+        assert!(e.contains("kept twice"), "{e}");
+        let p2 = pair(&p1, "Mine");
+        let e = choose(json!({"set": s, "id": p1, "take": "both"})).unwrap_err();
+        assert!(e.contains("take"), "{e}");
+
+        // Theirs, named by the second: the first's content stays, the second goes.
+        let rev1 = rev_of(&p1).max(rev_of(&p2));
+        let v = choose(json!({"set": s, "id": p2, "take": "theirs"})).unwrap();
+        assert_eq!(
+            (id_of(&v), &v["name"], &v["data"]),
+            (p1.clone(), &json!("Theirs"), &json!({"theirs": true}))
+        );
+        assert!(v.get("conflict_of").is_none());
+        assert!(v["chosen_at"].as_u64().unwrap() > 0);
+        assert_eq!(v["rev"], rev1 + 1);
+        let set = whole(&lib, &op, &s);
+        assert_eq!(strs(&set["entries"]), [p1.clone(), lone.clone()]);
+        let last = told(&lib, &s).last().unwrap().clone();
+        assert_eq!(last["chosen"], json!(p1));
+        assert_eq!(strs(&last["removed"]), std::slice::from_ref(&p2));
+        assert_eq!(strs(&last["changed"]), std::slice::from_ref(&p1));
+        assert_eq!(last["changed"][0]["rev"], v["rev"]);
+        // The content not chosen: a version of the first, which gives it back.
+        let versions = lib.replaced(&op, Some(p1.as_str()))["versions"].clone();
+        assert_eq!(versions.as_array().unwrap().len(), 1);
+        let kept = &versions[0];
+        assert_eq!(
+            (&kept["what"], &kept["was"]["name"], &kept["was"]["set"]),
+            (&json!("entry"), &json!("Mine"), &json!(s))
+        );
+        let back = lib
+            .replaced_restore(&op, kept["id"].as_str().unwrap(), Rev::default(), None)
+            .unwrap();
+        assert_eq!(
+            (id_of(&back), &back["name"], &back["data"]),
+            (p1.clone(), &json!("Mine"), &json!({"mine": "Mine"}))
+        );
+        let versions = lib.replaced(&op, Some(p1.as_str()))["versions"].clone();
+        assert_eq!(
+            versions.as_array().unwrap().len(),
+            1,
+            "what it replaced, kept"
+        );
+        assert_eq!(versions[0]["was"]["name"], "Theirs");
+
+        // Mine, named by the first: the second's content under the first's id.
+        let p3 = pair(&p1, "Mine again");
+        let v = choose(json!({"set": s, "id": p1, "take": "mine"})).unwrap();
+        assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Mine again")));
+        assert!(!lib.index.lock_ok().sets[&s].entries.contains_key(&p3));
+        // Two beside the first: the one to choose named.
+        let (q1, q2) = (pair(&p1, "x"), pair(&p1, "y"));
+        let e = choose(json!({"set": s, "id": p1, "take": "mine"})).unwrap_err();
+        assert!(e.contains("more than one"), "{e}");
+        let v = choose(json!({"set": s, "id": q2, "take": "mine"})).unwrap();
+        assert_eq!(v["name"], "y");
+        // (The other pairing ended with the change of the first.)
+        assert_eq!(lib.index.lock_ok().sets[&s].entries[&q1].conflict_of, None);
+        lib.close().unwrap();
+    }
+
+    /// Every set event names its set, its new `rev` and its place; a change of more than
+    /// [`MAX_SET_EVENT_IDS`] ids comes as several events, all but the last with `"more":
+    /// true`. `set_changes` gives the sets' events after a place (of one set when named),
+    /// or says to read the sets again when that place is older than what is kept, past
+    /// the newest, or from before the library opened.
+    #[test]
+    fn set_events_are_split_and_caught_up() {
+        let base = idn_common::testing::TempDir::new("lib-sets-feed");
+        let (lib, _, dir) = library(&base);
+        let op = who("operator", "ann");
+        let s = make(&lib, &op, json!({"name": "Big"}));
+        let other = make(&lib, &op, json!({"name": "Other"}));
+        let since = lib.index.lock_ok().seq();
+        let n = MAX_SET_EVENT_IDS + 500;
+        let made: Vec<String> = {
+            let mut ix = lib.index.lock_ok();
+            let x = ix.sets.get_mut(&s).unwrap();
+            let made: Vec<String> = (0..n)
+                .map(|i| format!("{:016x}", 0xe000_0000u64 + i as u64))
+                .collect();
+            for id in &made {
+                x.entries.insert(
+                    id.clone(),
+                    SetEntry {
+                        id: id.clone(),
+                        kind: "show".into(),
+                        name: "x".into(),
+                        rev: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            x.settle();
+            made
+        };
+        let v = ask(
+            &lib,
+            &op,
+            kinds::SET_ENTRY_DELETE,
+            json!({"set": s, "ids": made}),
+        )
+        .unwrap();
+        assert_eq!(strs(&v["deleted"]).len(), n);
+        let changes = |since: u64, set: Option<&str>| {
+            ask(
+                &lib,
+                &op,
+                kinds::SET_CHANGES,
+                json!({"since": since, "set": set}),
+            )
+            .unwrap()
+        };
+        let c = changes(since, Some(s.as_str()));
+        let ev = c["events"].as_array().unwrap();
+        assert_eq!(ev.len(), 2, "{c}");
+        assert_eq!(
+            (strs(&ev[0]["removed"]).len(), &ev[0]["more"]),
+            (MAX_SET_EVENT_IDS, &json!(true))
+        );
+        assert_eq!(
+            (strs(&ev[1]["removed"]).len(), &ev[1]["more"]),
+            (500, &json!(false))
+        );
+        let rev = one(&lib, &op, &s)["rev"].clone();
+        for e in ev {
+            assert_eq!(
+                (&e["kind"], &e["set"], &e["rev"], &e["what"]),
+                (&json!("set_changed"), &json!(s), &rev, &json!("entries"))
+            );
+        }
+        let seq = |e: &Value| e["seq"].as_u64().unwrap();
+        assert_eq!(seq(&ev[1]), seq(&ev[0]) + 1);
+        // (The feed's count as it is now: other kinds of change count too.)
+        assert!(seq(&c) >= seq(&ev[1]));
+        // Another set's change: only when no set is named.
+        ask(
+            &lib,
+            &op,
+            kinds::SET_CHANGE,
+            json!({"id": other, "name": "Renamed"}),
+        )
+        .unwrap();
+        let c2 = changes(seq(&c), None);
+        let ev2 = c2["events"].as_array().unwrap();
+        assert_eq!(
+            (ev2.len(), &ev2[0]["set"], &ev2[0]["what"]),
+            (1, &json!(other), &json!("renamed"))
+        );
+        assert!(
+            changes(seq(&c), Some(s.as_str()))["events"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        // Past the newest: read again.
+        assert_eq!(changes(seq(&c2) + 5, None)["reset"], true);
+        // Older than what is kept: read again; what is kept still given.
+        {
+            let mut ix = lib.index.lock_ok();
+            for _ in 0..=index::SET_EVENTS_KEPT {
+                ix.tell(
+                    "set_changed",
+                    &other,
+                    Some(json!({"what": "order", "rev": 2})),
+                );
+            }
+        }
+        assert_eq!(changes(since, None)["reset"], true);
+        let now = lib.index.lock_ok().seq();
+        let c3 = changes(now - 10, None);
+        // (The count is the whole feed's: another event of the library meanwhile takes
+        // one of the ten.)
+        let n = c3["events"].as_array().unwrap().len();
+        assert!((9..=10).contains(&n), "{n}");
+        assert!(c3.get("reset").is_none());
+        // Not kept through a close and an open: from before it, read again; from then on
+        // as before.
+        lib.close().unwrap();
+        let lib = LibraryServer::open(&dir, "Sets").unwrap();
+        let changes =
+            |since: u64| ask(&lib, &op, kinds::SET_CHANGES, json!({ "since": since })).unwrap();
+        let now = lib.index.lock_ok().seq();
+        assert_eq!(changes(now.saturating_sub(1))["reset"], true);
+        let c = changes(now);
+        assert!(c["events"].as_array().unwrap().is_empty() && c.get("reset").is_none());
+        ask(
+            &lib,
+            &op,
+            kinds::SET_CHANGE,
+            json!({"id": other, "name": "Again"}),
+        )
+        .unwrap();
+        assert_eq!(changes(now)["events"].as_array().unwrap().len(), 1);
         lib.close().unwrap();
     }
 }

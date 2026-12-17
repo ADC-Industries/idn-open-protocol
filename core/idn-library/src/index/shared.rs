@@ -254,7 +254,8 @@ impl Index {
     /// The part of the index kept in `part`'s files (`None`: the library's own), as an
     /// index of its own. A share's part: its items, trash, aliases to its items, holders'
     /// marks on them and versions of them, paths relative to the share; the library's
-    /// part: everything else, with its settings, sets and the items kept aside.
+    /// part: everything else, with its settings and the items kept aside. (Not the sets,
+    /// which are all the library's: written from this index's own, not copied.)
     pub(crate) fn part(&self, part: Option<&str>) -> Index {
         let rel = |path: &str| match part {
             Some(n) => inside(n, path).unwrap_or(path).to_owned(),
@@ -318,7 +319,6 @@ impl Index {
             p.previews = self.previews;
             p.sync_max_mb = self.sync_max_mb;
             p.roots = self.roots.clone();
-            p.sets = self.sets.clone();
             p.top_sets = self.top_sets.clone();
             p.gone = self.gone.clone();
         }
@@ -350,7 +350,7 @@ impl Index {
         }
         let part = self.part(Some(name));
         *part.written.borrow_mut() = std::mem::take(&mut st.written);
-        let wrote = journal::save(&part, whole);
+        let wrote = journal::save(&part, &part.sets, whole);
         st.written = part.written.into_inner();
         st.seen = Some(stamp(&root.path));
         wrote

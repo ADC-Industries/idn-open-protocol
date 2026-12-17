@@ -31,7 +31,7 @@
 
 use idn_common::sync::LockOk as _;
 use idn_library::{self as lib, recording};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -182,6 +182,12 @@ pub(super) struct Mirror<S: Source> {
     /// The desk's files seen in the folder here at any look: one of them the source
     /// lists later is not fetched (it was taken away here).
     seen_here: BTreeSet<String>,
+    /// Edit lists' files here that are not the library's to change
+    /// ([`keep_only`](Self::keep_only)); none said: every desk's file here is kept.
+    busy: Option<BTreeSet<String>>,
+    /// The desk's files taken from the source, each with the source's copy it is (its
+    /// bytes and time), until [`take_fetched`](Self::take_fetched).
+    fetched: Vec<(String, Option<(u64, u64)>)>,
 }
 
 impl<S: Source> Mirror<S> {
@@ -201,7 +207,23 @@ impl<S: Source> Mirror<S> {
             gone: false,
             dropped: Vec::new(),
             seen_here: BTreeSet::new(),
+            busy: None,
+            fetched: Vec::new(),
         }
+    }
+
+    /// From now an edit list's file here follows the library's copy (taken again when
+    /// that changes, or when none is here) unless it is in `busy`: its list open on
+    /// this machine, or the file changed here and not yet sent ([`Puts::busy`]). Mix
+    /// versions here are kept as before.
+    pub fn keep_only(&mut self, busy: BTreeSet<String>) {
+        self.busy = Some(busy);
+    }
+
+    /// The desk's files taken from the source since this was last asked, each with the
+    /// source's copy it is (bytes and time; none: the source gave no time).
+    pub fn take_fetched(&mut self) -> Vec<(String, Option<(u64, u64)>)> {
+        std::mem::take(&mut self.fetched)
     }
 
     /// Whether the recording is finished at its source: the source says so, or nothing
@@ -485,7 +507,13 @@ impl<S: Source> Mirror<S> {
         self.looked = Some(Instant::now());
         self.drop_unlisted(&list);
         for r in list {
-            if recording::desk_file(&r.file) && !self.files.contains_key(&r.file) {
+            if !recording::desk_file(&r.file) {
+                continue;
+            }
+            if let Some(h) = self.files.get_mut(&r.file) {
+                h.there = r.bytes;
+                h.stamp = r.stamp;
+            } else {
                 self.files.insert(
                     r.file,
                     Have {
@@ -516,7 +544,11 @@ impl<S: Source> Mirror<S> {
         let due: Vec<(String, u64)> = self
             .files
             .iter()
-            .filter(|(_, h)| h.kind == Kind::Small && h.taken != Some((h.there, h.stamp)) && !h.had)
+            .filter(|(f, h)| {
+                let follows =
+                    recording::edit_file(f) && self.busy.as_ref().is_some_and(|b| !b.contains(*f));
+                h.kind == Kind::Small && h.taken != Some((h.there, h.stamp)) && (!h.had || follows)
+            })
             .map(|(f, h)| (f.clone(), h.there))
             .collect();
         let manifest = due.iter().any(|(f, _)| f == recording::SESSION);
@@ -536,6 +568,12 @@ impl<S: Source> Mirror<S> {
             if let Some(h) = self.files.get_mut(&file) {
                 h.here = bytes.len() as u64;
                 h.taken = Some((h.there, h.stamp));
+                if recording::desk_file(&file) {
+                    // (As long as the source listed it: else it changed meanwhile, and
+                    // is taken again at the next look.)
+                    let copy = h.stamp.filter(|_| h.here == h.there).map(|t| (h.there, t));
+                    self.fetched.push((file, copy));
+                }
             }
         }
         if manifest {
@@ -745,6 +783,10 @@ pub(super) struct Puts {
     /// Each file's bytes and time when it was last sent (or found here). Kept in
     /// [`SENT`] in the mirror's folder, so a later mirror of the recording knows them.
     sent: BTreeMap<String, (u64, u128)>,
+    /// The library's copy each of them was in step with then (its bytes and time there),
+    /// where that is known: an edit list's file is sent as made from that copy, and
+    /// refused when the library has another meanwhile.
+    lib: BTreeMap<String, (u64, u64)>,
     last: Option<Instant>,
 }
 
@@ -752,15 +794,32 @@ pub(super) struct Puts {
 /// library has them (each one's bytes and time when it was last sent or taken).
 const SENT: &str = ".versions-sent.json";
 
-/// Sends one file to the library: its name and bytes; `None`: the file was taken away
-/// here, and is taken out of the library's copy.
-pub type PutFile<'a> = dyn FnMut(&str, Option<&[u8]>) -> Result<(), String> + 'a;
+/// The library's copy a file sent was made from: `None`: not said (sent whatever the
+/// library has); `Some(None)`: the library had none; else that copy's bytes and time.
+pub type From = Option<Option<(u64, u64)>>;
+
+/// Sends one file to the library: its name, its bytes (`None`: the file was taken away
+/// here, and is taken out of the library's copy) and the copy it was made from. The
+/// library's copy from then, when it says so.
+pub type PutFile<'a> =
+    dyn FnMut(&str, Option<&[u8]>, From) -> Result<Option<(u64, u64)>, String> + 'a;
+
+/// What [`Puts::send`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Sent {
+    /// Files sent or taken out.
+    pub files: usize,
+    /// Edit lists changed here that the library has another copy of since: `(name,
+    /// kept as)`, each kept here under the second name as a list of its own.
+    pub aside: Vec<(String, String)>,
+}
 
 impl Puts {
     /// The desk's files in `dir` now count as sent: those taken from the library.
     pub fn new(dir: &Path) -> Puts {
         let p = Puts {
             sent: desk_files(dir),
+            lib: BTreeMap::new(),
             last: None,
         };
         p.keep(dir);
@@ -774,7 +833,9 @@ impl Puts {
     /// removed here ([`dropped`](Self::dropped)); one made, changed or taken away here
     /// since is sent at the next [`send`](Self::send).
     pub fn resume(dir: &Path, listed: &[String], taken: &[String]) -> Puts {
-        let kept: Option<BTreeMap<String, (u64, String)>> = std::fs::read(dir.join(SENT))
+        // (Each `[bytes, "time"]`, with `[bytes, time]` of the library's copy after
+        // them when that is known.)
+        let kept: Option<BTreeMap<String, Vec<Value>>> = std::fs::read(dir.join(SENT))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
         let Some(kept) = kept else {
@@ -783,8 +844,15 @@ impl Puts {
         let now = desk_files(dir);
         let mut p = Puts {
             sent: kept
-                .into_iter()
-                .filter_map(|(f, (n, t))| Some((f, (n, t.parse().ok()?))))
+                .iter()
+                .filter_map(|(f, v)| {
+                    let t = v.get(1)?.as_str()?.parse().ok()?;
+                    Some((f.clone(), (v.first()?.as_u64()?, t)))
+                })
+                .collect(),
+            lib: kept
+                .iter()
+                .filter_map(|(f, v)| Some((f.clone(), (v.get(2)?.as_u64()?, v.get(3)?.as_u64()?))))
                 .collect(),
             last: None,
         };
@@ -809,10 +877,16 @@ impl Puts {
         if !dir.is_dir() {
             return;
         }
-        let v: BTreeMap<&String, (u64, String)> = self
+        let v: BTreeMap<&String, Vec<Value>> = self
             .sent
             .iter()
-            .map(|(f, (n, t))| (f, (*n, t.to_string())))
+            .map(|(f, (n, t))| {
+                let mut v = vec![json!(n), json!(t.to_string())];
+                if let Some((b, ms)) = self.lib.get(f) {
+                    v.extend([json!(b), json!(ms)]);
+                }
+                (f, v)
+            })
             .collect();
         if let Ok(b) = serde_json::to_vec(&v) {
             let _ = idn_common::fsutil::write_atomic(&dir.join(SENT), &b);
@@ -839,9 +913,11 @@ impl Puts {
                     let _ = std::fs::remove_file(dir.join(f));
                     let _ = std::fs::remove_file(dir.join(format!("{f}.bak")));
                     self.sent.remove(f);
+                    self.lib.remove(f);
                 }
                 (None, _) => {
                     self.sent.remove(f);
+                    self.lib.remove(f);
                 }
                 _ => {}
             }
@@ -849,13 +925,56 @@ impl Puts {
         self.keep(dir);
     }
 
-    /// The desk's files in `dir` changed since they were last sent, each sent by `put` (its
-    /// file's name and bytes). How many went; the last error when any didn't (those are
-    /// tried again next time).
-    pub fn send(&mut self, dir: &Path, put: &mut PutFile<'_>) -> Result<usize, String> {
-        self.last = Some(Instant::now());
-        let (mut sent, mut failed) = (0, None);
+    /// A desk's file just taken from the library into `dir` (`copy`: the library's copy
+    /// it is): in step with it from now, and not sent back.
+    pub fn fetched(&mut self, dir: &Path, file: &str, copy: Option<(u64, u64)>) {
+        let Some(st) = desk_files(dir).remove(file) else {
+            return;
+        };
+        self.sent.insert(file.to_owned(), st);
+        match copy {
+            Some(c) => self.lib.insert(file.to_owned(), c),
+            None => self.lib.remove(file),
+        };
+        self.keep(dir);
+    }
+
+    /// The edit lists' files in `dir` that are not the library's to change now
+    /// ([`Mirror::keep_only`]): those of the lists `open` on this machine, and those
+    /// changed (or taken away) here and not yet sent.
+    pub fn busy(&self, dir: &Path, open: &[String]) -> BTreeSet<String> {
         let now = desk_files(dir);
+        let mut out: BTreeSet<String> = open.iter().flat_map(|n| edit_files(n)).collect();
+        out.extend(
+            now.keys()
+                .chain(self.sent.keys())
+                .filter(|f| recording::edit_file(f) && now.get(*f) != self.sent.get(*f))
+                .cloned(),
+        );
+        out
+    }
+
+    /// The desk's files in `dir` changed since they were last sent, each sent by `put` (its
+    /// file's name and bytes, and for an edit list's the library's copy it was made
+    /// from). Nothing is sent of the edit lists in `theirs` (open on another machine: its
+    /// alone meanwhile). An edit list changed here that the library has another copy of
+    /// since is not sent over that one: once it is closed here (not in `open`) it is
+    /// kept under a new name, as a list of its own, and the library's is taken again
+    /// under the old. What went; the last error when any didn't (those are tried again
+    /// next time).
+    pub fn send(
+        &mut self,
+        dir: &Path,
+        open: &[String],
+        theirs: &BTreeSet<String>,
+        put: &mut PutFile<'_>,
+    ) -> Result<Sent, String> {
+        self.last = Some(Instant::now());
+        let (mut out, mut failed) = (Sent::default(), None);
+        let mut apart: BTreeSet<String> = BTreeSet::new();
+        let now = desk_files(dir);
+        let waits = |f: &str| recording::edit_name(f).is_some_and(|n| theirs.contains(n));
+        let since = |e: &str| e.contains(recording::CHANGED_SINCE);
         // One that was here and is gone (kept on this machine only from now, or
         // deleted): out of the library's copy too. Only while the recording's folder
         // itself is here (a mirror being removed takes nothing out of the library).
@@ -863,41 +982,123 @@ impl Puts {
             let gone: Vec<String> = self
                 .sent
                 .keys()
-                .filter(|f| !now.contains_key(*f))
+                .filter(|f| !now.contains_key(*f) && !waits(f))
                 .cloned()
                 .collect();
             for file in gone {
-                match put(&file, None) {
-                    Ok(()) => {
+                match put(&file, None, self.from(&file)) {
+                    Ok(_) => {
                         self.sent.remove(&file);
-                        sent += 1;
+                        self.lib.remove(&file);
+                        out.files += 1;
+                    }
+                    // (Changed there since: the library's stays, and is taken again.)
+                    Err(e) if since(&e) => {
+                        self.sent.remove(&file);
+                        self.lib.remove(&file);
                     }
                     Err(e) => failed = Some(e),
                 }
             }
         }
         for (file, stamp) in now {
-            if self.sent.get(&file) == Some(&stamp) {
+            if self.sent.get(&file) == Some(&stamp) || waits(&file) {
                 continue;
             }
             let r = std::fs::read(dir.join(&file))
                 .map_err(|e| format!("{file}: {e}"))
                 .map(|b| fitting(&file, b))
                 .and_then(|b| recording::put_ok(&file, b.len() as u64).map(|()| b))
-                .and_then(|b| put(&file, Some(&b)));
+                .and_then(|b| put(&file, Some(&b), self.from(&file)));
             match r {
-                Ok(()) => {
+                Ok(copy) => {
+                    match copy {
+                        Some(c) => self.lib.insert(file.clone(), c),
+                        None => self.lib.remove(&file),
+                    };
                     self.sent.insert(file, stamp);
-                    sent += 1;
+                    out.files += 1;
+                }
+                Err(e) if since(&e) => {
+                    match recording::edit_name(&file) {
+                        Some(n) if !open.iter().any(|o| o == n) => {
+                            apart.insert(n.to_owned());
+                        }
+                        _ => {}
+                    }
+                    failed = Some(e);
                 }
                 Err(e) => failed = Some(e),
             }
         }
-        if sent > 0 {
+        for name in apart {
+            if let Some(as_) = self.aside(dir, &name) {
+                out.aside.push((name, as_));
+            }
+        }
+        if out.files > 0 || !out.aside.is_empty() {
             self.keep(dir);
         }
-        failed.map_or(Ok(sent), Err)
+        match failed {
+            Some(e) if out.aside.is_empty() => Err(e),
+            _ => Ok(out),
+        }
     }
+
+    /// The library's copy `file` here was made from, as it is said when it is sent: for
+    /// an edit list's file the copy it was last in step with (one never in step: none
+    /// there); not said for one whose copy isn't known, and for a mix version.
+    fn from(&self, file: &str) -> From {
+        if !recording::edit_file(file) {
+            return None;
+        }
+        match (self.sent.contains_key(file), self.lib.get(file)) {
+            (_, Some(c)) => Some(Some(*c)),
+            (false, None) => Some(None),
+            (true, None) => None,
+        }
+    }
+
+    /// Edit list `name` in `dir` kept under a new name ([`aside_name`]) with its
+    /// history, as one made here and not yet sent; nothing of the old name counts as
+    /// sent, so the library's list of that name is taken again. The new name; `None`:
+    /// no name was free, or the list couldn't be renamed (tried again next time).
+    fn aside(&mut self, dir: &Path, name: &str) -> Option<String> {
+        let old = edit_files(name);
+        let (new, to) = (1..100).map(|i| aside_name(name, i)).find_map(|n| {
+            let to = edit_files(&n);
+            to.iter().all(|f| !dir.join(f).exists()).then_some((n, to))
+        })?;
+        for (a, b) in old.iter().zip(&to) {
+            match std::fs::rename(dir.join(a), dir.join(b)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+                _ => {}
+            }
+            let _ = std::fs::remove_file(dir.join(format!("{a}.bak")));
+            self.sent.remove(a);
+            self.lib.remove(a);
+        }
+        Some(new)
+    }
+}
+
+/// The files of edit list `name`: the list and its history.
+fn edit_files(name: &str) -> [String; 2] {
+    [recording::EDIT_SUFFIX, recording::EDIT_UNDO_SUFFIX]
+        .map(|s| format!("{}{name}{s}", recording::EDIT_PREFIX))
+}
+
+/// The `i`th name (from 1) for a copy of edit list `name` set aside: `NAME-kept`,
+/// `NAME-kept2`, … (the name cut short where that is over a list's longest name).
+fn aside_name(name: &str, i: u32) -> String {
+    let tail = if i < 2 {
+        "-kept".to_owned()
+    } else {
+        format!("-kept{i}")
+    };
+    let room = recording::EDIT_NAME_MAX.saturating_sub(tail.len());
+    let head: String = name.chars().take(room).collect();
+    format!("{head}{tail}")
 }
 
 /// A desk's file as it is sent: an edit list's history over what a recording takes
@@ -957,13 +1158,34 @@ impl LibrarySource {
     }
 
     /// File `file` (a mix version, an edit list or its history) put into the library's
-    /// copy of the recording; `None`: taken out of it.
-    pub fn put(&self, file: &str, bytes: Option<&[u8]>) -> Result<(), String> {
-        match bytes {
-            Some(b) => self.library.recording_put(&self.id, file, b),
-            None => self.library.recording_take_out(&self.id, file),
+    /// copy of the recording; `None`: taken out of it. `from`: the library's copy it was
+    /// made from ([`From`]). The library's copy from then.
+    pub fn put(
+        &self,
+        file: &str,
+        bytes: Option<&[u8]>,
+        from: From,
+    ) -> Result<Option<(u64, u64)>, String> {
+        match (bytes, from) {
+            (_, Some(was)) => self
+                .library
+                .recording_change_from(&self.id, file, bytes, was),
+            (Some(b), None) => self.library.recording_put(&self.id, file, b).map(|()| None),
+            (None, None) => self
+                .library
+                .recording_take_out(&self.id, file)
+                .map(|()| None),
         }
         .map_err(|e| format!("{file}: {e}"))
+    }
+
+    /// The library told which edit lists of the recording are `open` on this machine
+    /// (again within [`recording::HOLD_FOR`] while they are). The lists held now: each
+    /// one's name, the machine it is open on, and whether that is this one.
+    pub fn hold(&self, open: &[String]) -> Result<Vec<(String, String, bool)>, String> {
+        self.library
+            .recording_hold(&self.id, open)
+            .map_err(|e| format!("the edit lists open: {e}"))
     }
 
     /// The link to `file`: the one kept, or (none, or `fresh`) a new one asked for.
@@ -1039,6 +1261,14 @@ impl Source for LibrarySource {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// What a test's put answers.
+    type Got = Result<Option<(u64, u64)>, String>;
+
+    /// [`Puts::send`] with no edit list open anywhere: how many files went.
+    fn send(p: &mut Puts, dir: &Path, put: &mut PutFile<'_>) -> Result<usize, String> {
+        p.send(dir, &[], &BTreeSet::new(), put).map(|s| s.files)
+    }
 
     /// A recording at a fake source, changed by the test as the mirror runs.
     #[derive(Default)]
@@ -1511,8 +1741,8 @@ mod tests {
         assert_eq!(dropped, ["mix.radio.jsonl"]);
         puts.dropped(&dir, &dropped);
         assert!(!dir.join("mix.radio.jsonl").exists());
-        let mut none = |f: &str, _: Option<&[u8]>| -> Result<(), String> { Err(f.to_owned()) };
-        assert_eq!(puts.send(&dir, &mut none).unwrap(), 0);
+        let mut none = |f: &str, _: Option<&[u8]>, _: From| -> Got { Err(f.to_owned()) };
+        assert_eq!(send(&mut puts, &dir, &mut none).unwrap(), 0);
         // Stored in the library again later, and another one new: both taken.
         src.put("mix.radio.jsonl", b"theirs, again", 2);
         src.put("mix.podcast.jsonl", b"new", 2);
@@ -1535,8 +1765,8 @@ mod tests {
         assert!(m.whole());
         // The mirror begun again later: a version the library dropped meanwhile is
         // removed, one made here meanwhile is kept and sent, one changed here is kept.
-        let mut any = |_: &str, _: Option<&[u8]>| -> Result<(), String> { Ok(()) };
-        puts.send(&dir, &mut any).unwrap();
+        let mut any = |_: &str, _: Option<&[u8]>, _: From| -> Got { Ok(None) };
+        send(&mut puts, &dir, &mut any).unwrap();
         drop(m);
         src.0.lock().unwrap().files.remove("mix.radio.jsonl");
         std::fs::write(dir.join("mix.mine.jsonl"), b"made here").unwrap();
@@ -1548,11 +1778,11 @@ mod tests {
         assert!(!dir.join("mix.radio.jsonl").exists());
         assert!(dir.join("mix.mine.jsonl").is_file());
         let mut sent: Vec<String> = Vec::new();
-        let mut note = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+        let mut note = |f: &str, b: Option<&[u8]>, _: From| -> Got {
             sent.push(format!("{f} {}", b.is_some()));
-            Ok(())
+            Ok(None)
         };
-        puts.send(&dir, &mut note).unwrap();
+        send(&mut puts, &dir, &mut note).unwrap();
         assert_eq!(sent, ["mix.mine.jsonl true"]);
     }
 
@@ -1565,54 +1795,58 @@ mod tests {
         let mut puts = Puts::new(&dir);
         assert!(puts.due());
         let mut got: Vec<(String, Vec<u8>)> = Vec::new();
-        let mut put = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+        let mut put = |f: &str, b: Option<&[u8]>, _: From| -> Got {
             got.push((f.to_owned(), b.unwrap_or(b"(taken out)").to_vec()));
-            Ok(())
+            Ok(None)
         };
         // Those taken from the library are not sent back as they are.
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 0);
         assert!(!puts.due());
         // A new version and a changed one are; other files never.
         std::fs::write(dir.join("mix.follow.jsonl"), b"{\"at\": 0}\n").unwrap();
         std::fs::write(dir.join("mix.taken.jsonl"), b"changed here").unwrap();
         std::fs::write(dir.join("mix.follow.jsonl.bak"), b"old").unwrap();
         std::fs::write(dir.join("moves.jsonl"), b"moves").unwrap();
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 2);
         // Sent once: not again until it changes.
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 0);
         let mut names: Vec<&str> = got.iter().map(|(f, _)| f.as_str()).collect();
         names.sort();
         assert_eq!(names, ["mix.follow.jsonl", "mix.taken.jsonl"]);
         assert!(got.contains(&("mix.taken.jsonl".to_owned(), b"changed here".to_vec())));
         // One the library refused is tried again.
         std::fs::write(dir.join("mix.follow.jsonl"), b"{\"at\": 0}\n{\"at\": 1}\n").unwrap();
-        let mut refuse = |_: &str, _: Option<&[u8]>| -> Result<(), String> { Err("away".into()) };
-        assert_eq!(puts.send(&dir, &mut refuse).unwrap_err(), "away");
+        let mut refuse = |_: &str, _: Option<&[u8]>, _: From| -> Got { Err("away".into()) };
+        assert_eq!(send(&mut puts, &dir, &mut refuse).unwrap_err(), "away");
         let mut n = 0;
-        let mut count = |_: &str, _: Option<&[u8]>| -> Result<(), String> {
+        let mut count = |_: &str, _: Option<&[u8]>, _: From| -> Got {
             n += 1;
-            Ok(())
+            Ok(None)
         };
-        assert_eq!(puts.send(&dir, &mut count).unwrap(), 1);
+        assert_eq!(send(&mut puts, &dir, &mut count).unwrap(), 1);
         assert_eq!(n, 1);
         // One taken away here (kept on this machine only now, or deleted) is taken out
         // of the library's copy, once; never when the recording's folder itself is gone.
         std::fs::remove_file(dir.join("mix.taken.jsonl")).unwrap();
         let mut out: Vec<(String, bool)> = Vec::new();
-        let mut note = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+        let mut note = |f: &str, b: Option<&[u8]>, _: From| -> Got {
             out.push((f.to_owned(), b.is_none()));
-            Ok(())
+            Ok(None)
         };
-        assert_eq!(puts.send(&dir, &mut note).unwrap(), 0, "no manifest here");
+        assert_eq!(
+            send(&mut puts, &dir, &mut note).unwrap(),
+            0,
+            "no manifest here"
+        );
         std::fs::write(dir.join(recording::SESSION), b"{}").unwrap();
-        assert_eq!(puts.send(&dir, &mut note).unwrap(), 1);
-        assert_eq!(puts.send(&dir, &mut note).unwrap(), 0);
+        assert_eq!(send(&mut puts, &dir, &mut note).unwrap(), 1);
+        assert_eq!(send(&mut puts, &dir, &mut note).unwrap(), 0);
         assert_eq!(out, [("mix.taken.jsonl".to_owned(), true)]);
         // One the library lists no more is removed here as it was last sent, and nothing
         // is sent for it; one changed here since is kept and sent again.
-        let mut count = |_: &str, _: Option<&[u8]>| -> Result<(), String> { Ok(()) };
+        let mut count = |_: &str, _: Option<&[u8]>, _: From| -> Got { Ok(None) };
         std::fs::write(dir.join("mix.kept.jsonl"), b"sent").unwrap();
-        assert_eq!(puts.send(&dir, &mut count).unwrap(), 1);
+        assert_eq!(send(&mut puts, &dir, &mut count).unwrap(), 1);
         std::fs::write(dir.join("mix.follow.jsonl.bak"), b"old").unwrap();
         std::fs::write(dir.join("mix.kept.jsonl"), b"changed since, longer").unwrap();
         puts.dropped(
@@ -1623,11 +1857,11 @@ mod tests {
         assert!(!dir.join("mix.follow.jsonl.bak").exists());
         assert!(dir.join("mix.kept.jsonl").is_file());
         let mut back: Vec<(String, bool)> = Vec::new();
-        let mut note = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+        let mut note = |f: &str, b: Option<&[u8]>, _: From| -> Got {
             back.push((f.to_owned(), b.is_none()));
-            Ok(())
+            Ok(None)
         };
-        assert_eq!(puts.send(&dir, &mut note).unwrap(), 1);
+        assert_eq!(send(&mut puts, &dir, &mut note).unwrap(), 1);
         assert_eq!(back, [("mix.kept.jsonl".to_owned(), false)]);
     }
 
@@ -1699,11 +1933,11 @@ mod tests {
         assert!(!dir.join("edit.cut.undo.jsonl").exists());
         assert!(dir.join("edit.cut.lock").is_file());
         let mut sent: Vec<String> = Vec::new();
-        let mut note = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+        let mut note = |f: &str, b: Option<&[u8]>, _: From| -> Got {
             sent.push(format!("{f} {}", b.is_some()));
-            Ok(())
+            Ok(None)
         };
-        puts.send(&dir, &mut note).unwrap();
+        send(&mut puts, &dir, &mut note).unwrap();
         assert!(!sent.iter().any(|s| s.starts_with("edit.cut")), "{sent:?}");
         assert!(m.whole());
     }
@@ -1757,27 +1991,27 @@ mod tests {
         std::fs::write(dir.join("edit.taken.undo.jsonl"), b"its history").unwrap();
         let mut puts = Puts::new(&dir);
         let mut got: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-        let mut put = |f: &str, b: Option<&[u8]>| -> Result<(), String> {
+        let mut put = |f: &str, b: Option<&[u8]>, _: From| -> Got {
             got.push((f.to_owned(), b.map(<[u8]>::to_vec)));
-            Ok(())
+            Ok(None)
         };
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 0);
         // Made here, open on the desk here (its lock beside it): the list and its history
         // sent, the lock not.
         std::fs::write(dir.join("edit.mine.json"), b"{\"rev\": 1}").unwrap();
         std::fs::write(dir.join("edit.mine.undo.jsonl"), b"step 1\n").unwrap();
         std::fs::write(dir.join("edit.mine.lock"), b"").unwrap();
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 2);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 0);
         // Changed here: sent again.
         std::fs::write(dir.join("edit.mine.json"), b"{\"rev\": 22}").unwrap();
         std::fs::write(dir.join("edit.mine.undo.jsonl"), b"step 1\nstep 2\n").unwrap();
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 2);
         // Deleted here with its history: taken out of the library's copy, once.
         std::fs::remove_file(dir.join("edit.taken.json")).unwrap();
         std::fs::remove_file(dir.join("edit.taken.undo.jsonl")).unwrap();
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 2);
-        assert_eq!(puts.send(&dir, &mut put).unwrap(), 0);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 2);
+        assert_eq!(send(&mut puts, &dir, &mut put).unwrap(), 0);
         let mut names: Vec<String> = got
             .iter()
             .map(|(f, b)| format!("{f} {}", b.is_some()))
@@ -1816,5 +2050,179 @@ mod tests {
         }
         // An edit list's lock is its machine's own: never taken.
         assert_eq!(kind_of("edit.a.lock"), None);
+    }
+    /// The library as a test's put sees it: a file put as made from another copy than
+    /// the one it has is refused, as the library refuses it; the copy it has from then.
+    fn library_put(src: &Shared, f: &str, b: Option<&[u8]>, from: From, at: u64) -> Got {
+        let mut l = src.0.lock().unwrap();
+        let has = l.files.get(f).map(|(b, t)| (b.len() as u64, *t));
+        if from.is_some_and(|was| was != has) {
+            return Err(format!("{f}: {}", recording::CHANGED_SINCE));
+        }
+        match b {
+            Some(b) => {
+                l.files.insert(f.to_owned(), (b.to_vec(), at));
+                Ok(Some((b.len() as u64, at)))
+            }
+            None => {
+                l.files.remove(f);
+                Ok(None)
+            }
+        }
+    }
+
+    /// One pass as the Node makes it: a step, what the library dropped and what was
+    /// taken from it noted, then the lists that may follow the library said.
+    fn pass(m: &mut Mirror<Shared>, puts: &mut Puts, dir: &Path, open: &[String]) {
+        m.look_now();
+        m.step().unwrap();
+        puts.dropped(dir, &m.take_dropped());
+        for (f, copy) in m.take_fetched() {
+            puts.fetched(dir, &f, copy);
+        }
+        m.keep_only(puts.busy(dir, open));
+    }
+
+    /// An edit list here follows the library's copy while nothing of it is this
+    /// machine's own: not open here, not changed here. One open here is left alone;
+    /// one open on another machine is not sent.
+    #[test]
+    fn an_edit_list_follows_the_library_unless_it_is_in_use_here() {
+        let d = idn_common::testing::TempDir::new("idn-node-mirror-edit-follow");
+        let src = Shared::default();
+        src.put("01 Vox.wav", &wav(480, 480, 1), 1);
+        src.put(recording::SESSION, &session(&["01 Vox.wav"]), 1);
+        src.put("edit.cut.json", b"one", 1);
+        src.finish();
+        let dir = d.join("Sunday");
+        let mut m = mirror(&dir, &src);
+        m.begin().unwrap();
+        settle(&mut m);
+        let (listed, taken) = m.desk_files_listed();
+        let mut puts = Puts::resume(&dir, &listed, &taken);
+        let none: [String; 0] = [];
+        let cut = ["cut".to_owned()];
+        pass(&mut m, &mut puts, &dir, &none);
+        let mut sent: Vec<String> = Vec::new();
+        let mut put = |f: &str, b: Option<&[u8]>, from: From| -> Got {
+            sent.push(f.to_owned());
+            library_put(&src, f, b, from, 50)
+        };
+        // Changed at the library from another machine: taken, and not sent back.
+        src.put("edit.cut.json", b"two, theirs", 2);
+        pass(&mut m, &mut puts, &dir, &none);
+        pass(&mut m, &mut puts, &dir, &none);
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.json")).unwrap(),
+            b"two, theirs"
+        );
+        let all = BTreeSet::new();
+        assert_eq!(
+            puts.send(&dir, &none, &all, &mut put).unwrap(),
+            Sent::default()
+        );
+        // Open here: the library's change is not taken while it is.
+        pass(&mut m, &mut puts, &dir, &cut);
+        src.put("edit.cut.json", b"three, theirs", 3);
+        pass(&mut m, &mut puts, &dir, &cut);
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.json")).unwrap(),
+            b"two, theirs"
+        );
+        // Closed again, nothing changed here: taken.
+        pass(&mut m, &mut puts, &dir, &none);
+        pass(&mut m, &mut puts, &dir, &none);
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.json")).unwrap(),
+            b"three, theirs"
+        );
+        // Changed here while it is open on another machine: not sent, until it is let
+        // go there.
+        std::fs::write(dir.join("edit.cut.json"), b"four, changed here").unwrap();
+        let theirs: BTreeSet<String> = cut.iter().cloned().collect();
+        assert_eq!(puts.send(&dir, &none, &theirs, &mut put).unwrap().files, 0);
+        assert_eq!(src.bytes("edit.cut.json"), b"three, theirs");
+        assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 1);
+        assert_eq!(src.bytes("edit.cut.json"), b"four, changed here");
+        // The copy sent is in step: not taken back, not sent again; what was sent and
+        // the library's copy are known to a later mirror in this folder.
+        pass(&mut m, &mut puts, &dir, &none);
+        pass(&mut m, &mut puts, &dir, &none);
+        assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 0);
+        let later = Puts::resume(&dir, &["edit.cut.json".to_owned()], &[]);
+        assert_eq!(later.from("edit.cut.json"), Some(Some((18, 50))));
+        assert_eq!(later.from("edit.new.json"), Some(None));
+        assert_eq!(later.from("mix.radio.jsonl"), None);
+        assert_eq!(sent, ["edit.cut.json"]);
+    }
+
+    /// An edit list changed here and in the library both: this machine's is not written
+    /// over the library's, and not lost. It is kept under a new name once closed here,
+    /// the library's taken under the old.
+    #[test]
+    fn an_edit_list_changed_here_and_there_is_kept_twice() {
+        let d = idn_common::testing::TempDir::new("idn-node-mirror-edit-twice");
+        let src = Shared::default();
+        src.put("01 Vox.wav", &wav(480, 480, 1), 1);
+        src.put(recording::SESSION, &session(&["01 Vox.wav"]), 1);
+        src.put("edit.cut.json", b"one", 1);
+        src.put("edit.cut.undo.jsonl", b"{\"rev\": 1}\n", 1);
+        src.finish();
+        let dir = d.join("Sunday");
+        let mut m = mirror(&dir, &src);
+        m.begin().unwrap();
+        settle(&mut m);
+        let (listed, taken) = m.desk_files_listed();
+        let mut puts = Puts::resume(&dir, &listed, &taken);
+        let none: [String; 0] = [];
+        let cut = ["cut".to_owned()];
+        let all = BTreeSet::new();
+        pass(&mut m, &mut puts, &dir, &cut);
+        let mut put =
+            |f: &str, b: Option<&[u8]>, from: From| -> Got { library_put(&src, f, b, from, 60) };
+        // Changed here (the list open, the library not reached) and at the library.
+        std::fs::write(dir.join("edit.cut.json"), b"mine, changed here").unwrap();
+        src.put("edit.cut.json", b"theirs", 2);
+        pass(&mut m, &mut puts, &dir, &cut);
+        // Still open here: refused, nothing renamed under the desk.
+        let e = puts.send(&dir, &cut, &all, &mut put).unwrap_err();
+        assert!(e.contains(recording::CHANGED_SINCE), "{e}");
+        assert_eq!(src.bytes("edit.cut.json"), b"theirs");
+        assert!(dir.join("edit.cut.json").is_file());
+        // Closed: kept as a list of its own with its history, and sent as one.
+        pass(&mut m, &mut puts, &dir, &none);
+        let sent = puts.send(&dir, &none, &all, &mut put).unwrap();
+        assert_eq!(sent.aside, [("cut".to_owned(), "cut-kept".to_owned())]);
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut-kept.json")).unwrap(),
+            b"mine, changed here"
+        );
+        assert!(dir.join("edit.cut-kept.undo.jsonl").is_file());
+        assert!(!dir.join("edit.cut.json").exists());
+        assert_eq!(src.bytes("edit.cut.json"), b"theirs", "never taken out");
+        pass(&mut m, &mut puts, &dir, &none);
+        pass(&mut m, &mut puts, &dir, &none);
+        assert_eq!(std::fs::read(dir.join("edit.cut.json")).unwrap(), b"theirs");
+        assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 2);
+        assert_eq!(src.bytes("edit.cut-kept.json"), b"mine, changed here");
+        assert_eq!(src.bytes("edit.cut.json"), b"theirs");
+        assert_eq!(
+            puts.send(&dir, &none, &all, &mut put).unwrap(),
+            Sent::default()
+        );
+        // The names for a copy kept: the next free one, never over a list's longest.
+        assert_eq!(aside_name("cut", 2), "cut-kept2");
+        assert_eq!(aside_name(&"a".repeat(40), 1).len(), 40);
+        // One taken away here that the library changed since stays in the library.
+        std::fs::remove_file(dir.join("edit.cut.json")).unwrap();
+        src.put("edit.cut.json", b"theirs, again", 3);
+        puts.send(&dir, &none, &all, &mut put).unwrap();
+        assert_eq!(src.bytes("edit.cut.json"), b"theirs, again");
+        pass(&mut m, &mut puts, &dir, &none);
+        pass(&mut m, &mut puts, &dir, &none);
+        assert_eq!(
+            std::fs::read(dir.join("edit.cut.json")).unwrap(),
+            b"theirs, again"
+        );
     }
 }

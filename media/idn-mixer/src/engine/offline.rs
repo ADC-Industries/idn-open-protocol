@@ -306,6 +306,8 @@ fn look_again(sh: &Shared, seen: &mut Option<Followed>) {
         *seen = None;
         return;
     };
+    // (An edit list open here that another machine had open first is closed.)
+    super::edit::held_look(sh);
     if !following {
         // (An edit list opened while it was being made: closed at its end, also when the
         // soundcheck found it finished before this watch first looked.)

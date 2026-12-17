@@ -38,7 +38,7 @@ pub struct Rclone {
     work: PathBuf,
     /// The secrets in what it was given (the remotes' connection strings): hidden
     /// wherever they stand in what it says.
-    secrets: Mutex<BTreeSet<String>>,
+    secrets: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// A secret shorter than this isn't looked for on its own in an error (it would hide
@@ -96,12 +96,16 @@ impl Rclone {
         }
         let serving = Arc::new(AtomicBool::new(false));
         let seen = serving.clone();
+        // (Shared with the output's log: what rclone prints is hidden like what it answers.)
+        let secrets = Arc::new(Mutex::new(BTreeSet::new()));
+        let known = secrets.clone();
         let spec = ChildSpec::new(prog)
             .args(args)
             .foreign()
             .env("RCLONE_RC_USER", "idn")
             .env("RCLONE_RC_PASS", &pass)
             .log_as("rclone")
+            .mask(move |t| hide_with(&known, t))
             .watch(move |_, e| match e {
                 Event::Started | Event::Ended { .. } => seen.store(false, Ordering::SeqCst),
                 Event::Line { text, .. } if serving_line(text, port) => {
@@ -115,7 +119,7 @@ impl Rclone {
             serving,
             auth: format!("Basic {}", idn_common::text::base64(format!("idn:{pass}"))),
             work: work.to_owned(),
-            secrets: Mutex::new(BTreeSet::new()),
+            secrets,
         };
         let end = Instant::now() + START_WAIT;
         loop {
@@ -245,15 +249,7 @@ impl Rclone {
     /// `text` (something rclone said) with no secret of what it was given, wherever one
     /// stands, and none after a name that names one ([`hidden`]).
     pub fn hide(&self, text: &str) -> String {
-        let mut t = text.to_owned();
-        // (The longest first: one secret may be the start of another.)
-        let known = self.secrets.lock_ok();
-        let mut all: Vec<&String> = known.iter().collect();
-        all.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for s in all {
-            t = t.replace(s.as_str(), HIDDEN);
-        }
-        hidden(&t)
+        hide_with(&self.secrets, text)
     }
 
     /// Stops it and waits for its end.
@@ -281,6 +277,20 @@ fn not_found(status: u16, why: &str) -> bool {
         && (status == 404
             || why.contains("object not found")
             || why.contains("directory not found"))
+}
+
+/// `text` with each of the `known` secrets [`HIDDEN`] wherever it stands, and then
+/// [`hidden`].
+fn hide_with(known: &Mutex<BTreeSet<String>>, text: &str) -> String {
+    let mut t = text.to_owned();
+    // (The longest first: one secret may be the start of another.)
+    let known = known.lock_ok();
+    let mut all: Vec<&String> = known.iter().collect();
+    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in all {
+        t = t.replace(s.as_str(), HIDDEN);
+    }
+    hidden(&t)
 }
 
 /// What stands for a secret taken out of a text.
@@ -486,6 +496,31 @@ mod tests {
         assert!(secrets_in("object not found").is_empty());
         // An unfinished quote hides the rest.
         assert_eq!(hidden("secret_access_key='abc"), "secret_access_key=***");
+    }
+
+    /// A line of rclone's own output (what its log gets) shows no access key, whether
+    /// the key was given in an S3 remote's call or inline in a connection string.
+    #[test]
+    fn a_log_line_shows_no_key() {
+        let known = Mutex::new(BTreeSet::new());
+        // A key learned from what rclone was given, repeated on its own.
+        let given =
+            ":s3,provider=Minio,access_key_id=GKTEST0123456789ab,secret_access_key=sEcReT99xyz:bkt";
+        known.lock_ok().extend(secrets_in(given));
+        let line = "ERROR : Access key GKTEST0123456789ab is not allowed to create buckets";
+        assert_eq!(
+            hide_with(&known, line),
+            "ERROR : Access key *** is not allowed to create buckets"
+        );
+        // A connection string inline in a line, with nothing learned.
+        let none = Mutex::new(BTreeSet::new());
+        let inline = "ERROR : failed to make \":s3,access_key_id=GKOTHER0123,secret_access_key=zzTop1234:b\": no route";
+        let h = hide_with(&none, inline);
+        assert!(
+            !h.contains("GKOTHER0123") && !h.contains("zzTop1234"),
+            "{h}"
+        );
+        assert_eq!(hide_with(&none, "NOTICE: Serving"), "NOTICE: Serving");
     }
 
     #[test]

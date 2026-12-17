@@ -46,7 +46,7 @@ pub fn room_for(free: Option<u64>, more: u64) -> Result<(), String> {
 /// The longest a `changes` request waits for one.
 pub const CHANGES_WAIT: Duration = Duration::from_secs(25);
 /// The incoming folder inside [`META_DIR`]: uploads as they arrive.
-const INCOMING_DIR: &str = "incoming";
+pub(crate) const INCOMING_DIR: &str = "incoming";
 /// Background changes (hashes, facts) are written at most this often: a big library's
 /// first look hashes thousands of small files, and its index written whole after each
 /// would be gigabytes of writes on a disk others use.
@@ -90,6 +90,10 @@ struct Upload {
     /// began writes nothing more, and its end says nothing of the upload.
     pushes: u32,
     latest: Arc<Mutex<u64>>,
+    /// What it is for beyond a new item: an item's new bytes, or an entry made or changed
+    /// with it ([`crate::replace`]); and that entry once in.
+    then: Option<crate::replace::Then>,
+    entry: Option<Value>,
 }
 
 /// What a host knows of a media file ([`LibraryServer::set_prober`]): `{"duration",
@@ -247,6 +251,10 @@ impl Caller {
 /// IDN Data's facts as last read, and their file's stamp then (`None`: no file).
 type KeptMeta = (Option<Stamp>, Arc<BTreeMap<String, Value>>);
 
+/// The edit lists held: (recording's id, list's name) → the machine it is open on (its
+/// fingerprint, its name) and when it last said so.
+type Holds = BTreeMap<(String, String), (String, String, Instant)>;
+
 /// The library's machine side; dropping it stops its background work.
 pub struct LibraryServer {
     pub(crate) dir: PathBuf,
@@ -255,6 +263,11 @@ pub struct LibraryServer {
     /// Told when the index changes (`changes` waiters).
     pub(crate) changed: Condvar,
     uploads: Mutex<BTreeMap<String, Upload>>,
+    /// The edit lists of recordings open on other machines: by recording's id and list's
+    /// name, the machine (its key's fingerprint, its name) and when it last said so.
+    holds: Mutex<Holds>,
+    /// One file put into a recording at a time.
+    put_turn: Mutex<()>,
     pub(crate) stop: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(crate) prober: Mutex<Option<Prober>>,
@@ -537,6 +550,8 @@ impl LibraryServer {
             index: Mutex::new(ix),
             changed: Condvar::new(),
             uploads: Mutex::new(BTreeMap::new()),
+            holds: Mutex::new(BTreeMap::new()),
+            put_turn: Mutex::new(()),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             prober: Mutex::new(None),
@@ -1508,6 +1523,7 @@ impl LibraryServer {
                     }
                 };
                 self.sync_kinds(&who, &admin, &kind, v)
+                    .or_else(|| crate::replace::request(self, None, &who, &kind, v))
                     .or_else(|| self.extended(&who, &kind, v))
                     .unwrap_or_else(|| {
                         Err(format!(
@@ -1551,8 +1567,25 @@ impl LibraryServer {
         kind: &str,
         v: &Value,
     ) -> Option<Result<Value, String>> {
-        crate::sets::request(self, who, kind, v)
-            .or_else(|| crate::merge::request(self, who, kind, v))
+        let sets = crate::sets::request(self, who, kind, v);
+        // A set, entries or a folder deleted for every campus (`"everywhere": true`):
+        // what went is sent as a delete that travels, whatever this campus's own do.
+        if let Some(Ok(done)) = &sets
+            && v["everywhere"] == true
+            && matches!(
+                kind,
+                kinds::SET_DELETE | kinds::SET_ENTRY_DELETE | kinds::SET_FOLDER_DELETE
+            )
+        {
+            let ids: Vec<String> = done["deleted"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.as_str().map(str::to_owned))
+                .collect();
+            self.sync.everywhere(&ids);
+        }
+        sets.or_else(|| crate::merge::request(self, who, kind, v))
             .or_else(|| crate::filekinds::request(self, who, kind, v))
     }
 
@@ -1702,6 +1735,19 @@ impl LibraryServer {
             .lock_ok()
             .folder_place(v["folder"].as_str().unwrap_or(""))?;
         let size = v["size"].as_u64().ok_or("size: the file's bytes")?;
+        self.offer(from, name, folder, size, None)
+    }
+
+    /// An upload of `size` bytes offered by machine `from`, into `folder` as `name`, or
+    /// for `then` ([`crate::replace`]): its token and file id, once it fits.
+    pub(crate) fn offer(
+        &self,
+        from: &Peer,
+        name: String,
+        folder: String,
+        size: u64,
+        then: Option<crate::replace::Then>,
+    ) -> Result<Value, String> {
         // (Before the room is counted: those ended don't count.)
         self.end_old_uploads(Instant::now());
         // The same file again from the same machine after a cut (its program started the
@@ -1714,6 +1760,7 @@ impl LibraryServer {
                     && u.folder == folder
                     && u.name == name
                     && u.size == size
+                    && u.then == then
             }) {
                 (u.state, u.active) = ("waiting", Instant::now());
                 u.error.clear();
@@ -1743,6 +1790,8 @@ impl LibraryServer {
                 active: Instant::now(),
                 pushes: 0,
                 latest: Arc::default(),
+                then,
+                entry: None,
             },
         );
         Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}))
@@ -1751,7 +1800,7 @@ impl LibraryServer {
     /// Uploads ended, their partial files with them: one still to come (or arriving)
     /// after [`UPLOAD_IDLE`] without a byte, any other a day old. One whose bytes keep
     /// coming stays, however long it takes.
-    fn end_old_uploads(&self, now: Instant) {
+    pub(crate) fn end_old_uploads(&self, now: Instant) {
         self.uploads.lock_ok().retain(|token, u| {
             let keep = if matches!(u.state, "waiting" | "receiving" | "cut") {
                 let done = u.done.load(Ordering::Relaxed);
@@ -1772,10 +1821,13 @@ impl LibraryServer {
     fn upload_state(&self, token: &str) -> Result<Value, String> {
         let ups = self.uploads.lock_ok();
         let u = ups.get(token).ok_or("no such upload")?;
-        Ok(
-            json!({"state": u.state, "done": u.done.load(Ordering::Relaxed), "total": u.size,
-            "item": u.item, "existing": u.existing, "error": u.error}),
-        )
+        let mut v = json!({"state": u.state, "done": u.done.load(Ordering::Relaxed),
+            "total": u.size, "item": u.item, "existing": u.existing, "error": u.error});
+        // (An entry made or changed with the file: the entry, once in.)
+        if let Some(e) = &u.entry {
+            v["entry"] = e.clone();
+        }
+        Ok(v)
     }
 
     fn incoming(&self, token: &str) -> PathBuf {
@@ -1793,8 +1845,13 @@ impl LibraryServer {
     }
 
     /// An upload arrived whole, its SHA-256 `sha` (checked by the channel as it arrived:
-    /// not read again): taken in (or the same file found already there).
-    fn upload_arrived(&self, token: &str, sha: &str) -> Result<(String, bool), String> {
+    /// not read again): taken in (or the same file found already there). The item, whether
+    /// it was there already, and the entry made or changed with it.
+    fn upload_arrived(
+        &self,
+        token: &str,
+        sha: &str,
+    ) -> Result<(String, bool, Option<Value>), String> {
         let u = self
             .uploads
             .lock_ok()
@@ -1803,6 +1860,11 @@ impl LibraryServer {
             .ok_or("no such upload")?;
         let file = self.incoming(token);
         let sha = sha.to_ascii_lowercase();
+        // (An item's new bytes, or an entry's content: in as that, or dropped.)
+        if let Some(then) = &u.then {
+            return crate::replace::arrived(self, then, &u.name, &u.folder, &file, &sha)
+                .map(|(item, entry)| (item, false, entry));
+        }
         let font = crate::filekinds::names_if_font(&index::kind_for(&u.name), &file);
         // Placed under the lock: two uploads of one name at once get "NAME (2)", not one
         // file over the other. (An indexed folder's write switch turned off since the
@@ -1810,7 +1872,7 @@ impl LibraryServer {
         let mut ix = self.index.lock_ok();
         if let Some(e) = ix.by_sha(&sha).cloned() {
             let _ = std::fs::remove_file(&file);
-            return Ok((e.id, true));
+            return Ok((e.id, true, None));
         }
         let (into, folder) = ix.folder_place(&u.folder)?;
         std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
@@ -1819,7 +1881,7 @@ impl LibraryServer {
         let rel = index::in_folder(&folder, &to);
         let e = ix.add(&rel, sha, font).map_err(|e| e.to_string())?;
         self.saved(&ix);
-        Ok((e.id, false))
+        Ok((e.id, false, None))
     }
 
     /// What checks the site token a request that changes the folders or the settings
@@ -1908,6 +1970,7 @@ impl LibraryServer {
             }
             kinds::RECORDING => self.recording(v["id"].as_str().unwrap_or("")),
             kinds::RECORDING_PUT => self.recording_put(from, payload),
+            kinds::RECORDING_HOLD => self.recording_hold(from, &v),
             kinds::CHANGES => {
                 let (ch, next, missed) = self.changes(
                     v["since"].as_u64().unwrap_or(0),
@@ -1943,8 +2006,13 @@ impl LibraryServer {
                 let id = v["id"].as_str().unwrap_or("");
                 let who = format!("{} ({})", from.name, v["by"].as_str().unwrap_or("?"));
                 let seen = crate::merge::Rev::of(&v);
+                let its = self.index.lock_ok().resolve(id).to_owned();
                 self.delete_rev(id, &who, v["confirm"].as_str(), seen)
                     .map(|held| {
+                        // (For every campus: sent as a delete that travels.)
+                        if v["everywhere"] == true {
+                            self.sync.everywhere(&[its]);
+                        }
                         if !held.is_empty() {
                             idn_open_protocol::log::log(&format!(
                                 "library: {who} deleted {id}, held in use by {}: {}",
@@ -2009,7 +2077,12 @@ impl LibraryServer {
             }),
             // The sync: a set synced or the options changed by the site's administrators
             // only, by the site token the request carries.
-            kinds::SYNC | kinds::SYNC_PLACE | kinds::PINS | kinds::FETCH | kinds::CHOOSE => {
+            kinds::SYNC
+            | kinds::SYNC_PLACE
+            | kinds::SYNC_LEFT
+            | kinds::PINS
+            | kinds::FETCH
+            | kinds::CHOOSE => {
                 let who = self.caller(from, &v);
                 self.sync_kinds(&who, &|| self.admin_token(&v), kind, &v)?
             }
@@ -2073,7 +2146,10 @@ impl LibraryServer {
             }
             _ => {
                 let who = self.caller(from, &v);
-                self.extended(&who, kind, &v)?
+                // (An item's new bytes and entries with their files first: they may need
+                // the machine that pushes.)
+                crate::replace::request(self, Some(from), &who, kind, &v)
+                    .or_else(|| self.extended(&who, kind, &v))?
             }
         };
         Some(match r {
@@ -2092,6 +2168,18 @@ impl LibraryServer {
             if !st["why"].is_null() {
                 j["why"] = st["why"].clone();
             }
+        }
+        // Deleted at other campuses while it stays here: said; its bytes, not here and
+        // no longer to be had from any of them, said so too.
+        if let Some(g) = self.sync.gone_at(&i.id) {
+            if j["state"] == "not_local"
+                && j["sha256"]
+                    .as_str()
+                    .is_some_and(|sha| self.sync.unavailable(&i.id, sha))
+            {
+                j["unavailable"] = json!(true);
+            }
+            j["gone_at"] = g;
         }
         Some(j)
     }
@@ -2121,6 +2209,10 @@ impl LibraryServer {
             // (`place` false: none yet; one given by the site's cloud remote comes within a
             // minute of this first ask: ask again then.)
             kinds::SYNC_PLACE => self.sync_in_place(),
+            kinds::SYNC_LEFT => self
+                .sync
+                .left(v["set"].as_str().unwrap_or(""))
+                .map(|l| json!({"left": l})),
             kinds::PINS | kinds::FETCH if viewer => {
                 Err("a viewer doesn't change what is kept here".into())
             }
@@ -2160,7 +2252,48 @@ impl LibraryServer {
             admin()?;
         }
         if let Some(set) = v["set"].as_str() {
-            self.sync_set(set, v["mode"].as_str().unwrap_or("both"))?;
+            let child = self
+                .index
+                .lock_ok()
+                .sets
+                .get(set)
+                .is_some_and(|s| s.parent.is_some());
+            if child {
+                // A set under a synced one: left out here, or taken along as its parent.
+                let with = match v["mode"].as_str() {
+                    Some("off") => false,
+                    Some("with") => true,
+                    _ => return Err("mode: off or with, for a set under a synced set".into()),
+                };
+                self.sync_child(set, with)?;
+            } else {
+                let deletes = match v["deletes"].as_str() {
+                    None if v["deletes"].is_null() => None,
+                    Some("local") => Some(true),
+                    Some("travel") => Some(false),
+                    _ => return Err("deletes: local or travel".into()),
+                };
+                // (No mode given: as it is synced now, else both.)
+                let mode = match v["mode"].as_str() {
+                    Some(m) => m,
+                    None => self.sync.mode(set).map_or("both", crate::sync::Mode::name),
+                };
+                self.sync_set_with(set, mode, deletes)?;
+                // (What a delete made for every campus at another one does here.)
+                match v["everywhere"].as_str() {
+                    None if v["everywhere"].is_null() => {}
+                    Some("accept") => self.sync.take_everywhere(set, true)?,
+                    Some("refuse") => self.sync.take_everywhere(set, false)?,
+                    _ => return Err("everywhere: accept or refuse".into()),
+                }
+                if let Some(ids) = v["rejoin"].as_array() {
+                    let ids: Vec<String> = ids
+                        .iter()
+                        .filter_map(|i| i.as_str().map(str::to_owned))
+                        .collect();
+                    self.sync_rejoin(set, &ids)?;
+                }
+            }
         }
         if options {
             self.sync_options(
@@ -2184,12 +2317,54 @@ impl LibraryServer {
     /// or `off` (stops: its state forgotten, its items stay). The sync as it is now. (This
     /// program's own call: over the site, [`kinds::SYNC`] needs an administrator's token.)
     pub fn sync_set(&self, set: &str, mode: &str) -> Result<Value, String> {
+        self.sync_set_with(set, mode, None)
+    }
+
+    /// As [`sync_set`](Self::sync_set), with whether deletes stay local (`Some(true)`: a
+    /// delete at another campus deletes nothing here, one here nothing elsewhere;
+    /// `Some(false)`: they travel; `None`: as it is, local for a set newly synced).
+    pub fn sync_set_with(
+        &self,
+        set: &str,
+        mode: &str,
+        local: Option<bool>,
+    ) -> Result<Value, String> {
         let mode = match mode {
             "off" => None,
             m => Some(crate::sync::Mode::of(m).ok_or("mode: both, publish, take or off")?),
         };
-        self.sync.link(&self.index.lock_ok(), set, mode)?;
+        self.sync
+            .link_with(&self.index.lock_ok(), set, mode, local)?;
         Ok(self.sync_status())
+    }
+
+    /// Leaves set `set`, under a synced top-level set, out of the sync at this campus
+    /// (`with` false: nothing of it or of the sets under it is sent or taken), or takes
+    /// it along again as its parent. The sync as it is now.
+    pub fn sync_child(&self, set: &str, with: bool) -> Result<Value, String> {
+        {
+            let mut ix = self.index.lock_ok();
+            self.sync.child(&mut ix, set, with)?;
+            self.sync.tell_gone(&mut ix);
+            self.saved(&ix);
+        }
+        Ok(self.sync_status())
+    }
+
+    /// Takes again what this campus deleted in synced set `set` while deletes stayed
+    /// local (`ids`: items, sets, entries), as the other campuses have it now. How many
+    /// were.
+    pub fn sync_rejoin(&self, set: &str, ids: &[String]) -> Result<usize, String> {
+        let mut ix = self.index.lock_ok();
+        let n = self.sync.rejoin(&mut ix, set, ids)?;
+        self.sync.tell_gone(&mut ix);
+        self.saved(&ix);
+        Ok(n)
+    }
+
+    /// What this campus deleted in synced set `set` while deletes stayed local.
+    pub fn sync_left(&self, set: &str) -> Result<Vec<Value>, String> {
+        self.sync.left(set)
     }
 
     /// The sync's options (each `None` left as it is): this campus's name (shown at the
@@ -2304,11 +2479,7 @@ impl LibraryServer {
         let files: Vec<Value> = crate::recording::files(&dir)
             .into_iter()
             .map(|(f, b)| {
-                let ms = std::fs::metadata(dir.join(&f))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64);
+                let ms = crate::recording::stamp(&dir, &f).map(|(_, ms)| ms);
                 json!({"file": f, "bytes": b, "mtime_ms": ms})
             })
             .collect();
@@ -2316,12 +2487,100 @@ impl LibraryServer {
         Ok(json!({"id": it.id, "path": it.path, "recording": facts, "files": files}))
     }
 
+    /// The machine edit list `name` of recording `id` (in `dir`) is open on, when that is
+    /// not `from`: another machine holding it ([`kinds::RECORDING_HOLD`], said within
+    /// [`crate::recording::HOLD_FOR`]), or this one (a desk here has its lock).
+    fn held_elsewhere(&self, from: &Peer, id: &str, name: &str, dir: &Path) -> Option<String> {
+        let key = (id.to_owned(), name.to_owned());
+        match self.holds.lock_ok().get(&key) {
+            Some((who, by, at)) if at.elapsed() < crate::recording::HOLD_FOR => {
+                return (*who != from.fingerprint).then(|| by.clone());
+            }
+            _ => {}
+        }
+        crate::recording::locked(dir)
+            .iter()
+            .any(|n| n == name)
+            .then(|| self.name.lock_ok().clone())
+    }
+
+    /// [`kinds::RECORDING_HOLD`] from machine `from`: `{"id", "open": [names]}` →
+    /// `{"held": [{"name", "by", "mine"}]}`. The lists it names are held for it (again,
+    /// while it goes on saying so) unless another machine holds one or a desk on this
+    /// machine has it open; those it held and names no more are let go. Each list held
+    /// by another machine is marked in the recording's folder for the desks here
+    /// ([`crate::recording::hold_mark`]).
+    pub fn recording_hold(&self, from: &Peer, v: &Value) -> Result<Value, String> {
+        use crate::recording as rec;
+        let id = v["id"].as_str().unwrap_or("");
+        let dir = self.recording_dir(id)?;
+        let viewer = self.caller(from, v).role == "viewer";
+        let open: Vec<String> = v["open"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str())
+            .filter(|n| rec::edit_file(&format!("{}{n}{}", rec::EDIT_PREFIX, rec::EDIT_SUFFIX)))
+            .map(str::to_owned)
+            .take(64)
+            .collect();
+        let here = rec::locked(&dir);
+        let mut holds = self.holds.lock_ok();
+        // Those run out, and this machine's it names no more: let go.
+        let gone: Vec<(String, String)> = holds
+            .iter()
+            .filter(|((i, n), (who, _, at))| {
+                at.elapsed() >= rec::HOLD_FOR
+                    || (i == id && *who == from.fingerprint && !open.contains(n))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            holds.remove(&k);
+            if k.0 == id {
+                rec::hold_clear(&dir, &k.1);
+            } else if let Ok(d) = self.recording_dir(&k.0) {
+                rec::hold_clear(&d, &k.1);
+            }
+        }
+        if !viewer {
+            for n in &open {
+                let key = (id.to_owned(), n.clone());
+                let free = holds
+                    .get(&key)
+                    .is_none_or(|(who, ..)| *who == from.fingerprint);
+                if free && !here.contains(n) {
+                    holds.insert(
+                        key,
+                        (from.fingerprint.clone(), from.name.clone(), Instant::now()),
+                    );
+                }
+            }
+        }
+        let mut held: Vec<Value> = Vec::new();
+        for ((i, n), (who, by, _)) in holds.iter() {
+            if i == id {
+                rec::hold_mark(&dir, n, by);
+                held.push(json!({"name": n, "by": by, "mine": *who == from.fingerprint}));
+            }
+        }
+        let me = self.name.lock_ok().clone();
+        for n in here {
+            held.push(json!({"name": n, "by": me, "mine": false}));
+        }
+        Ok(json!({"id": id, "held": held}))
+    }
+
     /// [`kinds::RECORDING_PUT`] from machine `from`: its payload the JSON `{"id", "file",
     /// "token"?}`, a line end, then the file's bytes. Only a mix version's or an edit
     /// list's file of at most [`crate::recording::PUT_MAX`] bytes is taken
     /// ([`crate::recording::put`]); a read-only token's caller is refused. `{"id",
-    /// "file", "bytes"}`. With `"remove": true` (and no bytes) that file is taken out of
-    /// the recording instead: `{"id", "file", "removed"}`.
+    /// "file", "bytes", "mtime_ms"}`. With `"remove": true` (and no bytes) that file is
+    /// taken out of the recording instead: `{"id", "file", "removed"}`. With `"was":
+    /// {"bytes", "mtime_ms"}` (as [`recording`](Self::recording) lists the file; `null`:
+    /// no such file) it is refused when the recording has another copy now
+    /// ([`crate::recording::CHANGED_SINCE`]). An edit list's file is refused while the
+    /// list is open on another machine.
     pub fn recording_put(&self, from: &Peer, payload: &[u8]) -> Result<Value, String> {
         let at = payload
             .iter()
@@ -2339,13 +2598,31 @@ impl LibraryServer {
             return Err("a read-only token doesn't change a recording".into());
         }
         let dir = self.recording_dir(id)?;
+        // An edit list open on another machine, or on this one, is that desk's alone:
+        // nothing of it is written over or taken out from elsewhere.
+        if let Some(name) = crate::recording::edit_name(file)
+            && let Some(by) = self.held_elsewhere(from, id, name, &dir)
+        {
+            return Err(format!("the edit list {name} is open on {by}"));
+        }
+        // One made from another copy than the one here now is not written over it
+        // (`"was"`: the copy it was made from, `null`: none). Checked and written in one
+        // turn.
+        let _turn = self.put_turn.lock_ok();
+        if let Some(was) = v.get("was") {
+            let was = was["bytes"].as_u64().zip(was["mtime_ms"].as_u64());
+            if crate::recording::stamp(&dir, file) != was {
+                return Err(format!("{file}: {}", crate::recording::CHANGED_SINCE));
+            }
+        }
         // (`"remove": true`: the file taken out of the recording.)
         if v["remove"] == true {
             let removed = crate::recording::take_out(&dir, file)?;
             return Ok(json!({"id": id, "file": file, "removed": removed}));
         }
         crate::recording::put(&dir, file, bytes)?;
-        Ok(json!({"id": id, "file": file, "bytes": bytes.len()}))
+        let ms = crate::recording::stamp(&dir, file).map(|(_, ms)| ms);
+        Ok(json!({"id": id, "file": file, "bytes": bytes.len(), "mtime_ms": ms}))
     }
 
     /// File `file` of recording `id` (its path in the recording, as
@@ -2439,7 +2716,9 @@ impl LibraryServer {
             });
         match self.uploads.lock_ok().get_mut(token) {
             Some(u) => match outcome {
-                Ok((id, existing)) => (u.state, u.item, u.existing) = ("done", Some(id), existing),
+                Ok((id, existing, entry)) => {
+                    (u.state, u.item, u.existing, u.entry) = ("done", Some(id), existing, entry)
+                }
                 Err((true, e)) => (u.state, u.error, u.active) = ("cut", e, Instant::now()),
                 Err((false, e)) => (u.state, u.error) = ("failed", e),
             },
@@ -2591,9 +2870,13 @@ fn is_cut(e: &io::Error) -> bool {
         )
 }
 
-/// A change as the feed sends it: `{"seq", "kind", "id"}` and its detail's fields.
+/// A change as the feed sends it: `{"seq", "kind", "id"}` and its detail's fields; a
+/// set's change names its set as `"set"` too.
 pub(crate) fn event_json(c: &index::Change) -> Value {
     let mut v = json!({"seq": c.seq, "kind": c.kind, "id": c.id});
+    if c.kind == "set_changed" {
+        v["set"] = json!(c.id);
+    }
     if let Some(Value::Object(d)) = &c.detail {
         for (k, x) in d {
             if !matches!(k.as_str(), "seq" | "kind" | "id") {
@@ -4223,6 +4506,82 @@ mod tests {
         s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
         s.sync.files_step(&s.index, &|ix| s.saved(ix)).unwrap();
         s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
+    }
+
+    /// A delete asked for every campus goes through the requests: taken where it is
+    /// accepted, kept where it is refused.
+    #[test]
+    fn a_delete_for_every_campus_by_request() {
+        let base = idn_common::testing::TempDir::new("lib-everywhere");
+        let (la, lb, place) = (base.join("north"), base.join("south"), base.join("place"));
+        for d in [&la, &lb, &place] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let folder = place.to_str().unwrap();
+        let a = LibraryServer::open(&la, "North").unwrap();
+        let b = LibraryServer::open(&lb, "South").unwrap();
+        let top = a
+            .local(&json!({"op": "set_make", "name": "Easter"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let make = |name: &str| {
+            a.local(&json!({"op": "set_entry_make", "set": top, "kind": "song", "name": name}))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (one, two, three) = (make("One"), make("Two"), make("Three"));
+        a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
+            .unwrap();
+        b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
+            .unwrap();
+        a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        sync_round(&a);
+        let st = b
+            .local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        assert_eq!(st["sets"][0]["deletes"], "local");
+        assert_eq!(st["sets"][0]["everywhere"], "accept");
+        sync_round(&b);
+        sync_round(&a);
+        let has =
+            |s: &LibraryServer, id: &str| s.index.lock_ok().sets[&top].entries.contains_key(id);
+        assert!(has(&b, &one) && has(&b, &two) && has(&b, &three));
+
+        // Deleted here alone: kept there. For every campus: gone there too.
+        a.local(&json!({"op": "set_entry_delete", "set": top, "ids": [one]}))
+            .unwrap();
+        a.local(&json!({"op": "set_entry_delete", "set": top, "ids": [two],
+            "everywhere": true}))
+            .unwrap();
+        sync_round(&a);
+        sync_round(&b);
+        assert!(has(&b, &one), "a delete that stays local crossed");
+        assert!(!has(&b, &two), "a delete for every campus did not cross");
+
+        // Refused there: the next one stays.
+        assert!(
+            b.local(&json!({"op": "sync", "set": top, "everywhere": "sometimes"}))
+                .is_err()
+        );
+        let st = b
+            .local(&json!({"op": "sync", "set": top, "everywhere": "refuse"}))
+            .unwrap();
+        assert_eq!(st["sets"][0]["everywhere"], "refuse");
+        assert_eq!(st["sets"][0]["mode"], "both");
+        a.local(
+            &json!({"op": "set_entry_delete", "set": top, "ids": [three],
+            "everywhere": true}),
+        )
+        .unwrap();
+        sync_round(&a);
+        sync_round(&b);
+        assert!(has(&b, &three), "a refused delete was taken");
+        assert!(!has(&a, &three));
     }
 
     /// A program hosting its own library drives its sync itself, with no site: through

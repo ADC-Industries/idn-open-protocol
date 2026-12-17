@@ -19,11 +19,27 @@ use tungstenite::Message;
 /// How often a connection looks for something to send (its read waits this long).
 pub const TICK: Duration = Duration::from_millis(50);
 
-/// A ping this often when nothing else was sent; no frame from the client for
-/// [`QUIET_LIMIT`] (a pong counts) ends the channel (a tablet that slept
-/// kept its connection, and a thread, for good).
+/// A ping this often, on its own clock whatever else is sent: a client that only
+/// listens has something to answer, so it need send nothing but its pongs.
 pub const PING_EVERY: Duration = Duration::from_secs(15);
+/// No frame from the client for this long (a pong counts) ends the channel (a tablet
+/// that slept kept its connection, and a thread, for good): three pings unanswered.
 pub const QUIET_LIMIT: Duration = Duration::from_secs(45);
+
+/// How a channel makes sure its client is still there: a ping every `ping_every`, and
+/// the channel ended when nothing came back for `quiet_limit`.
+#[derive(Debug, Clone, Copy)]
+struct Keepalive {
+    ping_every: Duration,
+    quiet_limit: Duration,
+}
+
+impl Keepalive {
+    const DEFAULT: Keepalive = Keepalive {
+        ping_every: PING_EVERY,
+        quiet_limit: QUIET_LIMIT,
+    };
+}
 
 /// What a channel's `next` gives: messages to send, and whether to end it after them (a
 /// session that ended).
@@ -42,14 +58,26 @@ impl From<Vec<String>> for Next {
 /// [`QUIET_LIMIT`] or `next` says to end: each tick `next` gives what to send now (each a
 /// JSON text); each message the client sends goes to `on_message`, whose answer (when there
 /// is one) is sent back at once. A message that isn't JSON, or a binary one, is answered
-/// with an error.
+/// with an error. The server pings every [`PING_EVERY`] however much else it sends.
 pub fn run(
+    ws: WebSocket,
+    next: impl FnMut() -> Next,
+    on_message: impl FnMut(Value) -> Option<Value>,
+) {
+    run_kept(ws, Keepalive::DEFAULT, next, on_message);
+}
+
+/// [`run`] with its ping and quiet times.
+fn run_kept(
     mut ws: WebSocket,
+    keep: Keepalive,
     mut next: impl FnMut() -> Next,
     mut on_message: impl FnMut(Value) -> Option<Value>,
 ) {
     use std::time::Instant;
-    let (mut heard, mut sent) = (Instant::now(), Instant::now());
+    // (The pings on a clock of their own: a desk that sends often still pings, or a
+    // client that only listens would have nothing to answer and be ended as quiet.)
+    let (mut heard, mut pinged) = (Instant::now(), Instant::now());
     loop {
         let got = ws.read();
         if got.is_ok() {
@@ -61,11 +89,10 @@ pub fn run(
                     Ok(v) => on_message(v),
                     Err(e) => Some(json!({"type": "error", "error": format!("bad JSON: {e}")})),
                 };
-                if let Some(r) = reply {
-                    if ws.send(Message::text(r.to_string())).is_err() {
-                        return;
-                    }
-                    sent = Instant::now();
+                if let Some(r) = reply
+                    && ws.send(Message::text(r.to_string())).is_err()
+                {
+                    return;
                 }
             }
             Ok(Message::Binary(_)) => {
@@ -88,7 +115,7 @@ pub fn run(
                 ) => {}
             Err(_) => return,
         }
-        if heard.elapsed() >= QUIET_LIMIT {
+        if heard.elapsed() >= keep.quiet_limit {
             let _ = ws.close(None);
             let _ = ws.flush();
             return;
@@ -98,18 +125,17 @@ pub fn run(
             if ws.send(Message::text(m)).is_err() {
                 return;
             }
-            sent = Instant::now();
         }
         if n.end {
             let _ = ws.close(None);
             let _ = ws.flush();
             return;
         }
-        if sent.elapsed() >= PING_EVERY {
+        if pinged.elapsed() >= keep.ping_every {
             if ws.send(Message::Ping(Default::default())).is_err() {
                 return;
             }
-            sent = Instant::now();
+            pinged = Instant::now();
         }
     }
 }
@@ -538,6 +564,73 @@ mod tests {
         assert!(c.due(every, t0 + Duration::from_secs(1)));
         assert!(!c.due(every, t0 + Duration::from_millis(1050)));
         assert!(c.due(every, t0 + Duration::from_millis(1100)));
+    }
+
+    /// A channel's server end on a local connection, its client's end, and the server
+    /// running it with `keep`, sending a message every tick.
+    fn busy_channel(
+        keep: Keepalive,
+    ) -> (
+        tungstenite::WebSocket<std::net::TcpStream>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use tungstenite::protocol::Role;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let io: Box<dyn crate::Duplex> = Box::new(server);
+        let ws = tungstenite::WebSocket::from_raw_socket(io, Role::Server, None);
+        let run = std::thread::spawn(move || {
+            run_kept(
+                ws,
+                keep,
+                || vec![json!({"type": "state"}).to_string()].into(),
+                |_| None,
+            );
+        });
+        let client = tungstenite::WebSocket::from_raw_socket(client, Role::Client, None);
+        (client, run)
+    }
+
+    /// A busy channel (a message every tick) still pings on its own clock: a client that
+    /// only listens, answering the pings, stays connected well past the quiet limit; one
+    /// that answers nothing is let go.
+    #[test]
+    fn a_client_that_only_listens_stays_connected() {
+        use std::time::Instant;
+        let keep = Keepalive {
+            ping_every: Duration::from_millis(100),
+            quiet_limit: Duration::from_millis(300),
+        };
+        let (mut client, run) = busy_channel(keep);
+        let (start, mut pings, mut texts) = (Instant::now(), 0, 0);
+        // (Each read sends the pong for a ping read before it.)
+        while start.elapsed() < 5 * keep.quiet_limit {
+            match client.read() {
+                Ok(Message::Ping(_)) => pings += 1,
+                Ok(Message::Text(_)) => texts += 1,
+                Ok(m) => panic!("ended after {:?}: {m:?}", start.elapsed()),
+                Err(e) => panic!("ended after {:?}: {e}", start.elapsed()),
+            }
+        }
+        assert!(pings >= 10, "{pings} pings, {texts} messages");
+        assert!(texts > pings, "{pings} pings, {texts} messages");
+        drop(client);
+        run.join().unwrap();
+
+        // (Never read: no pong goes back.)
+        let (client, run) = busy_channel(keep);
+        let start = Instant::now();
+        run.join().unwrap();
+        let took = start.elapsed();
+        assert!(took < 10 * keep.quiet_limit, "let go after {took:?}");
+        drop(client);
     }
 
     /// A change older than the last applied to its control is skipped; other controls are

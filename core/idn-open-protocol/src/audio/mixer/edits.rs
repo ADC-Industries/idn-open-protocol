@@ -80,6 +80,29 @@ pub(crate) fn cut_front(ring: &mut VecDeque<f32>, cut: usize, dev_ch: usize, fad
     cut / dev_ch
 }
 
+/// Makes the interleaved ring `n` frames longer at its front without a gap: its first
+/// frames are played, then played again from the start, the first pass crossfaded into
+/// the second over up to `fade` frames so the join doesn't click. Sound that is steady
+/// stays sound all through (silence put in its place was heard as a short dropout).
+/// False, and nothing done, when the ring holds too little to repeat.
+pub(crate) fn repeat_front(ring: &mut VecDeque<f32>, n: usize, dev_ch: usize, fade: usize) -> bool {
+    let have = ring.len() / dev_ch.max(1);
+    if n == 0 || dev_ch == 0 || have <= n {
+        return false;
+    }
+    let f = fade.max(1).min(have - n);
+    // (The first pass: the frames repeated, and those it fades out over.)
+    let first: Vec<f32> = ring.iter().take((n + f) * dev_ch).copied().collect();
+    for (i, s) in ring.iter_mut().take(f * dev_ch).enumerate() {
+        let t = (i / dev_ch + 1) as f32 / (f + 1) as f32;
+        *s = first[n * dev_ch + i] * (1.0 - t) + *s * t;
+    }
+    for &v in first[..n * dev_ch].iter().rev() {
+        ring.push_front(v);
+    }
+    true
+}
+
 /// Fades channels `chans` of the interleaved ring out over its last `frames` frames (or
 /// all it holds): a route taken away ends without a step.
 pub(crate) fn fade_tail(ring: &mut VecDeque<f32>, dev_ch: usize, chans: &[usize], frames: usize) {
@@ -169,4 +192,39 @@ pub(crate) fn pad_quiet(
     ring.extend(std::iter::repeat_n(0.0, n * dev_ch));
     ring.extend(tail);
     true
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use std::collections::VecDeque;
+
+    /// A ring made longer at its front holds sound all through: nothing silent, no step
+    /// larger than the sound's own, the sound after the join as it was.
+    #[test]
+    fn a_front_made_longer_repeats_sound_and_holds_no_silence() {
+        let tone = |i: usize| (i as f32 * 0.0576).sin() * 0.5;
+        let mut ring: VecDeque<f32> = (0..2000).flat_map(|i| [tone(i), -tone(i)]).collect();
+        // (As it was, to hold against: the same values, not made again.)
+        let was: Vec<f32> = ring.iter().step_by(2).copied().collect();
+        assert!(super::repeat_front(&mut ring, 62, 2, 240));
+        assert_eq!(ring.len(), (2000 + 62) * 2);
+        let left: Vec<f32> = ring.iter().step_by(2).copied().collect();
+        let step = left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.5 * 0.0576 * 1.5, "{step}");
+        // (No run of near-silence as long as the frames put in.)
+        let quiet = left.windows(40).any(|w| w.iter().all(|v| v.abs() < 1e-3));
+        assert!(!quiet);
+        assert_eq!(left[..62], was[..62]);
+        assert_eq!(left[62 + 240..], was[240..]);
+        for (l, r) in ring.iter().step_by(2).zip(ring.iter().skip(1).step_by(2)) {
+            assert_eq!(*l, -*r);
+        }
+        // Too little held to repeat: nothing done.
+        let mut short: VecDeque<f32> = (0..60).map(|i| i as f32).collect();
+        assert!(!super::repeat_front(&mut short, 62, 1, 240));
+        assert_eq!(short.len(), 60);
+    }
 }

@@ -58,6 +58,15 @@ pub const EDIT_SUFFIX: &str = ".json";
 pub const EDIT_UNDO_SUFFIX: &str = ".undo.jsonl";
 /// Its lock's file ends so.
 pub const EDIT_LOCK_SUFFIX: &str = ".lock";
+/// …and the mark that the list is open on another machine (`edit.NAME.held`): written
+/// by the library's server for the desks on its machine, and by a mirror for the desk on
+/// its own; never listed, read, put or taken out.
+pub const EDIT_HELD_SUFFIX: &str = ".held";
+/// How long a machine holds an edit list open after it last said so: a machine that
+/// stopped without saying lets go by itself.
+pub const HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(45);
+/// An edit list's longest name (a mix version's).
+pub const EDIT_NAME_MAX: usize = MIX_NAME_MAX;
 
 /// The manifest read, at most (bytes).
 const SESSION_MAX: u64 = 1 << 20;
@@ -479,7 +488,7 @@ pub fn files(dir: &Path) -> Vec<(String, u64)> {
         for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !crate::filekinds::shown_name(&name)
-                || (prefix.is_empty() && (name == LOCK || edit_lock(&name)))
+                || (prefix.is_empty() && (name == LOCK || edit_lock(&name) || edit_held(&name)))
             {
                 continue;
             }
@@ -506,7 +515,7 @@ pub fn files(dir: &Path) -> Vec<(String, u64)> {
 /// one that leads out of the folder through a link, for its [`LOCK`] and its edit lists'
 /// locks ([`edit_lock`]), and for no file.
 pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
-    if !crate::safe_name(rel) || rel == LOCK || edit_lock(rel) {
+    if !crate::safe_name(rel) || rel == LOCK || edit_lock(rel) || edit_held(rel) {
         return None;
     }
     let real = dir.join(rel).canonicalize().ok()?;
@@ -544,6 +553,90 @@ pub fn edit_file(file: &str) -> bool {
 pub fn edit_lock(file: &str) -> bool {
     named(file, EDIT_PREFIX, EDIT_LOCK_SUFFIX)
 }
+
+/// Whether `file` is the mark of an edit list open on another machine
+/// (`edit.NAME.held`).
+pub fn edit_held(file: &str) -> bool {
+    named(file, EDIT_PREFIX, EDIT_HELD_SUFFIX)
+}
+
+/// The edit list an edit list's file or its history's is of ([`edit_file`]).
+pub fn edit_name(file: &str) -> Option<&str> {
+    if !edit_file(file) {
+        return None;
+    }
+    let rest = file.strip_prefix(EDIT_PREFIX)?;
+    rest.strip_suffix(EDIT_UNDO_SUFFIX)
+        .or_else(|| rest.strip_suffix(EDIT_SUFFIX))
+}
+
+/// The mark's file for edit list `name` in a recording's folder.
+fn held_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{EDIT_PREFIX}{name}{EDIT_HELD_SUFFIX}"))
+}
+
+/// Marks edit list `name` of the recording in `dir` as open on another machine (`by`,
+/// its name) for [`HOLD_FOR`] from now, by this machine's clock: written again while it
+/// stays so.
+pub fn hold_mark(dir: &Path, name: &str, by: &str) {
+    let until = idn_common::epoch::secs() + HOLD_FOR.as_secs();
+    let v = serde_json::json!({"by": by, "until": until});
+    let _ = idn_common::fsutil::write_atomic(&held_file(dir, name), v.to_string().as_bytes());
+}
+
+/// Takes the mark of edit list `name` away.
+pub fn hold_clear(dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(held_file(dir, name));
+}
+
+/// The machine edit list `name` of the recording in `dir` is open on, when it is open on
+/// another one than this ([`hold_mark`], not yet run out).
+pub fn held_by(dir: &Path, name: &str) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(held_file(dir, name)).ok()?).ok()?;
+    (v["until"].as_u64()? > idn_common::epoch::secs())
+        .then(|| v["by"].as_str().unwrap_or("").to_owned())
+}
+
+/// The edit lists of the recording in `dir` a desk on this machine has open now: those
+/// whose lock ([`edit_lock`]) there is held (one a stopped desk left behind is held by
+/// nobody).
+pub fn locked(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let f = e.file_name().to_string_lossy().into_owned();
+            if !edit_lock(&f) {
+                return None;
+            }
+            let held = std::fs::File::open(e.path())
+                .is_ok_and(|l| matches!(l.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            held.then(|| f[EDIT_PREFIX.len()..f.len() - EDIT_LOCK_SUFFIX.len()].to_owned())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Which copy of file `file` the recording in `dir` has: its bytes and the time it was
+/// last written (milliseconds). `None`: no such file.
+pub fn stamp(dir: &Path, file: &str) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(dir.join(file))
+        .ok()
+        .filter(|m| m.is_file())?;
+    let ms = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    Some((m.len(), ms))
+}
+
+/// Said (within its words) when a file put into a recording was made from another copy
+/// than the one the recording has now.
+pub const CHANGED_SINCE: &str = "changed in the library since this machine took it";
 
 /// Whether `file` is one a desk makes in a recording and puts into it from another
 /// machine: a mix version's ([`mix_file`]), an edit list's or its history's

@@ -172,6 +172,33 @@ pub struct Step {
     /// versions) goes with it, and back with an undo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ripples: Vec<super::Ripple>,
+    /// The mix versions' lines its ripples took to the cut of a span they closed, where
+    /// they were: an undo puts them back there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taken: Vec<Taken>,
+}
+
+/// Lines of a mix version on the list's timeline that a step's ripple closing a span took
+/// to its cut, where they were (§M.37).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Taken {
+    /// The ripple's place in the step's.
+    pub ripple: usize,
+    /// The version's name.
+    pub version: String,
+    /// The lines, as the version's file has them.
+    pub lines: Vec<Value>,
+}
+
+/// What a ripple of a step, an undo or a redo does to the mix versions on the timeline,
+/// besides moving them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Turn {
+    /// Done (a step, a redo): what it takes to a cut kept with step `step` of the
+    /// history, as its ripple `ripple`'s.
+    Forth { step: usize, ripple: usize },
+    /// Turned back (an undo): what its doing took, put back.
+    Back(Vec<Taken>),
 }
 
 impl Step {
@@ -185,7 +212,31 @@ impl Step {
             ops,
             delta,
             ripples,
+            taken: Vec::new(),
         }
+    }
+
+    /// Its ripples done, as step `step` of the history.
+    pub fn turns_forth(&self, step: usize) -> Vec<Turn> {
+        (0..self.ripples.len())
+            .map(|ripple| Turn::Forth { step, ripple })
+            .collect()
+    }
+
+    /// Its ripples turned back, the last first ([`super::Ripple::all_back`]'s order).
+    pub fn turns_back(&self) -> Vec<Turn> {
+        (0..self.ripples.len())
+            .rev()
+            .map(|i| {
+                Turn::Back(
+                    self.taken
+                        .iter()
+                        .filter(|t| t.ripple == i)
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -292,6 +343,28 @@ impl History {
     /// The last step done.
     pub fn last(&self) -> Option<&Step> {
         self.position.checked_sub(1).and_then(|i| self.steps.get(i))
+    }
+
+    /// The place in the steps: those before it are done.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// What step `i`'s ripples took to a cut ([`Step::taken`]). Whether that changed.
+    pub fn set_taken(&mut self, i: usize, taken: Vec<Taken>) -> bool {
+        let last = i + 1 == self.position && self.position == self.steps.len();
+        let Some(s) = self.steps.get_mut(i).filter(|s| s.taken != taken) else {
+            return false;
+        };
+        s.taken = taken;
+        if last {
+            let s = s.clone();
+            self.line(&json!({"replace": s}));
+        } else {
+            // (Another step than the last: the file written whole.)
+            self.pending = None;
+        }
+        true
     }
 
     pub fn can_undo(&self) -> bool {

@@ -278,6 +278,29 @@ pub fn leaves(patch: &Value) -> Vec<(Keys, Value)> {
     out
 }
 
+/// `moves` moved along a timeline by `place` (a leaf's keys and a sample: where that
+/// sample is now), in order: a move whose leaves go to other places split by place.
+pub fn moved(moves: Vec<Move>, place: impl Fn(&[String], u64) -> u64) -> Vec<Move> {
+    let mut out = Vec::with_capacity(moves.len());
+    for m in moves {
+        let mut by_at: BTreeMap<u64, Vec<(Keys, Value)>> = BTreeMap::new();
+        for (k, v) in leaves(&m.set) {
+            by_at.entry(place(&k, m.at)).or_default().push((k, v));
+        }
+        if by_at.len() <= 1 && by_at.keys().all(|at| *at == m.at) {
+            out.push(m);
+            continue;
+        }
+        out.extend(by_at.into_iter().map(|(at, l)| Move {
+            at,
+            set: from_leaves(l),
+        }));
+    }
+    // (Stable: those at one sample stay in their order.)
+    out.sort_by_key(|m| m.at);
+    out
+}
+
 /// A patch made of leaves.
 pub fn from_leaves(leaves: impl IntoIterator<Item = (Keys, Value)>) -> Value {
     fn put(t: &mut Value, keys: &[String], v: Value) {
@@ -506,6 +529,17 @@ impl Coalescer {
             });
         }
         out
+    }
+
+    /// Its samples moved along a timeline by `place` (a leaf's keys and a sample: where
+    /// that sample is now).
+    pub fn moved(&mut self, place: impl Fn(&[String], u64) -> u64) {
+        for (k, (at, _)) in &mut self.held {
+            *at = place(k, *at);
+        }
+        for (k, at) in &mut self.last {
+            *at = place(k, *at);
+        }
     }
 
     /// Every leaf held back, as moves.

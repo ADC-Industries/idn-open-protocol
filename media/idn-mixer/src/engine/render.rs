@@ -888,9 +888,11 @@ fn fill(
         let mut out = vec![vec![0f32; bs]; outputs];
         let started = Instant::now();
         let silent = vec![0f32; bs];
-        // Mix moves (§M.35): the desk set as they have it, block by block; its settings
-        // given back when the pass ends.
-        let mut moves = super::moves::ExportMoves::start(sh, &job.dir, pos);
+        // Mix moves (§M.35): the desk set as they have it, block by block, through the
+        // list the export is made through (§M.37); its settings given back when the pass
+        // ends.
+        let list = job.edit.as_ref().map(|t| (&t.list, &t.lengths));
+        let mut moves = super::moves::ExportMoves::start(sh, &job.dir, pos, list);
         while pos < b {
             if r.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
