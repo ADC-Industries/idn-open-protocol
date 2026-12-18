@@ -131,16 +131,17 @@ pub(crate) fn request(
             // (An overwrite keeps the set as it was: a version, let go of again when
             // nothing changed.)
             let kept = ix.keep_set_overwritten(v, &who.label());
-            // (Media items taken out of a synced set for every campus, `"everywhere":
-            // true`: told to the sync with the index still held, so no pass sees them
-            // as taken out at this campus only.)
+            // (Media items taken out of a synced set: who did it, and whether for every
+            // campus, `"everywhere": true`, told to the sync with the index still held,
+            // so no pass sees them without it.)
             let set = v["id"].as_str().unwrap_or("");
             let items = |ix: &Index| -> Vec<String> {
                 let s = ix.sets.get(set);
                 let ids = s.into_iter().flat_map(|s| s.items.iter());
                 ids.map(|i| ix.resolve(i).to_owned()).collect()
             };
-            let had = if kind == kinds::SET_ITEMS && v["everywhere"] == true {
+            let takes = matches!(v["how"].as_str(), Some("remove" | "set"));
+            let had = if kind == kinds::SET_ITEMS && takes {
                 items(&ix)
             } else {
                 Vec::new()
@@ -157,7 +158,8 @@ pub(crate) fn request(
                     .filter(|i| !now.contains(i))
                     .map(|i| crate::sync::out_key(set, i))
                     .collect();
-                lib.sync.deleted_by(&out, "", true);
+                lib.sync
+                    .deleted_by(&out, &who.label(), v["everywhere"] == true);
             }
             ix.settle_kept(kept);
             r

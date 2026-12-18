@@ -1539,7 +1539,9 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     that leaves it out): with `local` it is out of the set at this campus only, the
     others keep it in theirs where it stands, and the item itself stays shared (its
     changes go and come as before). `sync_left` lists it as `{"id": "SET/ITEM", "what":
-    "set_item", "set", "item", "name", "at"}`; it ends when the item is added to the
+    "set_item", "set", "item", "name", "at", "by", "everywhere"}`; (`sync_left` lists a
+    thing from the sync pass after its delete, within seconds or at once after
+    `sync_now`; `at` and `by` are the delete's own) it ends when the item is added to the
     set again here, with `rejoin` of that `id` (in the set again where the others have
     it now), or when another campus takes it out for every campus. `"everywhere":
     true` on the `set_items` call takes it out of the set at every campus (the item

@@ -35,6 +35,18 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.38-Beta73] — 2026-12-18 (pre-release)
+
+Crates 0.4.38. Built on v0.4.37-Beta72. One fix for synced sets: a media item taken out
+of a set at one campus only now says who took it out and when.
+
+### Fixed
+
+- **A media item taken out of a set here only said nobody did it.** Its `sync_left` row
+  had `by` null and the time of the sync pass as `at`; it now carries the caller and
+  the time of the `set_items` call. The docs say that `sync_left` lists a thing from
+  the pass after its delete.
+
 ## [v0.4.37-Beta72] — 2026-12-18 (pre-release)
 
 Crates 0.4.37. Built on v0.4.36-Beta71. IDN is embedded-only: it serves no web pages, and

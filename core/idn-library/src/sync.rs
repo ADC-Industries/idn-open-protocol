@@ -536,7 +536,7 @@ impl Gone {
 }
 
 /// Now, in Unix ms.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -915,8 +915,9 @@ impl SetSync {
     }
 
     /// What this campus deleted in synced set `set` while deletes stayed local, and the
-    /// others may still have: `[{"id", "what": "item"|"set"|"entry"|"folder"|"set_item", "name", "at"}]`
-    /// (a media item taken out of a set here only: with `"set"` and `"item"`, its id both).
+    /// others may still have: `[{"id", "what": "item"|"set"|"entry"|"folder"|"set_item",
+    /// "name", "at", "by", "everywhere"}]` (a media item taken out of a set here only: with
+    /// `"set"` and `"item"`, its id both). A thing is listed from the pass after its delete.
     pub fn left(&self, set: &str) -> Result<Vec<Value>, String> {
         let st = self.state.lock_ok();
         let l = st.links.get(set).ok_or("set: a synced set")?;
@@ -3292,9 +3293,12 @@ fn outgoing(ix: &Index, top: &str, l: &Link, st: &State) -> Out {
                     continue;
                 }
                 let name = e.path.rsplit('/').next().unwrap_or(&e.path);
+                // (Who took it out and when, as said with the call.)
+                let (by, at) = l.who_deleted(ix, &key, at);
                 out.left.push((
                     key,
-                    json!({"what": "set_item", "name": name, "at": at, "set": s, "item": id}),
+                    json!({"what": "set_item", "name": name, "at": at, "by": by, "set": s,
+                        "item": id}),
                     None,
                 ));
                 took.push(id);

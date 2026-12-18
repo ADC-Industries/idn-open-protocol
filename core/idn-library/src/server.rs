@@ -3596,8 +3596,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         drop(s);
-        // (What the background found is written by the end at the latest.)
-        assert!(dir.join(META_DIR).join(FACTS_FILE).is_file());
+        // (What the background found is written by the end at the latest: the end comes
+        // on a background thread when that held the last reference just then.)
+        idn_common::testing::wait_for("the facts' file", Duration::from_secs(5), || {
+            dir.join(META_DIR).join(FACTS_FILE).is_file()
+        });
     }
 
     /// The folders and settings only for the site's administrators
@@ -5024,8 +5027,14 @@ mod tests {
         let items = |c: &LibraryServer| c.index.lock_ok().sets[&top].items.clone();
         assert_eq!(items(&b), vec![w.clone(), o.clone()]);
 
-        a.local(&json!({"op": "set_items", "id": top, "how": "remove", "ids": [o]}))
-            .unwrap();
+        let before = crate::sync::now_ms();
+        a.local(
+            &json!({"op": "set_items", "id": top, "how": "remove", "ids": [o],
+            "as": {"user": "ann"}}),
+        )
+        .unwrap();
+        let after = crate::sync::now_ms();
+        std::thread::sleep(Duration::from_millis(20));
         rounds();
         assert_eq!(items(&a), vec![w.clone()]);
         assert_eq!(items(&b), vec![w.clone(), o.clone()]);
@@ -5035,6 +5044,10 @@ mod tests {
             (&left[0]["what"], &left[0]["set"], &left[0]["item"]),
             (&json!("set_item"), &json!(top), &json!(o))
         );
+        // (Who took it out, and when: the call's, not the pass's.)
+        assert_eq!(left[0]["by"], "ann", "{left:?}");
+        let at = left[0]["at"].as_u64().unwrap();
+        assert!((before..=after).contains(&at), "{before} {at} {after}");
         let key = left[0]["id"].as_str().unwrap().to_owned();
         assert_eq!(a.sync_rejoin(&top, &[key]).unwrap(), 1);
         rounds();

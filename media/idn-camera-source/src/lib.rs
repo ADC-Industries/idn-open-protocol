@@ -794,7 +794,7 @@ fn set_value(key: HKEY, name: PCWSTR, value: &[u16]) -> Result<()> {
     }
 }
 
-/// COM: registers the media source (the installer runs `regsvr32 idn_vcam.dll`, as an
+/// COM: registers the media source (the carrying application runs `regsvr32 idn_camera.dll`, as an
 /// administrator): `HKLM\SOFTWARE\Classes\CLSID\{…}\InprocServer32`.
 #[unsafe(no_mangle)]
 extern "system" fn DllRegisterServer() -> HRESULT {
