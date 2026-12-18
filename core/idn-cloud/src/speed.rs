@@ -1,7 +1,9 @@
 //! A plan's speed shared by the rclones that send and fetch for it on one machine
-//! ([`Speed`]): the backup's copy and the library's sync, which together stay within it.
+//! ([`Speed`]): the backup's copy and the library's sync, which together stay within it,
+//! those of the machine's other programs counted too ([`crate::machine`]).
 
 use crate::Rclone;
+use crate::machine::{Counted, Machine};
 use idn_common::sync::LockOk as _;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -10,9 +12,13 @@ use std::sync::{Arc, Mutex, Weak};
 /// they stay within it: while more than one is busy (a copy, a file sent or fetched)
 /// each takes an even part of it ([`part`]), one alone the whole. A change, of the limit
 /// or of which is busy, is given to each running rclone at once ([`Rclone::set_limit`]):
-/// it holds for transfers under way.
+/// it holds for transfers under way. The rclones busy in the machine's other programs
+/// (another program's backup, a check of the copies) take their parts too
+/// ([`Machine`]): a limit is the machine's, however many programs send.
 pub struct Speed {
     state: Mutex<State>,
+    /// Its busy rclones counted into the machine's (none: this program's alone).
+    machine: Option<Counted>,
     /// Held while the parts are worked out and given: one at a time, each from what is
     /// latest.
     giving: Mutex<()>,
@@ -37,13 +43,35 @@ struct Joined {
 impl Speed {
     /// `limit` shared, by no rclone yet.
     pub fn new(limit: &str) -> Arc<Speed> {
-        Arc::new(Speed {
-            state: Mutex::new(State {
-                limit: limit.trim().to_owned(),
-                next: 0,
-                members: Vec::new(),
-            }),
-            giving: Mutex::new(()),
+        Speed::on(limit, Machine::this())
+    }
+
+    /// [`Speed::new`], its busy rclones counted with `machine`'s (`None`: with nobody's).
+    pub fn on(limit: &str, machine: Option<Arc<Machine>>) -> Arc<Speed> {
+        Arc::new_cyclic(|me: &Weak<Speed>| {
+            let me = me.clone();
+            // (The other programs' count changed: the parts given again, off the
+            // machine's thread, which doesn't wait for rclone.)
+            let changed = move || {
+                if let Some(s) = me.upgrade() {
+                    let again = s.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("idn-cloud-speed".into())
+                        .spawn(move || again.give());
+                    if spawned.is_err() {
+                        s.give();
+                    }
+                }
+            };
+            Speed {
+                state: Mutex::new(State {
+                    limit: limit.trim().to_owned(),
+                    next: 0,
+                    members: Vec::new(),
+                }),
+                machine: machine.map(|m| m.count(Box::new(changed))),
+                giving: Mutex::new(()),
+            }
         })
     }
 
@@ -115,7 +143,13 @@ impl Speed {
         let todo: Vec<(u64, Arc<Rclone>, String)> = {
             let st = self.state.lock_ok();
             let busy: Vec<bool> = st.members.iter().map(|m| m.busy > 0).collect();
-            parts(&st.limit, &busy)
+            // (Counted for the other programs only where there is a limit to share.)
+            let own = busy.iter().filter(|b| **b).count();
+            let others = self.machine.as_ref().map_or(0, |m| {
+                m.set(if st.limit.is_empty() { 0 } else { own });
+                m.others()
+            });
+            parts(&st.limit, &busy, others)
                 .into_iter()
                 .zip(&st.members)
                 .filter(|(p, m)| m.given.as_ref() != Some(p))
@@ -132,11 +166,11 @@ impl Speed {
     }
 }
 
-/// The part of `limit` each rclone sharing it takes, by whether each is `busy`: the
-/// limit cut in as many parts as are busy (the whole when one or none is), the same for
-/// an idle one (ready for what it starts).
-fn parts(limit: &str, busy: &[bool]) -> Vec<String> {
-    let n = busy.iter().filter(|b| **b).count();
+/// The part of `limit` each rclone sharing it takes, by whether each is `busy`, with
+/// `others` busy elsewhere on the machine: the limit cut in as many parts as are busy
+/// (the whole when one or none is), the same for an idle one (ready for what it starts).
+fn parts(limit: &str, busy: &[bool], others: usize) -> Vec<String> {
+    let n = busy.iter().filter(|b| **b).count() + others;
     let p = part(limit, n);
     busy.iter().map(|_| p.clone()).collect()
 }
@@ -251,14 +285,18 @@ mod tests {
     #[test]
     fn two_busy_share_the_limit_one_alone_takes_it() {
         // The backup's copy alone (the sync's rclone idle, or none): the whole.
-        assert_eq!(parts("8M", &[true, false]), ["8M", "8M"]);
-        assert_eq!(parts("8M", &[true]), ["8M"]);
-        assert_eq!(parts("8M", &[false, false]), ["8M", "8M"]);
+        assert_eq!(parts("8M", &[true, false], 0), ["8M", "8M"]);
+        assert_eq!(parts("8M", &[true], 0), ["8M"]);
+        assert_eq!(parts("8M", &[false, false], 0), ["8M", "8M"]);
         // Both sending: half each, together the plan's.
-        assert_eq!(parts("8M", &[true, true]), ["4M", "4M"]);
+        assert_eq!(parts("8M", &[true, true], 0), ["4M", "4M"]);
+        // One busy in another program too: a third each; idle here, the other's alone.
+        assert_eq!(parts("9M", &[true, true], 1), ["3M", "3M"]);
+        assert_eq!(parts("9M", &[true, false], 1), ["4.5M", "4.5M"]);
+        assert_eq!(parts("9M", &[false], 1), ["9M"]);
         // No limit: none for either.
-        assert_eq!(parts("", &[true, true]), ["", ""]);
-        assert!(parts("8M", &[]).is_empty());
+        assert_eq!(parts("", &[true, true], 0), ["", ""]);
+        assert!(parts("8M", &[], 0).is_empty());
     }
 
     #[test]

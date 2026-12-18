@@ -182,6 +182,9 @@ pub struct SetEntry {
     /// When a choice between it and the entry kept beside it last settled it (Unix ms; 0
     /// never): of two choices, the newer holds.
     pub chosen_at: u64,
+    /// When it was last made or changed (Unix ms, by the clock of the campus that did it;
+    /// 0 not known). Merges and choices keep it as it was.
+    pub changed: u64,
 }
 
 /// A folder in a set: a name, the folder it is in (`None`: the set's top), and a small
@@ -646,7 +649,7 @@ fn id_field(v: &Value, k: &str) -> Option<String> {
 
 impl SetEntry {
     /// As the library keeps it: `{"id", "kind", "name", "item"?, "data"?, "rev",
-    /// "conflict_of"?, "conflict_by"? (the campus's id), "chosen_at"?}`.
+    /// "conflict_of"?, "conflict_by"? (the campus's id), "chosen_at"?, "changed"?}`.
     pub fn to_json(&self) -> Value {
         let mut v = json!({"id": self.id, "kind": self.kind, "name": self.name, "rev": self.rev});
         if let Some(i) = &self.item {
@@ -663,6 +666,9 @@ impl SetEntry {
         }
         if self.chosen_at != 0 {
             v["chosen_at"] = json!(self.chosen_at);
+        }
+        if self.changed != 0 {
+            v["changed"] = json!(self.changed);
         }
         v
     }
@@ -681,6 +687,7 @@ impl SetEntry {
             conflict_by: id_field(v, "conflict_by")
                 .or_else(|| id_field(&v["conflict_by"], "campus")),
             chosen_at: v["chosen_at"].as_u64().unwrap_or(0),
+            changed: v["changed"].as_u64().unwrap_or(0),
         })
     }
 }

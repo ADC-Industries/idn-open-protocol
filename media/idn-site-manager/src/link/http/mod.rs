@@ -1,7 +1,7 @@
 //! The Site Manager's HTTP side (idn-site-manager.md §SM.11): `/healthz`, the WebSocket link at `/idn/link`
 //! (what a Cloudflare Tunnel points at), and the application's API under `/api`, with an
-//! API key as a bearer token. No pages but the embeddable screen viewer (`/screen`, opened
-//! with a one-time ticket): the application is the UI.
+//! API key as a bearer token. No pages: the application is the UI (a screen session's
+//! pictures come over a WebSocket opened with a one-time ticket, drawn by the application).
 
 use crate::link::server::{Role, SiteManager};
 use axum::extract::ws::{Message, WebSocket};
@@ -34,7 +34,7 @@ use updates::*;
 struct App {
     sm: SiteManager,
     key: std::sync::Arc<String>,
-    /// The screen viewer's one-time tickets ([`ScreenTickets`]).
+    /// The screen sessions' one-time tickets ([`ScreenTickets`]).
     tickets: std::sync::Arc<ScreenTickets>,
     /// Whose forwarded-address headers this router believes.
     trust: std::sync::Arc<TrustedProxies>,
@@ -195,15 +195,15 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
                 axum::extract::DefaultBodyLimit::max(idn_link::http::MAX_BODY),
             ),
         )
-        // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and the screen viewer (a page
-        // to embed, opened with the one-time ticket `screen_start` gives).
+        // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and a
+        // session's WebSocket (opened with the one-time ticket `screen_start` gives).
         .route("/api/users", get(users).post(user_set))
         .route("/api/users/{name}", delete(user_remove))
         .route("/api/screens", get(screens))
         .route("/api/machines/{fp}/screen", post(screen_start))
+        .route("/api/machines/{fp}/monitors", get(machine_monitors))
         .route("/api/screen/{session}/stop", post(screen_stop))
         .route("/api/screen/{session}/ws", get(screen_ws))
-        .route("/screen", get(screen_page))
         // The sidecar's (idn-site-manager-sidecar.md): the event stream, refusals,
         // snapshots, revocations, health, the journal.
         .route("/api/stream", get(sidecar::stream))

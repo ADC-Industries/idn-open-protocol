@@ -1,7 +1,6 @@
-//! The model behind a host's outputs settings page: the saved settings of its program
-//! output and its preview output in one JSON object, their defaults, the settings each
-//! output is made with ([`crate::OutputSettings`]'s keys), and a page's change checked
-//! before it is taken.
+//! The model behind a host's outputs settings: the saved settings of its program output
+//! and its preview output in one JSON object, their defaults, the settings each output is
+//! made with ([`crate::OutputSettings`]'s keys), and a change checked before it is taken.
 
 use serde_json::{Value, json};
 
@@ -55,7 +54,7 @@ pub fn has_passphrase(settings: &Value) -> bool {
         .is_some_and(|p| !p.is_empty())
 }
 
-/// `patch` (a page's change: some keys, each of the right kind) applied to a copy of
+/// `patch` (a change: some keys, each of the right kind) applied to a copy of
 /// `current`; an error names the first wrong key, and then nothing changes.
 pub fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
     let obj = patch.as_object().ok_or("a JSON object")?;
@@ -91,7 +90,7 @@ mod tests {
     use super::*;
 
     /// A change is taken whole or not at all; names are trimmed; each output gets its
-    /// own name and role and none of the page's own keys.
+    /// own name and role and none of the keys that only say which output is on.
     #[test]
     fn a_change_is_checked_and_each_output_gets_its_settings() {
         let s = with_defaults(Some(&json!({"quality": 80})));

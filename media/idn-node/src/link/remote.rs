@@ -36,11 +36,11 @@
 //! session logic is one; only where the answers, the pictures and the audit go differs.
 //! The picture records are the same both ways.
 
-use crate::link::input::{self, Event, Injector};
 use crate::link::client::{Command, LinkClient};
+use crate::link::input::{self, Event, Injector};
 use crate::link::screen::{self, ScreenParams};
-use idn_link::wire;
 use idn_common::sync::LockOk as _;
+use idn_link::wire;
 use idn_open_protocol::trust::{
     Enrollment, MAX_REMOTE_PAYLOAD, check_remote_text, remote_payload_size,
 };
@@ -515,7 +515,11 @@ impl Remote {
         if was != on {
             idn_open_protocol::log::log(&format!(
                 "remote: unattended support {} by the site",
-                if on { "on" } else { "off: the person at the machine is asked first" }
+                if on {
+                    "on"
+                } else {
+                    "off: the person at the machine is asked first"
+                }
             ));
         }
     }
@@ -532,7 +536,11 @@ impl Remote {
         if self.worker().is_none() && self.interactive() {
             idn_open_protocol::log::log(&format!(
                 "remote: asking the person at the machine to allow {user} to {}",
-                if control { "control the screen" } else { "view the screen" }
+                if control {
+                    "control the screen"
+                } else {
+                    "view the screen"
+                }
             ));
             return ask_here(user, control).await;
         }
@@ -541,9 +549,11 @@ impl Remote {
         if !crate::link::session::active_console_session()
             .is_some_and(crate::link::session::user_logged_on)
         {
-            return Err("nobody is logged on at this machine to ask (the site's unattended \
+            return Err(
+                "nobody is logged on at this machine to ask (the site's unattended \
                  support is off)"
-                .into());
+                    .into(),
+            );
         }
         let Some(worker) = self.worker() else {
             return Err(
@@ -554,7 +564,11 @@ impl Remote {
         };
         idn_open_protocol::log::log(&format!(
             "remote: asking the person at the machine to allow {user} to {}",
-            if control { "control the screen" } else { "view the screen" }
+            if control {
+                "control the screen"
+            } else {
+                "view the screen"
+            }
         ));
         worker.ask(session, user, control, ASK_WAIT).await
     }
@@ -1132,7 +1146,8 @@ impl Remote {
 fn clipboard_answer(clipboard: Option<String>) -> io::Result<serde_json::Value> {
     match clipboard {
         Some(t) => {
-            check_remote_text("the machine's clipboard", &t).map_err(idn_common::err::invalid_data)?;
+            check_remote_text("the machine's clipboard", &t)
+                .map_err(idn_common::err::invalid_data)?;
             Ok(serde_json::json!({ "clipboard": t }))
         }
         None => Ok(serde_json::json!({})),
@@ -1184,14 +1199,19 @@ fn monitors_json() -> Vec<serde_json::Value> {
     screen::monitors()
         .into_iter()
         .map(|m| {
-            serde_json::json!({
+            let mut v = serde_json::json!({
                 "index": m.index,
                 "id": m.id,
                 "name": m.name,
                 "width": m.width,
                 "height": m.height,
                 "primary": m.primary,
-            })
+            });
+            // (Not a real monitor: said, so nobody offers it as one.)
+            if m.placeholder {
+                v["placeholder"] = serde_json::json!(true);
+            }
+            v
         })
         .collect()
 }
@@ -1359,7 +1379,10 @@ mod tests {
             .iter()
             .map(|v| v["op"].as_str().unwrap_or("").to_owned())
             .collect();
-        assert!(ops.iter().any(|o| o == "ask") && ops.iter().any(|o| o == "ask_end"), "{ops:?}");
+        assert!(
+            ops.iter().any(|o| o == "ask") && ops.iter().any(|o| o == "ask_end"),
+            "{ops:?}"
+        );
         node.stop();
     }
 

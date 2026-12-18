@@ -4,10 +4,9 @@
 //! side through a short queue; values the plugin reports from processing (a knob turned in
 //! its window) come back the same way.
 
-use idn_common::sync::LockOk as _;
-use crate::runloop::{Call, RunLoop};
-use crate::window::HostWindow;
-use crate::{Param, Plugin, Processor, ToAudio, Ui};
+use crate::program::runloop::{Call, RunLoop};
+use crate::program::window::HostWindow;
+use crate::program::{Param, Plugin, Processor, ToAudio, Ui};
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{
     GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window,
@@ -18,6 +17,7 @@ use clack_extensions::state::PluginState;
 use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerId};
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::prelude::*;
+use idn_common::sync::LockOk as _;
 use std::ffi::CString;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -415,7 +415,7 @@ impl Plugin for Clap {
         if !gui.is_api_supported(&h, embedded) {
             return Err(format!(
                 "this plugin can't show its window in a {} window",
-                crate::window::PLATFORM
+                crate::program::window::PLATFORM
             ));
         }
         gui.create(&h, embedded)
@@ -492,7 +492,7 @@ impl Processor for ClapProcessor {
             return;
         };
         let frames = frames.min(self.inbuf.first().map_or(0, Vec::len));
-        crate::copy_in(io, self.chans, &mut self.inbuf, frames);
+        crate::program::copy_in(io, self.chans, &mut self.inbuf, frames);
         // Changes from the main thread; never waits for it.
         self.from_main.take_into(&mut self.pending);
         self.events.clear();
@@ -545,6 +545,6 @@ impl Processor for ClapProcessor {
         if !ok {
             return; // passed on unchanged
         }
-        crate::copy_out(&self.outbuf, io, self.chans, frames);
+        crate::program::copy_out(&self.outbuf, io, self.chans, frames);
     }
 }

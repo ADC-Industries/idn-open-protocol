@@ -2,8 +2,9 @@
 
 IDN ships no OBS plugin. An application that offers IDN in OBS Studio builds this plugin,
 renames it, and ships it under its own name and licence (GPL-2.0-or-later, as it links
-libobs). It is a thin layer: libobs's calls, the registration of its sources, output and
-settings page, their OBS properties, and OBS's structs turned into the types of
+libobs). It is a thin layer: libobs's calls, the registration of its sources and output,
+their OBS properties, the program and preview outputs' settings, and OBS's structs turned
+into the types of
 [`idn-plugin-kit`](../idn-plugin-kit/README.md), which does everything else (receiving,
 sending, tally, settings, timestamps) under MIT OR Apache-2.0. A plugin for another
 host is built on the kit the same way.
@@ -17,15 +18,14 @@ What OBS shows and saves is in one place, `pub mod names` in `src/lib.rs`:
   `ROUTED_NAME`, `OUTPUT_ID` / `OUTPUT_NAME`, `PREVIEW_OUTPUT_NAME`: the types' ids (saved
   in scene collections; two plugins with the same ids can't both load) and the names OBS
   shows;
-- `MENU_ITEM`, `CONFIG_FILE`, `LOG_FORMAT`: the Tools menu entry, the settings page's
-  file, the log lines' prefix;
+- `CONFIG_FILE`, `LOG_FORMAT`: the program and preview outputs' settings file, the log
+  lines' prefix;
 - `HOST_NAME`, `APP_NAME`: the default receiver and output names ("OBS Camera 1") and
   the program name the IDN Node is told.
 
 The library file takes the crate's name (`name` in `Cargo.toml`, `libidn_obs.so`,
 `idn_obs.dll`); on Windows the loader (`media/idn-obs-loader`) names the builds it loads
-(`BUILDS`), its data folder (`idn_obs`) and repeats the module name and description. The
-settings page's text (`src/panel/`) says "IDN Output" too.
+(`BUILDS`), its data folder (`idn_obs`) and repeats the module name and description.
 
 ## What it does
 
@@ -71,19 +71,35 @@ plugin up from `~/.config/obs-studio/plugins/…` or `~/.local/share/obs-studio/
 in testing.) OBS's log shows `[idn-obs] idn-obs 0.1.0 loaded (libobs API 32.1.0)`.
 
 Then in OBS: *Sources → + → IDN Source* (pick a source found on the network, or type an
-address). For the output: *Tools → IDN Output…* opens its settings page in the browser:
-turn sending OBS's program on and off, set its name, quality, encoding, video threads
-and network options, and see its receivers and frames. It can also send the **preview**
-as a second source (default name "OBS Preview"): studio mode's preview scene, or the
-current scene outside studio mode, rendered by an OBS view at the output's size and
-rate, following each preview change, with OBS's sound; it uses the program's quality,
-encoding and network settings. The page is served by the plugin
-on this computer only (`http://127.0.0.1:29217/`, another free port if a second OBS has
-that one); to keep it inside OBS, add that address under *Docks → Custom Browser Docks*.
-The settings are kept in OBS's plugin configuration (`idn-output.json`), and an output
-that was on starts with OBS. (OBS gives plugins no dialog for outputs, and a Qt one can't
-be cross-built for Windows with this plugin's toolchain, hence a page like the IDN
-Node's.) The output can still be made from a script
+address).
+
+**The output.** The plugin sends OBS's program as an IDN source when it is turned on,
+and can also send the **preview** as a second source (default name "OBS Preview"):
+studio mode's preview scene, or the current scene outside studio mode, rendered by an OBS
+view at the output's size and rate, following each preview change, with OBS's sound; it
+uses the program's quality, encoding and network settings. The settings are kept in
+OBS's plugin configuration (`idn-output.json`), and an output that was on starts with
+OBS. The plugin has no settings page or menu entry of its own: your plugin's UI turns
+the outputs on and off, sets their names, quality, encoding, video threads and network
+options, and shows their receivers and frames, in one of two ways (`src/panel.rs`):
+
+- **From Rust**, inside the plugin: `panel::state()` gives the state as JSON, and
+  `panel::change_settings(&json!({"enabled": true, "name": "Stage"}))` changes some
+  settings, saves them, starts, stops or restarts the outputs as needed, and answers the
+  new state (an error names a wrong key or value, and then nothing changes). Both may be
+  called from any thread, OBS's UI thread too.
+- **Over a local JSON API**, for another program on this computer: on 127.0.0.1 only,
+  port 29217 (another free port if a second OBS has that one; OBS's log says the
+  address). `GET /api/v1/state` gives the state; `POST /api/v1/settings` with a JSON
+  object of settings changes them and answers the new state (400 `{"ok": false,
+  "error"}` when refused). A change needs the header `X-IDN-OBS: 1` (403 without),
+  which no web page elsewhere can send.
+
+The state: `settings` (below, and `enabled`, `preview_enabled`, `preview_name`; the
+passphrase always `""`, `passphrase_set` says whether one is set; `passphrase: ""` in a
+change removes it), the program output's `running`, `full_name`, `receivers`, `frames`,
+`dropped` and `error`, the same for the preview under `preview`, and `api` (the local
+API's address). The output can still be made from a script
 (`obs.obs_output_create("idn_output", "IDN", settings, nil)` then `obs_output_start`).
 OBS's log (Help → Log Files) shows `[idn-obs]` lines and the library's own.
 

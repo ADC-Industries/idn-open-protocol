@@ -3,18 +3,19 @@
 use super::*;
 use idn_common::sync::LockOk as _;
 
-/// How long a screen viewer's ticket opens the viewer's WebSocket.
+/// How long a screen session's ticket opens its WebSocket.
 const TICKET_LIFE: Duration = Duration::from_secs(60);
 
-/// The largest message a screen viewer's WebSocket takes: a batch of input events, one
+/// The largest message a screen session's WebSocket takes: a batch of input events, one
 /// clipboard of [`MAX_REMOTE_TEXT`](idn_open_protocol::trust::MAX_REMOTE_TEXT) at most
 /// among them.
 const SCREEN_WS_MAX: usize = idn_open_protocol::trust::MAX_REMOTE_PAYLOAD;
 
-/// The screen viewer's one-time tickets (idn-site-manager.md §SM.10.3): `POST /api/machines/{fp}/screen` makes
-/// one for its session; the viewer's WebSocket (`/api/screen/{session}/ws?ticket=…`)
-/// takes it, once, within [`TICKET_LIFE`]. A browser's WebSocket can't send the API key,
-/// and the viewer is a page for the application to embed, so the ticket stands in for it.
+/// A screen session's one-time tickets (idn-site-manager.md §SM.10.3):
+/// `POST /api/machines/{fp}/screen` makes one for its session; the session's WebSocket
+/// (`/api/screen/{session}/ws?ticket=…`) takes it, once, within [`TICKET_LIFE`]. A
+/// browser's WebSocket can't send the API key, and the application may hand the address
+/// to a browser of its own, so the ticket stands in for the key.
 #[derive(Default)]
 pub(super) struct ScreenTickets(std::sync::Mutex<std::collections::HashMap<String, Ticket>>);
 
@@ -149,6 +150,22 @@ pub(super) async fn audit(
     }
 }
 
+/// `GET /api/machines/{fp}/monitors` (viewers): `{"monitors": [{index, id, name, width,
+/// height, primary}]}` ([`crate::site_api::support::monitors`]).
+pub(super) async fn machine_monitors(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(fp): Path<String>,
+) -> Response {
+    if let Err(e) = require(&app, &h, Role::Viewer) {
+        return e;
+    }
+    match crate::site_api::support::monitors(&app.sm, &fp).await {
+        Ok(m) => Json(serde_json::json!({ "monitors": m })).into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
 /// `GET /api/screens` (viewers): [`crate::site_api::support::screens`].
 pub(super) async fn screens(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, Role::Viewer) {
@@ -158,8 +175,9 @@ pub(super) async fn screens(State(app): State<App>, h: HeaderMap) -> Response {
 }
 
 /// `POST /api/machines/{fp}/screen {control?, notify?, …}` (viewers; to control:
-/// operators): [`crate::site_api::support::screen_start`], answered with the viewer's page
-/// and its one-time ticket; refused at the machine: [`refused_at_machine`].
+/// operators): [`crate::site_api::support::screen_start`], answered with the session's
+/// WebSocket address and its one-time ticket; refused at the machine:
+/// [`refused_at_machine`].
 pub(super) async fn screen_start(
     State(app): State<App>,
     c: Caller,
@@ -180,15 +198,12 @@ pub(super) async fn screen_start(
     match crate::site_api::support::screen_start(&app.sm, &fp, body, &user).await {
         Ok(s) => {
             let session = s.session;
-            // The viewer's page with a one-time ticket for its WebSocket.
+            // The session's WebSocket with a one-time ticket.
             let ticket = app.tickets.issue(&session, wants_control);
-            let url = format!(
-                "/screen?session={session}&ticket={ticket}{}",
-                if wants_control { "&control=1" } else { "" }
-            );
+            let ws = screen_ws_path(&session, &ticket);
             Json(serde_json::json!({
                 "session": session, "width": s.width, "height": s.height, "ticket": ticket,
-                "url": url,
+                "ws": ws,
             }))
             .into_response()
         }
@@ -197,6 +212,12 @@ pub(super) async fn screen_start(
         Err(crate::site_api::ApiError::Forbidden(why)) => refused_at_machine(&why),
         Err(e) => api_err(&e),
     }
+}
+
+/// The path of `session`'s WebSocket with its one-time `ticket` (`ws` in the start's
+/// answer). Both are hex, nothing to escape.
+fn screen_ws_path(session: &str, ticket: &str) -> String {
+    format!("/api/screen/{session}/ws?ticket={ticket}")
 }
 
 /// A session the machine refused (the person there said no, nobody was there to ask,
@@ -256,9 +277,9 @@ pub(super) struct TicketQuery {
     ticket: String,
 }
 
-/// A browser watching a screen session, with the one-time ticket `screen_start` gave
+/// A viewer watching a screen session, with the one-time ticket `screen_start` gave
 /// ([`ScreenTickets`]). The pictures go down as binary; input comes up as JSON (when the
-/// session and the ticket allow control).
+/// session and the ticket allow control). The messages are idn-site-manager.md §SM.10.8.
 pub(super) async fn screen_ws(
     State(app): State<App>,
     Path(session): Path<String>,
@@ -349,7 +370,7 @@ pub(super) async fn screen_socket(
                     let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
                         continue;
                     };
-                    // The viewer's page sends `{events:[…]}`; a bare list is taken too.
+                    // `{"events": […]}`; a bare list is taken too.
                     let events = match v.get("events") {
                         Some(e) => e.clone(),
                         None => v,
@@ -391,16 +412,6 @@ fn picture(rec: std::sync::Arc<Vec<u8>>) -> Message {
     Message::Binary(axum::body::Bytes::from_owner(Shared(rec)))
 }
 
-pub(super) async fn screen_page() -> Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        SCREEN,
-    )
-        .into_response()
-}
-
-pub(super) const SCREEN: &str = include_str!("../ui/screen.html");
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +444,21 @@ mod tests {
         assert!(!gate.pass(&delta), "a delta after pictures were lost");
         assert!(gate.pass(&key));
         assert!(gate.pass(&delta));
+    }
+
+    /// The start's answer names the session's WebSocket with its ticket, the address a
+    /// viewer opens.
+    #[test]
+    fn the_start_names_the_sessions_websocket() {
+        assert_eq!(
+            screen_ws_path("ab12", "cd34"),
+            "/api/screen/ab12/ws?ticket=cd34"
+        );
+        let tickets = ScreenTickets::default();
+        let t = tickets.issue("ab12", true);
+        let ws = screen_ws_path("ab12", &t);
+        let given = ws.split_once("?ticket=").map(|(_, t)| t).unwrap();
+        assert_eq!(tickets.take(given, "ab12"), Some(true));
+        assert_eq!(tickets.take(given, "ab12"), None, "once only");
     }
 }

@@ -30,6 +30,10 @@ pub struct Monitor {
     /// The primary monitor.
     #[serde(default)]
     pub primary: bool,
+    /// Not a monitor the machine has: the one stand-in this program answers where it
+    /// can list none (no desktop, or built without the `capture` feature).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placeholder: bool,
 }
 
 /// How a session wants a screen captured.
@@ -77,7 +81,8 @@ pub trait Capture: Send {
 }
 
 /// The machine's monitors. Without the `capture` feature, or where it finds none, it
-/// reports one synthetic 1280×720 monitor so sessions still work for testing.
+/// reports one synthetic 1280×720 monitor so sessions still work for testing (marked
+/// `placeholder`).
 pub fn monitors() -> Vec<Monitor> {
     #[cfg(feature = "capture")]
     {
@@ -92,6 +97,7 @@ pub fn monitors() -> Vec<Monitor> {
                         width: m.width,
                         height: m.height,
                         primary: m.primary,
+                        placeholder: false,
                     })
                     .collect();
             }
@@ -106,6 +112,7 @@ pub fn monitors() -> Vec<Monitor> {
         width: 1280,
         height: 720,
         primary: true,
+        placeholder: true,
     }]
 }
 

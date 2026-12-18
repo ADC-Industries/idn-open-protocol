@@ -105,7 +105,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_CAPTIONS_WORKER",
         Value,
-        "captions: the program whisper runs in at low priority (`PROGRAM --idn-captions-worker`; default idn next to the program, else on PATH); off: in the program itself",
+        "captions: the program whisper runs in at low priority (`PROGRAM --idn-captions-worker`; default the program that carries the helpers when one is set, else idn next to the program, else on PATH); off: in the program itself",
     ),
     s(
         "IDN_CAPTURE_GPU",
@@ -152,6 +152,11 @@ pub const ALL: &[Switch] = &[
         "IDN_CLOUDFLARED",
         Value,
         "Site Manager: the cloudflared program its tunnel runs (default: cloudflared on the PATH)",
+    ),
+    s(
+        "IDN_CLOUD_SPEED_SHARE",
+        Opt,
+        "off: this program's cloud transfers keep the plan's whole speed limit, not sharing it with the machine's other programs",
     ),
     s(
         "IDN_COMMAND_WAIT_S",
@@ -370,6 +375,16 @@ pub const ALL: &[Switch] = &[
         "IDN_HEAVY_LOCK_HELD",
         Script,
         "scripts/lock.sh (package.sh, test-all.sh, build-napi.sh, build-android.sh): 1 when the caller holds the heavy-build lock already",
+    ),
+    s(
+        "IDN_HELPER_ARGS",
+        Value,
+        "the arguments IDN_HELPER_PROGRAM takes before a helper's name (a JSON list); handed on by a host program's helpers",
+    ),
+    s(
+        "IDN_HELPER_PROGRAM",
+        Value,
+        "the one program that runs every IDN helper (idn, idn-plugin-host, idn-session, idn-switcher, idn-display, idn-aoip), started with the helper's name; handed on by a host program's helpers",
     ),
     s("IDN_HTTP", Value, "Site Manager: its web address"),
     s(

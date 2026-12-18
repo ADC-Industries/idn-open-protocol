@@ -30,7 +30,7 @@ logo); the library tells it when.
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.36-Beta71.aar"))
+    implementation(files("libs/idn-android-0.4.37-Beta72.aar"))
 }
 ```
 
@@ -156,8 +156,12 @@ without reconnecting).
 - **Status:** `status.stats.decode_limit` is `{limit, why, since}`: the limit asked for
   (`2160p30`, or `none`), why (`auto`: a step this device took, or none yet; `set`: the
   app's; `site`: the screen's setting; `none`), and since when (seconds since 1970).
-- Off site through the Site Manager's gateway the sender can't be asked for a size or a
-  rate yet: the device gets what the gateway sends and doesn't step down there.
+- Off site through the Site Manager's gateway the same is asked of the gateway: it sends
+  the device no more than the screen's size and the limit, and the device steps down
+  there as on the site's network. One kind of source can't be asked for less: one whose
+  pictures cross the gateway as they came (an NDI|HX camera). The device gets it as it
+  is and doesn't step down on it. A Site Manager older than this request sends every
+  source as it is.
 
 ## Joining a site
 

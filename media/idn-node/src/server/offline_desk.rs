@@ -135,6 +135,7 @@ fn arguments(
     exports: &Path,
     library: Option<&Path>,
     w: &Wanted,
+    mirror: bool,
     port: u16,
     lan_port: u16,
 ) -> Vec<String> {
@@ -161,6 +162,10 @@ fn arguments(
     }
     if let Some(b) = w.block {
         a.extend(["--block".into(), b.to_string()]);
+    }
+    // (A mirror kept here: the desk asks before it makes an edit list.)
+    if mirror {
+        a.push("--mirror".into());
     }
     a
 }
@@ -427,8 +432,19 @@ impl NodeCore {
         w: &Wanted,
         mirror: Option<Hold>,
     ) -> Result<(), String> {
-        let exe = idn_common::supervisor::Supervisor::idn_next_to_me();
-        if !exe.is_file() {
+        // `idn` as IDN's helper of that name (`idn_common::paths::helper`): a host program's,
+        // else its own program, in IDN's programs folder only.
+        let mut idn = idn_common::paths::helper("idn");
+        if idn.before.is_empty() {
+            idn.program = idn_common::supervisor::Supervisor::idn_next_to_me();
+        }
+        let exe = idn.program.clone();
+        let there = if idn.before.is_empty() {
+            exe.is_file()
+        } else {
+            idn.found()
+        };
+        if !there {
             return Err(format!(
                 "the idn program isn't in IDN's programs folder on this machine ({}): the offline desk is its `idn mixer`",
                 exe.display()
@@ -449,11 +465,19 @@ impl NodeCore {
         let beside_live =
             listening(idn_common::ports::DESK) || listening(idn_common::ports::NET_DESK);
         let key = idn_web::HandOff::random().key_hex();
-        let mut cmd = Command::new(&exe);
+        let mut cmd = idn.command();
         // (The media folder is the library exports are stored in when asked, when it is
         // the site's, as for the live desk's recordings.)
         let library = self.media.library().then(|| self.media.dir());
-        let args = arguments(dir, &exports, library.as_deref(), w, port, lan_port);
+        let args = arguments(
+            dir,
+            &exports,
+            library.as_deref(),
+            w,
+            mirror.is_some(),
+            port,
+            lan_port,
+        );
         cmd.args(args)
             .env(KEY_VAR, &key)
             .stdin(Stdio::null())
@@ -651,6 +675,10 @@ impl NodeCore {
     }
 }
 
+/// How long a name stays held for the desk that asked about it before it has the list
+/// open: time to make it. The library is then told what is open here, without it.
+const CLAIM_FOR: Duration = Duration::from_secs(2);
+
 /// The mirror's whole life (§N.49), on its own thread: the recording found in the site's
 /// library, taken until every track has its first seconds here, the desk started on it,
 /// then kept up with the recording (one still being made: until it is finished) while the
@@ -705,15 +733,25 @@ fn keep_mirror(
         &dir,
         progress.clone(),
     );
+    // (A list deleted here just before an earlier mirror ended is not taken back: the
+    // library is told at the first send.)
+    m.had_here(mirror::Puts::taken_away(&dir));
     m.begin()?;
     // (Fresh while the mirror goes on, whatever its reads take: the desk follows it.)
     let _marked = mirror::KeepMarked::start(&dir, progress.clone());
     let (listed, taken) = m.desk_files_listed();
     let mut puts = mirror::Puts::resume(&dir, &listed, &taken);
-    let pause = || {
+    let pause = |open: Option<&[String]>| {
         let until = Instant::now() + mirror::POLL;
         while Instant::now() < until && !ended() {
             std::thread::sleep(Duration::from_millis(50));
+            // (No waiting once the desk asks about a list, or opens or lets go of one:
+            // the library is told, and asked, at once.)
+            if open
+                .is_some_and(|o| !recording::asked(&dir).is_empty() || recording::locked(&dir) != o)
+            {
+                break;
+            }
         }
     };
     while !m.ready() {
@@ -721,7 +759,7 @@ fn keep_mirror(
             return Err("stopped".into());
         }
         if !m.step()? {
-            pause();
+            pause(None);
         }
     }
     run(
@@ -736,6 +774,10 @@ fn keep_mirror(
     // each marked here for the desk; and what was last said to the library.
     let mut theirs: BTreeMap<String, String> = BTreeMap::new();
     let mut said: Option<(Vec<String>, Instant)> = None;
+    // When a name was last held for a desk that asked about it: said again without it
+    // soon after, so one the desk didn't make after all (refused, or made on this
+    // machine only) is another machine's to make.
+    let mut claimed: Option<Instant> = None;
     let mut logged = String::new();
     let mut once = |line: String| {
         if line != logged {
@@ -746,6 +788,12 @@ fn keep_mirror(
     let mut failing = false;
     loop {
         let last = ended();
+        // The lists the desk asks about before it makes or opens one: the library's
+        // files listed now, and each name held for this machine if nobody has it.
+        let asked = recording::asked(&dir);
+        if !asked.is_empty() {
+            m.look_now();
+        }
         let more = match m.step() {
             Ok(more) => {
                 failing = false;
@@ -769,11 +817,20 @@ fn keep_mirror(
         // The library told which edit lists the desk here has open, as soon as that
         // changes and again while it lasts; those open elsewhere marked for the desk.
         let open = recording::locked(&dir);
-        let again = said
-            .as_ref()
-            .is_none_or(|(o, at)| *o != open || at.elapsed() >= mirror::PUT_EVERY);
+        let changed = said.as_ref().is_none_or(|(o, _)| *o != open);
+        let again = changed
+            || !asked.is_empty()
+            || claimed.is_some_and(|at| at.elapsed() >= CLAIM_FOR)
+            || said
+                .as_ref()
+                .is_none_or(|(_, at)| at.elapsed() >= mirror::PUT_EVERY);
+        if changed {
+            puts.hurry();
+        }
         if again || last {
-            let now_open = if last { &[][..] } else { &open[..] };
+            let mut wanted = open.clone();
+            wanted.extend(asked.iter().filter(|n| !open.contains(n)).cloned());
+            let now_open = if last { &[][..] } else { &wanted[..] };
             match m.source().hold(now_open) {
                 Ok(held) => {
                     let now: BTreeMap<String, String> = held
@@ -793,6 +850,12 @@ fn keep_mirror(
                 Err(x) => once(format!("offline desk on {name:?}: {x}")),
             }
             said = Some((open.clone(), Instant::now()));
+            claimed = (!asked.is_empty()).then(Instant::now);
+        }
+        // (Answered: the desk finds the mark of a list open elsewhere, and the list
+        // when the library has it; with the library away, what is here.)
+        for n in &asked {
+            recording::ask_done(&dir, n);
         }
         m.keep_only(puts.busy(&dir, &open));
         if puts.due() || last {
@@ -819,7 +882,7 @@ fn keep_mirror(
             break;
         }
         if !more {
-            pause();
+            pause(Some(&open));
         }
     }
     for n in theirs.keys() {
@@ -867,6 +930,7 @@ mod tests {
             &exports_root(Path::new("/s")),
             Some(Path::new("/m")),
             &w,
+            true,
             1,
             2,
         );
@@ -881,18 +945,23 @@ mod tests {
         assert!(has("--name", "Mix room"));
         // The key by its variable's name only.
         assert!(has("--lan-password-env", KEY_VAR));
+        // On a mirror: said so.
+        assert!(a.iter().any(|x| x == "--mirror"));
         // Nothing asked for: no card, the usual name.
         let a = arguments(
             Path::new("r"),
             Path::new("e"),
             None,
             &Wanted::default(),
+            false,
             1,
             2,
         );
         assert!(
-            !a.iter()
-                .any(|x| x == "--card-out" || x == "--block" || x == "--library")
+            !a.iter().any(|x| x == "--card-out"
+                || x == "--block"
+                || x == "--library"
+                || x == "--mirror")
         );
         assert!(
             a.windows(2)

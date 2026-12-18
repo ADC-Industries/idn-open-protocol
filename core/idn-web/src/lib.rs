@@ -18,14 +18,13 @@ pub mod lan;
 pub mod problems;
 mod server;
 mod sessions;
-pub mod ui;
 pub use auth::{SiteKeys, TokenCheck, TokenCheckBuilder, Via, Who};
 pub use headers::{
     Headers, SameSite, SetCookie, TrustedProxies, bearer, came_by_https, client_ip, cookie,
     is_loopback_host, is_loopback_name, same_origin, same_origin_by, set_cookie, split_host,
 };
 pub(crate) use hosts::panel_cert;
-pub use hosts::{lan_host_ok, loopback_host, open_browser, open_existing, self_signed};
+pub use hosts::{lan_host_ok, loopback_host, self_signed};
 pub use idn_open_protocol::access::{guard, limits};
 pub use limits::{LoginLimits, LoginRefused, LoginVerdict, Logins, PasswordChecks, PinLock};
 pub use server::{Gate, Server, serve};

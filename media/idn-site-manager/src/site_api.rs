@@ -19,7 +19,7 @@
 //! opened, deleted, offered to a machine): each of its handlers checks the caller's role,
 //! reads its request and calls one. What is HTTP's alone stays
 //! in the handler: an upload's body as a stream and its length, a file served with its
-//! ranges, a screen session's viewer ticket and the shape of a machine's refusal.
+//! ranges, a screen session's one-time ticket and the shape of a machine's refusal.
 
 pub(crate) mod files;
 pub(crate) mod machine_admin;

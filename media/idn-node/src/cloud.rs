@@ -177,6 +177,7 @@ fn jobs(state: &Path, service: bool, library: bool, recordings: bool) -> Vec<Job
                         "*.tmp".into(),
                         "edit.*.lock".into(),
                         "edit.*.held".into(),
+                        "edit.*.ask".into(),
                     ],
                 });
             }

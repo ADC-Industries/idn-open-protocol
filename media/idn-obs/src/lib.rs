@@ -2,9 +2,10 @@
 //! OBS) and IDN outputs (OBS's program out to the network). Built against the installed
 //! OBS's public plugin API (see `build.rs`); design and status in `README.md`.
 //!
-//! Only OBS's side is here: libobs's calls, the registration of the sources, the output
-//! and the settings page, their properties, and OBS's structs turned into the kit's
-//! types and back. Everything else is `idn-plugin-kit`. An application ships this
+//! Only OBS's side is here: libobs's calls, the registration of the sources and the
+//! output, their properties, the program and preview outputs kept on and their settings
+//! ([`panel`]: for the plugin's own UI, from Rust or a local JSON API), and OBS's structs
+//! turned into the kit's types and back. Everything else is `idn-plugin-kit`. An application ships this
 //! plugin under its own name: [`names`] holds what it renames.
 //!
 //! The plugin as distributed is GPL (it links libobs); the kit and the library it uses
@@ -28,7 +29,7 @@ mod convert;
 mod gpu_view;
 mod net_settings;
 mod output;
-mod panel;
+pub mod panel;
 mod routed;
 mod source;
 
@@ -56,13 +57,11 @@ pub mod names {
     /// The routed receiver.
     pub const ROUTED_ID: &CStr = c"idn_routed_audio";
     pub const ROUTED_NAME: &CStr = c"IDN Routed Audio";
-    /// The output, and the names the settings page gives its program and preview outputs.
+    /// The output, and the names of the program and preview outputs ([`crate::panel`]).
     pub const OUTPUT_ID: &CStr = c"idn_output";
     pub const OUTPUT_NAME: &CStr = c"IDN Output";
     pub const PREVIEW_OUTPUT_NAME: &CStr = c"IDN Preview";
-    /// The settings page's entry in OBS's Tools menu.
-    pub const MENU_ITEM: &CStr = c"IDN Output…";
-    /// The settings page's file in the plugin's OBS configuration.
+    /// The program and preview outputs' settings file in the plugin's OBS configuration.
     pub const CONFIG_FILE: &CStr = c"idn-output.json";
     /// The plugin's lines in OBS's log: a prefix, then the line (one `%s`, nothing else
     /// with a `%`).
@@ -153,8 +152,8 @@ pub extern "C" fn obs_module_load() -> bool {
     true
 }
 
-/// After the frontend exists: its events drive the sources' tally; the IDN Output's
-/// settings page and its Tools menu entry.
+/// After the frontend exists: its events drive the sources' tally; the program and
+/// preview outputs' settings and local API, and those outputs started if they were on.
 #[unsafe(no_mangle)]
 pub extern "C" fn obs_module_post_load() {
     source::watch_frontend();

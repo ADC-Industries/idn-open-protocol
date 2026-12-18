@@ -171,7 +171,8 @@ enum Halt {
 
 /// The copies under `folder` of `remote` (the plan's; as [`Only`] narrows them) read
 /// back, through an rclone of its own working in `work` (at most `limit` a second, as
-/// rclone writes it; empty: no limit), `work` removed at the end; `progress` told (copies
+/// rclone writes it; empty: no limit; its part of it while this machine's other transfers
+/// run, [`crate::Speed`]), `work` removed at the end; `progress` told (copies
 /// done, copies found, the copy now) before each. Ends promptly once `stop` is set.
 pub fn verify(
     work: &Path,
@@ -187,8 +188,15 @@ pub fn verify(
     let _ = std::fs::remove_dir_all(work);
     let mut report = match Rclone::start_with(&work.join("rclone"), limit) {
         Ok(r) => {
-            let rep = verify_with(&r, remote, folder, only, &work.join("tmp"), stop, progress);
-            r.stop();
+            // (Reading the copies back is a transfer as any other: it takes its part of
+            // the limit beside what this machine sends meanwhile.)
+            let r = std::sync::Arc::new(r);
+            let member = crate::Speed::new(limit).join(&r);
+            let busy = member.busy();
+            let rep = verify_with(&*r, remote, folder, only, &work.join("tmp"), stop, progress);
+            drop(busy);
+            drop(member);
+            r.halt();
             rep
         }
         Err(e) => Report {

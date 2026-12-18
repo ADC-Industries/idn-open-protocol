@@ -60,6 +60,7 @@ mod statement;
 pub mod worker;
 
 use crate::link::client::{LinkClient, Value};
+use idn_common::paths::Helper;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use std::collections::{BTreeMap, HashMap};
@@ -268,18 +269,21 @@ pub fn connection_string(
 pub fn launch_for(
     c: &Connection,
     secrets: &BTreeMap<String, String>,
-    exe: &Path,
+    program: &Helper,
 ) -> Result<worker::Launch, String> {
-    let exe = exe.to_path_buf();
+    let program = program.clone();
     Ok(match (c.identity, &c.account) {
-        (Identity::User, _) => worker::Launch::User { exe },
+        (Identity::User, _) => worker::Launch::User { program },
         (Identity::Account, Some(account)) => worker::Launch::Account {
-            exe,
+            program,
             account: account.clone(),
-            password: crate::link::poll::with_secrets(c.password.as_deref().unwrap_or(""), secrets)?,
+            password: crate::link::poll::with_secrets(
+                c.password.as_deref().unwrap_or(""),
+                secrets,
+            )?,
         },
         // The service itself, and SQL logins (their credentials are in the string).
-        _ => worker::Launch::Same { exe },
+        _ => worker::Launch::Same { program },
     })
 }
 

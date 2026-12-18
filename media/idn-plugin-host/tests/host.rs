@@ -32,6 +32,11 @@ fn test_plugin() -> PathBuf {
     to
 }
 
+/// The host program built with the tests, started as it is.
+fn host_program() -> idn_common::paths::Helper {
+    idn_plugin_host::host_program_at(PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host")))
+}
+
 fn block(host: &Host, seq: u64, chain: u32, value: f32) -> ChainAudio {
     host.submit(
         seq,
@@ -50,9 +55,9 @@ fn block(host: &Host, seq: u64, chain: u32, value: f32) -> ChainAudio {
 #[test]
 fn a_clap_chain_processes_and_keeps_its_state() {
     let plugin = test_plugin();
-    let host = Host::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"))).unwrap();
+    let host = Host::spawn(&host_program()).unwrap();
     let t = Duration::from_secs(10);
-    let found = json!({"plugins": idn_plugin_host::scan(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host")), &[plugin.to_string_lossy().into_owned()]).unwrap()});
+    let found = json!({"plugins": idn_plugin_host::scan(&host_program(), &[plugin.to_string_lossy().into_owned()]).unwrap()});
     let mine = found["plugins"]
         .as_array()
         .unwrap()
@@ -176,9 +181,9 @@ fn real_plugins() {
     else {
         return;
     };
-    let host = Host::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"))).unwrap();
+    let host = Host::spawn(&host_program()).unwrap();
     let t = Duration::from_secs(60);
-    let found = json!({"plugins": idn_plugin_host::scan(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host")), &[dir.to_string_lossy().into_owned()]).unwrap()});
+    let found = json!({"plugins": idn_plugin_host::scan(&host_program(), &[dir.to_string_lossy().into_owned()]).unwrap()});
     let list = found["plugins"].as_array().unwrap();
     for format in ["clap", "vst3"] {
         let of: Vec<_> = list
@@ -347,10 +352,10 @@ fn real_plugin_windows() {
         return;
     };
     assert!(std::env::var_os("DISPLAY").is_some(), "no DISPLAY");
-    let host = Host::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"))).unwrap();
+    let host = Host::spawn(&host_program()).unwrap();
     let events = host.events();
     let t = Duration::from_secs(60);
-    let found = json!({"plugins": idn_plugin_host::scan(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host")), &[dir.to_string_lossy().into_owned()]).unwrap()});
+    let found = json!({"plugins": idn_plugin_host::scan(&host_program(), &[dir.to_string_lossy().into_owned()]).unwrap()});
     let list = found["plugins"].as_array().unwrap().clone();
     for (k, format) in ["clap", "vst3"].into_iter().enumerate() {
         let p = list
@@ -461,9 +466,9 @@ fn idn_audio_plugins_plugins() {
         return;
     };
     let node = idn_open_protocol::node::Node::connect_to(&endpoint, "daw-test").unwrap();
-    let host = Host::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"))).unwrap();
+    let host = Host::spawn(&host_program()).unwrap();
     let t = Duration::from_secs(20);
-    let found = json!({"plugins": idn_plugin_host::scan(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host")), &[dir.to_string_lossy().into_owned()]).unwrap()});
+    let found = json!({"plugins": idn_plugin_host::scan(&host_program(), &[dir.to_string_lossy().into_owned()]).unwrap()});
     let list = found["plugins"].as_array().unwrap();
     let mut chain = 300;
     for format in ["clap", "vst3"] {
@@ -580,9 +585,9 @@ fn idn_audio_plugins_plugins() {
 #[ignore = "a profile"]
 fn block_round_trip() {
     let plugin = test_plugin();
-    let host = Host::spawn(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"))).unwrap();
+    let host = Host::spawn(&host_program()).unwrap();
     let t = Duration::from_secs(10);
-    let found = json!({"plugins": idn_plugin_host::scan(&PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host")), &[plugin.to_string_lossy().into_owned()]).unwrap()});
+    let found = json!({"plugins": idn_plugin_host::scan(&host_program(), &[plugin.to_string_lossy().into_owned()]).unwrap()});
     let key = found["plugins"][0]["key"].as_str().unwrap().to_owned();
     for c in 0..16u32 {
         host.request(json!({"cmd": "chain", "chain": c, "channels": 2, "rate": 48000.0, "block": 96, "plugins": [{"key": key}]}), t)
@@ -628,7 +633,7 @@ fn block_round_trip() {
 /// The host started with the test plugin in a stereo chain (number 1): the host and the
 /// plugin's key.
 fn host_with_test_chain() -> (Host, String) {
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"));
+    let program = host_program();
     let plugin = test_plugin();
     let found = idn_plugin_host::scan(&program, &[plugin.to_string_lossy().into_owned()]).unwrap();
     let key = found
@@ -738,7 +743,7 @@ fn a_hanging_plugin_leaves_only_its_chain_out() {
 /// library with no CLAP entry): the scan goes on, the test plugin is still found.
 #[test]
 fn a_scan_survives_files_that_are_not_plugins() {
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_idn-plugin-host"));
+    let program = host_program();
     let dir = idn_common::testing::TempDir::new("idn-plugins-bad");
     let text = dir.join("not-a-plugin.clap");
     std::fs::write(&text, b"this is not a library").unwrap();

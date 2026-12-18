@@ -272,9 +272,14 @@ impl Feed {
         matches!(self, Feed::Link(_) | Feed::Direct(..))
     }
 
-    /// The sender can be asked for a size and a picture rate (not the gateway's copy).
+    /// The sender can be asked for a size and a picture rate: an input's always (an IDN
+    /// source takes it up), the site's copy where its gateway answers that and the source
+    /// doesn't cross as it came.
     fn asks(&self) -> bool {
-        !matches!(self, Feed::Link(_))
+        match self {
+            Feed::Link(w) => w.asks(),
+            Feed::Lan(_) | Feed::Direct(..) => true,
+        }
     }
 }
 
@@ -329,13 +334,16 @@ impl Rx {
         if want == self.asked {
             return;
         }
-        if let Feed::Lan(i) | Feed::Direct(i, _) = &self.feed {
-            if want.0 != self.asked.0 {
-                i.set_max_size(want.0);
+        match &self.feed {
+            Feed::Lan(i) | Feed::Direct(i, _) => {
+                if want.0 != self.asked.0 {
+                    i.set_max_size(want.0);
+                }
+                if want.1 != self.asked.1 {
+                    i.set_picture_every(want.1);
+                }
             }
-            if want.1 != self.asked.1 {
-                i.set_picture_every(want.1);
-            }
+            Feed::Link(w) => w.ask(want.0, want.1),
         }
         self.asked = want;
     }
@@ -575,8 +583,10 @@ impl Run {
         if self.far()
             && let Some(o) = &self.offsite
         {
-            let feed = Feed::Link(o.watch(&source));
-            return Ok(Rx::new(feed, source, (None, None), Instant::now()));
+            // No more than the screen shows, and the decode limit, as an input's.
+            let asked = keepup::ask(self.screen_box(), self.limit_now().0, None);
+            let feed = Feed::Link(o.watch(&source, asked));
+            return Ok(Rx::new(feed, source, asked, Instant::now()));
         }
         let c = self.input_config(&source, self.cfg.secure.clone());
         let asked = (c.max_size, c.picture_every);

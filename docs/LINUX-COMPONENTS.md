@@ -38,7 +38,11 @@ are what the programs expect, whoever built them:
 
 Helper programs are found by name, beside the Node: `idn-session`, `idn-codec`,
 `idn-switcher`, `idn-display`, `idn-plugin-host`, `idn-aoip`, `rclone`, `ffmpeg` and
-`ffprobe`. Keep these names and the folder layout.
+`ffprobe`. Keep these names and the folder layout. A program that carries IDN's helpers in
+its own executable starts them through it instead (docs/HOSTING.md, section 6, "Helpers
+in your own executable"): then `idn`, `idn-node`, `idn-session`, `idn-switcher`,
+`idn-display`, `idn-plugin-host` and `idn-aoip` are left out, and your executable takes
+their place in `bin/`.
 
 Install `bin/` and `lib/` side by side (e.g. `/usr/lib/<product>/idn/bin` and
 `/usr/lib/<product>/idn/lib`): the programs look for FFmpeg in `$ORIGIN/../lib` first.
@@ -76,7 +80,13 @@ As root, once the files are in place:
 /usr/lib/<product>/idn/bin/idn-node service install
 ```
 
-It writes and enables everything the Node needs, pointing at the program as it was run:
+It writes and enables everything the Node needs, pointing at the program as it was run.
+A program that carries the Node program (docs/HOSTING.md, section 6) runs it as
+`/usr/lib/<product>/bin/your-program --your-flag idn-node service install`: the files below
+then name your program with your flag and `idn-node` before the Node's arguments (the
+service `your-program --your-flag idn-node run`, with `IDN_HELPER_PROGRAM` and
+`IDN_HELPER_ARGS` set in the unit; the virtual screen helper `… idn-node virtual-screen
+apply …`; the polkit rule asks `… idn-node polkit-check`).
 
 | File | What |
 |---|---|
@@ -114,6 +124,12 @@ At every log-in, from `/etc/xdg/autostart/idn-session.desktop` (`share/` has it;
 `Exec=` to your path). No window, no icon. It runs the session's services, answers the
 API's lists and shows notices with `notify-send`. One runs per session: a second waits
 while the first runs. A user can turn it off for themselves (`idn session --no-autostart`).
+
+A program that carries the helpers in its own executable (docs/HOSTING.md, section 6)
+puts itself in `Exec=`, with its helper flag and `idn-session`. The autostart entry, not
+IDN, starts it, so it gets no `IDN_HELPER_PROGRAM` from a parent: your program sets its
+helper program before it runs the helper's call (or the entry sets `IDN_HELPER_PROGRAM`
+and `IDN_HELPER_ARGS`), so the session's services start through it too.
 
 ## 4. Plugins
 
@@ -353,7 +369,9 @@ are what the programs expect, whoever built them:
 
 Helper programs are found by name, beside the Node: `idn-session`, `idn-codec`,
 `idn-switcher`, `idn-display`, `idn-plugin-host`, `idn-aoip`, `rclone`, `ffmpeg` and
-`ffprobe`. Keep these names and the folder layout.
+`ffprobe`. Keep these names and the folder layout. A program that carries IDN's helpers in
+its own executable starts them through it instead (docs/HOSTING.md, section 6, "Helpers
+in your own executable").
 
 Install `bin/` and `lib/` side by side (e.g. `/usr/lib/<product>/idn/bin` and
 `/usr/lib/<product>/idn/lib`): the programs look for FFmpeg in `$ORIGIN/../lib` first.

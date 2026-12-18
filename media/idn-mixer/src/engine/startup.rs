@@ -179,6 +179,7 @@ pub(super) fn shared(
         plugins: Plugins::new(
             cfg.plugin_host
                 .clone()
+                .map(idn_plugin_host::host_program_at)
                 .unwrap_or_else(idn_plugin_host::default_host_program),
         )
         .with_block(block)

@@ -151,6 +151,116 @@ pub fn program_or_name(name: &str) -> PathBuf {
     find_program(name, true).unwrap_or_else(|| exe_name(name).into())
 }
 
+/// The one program that runs every IDN helper, with the arguments put before the
+/// helper's name: set by a host program that carries the helpers in its own executable
+/// ([`set_helper_program`]).
+static HELPER_PROGRAM: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
+
+/// Every IDN helper (`idn`, `idn-node`, `idn-plugin-host`, `idn-session`,
+/// `idn-switcher`, `idn-display`, `idn-aoip`) is from now started as `program before…
+/// NAME ARGUMENTS…` in place of the program `NAME` in IDN's programs folder: for a host
+/// program that has the helpers' mains in its own executable (each helper's crate has its
+/// `main` as a call) and runs the one named when it is started so. Always a process of its
+/// own: a helper is never run inside the process that needs it. Once; `false` when it was
+/// set already. The helpers started hand it on to those they start (`IDN_HELPER_PROGRAM`,
+/// `IDN_HELPER_ARGS`).
+pub fn set_helper_program(program: PathBuf, before: Vec<String>) -> bool {
+    HELPER_PROGRAM.set((program, before)).is_ok()
+}
+
+/// How IDN's helper program `name` is started ([`helper`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Helper {
+    /// The program to run.
+    pub program: PathBuf,
+    /// The arguments before the helper's own (none for a program of its own).
+    pub before: Vec<String>,
+    /// What its environment gets, so the helpers it starts are found the same way.
+    pub env: Vec<(String, String)>,
+}
+
+impl Helper {
+    /// The command, ready for the helper's own arguments.
+    pub fn command(&self) -> std::process::Command {
+        let mut c = std::process::Command::new(&self.program);
+        c.args(&self.before);
+        c.envs(self.env.iter().map(|(k, v)| (k, v)));
+        c
+    }
+
+    /// Whether the program is there to run (one given by its bare name is looked for by
+    /// the system when it is started).
+    pub fn found(&self) -> bool {
+        self.program.is_file() || self.program.components().count() == 1
+    }
+}
+
+/// How IDN's helper program `name` (`idn-plugin-host`, without `.exe`) is started: by
+/// the one program a host set ([`set_helper_program`], or `IDN_HELPER_PROGRAM` with
+/// `IDN_HELPER_ARGS`, a JSON list, from the process that started this one), with `name`
+/// as the argument after its own; else the program `name` itself
+/// ([`program_or_name`]). A program a host doesn't carry (not one of [`HOSTED`]) is
+/// always the program itself, with the same environment handed on.
+pub fn helper(name: &str) -> Helper {
+    let set = HELPER_PROGRAM.get().cloned().or_else(|| {
+        let program = crate::switches::value("IDN_HELPER_PROGRAM")?;
+        let before = crate::switches::value("IDN_HELPER_ARGS")
+            .and_then(|a| serde_json::from_str::<Vec<String>>(&a).ok())
+            .unwrap_or_default();
+        Some((PathBuf::from(program), before))
+    });
+    helper_from(set, name)
+}
+
+/// The helpers a host program can carry in its own executable; every other program of
+/// IDN's (`idn-codec`) stays a program of its own.
+pub const HOSTED: &[&str] = &[
+    "idn",
+    "idn-aoip",
+    "idn-display",
+    "idn-node",
+    "idn-plugin-host",
+    "idn-session",
+    "idn-switcher",
+];
+
+/// [`helper`] with what was set given (the tests').
+fn helper_from(set: Option<(PathBuf, Vec<String>)>, name: &str) -> Helper {
+    match set {
+        Some((program, before)) => {
+            let env = vec![
+                (
+                    "IDN_HELPER_PROGRAM".to_owned(),
+                    program.to_string_lossy().into_owned(),
+                ),
+                (
+                    "IDN_HELPER_ARGS".to_owned(),
+                    serde_json::Value::from(before.clone()).to_string(),
+                ),
+            ];
+            if !HOSTED.contains(&name) {
+                return Helper {
+                    program: program_or_name(name),
+                    before: Vec::new(),
+                    env,
+                };
+            }
+            let mut before = before;
+            before.push(name.to_owned());
+            Helper {
+                program,
+                before,
+                env,
+            }
+        }
+        None => Helper {
+            program: program_or_name(name),
+            before: Vec::new(),
+            env: Vec::new(),
+        },
+    }
+}
+
 /// This user's runtime folder (sockets, locks): `$XDG_RUNTIME_DIR` when it names an
 /// absolute folder that is there, else `/run/user/<uid>` when that is there (Unix);
 /// `None` where neither is (Windows, a bare container).
@@ -186,6 +296,50 @@ fn user_run_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_is_its_own_program_or_the_hosts_with_its_name() {
+        // None set: the program of that name, nothing before, nothing handed on.
+        let h = helper_from(None, "idn-plugin-host");
+        assert!(h.program.to_string_lossy().contains("idn-plugin-host"));
+        assert!(h.before.is_empty() && h.env.is_empty());
+        // A host's program: its own arguments, then the helper's name; handed on as set.
+        let set = Some((
+            PathBuf::from("/opt/app/app"),
+            vec!["--idn-helper".to_owned()],
+        ));
+        let h = helper_from(set, "idn-display");
+        assert_eq!(h.program, PathBuf::from("/opt/app/app"));
+        assert_eq!(h.before, ["--idn-helper", "idn-display"]);
+        assert_eq!(
+            h.env,
+            [
+                ("IDN_HELPER_PROGRAM".to_owned(), "/opt/app/app".to_owned()),
+                (
+                    "IDN_HELPER_ARGS".to_owned(),
+                    "[\"--idn-helper\"]".to_owned()
+                ),
+            ]
+        );
+        let c = h.command();
+        let args: Vec<_> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--idn-helper", "idn-display"]);
+        // (No such file here; a bare name is the system's to find.)
+        assert!(!h.found());
+        assert!(helper_from(Some((PathBuf::from("app"), Vec::new())), "idn").found());
+        // A program no host carries: itself, with the host's helpers still handed on.
+        let set = Some((PathBuf::from("/opt/app/app"), vec!["--h".to_owned()]));
+        let h = helper_from(set.clone(), "idn-codec");
+        assert!(h.program.to_string_lossy().contains("idn-codec"));
+        assert!(h.before.is_empty());
+        assert_eq!(h.env.len(), 2);
+        // The Node's program is one a host carries.
+        assert_eq!(helper_from(set, "idn-node").before, ["--h", "idn-node"]);
+        assert!(HOSTED.is_sorted());
+    }
 
     #[cfg(unix)]
     #[test]

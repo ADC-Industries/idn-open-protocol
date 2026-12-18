@@ -8,6 +8,16 @@ edition = "2024"
 # Never published to crates.io.
 publish = false
 
+# The program as a call (`idn_display::main_with`), for a host program that carries IDN's
+# helpers in its own executable; the program itself is `idn-display`.
+[lib]
+name = "idn_display"
+path = "src/lib.rs"
+
+[[bin]]
+name = "idn-display"
+path = "src/main.rs"
+
 [dependencies]
 # With `gpu`: a source on this machine and this GPU hands its pictures over GPU to GPU
 # (§E.27).

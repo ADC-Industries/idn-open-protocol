@@ -3,7 +3,7 @@
 //! listed takes this process down, not the desk: scanning runs in a host process of its
 //! own (`idn-plugin-host --scan`, started by `idn_plugin_host::scan`).
 
-use idn_plugin_host::{clap_dirs, vst3_dirs};
+use crate::{clap_dirs, vst3_dirs};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -70,9 +70,9 @@ pub fn run(extra: &[String], out: std::fs::File) {
         }
         say(json!({"trying": path}));
         let listed = if format == "clap" {
-            crate::clap::describe(&path)
+            crate::program::clap::describe(&path)
         } else {
-            crate::vst3::describe(&path)
+            crate::program::vst3::describe(&path)
         };
         match listed {
             Ok(list) => {

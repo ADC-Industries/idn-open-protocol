@@ -144,7 +144,7 @@ pub fn parse_audio(m: &[u8]) -> Option<AudioBlock> {
                 &body[c * plane..(c + 1) * plane],
                 &mut v,
             );
-            v.into()
+            v
         })
         .collect();
     Some(AudioBlock::new(rate, channels))
@@ -227,6 +227,10 @@ pub enum Control {
         /// It takes AAC as it came (`C`).
         #[serde(default)]
         aac: bool,
+        /// It answers `want`: a source it sends can be asked for smaller, or with fewer
+        /// pictures.
+        #[serde(default)]
+        want: bool,
     },
     /// The sources this side offers (every 2 s when it changes).
     Catalogue {
@@ -282,6 +286,55 @@ pub enum Control {
         #[serde(default)]
         why: String,
     },
+    /// A subscribed source wanted no larger than a size, or with one picture in N; to a
+    /// side whose hello said `want`. It holds until the next one, or the subscription's
+    /// end.
+    Want {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+        /// The largest picture (width, height); none: as large as it is.
+        #[serde(default)]
+        size: Option<(u32, u32)>,
+        /// One picture in this many ([`EVERY`]); none: every picture.
+        #[serde(default)]
+        every: Option<u32>,
+    },
+    /// The answer to a `want`: what the source is sent as from now on.
+    Serving {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+        /// The largest picture sent (width, height); none: as large as it is.
+        #[serde(default)]
+        size: Option<(u32, u32)>,
+        /// One picture in this many is sent; none: every picture.
+        #[serde(default)]
+        every: Option<u32>,
+        /// The source crosses as it came (compressed at its origin): neither its size
+        /// nor its pictures can be changed, and `size` and `every` are none.
+        #[serde(default)]
+        fixed: bool,
+    },
+}
+
+/// One picture in this many, at least and at most, in a `want`.
+pub const EVERY: std::ops::RangeInclusive<u32> = 2..=600;
+/// The smallest side of a `want`'s size.
+pub const MIN_SIDE: u32 = 16;
+
+/// What a source is wanted as: the largest picture, one picture in N.
+pub type Ask = (Option<(u32, u32)>, Option<u32>);
+
+/// A `want` as it is taken: a size of at least [`MIN_SIDE`] a side, one in N within
+/// [`EVERY`] (one in one is every picture).
+pub fn ask_taken(size: Option<(u32, u32)>, every: Option<u32>) -> Ask {
+    (
+        size.map(|(w, h)| (w.max(MIN_SIDE), h.max(MIN_SIDE))),
+        every
+            .filter(|&n| n >= *EVERY.start())
+            .map(|n| n.min(*EVERY.end())),
+    )
 }
 
 /// What a one-way media stream carries.
@@ -370,6 +423,17 @@ pub enum ViewerEvent {
         /// Why.
         why: String,
     },
+    /// The far side's answer to [`Viewer::ask`]: what the source is sent as now.
+    Serving {
+        /// The source's full name.
+        source: String,
+        /// The largest picture sent; none: as large as it is.
+        size: Option<(u32, u32)>,
+        /// One picture in this many is sent; none: every picture.
+        every: Option<u32>,
+        /// The source crosses as it came: it can't be asked for less.
+        fixed: bool,
+    },
     /// The link ended, and why: the last event.
     Closed(String),
 }
@@ -389,6 +453,10 @@ struct Wants {
     subscribed: Option<String>,
     /// Refused sources: not asked for again before then.
     retry: HashMap<String, Instant>,
+    /// What the wanted source is asked for, and whether the far side answers that (its
+    /// hello).
+    ask: Ask,
+    far_wants: bool,
 }
 
 impl Wants {
@@ -406,11 +474,23 @@ impl Wants {
         self.retry.remove(&w);
         self.subscribed = Some(w.clone());
         // A keyframe asked at once: a gateway that sends this source to another end
-        // already is mid-GOP.
-        vec![
-            Control::Subscribe { source: w.clone() },
-            Control::Keyframe { source: w },
-        ]
+        // already is mid-GOP. What is asked of it goes before, so the first pictures
+        // are already as asked.
+        let mut msgs = vec![Control::Subscribe { source: w.clone() }];
+        msgs.extend(self.want_now());
+        msgs.push(Control::Keyframe { source: w });
+        msgs
+    }
+
+    /// The `want` for the subscribed source, where the far side answers it and something
+    /// is asked.
+    fn want_now(&self) -> Option<Control> {
+        let source = self.subscribed.clone()?;
+        (self.far_wants && self.ask != (None, None)).then_some(Control::Want {
+            source,
+            size: self.ask.0,
+            every: self.ask.1,
+        })
     }
 }
 
@@ -455,6 +535,7 @@ impl Viewer {
             limit_mbps,
             opus: false,
             aac: false,
+            want: false,
         });
         let viewer = Viewer {
             inner: inner.clone(),
@@ -529,6 +610,40 @@ impl Viewer {
         for m in msgs {
             self.inner.send(&m);
         }
+    }
+
+    /// Asks the far side for the wanted source no larger than `size` (width, height) and
+    /// with one picture in `every` ([`EVERY`]); `None`: as it is. It holds for whatever
+    /// source is wanted, until changed. Only a far side whose hello said so answers
+    /// ([`asks`](Self::asks)); its answer is [`ViewerEvent::Serving`], and the pictures
+    /// say their own size and rate.
+    pub fn ask(&self, size: Option<(u32, u32)>, every: Option<u32>) {
+        let _order = self.inner.order.lock_ok();
+        let msg = {
+            let mut w = self.inner.wants.lock_ok();
+            let new = ask_taken(size, every);
+            if w.ask == new {
+                return;
+            }
+            w.ask = new;
+            // (Back to "as it is": said too, with nothing in it.)
+            w.subscribed
+                .clone()
+                .filter(|_| w.far_wants)
+                .map(|source| Control::Want {
+                    source,
+                    size: new.0,
+                    every: new.1,
+                })
+        };
+        if let Some(m) = msg {
+            self.inner.send(&m);
+        }
+    }
+
+    /// The far side answers [`ask`](Self::ask) (known once its hello came).
+    pub fn asks(&self) -> bool {
+        self.inner.wants.lock_ok().far_wants
     }
 
     /// Tells the real source this end's tally for it.
@@ -613,6 +728,30 @@ impl Inner {
 
     fn control(&self, c: Control) {
         match c {
+            Control::Hello { want, .. } => {
+                let _order = self.order.lock_ok();
+                let msg = {
+                    let mut w = self.wants.lock_ok();
+                    w.far_wants = want;
+                    w.want_now()
+                };
+                if let Some(m) = msg {
+                    self.send(&m);
+                }
+            }
+            Control::Serving {
+                source,
+                size,
+                every,
+                fixed,
+            } => {
+                self.push(ViewerEvent::Serving {
+                    source,
+                    size,
+                    every,
+                    fixed,
+                });
+            }
             Control::Catalogue { sources } => {
                 let _order = self.order.lock_ok();
                 let mut msgs = Vec::new();

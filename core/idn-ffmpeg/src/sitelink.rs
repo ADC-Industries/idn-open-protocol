@@ -256,9 +256,13 @@ impl Gateway {
                     std::thread::spawn(move || {
                         let _ = tcp.set_nonblocking(false);
                         let h = match Handoff::read_from(&mut tcp, HANDOFF_WAIT) {
-                            Ok(h) if from.ip().is_loopback()
-                                && h.token_is(&token)
-                                && h.service == SITE_MEDIA => h,
+                            Ok(h)
+                                if from.ip().is_loopback()
+                                    && h.token_is(&token)
+                                    && h.service == SITE_MEDIA =>
+                            {
+                                h
+                            }
                             Ok(_) => return log("a hand-off refused: not ours"),
                             Err(e) => return log(&format!("a hand-off: {e}")),
                         };
@@ -362,8 +366,7 @@ impl RemoteLink {
                 .name("idn-site-link".into())
                 .spawn(move || {
                     // Waits of 2 s, doubling to 60 s; `fails` paces the log.
-                    let mut backoff =
-                        Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
+                    let mut backoff = Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
                     let mut fails = 0u32;
                     while !stop.load(Ordering::Relaxed) {
                         let r = handoff(via, &token, SITE_MEDIA).and_then(|tcp| {
@@ -547,7 +550,9 @@ fn relay_trust(
     let from = tcp.peer_addr()?.ip();
     let relayed = match secure.site.as_ref().and_then(|e| e.creds()) {
         Some(c) => vouched(&said, &c.key, &c.cert_der, from).unwrap_or_else(|e| {
-            log(&format!("couldn't vouch for a trust connection's address ({e})"));
+            log(&format!(
+                "couldn't vouch for a trust connection's address ({e})"
+            ));
             unvouched(&said)
         }),
         None => unvouched(&said),
@@ -567,6 +572,15 @@ fn relay_trust(
     Ok(())
 }
 
+/// A `want` message's size and one-in-N, as taken.
+fn want_of(v: &Value) -> Ask {
+    let side = |i: usize| v["size"][i].as_u64().and_then(|x| u32::try_from(x).ok());
+    let every = v["every"]
+        .as_u64()
+        .map(|n| n.min(u64::from(u32::MAX)) as u32);
+    ask_taken(side(0).zip(side(1)), every)
+}
+
 /// A source sent across.
 struct Sub {
     stop: Arc<AtomicBool>,
@@ -576,6 +590,8 @@ struct Sub {
     keyframe: Arc<AtomicBool>,
     /// What the far side's receivers send the source: tally, metadata (PTZ…), X.12.3.
     back: Arc<Mutex<Vec<Back>>>,
+    /// What the far end wants it as (`want`), and whether that is still to be taken up.
+    want: Arc<Mutex<(Ask, bool)>>,
 }
 
 /// From a far receiver to the real source.
@@ -697,7 +713,7 @@ impl Session {
             Err(e) => return format!("no control stream: {e}"),
         };
         *self.ctl.lock_ok() = Some(send);
-        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE, "aac": true}));
+        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE, "aac": true, "want": true}));
         // The control stream.
         {
             let me = self.clone();
@@ -729,7 +745,9 @@ impl Session {
             .into_iter()
             .filter_map(|c| {
                 let server = c.discovery_server.clone();
-                idn_open_protocol::discovery::shared(c).ok().map(|b| (server, b))
+                idn_open_protocol::discovery::shared(c)
+                    .ok()
+                    .map(|b| (server, b))
             })
             .collect();
         let mut tick = 0u64;
@@ -793,6 +811,13 @@ impl Session {
             "keyframe" => {
                 if let Some(s) = self.subs.lock_ok().get(&source) {
                     s.keyframe.store(true, Ordering::Relaxed);
+                }
+            }
+            // The far end wants it smaller, or with fewer pictures (a subscribed source;
+            // its sender takes it up and answers).
+            "want" => {
+                if let Some(s) = self.subs.lock_ok().get(&source) {
+                    *s.want.lock_ok() = (want_of(v), true);
                 }
             }
             // The far receivers' tally and metadata, for the real source (X.12.3).

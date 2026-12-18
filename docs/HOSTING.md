@@ -51,8 +51,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 `LinkComponent` has three fields:
 
 - `http: SocketAddr`: the HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`,
-  `/voice`, `/screen`). This is what a tunnel points at. The program's default is
-  `0.0.0.0:8080`.
+  `/voice`). This is what a tunnel points at. The program's default is `0.0.0.0:8080`.
 - `api_key: String`: the application's key for `/api/…` (`Authorization: Bearer …`).
   `idn_site_manager::link::api_key(dir)` gives `IDN_API_KEY`, or else the key kept in
   `<dir>/api.key` (made the first time).
@@ -530,7 +529,8 @@ as the component guides say (`cargo build --release -p idn-ffmpeg --bins --featu
 and ship it with FFmpeg's shared libraries where it loads them: `lib/` beside `bin/` on
 Linux (docs/LINUX-COMPONENTS.md), the DLLs beside it on Windows
 (docs/WINDOWS-COMPONENTS.md). Without it, Voice says "needs idn-codec on this machine"
-for those channels; the rest of Voice works.
+for those channels; the rest of Voice works. The helpers IDN starts by name can run from
+your own executable instead (section 6).
 
 **Memory over days (Linux).** IDN's own programs call `idn_common::memory::tune()` first
 thing in `main`: it keeps glibc's allocator from holding on to freed memory (a fixed
@@ -553,3 +553,93 @@ async worker:
 | Site Manager | `host::start`; `Handle::stop` (up to 15 s for the database); `events_wait`; `join_own_site` (up to 15 s); `backup`, `stage_restore`, `backup_stopped` (files and key derivation); `run`, `run_from`. |
 | Mixing desk | `Console::start`; dropping the `Console`; `wait_change`; `latency_test`; `spectrum`; `routing` and `route`. |
 | IDN Node | `host::start` (returns once the Node is up); `Handle::stop`; the link's `enrol`, `request`, `send_*`. |
+
+## 6. Helpers in your own executable
+
+Some parts start a helper of IDN's and talk to it: the mixing desk its plugin host, the
+Node's service on Windows the session agent, the Node and the session agent `idn` for
+their services, and the Node's SQL module the Node program for its workers; the Node's
+`service install` registers the Node program as the machine's service. By default each
+helper is a program of its own, found by name in IDN's programs folder (then on the
+`PATH`). A product that ships one executable can carry the helpers in it.
+
+`idn_common::paths::set_helper_program(program, before)` sets this once, before any part
+of IDN starts. From then on every helper `NAME` is started as
+
+```text
+your-program your-args… NAME helper-args…
+```
+
+`before` is `your-args…`. Your program reads them first, then the helper's name, and
+runs that helper's call with the rest. The helpers started this way get
+`IDN_HELPER_PROGRAM` and `IDN_HELPER_ARGS` in their environment, so the helpers they
+start in turn are found the same way. With nothing set, nothing changes.
+
+A helper started by something other than IDN (a Linux autostart entry, a script, the
+system's service manager) gets neither. So call `set_helper_program` first, before the
+check for the helper's name, as below; or set `IDN_HELPER_PROGRAM` and `IDN_HELPER_ARGS`
+(a JSON list) in that entry. The Node's service is such a helper: `your-program
+your-args… idn-node service install` (or `idn_node::service::install()` called in your
+program) registers `your-program your-args… idn-node run` (Linux; the unit also sets the
+two variables) or `… idn-node service` (Windows), and the system starts it.
+
+```rust
+fn main() -> std::process::ExitCode {
+    // First: the helpers this process starts are this program too, also in a helper's
+    // process that the system started.
+    let me = std::env::current_exe().expect("this program");
+    idn_common::paths::set_helper_program(me, vec!["--idn-helper".into()]);
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--idn-helper") {
+        let name = args.next().unwrap_or_default();
+        return match name.as_str() {
+            "idn-plugin-host" => idn_plugin_host::main_with(args),
+            "idn-session" => idn_node::session_program::main_with(args),
+            "idn" => idn_cli::main_at(3),
+            "idn-node" => idn_node::program::main_at(3),
+            // … one line for each helper below.
+            _ => std::process::ExitCode::from(2),
+        };
+    }
+    // … then start the parts of IDN.
+    std::process::ExitCode::SUCCESS
+}
+```
+
+| Helper `NAME` | The call to run (its arguments without the program's name) |
+|---|---|
+| `idn-plugin-host` | `idn_plugin_host::main_with(args)` |
+| `idn-session` | `idn_node::session_program::main_with(args)` |
+| `idn-switcher` | `idn_switcher::program::main_with(args)` |
+| `idn-display` | `idn_display::main_with(args)` |
+| `idn-aoip` | `idn_aoip::main_with(args)` |
+| `idn` | `idn_cli::main_at(3)`: its tools read the process's own arguments, so it takes how many come before `idn`'s (the program, your one flag and the name: 3) |
+| `idn-node` | `idn_node::program::main_at(3)`: the same, for the Node program (its service with `run` or `service`, its commands, the SQL module's worker with `sql-worker`, the polkit rule's `polkit-check`) |
+
+A whole program of this kind, with a Node in it, is
+`media/idn-cli/examples/helper_host.rs`.
+
+Each call returns the helper's exit code. `IDN_PLUGIN_HOST`, or a desk's own
+`plugin_host` path, still names the plugin host program to run as it is.
+
+`idn-codec` stays a program of its own: ship it as the component guides say.
+
+The captions worker is not started by name. With a helper program set, the captions
+engine starts that program as its worker (with the worker's own first argument, not
+`your-args…`): call `idn_captions::worker::serve_if_asked()` as the very first line of
+`main`, before `set_helper_program` and before any thread is started. It returns at once
+when the process is not a worker.
+
+The SQL module's ODBC is a feature of the `idn-node` crate off Windows (`odbc`, linking
+unixODBC's `libodbc`): turn it on in the program that carries the Node, or its SQL
+workers answer "this build has no ODBC". Windows always has it.
+
+A Node run inside your program with `idn_node::host::start` and no helper program set
+starts the SQL module's workers from the program `idn-node` in IDN's programs folder.
+
+**A helper is always a process of its own.** Never run a helper's call inside the process
+that needs it, nor on a thread of your program's: run it only in the process started for
+it, as above. A plugin that crashes then takes down the plugin host's process, not the
+desk; the desk plays that sound dry and starts the host again. The calls also take over
+what belongs to the whole process (the plugin host its standard output, the session
+agent its log file).

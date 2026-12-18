@@ -16,7 +16,7 @@ use idn_link::stream::Class;
 use idn_open_protocol::input::{
     AudioHeader, AudioIn, CompressedVideo, ConnectionState, InputEvent, InputStats, VideoHeader,
 };
-use idn_open_protocol::link::site_media::{CatalogueEntry, Viewer, ViewerEvent, ViewerVideo};
+use idn_open_protocol::link::site_media::{Ask, CatalogueEntry, Viewer, ViewerEvent, ViewerVideo};
 use idn_open_protocol::link::{SITE_MEDIA, SiteConn};
 use idn_open_protocol::secure::SecureConfig;
 use std::collections::VecDeque;
@@ -77,6 +77,11 @@ struct Feed {
     /// The source's own address at its site, as the far catalogue gives it: for a
     /// direct path (idn-link.md §L.4.6).
     addr: Mutex<Option<SocketAddr>>,
+    /// What the site is asked to send it as: the largest picture, one picture in N.
+    ask: Mutex<Ask>,
+    /// The site answers that for this feed: its gateway said so, and the source doesn't
+    /// cross as it came.
+    asks: AtomicBool,
 }
 
 impl Feed {
@@ -157,10 +162,14 @@ impl Offsite {
     }
 
     /// Receives `source` (`HOST (name)`) from the site, in place of the feed watched
-    /// before (which gets nothing more).
-    pub fn watch(&self, source: &str) -> Watch {
+    /// before (which gets nothing more); asked for as `ask` from its first picture
+    /// ([`Watch::ask`]).
+    pub fn watch(&self, source: &str, ask: Ask) -> Watch {
         let id = self.0.ids.fetch_add(1, Ordering::Relaxed);
-        let feed = Arc::new(Feed::default());
+        let feed = Arc::new(Feed {
+            ask: Mutex::new(ask),
+            ..Default::default()
+        });
         feed.push(InputEvent::State(ConnectionState::Connecting));
         let mut st = self.0.state.lock_ok();
         st.want = Some(Wanted {
@@ -196,6 +205,18 @@ impl Watch {
     /// The next event, if one is waiting.
     pub fn try_recv(&self) -> Option<InputEvent> {
         self.feed.events.lock_ok().pop_front()
+    }
+
+    /// The site asked for the feed no larger than `size` and with one picture in
+    /// `every`; `None`: as it is (idn-link.md §L.4.7, `want`).
+    pub fn ask(&self, size: Option<(u32, u32)>, every: Option<u32>) {
+        *self.feed.ask.lock_ok() = (size, every);
+    }
+
+    /// The site answers [`ask`](Self::ask) for this feed (known once its session is up;
+    /// not for a source that crosses as it came).
+    pub fn asks(&self) -> bool {
+        self.feed.asks.load(Ordering::Relaxed)
     }
 
     /// The source's own address at its site, once the far catalogue gave it.
@@ -326,12 +347,23 @@ impl Inner {
         // The watch and the source last asked for.
         let mut asked: Option<(u64, String)> = None;
         let mut idle: Option<Instant> = None;
+        // Sources the site said cross as they came: not to be asked for less.
+        let mut fixed: std::collections::HashSet<String> = Default::default();
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 v.close("the display stopped");
                 return None;
             }
             let w = self.wanted();
+            // What the feed wanted now is asked as: said with its subscription, and
+            // again when it changes.
+            if let Some(w) = &w {
+                let (size, every) = *w.feed.ask.lock_ok();
+                v.ask(size, every);
+                if !fixed.contains(&w.source) {
+                    w.feed.asks.store(v.asks(), Ordering::Relaxed);
+                }
+            }
             match &w {
                 None => {
                     if asked.take().is_some() {
@@ -377,6 +409,20 @@ impl Inner {
                 }
                 ViewerEvent::Refused { source, why } if source == w.source => {
                     w.feed.lost(format!("the site won't send it: {why}"));
+                }
+                ViewerEvent::Serving {
+                    source,
+                    fixed: as_it_came,
+                    ..
+                } => {
+                    if as_it_came {
+                        if source == w.source {
+                            w.feed.asks.store(false, Ordering::Relaxed);
+                        }
+                        fixed.insert(source);
+                    } else {
+                        fixed.remove(&source);
+                    }
                 }
                 ViewerEvent::Video(p) if p.source == w.source => {
                     w.feed.retries.store(0, Ordering::Relaxed);
@@ -526,8 +572,8 @@ mod tests {
         .unwrap();
         let o = Offsite::new(link.clone());
         assert!(!o.linked());
-        let old = o.watch("STUDIO (Slides)");
-        let w = o.watch("STUDIO (Cam)");
+        let old = o.watch("STUDIO (Slides)", (None, None));
+        let w = o.watch("STUDIO (Cam)", (None, None));
         let until = Instant::now() + Duration::from_secs(5);
         let mut lost = None;
         while lost.is_none() && Instant::now() < until {

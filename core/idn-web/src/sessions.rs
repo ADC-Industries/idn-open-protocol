@@ -294,11 +294,6 @@ impl PasswordGate {
         self
     }
 
-    /// Whether a password is set (logins taken).
-    pub fn has_password(&self) -> bool {
-        self.hash.is_some()
-    }
-
     /// Whether `r` comes from a logged-in session, or carries a valid token.
     pub fn allowed(&self, r: &Request) -> bool {
         self.who(r).is_ok_and(|w| w.ready())

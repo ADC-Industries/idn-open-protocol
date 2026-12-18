@@ -7,11 +7,11 @@
 //! webcam for Zoom, Teams, browsers, §D.5) isn't a screen: its own `idn-display`, kept
 //! running by the shared rules (`idn_common::supervisor`).
 
+use idn_common::paths::Helper;
 use idn_common::supervisor::{ChildSpec, Keeper};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -89,7 +89,7 @@ struct Vcam {
 }
 
 struct Inner {
-    exe: PathBuf,
+    exe: Helper,
     resolve: Resolve,
     want: Mutex<Vec<Screen>>,
     /// The screens this switcher gave a feed (by `screen`), and what: cleared when no
@@ -110,10 +110,11 @@ pub struct Displays {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// `idn-display` in IDN's programs folder (this program's, or the one a program hosting
-/// IDN set), else on the `PATH`.
-pub fn display_exe() -> PathBuf {
-    idn_common::paths::program_or_name("idn-display")
+/// How `idn-display` is started: the program in IDN's programs folder (this program's, or
+/// the one a program hosting IDN set), else on the `PATH`; or the host's program that runs
+/// it ([`idn_common::paths::helper`]).
+pub fn display_exe() -> Helper {
+    idn_common::paths::helper("idn-display")
 }
 
 /// The display service's API on this machine.
@@ -174,7 +175,7 @@ fn service_screen<'a>(state: &'a Value, s: &Screen) -> Option<&'a Value> {
 impl Displays {
     /// Starts looking after the screens; `resolve` finds an output's address (for the
     /// virtual camera, and to say an output isn't here).
-    pub fn start(exe: PathBuf, resolve: Resolve) -> Displays {
+    pub fn start(exe: Helper, resolve: Resolve) -> Displays {
         let inner = Arc::new(Inner {
             exe,
             resolve,
@@ -390,11 +391,15 @@ fn tend_vcam(inner: &Inner, want: Option<&Screen>) {
                 if a.is_empty() { "default" } else { a }.to_owned(),
             ]);
         }
+        let exe = &inner.exe;
+        let spec = exe
+            .env
+            .iter()
+            .fold(ChildSpec::new(&exe.program), |c, (k, v)| c.env(k, v))
+            .args(exe.before.iter().cloned().chain(args));
         Vcam {
             keeper: Keeper::start(
-                ChildSpec::new(&inner.exe)
-                    .args(args)
-                    .stdin_goodbye(Duration::from_secs(1))
+                spec.stdin_goodbye(Duration::from_secs(1))
                     .log_as("switcher: virtual camera"),
             ),
             with: (s, address),

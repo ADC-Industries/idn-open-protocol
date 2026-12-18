@@ -133,9 +133,6 @@ impl Engine for Console {
     }
 
     fn route(this: &Arc<Self>, r: &Request, who: &Who) -> Option<Response> {
-        if let Some(a) = idn_web::ui::asset(&r.path).filter(|_| r.method == "GET") {
-            return Some(a);
-        }
         // A bus token (idn-site-manager.md §SM.3.5, §M.25) reads its bus's state, meters and controls (and
         // the schema); an IEM mix's token (§M.26) those and the IEM flow's description;
         // nothing else of the desk.

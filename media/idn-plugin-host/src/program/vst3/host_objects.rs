@@ -4,10 +4,10 @@
 //! Linux its run loop), a memory stream for state, parameter-change queues, an empty
 //! event list and the process context.
 
-use crate::ToAudio;
+use crate::program::ToAudio;
 #[cfg(target_os = "linux")]
-use crate::runloop::Call;
-use crate::runloop::RunLoop;
+use crate::program::runloop::Call;
+use crate::program::runloop::RunLoop;
 use idn_common::sync::LockOk as _;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

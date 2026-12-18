@@ -15,9 +15,9 @@ mod plugin;
 
 pub use plugin::open;
 
+use std::ffi::c_char;
 #[cfg(unix)]
 use std::ffi::c_void;
-use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vst3::ComPtr;

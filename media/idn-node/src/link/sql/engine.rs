@@ -42,12 +42,12 @@ pub struct Workers {
 }
 
 impl Workers {
-    pub fn new(cfg: &SqlConfig, secrets: &BTreeMap<String, String>, exe: &Path) -> Workers {
+    pub fn new(cfg: &SqlConfig, secrets: &BTreeMap<String, String>, program: &Helper) -> Workers {
         Workers {
             launches: cfg
                 .connection
                 .iter()
-                .map(|c| (c.name.clone(), launch_for(c, secrets, exe)))
+                .map(|c| (c.name.clone(), launch_for(c, secrets, program)))
                 .collect(),
             running: Mutex::new(HashMap::new()),
         }
@@ -296,7 +296,10 @@ impl Engine {
         // cursor passed the held one's rows for good.)
         if q.kind == Kind::Cursor && full && !q.group_by.is_empty() {
             let cut = page.last().map(|r| key_of(r, &q.group_by));
-            match page.iter().position(|r| Some(key_of(r, &q.group_by)) == cut) {
+            match page
+                .iter()
+                .position(|r| Some(key_of(r, &q.group_by)) == cut)
+            {
                 Some(first) if first > 0 => page.truncate(first),
                 _ => warnings.push(format!(
                     "one group runs through a page of {rows} rows; sent as it is"

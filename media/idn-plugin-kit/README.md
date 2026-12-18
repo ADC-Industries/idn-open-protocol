@@ -32,7 +32,7 @@ source and output types, its settings UI, and its structs turned into the kit's 
 | `RoutedSide` | A routable receiver on the IDN Node: `update(&RoutedSettings, AudioSink)` hands 10 ms blocks to the host; `stop()`. |
 | `VideoFrame`, `PlaneRef`, `FrameFormat`, `PixelFormat`, `ColorSpace`, `Range`, `Transfer`, `AudioFrame`, `ToneMap` | Plain types for pictures and sound, borrowed for the call. |
 | `find_sources(wait)` | The sources on the network (mDNS and the Discovery Server), for a source picker. |
-| `output_page` | The model of an outputs settings page (program and preview): defaults, a change checked, each output's settings. |
+| `output_page` | The model of a host's outputs settings (program and preview): defaults, a change checked, each output's settings. |
 | `node()`, `net_config(..)`, `ClockMap`, `ffmpeg()`, `gpu::device()`, `shq_choice` | The parts underneath, for a host that wants them. |
 
 ## Using it from a host plugin
@@ -84,4 +84,4 @@ host's clock (`Host::clock_ns`); the kit maps them to IDN timestamps.
 ## Tests
 
 `cargo test -p idn-plugin-kit`: the settings, the picture formats and tone-map choice,
-the output's plane copy, tally and the outputs page model.
+the output's plane copy, tally and the outputs settings model.

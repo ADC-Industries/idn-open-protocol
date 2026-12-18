@@ -1,0 +1,492 @@
+//! `idn-switcher`: the video switcher as a program (spec/extensions/idn-switcher.md §S.1):
+//! its service ([`crate::service`]) behind the HTTP/JSON API and push channel, on this
+//! machine and (with a password) on the network. No UI of its own: the UI is the
+//! client's. The program `idn-switcher` is [`main`]; a host program that carries IDN's
+//! helpers in its own executable runs [`main_with`] when started with the name
+//! `idn-switcher` (`idn_common::paths::set_helper_program`).
+//!
+//!   idn-switcher [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [--hdr pq|hlg]
+//!                [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
+//!                [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
+//!                [--local-feeds] [--local-cue-web]
+
+use crate::SwitcherConfig;
+use crate::service::{Service, ServiceConfig, parse_format};
+use idn_web::{self as web, Handler, Request, Response, guard::SWITCHER as SW, serve};
+use std::net::TcpListener;
+use std::process::ExitCode;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+/// How often a Node that wasn't running at the start is looked for.
+const NODE_RETRY: Duration = Duration::from_secs(5);
+
+/// How often a Node that answered and refused this program is asked again.
+const NODE_REFUSED_RETRY: Duration = Duration::from_secs(60);
+
+/// The wait before the Node is looked for again after `e`. One that answered and refused
+/// this program (blocked in its panel, another version), or that this account may not
+/// use, changes only by hand, and each try is a line in its log: asked again only every
+/// [`NODE_REFUSED_RETRY`].
+fn node_retry_after(e: &std::io::Error) -> Duration {
+    use std::io::ErrorKind::{PermissionDenied, Unsupported};
+    if matches!(e.kind(), Unsupported | PermissionDenied) {
+        NODE_REFUSED_RETRY
+    } else {
+        NODE_RETRY
+    }
+}
+
+/// What to say of the try that failed with `e`: a refusal, once until it changes (the
+/// Node not running was said at the start).
+fn node_refusal_to_say(e: &std::io::Error, said: &mut Option<String>) -> Option<String> {
+    let now = (node_retry_after(e) == NODE_REFUSED_RETRY).then(|| e.to_string());
+    let new = now.is_some() && now != *said;
+    *said = now;
+    new.then(|| said.clone()).flatten()
+}
+
+/// Looks for the machine's Node every [`NODE_RETRY`] on a thread of its own until it is
+/// reached, then hands it to the service ([`Service::attach_node`]): the site clock, the
+/// routable receiver and the desks' feeds from then on, as with a Node at the start.
+fn look_for_node_later(svc: Arc<Service>) {
+    let spawned = std::thread::Builder::new()
+        .name("idn-switcher-node".into())
+        .spawn(move || {
+            let (mut wait, mut said) = (NODE_RETRY, None);
+            loop {
+                std::thread::sleep(wait);
+                match idn_open_protocol::node::Node::connect("idn-switcher") {
+                    Ok(n) => {
+                        svc.attach_node(Arc::new(n));
+                        return;
+                    }
+                    Err(e) => {
+                        wait = node_retry_after(&e);
+                        if let Some(t) = node_refusal_to_say(&e, &mut said) {
+                            eprintln!(
+                                "idn-switcher: the IDN Node refuses this program ({t}); asking again every {} s",
+                                wait.as_secs()
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("idn-switcher: the IDN Node isn't looked for again ({e})");
+    }
+}
+
+const USAGE: &str = "\
+usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [--hdr pq|hlg]
+                    [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
+                    [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
+                    [--local-feeds] [--local-cue-web]
+
+  A video switcher for livestreaming: IDN and NDI-Compatible inputs (no fixed limit; each
+  received only while in use), scenes of layers (global layers such as a logo in every
+  scene), scenes on program and preview, cut, mix, wipe and fade, fade to black, and the
+  program out as the IDN or NDI-Compatible source NAME (default \"Switcher\"), to YouTube
+  and other RTMP/SRT services, and to recordings. Its API is on http://127.0.0.1:PORT/api/v1/ (default 29210; the push
+  channel GET /api/v1/events, a WebSocket); it has no UI of its own.
+  --hdr sends the program in HDR (BT.2100 PQ or HLG, 16-bit, its colour described):
+  SDR inputs and graphics are mapped in with white at 203 nits (BT.2408); the preview,
+  multiview and mixes stay SDR. On the CPU it suits up to 1080p30.
+  --input adds a source (\"HOST (name)\" or host:port) at start; --preview also sends the
+  preview bus, --multiview the multiview from the start (NAME (Multiview), 1080p at about
+  15 fps; on and off later with the multiview command; also GET /api/v1/multiview.jpg).
+  With a password (8 characters at least, a shorter one refused with a message; read from standard input with
+  --lan-password -, or from the environment variable VAR), the API is also
+  on the network over HTTPS (https://THIS-MACHINE:29211/, a self-signed certificate);
+  API clients log in with POST /api/v1/login {\"password\": …} and keep its cookie.
+  On a machine in a site, the network port also opens without a password and takes the
+  Site Manager's tokens (Authorization: Bearer idn1…; read-only or full control); the
+  same machine needs none. --no-lan keeps it closed. Every change is written in
+  audit.jsonl in its folder (GET /api/v1/audit). Uses this machine's IDN Node for encryption unless --no-node.
+  The program is composited on the GPU where there is one (2160p60), else, or with
+  --cpu, on the CPU (1080p60, 2160p30).
+  --rate: its sound's sample rate (default: the machine's, from its IDN Node, else 48000),
+  taken at start (a change of the machine's applies at its next start).
+  A title's own data source (not an IDN Data feed) is an http(s) address, or a file in
+  the switcher's folder or the machine's media folder; an address (and each of its
+  redirects) is never read from this machine itself unless --local-feeds.
+  A cue's web request and OSC message (the show's http and osc actions) never go to this
+  machine itself unless --local-cue-web (a presentation program on the same PC).
+  Local files and folders (file inputs, lists, slideshows, title pictures, recordings)
+  only in the switcher's folder, the machine's media folder or Videos/IDN Recordings;
+  network addresses (rtsp://, srt://, http(s)://, …) as before.
+  On this machine a request carrying a site token runs as its holder, with its scope;
+  the saved-destination and Planning Center settings need this machine (no
+  token) or the network password, not a site token.";
+
+/// How long a network login lasts.
+const SESSION: Duration = Duration::from_secs(12 * 3600);
+
+/// The service behind HTTP, with the network's logins (with a password).
+struct App {
+    svc: Arc<Service>,
+    lan: Option<idn_web::PasswordGate>,
+}
+
+impl App {
+    /// A request on this machine: `local` (everything), or, carrying a site token, its
+    /// holder with its scope (a token was ignored here).
+    fn handle(&self, r: Request) -> Response {
+        match self.svc.local_caller(&r) {
+            Ok(who) => self.svc.handle_as(r, who),
+            Err(no) => no,
+        }
+    }
+
+    /// A request from the network (HTTPS): logged in or with a site token, it is served
+    /// as on this machine, as its caller may (idn-site-manager.md §SM.3.5).
+    fn lan_request(&self, r: Request) -> Response {
+        web::lan::front(
+            self.lan.as_ref(),
+            r,
+            &|m| eprintln!("idn-switcher: {m}"),
+            |r, who| self.svc.handle_as(r, who),
+        )
+    }
+}
+
+/// The command line's arguments (not the program's name), read as
+/// `idn_open_protocol::cli::Args` reads a program's own: `--version` first answers, and a
+/// bad or missing value prints the usage and ends the process with status 2.
+struct Args {
+    it: std::vec::IntoIter<String>,
+}
+
+impl Args {
+    fn new(args: Vec<String>) -> Args {
+        if args.first().is_some_and(|a| a == "--version") {
+            println!(
+                "idn-switcher {} - {}",
+                idn_open_protocol::VERSION,
+                idn_open_protocol::build_line()
+            );
+            std::process::exit(0);
+        }
+        Args {
+            it: args.into_iter(),
+        }
+    }
+
+    /// Prints `msg` and the usage, then ends with status 2.
+    fn fail(&self, msg: &str) -> ! {
+        eprintln!("{msg}\n{USAGE}");
+        std::process::exit(2)
+    }
+
+    /// The value following `flag`, parsed.
+    fn value<T: FromStr>(&mut self, flag: &str) -> T {
+        match self.it.next() {
+            Some(v) => v
+                .parse()
+                .unwrap_or_else(|_| self.fail(&format!("invalid value for {flag}: {v}"))),
+            None => self.fail(&format!("missing value for {flag}")),
+        }
+    }
+}
+
+impl Iterator for Args {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        self.it.next()
+    }
+}
+
+/// The program `idn-switcher`: [`main_with`] with this process's arguments. One that isn't
+/// UTF-8 is refused with the usage (status 2).
+pub fn main() -> ExitCode {
+    let mut args = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(a) => args.push(a),
+            Err(a) => {
+                eprintln!(
+                    "argument {:?} is not valid UTF-8 (use a UTF-8 name)\n{USAGE}",
+                    a.to_string_lossy()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    main_with(args)
+}
+
+/// The helper `idn-switcher`'s whole program, with its arguments (not the program's
+/// name): to be run in a process of its own, by a host program started with the helper's
+/// name (`idn_common::paths::set_helper_program`), never inside a process that has other
+/// work. It may end the process itself (`std::process::exit`: a bad argument, the API's
+/// port taken); it returns only for `--help` and `--version`, and otherwise runs until the
+/// process is stopped.
+pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
+    run(args.into_iter().collect());
+    ExitCode::SUCCESS
+}
+
+fn run(args: Vec<String>) {
+    // Freed memory given back to the system, not held by glibc (idn_common::memory).
+    let _ = idn_common::memory::tune();
+    // The library's diagnostics to standard error (the service manager's journal).
+    idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
+    // Its log file and crash reports (§N.16).
+    idn_open_protocol::diag::init("idn-switcher");
+    #[cfg(feature = "ffmpeg")]
+    idn_ffmpeg::keep_frame_memory();
+    let mut cfg = SwitcherConfig::default();
+    let mut format_given = false;
+    let (mut port, mut inputs, mut use_node) = (idn_common::ports::SWITCHER, Vec::new(), true);
+    let (mut lan_password, mut lan_port) = (None::<String>, idn_common::ports::SWITCHER_LAN);
+    let mut no_lan = false;
+    // Its sound's rate (§N.40): its own (`--rate`), else the machine's (`--machine-rate`
+    // from its Node service, else asked of the Node), else 48 kHz.
+    let (mut own_rate, mut machine_rate) = (None::<u32>, None::<u32>);
+    // (Bad or missing values print the usage and stop; `--version` answers.)
+    let mut it = Args::new(args);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--name" => cfg.name = it.value::<String>(&a),
+            "--format" => {
+                let v = it.value::<String>(&a);
+                let (w, h, fps) = parse_format(&v).unwrap_or_else(|| {
+                    eprintln!(
+                        "idn-switcher: format {v:?}: 1080p30, 1080p60, 2160p30, 2160p60 or WxH@FPS"
+                    );
+                    std::process::exit(2)
+                });
+                (cfg.width, cfg.height, cfg.fps) = (w, h, fps);
+                format_given = true;
+            }
+            "--hdr" => {
+                cfg.hdr = match it.value::<String>(&a).to_ascii_lowercase().as_str() {
+                    "pq" => idn_open_protocol::color::Transfer::Pq,
+                    "hlg" => idn_open_protocol::color::Transfer::Hlg,
+                    "sdr" | "off" => idn_open_protocol::color::Transfer::Sdr,
+                    v => {
+                        eprintln!("idn-switcher: --hdr {v:?}: pq or hlg");
+                        std::process::exit(2)
+                    }
+                }
+            }
+            "--port" => port = it.value(&a),
+            "--preview" => cfg.preview_output = true,
+            "--multiview" => cfg.multiview_output = true,
+            "--input" => inputs.push(it.value::<String>(&a)),
+            "--no-node" => use_node = false,
+            "--rate" => match idn_open_protocol::node::rate::parse(&it.value::<String>(&a)) {
+                Some(r) => own_rate = Some(r),
+                None => {
+                    eprintln!("idn-switcher: --rate: 44100, 48000 or 96000");
+                    std::process::exit(2);
+                }
+            },
+            "--machine-rate" => {
+                machine_rate = idn_open_protocol::node::rate::parse(&it.value::<String>(&a))
+            }
+            "--cpu" => cfg.gpu = false,
+            "--local-feeds" => cfg.data_access.local = true,
+            "--local-cue-web" => {
+                crate::show::LOCAL_CUE_WEB.store(true, std::sync::atomic::Ordering::Relaxed)
+            }
+            "--lan-port" => lan_port = it.value(&a),
+            "--no-lan" => no_lan = true,
+            // Never on the command line itself: process listings show it.
+            "--lan-password" => {
+                lan_password = Some(
+                    web::lan::password_arg(&it.value::<String>(&a)).unwrap_or_else(|e| {
+                        eprintln!("idn-switcher: {e}");
+                        std::process::exit(2)
+                    }),
+                )
+            }
+            "--lan-password-env" => {
+                let var = it.value::<String>(&a);
+                lan_password = std::env::var(&var).ok().filter(|p| !p.is_empty());
+                // Said, as a short one is: else nothing tells why logins fail.
+                if lan_password.is_none() {
+                    eprintln!("idn-switcher: {var} is not set (or empty): no LAN password");
+                }
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return;
+            }
+            "--version" => {
+                println!(
+                    "idn-switcher {} - {}",
+                    env!("CARGO_PKG_VERSION"),
+                    idn_open_protocol::build_line()
+                );
+                return;
+            }
+            other => {
+                eprintln!("idn-switcher: unknown argument {other:?}\n{USAGE}");
+                std::process::exit(2)
+            }
+        }
+    }
+    // The API's port first: taken (a switcher already running), the program ends here,
+    // before any thread starts (exiting with the engine and the GPU's driver running
+    // aborted the process).
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
+        eprintln!("idn-switcher: port {port}: {e}");
+        std::process::exit(1)
+    });
+    // The machine's site encryption, the site clock and the desks' feeds, through its
+    // Node. Not running yet: looked for again until it is (below; not with `IDN_NODE=off`).
+    let node_off = idn_open_protocol::node::endpoints().is_empty();
+    let node = if use_node {
+        match idn_open_protocol::node::Node::connect("idn-switcher") {
+            Ok(n) => Some(Arc::new(n)),
+            Err(e) => {
+                eprintln!(
+                    "idn-switcher: no IDN Node ({e}): no site encryption, no site clock, no desks' sound feeds{}",
+                    if node_off {
+                        String::new()
+                    } else {
+                        format!("; looking for it every {} s", NODE_RETRY.as_secs())
+                    }
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let look_for_node = use_node && node.is_none() && !node_off;
+    // The format set from the API (`format`), unless given here.
+    if !format_given
+        && let Some((w, h, fps, _)) =
+            crate::service::saved_format(&idn_common::paths::program_dir("switcher"))
+    {
+        (cfg.width, cfg.height, cfg.fps) = (w, h, fps);
+    }
+    let svc = Service::start(ServiceConfig {
+        switcher: cfg.clone(),
+        dir: None,
+        inputs,
+        node,
+        rate: own_rate,
+        machine_rate,
+    })
+    .unwrap_or_else(|e| {
+        eprintln!("idn-switcher: {e}");
+        std::process::exit(1)
+    });
+    // Its settings copied once a day, 14 days kept (idn-node.md §N.42).
+    idn_common::fsutil::keep_daily_settings_copies(svc.folder());
+    // The network's front: the password's logins, and the site's tokens (with a Node).
+    let tokens = svc.token_check().filter(|_| !no_lan);
+    // A password under the minimum is refused, but the program runs on (a service that
+    // stopped would be restarted again and again): the network then
+    // takes only site tokens.
+    let password = lan_password
+        .filter(|p| !p.is_empty() && !no_lan)
+        .filter(|p| {
+            web::check_password_rules(p)
+                .map_err(|e| eprintln!("idn-switcher: LAN password not taken: {e}"))
+                .is_ok()
+        });
+    let has_password = password.is_some();
+    let lan = match (password, tokens.clone()) {
+        (Some(p), t) => {
+            let g =
+                web::PasswordGate::new(&p, SESSION, SW.session(), SW.header).unwrap_or_else(|e| {
+                    eprintln!("idn-switcher: {e}");
+                    std::process::exit(1)
+                });
+            Some(match t {
+                Some(t) => g.with_tokens(t),
+                None => g,
+            })
+        }
+        (None, Some(t)) => Some(web::PasswordGate::tokens_only(t, SW.session(), SW.header)),
+        (None, None) => None,
+    };
+    // A Node not running at the start, looked for until it is (a switcher started before
+    // its Node stayed on its own clock, without the desks' sound, for good; a lab check).
+    if look_for_node {
+        look_for_node_later(svc.clone());
+    }
+    let api = Arc::new(App { svc, lan });
+    let handler: Handler = {
+        let api = api.clone();
+        Arc::new(move |r: Request| api.handle(r))
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    serve(listener, None, handler, stop.clone()).unwrap_or_else(|e| {
+        eprintln!("idn-switcher: {e}");
+        std::process::exit(1)
+    });
+    // On the network: at once with a password; else once the machine is in a site (its
+    // tokens can be checked).
+    if api.lan.is_some() {
+        let handler: Handler = {
+            let api = api.clone();
+            Arc::new(move |r: Request| api.lan_request(r))
+        };
+        web::lan::start_when(
+            &api.svc.dir(),
+            "IDN Switcher",
+            lan_port,
+            stop.clone(),
+            handler,
+            move || has_password || tokens.as_ref().is_some_and(|t| t.available()),
+            |m| println!("idn-switcher: {m}"),
+        );
+    }
+    println!(
+        "idn-switcher: program {:?} at {}x{} {}/{} fps; API http://127.0.0.1:{port}/api/v1/",
+        cfg.name, cfg.width, cfg.height, cfg.fps.0, cfg.fps.1
+    );
+    // Ctrl+C or a service stop: recordings finish their last fragment, streams close.
+    let _closing = {
+        let svc = api.svc.clone();
+        idn_open_protocol::shutdown::register(move || svc.close(Duration::from_secs(5)))
+    };
+    idn_open_protocol::shutdown::install();
+    loop {
+        std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    /// The arguments read are the ones given, not this process's.
+    #[test]
+    fn the_arguments_are_the_ones_given() {
+        let mut it = Args::new(vec!["--port".into(), "29300".into(), "--cpu".into()]);
+        assert_eq!(it.next().as_deref(), Some("--port"));
+        assert_eq!(it.value::<u16>("--port"), 29300);
+        assert_eq!(it.next().as_deref(), Some("--cpu"));
+        assert_eq!(it.next(), None);
+    }
+
+    /// A Node not running is looked for often; one that refused this program is asked
+    /// again rarely, and its refusal said once until it changes.
+    #[test]
+    fn a_refusing_node_is_asked_rarely_and_said_once() {
+        let gone = Error::new(ErrorKind::NotFound, "no IDN Node");
+        let blocked = Error::new(ErrorKind::Unsupported, "IDN Node refused: blocked");
+        let version = Error::new(ErrorKind::Unsupported, "IDN Node refused: version");
+        assert_eq!(node_retry_after(&gone), NODE_RETRY);
+        assert_eq!(node_retry_after(&blocked), NODE_REFUSED_RETRY);
+        let mut said = None;
+        assert_eq!(node_refusal_to_say(&gone, &mut said), None);
+        let first = node_refusal_to_say(&blocked, &mut said);
+        assert_eq!(first.as_deref(), Some("IDN Node refused: blocked"));
+        assert_eq!(node_refusal_to_say(&blocked, &mut said), None);
+        assert!(node_refusal_to_say(&version, &mut said).is_some());
+        // Gone and refusing again: said again.
+        assert_eq!(node_refusal_to_say(&gone, &mut said), None);
+        assert!(node_refusal_to_say(&version, &mut said).is_some());
+    }
+}

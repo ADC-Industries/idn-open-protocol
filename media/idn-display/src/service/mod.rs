@@ -25,8 +25,8 @@ usage: idn-display --service [--port N] [--lan-port N] [--no-lan] [--state-dir D
   The screens' feeds and settings are kept in screens.json in the state directory, and
   every change in audit.jsonl (GET /api/v1/audit).";
 
-/// `idn-display --service`.
-pub fn main() {
+/// `idn-display --service`, with the program's arguments (`--service` first).
+pub fn main(args: Vec<String>) {
     let (mut port, mut lan_port, mut no_lan, mut use_node) = (
         idn_common::ports::DISPLAY,
         idn_common::ports::DISPLAY_LAN,
@@ -34,7 +34,7 @@ pub fn main() {
         true,
     );
     let mut dir = None::<PathBuf>;
-    let mut it = idn_open_protocol::cli::Args::new(USAGE);
+    let mut it = crate::Args::new(args, USAGE);
     let _ = it.next(); // --service
     while let Some(a) = it.next() {
         match a.as_str() {

@@ -82,6 +82,8 @@ pub(crate) struct GatewayNow {
     token: String,
     /// What it last said went wrong (its exit, or no `idn-codec` here).
     pub(crate) error: Option<String>,
+    /// The last line it printed since it started, for the error when it ends.
+    said: Option<String>,
 }
 
 impl GatewayNow {
@@ -98,6 +100,16 @@ const MAX_HELLO: usize = idn_open_protocol::trust::proto::MAX_PLAIN;
 const HELLO_WAIT: Duration = Duration::from_secs(5);
 /// The gateway's line saying where its hand-offs go (`idn-codec link serve`).
 const HANDOFFS_ON: &str = "site gateway: hand-offs on 127.0.0.1:";
+
+/// The error of a gateway that ended: why, and the last line it printed (its own reason,
+/// such as a machine with no site identity).
+fn ended_error(why: &str, said: Option<String>) -> String {
+    match said {
+        // (Where the reason for its end doesn't carry that line already.)
+        Some(s) if !why.contains(&s) => format!("the gateway {why}: {s}"),
+        _ => format!("the gateway {why}"),
+    }
+}
 
 /// The hand-off port the gateway says it listens on, from one line of its output.
 fn gateway_port(line: &str) -> Option<u16> {
@@ -245,6 +257,7 @@ impl SiteManager {
                     port: None,
                     token: token.clone(),
                     error: None,
+                    said: None,
                 };
                 let me = self.downgrade();
                 let spec = ChildSpec::new(codec)
@@ -255,15 +268,20 @@ impl SiteManager {
                         let Some(me) = me.upgrade() else { return };
                         let mut g = me.0.gateway.lock_ok();
                         match e {
-                            Event::Started => g.error = None,
+                            // (An error stays until the gateway is really up: one that
+                            // ends at every start showed none between its starts.)
+                            Event::Started => g.said = None,
                             Event::Line { text, .. } => {
                                 if let Some(p) = gateway_port(text) {
                                     g.port = Some(p);
+                                    g.error = None;
+                                } else if !text.trim().is_empty() {
+                                    g.said = Some(text.trim().to_owned());
                                 }
                             }
                             Event::Ended { why } => {
                                 g.port = None;
-                                g.error = Some(format!("the gateway {why}"));
+                                g.error = Some(ended_error(why, g.said.take()));
                             }
                         }
                     });
@@ -289,6 +307,21 @@ mod tests {
             Some(40123)
         );
         assert_eq!(super::gateway_port("no remote links connected"), None);
+        assert_eq!(
+            super::ended_error("ended with code 1", Some("no site identity".into())),
+            "the gateway ended with code 1: no site identity"
+        );
+        assert_eq!(
+            super::ended_error(
+                "ended (exit status: 4): no identity",
+                Some("no identity".into())
+            ),
+            "the gateway ended (exit status: 4): no identity"
+        );
+        assert_eq!(
+            super::ended_error("was stopped", None),
+            "the gateway was stopped"
+        );
         assert_eq!(
             super::gateway_port("site gateway: hand-offs on 127.0.0.1:x"),
             None

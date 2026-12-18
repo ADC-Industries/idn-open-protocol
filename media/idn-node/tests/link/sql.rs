@@ -13,7 +13,11 @@ use std::time::Duration;
 
 fn worker() -> Worker {
     Worker::new(Launch::Same {
-        exe: PathBuf::from(env!("CARGO_BIN_EXE_idn-node")),
+        program: idn_common::paths::Helper {
+            program: PathBuf::from(env!("CARGO_BIN_EXE_idn-node")),
+            before: Vec::new(),
+            env: Vec::new(),
+        },
     })
 }
 

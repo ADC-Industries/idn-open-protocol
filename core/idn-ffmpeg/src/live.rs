@@ -35,6 +35,8 @@ pub(crate) struct LiveEncoder {
     backend: Option<Backend>,
     scaler: Option<Scaler>,
     scaled: Option<Frame>,
+    /// The largest picture encoded (width, height): a larger one is scaled down to fit.
+    max: Option<(usize, usize)>,
     failures: FailureRun,
     /// A keyframe owed (asked for while the picture was lost, or after a reopen).
     key: bool,
@@ -50,6 +52,7 @@ impl LiveEncoder {
             backend: None,
             scaler: None,
             scaled: None,
+            max: None,
             failures: FailureRun::default(),
             key: true,
         }
@@ -59,6 +62,18 @@ impl LiveEncoder {
     /// odd ones), a pixel down where odd.
     pub(crate) fn size_for(w: usize, h: usize) -> (usize, usize) {
         crate::gateway::fit(w, h, None)
+    }
+
+    /// Pictures larger than `max` (width, height) are scaled down to fit inside it from
+    /// the next one on (the encoder opens again at the new size); `None`: none is.
+    pub(crate) fn set_max(&mut self, max: Option<(usize, usize)>) {
+        self.max = max;
+    }
+
+    /// The size this encoder encodes a `w` × `h` picture at: inside its largest, even
+    /// sides.
+    pub(crate) fn size_of(&self, w: usize, h: usize) -> (usize, usize) {
+        crate::gateway::fit(w, h, self.max)
     }
 
     /// Opened again for the next picture (a new rate).
@@ -82,7 +97,7 @@ impl LiveEncoder {
         pts: i64,
         force: bool,
     ) -> io::Result<Option<Vec<Encoded>>> {
-        let size = LiveEncoder::size_for(p.width, p.height);
+        let size = self.size_of(p.width, p.height);
         if size.0 == 0 || size.1 == 0 {
             return Ok(None);
         }

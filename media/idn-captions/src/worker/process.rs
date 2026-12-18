@@ -5,12 +5,15 @@ use super::*;
 
 /// Where the worker program may be, in order: `given` ([`crate::EngineConfig::worker`])
 /// alone, else the switch `IDN_CAPTIONS_WORKER` (`switch`) alone (`off`: none, whisper in
-/// this process), else `idn` in `dir` (IDN's programs folder: next to this program), then
-/// each `idn` on `path` (the `PATH` variable). The first that says hello is used. Why
-/// there is none, else.
+/// this process), else `host` (the program that carries IDN's helpers,
+/// `idn_common::paths::set_helper_program`: it is its own worker when its `main` calls
+/// [`serve_if_asked`] first), then `idn` in `dir` (IDN's programs folder: next to this
+/// program), then each `idn` on `path` (the `PATH` variable). The first that says hello
+/// is used. Why there is none, else.
 pub(crate) fn find_programs(
     given: Option<&Path>,
     switch: Option<String>,
+    host: Option<PathBuf>,
     dir: Option<PathBuf>,
     path: Option<OsString>,
 ) -> Result<Vec<PathBuf>, String> {
@@ -24,7 +27,8 @@ pub(crate) fn find_programs(
         return Ok(vec![PathBuf::from(v)]);
     }
     let name = idn_name();
-    let mut found: Vec<PathBuf> = dir.map(|d| d.join(&name)).into_iter().collect();
+    let mut found: Vec<PathBuf> = host.into_iter().collect();
+    found.extend(dir.map(|d| d.join(&name)));
     if let Some(paths) = path {
         found.extend(std::env::split_paths(&paths).map(|d| d.join(&name)));
     }
@@ -36,17 +40,24 @@ pub(crate) fn find_programs(
     }
     if out.is_empty() {
         return Err(format!(
-            "no worker program ({name} next to this program or on PATH; IDN_CAPTIONS_WORKER, or the engine's `worker`, names one)"
+            "no worker program (the program that carries IDN's helpers, {name} next to this program or on PATH; IDN_CAPTIONS_WORKER, or the engine's `worker`, names one)"
         ));
     }
     Ok(out)
 }
 
-/// [`find_programs`] with this process's own switch, folder and `PATH`.
+/// The program that carries IDN's helpers, when one is set.
+fn host_program() -> Option<PathBuf> {
+    let h = idn_common::paths::helper("idn");
+    (!h.before.is_empty()).then_some(h.program)
+}
+
+/// [`find_programs`] with this process's own switch, host program, folder and `PATH`.
 pub(crate) fn find_programs_here(given: Option<&Path>) -> Result<Vec<PathBuf>, String> {
     find_programs(
         given,
         idn_common::switches::value("IDN_CAPTIONS_WORKER"),
+        host_program(),
         idn_common::paths::programs_dir(),
         std::env::var_os("PATH"),
     )

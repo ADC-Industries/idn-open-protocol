@@ -452,6 +452,7 @@ fn the_worker_programs_are_found_in_order() {
         find_programs(
             given,
             switch.map(str::to_owned),
+            None,
             dir.map(Path::to_path_buf),
             Some(path.clone()),
         )
@@ -475,8 +476,30 @@ fn the_worker_programs_are_found_in_order() {
         [on_path.join(idn_name()), here.join(idn_name())]
     );
     assert!(
-        find_programs(None, None, Some(empty.path().to_owned()), None).is_err(),
+        find_programs(None, None, None, Some(empty.path().to_owned()), None).is_err(),
         "none anywhere"
+    );
+    // A program that carries IDN's helpers: tried first, before `idn` next to it; one
+    // given, or the switch, still stands alone.
+    let host = here.join("hostapp");
+    std::fs::write(&host, b"").unwrap();
+    let with_host = |given: Option<&Path>, switch: Option<&str>| {
+        find_programs(
+            given,
+            switch.map(str::to_owned),
+            Some(host.clone()),
+            Some(here.path().to_owned()),
+            None,
+        )
+    };
+    assert_eq!(
+        with_host(None, None).unwrap(),
+        [host.clone(), here.join(idn_name())]
+    );
+    assert_eq!(with_host(Some(given), None).unwrap(), [given]);
+    assert_eq!(
+        with_host(None, Some("/x/idn")).unwrap(),
+        [PathBuf::from("/x/idn")]
     );
 }
 

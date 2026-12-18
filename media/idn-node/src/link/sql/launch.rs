@@ -10,9 +10,9 @@
 //! Only the three pipe ends are inherited (a handle list), and the process has no window.
 
 use super::worker::{Fail, Proc};
+use idn_common::paths::Helper;
 use std::ffi::c_void;
 use std::os::windows::io::FromRawHandle;
-use std::path::Path;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
 };
@@ -127,13 +127,17 @@ fn user_token() -> Result<Handle, Fail> {
     ))
 }
 
-/// Starts `exe sql-worker` with `token`. `desktop`: `winsta0\default` in the user's
-/// session, or empty (a window station of the logon session's own).
-fn launch(exe: &Path, token: &Handle, desktop: &str) -> std::io::Result<Proc> {
+/// Starts the Node's `program` with `sql-worker`, with `token`. `desktop`:
+/// `winsta0\default` in the user's session, or empty (a window station of the logon
+/// session's own).
+fn launch(program: &Helper, token: &Handle, desktop: &str) -> std::io::Result<Proc> {
     let (in_r, in_w) = pipe(true)?;
     let (out_r, out_w) = pipe(false)?;
     let (err_r, err_w) = pipe(false)?;
-    let mut cmd = wide(&format!("\"{}\" sql-worker", exe.display()));
+    let mut cmd = wide(&format!(
+        "{} sql-worker",
+        crate::link::service::command_line(program)
+    ));
     let mut desk = wide(desktop);
     let mut env: *mut c_void = std::ptr::null_mut();
     // SAFETY: the attribute list lives in `attrs` (u64s, so pointer-aligned), sized as
@@ -219,9 +223,9 @@ fn launch(exe: &Path, token: &Handle, desktop: &str) -> std::io::Result<Proc> {
 }
 
 /// The worker as the logged-in user.
-pub fn as_user(exe: &Path) -> Result<Proc, Fail> {
+pub fn as_user(program: &Helper) -> Result<Proc, Fail> {
     let token = user_token()?;
-    launch(exe, &token, "winsta0\\default").map_err(|e| {
+    launch(program, &token, "winsta0\\default").map_err(|e| {
         Fail::Error(format!(
             "starting the SQL worker as the logged-in user: {e}"
         ))
@@ -240,7 +244,7 @@ fn split_account(account: &str) -> (String, Option<String>) {
 }
 
 /// The worker as a named Windows account.
-pub fn as_account(exe: &Path, account: &str, password: &str) -> Result<Proc, Fail> {
+pub fn as_account(program: &Helper, account: &str, password: &str) -> Result<Proc, Fail> {
     let (name, domain) = split_account(account);
     let (n, p) = (wide(&name), wide(password));
     let d = domain.as_deref().map(wide);
@@ -270,6 +274,6 @@ pub fn as_account(exe: &Path, account: &str, password: &str) -> Result<Proc, Fai
         return Err(Fail::Refused(format!("signing in as {account}: {e}")));
     }
     let token = Handle(tok);
-    launch(exe, &token, "")
+    launch(program, &token, "")
         .map_err(|e| Fail::Error(format!("starting the SQL worker as {account}: {e}")))
 }

@@ -1,5 +1,6 @@
-//! `idn-plugin-host`: CLAP and VST3 plugins in a process of their own, driven by the
-//! mixing desk over standard input and output (`idn_plugin_host::protocol`). Each chain
+//! The `idn-plugin-host` program ([`main_with`]): CLAP and VST3 plugins in a process of
+//! their own, driven by the mixing desk over standard input and output
+//! ([`protocol`](crate::protocol)). Each chain
 //! has two threads: its main thread, where its plugins are made, told, saved and where
 //! their own windows live (with the timers and descriptors those register), and its audio
 //! thread, which only processes. A plugin's window can then repaint without making its
@@ -14,7 +15,7 @@ mod scan;
 mod vst3;
 mod window;
 
-use idn_plugin_host::protocol::{
+use crate::protocol::{
     ChainAudio, Msg, SHM_BUSY_CHAINS, SHM_BYTES, SHM_ITEM_BYTES, SHM_SLOT_BYTES, SHM_SLOTS,
     busy_mark, parse_chains, put_chains, read_msg, shm_busy, shm_get, shm_inputs, shm_put,
     shm_results, write_msg,
@@ -23,6 +24,7 @@ use runloop::{Fired, RunLoop};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Write};
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -409,13 +411,7 @@ fn main_worker(
 
 /// Timers, descriptors, windows closed or resized, and parameters moved in windows; the
 /// plugin called noted in `cell` (the chain's main thread's note).
-fn service(
-    id: u32,
-    c: &mut Chain,
-    rl: &RunLoop,
-    events: &Sender<Msg>,
-    cell: Option<&AtomicU64>,
-) {
+fn service(id: u32, c: &mut Chain, rl: &RunLoop, events: &Sender<Msg>, cell: Option<&AtomicU64>) {
     for f in rl.due() {
         match f {
             Fired::Func(f) => {
@@ -519,15 +515,21 @@ fn protocol_out() -> std::fs::File {
     }
 }
 
-fn main() {
+/// The plugin host's whole program, `args` without the program's name: the plugin host
+/// [`main`] runs, for a host program that carries it in its own executable. Run it in a
+/// process of its own, started for it (`--scan [PATH]...` lists the plugins; with no
+/// arguments it serves the desk on standard input and output until that input closes).
+/// It takes the process's standard output for itself, and a plugin that crashes takes
+/// that process down, not the desk. Never call it inside a desk's process.
+pub fn main_with(args: impl IntoIterator<Item = String>) -> ExitCode {
     // A scan, in a process of its own.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = args.into_iter().collect();
     // (The pipe taken first in a scan too: plugins' own printing went into its lines, and
     // a plugin was lost or reported as crashed.)
     let pipe = protocol_out();
     if args.first().is_some_and(|a| a == "--scan") {
         scan::run(&args[1..], pipe);
-        return;
+        return ExitCode::SUCCESS;
     }
     // This thread hands the blocks out and gathers them: as urgent as the audio threads.
     priority::audio_this_thread();
@@ -679,6 +681,13 @@ fn main() {
             break;
         }
     }
+    ExitCode::SUCCESS
+}
+
+/// [`main_with`] with this process's own arguments: the `idn-plugin-host` program's
+/// `main`. Only in a process of its own, as for [`main_with`].
+pub fn main() -> ExitCode {
+    main_with(std::env::args().skip(1))
 }
 
 // What the desk was told of each chain: "stuck" at most once a second, "running" only

@@ -644,3 +644,95 @@ fn a_list_is_closed_when_the_recording_finishes() {
     assert_eq!(c.edit_state()["name"], "cut");
     assert!(!c.following());
 }
+
+/// On a mirror the Node is asked before a list this machine hasn't is made or opened:
+/// one the library has since a moment is here by then and not made again locally; one
+/// another machine has open is refused by that machine's name, whatever the store
+/// asked; nobody having it, it is made; a Node that doesn't answer makes none. A list
+/// already here is opened without asking.
+#[test]
+fn on_a_mirror_the_node_is_asked_before_a_list_is_made() {
+    use idn_library::recording as rec;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let root = TempDir::new("mixer-edit-ask");
+    let dir = recording(root.path(), "Service");
+    let c = Console::start_offline(OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(root.path().join("state")),
+        versions: Some(root.path().join("versions")),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        mirror: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let local = c.local_versions("Service");
+    let who = idn_web::Who::host("Booth");
+    let open = |v: Value| c.command_answer_as(&who, "edit_open", &v);
+    // The Node's part: each question answered as the library would have it.
+    let (stop, asks) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let node = {
+        let (dir, stop, asks) = (dir.clone(), stop.clone(), asks.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for n in rec::asked(&dir) {
+                    asks.fetch_add(1, Ordering::Relaxed);
+                    match n.as_str() {
+                        // Made on another machine a moment ago, still open there.
+                        "theirs" => {
+                            let l = json!({"edit": "theirs", "rev": 0});
+                            std::fs::write(dir.join("edit.theirs.json"), l.to_string()).unwrap();
+                            rec::hold_mark(&dir, "theirs", "STAGE");
+                        }
+                        // Open there, its file not yet in the library.
+                        "soon" => rec::hold_mark(&dir, "soon", "STAGE"),
+                        // The Node busy: no answer.
+                        "late" => continue,
+                        _ => {}
+                    }
+                    rec::ask_done(&dir, &n);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    for (name, store) in [
+        ("theirs", Some("local")),
+        ("theirs", Some("library")),
+        ("theirs", None),
+        ("soon", Some("local")),
+        ("soon", Some("library")),
+    ] {
+        let mut v = json!({"name": name});
+        if let Some(s) = store {
+            v["store"] = json!(s);
+        }
+        let e = open(v.clone()).unwrap_err();
+        assert_eq!(e, format!("the edit list {name} is open on STAGE"), "{v}");
+        assert!(!local.join(format!("edit.{name}.json")).exists(), "{v}");
+        assert!(!dir.join(format!("edit.{name}.ask")).exists(), "{v}");
+    }
+    assert!(!dir.join("edit.soon.json").exists());
+    // Asked the first time only for the one that came (it is here from then).
+    assert_eq!(asks.load(Ordering::Relaxed), 3);
+    // Nobody has it: made where asked.
+    let a = open(json!({"name": "mine", "store": "local"})).unwrap();
+    assert_eq!(a, json!({"made": true}));
+    assert!(local.join("edit.mine.json").is_file());
+    assert_eq!(asks.load(Ordering::Relaxed), 4);
+    // Here already: opened with no question.
+    open(json!({"name": null})).unwrap();
+    open(json!({"name": "mine"})).unwrap();
+    assert_eq!(asks.load(Ordering::Relaxed), 4);
+    // No answer in time: none made, the question taken back.
+    let e = open(json!({"name": "late", "store": "local"})).unwrap_err();
+    assert!(e.contains("not asked in time"), "{e}");
+    assert!(!local.join("edit.late.json").exists());
+    stop.store(true, Ordering::Relaxed);
+    node.join().unwrap();
+    assert!(!dir.join("edit.late.ask").exists());
+    assert_eq!(c.edit_state()["name"], "mine");
+}

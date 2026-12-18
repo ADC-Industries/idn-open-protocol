@@ -162,7 +162,12 @@ fn connection_strings_and_identities() {
         "Driver={ODBC Driver 17 for SQL Server};Server=localhost\\SQLEXPRESS;Database=Batch;Trusted_Connection=yes;"
     );
     assert!(is_mssql(&c));
-    let exe = Path::new("idn-node");
+    let exe = Helper {
+        program: PathBuf::from("idn-node"),
+        before: Vec::new(),
+        env: Vec::new(),
+    };
+    let exe = &exe;
     assert!(matches!(
         launch_for(&c, &secrets, exe).unwrap(),
         worker::Launch::User { .. }
@@ -590,7 +595,13 @@ fn a_hung_worker_is_ended() {
     let exe = d.join("hang.sh");
     std::fs::write(&exe, "#!/bin/sh\nexec sleep 30\n").unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut w = worker::Worker::new(worker::Launch::Same { exe });
+    let mut w = worker::Worker::new(worker::Launch::Same {
+        program: Helper {
+            program: exe,
+            before: Vec::new(),
+            env: Vec::new(),
+        },
+    });
     let job = Job {
         id: 0,
         conn: String::new(),
@@ -763,7 +774,11 @@ fn an_early_chunk_never_saves_a_cursor_past_a_later_chunks_rows() {
     let e = engine(c.clone(), run, out.clone(), &d);
     *out.fail_after.lock_ok() = Some(1);
     e.run_once(q, &mut HashMap::new());
-    assert_eq!(out.sent.lock_ok().len(), 1, "ticket 1 stored, ticket 2 refused");
+    assert_eq!(
+        out.sent.lock_ok().len(),
+        1,
+        "ticket 1 stored, ticket 2 refused"
+    );
     assert_eq!(
         load_cursor(&d.join(cursor_file("lines")), q).unwrap(),
         [json!(0)],

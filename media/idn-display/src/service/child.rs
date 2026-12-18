@@ -1,20 +1,22 @@
-//! The screens' processes: `idn-display --commands --screen NAME`, next to this program,
-//! spoken to by JSON lines on their standard input and output; the screens listed by
-//! `idn-display --list-screens`.
+//! The screens' processes: `idn-display --commands --screen NAME` (this program, or the
+//! host's program that runs it), spoken to by JSON lines on their standard input and
+//! output; the screens listed by `idn-display --list-screens`.
 
 use super::{ChildLink, Driver};
 use crate::proto::{FromChild, ScreenInfo, ToChild};
 use idn_common::cmd::RunWithin as _;
+use idn_common::paths::Helper;
 use idn_common::sync::LockOk as _;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 /// `idn-display` itself.
 pub struct Programs {
-    exe: PathBuf,
+    /// How it is started: this program, or the host's program that runs IDN's helpers
+    /// (with the helper's name before its arguments).
+    exe: Helper,
     /// No desktop (Linux, §D.8.9): the cards, held by the service, each screen's process
     /// handed a lease of its connector.
     #[cfg(target_os = "linux")]
@@ -25,10 +27,16 @@ pub struct Programs {
 }
 
 impl Programs {
-    /// This program (the service is `idn-display --service`).
+    /// This program (the service is `idn-display --service`); in a host's program that
+    /// runs IDN's helpers, that program with the helper's name
+    /// ([`idn_common::paths::helper`]).
     pub fn next_to_me() -> Programs {
+        let mut exe = idn_common::paths::helper("idn-display");
+        if exe.before.is_empty() {
+            exe.program = std::env::current_exe().unwrap_or_else(|_| "idn-display".into());
+        }
         Programs {
-            exe: std::env::current_exe().unwrap_or_else(|_| "idn-display".into()),
+            exe,
             #[cfg(target_os = "linux")]
             kms: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -71,11 +79,13 @@ impl Driver for Programs {
         if let Some(k) = self.kms.lock_ok().as_mut() {
             return Ok(k.list());
         }
-        let out = Command::new(&self.exe)
+        let out = self
+            .exe
+            .command()
             .arg("--list-screens")
             .stderr(Stdio::null())
             .output_within(std::time::Duration::from_secs(10))
-            .map_err(|e| format!("{}: {e}", self.exe.display()))?;
+            .map_err(|e| format!("{}: {e}", self.exe.program.display()))?;
         let v: serde_json::Value = serde_json::from_slice(&out.stdout)
             .map_err(|_| "idn-display listed no screens".to_owned())?;
         let l = parse_list(&v);
@@ -134,7 +144,7 @@ impl Driver for Programs {
     }
 
     fn start(&self, screen: &ScreenInfo) -> Result<Box<dyn ChildLink>, String> {
-        let mut cmd = Command::new(&self.exe);
+        let mut cmd = self.exe.command();
         cmd.arg("--commands")
             .arg("--screen")
             .arg(&screen.name)
@@ -169,7 +179,7 @@ impl Driver for Programs {
         };
         // Ends with this program however it ends.
         let mut child = idn_common::supervisor::spawn_owned(&mut cmd)
-            .map_err(|e| format!("{}: {e}", self.exe.display()))?;
+            .map_err(|e| format!("{}: {e}", self.exe.program.display()))?;
         let stdin = child.stdin.take();
         let (tx, rx) = channel();
         if let Some(out) = child.stdout.take() {

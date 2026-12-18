@@ -68,6 +68,10 @@ pub struct OfflineConfig {
     /// it hasn't is not made: it starts with none open, said in the log); `None`: none,
     /// as recorded.
     pub edit: Option<String>,
+    /// The recording's folder is a mirror the machine's Node keeps of one in the site's
+    /// library (idn-node.md §N.49): before an edit list is made, the Node is asked
+    /// whether the library has one of that name or another machine has it open.
+    pub mirror: bool,
 }
 
 /// `cfg` with everything that reaches the network taken out, for an offline desk; as it
@@ -183,6 +187,7 @@ impl Console {
             mdns: o.mdns,
             discovery_server: o.discovery_server,
             offline: true,
+            mirror: o.mirror,
             ..fresh
         })?;
         let sh = &c.shared;

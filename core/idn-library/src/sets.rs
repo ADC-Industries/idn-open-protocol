@@ -97,6 +97,17 @@ pub(crate) fn request(
         return None;
     }
     let mut ix = lib.index.lock_ok();
+    // (A move the sync doesn't allow, refused before anything changes: a synced top-level
+    // set under another set, a set of a synced tree out of it.)
+    if kind == kinds::SET_CHANGE
+        && has(v, "parent")
+        && let Ok(to) = parent_of(v)
+        && let Some(id) = v["id"].as_str()
+        && ix.may_see_set(who, id)
+        && let Err(e) = lib.sync.may_move(&ix, id, to.as_deref())
+    {
+        return Some(Err(e));
+    }
     let r = match kind {
         kinds::SETS => return Some(ix.sets_answer(who, v)),
         kinds::SET_ENTRIES => return Some(ix.set_entries_answer(who, v)),
@@ -120,16 +131,55 @@ pub(crate) fn request(
             // (An overwrite keeps the set as it was: a version, let go of again when
             // nothing changed.)
             let kept = ix.keep_set_overwritten(v, &who.label());
+            // (Media items taken out of a synced set for every campus, `"everywhere":
+            // true`: told to the sync with the index still held, so no pass sees them
+            // as taken out at this campus only.)
+            let set = v["id"].as_str().unwrap_or("");
+            let items = |ix: &Index| -> Vec<String> {
+                let s = ix.sets.get(set);
+                let ids = s.into_iter().flat_map(|s| s.items.iter());
+                ids.map(|i| ix.resolve(i).to_owned()).collect()
+            };
+            let had = if kind == kinds::SET_ITEMS && v["everywhere"] == true {
+                items(&ix)
+            } else {
+                Vec::new()
+            };
             let r = if kind == kinds::SET_CHANGE {
                 ix.set_change(who, v)
             } else {
                 ix.set_items(who, v)
             };
+            if r.is_ok() && !had.is_empty() {
+                let now = items(&ix);
+                let out: Vec<String> = had
+                    .iter()
+                    .filter(|i| !now.contains(i))
+                    .map(|i| crate::sync::out_key(set, i))
+                    .collect();
+                lib.sync.deleted_by(&out, "", true);
+            }
             ix.settle_kept(kept);
             r
         }
         _ => ix.set_delete(who, v),
     };
+    // A set, entries or a folder deleted: who did it, and whether for every campus
+    // (`"everywhere": true`: sent as a delete that travels, whatever this campus's own
+    // do), told to the sync with the index still held, so no pass sees the delete
+    // without it.
+    if let Ok(done) = &r
+        && matches!(
+            kind,
+            kinds::SET_DELETE | kinds::SET_ENTRY_DELETE | kinds::SET_FOLDER_DELETE
+        )
+    {
+        lib.sync.deleted_by(
+            &answer_ids(done, "deleted"),
+            &who.label(),
+            v["everywhere"] == true,
+        );
+    }
     if r.is_ok() {
         lib.saved(&ix);
     }
@@ -795,14 +845,20 @@ impl Index {
 
     /// Entry `e` as answered: its item through its aliases, `"missing": true` when that
     /// item isn't in the library now (in the trash, or gone); the second of two kept
-    /// twice with `"conflict_by": {"campus", "name"}` when that is known.
+    /// twice with `"conflict_by": {"campus", "name", "at"}` when that is known (`at`: when
+    /// that campus made its change, the second's `changed`); `"changed"` null when not
+    /// known.
     pub(crate) fn entry_json(&self, e: &SetEntry) -> Value {
         let mut v = e.to_json();
+        if e.changed == 0 {
+            v["changed"] = Value::Null;
+        }
         if let Some(g) = self.far_gone.get(&e.id) {
             v["gone_at"] = g.clone();
         }
         if let Some(c) = &e.conflict_by {
             v["conflict_by"] = self.campus_json(c);
+            v["conflict_by"]["at"] = v["changed"].clone();
         }
         if let Some(i) = &e.item {
             let now = self.resolve(i);
@@ -1420,6 +1476,11 @@ impl Index {
                     let mut v = json!({"id": e, "conflict_of": c});
                     if let Some(by) = &n.conflict_by {
                         v["conflict_by"] = self.campus_json(by);
+                        v["conflict_by"]["at"] = if n.changed == 0 {
+                            Value::Null
+                        } else {
+                            json!(n.changed)
+                        };
                     }
                     Some(v)
                 })
@@ -1616,6 +1677,7 @@ impl Index {
             item,
             data,
             rev: 1,
+            changed: idn_common::epoch::millis(),
             ..Default::default()
         };
         x.entries.insert(id.clone(), e);
@@ -1702,6 +1764,7 @@ impl Index {
             return Ok(self.entry_in(s, e));
         }
         n.rev = e.rev + 1;
+        n.changed = idn_common::epoch::millis();
         let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
         let mut changed = Vec::new();
         if changed_entry {
@@ -2139,6 +2202,8 @@ impl Index {
             conflict_of: None,
             conflict_by: None,
             chosen_at: idn_common::epoch::millis().max(first.chosen_at + 1),
+            // (When the content kept was made: a choice is no change of it.)
+            changed: kept.changed,
         };
         let mut was = dropped.to_json();
         was["set"] = json!(sid);
@@ -2193,6 +2258,7 @@ impl Index {
             rev: e.rev + 1,
             conflict_of: None,
             conflict_by: None,
+            changed: idn_common::epoch::millis(),
             ..e.clone()
         };
         let mut now = e.to_json();
@@ -2289,12 +2355,17 @@ impl Index {
                     Some(n)
                         if SetEntry {
                             rev: n.rev,
+                            changed: n.changed,
                             ..e.clone()
                         } == *n =>
                     {
-                        e.rev = n.rev
+                        e.rev = n.rev;
+                        e.changed = n.changed;
                     }
-                    n => e.rev = e.rev.max(n.map_or(0, |n| n.rev)) + 1,
+                    n => {
+                        e.rev = e.rev.max(n.map_or(0, |n| n.rev)) + 1;
+                        e.changed = idn_common::epoch::millis();
+                    }
                 }
                 (id, e)
             })
@@ -4894,20 +4965,26 @@ mod tests {
                 .cloned()
                 .unwrap()
         };
-        let by = json!({"campus": NORTH, "name": "North"});
+        // (`at`: when that campus made its change, the second's own `changed`.)
+        let at = listed(&r1)["changed"].clone();
+        assert!(at.as_u64().is_some_and(|t| t > 0), "{at}");
+        let by = json!({"campus": NORTH, "name": "North", "at": at});
         assert_eq!(listed(&r1)["conflict_by"], by);
         assert!(listed(&p1).get("conflict_by").is_none());
+        assert!(listed(&p1)["changed"].as_u64().is_some());
         assert!(listed(&lone).get("conflict_by").is_none());
         let last = told(&lib, &s).last().unwrap().clone();
         assert_eq!(last["conflicts"][0]["conflict_by"], by);
         lib.index.lock_ok().campus_names.clear();
         assert_eq!(
             listed(&r1)["conflict_by"],
-            json!({"campus": NORTH, "name": null})
+            json!({"campus": NORTH, "name": null, "at": at})
         );
         let v = choose(json!({"set": s, "id": r1, "take": "second"})).unwrap();
         assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Second")));
         assert!(v.get("conflict_by").is_none());
+        // (A choice is no change of what is kept: its time stays.)
+        assert_eq!(v["changed"], at);
         let r2 = pair(&p1, "Another");
         assert!(listed(&r2).get("conflict_by").is_none());
         let v = choose(json!({"set": s, "id": r2, "take": "first"})).unwrap();

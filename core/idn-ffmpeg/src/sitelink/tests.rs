@@ -154,7 +154,10 @@ fn a_source_is_received_from_where_the_catalogue_found_it() {
         &HashSet::new(),
         &["public".to_owned()],
     );
-    assert_eq!(c["RR (camr)"].server, None, "found on mDNS: looked for on mDNS");
+    assert_eq!(
+        c["RR (camr)"].server, None,
+        "found on mDNS: looked for on mDNS"
+    );
     assert_eq!(c["RR (slides)"].server, ds);
 }
 
@@ -235,4 +238,53 @@ fn a_video_source_reserves_its_sound_too() {
         rate::video_share(20_000_000, 40_000_000, 39_000_000, pcm),
         MIN_VIDEO
     );
+}
+
+/// A `want` is read as the viewer writes it, its answer written as the viewer reads it,
+/// and a thinned source says the lower picture rate.
+#[test]
+fn a_want_is_taken_and_answered() {
+    use idn_open_protocol::link::site_media::Control;
+    let said = serde_json::to_value(Control::Want {
+        source: "A (b)".into(),
+        size: Some((1920, 1080)),
+        every: Some(2),
+    })
+    .unwrap();
+    assert_eq!(want_of(&said), (Some((1920, 1080)), Some(2)));
+    // Nothing in it: the source as it is. Half a size, or one in one: not taken.
+    assert_eq!(
+        want_of(&json!({"t": "want", "source": "A (b)"})),
+        (None, None)
+    );
+    assert_eq!(
+        want_of(&json!({"t": "want", "size": [1280], "every": 1})),
+        (None, None)
+    );
+    assert_eq!(
+        want_of(&json!({"t": "want", "size": [2, 2], "every": 100000})),
+        (Some((16, 16)), Some(600))
+    );
+    let read = |v: Value| serde_json::from_value::<Control>(v).unwrap();
+    assert_eq!(
+        read(media::serving("A (b)", (Some((1280, 720)), Some(2)), false)),
+        Control::Serving {
+            source: "A (b)".into(),
+            size: Some((1280, 720)),
+            every: Some(2),
+            fixed: false
+        }
+    );
+    // A source that crosses as it came: nothing of the wish is done.
+    assert_eq!(
+        read(media::serving("A (b)", (Some((1280, 720)), Some(2)), true)),
+        Control::Serving {
+            source: "A (b)".into(),
+            size: None,
+            every: None,
+            fixed: true
+        }
+    );
+    assert_eq!(media::thinned((60000, 1001), Some(2)), (60000, 2002));
+    assert_eq!(media::thinned((30, 1), None), (30, 1));
 }

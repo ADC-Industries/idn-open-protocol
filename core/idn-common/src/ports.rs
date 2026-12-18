@@ -55,7 +55,7 @@ pub const DESK: u16 = 29214;
 pub const DESK_LAN: u16 = 29215;
 /// The listening page (phones).
 pub const LISTEN: u16 = 29216;
-/// The OBS plugin's panel.
+/// The OBS plugin's local API (its outputs' state and settings).
 pub const OBS_PANEL: u16 = 29217;
 /// The viewing page (WHEP).
 pub const VIEW: u16 = 29218;
@@ -80,6 +80,9 @@ pub const NET_DESK_IEM: u16 = 29225;
 pub const OFFLINE_DESK: u16 = 29226;
 /// That desk's API on the network (HTTPS).
 pub const OFFLINE_DESK_LAN: u16 = 29227;
+/// Where the programs of one machine that send to the cloud tell each other how many
+/// transfers they have under way, to share one speed limit (loopback only).
+pub const CLOUD_SPEED: u16 = 29228;
 
 /// Multicast, the proxy video (`vmclq`).
 pub const MCAST_PROXY: u16 = 29250;
@@ -138,6 +141,7 @@ pub const SERVICES: &[u16] = &[
     NET_DESK_IEM,
     OFFLINE_DESK,
     OFFLINE_DESK_LAN,
+    CLOUD_SPEED,
 ];
 
 /// The media range this process uses: [`MEDIA_FIRST`]..=[`MEDIA_LAST`] unless an

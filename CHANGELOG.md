@@ -35,6 +35,164 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.37-Beta72] — 2026-12-18 (pre-release)
+
+Crates 0.4.37. Built on v0.4.36-Beta71. IDN is embedded-only: it serves no web pages, and
+one executable can carry every helper program but the codec, the Node itself included.
+A viewer off-site asks the gateway for a smaller picture or fewer pictures. For synced
+sets: when an entry changed and who deleted what, an item taken out of a set at one
+campus only, pins by entry kind, and a sync on request. Fixes: a delete for every campus
+that could stay local, `gone_at` after a restart, an edit list that came back.
+
+### Removed
+
+- **The last pages.** IDN now serves no web pages at all:
+  - The network login form (`/` and `/ui/…` on the switcher's, desk's, IDN Data's and
+    display service's network ports) is gone. Log in with `POST /api/v1/login` as
+    before; a GET of `/` now answers as any unknown path does. The `idn_web::ui`
+    module, `PasswordGate::has_password`, `idn_web::open_browser`,
+    `idn_web::open_existing` and `idn_common::html` are gone too; `idn_web::lan::front`
+    takes no `login` argument.
+  - The Site Manager's screen viewer (`GET /screen`) is gone. `POST
+    /api/machines/{fp}/screen` now answers `ws` (the session's WebSocket path with its
+    one-time ticket) instead of `url`; the application draws the screen itself. The
+    WebSocket's messages are written down in idn-site-manager.md §SM.10.8 and
+    docs/MEDIA-API.md.
+  - The OBS plugin's settings page and its *Tools → IDN Output…* menu entry are gone.
+    The program and preview outputs, their saved settings and the local JSON API on
+    127.0.0.1 (`GET /api/v1/state`, `POST /api/v1/settings`) stay; the state's `url`
+    is now `api`. The plugin's own UI can call `panel::state()` and
+    `panel::change_settings()` from Rust.
+
+### Fixed
+
+- **`gone_at` was empty after a restart** until something of the sync changed. What the
+  sync kept is now told to the library at its first pass.
+- **A delete for every campus could stay local** when a sync pass ran during or right
+  after it. The mark is now made with the delete, and a pass forgets only what it sent.
+- **`everywhere` was ignored** on `{"op": "delete", "everywhere": true}` through `local`
+  and on `set_entry_delete` with `with_items`.
+- **Site media that can't start says why.** A gateway that ended at every start (a Site
+  Manager's machine with no site identity, for one) showed no error in the remote-access
+  status between its starts. The error now stays until the gateway is up, and carries
+  the gateway's own last line.
+- **An edit list deleted on a mirror just before the Node stopped came back.** The
+  library was not told before the stop, and the next mirror in the folder took the list
+  from the library again. A list taken away here is now remembered across the stop: it
+  is not taken back, and the library is told at the first chance.
+- **A local edit list made just after another machine made one of that name in the
+  library.** `edit_open {name, store}` on a recording mirrored from the site's library
+  made its list from what this machine knew, which could be up to 10 s old: a list of
+  the same name made on another machine in that time got a twin. The desk now asks
+  first (through its IDN Node, which asks the library's machine at once): the list is
+  found when the library has it, the open is refused with "the edit list NAME is open
+  on MACHINE" when another machine has it open, and the name is held for this machine
+  when nobody has (for 2 s, unless it is open by then), so two machines making one
+  name in the same moment make one list.
+  A list opened, made or let go is told to the library within 50 ms (was up to 1 s),
+  and a list just made is sent at once (was within 10 s). An open with no `store` asks
+  too, so a list made elsewhere a moment ago opens without a wait. No answer from
+  the Node in 5 s: refused ("the library was not asked in time …; try again").
+- **The cloud speed cap is the machine's, whatever programs send.** A Site Manager's
+  backup and a Node's backup and library sync in two programs on one machine each took
+  the plan's whole limit, and a check of the copies ("verify") took it once more: up to
+  twice or three times the cap. The programs now tell each other how many transfers
+  they have under way (loopback TCP 29228) and each takes its part, the check too;
+  `IDN_CLOUD_SPEED_SHARE=off` keeps a program to itself. `idn_cloud::machine::Machine`,
+  `Speed::on(limit, machine)`.
+- The desk's usage text named `idn-mixer --offline`; it is `idn mixer --offline`.
+- **`edit_open` with `store: "local"` for a library list another machine has open**
+  said where it is stored; it says "the edit list NAME is open on MACHINE".
+
+### Added
+
+- **A viewer off-site asks the gateway for less.** On the site's media over the link a
+  viewer can ask for a source no larger than a size and with one picture in N (`want`,
+  idn-link.md §L.4.7; `site_media::Viewer::ask`, answered by `ViewerEvent::Serving`).
+  The gateway asks the real source for no more, scales a larger picture down and drops
+  the other pictures before its encoder. A source that crosses as it came (NDI|HX) can't
+  be changed, and the answer says so (`fixed`). The hello says who answers (`want`); an
+  older gateway is never asked. The Android display asks off-site as it does on the
+  site's network: no more than its screen, and its decode limit's steps
+  (`Offsite::watch` takes what to ask for from the first picture).
+- **Two examples.** `media/idn-cli/examples/helper_host.rs`: one program that carries
+  the helpers and runs a Node (docs/HOSTING.md §6). `core/idn-link/examples/site_viewer.rs`:
+  a machine off-site that joins by token, receives one of the site's sources over the
+  link and asks for it smaller or with fewer pictures.
+
+- **Helpers as calls: one executable can carry them all.** Every helper program but
+  `idn-codec` has its whole program as a library call, and a host program can have IDN
+  start them from its own executable: `idn_common::paths::set_helper_program(program,
+  before)` makes every helper start as `program before… NAME arguments…`, and the host
+  runs the call for `NAME`: `idn_plugin_host::main_with`, `idn_node::session_program::
+  main_with`, `idn_switcher::program::main_with`, `idn_display::main_with`,
+  `idn_aoip::main_with` (arguments without the program's name) and `idn_cli::main_at(n)`
+  for `idn`. A helper is still a process of its own (a plugin that crashes takes down
+  the plugin host, never the desk); the helpers hand the setting on to those they start
+  (`IDN_HELPER_PROGRAM`, `IDN_HELPER_ARGS`). With nothing set, the programs are found by
+  name as before. `idn-display`, `idn-aoip` and `idn` (crate `idn-cli`) are now a
+  library and a thin program each. docs/HOSTING.md section 6.
+- **The Node program is a call too.** `idn_node::program::main_at(before)` is the whole
+  `idn-node` program (its service with `run` or `service`, its commands, the SQL
+  module's worker, the polkit check), and `idn-node` joins `paths::HOSTED`. With a
+  helper program set, `service install` registers the host program as the machine's
+  service (Linux unit and Windows service), the per-user Node is started from it, and
+  the SQL module starts its workers from it. The Linux unit's `ExecStart=` now also
+  escapes `$`.
+- **The captions worker from the host program.** With a helper program set, the captions
+  engine starts its worker from that program first (then as before). The host calls
+  `idn_captions::worker::serve_if_asked()` first thing in `main`.
+- **A machine's monitors.** `GET /api/machines/{fp}/monitors` on the Site Manager
+  (`SiteManager::machine_monitors`) lists the monitors of a machine's desktop
+  (`index`, `id`, `name`, `width`, `height`, `primary`), for choosing one before a
+  screen session. A machine whose Node can list none answers one stand-in marked
+  `"placeholder": true`.
+- **When an entry changed, and who deleted what.** Set entries carry `changed`, the
+  time they were last made or changed; a pair's `conflict_by` gains `at`. `gone_at`
+  says who deleted a thing, whether the delete was for every campus, and why it is
+  kept here (`kept`). `sync_left` entries gain `by` and `everywhere`, and its answer
+  gains `deleted`: what sync deleted here, the last 500, kept through a restart
+  (`LibraryServer::sync_deleted`). Delete records sent between campuses carry `by` and
+  `at`.
+- **Pins by entry kind.** `idn.library.pins` takes `"kinds": {SET: [kinds]}` to keep
+  only the files of a set's entries of those kinds (in the sets under it too), not its
+  media items. `{"holder", "how": "list"}` reads a holder's pins (`Library::pinned`,
+  `LibraryServer::pinned`). `pins(...)` gains a `kinds` argument.
+- **Sync now, and what is still to send.** `idn.library.sync_now {"wait_s"?}`
+  (`Library::sync_now`, `LibraryServer::sync_now`, local op `sync_now`) runs an index
+  pass and a files pass at once and answers the sync's state after them. `sync {}`
+  gains per set `passes`, `to_send` and `pending`.
+- **An entry with a file from a path, for the library's host program.**
+  `LibraryServer::set_entry_make_from(request, path)` and `set_entry_change_from(request,
+  path)`: a set entry made or changed with the file at a path on the library's machine
+  as its content, of any size, in one call and one journal record (it took
+  `import` then `set_entry_make`). The file is copied in and stays where it is.
+- `OfflineConfig::mirror` and `idn mixer --offline DIR --mirror` (the IDN Node starts
+  its offline desk so on a mirror): the recording's folder is a mirror a Node keeps.
+  `idn_library::recording::{ask, ask_waiting, ask_done, asked}` and `edit.NAME.ask`,
+  the desk's question to that Node (never listed, sent, synced or backed up).
+
+### Changed
+
+- **Programs a host doesn't carry stay programs.** With a helper program set
+  (`set_helper_program`), `idn-codec` was started through the host too, which doesn't
+  know it. `paths::helper` now gives the host only for the helpers in `paths::HOSTED`;
+  only `idn-codec` stays a program of its own. docs/WINDOWS-COMPONENTS.md says what an
+  integrator builds, signs and installs.
+- **The same change made to an entry at two campuses is no longer a pair.**
+- **`everywhere` marks only the synced sets that hold the thing.** On a thing in no
+  synced set it is accepted and does nothing.
+- **Moving synced sets.** A set moved at two campuses at once ends up listed under one
+  parent at both. `set_change` refuses to move a synced top-level set under another
+  set, or a set of a synced tree out of that tree.
+- **Taking a media item out of a synced set stays at its campus where deletes do.** On a
+  set whose deletes stay local, `set_items` with `"how": "remove"` (or a `set` that
+  leaves an item out) used to take the item out of the set at every campus. It is now
+  out at this campus only: the others keep it in the set where it stands, and the item
+  itself stays shared. `"everywhere": true` on the call takes it out at every campus
+  as before. `sync_left` lists it (`"what": "set_item"`, with `"set"` and `"item"`),
+  and `rejoin` with that id, or adding the item to the set again, ends it.
+
 ## [v0.4.36-Beta71] — 2026-12-17 (pre-release)
 
 Crates 0.4.36. Built on v0.4.35-Beta70. A release now carries the libraries only: the

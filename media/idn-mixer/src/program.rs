@@ -21,8 +21,8 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
                  [--network-audio DEVICE [--network-audio-first CH] [--network-audio-outputs N]]
                  [--osc PORT] [--osc-allow IP,IP…]
                  [--recordings DIR] [--library DIR] [--tracks DIR] [--iem-port N | --no-iem-net] [--iem-interface IPV4]
-       idn-mixer --offline RECORDING-FOLDER [--state DIR] [--exports DIR] [--library DIR]
-                 [--card-out DEVICE] [--mix NAME] [--edit NAME] [--port N] [--lan-port N] [--name NAME] [--block N]
+       idn mixer --offline RECORDING-FOLDER [--state DIR] [--exports DIR] [--library DIR]
+                 [--card-out DEVICE] [--mix NAME] [--edit NAME] [--mirror] [--port N] [--lan-port N] [--name NAME] [--block N]
 
   A mixing desk on the IDN routing matrix: the routable receiver NAME (default \"Mixer\")
   on this machine's IDN Node with --inputs desk inputs (default 64), patched to N
@@ -82,7 +82,10 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   this machine only, in its state folder; a recording still being made is always mixed
   in one, \"follow\" when none is named). --edit: the edit list it opens (§M.37: cuts,
   moves and fades of the recording, its files never changed; where the recording has it,
-  else none: edit_open with a store makes one). It takes no inputs and sends nothing to the
+  else none: edit_open with a store makes one). --mirror: the folder is a mirror this
+  machine's Node keeps of a recording in the site's library: the Node is asked before an
+  edit list is made (none is made of a name the library has, or another machine has
+  open). It takes no inputs and sends nothing to the
   network but the output endpoints it is given. Its own state folder (--state; default:
   offline in the desk's), and its own ports beside a live desk (API 29226, network
   29227). In a site, its network port takes the site's tokens.
@@ -96,15 +99,6 @@ usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port
   the sound card, the DSP over its time, IEM phones dropped) are typed events on the push
   channel and in the Site Manager's log; GET /api/v1/events/recent lists the newest.";
 
-const LOGIN: web::ui::Login = web::ui::Login {
-    title: "IDN Mixer",
-    hint: None,
-    label: "Password",
-    header: web::guard::DESK.header,
-    who: "mixer",
-    console: true,
-    user: false,
-};
 const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 /// Where snapshots and the network API's certificate are kept. A desk in a network audio
@@ -137,6 +131,8 @@ struct Args {
     mix: Option<String>,
     /// An offline desk's edit list (`--edit`).
     edit: Option<String>,
+    /// An offline desk's recording is a mirror its Node keeps (`--mirror`).
+    mirror: bool,
     lan_password: Option<String>,
     lan_port: u16,
     no_lan: bool,
@@ -160,6 +156,7 @@ fn parse_args() -> Option<Args> {
         state: None,
         mix: None,
         edit: None,
+        mirror: false,
         lan_password: None,
         lan_port: idn_common::ports::DESK_LAN,
         no_lan: false,
@@ -220,6 +217,7 @@ fn parse_args() -> Option<Args> {
             "--state" => a.state = Some(it.value::<String>(&arg).into()),
             "--mix" => a.mix = Some(it.value::<String>(&arg)),
             "--edit" => a.edit = Some(it.value::<String>(&arg)),
+            "--mirror" => a.mirror = true,
             "--exports" => cfg.exports = Some(it.value::<String>(&arg).into()),
             "--iem-port" => a.iem_port = Some(it.value(&arg)),
             "--no-iem-net" => a.no_iem = true,
@@ -646,6 +644,7 @@ pub fn main() {
         offline,
         mix,
         edit,
+        mirror,
         ..
     } = args;
     let started = match offline {
@@ -667,6 +666,7 @@ pub fn main() {
             discovery_server: cfg.discovery_server.clone(),
             mix,
             edit,
+            mirror,
         }),
         None => Console::start(cfg.clone()),
     };
@@ -742,7 +742,6 @@ impl Api {
     fn lan_request(&self, r: Request) -> Response {
         web::lan::front(
             self.gate.as_ref(),
-            &LOGIN,
             r,
             &|m| eprintln!("idn-mixer: {m}"),
             |r, who| self.handle_as(r, who),

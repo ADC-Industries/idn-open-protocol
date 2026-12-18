@@ -7,10 +7,18 @@
 //! desk sends block *k* and takes the results for block *k − 1*, so it never waits on a
 //! plugin; the cost is one block (2 ms) of latency, which the desk compensates for every
 //! channel alike.
+//!
+//! The host program itself is a call too ([`main_with`]), for a host program that
+//! carries IDN's helpers in its own executable (`idn_common::paths::set_helper_program`):
+//! still always a process of its own.
 
+use idn_common::paths::Helper;
 use idn_common::supervisor::spawn_owned;
 use idn_common::sync::LockOk as _;
+mod program;
 pub mod protocol;
+
+pub use program::{main, main_with};
 
 use protocol::{ChainAudio, Msg, read_msg, write_msg};
 use serde_json::{Value, json};
@@ -92,26 +100,19 @@ const LIST_ONE: Duration = Duration::from_secs(60);
 /// A whole scan.
 const SCAN_ALL: Duration = Duration::from_secs(300);
 
-/// The plugins on this machine (with `extra` folders or files), listed by `program
-/// --scan` in a process of its own: never the host running the desk's chains, where a
-/// scan left every insert dry for its length and a plugin crashing while listed took
-/// every chain down. A plugin that crashes or hangs while listed
-/// is reported as such, and the scan goes on without it.
-pub fn scan(program: &Path, extra: &[String]) -> Result<Value, String> {
+/// The plugins on this machine (with `extra` folders or files), listed by the host
+/// program `program` with `--scan` in a process of its own: never the host running the
+/// desk's chains, where a scan left every insert dry for its length and a plugin crashing
+/// while listed took every chain down. A plugin that crashes or hangs while listed is
+/// reported as such, and the scan goes on without it.
+pub fn scan(program: &Helper, extra: &[String]) -> Result<Value, String> {
     let end = Instant::now() + SCAN_ALL;
     let mut out = Vec::new();
     // Listed already, or broken: left out when the scan starts again.
     let mut skip: Vec<String> = Vec::new();
     loop {
-        let mut child = spawn_owned(
-            Command::new(program)
-                .arg("--scan")
-                .args(extra)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit()),
-        )
-        .map_err(|e| format!("{}: {e}", program.display()))?;
+        let mut child = spawn_owned(&mut scan_command(program, extra))
+            .map_err(|e| format!("{}: {e}", program.program.display()))?;
         {
             let mut w = child.stdin.take().expect("piped");
             let list: String = skip.iter().map(|s| format!("{s}\n")).collect();
@@ -181,13 +182,40 @@ pub fn scan(program: &Path, extra: &[String]) -> Result<Value, String> {
     }
 }
 
-/// The helper program (`idn-plugin-host`, `.exe` on Windows) in IDN's programs folder, or
-/// `IDN_PLUGIN_HOST`.
-pub fn default_host_program() -> PathBuf {
-    if let Some(p) = idn_common::switches::value("IDN_PLUGIN_HOST") {
-        return p.into();
+/// `program --scan extra...`, its pipes made.
+fn scan_command(program: &Helper, extra: &[String]) -> Command {
+    let mut c = program.command();
+    c.arg("--scan")
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    c
+}
+
+/// How the host program is started: `IDN_PLUGIN_HOST`, else IDN's helper
+/// `idn-plugin-host` (`.exe` on Windows) in IDN's programs folder, or as the one program a
+/// host set for its helpers (`idn_common::paths::helper`).
+pub fn default_host_program() -> Helper {
+    host_program_from(idn_common::switches::value("IDN_PLUGIN_HOST"))
+}
+
+/// [`default_host_program`] with `IDN_PLUGIN_HOST` given (the tests').
+fn host_program_from(given: Option<String>) -> Helper {
+    match given {
+        Some(p) => host_program_at(p.into()),
+        None => idn_common::paths::helper("idn-plugin-host"),
     }
-    idn_common::paths::program_or_name("idn-plugin-host")
+}
+
+/// The host program at `program`, given by its path: run as it is, with no arguments
+/// before the host's own and nothing added to its environment.
+pub fn host_program_at(program: PathBuf) -> Helper {
+    Helper {
+        program,
+        before: Vec::new(),
+        env: Vec::new(),
+    }
 }
 
 /// A running plugin host.
@@ -247,16 +275,11 @@ fn trim_oldest<V>(res: &mut BTreeMap<u64, V>, keep: usize) -> Option<V> {
 }
 
 impl Host {
-    /// Starts the helper program `program`.
-    pub fn spawn(program: &Path) -> io::Result<Host> {
+    /// Starts the host program `program` ([`default_host_program`], [`host_program_at`]).
+    pub fn spawn(program: &Helper) -> io::Result<Host> {
         // (Ends with this process, a crash included: its input closing ends it too.)
-        let mut child = spawn_owned(
-            Command::new(program)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit()),
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", program.display())))?;
+        let mut child = spawn_owned(&mut host_command(program))
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", program.program.display())))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let alive = Arc::new(AtomicBool::new(true));
@@ -529,6 +552,15 @@ impl Drop for Host {
     }
 }
 
+/// The host program's command, its pipes made.
+fn host_command(program: &Helper) -> Command {
+    let mut c = program.command();
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    c
+}
+
 fn spawn_writer(stdin: ChildStdin, rx: Receiver<Msg>, alive: Arc<AtomicBool>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("idn-plugins-tx".into())
@@ -559,7 +591,10 @@ mod results_tests {
         assert_eq!(trim_oldest(&mut m, 8), None, "eight: none too old");
         m.insert(8, "y");
         assert_eq!(trim_oldest(&mut m, 8), Some("x"));
-        assert_eq!(m.keys().copied().collect::<Vec<_>>(), (1..9).collect::<Vec<_>>());
+        assert_eq!(
+            m.keys().copied().collect::<Vec<_>>(),
+            (1..9).collect::<Vec<_>>()
+        );
         // Blocks kept as they come: the last eight.
         let results: Results = Arc::default();
         for seq in 0..20 {
@@ -582,5 +617,46 @@ mod folder_tests {
         assert!(!in_plugin_folders("//server/share/x.clap"));
         let tmp = std::env::temp_dir();
         assert!(!in_plugin_folders(&tmp.display().to_string()));
+    }
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+
+    fn args(c: &Command) -> Vec<String> {
+        c.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A host program given by its path runs as it is; a helper set by a host program
+    /// gets its arguments before the host's own, and its environment.
+    #[test]
+    fn the_host_starts_with_the_helpers_arguments() {
+        let given = host_program_from(Some("/opt/x/idn-plugin-host".into()));
+        assert_eq!(given.program, PathBuf::from("/opt/x/idn-plugin-host"));
+        assert!(given.before.is_empty() && given.env.is_empty());
+        assert!(args(&host_command(&given)).is_empty());
+        assert_eq!(
+            args(&scan_command(&given, &["a.clap".into()])),
+            ["--scan", "a.clap"]
+        );
+        let set = Helper {
+            program: PathBuf::from("/opt/app/app"),
+            before: vec!["--idn-helper".into(), "idn-plugin-host".into()],
+            env: vec![("IDN_HELPER_PROGRAM".into(), "/opt/app/app".into())],
+        };
+        let c = host_command(&set);
+        assert_eq!(c.get_program(), "/opt/app/app");
+        assert_eq!(args(&c), ["--idn-helper", "idn-plugin-host"]);
+        assert!(
+            c.get_envs().any(|(k, v)| k == "IDN_HELPER_PROGRAM"
+                && v == Some(std::ffi::OsStr::new("/opt/app/app")))
+        );
+        assert_eq!(
+            args(&scan_command(&set, &["a.clap".into()])),
+            ["--idn-helper", "idn-plugin-host", "--scan", "a.clap"]
+        );
     }
 }

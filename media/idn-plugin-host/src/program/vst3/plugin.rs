@@ -5,9 +5,9 @@ use super::host_objects::{
     Changes, Edits, Frame, Handler, HostApp, NoEvents, process_context, stream_with,
 };
 use super::{Module, cstr, load, unhex, utf16};
-use crate::runloop::RunLoop;
-use crate::window::HostWindow;
-use crate::{Param, Plugin, Processor, ToAudio, Ui};
+use crate::program::runloop::RunLoop;
+use crate::program::window::HostWindow;
+use crate::program::{Param, Plugin, Processor, ToAudio, Ui};
 use idn_common::sync::LockOk as _;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
@@ -515,7 +515,7 @@ impl Plugin for Vst3 {
         if unsafe { view.isPlatformTypeSupported(platform) } != kResultOk {
             return Err(format!(
                 "this plugin can't show its window in a {} window",
-                crate::window::PLATFORM
+                crate::program::window::PLATFORM
             ));
         }
         let frame = ComWrapper::new(Frame {
@@ -569,7 +569,7 @@ impl Plugin for Vst3 {
 impl Processor for Vst3Processor {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let frames = frames.min(self.outbuf.first().map_or(0, Vec::len));
-        crate::copy_in(io, self.chans, &mut self.inbuf, frames);
+        crate::program::copy_in(io, self.chans, &mut self.inbuf, frames);
         // Changes from the desk and from the plugin's window; never waits for them.
         self.from_main.take_into(&mut self.pending);
         {
@@ -625,7 +625,7 @@ impl Processor for Vst3Processor {
         if r != kResultOk {
             return; // passed on unchanged
         }
-        crate::copy_out(&self.outbuf, io, self.chans, frames);
+        crate::program::copy_out(&self.outbuf, io, self.chans, frames);
     }
 }
 

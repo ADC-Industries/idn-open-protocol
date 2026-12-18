@@ -8,6 +8,12 @@ edition = "2024"
 # Never published to crates.io.
 publish = false
 
+# The program as a call (`idn_aoip::main_with`), for a host program that carries IDN's
+# helpers in its own executable; the program itself is `idn-aoip`.
+[lib]
+name = "idn_aoip"
+path = "src/lib.rs"
+
 [[bin]]
 name = "idn-aoip"
 path = "src/main.rs"

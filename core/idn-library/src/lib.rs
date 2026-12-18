@@ -129,11 +129,14 @@ pub mod kinds {
     pub const SPACE: &str = "idn.library.space";
     /// `{}` → the sync of chosen sets between campuses (`{"campus", "name",
     /// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "last_pass",
-    /// "campuses": [{"id", "name", "last_seen", "last_news"}], "fetching", "failed",
-    /// "needs_choice"}]}`; times in Unix ms: `last_pass` when this campus last finished a
-    /// pass of the set, `last_news` when something new from that campus was last read
-    /// here, both by this campus's clock; `last_seen` when that campus was last at the
-    /// place, by its own clock, written at most every 15 minutes); `{"set", "mode":
+    /// "passes", "to_send", "pending", "campuses": [{"id", "name", "last_seen",
+    /// "last_news"}], "fetching", "failed", "needs_choice"}]}`; `passes` the passes of the
+    /// set finished since the library started, `to_send` whether a change made here may
+    /// not be sent yet, `pending` about how many; times in Unix ms: `last_pass` when this
+    /// campus last finished a pass of the set, `last_news` when something new from that
+    /// campus was last read here, both by this campus's clock; `last_seen` when that
+    /// campus was last at the place, by its own clock, written at most every 15 minutes);
+    /// `{"set", "mode":
     /// "both"|"publish"|"take"|"off"}` syncs a top-level set or stops; `{"name"?,
     /// "index_in_hours"?, "folder"?, "on_demand"?}` its options (administrators).
     pub const SYNC: &str = "idn.library.sync";
@@ -143,17 +146,27 @@ pub mod kinds {
     /// yet (a library that syncs nothing yet is given the site's cloud remote within a
     /// minute of asking: ask again).
     pub const SYNC_PLACE: &str = "idn.library.sync_place";
-    /// `{"set"}` → `{"left": [{"id", "what": "item"|"set"|"entry", "name", "at"}]}`: what
-    /// this campus deleted in a synced set while deletes stay local, and the other
-    /// campuses may still have ([`SYNC`] with `"rejoin": [ids]` takes them again).
+    /// `{"set"}` → `{"left": [{"id", "what": "item"|"set"|"entry"|"folder"|"set_item",
+    /// "name", "at", "by", "everywhere": false}], "deleted": [{"id", "what", "name", "at",
+    /// "by", "campus", "everywhere"}]}`: `left`, what this campus deleted in a synced set
+    /// while deletes stay local, and the other campuses may still have ([`SYNC`] with
+    /// `"rejoin": [ids]` takes them again); `deleted`, what sync deleted here, another
+    /// campus's delete taken in (the last 500, oldest first, kept through a restart).
     pub const SYNC_LEFT: &str = "idn.library.sync_left";
     /// `{"id", "take": "theirs"|"mine"}` → the item as it is now: settles an item another
     /// campus changed while this one did too (`needs_choice`).
     pub const CHOOSE: &str = "idn.library.choose";
-    /// `{"holder", "how": "set"|"add"|"remove", "ids"?, "sets"?}` → `{"count"}`: the
-    /// items and sets `holder` keeps on this library's machine when it syncs on-demand
-    /// (fetched ahead; a pinned set's items and the sets under it).
+    /// `{"holder", "how": "set"|"add"|"remove", "ids"?, "sets"?, "kinds"?: {SET:
+    /// [kinds]}}` → `{"count"}`: the items and sets `holder` keeps on this library's
+    /// machine when it syncs on-demand (fetched ahead; a pinned set's items and the sets
+    /// under it; for `kinds`, only the content of the entries of those kinds in the set
+    /// and the sets under it). `{"holder", "how": "list"}` → `{"count", "ids", "sets",
+    /// "kinds"}`.
     pub const PINS: &str = "idn.library.pins";
+    /// `{"wait_s"?}` → the sync's state as [`SYNC`] answers it, once one index pass and
+    /// one files pass that started after the ask have finished (not a viewer); an error
+    /// when one failed, or none finished within `wait_s` (default 30, at most 600).
+    pub const SYNC_NOW: &str = "idn.library.sync_now";
     /// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`, `too_big` ones
     /// too) fetched now.
     pub const FETCH: &str = "idn.library.fetch";
@@ -189,7 +202,9 @@ pub mod kinds {
     /// "new_holder"?}` → the set.
     pub const SET_CHANGE: &str = "idn.library.set_change";
     /// `{"id", "holder"?, "rev"?, "how": "set"|"add"|"remove"|"move", "ids", "at"?,
-    /// "folder"?}` → the set (`folder`: where `add` puts new ones; else the set's top).
+    /// "folder"?, "everywhere"?}` → the set (`folder`: where `add` puts new ones; else the
+    /// set's top; `everywhere`: an item taken out of a synced set whose deletes stay
+    /// local leaves it at every campus, not at this one only).
     pub const SET_ITEMS: &str = "idn.library.set_items";
     /// `{"id", "holder"?, "with_children"?}` → `{"deleted": [ids]}`.
     pub const SET_DELETE: &str = "idn.library.set_delete";
@@ -2299,6 +2314,22 @@ mod tests {
                 .any(|(f, _)| f.ends_with(".held"))
         );
         assert!(put_from(&peer, json!({"id": &id, "file": "edit.cut.held"}), b"{}").is_err());
+        // A desk's question to its Node is its machine's own too.
+        recording::ask(&rec, "cut").unwrap();
+        recording::ask(&rec, "a-b_2").unwrap();
+        assert_eq!(recording::asked(&rec), ["a-b_2", "cut"]);
+        assert!(recording::ask_waiting(&rec, "cut"));
+        assert!(
+            !lib.recording_files(&id)
+                .unwrap()
+                .iter()
+                .any(|(f, _)| f.ends_with(".ask"))
+        );
+        assert!(recording::file_in(&rec, "edit.cut.ask").is_none());
+        assert!(put_from(&peer, json!({"id": &id, "file": "edit.cut.ask"}), b"").is_err());
+        recording::ask_done(&rec, "cut");
+        recording::ask_done(&rec, "a-b_2");
+        assert!(recording::asked(&rec).is_empty() && !recording::ask_waiting(&rec, "cut"));
         // Let go (named no more): free again, the mark gone.
         let v = hold(&peer, json!([]));
         assert_eq!(v["held"], json!([]));

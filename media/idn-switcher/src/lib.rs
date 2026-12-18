@@ -36,6 +36,7 @@ pub mod show;
 pub use idn_shq_gpu::idct;
 pub mod multiview;
 pub mod par;
+pub mod program;
 pub mod ptz;
 pub mod scene;
 pub mod service;

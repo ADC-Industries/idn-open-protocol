@@ -26,11 +26,17 @@ cargo build --locked --release "${GPU[@]}"
 # they are compiled; one that doesn't build is left out, not the build.
 cargo build --locked --release "${REST[@]}" --example avsync --example stream_log \
   --example beep_offset --example audio_chain --example mqtt --example mqtt_watch \
-  --example modbus_sim --example hosted_link || echo "lab tools: some left out" >&2
+  --example modbus_sim --example hosted_link --example site_viewer || echo "lab tools: some left out" >&2
 cargo build --locked --release "${GPU[@]}" --example va_gpu_check --example decode_bench \
   --example compose_bench || echo "lab tools (GPU): some left out" >&2
 cargo build --locked --release -p idn-open-protocol --features gpu --example gpu_recv \
   || echo "lab tools: gpu_recv left out" >&2
+# The helper host (the Node, the switcher and the display in one program), in a run of
+# its own: the switcher's GPU features stay out of the other runs. With the Node's ODBC,
+# as the Node program has it (the SQL module's workers are this program too).
+cargo build --locked --release -p idn-cli -p idn-node --features idn-node/odbc \
+  --example helper_host \
+  || echo "lab tools: helper_host left out" >&2
 # The Node with the SQL module's ODBC (unixODBC, libodbc2); the helper with remote
 # support's real screen capture (FFmpeg, from lib/). Each in a run of its own, so the Node
 # doesn't link FFmpeg (as on Windows) and the helper not libodbc.

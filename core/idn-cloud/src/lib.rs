@@ -24,6 +24,7 @@
 
 pub mod backup;
 pub mod drive;
+pub mod machine;
 pub mod place;
 pub mod rc;
 pub mod remote;
@@ -99,6 +100,7 @@ pub const LIBRARY_EXCLUDE: &[&str] = &[
     // (A desk's hold on an open edit list of a recording: empty, and held while open.)
     "/Recordings/*/edit.*.lock",
     "/Recordings/*/edit.*.held",
+    "/Recordings/*/edit.*.ask",
 ];
 
 /// What is said when rclone isn't where IDN puts it.

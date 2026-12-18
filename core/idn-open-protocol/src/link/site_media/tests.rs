@@ -98,7 +98,8 @@ fn a_viewer_takes_a_source_from_the_catalogue() {
             version: 1,
             limit_mbps: 12.0,
             opus: false,
-            aac: false
+            aac: false,
+            want: false
         }
     );
     // Wanted before it is offered: asked for once it is.
@@ -402,12 +403,42 @@ fn the_control_messages_read_as_the_session_writes_them() {
         limit_mbps: 40.0,
         opus: false,
         aac: false,
+        want: true,
     })
     .unwrap();
     assert_eq!(
         hello,
-        serde_json::json!({"t": "hello", "version": 1, "limit_mbps": 40.0, "opus": false, "aac": false})
+        serde_json::json!({"t": "hello", "version": 1, "limit_mbps": 40.0, "opus": false, "aac": false, "want": true})
     );
+    // (A hello from before `want`: it doesn't answer one.)
+    assert!(matches!(
+        serde_json::from_str::<Control>(r#"{"t":"hello","version":1}"#).unwrap(),
+        Control::Hello { want: false, .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(Control::Want {
+            source: "A (b)".into(),
+            size: Some((1920, 1080)),
+            every: None,
+        })
+        .unwrap(),
+        serde_json::json!({"t": "want", "source": "A (b)", "size": [1920, 1080], "every": null})
+    );
+    assert_eq!(
+        serde_json::from_str::<Control>(r#"{"t":"serving","source":"A (b)","fixed":true}"#)
+            .unwrap(),
+        Control::Serving {
+            source: "A (b)".into(),
+            size: None,
+            every: None,
+            fixed: true
+        }
+    );
+    assert_eq!(
+        ask_taken(Some((4, 4000)), Some(1)),
+        (Some((16, 4000)), None)
+    );
+    assert_eq!(ask_taken(None, Some(5000)), (None, Some(600)));
     let read = |s: &str| serde_json::from_str::<Control>(s).unwrap();
     assert_eq!(
         read(
@@ -481,4 +512,86 @@ fn the_control_messages_read_as_the_session_writes_them() {
             kind: StreamKind::Audio
         }
     );
+}
+
+/// What is asked of the wanted source goes to a far side whose hello said `want`: with the
+/// subscription (before its keyframe), again when it changes, and with nothing in it when
+/// the source is wanted as it is again; the answer reaches the reader.
+#[test]
+fn a_viewer_asks_a_far_side_that_answers_for_less() {
+    let (near, far) = pair();
+    let v = Viewer::start(near, 12.0).unwrap();
+    let mut f = Fake::on(far);
+    assert!(matches!(f.heard(), Control::Hello { .. }));
+    assert!(!v.asks());
+    f.say(&Control::Hello {
+        version: 1,
+        limit_mbps: 40.0,
+        opus: false,
+        aac: false,
+        want: true,
+    });
+    v.ask(Some((1920, 1080)), None);
+    v.want(Some(CAM));
+    f.catalogue(&[CAM]);
+    assert_eq!(f.heard(), Control::Subscribe { source: CAM.into() });
+    assert_eq!(
+        f.heard(),
+        Control::Want {
+            source: CAM.into(),
+            size: Some((1920, 1080)),
+            every: None
+        }
+    );
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+    assert!(v.asks());
+    // The same again says nothing; a change does.
+    v.ask(Some((1920, 1080)), Some(1));
+    v.ask(Some((1920, 1080)), Some(2));
+    assert_eq!(
+        f.heard(),
+        Control::Want {
+            source: CAM.into(),
+            size: Some((1920, 1080)),
+            every: Some(2)
+        }
+    );
+    f.say(&Control::Serving {
+        source: CAM.into(),
+        size: Some((1920, 1080)),
+        every: Some(2),
+        fixed: false,
+    });
+    let ViewerEvent::Serving { every, fixed, .. } =
+        event(&v, |e| matches!(e, ViewerEvent::Serving { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!((every, fixed), (Some(2), false));
+    v.ask(None, None);
+    assert_eq!(
+        f.heard(),
+        Control::Want {
+            source: CAM.into(),
+            size: None,
+            every: None
+        }
+    );
+}
+
+/// A far side whose hello didn't say `want` is never sent one.
+#[test]
+fn a_far_side_that_does_not_answer_is_not_asked() {
+    let (near, far) = pair();
+    let v = Viewer::start(near, 12.0).unwrap();
+    let mut f = Fake::on(far);
+    assert!(matches!(f.heard(), Control::Hello { .. }));
+    v.ask(Some((1280, 720)), Some(2));
+    v.want(Some(CAM));
+    f.catalogue(&[CAM]);
+    assert_eq!(f.heard(), Control::Subscribe { source: CAM.into() });
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+    v.ask(None, None);
+    v.want(None);
+    assert_eq!(f.heard(), Control::Unsubscribe { source: CAM.into() });
 }

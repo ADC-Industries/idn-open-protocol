@@ -26,7 +26,7 @@ idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] 
 idn-web = { path = "../../core/idn-web" }
 # The GPU source's device and its textures shared with OBS (MIT OR Apache-2.0).
 wgpu = "30.0.1"
-# The IDN Output settings page's API.
+# The outputs' settings and their local JSON API.
 serde_json = "1"
 
 # Keeping the plugin loaded until OBS ends (its threads may outlive OBS's unload).

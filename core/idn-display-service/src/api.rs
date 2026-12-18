@@ -16,17 +16,6 @@ use std::time::Duration;
 /// The header a change must carry (no cross-site form can send it).
 pub const HEADER: &str = idn_web::guard::DISPLAY.header;
 
-/// The network's front (tokens only: no password, so no login page).
-const LOGIN: web::ui::Login = web::ui::Login {
-    title: "IDN Display",
-    hint: None,
-    label: "Password",
-    header: HEADER,
-    who: "display",
-    console: false,
-    user: false,
-};
-
 /// Serves the API on 127.0.0.1:`port` (none: not on this machine), and on the network on
 /// `lan` once the machine is in a site (tokens can then be checked). The flag returned
 /// stops both when set (a program that ends with its process may ignore it).
@@ -131,7 +120,6 @@ impl Service {
         let me = self.clone();
         web::lan::front(
             self.lan.as_ref(),
-            &LOGIN,
             r,
             &|m| eprintln!("idn-display: {m}"),
             move |r, who| me.handle_as(r, who),

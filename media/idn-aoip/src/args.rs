@@ -56,9 +56,10 @@ pub(crate) struct Args {
     pub subscribe_from: Option<String>,
 }
 
-/// The options from the command line; `Err("")` for --help.
-pub(crate) fn parse(host: &str) -> Result<Args, String> {
-    parse_from(host, std::env::args().skip(1))
+/// The options from the command line's arguments (not the program's name); `Err("")`
+/// for --help.
+pub(crate) fn parse(host: &str, args: impl Iterator<Item = String>) -> Result<Args, String> {
+    parse_from(host, args)
 }
 
 fn parse_from(host: &str, args: impl Iterator<Item = String>) -> Result<Args, String> {

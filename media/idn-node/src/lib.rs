@@ -11,21 +11,30 @@ pub mod awake;
 pub mod cloud;
 #[doc(hidden)]
 pub mod drivers;
+/// `idn-node group-setup` / `group-remove`: the idn group on Windows.
+mod group_setup;
 pub mod host;
-pub mod link;
 #[doc(hidden)]
 pub mod ipc;
+pub mod link;
 pub mod media;
 pub mod pairs;
 #[doc(hidden)]
 pub mod panel;
 pub mod panel_state;
+/// The `idn-node` program as a call ([`program::main_at`]).
+pub mod program;
 /// The machine's routers, run in the Node's process (§N.29).
 mod routers;
 #[doc(hidden)]
 pub mod server;
 #[doc(hidden)]
 pub mod service;
+/// The `idn-session` program as a call ([`session_program::main_with`]).
+pub mod session_program;
+/// The setup commands (§N.2.1) and the link's own (`join --token`, `secret`, `module`,
+/// `token --new`, `polkit-check`).
+mod setup;
 #[doc(hidden)]
 pub mod virtual_screen;
 /// The services' supervisor, shared with `idn session` ([`idn_common::supervisor`]).

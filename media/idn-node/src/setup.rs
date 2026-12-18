@@ -43,8 +43,8 @@ impl Target {
     /// order).
     pub fn from_args(args: &mut idn_open_protocol::cli::Args) -> (Target, Vec<String>) {
         let mut t = Target {
-            state: idn_node::service::system_state_dir(),
-            listen: idn_node::link::service::listen_default(),
+            state: crate::service::system_state_dir(),
+            listen: crate::link::service::listen_default(),
             system: true,
         };
         let mut rest = Vec::new();
@@ -54,7 +54,7 @@ impl Target {
                     t.state = args.value::<String>("--state").into();
                     t.system = false;
                 }
-                "--user" => match idn_node::host::Place::user_state_dir() {
+                "--user" => match crate::host::Place::user_state_dir() {
                     Some(d) => {
                         t.state = d;
                         t.system = false;
@@ -123,7 +123,7 @@ pub fn secret_set(t: &Target, name: &str) -> io::Result<()> {
     if value.is_empty() {
         return Err(io::Error::other("no value on standard input"));
     }
-    if !idn_node::link::settings::valid_secret_name(name) {
+    if !crate::link::settings::valid_secret_name(name) {
         return Err(io::Error::other(format!(
             "{name:?}: a secret's name is letters, digits, -, _ and . (not first, not two together)"
         )));
@@ -145,7 +145,7 @@ pub fn secret_set(t: &Target, name: &str) -> io::Result<()> {
 pub fn module_set(t: &Target, name: &str, file: &Path) -> io::Result<()> {
     let text = std::fs::read_to_string(file)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
-    idn_node::link::settings::check(&text)?;
+    crate::link::settings::check(&text)?;
     let answer = call_waiting(
         t,
         "PUT",
@@ -211,14 +211,14 @@ pub fn update_carrier(t: &Target, rest: &[String]) -> io::Result<()> {
             return Err(idn_common::err::invalid_input("--clear takes nothing else"));
         }
         as_carrier_writer(&t.state)?;
-        idn_node::update::set_carrier(&t.state, None)?;
+        crate::update::set_carrier(&t.state, None)?;
         println!("no carrier: update offers are refused here");
         return Ok(());
     }
     let (Some(product), Some(key), Some(run)) = (product, key, run) else {
         if rest.is_empty() {
             as_carrier_writer(&t.state)?;
-            match idn_node::update::carrier(&t.state) {
+            match crate::update::carrier(&t.state) {
                 Some(c) => println!(
                     "carried by {} {} (key {}…), installs with: {}",
                     c.product,
@@ -234,7 +234,7 @@ pub fn update_carrier(t: &Target, rest: &[String]) -> io::Result<()> {
             "update carrier PRODUCT --key HEX --run \"COMMAND {package}\" [--installed-version V]",
         ));
     };
-    let c = idn_node::update::Carrier {
+    let c = crate::update::Carrier {
         product,
         key,
         run,
@@ -242,7 +242,7 @@ pub fn update_carrier(t: &Target, rest: &[String]) -> io::Result<()> {
     };
     c.check()?;
     as_carrier_writer(&t.state)?;
-    idn_node::update::set_carrier(&t.state, Some(&c))?;
+    crate::update::set_carrier(&t.state, Some(&c))?;
     println!(
         "carried by {}: its releases are installed with its command",
         c.product
@@ -287,12 +287,12 @@ fn as_carrier_writer(dir: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let system = idn_node::service::system_state_dir();
+        let system = crate::service::system_state_dir();
         let same = |a: &Path, b: &Path| {
             a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
         };
         if same(dir, &system) {
-            if !idn_node::ipc::elevated(std::process::id()) {
+            if !crate::ipc::elevated(std::process::id()) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "the carrier is registered by an administrator (elevated): its command runs as the Node's service",
@@ -375,7 +375,7 @@ pub fn new_token(t: &Target, rest: &[String]) -> io::Result<()> {
             )));
         }
     }
-    idn_node::link::local_api::token(&dir)?;
+    crate::link::local_api::token(&dir)?;
     println!(
         "a new API token is in {}: restart the Node (its service) to use it, and give it to the programs that use the local API",
         path.display()
@@ -387,7 +387,7 @@ pub fn new_token(t: &Target, rest: &[String]) -> io::Result<()> {
 /// UNIT? Yes (exit 0) only when root's actions file has an action for it. Asked as
 /// polkit's own user: reads that file only, touches no state, logs nothing.
 pub fn polkit_check(args: &[String]) -> ! {
-    let file = idn_node::link::actions::root_file()
+    let file = crate::link::actions::root_file()
         .unwrap_or_else(|| PathBuf::from("/etc/idn-node/actions.toml"));
     // A service named by an alias: its unit's own name, as systemd says (only the names
     // in root's file are looked up; `--` so a name can't be an option).
@@ -402,9 +402,9 @@ pub fn polkit_check(args: &[String]) -> ! {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    let ok = idn_node::link::actions::load_root_file(&file).is_ok_and(|actions| match args {
-        [w] => idn_node::link::actions::allowed(&actions, w, None),
-        [w, unit] => idn_node::link::actions::allowed_with(&actions, w, Some(unit), canonical),
+    let ok = crate::link::actions::load_root_file(&file).is_ok_and(|actions| match args {
+        [w] => crate::link::actions::allowed(&actions, w, None),
+        [w, unit] => crate::link::actions::allowed_with(&actions, w, Some(unit), canonical),
         _ => false,
     });
     std::process::exit(if ok { 0 } else { 1 })
@@ -557,7 +557,7 @@ fn service_listens(t: &Target) -> io::Result<bool> {
     use windows_service::service::ServiceAccess;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     let listen = t.listen;
-    let holder = idn_node::link::peer::listener_pid(listen).map_err(|e| {
+    let holder = crate::link::peer::listener_pid(listen).map_err(|e| {
         io::Error::other(format!(
             "which program holds port {} couldn't be checked ({e}): nothing sent",
             listen.port()

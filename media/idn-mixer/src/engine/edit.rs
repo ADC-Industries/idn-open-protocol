@@ -163,6 +163,33 @@ fn still_there(_: &File, path: &Path) -> bool {
     path.is_file()
 }
 
+/// How long the Node keeping a mirror is waited for when asked about a list
+/// ([`ask_node`]): it answers between two steps of its mirror.
+#[cfg(not(test))]
+const ASK_WAIT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const ASK_WAIT: Duration = Duration::from_millis(400);
+
+/// The Node keeping the mirror in `dir` asked about the list `name`, and waited for:
+/// from then the list is here when the library has it, and marked when another machine
+/// has it open. Refused when the Node didn't answer in [`ASK_WAIT`].
+fn ask_node(dir: &Path, name: &str) -> Result<(), String> {
+    use idn_library::recording as rec;
+    rec::ask(dir, name).map_err(|e| format!("the edit list's question: {e}"))?;
+    let until = Instant::now() + ASK_WAIT;
+    while rec::ask_waiting(dir, name) {
+        if Instant::now() >= until {
+            rec::ask_done(dir, name);
+            return Err(format!(
+                "the edit list {name}: the library was not asked in time (the recording \
+                 is still being taken); try again"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 /// Said when another desk holds the list `name`.
 fn held_elsewhere(name: &str) -> String {
     format!("the edit list {name} is open on another desk of this machine")
@@ -663,6 +690,11 @@ impl Console {
             return Err(format!("name: {NAME_WORDS}"));
         }
         let max = self.shared.desk.lock_ok().settings().edit_history_max;
+        // (One this machine hasn't may be in the library since a moment, or open on
+        // another machine: on a mirror the Node asks the library before one is made.)
+        if self.shared.cfg.mirror && self.edit_found(&here, n).is_none() {
+            ask_node(&here.dir, n)?;
+        }
         let mut slot = self.shared.edits.open.lock_ok();
         let elsewhere = |at: Store| {
             format!(
@@ -685,7 +717,11 @@ impl Console {
         // list made here meanwhile would be a second one of its name.)
         let held = || idn_library::recording::held_by(&here.dir, n).map(|by| held_on(n, &by));
         let store = match (found, store) {
-            (Some(f), Some(s)) if f != s => return Err(elsewhere(f)),
+            // (One in the library another machine has open: said so first.)
+            (Some(f), Some(s)) if f != s => {
+                let open_there = if f == Store::Library { held() } else { None };
+                return Err(open_there.unwrap_or_else(|| elsewhere(f)));
+            }
             (Some(f), _) => f,
             (None, None) => return Err(held().unwrap_or_else(|| not_made(n))),
             (None, Some(s)) => match held() {

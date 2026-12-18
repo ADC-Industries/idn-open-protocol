@@ -111,7 +111,8 @@ impl Session {
 /// sources' reservations and this one's own sound (`beside`), at least [`MIN_VIDEO`]. (A
 /// source's sound was left out of its reservation.)
 pub(super) fn video_share(want: u64, limit: u64, others: u64, beside: u64) -> u64 {
-    want.min(limit.saturating_sub(others).saturating_sub(beside)).max(MIN_VIDEO)
+    want.min(limit.saturating_sub(others).saturating_sub(beside))
+        .max(MIN_VIDEO)
 }
 
 /// What a source sends beside the link's encoder (sound, metadata; all of it for one that

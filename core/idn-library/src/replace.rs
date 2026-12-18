@@ -468,25 +468,7 @@ impl LibraryServer {
         if let Some(o) = req.as_object_mut() {
             o.remove("content");
         }
-        // Tried now, so a request that can't go through is refused before its file comes
-        // (tried again, for real, once it is in).
-        let folder = {
-            let ix = self.index.lock_ok();
-            let (_, folder) = ix.folder_place(&c.folder)?;
-            let item = if make {
-                None
-            } else {
-                entry_item_now(&ix, who, &req)?
-            };
-            match item {
-                Some(i) => {
-                    ix.may_replace(&ix.items[&i])?;
-                    trial(&ix, who, false, &req, None, true)?;
-                }
-                None => trial(&ix, who, make, &req, Some(STAND_IN), false)?,
-            }
-            folder
-        };
+        let folder = self.entry_content_tried(who, make, &req, &c.folder)?;
         match c.bytes {
             Some(b) => {
                 let (tmp, sha) = self.inline_file(&b)?;
@@ -503,6 +485,99 @@ impl LibraryServer {
                 self.offer(from, c.name, folder, c.size, Some(then))
             }
         }
+    }
+
+    /// Request `req` (an entry made or changed with a file, its `content` taken out)
+    /// tried now, so one that can't go through is refused before its file comes (tried
+    /// again, for real, once it is in). The library folder `folder` names, as kept.
+    fn entry_content_tried(
+        &self,
+        who: &Caller,
+        make: bool,
+        req: &Value,
+        folder: &str,
+    ) -> Result<String, String> {
+        let ix = self.index.lock_ok();
+        let (_, folder) = ix.folder_place(folder)?;
+        let item = if make {
+            None
+        } else {
+            entry_item_now(&ix, who, req)?
+        };
+        match item {
+            Some(i) => {
+                ix.may_replace(&ix.items[&i])?;
+                trial(&ix, who, false, req, None, true)?;
+            }
+            None => trial(&ix, who, make, req, Some(STAND_IN), false)?,
+        }
+        Ok(folder)
+    }
+
+    /// An entry made with the file at `path` on the library's machine as its content,
+    /// both at once (copied in; the file stays where it is), whatever its size: `v` as
+    /// `set_entry_make`'s request without `item` (`{"set", "kind", "name", "data"?,
+    /// "folder"?, "at"?, "holder"?}`), with `"content": {"name"?, "folder"?}` for the
+    /// item's file name (none: the file's own) and its library folder ("" the top), and
+    /// `"as": {"role", "user"}` for who it is made for ([`Caller::local`]). The entry.
+    /// For a program hosting the library.
+    pub fn set_entry_make_from(&self, v: &Value, path: &Path) -> Result<Value, String> {
+        self.entry_from(true, v, path)
+    }
+
+    /// An entry changed with the file at `path` as its content, as
+    /// [`set_entry_make_from`](Self::set_entry_make_from): `v` as `set_entry_change`'s
+    /// request without `item` (`{"set", "id", "rev"?, …}`). An entry whose item is in the
+    /// library has that item's bytes replaced (the old ones kept as a version, the item's
+    /// file keeping its name and place); otherwise a new item is made of the file. The
+    /// entry.
+    pub fn set_entry_change_from(&self, v: &Value, path: &Path) -> Result<Value, String> {
+        self.entry_from(false, v, path)
+    }
+
+    fn entry_from(&self, make: bool, v: &Value, path: &Path) -> Result<Value, String> {
+        let who = Caller::local(v);
+        if who.role == "viewer" {
+            return Err(VIEWER.into());
+        }
+        if v.get("item").is_some() {
+            return Err("item or the file, not both".into());
+        }
+        let c = &v["content"];
+        if !(c.is_null() || c.is_object()) {
+            return Err("content: {\"name\"?, \"folder\"?}".into());
+        }
+        let name = match c["name"].as_str() {
+            Some(n) => n.to_owned(),
+            None => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        let name = crate::safe_file_name(&name)
+            .filter(|n| crate::filekinds::upload_name_ok(n))
+            .ok_or("content.name: a file name the library takes (not hidden, not a temp file)")?;
+        let mut req = v.clone();
+        if let Some(o) = req.as_object_mut() {
+            o.remove("content");
+            o.remove("as");
+        }
+        let folder =
+            self.entry_content_tried(&who, make, &req, c["folder"].as_str().unwrap_or(""))?;
+        let dir = self.dir.join(META_DIR).join(INCOMING_DIR);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let tmp = dir.join(format!(
+            "entry-{}",
+            idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
+        ));
+        let sha = std::fs::copy(path, &tmp)
+            .and_then(|_| index::sha256_of(&tmp, 0))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("{}: {e}", path.display())
+            })?;
+        self.entry_content_in(&who, make, &req, &name, &folder, &tmp, &sha)
+            .map(|(_, entry)| entry)
     }
 
     /// The entry of request `v` made or changed with `file` (its SHA-256 `sha`) as its
@@ -636,6 +711,16 @@ impl LibraryServer {
                 Err(e) => kept.push(json!({"id": i, "why": e})),
             }
         }
+        // (Who deleted the entries and items, and whether for every campus: told to the
+        // sync with the index still held.)
+        let gone: Vec<String> = answer["deleted"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .chain(trashed.iter().cloned())
+            .collect();
+        self.sync.deleted_by(&gone, &by, v["everywhere"] == true);
         answer["trashed"] = json!(trashed);
         if !kept.is_empty() {
             answer["kept"] = json!(kept);
@@ -1178,6 +1263,66 @@ mod tests {
         assert_eq!(lib.catalog().items.len(), items);
         assert!(!lib.dir.join("Shows/Other.pptx").exists());
         assert_eq!(entries(&lib, &set).len(), 1);
+        drop(lib);
+    }
+
+    /// The host's program makes and changes an entry with a file from a path, of any
+    /// size, in one call: the item made of a copy (the file stays), under the file's own
+    /// name unless one is given, one record; a change replaces the item's bytes and keeps
+    /// the old ones. One refused leaves no file and no item.
+    #[test]
+    fn the_host_makes_an_entry_with_a_file_from_a_path() {
+        let base = TempDir::new("lib-replace-entry-from");
+        let (lib, _) = library(&base);
+        let set = make_set(&lib);
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let big = vec![7u8; MAX_INLINE_BYTES + 10];
+        let path = outside.join("Welcome.pptx");
+        std::fs::write(&path, &big).unwrap();
+        let entry = lib
+            .set_entry_make_from(
+                &json!({"set": set, "kind": "presentation", "name": "Welcome",
+                    "content": {"folder": "Shows"}}),
+                &path,
+            )
+            .unwrap();
+        let item = entry["item"].as_str().unwrap().to_owned();
+        assert_eq!(lib.rel_path(&item).unwrap(), "Shows/Welcome.pptx");
+        assert_eq!(bytes_of(&lib, &item), big);
+        assert!(path.is_file(), "the file given stays");
+        let last = records(&lib).pop().unwrap();
+        assert_eq!(last["item"]["id"], json!(item));
+        assert_eq!(last["set_parts"]["entries"][0]["name"], "Welcome");
+        // Changed with another file: the same item, new bytes, the old kept.
+        let next = outside.join("next.bin");
+        std::fs::write(&next, b"second").unwrap();
+        let changed = lib
+            .set_entry_change_from(
+                &json!({"set": set, "id": entry["id"], "rev": entry["rev"]}),
+                &next,
+            )
+            .unwrap();
+        assert_eq!(changed["item"], json!(item));
+        assert_eq!(bytes_of(&lib, &item), b"second");
+        assert_eq!(lib.rel_path(&item).unwrap(), "Shows/Welcome.pptx");
+        assert_eq!(versions(&lib, &item).len(), 1);
+        // Refused: a viewer, an item named too, a kind that isn't one, no such file.
+        let items = lib.catalog().items.len();
+        let ask = |v: Value, p: &Path| lib.set_entry_make_from(&v, p);
+        let viewer = json!({"set": set, "kind": "presentation", "name": "x",
+            "as": {"role": "viewer"}});
+        assert_eq!(ask(viewer, &next).unwrap_err(), VIEWER);
+        let both = json!({"set": set, "kind": "presentation", "name": "x", "item": item});
+        assert!(ask(both, &next).is_err());
+        let bad = json!({"set": set, "kind": "Not A Kind", "name": "x"});
+        assert!(ask(bad, &next).is_err());
+        let ok = json!({"set": set, "kind": "presentation", "name": "x"});
+        assert!(ask(ok, &outside.join("none.bin")).is_err());
+        assert_eq!(lib.catalog().items.len(), items);
+        assert_eq!(entries(&lib, &set).len(), 1);
+        let incoming = lib.dir.join(META_DIR).join(INCOMING_DIR);
+        assert_eq!(std::fs::read_dir(incoming).map_or(0, |d| d.count()), 0);
         drop(lib);
     }
 

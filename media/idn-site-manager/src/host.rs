@@ -88,7 +88,7 @@ pub struct Config {
 /// How the link component runs inside the Site Manager ([`Config::link`]).
 #[derive(Debug, Clone)]
 pub struct LinkComponent {
-    /// Its HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`, `/voice`, `/screen`):
+    /// Its HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`, `/voice`):
     /// `IDN_HTTP`, 0.0.0.0:8080 by default; what a tunnel points at.
     pub http: std::net::SocketAddr,
     /// The application's API key for `/api/…` (`Authorization: Bearer …`).

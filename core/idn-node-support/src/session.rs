@@ -129,7 +129,7 @@ fn run(cfg: Config, stop: &AtomicBool) {
     };
     // The Node the services' lines go to, while there is one.
     let log_node: Arc<Mutex<Option<Arc<Node>>>> = Arc::default();
-    let mut sup = Supervisor::new(Supervisor::idn_next_to_me());
+    let mut sup = Supervisor::idn();
     if let Some(e) = &cfg.endpoint {
         sup = sup.env("IDN_NODE", e);
     }
@@ -187,7 +187,9 @@ fn run(cfg: Config, stop: &AtomicBool) {
                 let asked = s
                     .child("pairs")
                     .and_then(|p| p.child("incoming"))
-                    .and_then(|w| Some((w.attr("code").map(str::to_owned), w.attr("by")?.to_owned())));
+                    .and_then(|w| {
+                        Some((w.attr("code").map(str::to_owned), w.attr("by")?.to_owned()))
+                    });
                 match asked {
                     Some((code, by)) => {
                         // (Told once a request: by its code, else by who asks.)
@@ -365,8 +367,9 @@ impl Drop for SessionGuard {
 }
 
 /// `idn …` with no window (Windows), its output within 10 s; the agent's Node, when set.
+/// (`idn` as IDN's helper of that name: `idn_common::paths::helper`.)
 fn idn_output(endpoint: Option<&str>, args: &[&str]) -> Option<std::process::Output> {
-    let mut cmd = std::process::Command::new(Supervisor::idn_next_to_me());
+    let mut cmd = idn_common::paths::helper("idn").command();
     cmd.args(args);
     if let Some(e) = endpoint {
         cmd.env("IDN_NODE", e);
@@ -568,10 +571,12 @@ pub fn start_user_node() -> bool {
         }
         *last = Some(Instant::now());
     }
-    let Some(node) = idn_common::paths::find_program("idn-node", false) else {
+    // `idn-node` in IDN's programs folder, or the host program that carries it.
+    let node = idn_common::paths::helper("idn-node");
+    if !node.program.is_file() {
         return false;
-    };
-    std::process::Command::new(node)
+    }
+    node.command()
         .args(["run", "--user"])
         .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())

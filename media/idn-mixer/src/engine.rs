@@ -103,8 +103,8 @@ pub struct ConsoleConfig {
     pub machine_rate: Option<u32>,
     /// Where snapshots are kept (`snapshots.json`); `None`: in memory only.
     pub state_dir: Option<PathBuf>,
-    /// The plugin host program; `None`: `idn-plugin-host` next to this program (or
-    /// `IDN_PLUGIN_HOST`).
+    /// The plugin host program, run as it is; `None`: `IDN_PLUGIN_HOST`, else the helper
+    /// `idn-plugin-host` (`idn_plugin_host::default_host_program`).
     pub plugin_host: Option<PathBuf>,
     /// A sound card's inputs on the desk's channels, and the desk's outputs on a card,
     /// directly (§M.6).
@@ -137,6 +137,10 @@ pub struct ConsoleConfig {
     /// no endpoints, no IEM flow, no Node, no X32, no network-audio device. Its outputs
     /// go to `card_out` at most.
     pub offline: bool,
+    /// An offline desk's recording folder is a mirror the machine's Node keeps of one
+    /// in the site's library (idn-node.md §N.49): the Node is asked about an edit list
+    /// before it is made (`idn_library::recording::ask`).
+    pub mirror: bool,
     /// Where an offline desk's exports stored on this machine go, a folder each (outside
     /// the media library: one in it is refused); `None`: `exports` in the state directory
     /// (without one, in the desk program's folder).
@@ -175,6 +179,7 @@ impl Default for ConsoleConfig {
             iem: Default::default(),
             token_check: None,
             offline: false,
+            mirror: false,
             exports: None,
             versions: None,
         }

@@ -106,7 +106,7 @@ impl Tenants {
     }
 
     /// Adds a tenant: requests for `host` (any case, any port) go to `sm` from now on,
-    /// through its own routes (the API, `/healthz`, `/idn/link`, the screen viewer; never
+    /// through its own routes (the API, `/healthz`, `/idn/link`; never
     /// Voice, which listens on ports and reads settings that are the process's, not a
     /// tenant's).
     /// Refused: a host already taken, a Site Manager on a volume another tenant has, an

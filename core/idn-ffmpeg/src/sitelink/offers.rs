@@ -40,9 +40,9 @@ impl Session {
     /// Server each asks), when the list changed.
     pub(super) fn send_catalogue(&self, browsers: &[(Option<String>, Arc<Browser>)]) {
         let offered = offered_here().lock_ok().clone();
-        let found = browsers.iter().flat_map(|(server, b)| {
-            b.sources().into_iter().map(move |s| (server.clone(), s))
-        });
+        let found = browsers
+            .iter()
+            .flat_map(|(server, b)| b.sources().into_iter().map(move |s| (server.clone(), s)));
         let now = catalogue_of(found, &offered, &self.settings.groups);
         let mut last = self.catalogue.lock_ok();
         if *last != now {

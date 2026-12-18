@@ -447,13 +447,79 @@ async fn serve_api(
     }
 }
 
-/// `idn-session.exe`, in IDN's programs folder.
-#[cfg(windows)]
-pub fn session_exe() -> std::path::PathBuf {
-    idn_common::paths::program_or_name("idn-session")
+/// How `idn-session` is started: `idn-session.exe` in IDN's programs folder, or the one
+/// program a host set for its helpers (`idn_common::paths::helper`).
+pub fn session_helper() -> idn_common::paths::Helper {
+    idn_common::paths::helper("idn-session")
 }
 
-/// Keeps the desktop worker (`idn-session.exe --desktop`, next to this program) running
+/// `helper`'s program and the arguments before its own as the start of a Windows command
+/// line: the program always in quotes, each argument quoted as the C runtime reads it
+/// back.
+#[cfg(any(windows, test))]
+pub fn command_line(helper: &idn_common::paths::Helper) -> String {
+    let mut line = format!("\"{}\"", helper.program.display());
+    for a in &helper.before {
+        line.push(' ');
+        line.push_str(&quote_arg(a));
+    }
+    line
+}
+
+/// One argument for a Windows command line: as it is when nothing in it needs quotes,
+/// else in quotes with its quotes and the backslashes before them (or before the closing
+/// quote) escaped.
+#[cfg(any(windows, test))]
+fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return a.to_owned();
+    }
+    let mut q = String::from('"');
+    let mut slashes = 0usize;
+    for c in a.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                q.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                q.push('"');
+                slashes = 0;
+            }
+            _ => {
+                q.extend(std::iter::repeat_n('\\', slashes));
+                q.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    q.extend(std::iter::repeat_n('\\', slashes * 2));
+    q.push('"');
+    q
+}
+
+/// The process name and command-line pattern of a desktop worker started as `helper`
+/// (`idn-session.exe` and `*--desktop*` by default), for ending one left running; `None`
+/// when the program's file name has characters that can't go into the query as they are.
+#[cfg(any(windows, test))]
+fn leftover_worker_match(helper: &idn_common::paths::Helper) -> Option<(String, String)> {
+    let name = helper.program.file_name()?.to_str()?.to_owned();
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+    };
+    if !plain(&name) || !helper.before.iter().all(|a| plain(a)) {
+        return None;
+    }
+    let mut like = String::from("*");
+    for a in &helper.before {
+        like.push_str(a);
+        like.push('*');
+    }
+    like.push_str("--desktop*");
+    Some((name, like))
+}
+
+/// Keeps the desktop worker (`idn-session.exe --desktop`, [`session_helper`]) running
 /// in the active console session, each launch with a one-time secret in its environment
 /// noted in `launches` (the local API takes that worker only, from that process); it
 /// stops when the returned supervisor is dropped (the service ends). Nothing of the
@@ -464,38 +530,89 @@ fn start_desktop_worker(
     listen: SocketAddr,
     launches: Arc<crate::link::worker::Launches>,
 ) -> crate::link::session::HelperSupervisor {
+    let helper = session_helper();
     let cmdline = format!(
-        "\"{}\" --desktop --state \"{}\" --node http://{listen}",
-        session_exe().display(),
+        "{} --desktop --state \"{}\" --node http://{listen}",
+        command_line(&helper),
         state.display()
     );
     // A desktop worker left by a service that ended without stopping it (a crash, a
     // kill): ended first, not run twice beside the new one. (Only the desktop workers:
     // the session agents, `idn-session` without `--desktop`, keep running.) At most ten
     // seconds: a stalled query doesn't hold the link and the local API from starting.
-    {
+    if let Some((name, like)) = leftover_worker_match(&helper) {
         use idn_common::cmd::RunWithin;
         use std::os::windows::process::CommandExt;
+        let query = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name='{name}'\" | \
+             Where-Object {{ $_.CommandLine -like '{like}' }} | \
+             Invoke-CimMethod -Name Terminate | Out-Null"
+        );
         let ended = std::process::Command::new(crate::service::powershell())
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='idn-session.exe'\" | \
-                 Where-Object { $_.CommandLine -like '*--desktop*' } | \
-                 Invoke-CimMethod -Name Terminate | Out-Null",
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &query])
             .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
             .output_within(std::time::Duration::from_secs(10));
         if let Err(e) = ended {
-            say(&format!("the desktop workers left running weren't ended: {e}"));
+            say(&format!(
+                "the desktop workers left running weren't ended: {e}"
+            ));
         }
     }
-    crate::link::session::HelperSupervisor::start_desktop(cmdline, launches)
+    crate::link::session::HelperSupervisor::start_desktop(cmdline, helper.env, launches)
 }
 
 #[cfg(test)]
 mod tests {
+    use idn_common::paths::Helper;
+    use std::path::PathBuf;
+
+    /// The session helper's program and arguments on a Windows command line, and how a
+    /// desktop worker left running is told apart.
+    #[test]
+    fn the_session_helper_is_started_with_its_arguments() {
+        // (Paths with `/`: a separator on every system the tests run on.)
+        let own = Helper {
+            program: PathBuf::from("C:/Program Files/IDN/idn-session.exe"),
+            before: Vec::new(),
+            env: Vec::new(),
+        };
+        assert_eq!(
+            super::command_line(&own),
+            r#""C:/Program Files/IDN/idn-session.exe""#
+        );
+        assert_eq!(
+            super::leftover_worker_match(&own),
+            Some(("idn-session.exe".into(), "*--desktop*".into()))
+        );
+        let hosted = Helper {
+            program: PathBuf::from("C:/App/app.exe"),
+            before: vec!["--idn-helper".into(), "idn-session".into()],
+            env: vec![("IDN_HELPER_PROGRAM".into(), "C:/App/app.exe".into())],
+        };
+        assert_eq!(
+            super::command_line(&hosted),
+            r#""C:/App/app.exe" --idn-helper idn-session"#
+        );
+        assert_eq!(
+            super::leftover_worker_match(&hosted),
+            Some((
+                "app.exe".into(),
+                "*--idn-helper*idn-session*--desktop*".into()
+            ))
+        );
+        // Arguments with spaces, quotes and backslashes, as the C runtime reads them.
+        assert_eq!(super::quote_arg("a b"), r#""a b""#);
+        assert_eq!(super::quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(super::quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
+        assert_eq!(super::quote_arg(""), r#""""#);
+        // Nothing odd goes into the query.
+        let odd = Helper {
+            before: vec!["it's".into()],
+            ..hosted
+        };
+        assert_eq!(super::leftover_worker_match(&odd), None);
+    }
+
     /// The local API listens on loopback only.
     #[test]
     fn the_api_listens_on_loopback_only() {

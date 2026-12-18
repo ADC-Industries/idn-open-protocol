@@ -8,6 +8,10 @@ edition = "2024"
 # Never published to crates.io.
 publish = false
 
+[lib]
+name = "idn_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "idn"
 path = "src/main.rs"
@@ -36,5 +40,11 @@ idn-asio-abi = { path = "../../core/idn-asio-abi" }
 libc = "0.2.191"
 
 [dev-dependencies]
+# The helper host example (examples/helper_host.rs): the Node and each helper's call.
+idn-node = { path = "../idn-node" }
+idn-plugin-host = { path = "../idn-plugin-host" }
+idn-switcher = { path = "../idn-switcher" }
+idn-display = { path = "../idn-display" }
+idn-aoip = { path = "../idn-aoip" }
 libc = "0.2.191"
 socket2 = { version = "0.6.5", features = ["all"] }

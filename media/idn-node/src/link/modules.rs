@@ -500,8 +500,9 @@ impl Supervisor {
             .as_ref()
             .filter(|c| c.enabled && !c.query.is_empty())
             .map(|c| {
-                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("idn-node"));
-                let workers = crate::link::sql::Workers::new(c, &loaded.secrets, &exe);
+                // `idn-node sql-worker`: this program, or the host program that carries it.
+                let node = crate::program::node_program();
+                let workers = crate::link::sql::Workers::new(c, &loaded.secrets, &node);
                 let e = crate::link::sql::Engine::new(
                     c.clone(),
                     loaded.secrets.clone(),

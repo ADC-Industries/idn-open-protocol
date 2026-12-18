@@ -7,12 +7,12 @@ use crate::desk::{
     BLOCK, BUS_STRIPS, Insert, Inserts, MAIN_CHAIN, PluginState, Settings, bus_strip,
     bus_strip_name, chain_strip, channel_chain, named_bus,
 };
+use idn_common::paths::Helper;
 use idn_common::sync::LockOk as _;
 use idn_plugin_host::Host;
 use idn_plugin_host::protocol::{ChainAudio, Running};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -247,7 +247,7 @@ impl Blame {
 
 /// The plugins of one desk.
 pub struct Plugins {
-    program: PathBuf,
+    program: Helper,
     host: Mutex<Option<Arc<Host>>>,
     /// What is built in the host now. Locked only for a moment, never across a request
     /// to the host (see [`Plugins::apply`]).
@@ -349,7 +349,9 @@ fn merge_in_place(
 const CRASHES_TO_GIVE_UP: usize = 3;
 
 impl Plugins {
-    pub fn new(program: PathBuf) -> Plugins {
+    /// The plugins of a desk whose host program is `program`
+    /// (`idn_plugin_host::default_host_program`, `idn_plugin_host::host_program_at`).
+    pub fn new(program: Helper) -> Plugins {
         Plugins {
             program,
             host: Mutex::new(None),
@@ -1218,12 +1220,15 @@ pub fn strip<'a>(s: &'a mut Settings, v: &Value) -> Result<(&'a mut Vec<Insert>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A stuck mark goes with its chain: once the chain isn't wanted, it no longer counts
     /// toward setting it aside (and ending the host).
     #[test]
     fn a_removed_chains_stuck_mark_goes() {
-        let p = Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host"));
+        let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+            "/nonexistent/idn-plugin-host",
+        )));
         p.stuck_since.lock_ok().insert(
             1,
             std::time::Instant::now() - std::time::Duration::from_secs(20),
@@ -1256,7 +1261,9 @@ mod tests {
     /// not `built`, while the host loads a plugin).
     #[test]
     fn the_panel_does_not_wait_for_an_apply() {
-        let p = Arc::new(Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host")));
+        let p = Arc::new(Plugins::new(idn_plugin_host::host_program_at(
+            PathBuf::from("/nonexistent/idn-plugin-host"),
+        )));
         p.built
             .lock_ok()
             .insert(1, chain(vec![insert("clap:/a#x", "s0", false)]));
@@ -1326,7 +1333,9 @@ mod tests {
     /// under way doesn't write back what it built in the old host.
     #[test]
     fn setting_aside_drops_all_and_moves_the_epoch() {
-        let p = Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host"));
+        let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+            "/nonexistent/idn-plugin-host",
+        )));
         p.built
             .lock_ok()
             .insert(3, chain(vec![insert("clap:/a#x", "s0", false)]));
@@ -1529,7 +1538,9 @@ mod tests {
     /// taken for open (the toggle closed a window that wasn't there).
     #[test]
     fn a_dropped_chains_windows_are_forgotten() {
-        let p = Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host"));
+        let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+            "/nonexistent/idn-plugin-host",
+        )));
         p.built
             .lock_ok()
             .insert(3, chain(vec![insert("clap:/a#x", "s0", false)]));
@@ -1543,7 +1554,9 @@ mod tests {
     /// plugin added to that strip isn't taken out for it.
     #[test]
     fn a_set_aside_plugin_shows_with_the_errors_but_does_not_refuse_new_ones() {
-        let p = Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host"));
+        let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+            "/nonexistent/idn-plugin-host",
+        )));
         p.notes
             .lock_ok()
             .insert(3, "clap:/b#y crashed the plugin host".into());

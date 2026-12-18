@@ -38,17 +38,6 @@ usage: idn data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-di
   audit.jsonl in the state directory (GET /api/v1/audit). A feed's address (and its
   redirects) is never read from this machine itself unless --local-feeds.";
 
-/// The network's front (tokens only: no password, so no login page).
-const LOGIN: web::ui::Login = web::ui::Login {
-    title: "IDN Data",
-    hint: None,
-    label: "Password",
-    header: web::guard::DATA.header,
-    who: "data",
-    console: false,
-    user: false,
-};
-
 /// How long an API session lasts.
 const SESSION: Duration = Duration::from_secs(12 * 3600);
 
@@ -238,7 +227,6 @@ pub fn main() {
             Arc::new(move |r: Request| {
                 web::lan::front(
                     app.lan.as_ref(),
-                    &LOGIN,
                     r,
                     &|m| eprintln!("idn-data: {m}"),
                     |r, who| serve(&app, r, Some(who)),

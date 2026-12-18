@@ -77,7 +77,7 @@ fn settles(desk: &mut Desk, want: f32) -> bool {
 #[test]
 fn inserts_run_in_the_plugin_host_and_survive_it() {
     let (host, key) = setup();
-    let plugins = Plugins::new(host);
+    let plugins = Plugins::new(idn_plugin_host::host_program_at(host));
     let mut s = Settings::new(2);
     s.channels[0].eq_on = false;
     s.channels[0].pan = -1.0;
@@ -214,7 +214,7 @@ fn a_plugin_outside_the_plugin_folders_is_not_loaded() {
         .unwrap();
     let moved = elsewhere.join("test-gain.clap");
     std::fs::copy(path.0, &moved).unwrap();
-    let plugins = Plugins::new(host);
+    let plugins = Plugins::new(idn_plugin_host::host_program_at(host));
     let mut s = Settings::new(2);
     s.channels[0].inserts.push(Insert {
         key: format!("clap:{}#{}", moved.display(), path.1),

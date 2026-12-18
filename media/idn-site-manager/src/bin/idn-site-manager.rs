@@ -17,8 +17,8 @@
 //! The link component is configured by these variables:
 //!
 //! - `IDN_HTTP`: its HTTP address (default `0.0.0.0:8080`): `/healthz`, the WebSocket
-//!   link at `/idn/link`, the API, `/mqtt`, `/voice`, the screen viewer. What a
-//!   Cloudflare Tunnel points at.
+//!   link at `/idn/link`, the API, `/mqtt`, `/voice`. What a Cloudflare Tunnel points
+//!   at.
 //! - `IDN_QUIC`: the UDP address for QUIC links (default `[::]:29206`, IPv6 and IPv4; `off` for none).
 //! - `IDN_PUBLIC_URLS`: the addresses tokens give machines, comma separated, e.g.
 //!   `wss://hub.example.com/idn/link,idn://hub.example.com:29206`.
@@ -711,9 +711,9 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     if let Some(pw) = idn_site_manager::env_site_password() {
         let replaced = idn_site_manager::users::replaces_another(sm.data_dir(), &pw);
         match sm.set_admin_password(&pw) {
-            Ok(()) => idn_open_protocol::log::log(
-                idn_site_manager::users::env_password_set_line(replaced),
-            ),
+            Ok(()) => idn_open_protocol::log::log(idn_site_manager::users::env_password_set_line(
+                replaced,
+            )),
             Err(e) => idn_open_protocol::log::log(&format!("site password not taken: {e}")),
         }
     }

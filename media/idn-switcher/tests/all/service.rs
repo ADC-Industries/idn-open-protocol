@@ -1057,25 +1057,12 @@ fn tokens_and_the_audit(svc: &std::sync::Arc<Service>) {
         "idn_switcher",
         "X-IDN-Switcher",
     ));
-    const LOGIN: web::ui::Login = web::ui::Login {
-        title: "IDN Switcher",
-        hint: None,
-        label: "Password",
-        header: "X-IDN-Switcher",
-        who: "switcher",
-        console: true,
-        user: false,
-    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handler: web::Handler = {
         let (svc, gate) = (svc.clone(), gate.clone());
-        Arc::new(move |r| {
-            web::lan::front(Some(&gate), &LOGIN, r, &|_| {}, |r, who| {
-                svc.handle_as(r, who)
-            })
-        })
+        Arc::new(move |r| web::lan::front(Some(&gate), r, &|_| {}, |r, who| svc.handle_as(r, who)))
     };
     web::serve(listener, None, handler, stop.clone()).unwrap();
     let make = |sub: &str, engine: &str, scope: Scope, iat: u64, k: &KeyFile| {

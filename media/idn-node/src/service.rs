@@ -47,10 +47,47 @@ const ACTIONS_DIR: &str = "/etc/idn-node";
 #[cfg(target_os = "linux")]
 const POLKIT_RULE: &str = "/usr/share/polkit-1/rules.d/50-idn-node.rules";
 
-/// The polkit rule's text, asking `exe polkit-check` (a JavaScript string, quoted).
+/// One argument as a JavaScript string, quoted.
 #[cfg(target_os = "linux")]
-fn polkit_rule(exe: &str) -> String {
-    let exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
+fn js_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// One word of a systemd unit's `ExecStart=`, quoted: systemd splits the line at spaces
+/// and expands `%` specifiers and `$` variables there.
+#[cfg(target_os = "linux")]
+fn exec_word(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+            .replace('$', "$$")
+    )
+}
+
+/// The Node's program (`node`, [`crate::program::node_program`]) with `args` as a systemd
+/// `ExecStart=` line: the program and the arguments before its own, each quoted.
+#[cfg(target_os = "linux")]
+fn exec_line(node: &idn_common::paths::Helper, args: &str) -> String {
+    let mut line = exec_word(&node.program.to_string_lossy());
+    for a in &node.before {
+        line.push(' ');
+        line.push_str(&exec_word(a));
+    }
+    format!("{line} {args}")
+}
+
+/// The polkit rule's text, asking the Node's program (`node`) `polkit-check`: the program
+/// and the arguments before its own, each a JavaScript string.
+#[cfg(target_os = "linux")]
+fn polkit_rule(node: &idn_common::paths::Helper) -> String {
+    let argv = std::iter::once(node.program.to_string_lossy().into_owned())
+        .chain(node.before.iter().cloned())
+        .chain(["polkit-check".to_owned()])
+        .map(|a| js_string(&a))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         r#"// IDN Node (idn-node.md §N.47.4; written by `idn-node service install`): its service
 // runs as the user idn-node, which may reboot the machine and restart a service only when
@@ -62,7 +99,7 @@ polkit.addRule(function (action, subject) {{
     }}
     var check = function (args) {{
         try {{
-            polkit.spawn(["{exe}", "polkit-check"].concat(args));
+            polkit.spawn([{argv}].concat(args));
             return true;
         }} catch (e) {{
             return false;
@@ -113,19 +150,11 @@ pub fn install() -> io::Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(io::Error::other("run `sudo idn-node service install`"));
     }
-    let exe = std::env::current_exe()?;
-    // The polkit rule asks this program (its path as it is).
-    write_conf(POLKIT_RULE, &polkit_rule(&exe.to_string_lossy()))?;
+    // This program, or the host program that carries it (its path as it is).
+    let node = crate::program::node_program();
+    write_conf(POLKIT_RULE, &polkit_rule(&node))?;
     std::fs::create_dir_all(ACTIONS_DIR)
         .map_err(|e| io::Error::new(e.kind(), format!("{ACTIONS_DIR}: {e}")))?;
-    // Quoted, `%` doubled: systemd splits ExecStart at spaces and expands `%` specifiers.
-    let exe = format!(
-        "\"{}\"",
-        exe.to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('%', "%%")
-    );
     // The group whose members' programs may use the Node (§N.3), and the service's account.
     sh("groupadd", &["-f", "--system", "idn"])?;
     // Real-time audio for the group's programs where RealtimeKit isn't there (a machine
@@ -178,15 +207,81 @@ pub fn install() -> io::Result<()> {
             ],
         )?;
     }
-    let unit = format!(
+    // Made now (as root, group `idn`), so the service can write in it.
+    if let Err(e) = crate::media::make_dir(&crate::media::media_dir(std::path::Path::new(""), true))
+    {
+        eprintln!("idn-node: the media folder: {e}");
+    }
+    std::fs::write(UNIT, unit_text(&node))?;
+    std::fs::write(
+        VSCREEN_PATH,
+        "[Unit]\nDescription=IDN Node virtual screens (the panel asks; idn-vscreen.service makes them)\n\n\
+         [Path]\nPathExists=/var/lib/idn-node/vscreen/apply\nUnit=idn-vscreen.service\n\n\
+         [Install]\nWantedBy=multi-user.target\n",
+    )?;
+    std::fs::write(VSCREEN_SERVICE, vscreen_text(&node))?;
+    sh("systemctl", &["daemon-reload"])?;
+    if !sh("systemctl", &["enable", "--now", "idn-vscreen.path"])? {
+        eprintln!(
+            "idn-node: systemctl could not start idn-vscreen.path: the panel can't make virtual screens"
+        );
+    }
+    if !sh("systemctl", &["enable", "--now", "idn-node.service"])? {
+        return Err(io::Error::other(
+            "systemctl could not start idn-node.service",
+        ));
+    }
+    println!("IDN Node installed and started (systemctl status idn-node).");
+    // The user who ran sudo can use it after logging in again.
+    if let Ok(u) = std::env::var("SUDO_USER")
+        && !u.is_empty()
+        && u != "root"
+        && sh("usermod", &["-aG", "idn", &u])?
+    {
+        println!("Added {u} to group idn: log out and in again for programs to reach the Node.");
+    }
+    println!("Other accounts (a presentation server's service user): usermod -aG idn ACCOUNT");
+    Ok(())
+}
+
+/// The root helper's unit that makes the virtual screens the panel asks for, run by the
+/// Node's program `node`.
+#[cfg(target_os = "linux")]
+fn vscreen_text(node: &idn_common::paths::Helper) -> String {
+    format!(
+        "[Unit]\nDescription=IDN Node virtual screen helper\n\n[Service]\nType=oneshot\n\
+         ExecStart={}\nTimeoutStartSec=15min\n",
+        exec_line(node, "virtual-screen apply /var/lib/idn-node/vscreen")
+    )
+}
+
+/// The service's unit, running the Node's program `node`. A host program that carries the
+/// Node gets its helper switches set here too, so the helpers the service starts are
+/// found the same way.
+#[cfg(target_os = "linux")]
+fn unit_text(node: &idn_common::paths::Helper) -> String {
+    let exec = exec_line(node, "run");
+    // (Quoted for systemd as `ExecStart=`'s words are; `$` is no variable here.)
+    let env: String = node
+        .env
+        .iter()
+        .map(|(k, v)| {
+            let kv = format!("{k}={v}")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            format!("Environment=\"{kv}\"\n")
+        })
+        .collect();
+    format!(
         "[Unit]
 Description=IDN Node (the machine's IDN site identity and its API)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart={exe} run
-User=idn-node
+ExecStart={exec}
+{env}User=idn-node
 Group=idn
 # The GPU (VA-API) for the site link's encoders (idn-remote.md X.12.1); the screens and
 # sound cards for the display service with no desktop (apps.display_boot, §D.8.9).
@@ -222,48 +317,7 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 "
-    );
-    // Made now (as root, group `idn`), so the service can write in it.
-    if let Err(e) = crate::media::make_dir(&crate::media::media_dir(std::path::Path::new(""), true))
-    {
-        eprintln!("idn-node: the media folder: {e}");
-    }
-    std::fs::write(UNIT, unit)?;
-    std::fs::write(
-        VSCREEN_PATH,
-        "[Unit]\nDescription=IDN Node virtual screens (the panel asks; idn-vscreen.service makes them)\n\n\
-         [Path]\nPathExists=/var/lib/idn-node/vscreen/apply\nUnit=idn-vscreen.service\n\n\
-         [Install]\nWantedBy=multi-user.target\n",
-    )?;
-    std::fs::write(
-        VSCREEN_SERVICE,
-        format!(
-            "[Unit]\nDescription=IDN Node virtual screen helper\n\n[Service]\nType=oneshot\n\
-             ExecStart={exe} virtual-screen apply /var/lib/idn-node/vscreen\nTimeoutStartSec=15min\n"
-        ),
-    )?;
-    sh("systemctl", &["daemon-reload"])?;
-    if !sh("systemctl", &["enable", "--now", "idn-vscreen.path"])? {
-        eprintln!(
-            "idn-node: systemctl could not start idn-vscreen.path: the panel can't make virtual screens"
-        );
-    }
-    if !sh("systemctl", &["enable", "--now", "idn-node.service"])? {
-        return Err(io::Error::other(
-            "systemctl could not start idn-node.service",
-        ));
-    }
-    println!("IDN Node installed and started (systemctl status idn-node).");
-    // The user who ran sudo can use it after logging in again.
-    if let Ok(u) = std::env::var("SUDO_USER")
-        && !u.is_empty()
-        && u != "root"
-        && sh("usermod", &["-aG", "idn", &u])?
-    {
-        println!("Added {u} to group idn: log out and in again for programs to reach the Node.");
-    }
-    println!("Other accounts (a presentation server's service user): usermod -aG idn ACCOUNT");
-    Ok(())
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -349,14 +403,18 @@ pub fn install() -> io::Result<()> {
     // The state directory holds the machine's keys: SYSTEM and administrators only (a
     // link or junction there refused: installing goes no further).
     idn_common::fsutil::lock_down_dir(&dir)?;
+    // This program, or the host program that carries it with the arguments before its own.
+    let node = crate::program::node_program();
+    let mut launch_arguments: Vec<OsString> = node.before.iter().map(OsString::from).collect();
+    launch_arguments.push(OsString::from("service"));
     let info = ServiceInfo {
         name: OsString::from(NAME),
         display_name: OsString::from("IDN Node"),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: std::env::current_exe()?,
-        launch_arguments: vec![OsString::from("service")],
+        executable_path: node.program,
+        launch_arguments,
         dependencies: vec![],
         account_name: None, // LocalSystem
         account_password: None,
@@ -487,4 +545,72 @@ pub fn run_as_service() -> io::Result<()> {
                 ))
         },
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use idn_common::paths::Helper;
+    use std::path::PathBuf;
+
+    fn plain() -> Helper {
+        Helper {
+            program: PathBuf::from("/usr/lib/idn/bin/idn-node"),
+            before: Vec::new(),
+            env: Vec::new(),
+        }
+    }
+
+    fn hosted() -> Helper {
+        Helper {
+            program: PathBuf::from("/opt/my app/app"),
+            before: vec!["--idn-helper".into(), "idn-node".into()],
+            env: vec![
+                ("IDN_HELPER_PROGRAM".into(), "/opt/my app/app".into()),
+                ("IDN_HELPER_ARGS".into(), "[\"--idn-helper\"]".into()),
+            ],
+        }
+    }
+
+    /// The service, the virtual screen helper and the polkit rule run the Node's program:
+    /// the program of its own, or the host's with the arguments before the Node's, each
+    /// quoted for systemd and for JavaScript.
+    #[test]
+    fn the_service_runs_the_program_or_the_host_with_its_arguments() {
+        let unit = super::unit_text(&plain());
+        assert!(
+            unit.contains("\nExecStart=\"/usr/lib/idn/bin/idn-node\" run\nUser=idn-node\n"),
+            "{unit}"
+        );
+        assert!(!unit.contains("IDN_HELPER_"));
+        assert!(
+            super::vscreen_text(&plain()).contains(
+                "\nExecStart=\"/usr/lib/idn/bin/idn-node\" virtual-screen apply /var/lib/idn-node/vscreen\n"
+            )
+        );
+        assert!(super::polkit_rule(&plain()).contains(
+            r#"polkit.spawn(["/usr/lib/idn/bin/idn-node", "polkit-check"].concat(args));"#
+        ));
+        let unit = super::unit_text(&hosted());
+        assert!(
+            unit.contains("\nExecStart=\"/opt/my app/app\" \"--idn-helper\" \"idn-node\" run\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("\nEnvironment=\"IDN_HELPER_PROGRAM=/opt/my app/app\"\n"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("\nEnvironment=\"IDN_HELPER_ARGS=[\\\"--idn-helper\\\"]\"\n"),
+            "{unit}"
+        );
+        assert!(super::vscreen_text(&hosted()).contains(
+            "\nExecStart=\"/opt/my app/app\" \"--idn-helper\" \"idn-node\" virtual-screen apply /var/lib/idn-node/vscreen\n"
+        ));
+        assert!(super::polkit_rule(&hosted()).contains(
+            r#"polkit.spawn(["/opt/my app/app", "--idn-helper", "idn-node", "polkit-check"].concat(args));"#
+        ));
+        // What systemd and JavaScript would read otherwise: escaped.
+        assert_eq!(super::exec_word(r#"a"b\c%d$e"#), r#""a\"b\\c%%d$$e""#);
+        assert_eq!(super::js_string(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
 }

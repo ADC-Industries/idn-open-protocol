@@ -45,6 +45,10 @@ pub fn room_for(free: Option<u64>, more: u64) -> Result<(), String> {
 }
 /// The longest a `changes` request waits for one.
 pub const CHANGES_WAIT: Duration = Duration::from_secs(25);
+/// How long a `sync_now` request waits for its passes when it doesn't say…
+pub const SYNC_NOW_WAIT: Duration = Duration::from_secs(30);
+/// …and the longest it may ask for.
+pub const SYNC_NOW_MOST: Duration = Duration::from_secs(600);
 /// The incoming folder inside [`META_DIR`]: uploads as they arrive.
 pub(crate) const INCOMING_DIR: &str = "incoming";
 /// Background changes (hashes, facts) are written at most this often: a big library's
@@ -295,6 +299,9 @@ pub struct LibraryServer {
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
     /// Sync of chosen sets with other campuses ([`crate::sync`]).
     pub(crate) sync: crate::sync::SetSync,
+    /// Passes of the sync asked for at once ([`sync_now`](Self::sync_now)), shared with
+    /// its two loops.
+    sync_wake: Arc<SyncWake>,
     /// Preview copies made here ([`make_previews`](Self::make_previews)): the videos to
     /// look at (from the first time it is turned on), whether it is on, the plan to be
     /// made again (the settings changed), why it waits (a program missing), and its
@@ -570,6 +577,7 @@ impl LibraryServer {
             held,
             admins: Mutex::new(None),
             sync: crate::sync::SetSync::open(dir, name),
+            sync_wake: Arc::default(),
             copies: OnceLock::new(),
             previews_on: AtomicBool::new(false),
             previews_replan: AtomicBool::new(false),
@@ -596,6 +604,7 @@ impl LibraryServer {
         for files in [false, true] {
             let weak = Arc::downgrade(&s);
             let stop = s.stop.clone();
+            let wake = s.sync_wake.clone();
             std::thread::Builder::new()
                 .name(
                     if files {
@@ -605,7 +614,7 @@ impl LibraryServer {
                     }
                     .into(),
                 )
-                .spawn(move || sync_loop(weak, stop, files))?;
+                .spawn(move || sync_loop(weak, stop, files, &wake))?;
         }
         Ok(s)
     }
@@ -1324,17 +1333,34 @@ impl LibraryServer {
         confirm: Option<&str>,
         seen: crate::merge::Rev,
     ) -> Result<Vec<String>, String> {
+        self.delete_for(id, by, confirm, seen, false)
+    }
+
+    /// [`delete_rev`](Self::delete_rev), for every campus when `everywhere` (sent as a
+    /// delete that travels, whatever this campus's own deletes do). Who deleted it, and
+    /// that, are told to the sync with the index still held: no pass sees the delete
+    /// without them.
+    pub(crate) fn delete_for(
+        &self,
+        id: &str,
+        by: &str,
+        confirm: Option<&str>,
+        seen: crate::merge::Rev,
+        everywhere: bool,
+    ) -> Result<Vec<String>, String> {
         // (The facts before the index, as everywhere: for the refusal's item.)
         let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
         let mut ix = self.index.lock_ok();
         if let Some((meta, facts)) = &held {
             crate::merge::check_rev(&ix, id, seen, meta, facts)?;
         }
+        let its = ix.resolve(id).to_owned();
         let r = match confirm {
             Some(c) => ix.delete_in_use(id, by, c),
             None => ix.delete(id, by).map(|()| Vec::new()),
         };
         if r.is_ok() {
+            self.sync.deleted_by(&[its], by, everywhere);
             self.saved(&ix);
         }
         r
@@ -1447,10 +1473,12 @@ impl LibraryServer {
     ///   `{set, mode?}` (`both` when none, `publish`, `take` or `off`) and `sync` `{name?,
     ///   index_in_hours?, folder?, on_demand?}` change it (an administrator only) → its
     ///   state then; `sync_place` `{}` → `{"sets": [{"set", "name", "campuses": [{"id",
-    ///   "name", "here"?}]}], "place"}`; `pins` `{holder, how, ids?, sets?}` →
-    ///   `{"count"}`; `fetch` `{ids}` → `{"fetching"}`; `sync_let_go` `{ids?, set?}` →
-    ///   `{"files", "bytes", "kept"}`; `choose` `{id, take: "theirs"|"mine"}` → the item
-    ///   (those four refused to a viewer);
+    ///   "name", "here"?}]}], "place"}`; `pins` `{holder, how, ids?, sets?, kinds?}` →
+    ///   `{"count"}` (`how: "list"` → `{"count", "ids", "sets", "kinds"}`); `fetch` `{ids}`
+    ///   → `{"fetching"}`; `sync_let_go` `{ids?, set?}` → `{"files", "bytes", "kept"}`;
+    ///   `choose` `{id, take: "theirs"|"mine"}` → the item; `sync_now` `{wait_s?}` → the
+    ///   sync's state after a pass ([`sync_now`](Self::sync_now)) (those five refused to a
+    ///   viewer, but a pins list);
     /// - any other library request by its name without `idn.library.` (`sets`, `merge`,
     ///   `fonts`…), with its fields.
     ///
@@ -1483,7 +1511,9 @@ impl LibraryServer {
             "delete" => {
                 let (id, by) = (s("id"), s("by"));
                 let seen = crate::merge::Rev::of(v);
-                self.delete_rev(id, by, v["confirm"].as_str(), seen)
+                // (`everywhere`: for every campus, as over the site.)
+                let ev = v["everywhere"] == true;
+                self.delete_for(id, by, v["confirm"].as_str(), seen, ev)
                     .map(|held| {
                         if !held.is_empty() {
                             idn_open_protocol::log::log(&format!(
@@ -1534,7 +1564,7 @@ impl LibraryServer {
                     .or_else(|| self.extended(&who, &kind, v))
                     .unwrap_or_else(|| {
                         Err(format!(
-                            "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb, sync, sync_place, pins, fetch, choose, sync_let_go or a library request's name (sets, merge…)"
+                            "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb, sync, sync_place, sync_now, pins, fetch, choose, sync_let_go or a library request's name (sets, merge…)"
                         ))
                     })
             }
@@ -1574,24 +1604,9 @@ impl LibraryServer {
         kind: &str,
         v: &Value,
     ) -> Option<Result<Value, String>> {
+        // (A set, entries or a folder deleted, for every campus or not: told to the sync
+        // inside, with the index held.)
         let sets = crate::sets::request(self, who, kind, v);
-        // A set, entries or a folder deleted for every campus (`"everywhere": true`):
-        // what went is sent as a delete that travels, whatever this campus's own do.
-        if let Some(Ok(done)) = &sets
-            && v["everywhere"] == true
-            && matches!(
-                kind,
-                kinds::SET_DELETE | kinds::SET_ENTRY_DELETE | kinds::SET_FOLDER_DELETE
-            )
-        {
-            let ids: Vec<String> = done["deleted"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|i| i.as_str().map(str::to_owned))
-                .collect();
-            self.sync.everywhere(&ids);
-        }
         sets.or_else(|| crate::merge::request(self, who, kind, v))
             .or_else(|| crate::filekinds::request(self, who, kind, v))
     }
@@ -2017,13 +2032,10 @@ impl LibraryServer {
                 let id = v["id"].as_str().unwrap_or("");
                 let who = format!("{} ({})", from.name, v["by"].as_str().unwrap_or("?"));
                 let seen = crate::merge::Rev::of(&v);
-                let its = self.index.lock_ok().resolve(id).to_owned();
-                self.delete_rev(id, &who, v["confirm"].as_str(), seen)
+                // (For every campus: sent as a delete that travels.)
+                let ev = v["everywhere"] == true;
+                self.delete_for(id, &who, v["confirm"].as_str(), seen, ev)
                     .map(|held| {
-                        // (For every campus: sent as a delete that travels.)
-                        if v["everywhere"] == true {
-                            self.sync.everywhere(&[its]);
-                        }
                         if !held.is_empty() {
                             idn_open_protocol::log::log(&format!(
                                 "library: {who} deleted {id}, held in use by {}: {}",
@@ -2094,6 +2106,7 @@ impl LibraryServer {
             | kinds::PINS
             | kinds::FETCH
             | kinds::SYNC_LET_GO
+            | kinds::SYNC_NOW
             | kinds::CHOOSE => {
                 let who = self.caller(from, &v);
                 self.sync_kinds(&who, &|| self.admin_token(&v), kind, &v)?
@@ -2197,7 +2210,8 @@ impl LibraryServer {
     }
 
     /// The sync's requests by `who` ([`kinds::SYNC`], [`kinds::SYNC_PLACE`],
-    /// [`kinds::PINS`], [`kinds::FETCH`], [`kinds::SYNC_LET_GO`], [`kinds::CHOOSE`];
+    /// [`kinds::PINS`], [`kinds::FETCH`], [`kinds::SYNC_LET_GO`], [`kinds::CHOOSE`],
+    /// [`kinds::SYNC_NOW`];
     /// `None`: not one of those),
     /// over the site and from a program on the library's machine ([`local`](Self::local))
     /// alike: reading is open to all; a viewer changes nothing kept here; a set synced or
@@ -2222,23 +2236,38 @@ impl LibraryServer {
             // (`place` false: none yet; one given by the site's cloud remote comes within a
             // minute of this first ask: ask again then.)
             kinds::SYNC_PLACE => self.sync_in_place(),
-            kinds::SYNC_LEFT => self
-                .sync
-                .left(v["set"].as_str().unwrap_or(""))
-                .map(|l| json!({"left": l})),
+            // (With what sync deleted here, another campus's delete taken in.)
+            kinds::SYNC_LEFT => {
+                let set = v["set"].as_str().unwrap_or("");
+                self.sync.left(set).and_then(|l| {
+                    let d = self.sync.deleted_here(set)?;
+                    Ok(json!({"left": l, "deleted": d}))
+                })
+            }
+            // (`how: "list"`: read only.)
+            kinds::PINS if v["how"] == "list" => {
+                Ok(self.pinned(v["holder"].as_str().unwrap_or("")))
+            }
             kinds::PINS | kinds::FETCH | kinds::SYNC_LET_GO if viewer => {
                 Err("a viewer doesn't change what is kept here".into())
             }
+            kinds::SYNC_NOW if viewer => Err("a viewer doesn't start the sync's passes".into()),
+            kinds::SYNC_NOW => {
+                let wait = v["wait_s"].as_u64().unwrap_or(SYNC_NOW_WAIT.as_secs());
+                self.sync_now(Duration::from_secs(wait.clamp(1, SYNC_NOW_MOST.as_secs())))
+            }
             kinds::FETCH => Ok(json!({ "fetching": self.fetch_here(&strings(&v["ids"])) })),
             kinds::SYNC_LET_GO => self.sync_let_go(&strings(&v["ids"]), v["set"].as_str()),
-            kinds::PINS => self
-                .pins(
+            kinds::PINS => pin_kinds_of(&v["kinds"]).and_then(|k| {
+                self.pins(
                     v["holder"].as_str().unwrap_or(""),
                     v["how"].as_str().unwrap_or(""),
                     &strings(&v["ids"]),
                     &strings(&v["sets"]),
+                    &k,
                 )
-                .map(|n| json!({ "count": n })),
+                .map(|n| json!({ "count": n }))
+            }),
             kinds::CHOOSE if viewer => Err("a viewer doesn't change items".into()),
             kinds::CHOOSE => match v["take"].as_str() {
                 Some("theirs") => Ok(true),
@@ -2328,9 +2357,25 @@ impl LibraryServer {
     /// (`null` until the first since the library started), and `last_news`, when
     /// something new from that campus was last read here, are this campus's clock;
     /// `last_seen` is that campus's own clock, as it writes it to the place at most every
-    /// 15 minutes (`null` until read here).
+    /// 15 minutes (`null` until read here). Per set too: `passes`, how many passes of it
+    /// finished without an error since the library started, and `to_send` with `pending`,
+    /// whether (and about how many) changes made here are not sent yet.
     pub fn sync_status(&self) -> Value {
-        self.sync.status()
+        let seq = self.index.lock_ok().seq();
+        self.sync.status_at(seq)
+    }
+
+    /// One index pass and one files pass of the sync run at once (the loops woken, never
+    /// two passes of a kind at the same time), as [`kinds::SYNC_NOW`] asks: the sync's
+    /// state ([`sync_status`](Self::sync_status)) once both have finished. An error when
+    /// there is no place, when a pass failed, or when they haven't finished within `wait`
+    /// (they go on).
+    pub fn sync_now(&self, wait: Duration) -> Result<Value, String> {
+        if !self.sync.has_place() {
+            return Err("sync: no place to sync through yet".into());
+        }
+        self.sync_wake.ask(wait, &self.stop)?;
+        Ok(self.sync_status())
     }
 
     /// Syncs top-level set `set` with the other campuses: `mode` `both`, `publish`, `take`
@@ -2387,6 +2432,12 @@ impl LibraryServer {
         self.sync.left(set)
     }
 
+    /// What sync deleted here in synced set `set`, another campus's delete taken in
+    /// ([`crate::sync::SetSync::deleted_here`]).
+    pub fn sync_deleted(&self, set: &str) -> Result<Vec<Value>, String> {
+        self.sync.deleted_here(set)
+    }
+
     /// The sync's options (each `None` left as it is): this campus's name (shown at the
     /// others), index changes only inside the place's hours, a plain folder as the place
     /// (a full path; `Some("")`: none, the place given with
@@ -2416,17 +2467,26 @@ impl LibraryServer {
     }
 
     /// `holder`'s pins when the library syncs on demand (kept on this machine, fetched
-    /// ahead): `how` `set` (all of them, as given), `add` or `remove`, items `ids` and sets
-    /// `sets` (a pinned set's items and the sets under it). The holder's count of pins.
+    /// ahead): `how` `set` (all of them, as given), `add` or `remove`, items `ids`, sets
+    /// `sets` (a pinned set's items and the sets under it) and, per set, kinds of entry
+    /// `kinds` (only the content of the entries of those kinds in the set and the sets
+    /// under it; `remove` with no kinds for a set: all of them). The holder's count of
+    /// pins.
     pub fn pins(
         &self,
         holder: &str,
         how: &str,
         ids: &[String],
         sets: &[String],
+        kinds: &BTreeMap<String, Vec<String>>,
     ) -> Result<usize, String> {
         self.sync
-            .pins(&self.index.lock_ok(), holder, how, ids, sets)
+            .pins(&self.index.lock_ok(), holder, how, ids, sets, kinds)
+    }
+
+    /// `holder`'s pins: `{"count", "ids", "sets", "kinds": {SET: [kinds]}}`.
+    pub fn pinned(&self, holder: &str) -> Value {
+        self.sync.pinned(holder)
     }
 
     /// Items here only as entries (`not_local`, `too_big` ones too) fetched now: how many
@@ -2924,6 +2984,27 @@ pub(crate) fn event_json(c: &index::Change) -> Value {
     v
 }
 
+/// A pins request's `kinds`: `{SET: [kinds]}` (none given: none).
+fn pin_kinds_of(v: &Value) -> Result<BTreeMap<String, Vec<String>>, String> {
+    const WHAT: &str = "kinds: {SET: [an entry's kind, …]}";
+    match v {
+        Value::Null => Ok(BTreeMap::new()),
+        Value::Object(m) => m
+            .iter()
+            .map(|(s, k)| -> Result<(String, Vec<String>), &'static str> {
+                let k = k.as_array().ok_or(WHAT)?;
+                let k = k
+                    .iter()
+                    .map(|x| x.as_str().map(str::to_owned).ok_or(WHAT))
+                    .collect::<Result<Vec<String>, &str>>()?;
+                Ok((s.clone(), k))
+            })
+            .collect::<Result<_, &str>>()
+            .map_err(str::to_owned),
+        _ => Err(WHAT.into()),
+    }
+}
+
 /// A request's sync size limit (`sync_max_mb`): `None` when not given; an error out of
 /// bounds.
 fn sync_max_of(v: &Value) -> Result<Option<u64>, String> {
@@ -2945,17 +3026,24 @@ fn sync_max_of(v: &Value) -> Result<Option<u64>, String> {
 /// Sync's work ([`crate::sync`]): the index's changes sent within
 /// [`SEND_AFTER`](crate::sync::SEND_AFTER) and the place looked at every
 /// [`LOOK_EVERY`](crate::sync::LOOK_EVERY) (`files` false), or the files' bytes moved
-/// (`files`). A place out of reach is tried again a little later, said once.
-fn sync_loop(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>, files: bool) {
+/// (`files`). A place out of reach is tried again a little later, said once. A pass asked
+/// for at once ([`SyncWake`]) runs at once, whatever the times say: the files' after the
+/// index's.
+fn sync_loop(
+    lib: std::sync::Weak<LibraryServer>,
+    stop: Arc<AtomicBool>,
+    files: bool,
+    wake: &SyncWake,
+) {
     let mut last_look: Option<Instant> = None;
     let mut sent_seq = 0;
     let mut pending: Option<Instant> = None;
     let mut not_before = Instant::now();
     let mut said = String::new();
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(500));
+        let asked = wake.wait(files, Duration::from_millis(500));
         let Some(s) = lib.upgrade() else { return };
-        if Instant::now() < not_before {
+        if asked.is_none() && Instant::now() < not_before {
             continue;
         }
         let r = if files {
@@ -2966,7 +3054,8 @@ fn sync_loop(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>, files: 
             if seq != sent_seq && pending.is_none() {
                 pending = Some(Instant::now());
             }
-            let due = last_look.is_none_or(|t| t.elapsed() >= crate::sync::LOOK_EVERY)
+            let due = asked.is_some()
+                || last_look.is_none_or(|t| t.elapsed() >= crate::sync::LOOK_EVERY)
                 || pending.is_some_and(|t| t.elapsed() >= crate::sync::SEND_AFTER);
             if !due {
                 continue;
@@ -2976,6 +3065,9 @@ fn sync_loop(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>, files: 
             last_look = Some(Instant::now());
             s.sync.step(&s.index, &|ix| s.saved(ix))
         };
+        if let Some(n) = asked {
+            wake.done(files, n, r.as_ref().err().map(ToString::to_string));
+        }
         match r {
             Ok(_) => said.clear(),
             Err(e) => {
@@ -2986,6 +3078,98 @@ fn sync_loop(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>, files: 
                 }
                 not_before = Instant::now() + Duration::from_secs(30);
             }
+        }
+    }
+}
+
+/// Passes of the sync asked for at once ([`LibraryServer::sync_now`]), and how far the
+/// sync's two loops have come with them.
+#[derive(Default)]
+struct SyncWake {
+    now: Mutex<NowAsked>,
+    moved: Condvar,
+}
+
+/// [`SyncWake`]'s numbers: each ask is numbered; a loop's pass serves every ask made
+/// before it started.
+#[derive(Default)]
+struct NowAsked {
+    /// The newest ask's number.
+    asked: u64,
+    /// The newest ask an index pass, and a files pass after it, has been run for.
+    index: u64,
+    files: u64,
+    /// The last failed pass run for an ask: the ask's number and why.
+    failed: Option<(u64, String)>,
+}
+
+impl SyncWake {
+    /// Waits up to `most` for a pass asked of this loop (`files`: the files', which comes
+    /// once the index's for the same ask has run); the newest ask it serves, if one waits.
+    fn wait(&self, files: bool, most: Duration) -> Option<u64> {
+        let due = |n: &NowAsked| {
+            let (done, upto) = if files {
+                (n.files, n.index)
+            } else {
+                (n.index, n.asked)
+            };
+            (upto > done).then_some(upto)
+        };
+        let mut n = self.now.lock_ok();
+        if due(&n).is_none() {
+            n = self
+                .moved
+                .wait_timeout(n, most)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+        due(&n)
+    }
+
+    /// A pass of this loop (`files`) run for the asks up to `upto` finished (`failed`:
+    /// why it didn't).
+    fn done(&self, files: bool, upto: u64, failed: Option<String>) {
+        let mut n = self.now.lock_ok();
+        if files {
+            n.files = n.files.max(upto);
+        } else {
+            n.index = n.index.max(upto);
+        }
+        if let Some(e) = failed {
+            n.failed = Some((upto, e));
+        }
+        self.moved.notify_all();
+    }
+
+    /// Asks for a pass of each loop at once and waits up to `most` for both: `Ok` once
+    /// they finished, else why not (one failed, or not finished in time).
+    fn ask(&self, most: Duration, stop: &AtomicBool) -> Result<(), String> {
+        let end = Instant::now() + most;
+        let mut n = self.now.lock_ok();
+        n.asked += 1;
+        let want = n.asked;
+        self.moved.notify_all();
+        loop {
+            if let Some((at, e)) = &n.failed
+                && *at >= want
+            {
+                return Err(format!("sync: {e}"));
+            }
+            if n.files >= want {
+                return Ok(());
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || stop.load(Ordering::Relaxed) {
+                return Err(format!(
+                    "sync_now: the pass hadn't finished within {} s (it goes on)",
+                    most.as_secs()
+                ));
+            }
+            n = self
+                .moved
+                .wait_timeout(n, left)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
         }
     }
 }
@@ -4635,6 +4819,372 @@ mod tests {
         assert!(!has(&a, &three));
     }
 
+    /// Two libraries syncing a set through a folder, opened in `base`: the set's id.
+    fn two_syncing(base: &Path) -> (Arc<LibraryServer>, Arc<LibraryServer>, String) {
+        let (la, lb, place) = (base.join("north"), base.join("south"), base.join("place"));
+        for d in [&la, &lb, &place] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let folder = place.to_str().unwrap();
+        let a = LibraryServer::open(&la, "North").unwrap();
+        let b = LibraryServer::open(&lb, "South").unwrap();
+        assert!(
+            a.local(&json!({"op": "sync_now"})).is_err(),
+            "no place to sync through yet"
+        );
+        let top = a
+            .local(&json!({"op": "set_make", "name": "Easter"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
+            .unwrap();
+        b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
+            .unwrap();
+        a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        (a, b, top)
+    }
+
+    /// Asks each campus in turn for a pass until, twice running, neither has anything to
+    /// send nor anything on its way in. How many turns it took.
+    fn settle(a: &LibraryServer, b: &LibraryServer) -> usize {
+        let busy = |s: &Value| {
+            s["sets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x["to_send"] == true || x["fetching"] != 0)
+        };
+        let mut quiet = 0;
+        for turn in 1..=12 {
+            let sa = a.sync_now(Duration::from_secs(20)).unwrap();
+            let sb = b.sync_now(Duration::from_secs(20)).unwrap();
+            quiet = if busy(&sa) || busy(&sb) { 0 } else { quiet + 1 };
+            if quiet == 2 {
+                return turn;
+            }
+        }
+        panic!("the two campuses never settled");
+    }
+
+    /// `sync_now` runs a pass of each kind at once and answers the sync's state after it;
+    /// `to_send`, `pending` and `passes` move with the passes; two campuses settle by
+    /// asking in turn. Refused without a place, and to a viewer.
+    #[test]
+    fn sync_now_runs_a_pass_and_reports() {
+        let base = idn_common::testing::TempDir::new("lib-sync-now");
+        let (a, b, top) = two_syncing(&base);
+        let st = a.local(&json!({"op": "sync_now", "wait_s": 20})).unwrap();
+        let set = &st["sets"][0];
+        assert!(set["passes"].as_u64().unwrap() >= 1, "{set}");
+        assert_eq!(set["to_send"], false, "{set}");
+        assert_eq!(set["pending"], 0, "{set}");
+        let passes = set["passes"].as_u64().unwrap();
+
+        // A change here: pending until a pass sends it.
+        a.local(&json!({"op": "set_entry_make", "set": top, "kind": "song", "name": "One"}))
+            .unwrap();
+        let set = a.sync_status()["sets"][0].clone();
+        assert_eq!(set["to_send"], true, "{set}");
+        assert!(set["pending"].as_u64().unwrap() >= 1, "{set}");
+        let set = a.sync_now(Duration::from_secs(20)).unwrap()["sets"][0].clone();
+        assert_eq!(set["to_send"], false, "{set}");
+        assert!(set["passes"].as_u64().unwrap() > passes, "{set}");
+
+        // The other campus takes the set; both settle.
+        b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        settle(&a, &b);
+        assert_eq!(b.index.lock_ok().sets[&top].entries.len(), 1);
+
+        // An operator may; a viewer may not.
+        let as_role = |role: &str| json!({"op": "sync_now", "as": {"role": role, "user": "desk"}});
+        assert!(a.local(&as_role("operator")).is_ok());
+        assert!(a.local(&as_role("viewer")).is_err());
+    }
+
+    /// `set_change` refuses the moves the sync can't carry, changing nothing: a synced
+    /// top-level set under another set, a set of a synced tree out of it. A move inside
+    /// the tree, and one into it from outside, travel. Its sync stopped, the top moves.
+    #[test]
+    fn set_change_refuses_moves_the_sync_cant_carry() {
+        let base = idn_common::testing::TempDir::new("lib-sync-moves");
+        let (a, b, top) = two_syncing(&base);
+        let make = |name: &str, parent: Option<&str>| {
+            a.local(&json!({"op": "set_make", "name": name, "parent": parent}))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (sub, inner, other) = (
+            make("Sub", Some(top.as_str())),
+            make("Inner", Some(top.as_str())),
+            make("Elsewhere", None),
+        );
+        let mv = |id: &str, parent: Value| {
+            a.local(&json!({"op": "set_change", "id": id, "parent": parent}))
+        };
+        let e = mv(&top, json!(other)).unwrap_err();
+        assert!(
+            e.contains(
+                "\"Easter\" is synced with other campuses as a top-level set; it can't be \
+                 moved under another set (stop its sync first)"
+            ),
+            "{e}"
+        );
+        let e = mv(&inner, Value::Null).unwrap_err();
+        assert!(
+            e.contains(
+                "\"Inner\" is part of the synced set \"Easter\"; it can only be moved inside it"
+            ),
+            "{e}"
+        );
+        assert!(mv(&inner, json!(other)).is_err());
+        {
+            let ix = a.index.lock_ok();
+            assert_eq!(ix.sets[&top].parent, None);
+            assert_eq!(ix.sets[&inner].parent.as_deref(), Some(top.as_str()));
+            assert!(ix.sets[&top].children.contains(&inner));
+        }
+        // Inside the tree; into it from outside.
+        mv(&inner, json!(sub)).unwrap();
+        mv(&other, json!(sub)).unwrap();
+        b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        settle(&a, &b);
+        {
+            let ix = b.index.lock_ok();
+            assert_eq!(ix.sets[&inner].parent.as_deref(), Some(sub.as_str()));
+            assert_eq!(ix.sets[&other].parent.as_deref(), Some(sub.as_str()));
+            assert_eq!(ix.sets[&sub].children, vec![inner.clone(), other.clone()]);
+            assert_eq!(ix.sets[&top].children, vec![sub.clone()]);
+        }
+        // Its sync stopped here, the top set moves like any other.
+        a.local(&json!({"op": "sync", "set": top, "mode": "off"}))
+            .unwrap();
+        let shelf = make("Shelf", None);
+        mv(&top, json!(shelf)).unwrap();
+        assert_eq!(
+            a.index.lock_ok().sets[&top].parent.as_deref(),
+            Some(shelf.as_str())
+        );
+    }
+
+    /// A media item taken out of a synced set with `set_items` is out at this campus
+    /// only where deletes stay local; with `"everywhere": true` it leaves the set at
+    /// every campus. `sync_left` lists the first, and `rejoin` takes it back.
+    #[test]
+    fn set_items_remove_is_here_only_unless_for_every_campus() {
+        let base = idn_common::testing::TempDir::new("lib-out-here");
+        let (la, lb, place, files) = (
+            base.join("north"),
+            base.join("south"),
+            base.join("place"),
+            base.join("files"),
+        );
+        for d in [&la, &lb, &place, &files] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["Welcome.mp4", "Outro.mp4"] {
+            std::fs::write(files.join(f), f.as_bytes()).unwrap();
+        }
+        let folder = place.to_str().unwrap();
+        let a = LibraryServer::open(&la, "North").unwrap();
+        let b = LibraryServer::open(&lb, "South").unwrap();
+        b.sync.set_keep_free(0);
+        let w = a.import(&files.join("Welcome.mp4"), "", true).unwrap().id;
+        let o = a.import(&files.join("Outro.mp4"), "", true).unwrap().id;
+        let top = a
+            .local(&json!({"op": "set_make", "name": "Easter"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [w, o]}))
+            .unwrap();
+        a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
+            .unwrap();
+        b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
+            .unwrap();
+        a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        sync_round(&a);
+        b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        let rounds = || {
+            for _ in 0..3 {
+                sync_round(&b);
+                sync_round(&a);
+            }
+        };
+        rounds();
+        let items = |c: &LibraryServer| c.index.lock_ok().sets[&top].items.clone();
+        assert_eq!(items(&b), vec![w.clone(), o.clone()]);
+
+        a.local(&json!({"op": "set_items", "id": top, "how": "remove", "ids": [o]}))
+            .unwrap();
+        rounds();
+        assert_eq!(items(&a), vec![w.clone()]);
+        assert_eq!(items(&b), vec![w.clone(), o.clone()]);
+        let left = a.sync_left(&top).unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(
+            (&left[0]["what"], &left[0]["set"], &left[0]["item"]),
+            (&json!("set_item"), &json!(top), &json!(o))
+        );
+        let key = left[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(a.sync_rejoin(&top, &[key]).unwrap(), 1);
+        rounds();
+        assert_eq!(items(&a), vec![w.clone(), o.clone()]);
+        assert!(a.sync_left(&top).unwrap().is_empty());
+
+        a.local(
+            &json!({"op": "set_items", "id": top, "how": "remove", "ids": [o],
+            "everywhere": true}),
+        )
+        .unwrap();
+        rounds();
+        assert_eq!(items(&a), vec![w.clone()]);
+        assert_eq!(items(&b), vec![w.clone()]);
+        assert!(a.sync_left(&top).unwrap().is_empty());
+        assert!(b.index.lock_ok().get(&o).is_some(), "only out of the set");
+        drop(a);
+        drop(b);
+    }
+
+    /// Who deleted a thing, and whether for every campus, go with the delete: an item
+    /// deleted through `local` for every campus goes at the other campus too, listed in
+    /// `sync_left`'s `deleted` there; an entry deleted here alone stays there, saying who
+    /// deleted it and that its campus let it go. `everywhere` on an item in no synced set
+    /// is taken. An entry made or changed says when.
+    #[test]
+    fn who_deleted_goes_with_the_delete() {
+        let base = idn_common::testing::TempDir::new("lib-deleted-by");
+        let (la, lb, place, files) = (
+            base.join("north"),
+            base.join("south"),
+            base.join("place"),
+            base.join("files"),
+        );
+        for d in [&la, &lb, &place, &files] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for f in ["Welcome.mp4", "Outro.mp4", "Other.mp4"] {
+            std::fs::write(files.join(f), f.as_bytes()).unwrap();
+        }
+        let folder = place.to_str().unwrap();
+        let a = LibraryServer::open(&la, "North").unwrap();
+        let b = LibraryServer::open(&lb, "South").unwrap();
+        b.sync.set_keep_free(0);
+        let w = a.import(&files.join("Welcome.mp4"), "", true).unwrap().id;
+        let o = a.import(&files.join("Outro.mp4"), "", true).unwrap().id;
+        let other = a.import(&files.join("Other.mp4"), "", true).unwrap().id;
+        let top = a
+            .local(&json!({"op": "set_make", "name": "Easter"}))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [w, o]}))
+            .unwrap();
+        let as_ann = |mut v: Value| {
+            v["as"] = json!({"user": "ann"});
+            a.local(&v)
+        };
+        let made =
+            as_ann(json!({"op": "set_entry_make", "set": top, "kind": "song", "name": "One"}))
+                .unwrap();
+        assert!(made["changed"].as_u64().is_some_and(|t| t > 0), "{made}");
+        let one = made["id"].as_str().unwrap().to_owned();
+        let two =
+            as_ann(json!({"op": "set_entry_make", "set": top, "kind": "song", "name": "Two"}))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
+            .unwrap();
+        b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
+            .unwrap();
+        a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        sync_round(&a);
+        b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
+            .unwrap();
+        sync_round(&b);
+        sync_round(&a);
+        assert!(b.index.lock_ok().sets[&top].entries.contains_key(&two));
+        assert!(b.index.lock_ok().get(&o).is_some());
+
+        // Changed: a later time, as listed.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let changed =
+            as_ann(json!({"op": "set_entry_change", "set": top, "id": one, "name": "One again"}))
+                .unwrap();
+        assert!(changed["changed"].as_u64() > made["changed"].as_u64());
+        let listed = a.local(&json!({"op": "set_entries", "set": top})).unwrap();
+        let listed = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == one.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(listed["changed"], changed["changed"]);
+
+        // For every campus through `local`; an entry here alone.
+        a.local(&json!({"op": "delete", "id": o, "by": "DESK (ann)", "everywhere": true}))
+            .unwrap();
+        as_ann(json!({"op": "set_entry_delete", "set": top, "ids": [two]})).unwrap();
+        sync_round(&a);
+        sync_round(&b);
+        assert!(
+            b.index.lock_ok().get(&o).is_none(),
+            "a delete for every campus did not cross"
+        );
+        let d = b.sync_deleted(&top).unwrap();
+        let got = d
+            .iter()
+            .find(|x| x["id"] == o.as_str())
+            .unwrap_or_else(|| panic!("{d:?}"));
+        assert_eq!(
+            (&got["what"], &got["by"], &got["everywhere"], &got["name"]),
+            (
+                &json!("item"),
+                &json!("DESK (ann)"),
+                &json!(true),
+                &json!("Outro.mp4")
+            )
+        );
+        assert_eq!(got["campus"], a.sync_status()["campus"]);
+        let asked = b.local(&json!({"op": "sync_left", "set": top})).unwrap();
+        assert_eq!(asked["deleted"], json!(d));
+        // Kept there: who deleted it, not for every campus, its campus let it go.
+        assert!(b.index.lock_ok().sets[&top].entries.contains_key(&two));
+        let g = b.sync.gone_at(&two).expect("told");
+        assert_eq!(
+            (&g[0]["by"], &g[0]["everywhere"], &g[0]["kept"]),
+            (&json!("ann"), &json!(false), &json!("let_go"))
+        );
+        let left = a.sync_left(&top).unwrap();
+        let mine = left
+            .iter()
+            .find(|x| x["id"] == two.as_str())
+            .unwrap_or_else(|| panic!("{left:?}"));
+        assert_eq!(
+            (&mine["by"], &mine["everywhere"]),
+            (&json!("ann"), &json!(false))
+        );
+
+        // For every campus, an item in no synced set: taken, deleted here only.
+        a.local(&json!({"op": "delete", "id": other, "by": "DESK (ann)", "everywhere": true}))
+            .unwrap();
+        assert!(a.index.lock_ok().get(&other).is_none());
+    }
+
     /// A program hosting its own library drives its sync itself, with no site: through
     /// the typed calls and through `local` alike, the campus named and a folder as the
     /// place, a set synced, the state read, items pinned and fetched; an operator and a
@@ -4763,7 +5313,7 @@ mod tests {
 
         // An operator pins one item and asks for another: both fetched.
         assert_eq!(as_role("operator", pin).unwrap()["count"], 1);
-        assert!(b.pins("show", "nope", &[], &[]).is_err());
+        assert!(b.pins("show", "nope", &[], &[], &BTreeMap::new()).is_err());
         assert_eq!(
             as_role("operator", json!({"op": "fetch", "ids": [o]})).unwrap()["fetching"],
             1
@@ -4778,8 +5328,14 @@ mod tests {
         // The typed calls: nothing left to fetch; a pin let go of; no choice waiting.
         assert_eq!(b.fetch_here(std::slice::from_ref(&w)), 0);
         assert_eq!(
-            b.pins("show", "remove", std::slice::from_ref(&w), &[])
-                .unwrap(),
+            b.pins(
+                "show",
+                "remove",
+                std::slice::from_ref(&w),
+                &[],
+                &BTreeMap::new()
+            )
+            .unwrap(),
             0
         );
         assert!(b.choose(&w, true).is_err());
@@ -4808,7 +5364,7 @@ mod tests {
         assert!(
             b.local(&json!({"op": "nothing"}))
                 .unwrap_err()
-                .contains("sync, sync_place, pins, fetch, choose")
+                .contains("sync, sync_place, sync_now, pins, fetch, choose")
         );
         drop(a);
         drop(b);

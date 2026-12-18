@@ -80,7 +80,7 @@ pub const VOICE: Guard = Guard {
     header: "X-IDN-Voice",
     cookie: Some("idn_voice"),
 };
-/// The OBS plugin's panel.
+/// The OBS plugin's local API (its outputs' settings).
 pub const OBS: Guard = Guard {
     engine: None,
     header: "X-IDN-OBS",

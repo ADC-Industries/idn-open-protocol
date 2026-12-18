@@ -250,10 +250,11 @@ async fn serve_with(
     // autostart starts it.)
     #[cfg(windows)]
     let _agents = service.then(|| {
-        crate::link::session::HelperSupervisor::start_agents(format!(
-            "\"{}\"",
-            crate::link::service::session_exe().display()
-        ))
+        let helper = crate::link::service::session_helper();
+        crate::link::session::HelperSupervisor::start_agents(
+            crate::link::service::command_line(&helper),
+            helper.env,
+        )
     });
     let panel = match cfg.panel {
         true => Some(panel::Panel::start(core.clone())?),
@@ -363,7 +364,7 @@ fn node_services(
     let (log_core, log_titles) = (core.clone(), titles.clone());
     // The Site Manager's folder (§N.12).
     let site_manager_dir = core.site_manager_dir();
-    let mut sup = Supervisor::new(Supervisor::idn_next_to_me())
+    let mut sup = Supervisor::idn()
         .env("IDN_NODE", &endpoint)
         .env("IDN_SITE_MANAGER_DIR", &site_manager_dir.to_string_lossy())
         // IDN Data's panel opens only with a token from this Node's.

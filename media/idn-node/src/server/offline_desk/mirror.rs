@@ -220,6 +220,13 @@ impl<S: Source> Mirror<S> {
         self.busy = Some(busy);
     }
 
+    /// Desk's files that were here before and were taken away here ([`Puts::taken_away`]):
+    /// not taken from the source again as if they had never been here. Said before
+    /// [`begin`](Self::begin), in a folder an earlier mirror was in.
+    pub fn had_here(&mut self, files: impl IntoIterator<Item = String>) {
+        self.seen_here.extend(files);
+    }
+
     /// The desk's files taken from the source since this was last asked, each with the
     /// source's copy it is (bytes and time; none: the source gave no time).
     pub fn take_fetched(&mut self) -> Vec<(String, Option<(u64, u64)>)> {
@@ -319,9 +326,8 @@ impl<S: Source> Mirror<S> {
         Ok(moved)
     }
 
-    /// The source listed again at the next step, whatever the time (a test's way to move
-    /// on without waiting [`POLL`]).
-    #[cfg(test)]
+    /// The source listed again at the next step, whatever the time: the desk asks about
+    /// an edit list ([`recording::ask`]) and must find it here if the library has it.
     pub fn look_now(&mut self) {
         self.looked = None;
     }
@@ -872,6 +878,23 @@ impl Puts {
         p
     }
 
+    /// The desk's files an earlier mirror in `dir` had in step with the library that are
+    /// here no more: taken away here (a list deleted, or kept on this machine only) and
+    /// the library not told before that mirror ended. The next [`send`](Self::send)
+    /// tells it; until then they are not the library's to give back
+    /// ([`Mirror::had_here`]). None when the recording's folder itself is gone.
+    pub fn taken_away(dir: &Path) -> Vec<String> {
+        if !dir.join(recording::SESSION).is_file() {
+            return Vec::new();
+        }
+        let kept: BTreeMap<String, Vec<Value>> = std::fs::read(dir.join(SENT))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let now = desk_files(dir);
+        kept.into_keys().filter(|f| !now.contains_key(f)).collect()
+    }
+
     /// What was sent, written in the folder (when the folder is there).
     fn keep(&self, dir: &Path) {
         if !dir.is_dir() {
@@ -896,6 +919,12 @@ impl Puts {
     /// Whether [`PUT_EVERY`] passed since the last [`send`](Self::send).
     pub fn due(&self) -> bool {
         self.last.is_none_or(|t| t.elapsed() >= PUT_EVERY)
+    }
+
+    /// The next [`due`](Self::due) is now: a list was opened or let go here (one just
+    /// made is in the library at once, for the machines that ask it).
+    pub fn hurry(&mut self) {
+        self.last = None;
     }
 
     /// Desk's files the library lists no more (taken away there): each one here as it was
@@ -2154,6 +2183,53 @@ mod tests {
         assert_eq!(later.from("edit.new.json"), Some(None));
         assert_eq!(later.from("mix.radio.jsonl"), None);
         assert_eq!(sent, ["edit.cut.json"]);
+    }
+
+    /// An edit list deleted here just before the mirror ended, the library not yet told:
+    /// the next mirror in the folder doesn't take it back from the library, and tells
+    /// the library, which drops it.
+    #[test]
+    fn a_list_deleted_just_before_the_mirror_ended_stays_deleted() {
+        let d = idn_common::testing::TempDir::new("idn-node-mirror-edit-deleted");
+        let src = Shared::default();
+        src.put("01 Vox.wav", &wav(480, 480, 1), 1);
+        src.put(recording::SESSION, &session(&["01 Vox.wav"]), 1);
+        src.put("edit.cut.json", b"one", 1);
+        src.put("edit.keep.json", b"kept", 1);
+        src.finish();
+        let dir = d.join("Sunday");
+        let none: [String; 0] = [];
+        {
+            let mut m = mirror(&dir, &src);
+            m.begin().unwrap();
+            settle(&mut m);
+            let (listed, taken) = m.desk_files_listed();
+            let mut puts = Puts::resume(&dir, &listed, &taken);
+            pass(&mut m, &mut puts, &dir, &none);
+        }
+        // Deleted by the desk; the Node ends before its next send.
+        std::fs::remove_file(dir.join("edit.cut.json")).unwrap();
+        assert_eq!(Puts::taken_away(&dir), ["edit.cut.json"]);
+        let mut m = mirror(&dir, &src);
+        m.had_here(Puts::taken_away(&dir));
+        m.begin().unwrap();
+        settle(&mut m);
+        assert!(!dir.join("edit.cut.json").exists());
+        let (listed, taken) = m.desk_files_listed();
+        let mut puts = Puts::resume(&dir, &listed, &taken);
+        pass(&mut m, &mut puts, &dir, &none);
+        assert!(!dir.join("edit.cut.json").exists());
+        let mut put =
+            |f: &str, b: Option<&[u8]>, from: From| -> Got { library_put(&src, f, b, from, 70) };
+        let all = BTreeSet::new();
+        assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 1);
+        assert!(!src.0.lock().unwrap().files.contains_key("edit.cut.json"));
+        // Told: nothing more to say, and the other list untouched.
+        pass(&mut m, &mut puts, &dir, &none);
+        assert!(Puts::taken_away(&dir).is_empty());
+        assert!(!dir.join("edit.cut.json").exists());
+        assert_eq!(std::fs::read(dir.join("edit.keep.json")).unwrap(), b"kept");
+        assert_eq!(src.bytes("edit.keep.json"), b"kept");
     }
 
     /// An edit list changed here and in the library both: this machine's is not written

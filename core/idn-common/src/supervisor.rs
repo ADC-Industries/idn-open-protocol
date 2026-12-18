@@ -213,6 +213,9 @@ type LogLine = Arc<dyn Fn(&[String], &str) + Send + Sync>;
 /// The bridges running, by their arguments to `idn`.
 pub struct Supervisor {
     program: PathBuf,
+    /// The arguments before each bridge's own (a host program's, and `idn` as the
+    /// helper's name: [`Supervisor::idn`]).
+    before: Vec<String>,
     running: BTreeMap<Vec<String>, Bridge>,
     env: Vec<(String, String)>,
     /// Where the programs' error output goes, a line at a time (else nowhere).
@@ -224,10 +227,25 @@ impl Supervisor {
     pub fn new(program: PathBuf) -> Supervisor {
         Supervisor {
             program,
+            before: Vec::new(),
             running: BTreeMap::new(),
             env: Vec::new(),
             log: None,
         }
+    }
+
+    /// Runs bridges with `idn`: [`Supervisor::idn_next_to_me`], or the host program that
+    /// carries the helpers in its own executable, started with `idn` as the helper's
+    /// name ([`crate::paths::set_helper_program`]), which the bridges hand on.
+    pub fn idn() -> Supervisor {
+        let h = crate::paths::helper("idn");
+        if h.before.is_empty() {
+            return Supervisor::new(Supervisor::idn_next_to_me());
+        }
+        let mut s = Supervisor::new(h.program);
+        s.before = h.before;
+        s.env = h.env;
+        s
     }
 
     /// The programs' error output to `log`, a line at a time with the bridge's arguments
@@ -290,6 +308,7 @@ impl Supervisor {
             if b.child.is_none() && now >= b.next {
                 b.runs.starting();
                 let mut cmd = Command::new(&self.program);
+                cmd.args(&self.before);
                 cmd.args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())

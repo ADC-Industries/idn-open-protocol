@@ -2,8 +2,9 @@
 //! person at a machine, the screen sessions' start, list and end. Each operation is
 //! written once here: a handler checks its caller's role, reads
 //! its request, calls one of these, and writes the answer or [`ApiError`]. Of a session's
-//! start the handler keeps what is the link API's: the viewer's one-time ticket and page
-//! address, and a machine's refusal answered in a shape of its own (`refused`, `reason`).
+//! start the handler keeps what is the link API's: the one-time ticket and the address
+//! of the session's WebSocket, and a machine's refusal answered in a shape of its own
+//! (`refused`, `reason`).
 
 use super::ApiError;
 use crate::link::server::SiteManager;
@@ -26,6 +27,15 @@ pub(crate) async fn chat_send(
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(ApiError::TooLarge(e.to_string())),
         Err(e) => Err(e.into()),
     }
+}
+
+/// `GET /api/machines/{fp}/monitors` (viewers): machine `fp`'s monitors, for a screen
+/// session's `monitor` ([`SiteManager::machine_monitors`]).
+pub(crate) async fn monitors(
+    sm: &SiteManager,
+    fp: &str,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    Ok(sm.machine_monitors(fp).await?)
 }
 
 /// Whether a screen session's request asks to control the machine (`control: true`), not

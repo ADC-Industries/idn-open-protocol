@@ -654,6 +654,25 @@ impl SiteManager {
         }
     }
 
+    /// Machine `fp`'s monitors, as it lists them (`remote.monitors`): each `{index, id,
+    /// name, width, height, primary}`, `index` what a screen session's `monitor` takes.
+    /// Asked the way the machine is reached now; a machine with remote support off
+    /// refuses.
+    pub async fn machine_monitors(&self, fp: &str) -> io::Result<Vec<serde_json::Value>> {
+        let (st, p) = self
+            .remote_command(
+                fp,
+                "remote.monitors",
+                b"{}".to_vec(),
+                Duration::from_secs(10),
+            )
+            .await?;
+        if st != wire::ST_OK {
+            return Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()));
+        }
+        Ok(monitors_of(&p))
+    }
+
     /// Sends a chat message to a machine's operator (idn-site-manager.md §SM.10.5): the
     /// way the machine's screen session started when one runs (§SM.10.7), else the way it
     /// is reached now. A message over
@@ -695,6 +714,15 @@ impl SiteManager {
             Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()))
         }
     }
+}
+
+/// The monitors in a machine's answer to `remote.monitors` (`{"monitors": […]}`); none
+/// when it isn't one.
+fn monitors_of(answer: &[u8]) -> Vec<serde_json::Value> {
+    serde_json::from_slice::<serde_json::Value>(answer)
+        .ok()
+        .and_then(|v| v.get("monitors").and_then(|m| m.as_array().cloned()))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -748,5 +776,17 @@ mod tests {
         assert_eq!(end["user"], "sam");
         assert_eq!(end["detail"]["reason"], "viewer left");
         sm.shutdown().await;
+    }
+
+    /// A machine's answer to `remote.monitors` gives its monitors; anything else none.
+    #[test]
+    fn a_machines_monitors_are_read_from_its_answer() {
+        let m = monitors_of(
+            br#"{"monitors":[{"index":0,"id":"DP-1","name":"Left","width":1920,"height":1080,"primary":true},{"index":1}]}"#,
+        );
+        assert_eq!(m.len(), 2);
+        assert!(m[0]["id"] == "DP-1" && m[1]["index"] == 1);
+        assert!(monitors_of(b"{}").is_empty());
+        assert!(monitors_of(b"not json").is_empty());
     }
 }

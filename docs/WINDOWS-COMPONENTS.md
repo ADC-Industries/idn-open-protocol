@@ -1,9 +1,12 @@
 # IDN components on Windows: a guide for installers that carry them
 
-IDN ships no installer of its own. An application that uses IDN
-carries IDN's programs in its own installer, signs them if it signs anything, and sets
-them up as this guide says. Everything here can be done by a script; nothing needs a
-window or a click. The Linux counterpart is [LINUX-COMPONENTS.md](LINUX-COMPONENTS.md).
+IDN ships source and build steps, nothing built. It has no installer, no signed files
+and no driver kit. An application that uses IDN builds the parts it needs from the
+tagged source (section 16), signs them with its own certificate (section 17), and
+installs, registers and removes them with its own installer, under its own name, as this
+guide says. Everything here can be done by a script; nothing needs a window or a click.
+Section 18 lists what IDN leaves to you. The Linux counterpart is
+[LINUX-COMPONENTS.md](LINUX-COMPONENTS.md).
 
 The spec behind it: spec/extensions/idn-node.md §N.2 (the service and its state), §N.2.1
 (setup commands), §N.12 (components), §N.12.2 (the per-user helper), §N.37 (drivers),
@@ -40,8 +43,9 @@ and the file names are what the Node and the programs expect, whoever built them
     dxcompiler.dll          Microsoft's DXC shader compiler, with dxcompiler-LICENSE.txt
     rclone.exe              rclone v1.76.1 as released (MIT): cloud backup; run only if it
                             is this exact file (checked by its SHA-256)
-    drivers\display\        VirtualDrivers' Virtual Display Driver, as released (MIT, signed)
-    drivers\audio\          VirtualDrivers' Virtual Audio Driver, as released (MIT, signed)
+    drivers\display\        VirtualDrivers' Virtual Display Driver: you fetch its release
+                            (MIT, signed by its maker; section 13)
+    drivers\audio\          VirtualDrivers' Virtual Audio Driver: the same (section 13)
   ffmpeg/                   FFmpeg 8.1 (BtbN's LGPL build): copy into bin\ (section 10)
   audio-plugins/            IDN.clap and IDN.vst3, laid out as Common Files (section 9)
   LICENSE-MIT  LICENSE-APACHE  NOTICE   (from the source)
@@ -49,7 +53,14 @@ and the file names are what the Node and the programs expect, whoever built them
 
 Helper programs are found by name, beside the Node: `idn-session.exe`, `idn-aoip.exe`,
 `idn-codec.exe`, `idn-switcher.exe`, `idn-display.exe`, `idn-plugin-host.exe`, `rclone.exe`,
-`ffmpeg.exe`, `ffprobe.exe` and `drivers\`. Keep these names and the folder layout.
+`ffmpeg.exe`, `ffprobe.exe` and `drivers\`. Keep these names and the folder layout. A
+program that carries IDN's helpers in its own executable starts them through it instead
+(docs/HOSTING.md, section 6, "Helpers in your own executable"): then `idn.exe`,
+`idn-node.exe`, `idn-session.exe`, `idn-switcher.exe`, `idn-display.exe`,
+`idn-plugin-host.exe` and `idn-aoip.exe` are left out, and your executable takes their
+place in `bin\`. The rest
+stays beside it: `idn-codec.exe` (never carried that way), `rclone.exe`, FFmpeg's files,
+`dxcompiler.dll`, the two DLLs of section 8 and `drivers\`.
 
 `bin\` is the one folder the service runs from. Keep its files together: the Node looks
 for `idn-session.exe`, `idn-aoip.exe` and `drivers\` beside itself, and the programs load
@@ -122,7 +133,50 @@ sc.exe failureflag idn-node 1
 
 `idn-node service uninstall` stops it (waiting) and deletes it; the state folder stays.
 
-### The state folder
+Keep the service name `idn-node`: the setup commands that reach the running Node
+(section 12) check that the program on the local API's port is that service's. The
+display name and the description may be your product's; register the service yourself
+to set them (`service install` puts "IDN Node" back each time it runs).
+
+### The service as your own program
+
+A product that ships one executable carries the Node program in it as the helper
+`idn-node` (docs/HOSTING.md, section 6), and that executable is the service's program.
+Its command line is your program with your helper flag, `idn-node` and `service`, not
+`idn-node.exe`:
+
+```
+binPath= "\"<bin>\your-program.exe\" --your-flag idn-node service"
+```
+
+At its start your program does, in this order:
+
+1. `idn_common::paths::set_helper_program(<your program>, <your helper flag>)`, so the
+   Node starts its helpers through your program. The service manager starts the service
+   with nothing in its environment that says so: this comes before anything else.
+2. If it was started as a helper, run that helper and exit (docs/HOSTING.md, section 6).
+   The helper `idn-node` is `idn_node::program::main_at`: with `service` it runs the Node
+   as the `idn-node` service does (LocalSystem, the state in `%ProgramData%\IDN Node`,
+   the local API on 127.0.0.1:29208). The service starts the session agent through your
+   program in each user's session.
+
+`"<your program>" --your-flag idn-node service install`, as administrator, does what
+`idn-node service install` does, with your program as the service's program (the
+command line above); so does `idn_node::service::install()` called from your program.
+`… idn-node service uninstall` (or `idn_node::service::uninstall()`) removes it. Or
+register it yourself as above, with the table's settings and the same name.
+
+Everything else in this guide is the same, with your program in place of `idn-node.exe`
+and of the helpers: the folder's access list (section 2), the firewall rule (section 7),
+the processes to end (section 14). The helpers run as your program with the helper's
+name in their arguments (`"<your program>" --your-flag idn-session …`).
+
+A program that runs a service of its own (its own name and settings) and starts the Node
+inside it with `idn_node::host::start` (docs/HOSTING.md, section 3) sets
+`Config::service` to true and `place` to `Place::system()`; with
+`Config::local_api` left at `None` (the default of `Config::hosted`) there is no local
+API, so the setup commands of section 12 can't reach it (use the `Handle`'s calls) and
+no desktop worker is started: remote support can't show or drive the screen (section 4).
 
 `%ProgramData%\IDN Node` holds the machine's key, its site membership, its settings
 (`node.toml`, one document: the Node's own settings and the modules'; change it with
@@ -147,8 +201,8 @@ with that secret and from that process. Don't grant anything more on the state f
 
 ## 4. The per-user helper, `idn-session`
 
-One helper per interactive session, `idn-session.exe` beside `idn-node.exe`. **The
-service starts it**: in the active console session, again after a log-on, a log-off or a
+One helper per interactive session, `idn-session.exe` beside `idn-node.exe` (or your
+program with `idn-session` as the helper's name, section 3). **The service starts it**: in the active console session, again after a log-on, a log-off or a
 fast user switch, and on whichever desktop has the input. It has no window and no icon.
 Two roles, one program:
 
@@ -171,7 +225,9 @@ The one exception is a machine with no service (its operator may not install one
 the carrying application starts `idn-session.exe` at each log-on itself, and the helper
 starts that user's own Node (`idn-node run --user`, state in `%LOCALAPPDATA%\IDN Node`),
 so each user has a site identity of their own. Don't do this where the service is
-installed.
+installed. The helper starts that Node from `idn-node.exe` beside itself, or through
+your program when it carries the helpers (`"<your program>" --your-flag idn-node run
+--user`).
 
 ## 5. Remote support at the login screen (optional)
 
@@ -245,17 +301,38 @@ is in a site), the local API for programs 127.0.0.1:29208; the Site Manager's in
 
 ## 8. ASIO driver and virtual camera
 
-Both are COM DLLs in `bin\`, registered as administrator:
+Both are user-mode COM DLLs that you build from the source (section 16): no kernel part,
+no INF, no WDK. Carry each only if your product uses it:
+
+- `idn_asio.dll`, the ASIO driver: for products whose users record or mix in ASIO
+  programs (a DAW, a video mixer) and want IDN's sound there. Those programs load it into their
+  own process.
+- `idn_camera.dll`, the virtual camera's media source: for products that show an IDN
+  output as a camera in other programs (video calls). Windows 11's Frame Server loads it
+  for the IDN virtual camera, which `idn-display` creates.
+
+Put them in `bin\` and register them there, as administrator:
 
 ```bat
 "%SystemRoot%\System32\regsvr32.exe" /s "<bin>\idn_asio.dll"
 "%SystemRoot%\System32\regsvr32.exe" /s "<bin>\idn_camera.dll"
 ```
 
+Each writes its own path into the registry, so register the copy in its final folder,
+and again if it moves. What they write:
+
+- `idn_asio.dll`: the COM class `HKCR\CLSID\{35676BB1-B34F-4615-929E-85FC4BD40D3B}`
+  (`InprocServer32` = the DLL, `ThreadingModel` `Both`) and the ASIO entry
+  `HKLM\SOFTWARE\ASIO\IDN` (values `CLSID` and `Description`). A key "IDN" that another
+  driver holds is refused, not written over.
+- `idn_camera.dll`: `HKLM\SOFTWARE\Classes\CLSID\{6EB55C36-2402-46E0-89C1-D28956A21F23}`
+  ("IDN Camera"; `InprocServer32` = the DLL, `ThreadingModel` `Both`).
+
 `idn_asio.dll` puts "IDN" in every ASIO program's list of drivers. More instances are
 `idn asio register "IDN 2"` (administrator); `regsvr32 /u` takes off every name of IDN's
-driver. `idn_camera.dll` is the media source Windows 11's Frame Server loads for the IDN
-virtual camera, which `idn-display` creates.
+driver, those instances included. `regsvr32 /u` on `idn_camera.dll` deletes its key.
+The virtual camera itself lasts only while `idn-display` runs it: nothing of it is left
+to remove.
 
 ## 9. Plugins other programs load
 
@@ -321,7 +398,7 @@ Only one machine of a site runs the Site Manager. Two ways on Windows:
 Not both on one machine (the same ports). Its ports: 5959 (discovery and the site's trust
 connections), 29202 (the HTTPS API on the LAN, `/api/v1/`), 29203 TCP (Voice over HTTPS),
 29206 UDP (the site's door: the machines' link and Voice over QUIC), 8080 (HTTP: the link API
-`/api/…`, the link's WebSocket `/idn/link`, `/mqtt`, the screen viewer), 1883 (MQTT, when
+`/api/…`, the link's WebSocket `/idn/link`, `/mqtt`, a screen session's WebSocket), 1883 (MQTT, when
 the broker is on). A Node that runs the Site Manager puts its own local MQTT endpoint on
 127.0.0.1:1885 instead of 1883. Beside a Site Manager run as its own service, give the
 Node's endpoint 1885 yourself (`[mqtt] loopback = "127.0.0.1:1885"` in the Node's
@@ -370,23 +447,63 @@ and restore.
 `idn-node status` shows the Node, its site and its services; `idn doctor` checks the
 machine.
 
+These commands are the `idn-node` program's. A product whose own executable carries the
+Node program (section 3) runs them as `"<your program>" --your-flag idn-node COMMAND …`
+(`idn node …` through it does the same). The service and the
+drivers also have calls in the library, to run from your own program as administrator:
+`idn_node::service::install()` and `uninstall()` (section 3),
+`idn_node::drivers::win::install(&idn_node::drivers::AUDIO)` and `remove(…)`
+(section 13).
+
 ## 13. Drivers
 
-The two VirtualDrivers drivers in `bin\drivers\` (MIT, signed by the SignPath Foundation;
-no test mode) are installed by the Node, from beside itself:
+IDN has no kernel driver and no driver source of its own. The two Windows drivers it
+uses are VirtualDrivers' (MIT), and you take them from their maker:
+
+- **Virtual Display Driver**, release 25.7.23 (IddCx, a user-mode display driver):
+  virtual screens, screens with nothing plugged in. For products that make virtual
+  screens (`idn-node virtual-screen …` or the Node's API).
+- **Virtual Audio Driver**, release 25.7.14 (a kernel-mode audio driver: a speaker and a
+  microphone): IDN's virtual sound card. For products whose IDN Microphone must show up
+  as a microphone in other programs. Its INF is for Windows 11 (build 22000 and later);
+  on Windows 10 there is no virtual microphone (ASIO and loopback capture still work).
+
+Download each release from its maker, check its files against the pins in section 16
+(`scripts/windows-kit.sha256`), and lay them out unchanged in `bin\drivers\display\` and
+`bin\drivers\audio\`, each with its `LICENSE.txt`. Both releases come signed by their
+maker (the SignPath Foundation) and install with test mode off. Don't change any file
+of a driver package: its catalog's signature covers them all. If you build either driver
+yourself, or change it, you sign it yourself (section 17).
+
+The Node installs them from `drivers\<folder>\` in IDN's programs folder (beside
+`idn-node.exe` or your program, or `host::Config::programs_dir`). It makes a
+root-enumerated device with the INF's hardware id and gives it the driver:
+
+| Driver | Folder | INF | Hardware id | Class |
+|---|---|---|---|---|
+| Virtual Display Driver | `drivers\display` | `MttVDD.inf` | `Root\MttVDD` | Display |
+| Virtual Audio Driver | `drivers\audio` | `VirtualAudioDriver.inf` | `ROOT\VirtualAudioDriver` | MEDIA |
 
 - **Virtual Display Driver**: installed with the first virtual screen and removed with
-  the last (`idn-node virtual-screen …` or the Node's API). Nothing to do at install.
-- **Virtual Audio Driver**, IDN's virtual sound card: `idn-node driver install audio`
-  (administrator; or the API, while the IDN Microphone is on). Its INF is for Windows 11
-  build 22000 and later; on Windows 10 there is no virtual microphone (ASIO and loopback
-  capture still work). Programs then pick "Virtual Mic Driver". Ask the user before
-  installing it in an interactive setup; skip it on Windows 10. It is installed when the
-  key `HKLM\SYSTEM\CurrentControlSet\Services\VirtualAudioDriver` exists.
+  the last. Nothing to do at install. The Node keeps the driver's settings,
+  `vdd_settings.xml`, where the driver reads them: in the folder named by
+  `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver` value `VDDPATH`, else
+  `C:\VirtualDisplayDriver` (made from the package's copy, SYSTEM's and administrators',
+  users may read).
+- **Virtual Audio Driver**: `idn-node driver install audio` (administrator; or the API,
+  while the IDN Microphone is on). Programs then pick "Virtual Mic Driver". Ask the user
+  before installing it in an interactive setup; skip it on Windows 10. It is installed
+  when the key `HKLM\SYSTEM\CurrentControlSet\Services\VirtualAudioDriver` exists.
 
-`idn-node driver status` lists both; `idn-node driver remove all` removes every device
-and the driver packages (a package the driver store won't let go is tried again by the
-next removal).
+`idn-node driver status` lists both; `idn-node driver install display|audio|all` installs;
+`idn-node driver remove all` removes every device and takes the packages out of Windows'
+driver store (their `oemNN.inf`). A package the store won't let go is noted in
+`driver-store-display.txt` or `driver-store-audio.txt` in the Node's state folder and
+tried again by the next removal. An install may ask for a restart: the command says so.
+
+The Node never fetches or updates a driver. A new driver release reaches your machines
+only in your installer: remove the old one (`idn-node driver remove …`), then install
+the new one.
 
 ## 14. Uninstalling
 
@@ -401,13 +518,17 @@ As administrator, in this order (each step tolerates "not there"):
 4. End what may still run from `bin\`: `taskkill /F /IM` for `idn-session.exe`,
    `idn-node.exe`, `idn.exe`, `idn-codec.exe`, `idn-switcher.exe`, `idn-display.exe`,
    `idn-plugin-host.exe`, `idn-aoip.exe` (and `idn-site-manager.exe` after stopping its
-   service, `sc.exe delete idn-site-manager`).
+   service, `sc.exe delete idn-site-manager`). Where your program carries the helpers,
+   they run as your program: end every copy of it, and `idn-codec.exe`.
 5. `idn-node group-remove`.
 6. Delete the firewall rules (section 7).
 7. `regsvr32 /s /u` both DLLs (section 8).
 8. Remove the plugins (section 9; files in use, by a running audio editor, at the next
    restart).
 9. Delete `bin\` and the `HKLM\…\Run` value an older setup may have left for the helper.
+10. Delete the display driver's settings folder (section 13, `C:\VirtualDisplayDriver`
+    unless `VDDPATH` names another) if your product made it and no other program uses
+    that driver.
 
 **Kept unless the user asks:** `%ProgramData%\IDN Node` (the machine's identity and site
 membership: installed again, the machine is still a member and needs no new approval) and
@@ -415,7 +536,16 @@ membership: installed again, the machine is still a member and needs no new appr
 the user to revoke the machine at the Site Manager too.
 
 After an uninstall nothing of IDN runs: no service, no `idn-session.exe`, no driver
-device.
+device. Nothing of IDN is left in the registry: no service key, no `HKCR\CLSID\…` or
+`HKLM\SOFTWARE\ASIO\…` entry of section 8, no `Run` value; `SoftwareSASGeneration` is as
+it was. The driver store holds no `MttVDD.inf` or `VirtualAudioDriver.inf` package
+(`pnputil /enum-drivers` lists none).
+
+Order matters: remove the drivers (step 2) and unregister the DLLs (step 7) while the
+program that does it and the DLLs are still there, before step 9 deletes `bin\`. A
+product whose own program carries the Node program runs the `idn-node` commands of these
+steps through it (`"<your program>" --your-flag idn-node service uninstall`), or makes
+steps 2 and 3 with the calls of section 12.
 
 ## 15. Updates
 
@@ -469,7 +599,9 @@ nothing.
 ## 16. Building the programs you carry
 
 Pin a tag and build from its source. Windows programs are cross-compiled from Linux with
-MinGW (`x86_64-pc-windows-gnu`); building natively on Windows isn't covered. The commands
+MinGW (`x86_64-pc-windows-gnu`); building natively on Windows isn't covered. Everything
+IDN builds, the ASIO driver and the virtual camera included, builds with the tools
+below: no Windows Driver Kit, no Visual Studio, no ASIO SDK. The commands
 below are the ones `scripts/package.sh` runs; the program list and which programs use
 which features are in `scripts/programs.sh`.
 
@@ -491,7 +623,8 @@ build's tag (it is shown in the programs' version line).
   (`ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1`, the LGPL shared build). The
   programs that load FFmpeg build against it and run with its DLLs.
 - `dxc/x/` (Microsoft's DXC, release v1.9.2609) and `vdd/x/`, `vad/x/` (the two
-  VirtualDrivers drivers, as released): their files are checked against
+  VirtualDrivers drivers, as released; section 13). The script doesn't fetch these:
+  unpack each release there yourself. Their files are checked against
   `scripts/windows-kit.sha256`, whose lines are the pins (a file that differs stops the
   build). The pins for the files the programs carry:
 
@@ -561,6 +694,14 @@ the main one: the main build's copies of those three do not load FFmpeg 8.1. `id
 feature on purpose: only the per-user helper links FFmpeg (the service in session 0 can't
 capture).
 
+**Helpers in your own executable.** Your program depends on the crates of the helpers it
+carries (docs/HOSTING.md, section 6, lists their calls) and links what they link.
+Carrying the switcher (`idn-switcher`), or the session agent with remote support's
+screen capture (`idn-node` with its `capture` feature), means building your program
+against FFmpeg 8.1 as in run 3 above (`FFMPEG_DIR` set to it) and shipping FFmpeg's DLLs
+beside it (section 10). When your program is also the service (section 3), the service
+then loads them too: it is the same file. `idn-codec.exe` is built as above either way.
+
 **rclone** (cloud backup) is rclone's own release, not built: version `v1.76.1`,
 `rclone-v1.76.1-windows-amd64.zip`, its zip checked against rclone's signed `SHA256SUMS`
 and the `rclone.exe` inside against the SHA-256 pinned in `core/idn-cloud/src/lib.rs`
@@ -587,3 +728,35 @@ the MinGW tools: `x86_64-w64-mingw32-objcopy --only-keep-debug FILE FILE.debug`,
 `x86_64-w64-mingw32-strip --strip-debug --strip-unneeded FILE`, then
 `x86_64-w64-mingw32-objcopy --add-gnu-debuglink=FILE.debug FILE` (run in the folder
 of the `.debug` file). Keep the `.debug` files for each build.
+
+## 17. What you sign
+
+IDN gives you no signed file: you sign what you build, with your own certificate, before
+your installer packs it. Sign after the debug symbols are split off (section 16): any
+change to a signed file breaks its signature. Timestamp each signature, so it stays valid
+after your certificate expires. What Windows asks for depends on the kind of file:
+
+| File | What it is | What Windows asks |
+|---|---|---|
+| your program, `idn-node.exe` and the other programs, the service among them | user-mode programs | Windows runs them unsigned, as a service too. Sign them with an Authenticode code-signing certificate anyway: SmartScreen, Smart App Control and a company's application control may warn about or block unsigned programs. |
+| `idn_asio.dll`, `idn_camera.dll`, `IDN.clap`, `IDN.vst3` | user-mode DLLs other programs load (COM classes, plug-ins) | Not drivers to Windows: no driver signing. Sign them as you sign your programs. |
+| Virtual Audio Driver (`VirtualAudioDriver.sys`, `.inf`, `.cat`) | a kernel-mode driver package | Windows 10 and 11 load a new kernel-mode driver only with Microsoft's signature (attestation or WHQL signing through Microsoft's hardware program) while Secure Boot is on. The maker's release has its signature: ship it unchanged. A copy you build or change needs Microsoft's signature again, under your own account. Check Microsoft's current driver signing rules. |
+| Virtual Display Driver (`MttVDD.dll`, `.inf`, `.cat`) | a user-mode (IddCx) driver package | Installed through Plug and Play, so its catalog must be signed. The maker's release is: ship it unchanged. For a copy you build, check Microsoft's current driver signing rules for user-mode driver packages. |
+| `dxcompiler.dll`, FFmpeg's files, `rclone.exe` | other makers' files | Ship them as released. Never sign `rclone.exe`: signing changes the file, and the programs run only the copy whose SHA-256 is pinned (section 16). |
+
+Your installer and uninstaller are yours to sign as well.
+
+## 18. What IDN does not do
+
+- **No installer.** No setup program, no MSI, no uninstaller. Your installer does
+  sections 2 to 14 and your uninstaller section 14.
+- **No built or signed files.** A release carries no programs, DLLs or drivers (section
+  1) and no signed driver kit. You build from the tag (section 16) and sign (section 17).
+- **No driver of its own, no driver updates.** The Node installs and removes the two
+  drivers you put in `drivers\` (section 13). It never downloads, updates or replaces a
+  driver.
+- **No updates of its own.** The Site Manager delivers your product's releases, and your
+  installer applies them (section 15).
+- **Nothing registered by itself.** The service, the COM classes, the ASIO entries, the
+  firewall rules, the group and the registry value of section 5 exist only when your
+  installer, or a command it runs, makes them.

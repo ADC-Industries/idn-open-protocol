@@ -261,10 +261,7 @@ pub fn main() -> io::Result<()> {
         for d in ch.devices() {
             println!(
                 "device: {} {} {} {}",
-                d.fingerprint,
-                d.name,
-                d.kind,
-                d.address
+                d.fingerprint, d.name, d.kind, d.address
             );
         }
     }

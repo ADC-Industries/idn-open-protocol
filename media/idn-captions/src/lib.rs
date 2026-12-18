@@ -20,7 +20,8 @@
 //! The worker is a program run as `PROGRAM --idn-captions-worker low|lowest` that calls
 //! [`worker::serve_if_asked`] first thing in its `main`; `idn` does. Found as
 //! [`EngineConfig::worker`], else the switch `IDN_CAPTIONS_WORKER` (a path; `off`: none),
-//! else `idn` (`idn.exe`) in IDN's programs folder (next to this program), else `idn` on
+//! else the program that carries IDN's helpers when one is set
+//! (`idn_common::paths::set_helper_program`), then `idn` (`idn.exe`) in IDN's programs folder (next to this program), else `idn` on
 //! `PATH`. An embedder can be its own worker instead:
 //!
 //! ```no_run

@@ -1,12 +1,19 @@
-//! The IDN Output's settings page: *Tools → IDN Output…* opens it in the browser (and its
-//! address works as an OBS *Custom Browser Dock*). It turns OBS's program output on and
-//! off, and a second one with the preview (studio mode's preview scene, through an OBS
-//! view), sets their names, quality, encoding and network options, shows how they do, and
-//! keeps the settings in the plugin's OBS configuration, starting the output with OBS
-//! when it was on. OBS gives plugins no dialog for outputs, and a Qt one can't be built
-//! for Windows with this plugin's toolchain, so the page is a small local web panel like
-//! the IDN Node's: on this machine only (127.0.0.1), changes need the header
-//! `X-IDN-OBS: 1`, which no web page elsewhere can send.
+//! The IDN Output's program and preview outputs: OBS's program output turned on and off,
+//! and a second one with the preview (studio mode's preview scene, through an OBS view),
+//! their names, quality, encoding and network options, and how they do. The settings are
+//! kept in the plugin's OBS configuration ([`names::CONFIG_FILE`]), and an output that was
+//! on starts with OBS.
+//!
+//! There is no settings page: the plugin's own UI reads and changes them, from Rust with
+//! [`state`] and [`change_settings`], or from another program on this machine over a small
+//! JSON API on 127.0.0.1 only (port 29217, another free one if a second OBS has it; the
+//! address is in OBS's log and in the state's `api`):
+//!
+//! - `GET /api/v1/state`: [`state`].
+//! - `POST /api/v1/settings` with some of the settings as a JSON object:
+//!   [`change_settings`], answered with the new state; 400 with `{"ok": false, "error"}`
+//!   when it is refused. It needs the header `X-IDN-OBS: 1`, which no web page elsewhere
+//!   can send (403 without).
 
 use crate::{ffi, log, names};
 use idn_common::sync::LockOk as _;
@@ -19,13 +26,9 @@ use std::os::raw::c_void;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 
-/// The page's port (a fixed one, so a browser dock keeps working; another free one if
-/// a second OBS has it).
+/// The local API's port (a fixed one, so a program that uses it finds it; another free
+/// one if a second OBS has it).
 const PORT: u16 = idn_common::ports::OBS_PANEL;
-
-const INDEX: &str = include_str!("panel/index.html");
-const APP_JS: &str = include_str!("panel/app.js");
-const APP_CSS: &str = include_str!("panel/app.css");
 
 /// The output OBS made for us.
 struct Obj(*mut ffi::obs_output_t);
@@ -54,7 +57,9 @@ struct State {
     preview: Option<PreviewObj>,
     live_preview: Weak<Output>,
     preview_error: Option<String>,
-    url: String,
+    /// The local API's address (`http://127.0.0.1:PORT/api/v1/`), empty when it couldn't
+    /// start.
+    api: String,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -90,7 +95,7 @@ fn save(settings: &Value) {
     ) {
         log(
             ffi::LOG_WARNING,
-            &format!("settings page: saving {}: {e}", f.display()),
+            &format!("IDN Output settings: saving {}: {e}", f.display()),
         );
     }
 }
@@ -111,14 +116,14 @@ pub(crate) fn note(preview: bool, live: Option<&Arc<Output>>, error: Option<Stri
     }
 }
 
-/// After the frontend exists: the settings, the page, the Tools menu entry, and the
-/// output started if it was on.
+/// After the frontend exists: the settings, the local API, and the outputs started with
+/// OBS if they were on.
 pub(crate) fn start() {
     // A damaged file is set aside (`idn-output.json.bad-SECS-PID-N`), never saved over.
     let saved = match config_file().map(|f| idn_common::fsutil::load_json::<Value>(&f)) {
         Some(Ok(v)) => v,
         Some(Err(e)) => {
-            log(ffi::LOG_WARNING, &format!("settings page: {e}"));
+            log(ffi::LOG_WARNING, &format!("IDN Output settings: {e}"));
             None
         }
         None => None,
@@ -126,44 +131,34 @@ pub(crate) fn start() {
     let settings = output_page::with_defaults(saved.as_ref());
     let listener = std::net::TcpListener::bind(("127.0.0.1", PORT))
         .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)));
-    let url = match listener {
+    let api = match listener {
         Ok(l) => {
             let port = l.local_addr().map(|a| a.port()).unwrap_or(PORT);
             let handler: Handler = Arc::new(handle);
             match serve(l, None, handler, Arc::new(AtomicBool::new(false))) {
-                Ok(()) => format!("http://127.0.0.1:{port}/"),
+                Ok(()) => format!("http://127.0.0.1:{port}/api/v1/"),
                 Err(e) => {
-                    log(ffi::LOG_WARNING, &format!("settings page: {e}"));
+                    log(ffi::LOG_WARNING, &format!("IDN Output API: {e}"));
                     String::new()
                 }
             }
         }
         Err(e) => {
-            log(ffi::LOG_WARNING, &format!("settings page: {e}"));
+            log(ffi::LOG_WARNING, &format!("IDN Output API: {e}"));
             String::new()
         }
     };
-    if !url.is_empty() {
-        log(
-            ffi::LOG_INFO,
-            &format!("IDN Output settings: {url} (Tools -> IDN Output...)"),
-        );
+    if !api.is_empty() {
+        log(ffi::LOG_INFO, &format!("IDN Output API: {api}"));
     }
     *STATE.lock_ok() = Some(State {
         settings,
-        url,
+        api,
         ..Default::default()
     });
-    // SAFETY: from `obs_module_post_load` on OBS's UI thread; static strings, and callbacks
-    // that live as long as the (pinned) library.
-    unsafe {
-        ffi::obs_frontend_add_tools_menu_item(
-            names::MENU_ITEM.as_ptr(),
-            Some(on_menu),
-            std::ptr::null_mut(),
-        );
-        ffi::obs_frontend_add_event_callback(Some(on_event), std::ptr::null_mut());
-    }
+    // SAFETY: from `obs_module_post_load` on OBS's UI thread; a callback that lives as
+    // long as the (pinned) library.
+    unsafe { ffi::obs_frontend_add_event_callback(Some(on_event), std::ptr::null_mut()) };
 }
 
 /// At unload: the output stopped and let go.
@@ -173,20 +168,6 @@ pub(crate) fn stop() {
     unsafe { ffi::obs_frontend_remove_event_callback(Some(on_event), std::ptr::null_mut()) };
     stop_output();
     stop_preview();
-}
-
-unsafe extern "C" fn on_menu(_: *mut c_void) {
-    let url = STATE
-        .lock_ok()
-        .as_ref()
-        .map(|s| s.url.clone())
-        .unwrap_or_default();
-    if url.is_empty() || !idn_web::open_browser(&url) {
-        log(
-            ffi::LOG_WARNING,
-            &format!("settings page: open {url} in a browser"),
-        );
-    }
 }
 
 unsafe extern "C" fn on_event(event: ffi::obs_frontend_event, _: *mut c_void) {
@@ -411,10 +392,15 @@ enum Op {
 unsafe extern "C" fn run_op(param: *mut c_void) {
     // SAFETY: the `Box<Op>` from `on_ui`; OBS runs each task once.
     let op = unsafe { Box::from_raw(param as *mut Op) };
+    run(*op);
+}
+
+/// Runs `op` (on OBS's UI thread), unless the plugin is stopping.
+fn run(op: Op) {
     if STOP.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    match *op {
+    match op {
         Op::Start => start_output(),
         Op::Stop => stop_output(),
         Op::Restart => {
@@ -430,17 +416,33 @@ unsafe extern "C" fn run_op(param: *mut c_void) {
     }
 }
 
-/// Runs `op` on OBS's UI thread and waits for it.
+/// Runs `op` on OBS's UI thread and waits for it: at once when called there.
 fn on_ui(op: Op) {
+    // SAFETY: a plain libobs query about the calling thread.
+    if unsafe { ffi::obs_in_task_thread(ffi::obs_task_type_OBS_TASK_UI) } {
+        run(op);
+        return;
+    }
     let p = Box::into_raw(Box::new(op)) as *mut c_void;
-    // SAFETY: the box goes to `run_op`, which takes it back; called from the page's thread
-    // only, so waiting on OBS's UI thread can't wait on itself.
+    // SAFETY: the box goes to `run_op`, which takes it back; not on OBS's UI thread (seen
+    // above), so waiting for it can't wait on itself.
     unsafe { ffi::obs_queue_task(ffi::obs_task_type_OBS_TASK_UI, Some(run_op), p, true) };
 }
 
-/// The page's state: the settings (the passphrase only as whether there is one), whether
-/// the output runs, its receivers and frames, and the last error.
-fn state() -> Value {
+/// The outputs' state, as `GET /api/v1/state` answers it:
+///
+/// - `settings`: the saved settings, the passphrase always `""` (`passphrase_set` says
+///   whether there is one): `enabled`, `name`, `quality` (50–100), `encoding`
+///   (`machine`, `auto`, `offer`, `cpu`, `force`), `video_threads` (0–64), `use_node`,
+///   `passphrase`, `server`, `trust_dir`, and the preview's `preview_enabled` and
+///   `preview_name`;
+/// - the program output's `running`, `full_name` (as receivers see it, or null),
+///   `receivers`, `frames`, `dropped` and `error` (the last, or null);
+/// - `preview`: the same for the preview's output;
+/// - `api`: the local API's address (empty when it couldn't start).
+///
+/// `{}` before the frontend has loaded. Callable from any thread.
+pub fn state() -> Value {
     let st = STATE.lock_ok();
     let Some(s) = st.as_ref() else {
         return json!({});
@@ -490,13 +492,13 @@ fn state() -> Value {
         "frames": frames,
         "dropped": dropped,
         "error": s.error,
-        "url": s.url,
+        "api": s.api,
     })
 }
 
-/// The page's change (checked by the kit), saved. Says whether the program's and the
-/// preview's outputs need starting again.
-fn patch(v: &Value) -> Result<(Value, bool, bool), String> {
+/// A change (checked by the kit), saved. Says whether the program's and the preview's
+/// outputs need starting again.
+fn apply(v: &Value) -> Result<(Value, bool, bool), String> {
     let mut st = STATE.lock_ok();
     let s = st.as_mut().ok_or("not ready")?;
     let before = s.settings.clone();
@@ -519,6 +521,38 @@ fn patch(v: &Value) -> Result<(Value, bool, bool), String> {
     Ok((s.settings.clone(), changed(false), changed(true)))
 }
 
+/// Changes the outputs' settings, as `POST /api/v1/settings` does: `patch` is a JSON
+/// object with some of the keys of [`state`]'s `settings`, each of the right kind (a
+/// name not blank, at most 100 bytes, trimmed; `passphrase: ""` removes the passphrase). A wrong key
+/// or value refuses the whole change (the error names it) and nothing changes. Taken, it
+/// is saved in the plugin's OBS configuration at once; an output turned on starts, one
+/// turned off stops, and a running one whose settings changed starts again with them.
+/// Answers the new [`state`].
+///
+/// Callable from any thread, OBS's UI thread too (the outputs are started and stopped
+/// there; from another thread this waits for it). Before the frontend has loaded: an
+/// error ("not ready").
+pub fn change_settings(patch: &Value) -> Result<Value, String> {
+    let (settings, changed, changed_preview) = apply(patch)?;
+    let (running, preview_running) = STATE.lock_ok().as_ref().map_or((false, false), |s| {
+        (s.output.is_some(), s.preview.is_some())
+    });
+    match (settings["enabled"] == true, running) {
+        (true, false) => on_ui(Op::Start),
+        (false, true) => on_ui(Op::Stop),
+        (true, true) if changed => on_ui(Op::Restart),
+        _ => {}
+    }
+    match (settings["preview_enabled"] == true, preview_running) {
+        (true, false) => on_ui(Op::StartPreview),
+        (false, true) => on_ui(Op::StopPreview),
+        (true, true) if changed_preview => on_ui(Op::RestartPreview),
+        _ => {}
+    }
+    Ok(state())
+}
+
+/// The local API (on 127.0.0.1 only).
 fn handle(r: Request) -> Response {
     let err = |status: &'static str, e: &str| {
         Response::new(
@@ -527,13 +561,7 @@ fn handle(r: Request) -> Response {
             json!({"ok": false, "error": e}).to_string(),
         )
     };
-    if let Some(a) = idn_web::ui::asset(&r.path).filter(|_| r.method == "GET") {
-        return a;
-    }
     match (r.method.as_str(), r.path.as_str()) {
-        ("GET", "/") => Response::ok("text/html; charset=utf-8", INDEX),
-        ("GET", "/app.js") => Response::ok("text/javascript; charset=utf-8", APP_JS),
-        ("GET", "/app.css") => Response::ok("text/css; charset=utf-8", APP_CSS),
         ("GET", "/api/v1/state") => {
             Response::json(state().to_string()).with("Cache-Control", "no-store")
         }
@@ -545,26 +573,10 @@ fn handle(r: Request) -> Response {
                 Ok(v) => v,
                 Err(e) => return err("400 Bad Request", &format!("bad JSON: {e}")),
             };
-            let (settings, changed, changed_preview) = match patch(&v) {
-                Ok(x) => x,
-                Err(e) => return err("400 Bad Request", &e),
-            };
-            let (running, preview_running) = STATE.lock_ok().as_ref().map_or((false, false), |s| {
-                (s.output.is_some(), s.preview.is_some())
-            });
-            match (settings["enabled"] == true, running) {
-                (true, false) => on_ui(Op::Start),
-                (false, true) => on_ui(Op::Stop),
-                (true, true) if changed => on_ui(Op::Restart),
-                _ => {}
+            match change_settings(&v) {
+                Ok(state) => Response::json(state.to_string()),
+                Err(e) => err("400 Bad Request", &e),
             }
-            match (settings["preview_enabled"] == true, preview_running) {
-                (true, false) => on_ui(Op::StartPreview),
-                (false, true) => on_ui(Op::StopPreview),
-                (true, true) if changed_preview => on_ui(Op::RestartPreview),
-                _ => {}
-            }
-            Response::json(state().to_string())
         }
         _ => err("404 Not Found", "no such page"),
     }

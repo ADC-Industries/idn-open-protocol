@@ -1,53 +1,6 @@
-//! Opening the browser, the panel's certificate, and the Host names a panel answers to.
+//! The panel's certificate, and the Host names a panel answers to.
 
 use super::*;
-
-/// Opens `url` in this machine's default browser; false if that failed (say where to go
-/// instead).
-pub fn open_browser(url: &str) -> bool {
-    let r = if cfg!(windows) {
-        // Not through cmd: there `&` in an address would start a command.
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .status()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).status()
-    } else {
-        // The system's xdg-open by its full path, without a `BROWSER` or library
-        // preloading handed down: a program waiting for approval ran `idn-session --open`
-        // with its own `xdg-open` first on PATH and caught the panel's address.
-        let xdg = [
-            "/usr/bin/xdg-open",
-            "/bin/xdg-open",
-            "/usr/local/bin/xdg-open",
-        ]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .unwrap_or("xdg-open");
-        std::process::Command::new(xdg)
-            .arg(url)
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env_remove("BROWSER")
-            .env_remove("LD_PRELOAD")
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("LD_AUDIT")
-            .status()
-    };
-    r.is_ok_and(|s| s.success())
-}
-
-/// For a program with a panel started with `--open` (a Start-menu entry): if one already
-/// runs on `port`, opens its panel and exits; otherwise returns and the program starts.
-pub fn open_existing(port: u16) {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok() {
-        let url = format!("http://127.0.0.1:{port}/");
-        if !open_browser(&url) {
-            idn_common::log::log_or_stderr(&format!("already running: open {url}"));
-        }
-        std::process::exit(0);
-    }
-}
 
 /// A self-signed certificate for the panel, made once and kept in `dir`
 /// (`panel-p256.key`, `panel-p256.crt`, ECDSA P-256): the TLS configuration and the

@@ -60,12 +60,15 @@ pub fn own_option(skip: usize) -> Option<std::process::ExitCode> {
 /// the one that also runs the desktop worker).
 fn add_autostart() -> std::io::Result<()> {
     let file = autostart_file().ok_or_else(|| std::io::Error::other("no home folder"))?;
-    let program = crate::sibling("idn-session");
+    let helper = crate::sibling("idn-session");
+    // (A host's program takes its own arguments and the helper's name after it.)
+    let before: String = helper.before.iter().map(|a| format!(" \"{a}\"")).collect();
+    let program = &helper.program;
     std::fs::create_dir_all(file.parent().expect("a folder"))?;
     std::fs::write(
         &file,
         format!(
-            "[Desktop Entry]\nType=Application\nName=IDN session\nComment=The IDN Node's side in this session: sound, screens and webcams to and from IDN\nExec=\"{}\"\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=IDN session\nComment=The IDN Node's side in this session: sound, screens and webcams to and from IDN\nExec=\"{}\"{before}\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
             program.display()
         ),
     )?;

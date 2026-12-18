@@ -13,8 +13,7 @@ use idn_common::wav::WavWriter;
 use idn_open_protocol::control;
 use idn_open_protocol::hx;
 use idn_open_protocol::input::{
-    ConnectionState, Input, InputConfig, InputEvent, Transport, VideoHeader, VideoIn,
-    weave_fields,
+    ConnectionState, Input, InputConfig, InputEvent, Transport, VideoHeader, VideoIn, weave_fields,
 };
 use idn_open_protocol::shq::{Fourcc, Picture, Plane};
 use std::fs::File;
@@ -631,10 +630,7 @@ fn input_config(args: &Args) -> InputConfig {
 }
 
 /// An enrolment and the version of the site's options document shown.
-type SiteSeen = (
-    std::sync::Arc<idn_open_protocol::trust::Enrollment>,
-    u64,
-);
+type SiteSeen = (std::sync::Arc<idn_open_protocol::trust::Enrollment>, u64);
 
 /// `--site`: the site's options for this input (§E.20) applied to `cfg`, over the flags
 /// (a lab tool). The enrolment and the document's version, to show a newer one during the
@@ -729,8 +725,7 @@ impl Timers {
         if Instant::now() >= self.next_sync_print {
             self.next_sync_print = Instant::now() + Duration::from_secs(5);
         }
-        if args.sync.is_some() && Instant::now() >= self.next_sync_print - Duration::from_secs(5)
-        {
+        if args.sync.is_some() && Instant::now() >= self.next_sync_print - Duration::from_secs(5) {
             let st = input.stats().sync;
             if let Some(s) = st.as_ref().filter(|_| st != self.last_sync) {
                 println!(
@@ -1472,9 +1467,21 @@ mod tests {
         // 48 kHz, blocks of 240 frames: 5 ms, 50_000 in 100 ns units.
         let block = 50_000;
         assert_eq!(silence_before(None, 0, 240, 48_000), 0, "the first block");
-        assert_eq!(silence_before(Some(block), block, 240, 48_000), 0, "in time");
-        assert_eq!(silence_before(Some(block), block + 9_000, 240, 48_000), 0, "jitter");
-        assert_eq!(silence_before(Some(block), block - 9_000, 240, 48_000), 0, "early");
+        assert_eq!(
+            silence_before(Some(block), block, 240, 48_000),
+            0,
+            "in time"
+        );
+        assert_eq!(
+            silence_before(Some(block), block + 9_000, 240, 48_000),
+            0,
+            "jitter"
+        );
+        assert_eq!(
+            silence_before(Some(block), block - 9_000, 240, 48_000),
+            0,
+            "early"
+        );
         // One block lost, then three.
         assert_eq!(silence_before(Some(block), 2 * block, 240, 48_000), 240);
         assert_eq!(silence_before(Some(block), 4 * block, 240, 48_000), 720);

@@ -135,13 +135,11 @@ pub fn password_arg(value: &str) -> Result<String, String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-/// A request from the network: the gate's own requests (login, logout), the shared files
-/// and the login page before logging in, `then` once logged in or with a valid
-/// site-signed token, given who sent it (idn-site-manager.md §SM.3.5). `log` hears the gate's
-/// messages (logins and tokens refused).
+/// A request from the network: the gate's own requests (login, logout), `then` once
+/// logged in or with a valid site-signed token, given who sent it (idn-site-manager.md
+/// §SM.3.5). `log` hears the gate's messages (logins and tokens refused).
 pub fn front(
     gate: Option<&PasswordGate>,
-    login: &super::ui::Login,
     r: Request,
     log: &dyn Fn(&str),
     then: impl FnOnce(Request, Who) -> Response,
@@ -152,21 +150,11 @@ pub fn front(
     if let Some(resp) = gate.handle(&r, log) {
         return resp;
     }
-    if r.method == "GET"
-        && r.path.starts_with("/ui/")
-        && let Some(a) = super::ui::asset(&r.path)
-    {
-        // The shared files, before logging in (nothing secret in them).
-        return a;
-    }
     match gate.who(&r) {
         Ok(who) => {
             // A WebSocket goes on only while its session (or token) does.
             let still = gate.still_allowed_for(&r, &who);
             then(r, who).while_allowed(still)
-        }
-        Err(_) if r.method == "GET" && r.path == "/" && gate.has_password() => {
-            Response::ok("text/html; charset=utf-8", super::ui::login_page(login))
         }
         Err(resp) => {
             // "Not logged in" is a 401 too (since 2026-12-02): logged only for a token.

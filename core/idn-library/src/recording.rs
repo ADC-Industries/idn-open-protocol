@@ -62,6 +62,10 @@ pub const EDIT_LOCK_SUFFIX: &str = ".lock";
 /// by the library's server for the desks on its machine, and by a mirror for the desk on
 /// its own; never listed, read, put or taken out.
 pub const EDIT_HELD_SUFFIX: &str = ".held";
+/// …and a desk's question to the Node that keeps the recording's mirror, before it makes
+/// a list or opens one it hasn't (`edit.NAME.ask`): who has that list open, and is it in
+/// the library now ([`ask`]). On the desk's own machine only, as its lock.
+pub const EDIT_ASK_SUFFIX: &str = ".ask";
 /// How long a machine holds an edit list open after it last said so: a machine that
 /// stopped without saying lets go by itself.
 pub const HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(45);
@@ -488,7 +492,8 @@ pub fn files(dir: &Path) -> Vec<(String, u64)> {
         for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !crate::filekinds::shown_name(&name)
-                || (prefix.is_empty() && (name == LOCK || edit_lock(&name) || edit_held(&name)))
+                || (prefix.is_empty()
+                    && (name == LOCK || edit_lock(&name) || edit_held(&name) || edit_ask(&name)))
             {
                 continue;
             }
@@ -515,7 +520,7 @@ pub fn files(dir: &Path) -> Vec<(String, u64)> {
 /// one that leads out of the folder through a link, for its [`LOCK`] and its edit lists'
 /// locks ([`edit_lock`]), and for no file.
 pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
-    if !crate::safe_name(rel) || rel == LOCK || edit_lock(rel) || edit_held(rel) {
+    if !crate::safe_name(rel) || rel == LOCK || edit_lock(rel) || edit_held(rel) || edit_ask(rel) {
         return None;
     }
     let real = dir.join(rel).canonicalize().ok()?;
@@ -558,6 +563,49 @@ pub fn edit_lock(file: &str) -> bool {
 /// (`edit.NAME.held`).
 pub fn edit_held(file: &str) -> bool {
     named(file, EDIT_PREFIX, EDIT_HELD_SUFFIX)
+}
+
+/// Whether `file` is a desk's question about an edit list (`edit.NAME.ask`).
+pub fn edit_ask(file: &str) -> bool {
+    named(file, EDIT_PREFIX, EDIT_ASK_SUFFIX)
+}
+
+/// The question's file for edit list `name` in a recording's folder.
+fn ask_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{EDIT_PREFIX}{name}{EDIT_ASK_SUFFIX}"))
+}
+
+/// A desk asks the Node keeping the mirror in `dir` about edit list `name`: the library
+/// asked now who has it open (the name held for this machine when nobody has) and
+/// whether it has that list. Answered once [`ask_waiting`] says no: the list's mark
+/// ([`held_by`]) and its file in `dir` are then as the library had them.
+pub fn ask(dir: &Path, name: &str) -> std::io::Result<()> {
+    std::fs::write(ask_file(dir, name), b"")
+}
+
+/// Whether the question about edit list `name` is still to be answered.
+pub fn ask_waiting(dir: &Path, name: &str) -> bool {
+    ask_file(dir, name).is_file()
+}
+
+/// The question about edit list `name` answered (or given up by its desk).
+pub fn ask_done(dir: &Path, name: &str) {
+    let _ = std::fs::remove_file(ask_file(dir, name));
+}
+
+/// The edit lists of the recording in `dir` a desk here asks about now ([`ask`]).
+pub fn asked(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let f = e.file_name().to_string_lossy().into_owned();
+            edit_ask(&f).then(|| f[EDIT_PREFIX.len()..f.len() - EDIT_ASK_SUFFIX.len()].to_owned())
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The edit list an edit list's file or its history's is of ([`edit_file`]).

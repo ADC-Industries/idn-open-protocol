@@ -5,7 +5,8 @@ the machines' trust, the machines' records, health and pushed settings, routing 
 presets, IDN Voice, the MQTT broker, monitoring and the site's log, backups, users and
 the audit, remote support, and updates (delivering the carrying application's signed
 release). It has no pages: its state and settings are on its API, and the application
-that carries it shows them. The one page it serves is the embeddable screen viewer.
+that carries it shows them, a machine's screen too (its pictures and input over a
+WebSocket, spec §SM.10.8).
 
 Spec: spec/extensions/idn-site-manager.md (ways to run it §SM.2, ports §SM.2.5, the API
 §SM.11); idn-link.md (machines from outside the LAN); idn-site-manager-sidecar.md,
@@ -107,7 +108,7 @@ next time it connects (idn-link.md §L.4.5).
 | TCP 29203, UDP 29203 | Voice over HTTPS, and Voice over IDN's link |
 | UDP 29206 | the machines' link over QUIC (`IDN_QUIC`) |
 | UDP 29207 | Voice's WebRTC |
-| TCP 8080 | HTTP (`IDN_HTTP`): the API (`/api/…`), the link's WebSocket `/idn/link`, `/mqtt`, the screen viewer, `/voice` |
+| TCP 8080 | HTTP (`IDN_HTTP`): the API (`/api/…`), the link's WebSocket `/idn/link`, `/mqtt`, `/voice` |
 | TCP 1883 / 8883 | the MQTT broker, plain / TLS |
 
 ## Building

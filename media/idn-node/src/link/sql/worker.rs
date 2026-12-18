@@ -10,10 +10,10 @@
 //! - `account`: on Windows, signed in with the account's name and password
 //!   (`LogonUser`), in its own window station.
 
+use idn_common::paths::Helper;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -103,16 +103,17 @@ struct Reply {
     error: Option<String>,
 }
 
-/// How a worker is started.
+/// How a worker is started: `program` is the Node's program
+/// ([`crate::program::node_program`]), given `sql-worker`.
 #[derive(Clone)]
 pub enum Launch {
     /// As this process's own account.
-    Same { exe: PathBuf },
+    Same { program: Helper },
     /// As the logged-in user (Windows).
-    User { exe: PathBuf },
+    User { program: Helper },
     /// As a named Windows account (`DOMAIN\name`, `name@domain` or `name`).
     Account {
-        exe: PathBuf,
+        program: Helper,
         account: String,
         password: String,
     },
@@ -264,9 +265,9 @@ impl Drop for EndChild {
     }
 }
 
-fn spawn_same(exe: &PathBuf) -> io::Result<Proc> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(exe);
+fn spawn_same(program: &Helper) -> io::Result<Proc> {
+    use std::process::Stdio;
+    let mut cmd = program.command();
     cmd.arg("sql-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -296,16 +297,16 @@ fn spawn_same(exe: &PathBuf) -> io::Result<Proc> {
 
 fn spawn(l: &Launch) -> Result<Proc, Fail> {
     match l {
-        Launch::Same { exe } => spawn_same(exe)
+        Launch::Same { program } => spawn_same(program)
             .map_err(|e| Fail::Error(format!("starting the SQL worker: {e}"))),
         #[cfg(windows)]
-        Launch::User { exe } => super::launch::as_user(exe),
+        Launch::User { program } => super::launch::as_user(program),
         #[cfg(windows)]
         Launch::Account {
-            exe,
+            program,
             account,
             password,
-        } => super::launch::as_account(exe, account, password),
+        } => super::launch::as_account(program, account, password),
         #[cfg(not(windows))]
         Launch::User { .. } | Launch::Account { .. } => Err(Fail::Refused(
             "as = \"user\" and Windows accounts are for Windows; use as = \"system\" or a SQL login"

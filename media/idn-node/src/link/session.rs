@@ -34,12 +34,13 @@ mod stub {
 
     impl HelperSupervisor {
         /// Does nothing off Windows.
-        pub fn start_agents(_cmdline: String) -> HelperSupervisor {
+        pub fn start_agents(_cmdline: String, _env: Vec<(String, String)>) -> HelperSupervisor {
             HelperSupervisor
         }
         /// Does nothing off Windows.
         pub fn start_desktop(
             _cmdline: String,
+            _env: Vec<(String, String)>,
             _launches: std::sync::Arc<crate::link::worker::Launches>,
         ) -> HelperSupervisor {
             HelperSupervisor
@@ -68,8 +69,8 @@ mod imp {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::RemoteDesktop::{
-        ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
-        WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
+        ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSEnumerateSessionsW,
+        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
@@ -300,14 +301,15 @@ mod imp {
     }
 
     /// Starts `cmdline` in `session` on its `Default` desktop as the session's user only
-    /// (never SYSTEM): an error when nobody is logged on there.
-    pub fn launch_as_user(session: u32, cmdline: &str) -> io::Result<Child> {
+    /// (never SYSTEM), with `env` added to (or replacing in) the environment it gets: an
+    /// error when nobody is logged on there.
+    pub fn launch_as_user(session: u32, cmdline: &str, env: &[(&str, &str)]) -> io::Result<Child> {
         let mut tok: HANDLE = std::ptr::null_mut();
         // SAFETY: `tok` is ours to fill.
         if unsafe { WTSQueryUserToken(session, &mut tok) } == 0 {
             return Err(last_error());
         }
-        launch_with(Handle(tok), cmdline, "Default", &[])
+        launch_with(Handle(tok), cmdline, "Default", env)
     }
 
     /// The environment block `user` would get (its profile's; the service's when there is
@@ -429,22 +431,23 @@ mod imp {
 
     impl HelperSupervisor {
         /// Starts supervising the session agents `cmdline`: one per session someone is
-        /// logged on in.
-        pub fn start_agents(cmdline: String) -> HelperSupervisor {
+        /// logged on in, `env` added to the environment each gets.
+        pub fn start_agents(cmdline: String, env: Vec<(String, String)>) -> HelperSupervisor {
             let stop = Arc::new(AtomicBool::new(false));
             let s = stop.clone();
             let join = std::thread::Builder::new()
                 .name("idn-session-agents".into())
-                .spawn(move || supervise_agents(&s, &cmdline))
+                .spawn(move || supervise_agents(&s, &cmdline, &env))
                 .ok();
             HelperSupervisor { stop, join }
         }
 
-        /// Starts supervising the desktop worker `cmdline`, each launch with a new
-        /// one-time secret in its environment ([`crate::link::worker::SECRET_ENV`]), noted
-        /// with its process id in `launches`.
+        /// Starts supervising the desktop worker `cmdline`, each launch with `env` and a
+        /// new one-time secret in its environment ([`crate::link::worker::SECRET_ENV`]),
+        /// noted with its process id in `launches`.
         pub fn start_desktop(
             cmdline: String,
+            env: Vec<(String, String)>,
             launches: Arc<crate::link::worker::Launches>,
         ) -> HelperSupervisor {
             let stop = Arc::new(AtomicBool::new(false));
@@ -452,7 +455,7 @@ mod imp {
             let join = std::thread::Builder::new()
                 .name("idn-session-desktop".into())
                 .spawn(move || {
-                    supervise_desktop(&s, &cmdline, &launches);
+                    supervise_desktop(&s, &cmdline, &env, &launches);
                     launches.clear();
                 })
                 .ok();
@@ -587,8 +590,9 @@ mod imp {
     /// The session agents: one per session someone is logged on in, as that user, started
     /// again (after a growing wait while it keeps ending soon) when it ends, ended when its
     /// user logs off. One agent a session is the agent's own rule too (its named mutex).
-    fn supervise_agents(stop: &AtomicBool, cmdline: &str) {
+    fn supervise_agents(stop: &AtomicBool, cmdline: &str, env: &[(String, String)]) {
         use std::collections::HashMap;
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         struct Slot {
             child: Option<Child>,
             restarts: Restarts,
@@ -611,7 +615,8 @@ mod imp {
                     let (ran, wait) = slot.restarts.ended();
                     idn_open_protocol::log::log(&format!(
                         "session agent (session {session}): ended (exit code {}) after {} s; started again in {} s",
-                        c.exit_code().map_or("unknown".to_owned(), |c| c.to_string()),
+                        c.exit_code()
+                            .map_or("unknown".to_owned(), |c| c.to_string()),
                         ran.as_secs(),
                         wait.as_secs()
                     ));
@@ -619,7 +624,7 @@ mod imp {
                 if slot.restarts.waiting() {
                     continue;
                 }
-                match launch_as_user(session, cmdline) {
+                match launch_as_user(session, cmdline, &env) {
                     Ok(c) => {
                         slot.child = Some(c);
                         slot.restarts.started();
@@ -641,6 +646,7 @@ mod imp {
     fn supervise_desktop(
         stop: &AtomicBool,
         cmdline: &str,
+        env: &[(String, String)],
         launches: &crate::link::worker::Launches,
     ) {
         // (session, desktop, launched with a user's token, the helper)
@@ -704,12 +710,12 @@ mod imp {
                 }
                 wait_at = None;
                 let secret = crate::link::worker::Launches::new_secret();
-                let launched = launch_in_session_with(
-                    session,
-                    cmdline,
-                    &desktop,
-                    &[(crate::link::worker::SECRET_ENV, secret.as_str())],
-                );
+                let launched = {
+                    let mut with: Vec<(&str, &str)> =
+                        env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    with.push((crate::link::worker::SECRET_ENV, secret.as_str()));
+                    launch_in_session_with(session, cmdline, &desktop, &with)
+                };
                 match launched {
                     Ok(child) => {
                         launches.set(secret, child.pid());

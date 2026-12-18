@@ -3,6 +3,29 @@
 use super::*;
 use idn_open_protocol::api::AudioOptions;
 
+/// What the far end asks of a source being sent: a keyframe, what its receivers send the
+/// source, and what it wants the source as.
+pub(super) struct Asked<'a> {
+    pub keyframe: &'a AtomicBool,
+    pub back: &'a Mutex<Vec<Back>>,
+    pub want: &'a Mutex<(Ask, bool)>,
+}
+
+/// The picture rate said of a source sent with one picture in `every`.
+pub(super) fn thinned(fps: (u32, u32), every: Option<u32>) -> (u32, u32) {
+    match every {
+        Some(n) => (fps.0, fps.1.saturating_mul(n)),
+        None => fps,
+    }
+}
+
+/// The answer to a `want`: what `source` is sent as; `fixed`: it crosses as it came, and
+/// nothing of the wish is done.
+pub(super) fn serving(source: &str, ask: Ask, fixed: bool) -> Value {
+    let (size, every) = if fixed { (None, None) } else { ask };
+    json!({"t": "serving", "source": source, "size": size, "every": every, "fixed": fixed})
+}
+
 impl Session {
     pub(super) fn subscribe(self: &Arc<Self>, source: &str) {
         let refuse =
@@ -41,12 +64,14 @@ impl Session {
             reserved: Arc::new(AtomicU64::new(FIRST_RESERVE.min(self.limit() - used))),
             keyframe: Default::default(),
             back: Default::default(),
+            want: Default::default(),
         };
-        let (stop, reserved, keyframe, back) = (
+        let (stop, reserved, keyframe, back, want) = (
             sub.stop.clone(),
             sub.reserved.clone(),
             sub.keyframe.clone(),
             sub.back.clone(),
+            sub.want.clone(),
         );
         subs.insert(source.to_owned(), sub);
         drop(subs);
@@ -55,7 +80,12 @@ impl Session {
         std::thread::Builder::new()
             .name("idn-site-send".into())
             .spawn(move || {
-                if let Err(e) = me.send_source(&name, server, &stop, &reserved, &keyframe, &back)
+                let asked = Asked {
+                    keyframe: &keyframe,
+                    back: &back,
+                    want: &want,
+                };
+                if let Err(e) = me.send_source(&name, server, &stop, &reserved, asked)
                     && !stop.load(Ordering::Relaxed)
                 {
                     log(&format!("{name}: {e}"));
@@ -77,9 +107,13 @@ impl Session {
         server: Option<String>,
         stop: &AtomicBool,
         reserved: &AtomicU64,
-        keyframe: &AtomicBool,
-        back: &Mutex<Vec<Back>>,
+        asked: Asked<'_>,
     ) -> io::Result<()> {
+        let Asked {
+            keyframe,
+            back,
+            want,
+        } = asked;
         // `None` is mDNS: the Input puts the Node's Discovery Server in its place, but a
         // link end looks on mDNS only when its Node has none (`idn link` takes the Node's).
         let input = Input::open(InputConfig {
@@ -145,7 +179,34 @@ impl Session {
         // The encoder's share, and what is sent beside it (sound) as last measured: both
         // reserved (the sound was left out once the encoder opened).
         let (mut video_res, mut beside) = (0u64, 0u64);
+        // What the far end wants the source as, its answer owed, and whether the source
+        // crosses as it came (known from its first picture): such a one can't be made
+        // smaller or thinned.
+        let (mut ask, mut owed, mut fixed): (Ask, bool, Option<bool>) = ((None, None), false, None);
+        // Pictures since one in N was asked for: the first of each N is sent.
+        let mut nth = 0u32;
         while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
+            // The far end's wish taken up: the source asked for the size (an IDN source
+            // then sends no more; another is scaled down here), the pictures thinned
+            // here.
+            let new = {
+                let mut w = want.lock_ok();
+                std::mem::take(&mut w.1).then_some(w.0)
+            };
+            if let Some(new) = new {
+                input.set_max_size(new.0);
+                enc.set_max(new.0.map(|(w, h)| (w as usize, h as usize)));
+                if new.1 != ask.1 {
+                    // (The encoder opened again at the new picture rate.)
+                    nth = 0;
+                    enc.reopen();
+                }
+                (ask, owed) = (new, true);
+            }
+            if let (true, Some(fixed)) = (owed, fixed) {
+                owed = false;
+                self.send_ctl(serving(name, ask, fixed));
+            }
             // What the far receivers send the source (tally lights, PTZ).
             for b in std::mem::take(&mut *back.lock_ok()) {
                 match b {
@@ -176,9 +237,22 @@ impl Session {
                     if v.received.elapsed() > Duration::from_millis(250) {
                         continue;
                     }
+                    if fixed != Some(false) {
+                        (fixed, owed) = (Some(false), owed || ask != (None, None));
+                    }
+                    // One in N wanted: the others dropped before the encoder.
+                    if let Some(n) = ask.1 {
+                        let keep = nth.is_multiple_of(n);
+                        nth = (nth + 1) % n;
+                        if !keep {
+                            v.picture.recycle();
+                            continue;
+                        }
+                    }
                     let p = &v.picture;
-                    let size = crate::live::LiveEncoder::size_for(p.width, p.height);
-                    let fps = (v.header.frame_rate_n.max(1), v.header.frame_rate_d.max(1));
+                    let size = enc.size_of(p.width, p.height);
+                    let said = thinned((v.header.frame_rate_n, v.header.frame_rate_d), ask.1);
+                    let fps = (said.0.max(1), said.1.max(1));
                     // Opened again at a rate 10 points off the link's.
                     let scale = self.scale.load(Ordering::Relaxed);
                     if scale.abs_diff(enc_scale) >= 10 {
@@ -214,7 +288,7 @@ impl Session {
                     let Some(out) = out else { continue };
                     for e in out {
                         open(&mut video, "video")?;
-                        let fps = (v.header.frame_rate_n, v.header.frame_rate_d);
+                        let fps = said;
                         let t = Instant::now();
                         video.as_mut().unwrap().send(&video_message(
                             self.settings.codec,
@@ -232,6 +306,9 @@ impl Session {
                 }
                 // NDI|HX: as it came.
                 InputEvent::Compressed(c) => {
+                    if fixed != Some(true) {
+                        (fixed, owed) = (Some(true), owed || ask != (None, None));
+                    }
                     open(&mut video, "video")?;
                     let h = &c.header;
                     let size = (h.width as usize, h.height as usize);

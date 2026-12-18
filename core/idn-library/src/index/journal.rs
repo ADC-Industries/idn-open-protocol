@@ -1213,6 +1213,7 @@ mod tests {
                 conflict_of: None,
                 conflict_by: None,
                 chosen_at: 1_765_000_000_200,
+                changed: 1_765_000_000_100,
             },
         );
         s.entries.insert(

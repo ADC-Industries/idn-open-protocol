@@ -2,7 +2,7 @@
 //! machines reaching the site from outside over the link (QUIC and WebSocket), enrolment
 //! by token, what they send kept and handed on (the MQTT broker, or a sidecar's event
 //! stream, idn-site-manager-sidecar.md), and the HTTP API under `/api/…` with the link's
-//! WebSocket (`/idn/link`), `/healthz`, `/mqtt`, `/voice` and the screen viewer.
+//! WebSocket (`/idn/link`), `/healthz`, `/mqtt` and `/voice`.
 //!
 //! Inside the Site Manager ([`crate::host`]) it shares the site authority, the folder and
 //! the MQTT broker, the store, the users and Voice; on its own (a sidecar, tenants, the
