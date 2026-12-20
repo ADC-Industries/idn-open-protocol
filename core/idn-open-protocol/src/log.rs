@@ -6,6 +6,16 @@
 
 pub use idn_common::log::{log, set_logger};
 
+/// A log line `msg` after `name` (`[name] msg`); as it is without a name (or a blank one).
+/// For a part of an application that runs more than once in one process, each under its
+/// own name.
+pub fn named_line(name: Option<&str>, msg: &str) -> String {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("[{n}] {msg}"),
+        None => msg.to_owned(),
+    }
+}
+
 /// A logger that prints to stdout (used by the command-line tools).
 pub fn print_logger(msg: &str) {
     println!("{msg}");
@@ -84,9 +94,17 @@ pub fn level_of(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
     if m.contains("panic") {
         "error"
-    } else if ["error", "failed", "can't", "cannot", "not taken", "damaged", "refused"]
-        .iter()
-        .any(|w| m.contains(w))
+    } else if [
+        "error",
+        "failed",
+        "can't",
+        "cannot",
+        "not taken",
+        "damaged",
+        "refused",
+    ]
+    .iter()
+    .any(|w| m.contains(w))
     {
         "warn"
     } else {
@@ -160,11 +178,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_goes_before_the_line() {
+        assert_eq!(named_line(Some("acme"), "voice: x"), "[acme] voice: x");
+        assert_eq!(named_line(Some(" "), "voice: x"), "voice: x");
+        assert_eq!(named_line(None, "voice: x"), "voice: x");
+    }
+
+    #[test]
     fn levels_come_from_the_words() {
         assert_eq!(level_of("thread 'x' panicked at src/a.rs"), "error");
         assert_eq!(level_of("site manager: join from 1.2.3.4: Refused"), "warn");
         assert_eq!(level_of("STUN failed: no answer"), "warn");
         assert_eq!(level_of("the config can't be read"), "warn");
-        assert_eq!(level_of("site manager: QUIC seen from outside at 1.2.3.4:5"), "info");
+        assert_eq!(
+            level_of("site manager: QUIC seen from outside at 1.2.3.4:5"),
+            "info"
+        );
     }
 }

@@ -3,12 +3,18 @@
 use super::*;
 
 impl Hub {
-    /// The site users on (handsets are in [`Self::handsets_on`], by their key).
+    /// The site users on (handsets are in [`Self::handsets_on`], people of the site's
+    /// program in [`Self::people_on`], by their key).
     fn presence(st: &State) -> Vec<String> {
         let set: BTreeSet<&str> = st
             .sessions
             .values()
-            .filter(|s| s.who.user && s.who.feed.is_none() && s.who.handset.is_none())
+            .filter(|s| {
+                s.who.user
+                    && s.who.feed.is_none()
+                    && s.who.handset.is_none()
+                    && s.who.person.is_none()
+            })
             .map(|s| s.who.name.as_str())
             .collect();
         set.into_iter().map(str::to_owned).collect()
@@ -41,14 +47,18 @@ impl Hub {
     pub(super) fn send_presence(&self, st: &State) {
         let p = Self::presence(st);
         let h = Self::handsets_on(st);
+        let people = Self::people_on(st);
         // Signed-in sessions only: a guest (no account) learnt the site's account names
         // as they came and went (the HTTP lists are admins' already).
         for s in st.sessions.values().filter(|s| s.who.user) {
-            send(s, json!({"t": "presence", "users": p, "handsets": h}));
+            send(
+                s,
+                json!({"t": "presence", "users": p, "handsets": h, "people": people}),
+            );
         }
         self.host.publish(
             "presence",
-            &json!({"users": p, "handsets": h, "time_ms": now_ms()}),
+            &json!({"users": p, "handsets": h, "people": people, "time_ms": now_ms()}),
             true,
         );
     }
@@ -80,11 +90,13 @@ impl Hub {
                 "handset": who.handset.as_ref().map(|h| json!({"id": h.id, "name": h.name})),
                 "driver": who.handset.as_ref().and_then(|h| h.driver.as_ref())
                     .map(|d| json!({"id": d, "name": who.name})),
+                "person": who.person.as_ref().map(|p| json!({"id": p.id, "name": who.name})),
+                "talk_default": people::talk_default_id(st, who),
             },
             "channels": Self::channel_list(st, who),
             "joined": joined,
             "users": if who.user { Self::presence(st) } else { Vec::new() },
-            "settings": settings,
+            "settings": people::settings_json(who, settings),
             "link": Self::link_block(st),
             // How the site's sound travels (§V.8): the default mode and frame size (each
             // channel's own in its list entry; a talk's in `talking`).
@@ -129,6 +141,10 @@ impl Hub {
         if !who.user {
             return Err("guests have no settings".into());
         }
+        // (Fixed by the site's program with the assignment.)
+        if who.direct.instant_from.is_some() {
+            return Err("set by your organisation".into());
+        }
         self.store
             .put_user_settings(who.key(), &s)
             .map_err(|e| e.to_string())
@@ -143,6 +159,7 @@ impl Hub {
             "calls": st.calls.len(),
             "channels": st.channels.len(),
             "handsets": Self::handsets_on(&st),
+            "people": Self::people_on(&st),
             "frames_dropped": st.frames_dropped,
             "datagrams_dropped": self.datagrams_dropped(),
             "stream_sound_dropped": self.stream_sounds_dropped(),

@@ -143,11 +143,11 @@ pub(crate) use crate::journal::COUNTS;
 const SEEN_FOR_MS: i64 = 24 * 3600 * 1000;
 
 /// How long a message sent down that nothing on the machine took is kept before it goes
-/// again ([`Config::downlink_retry`]).
+/// again ([`InboxLimits::downlink_retry`]).
 const DOWNLINK_RETRY: Duration = Duration::from_secs(30);
 
 /// How many times an item sent down that wasn't taken is tried before it becomes a dead
-/// letter ([`Config::downlink_tries`]).
+/// letter ([`InboxLimits::downlink_tries`]).
 pub const DOWNLINK_TRIES: u32 = 10;
 
 // The wire kinds of the Site Manager's own items (idn-link.md), each written once on this
@@ -166,13 +166,21 @@ pub const MAX_PUBLIC_URLS: usize = 16;
 
 mod config;
 mod records;
+mod shared_door;
 mod start;
 mod state;
+pub(crate) use config::HostParts;
 use config::*;
 pub use config::{
-    Config, DEAD_MAX_DAYS, DEAD_MAX_PER_MACHINE, INBOX_MAX_ITEMS, INBOX_MAX_MB, TOKENS_KEPT_DAYS,
+    Config, DEAD_MAX_DAYS, DEAD_MAX_PER_MACHINE, Door, FileLimits, FilesSet, INBOX_MAX_ITEMS,
+    INBOX_MAX_MB, InboxLimits, InboxSet, LinkLimits, LinkSet, Listen, OffSite, StoreAt,
+    TOKENS_KEPT_DAYS,
 };
 pub use records::{Asked, Event, Machine, Online, Reach, TokenRecord};
+use shared_door::shared_door_refusal;
+pub use shared_door::{
+    DOOR_HANDSHAKES, DOOR_HANDSHAKES_MOST, DOOR_HANDSHAKES_PER_SITE, DoorOptions, SharedDoor,
+};
 pub use state::HOLD_DAYS;
 pub(crate) use state::log_as;
 use state::*;
@@ -356,7 +364,7 @@ impl SiteManager {
     /// The addresses machines are given: `IDN_PUBLIC_URLS`, then the tunnel's (§SM.17), at
     /// most [`MAX_PUBLIC_URLS`] (a machine ignores a longer list; idn-link.md §L.4.5).
     pub fn public_urls(&self) -> Vec<String> {
-        let mut v = self.0.cfg.public_urls.clone();
+        let mut v = self.0.cfg.listen.public_urls.clone();
         if let Some(t) = self.0.tunnel_url.lock_ok().clone()
             && !v.contains(&t)
         {
@@ -424,7 +432,9 @@ impl SiteManager {
         crate::link::http::router(self.clone(), api_key)
     }
 
-    /// The site's door (idn-nat.md §NAT.6), when QUIC is on.
+    /// The site's door (idn-nat.md §NAT.6), when QUIC is on: its own, or the one several
+    /// sites share (a service added there for this site names it:
+    /// [`door_site_name`](Self::door_site_name)).
     pub(crate) fn door(&self) -> Option<Arc<idn_nat::door::Door>> {
         self.0.door.lock_ok().clone()
     }
@@ -677,9 +687,11 @@ mod tests {
         let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let failed = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: Some(taken.local_addr().unwrap()),
-            mqtt: None,
-            stun: Vec::new(),
+            door: Door::Own(taken.local_addr().unwrap()),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await;

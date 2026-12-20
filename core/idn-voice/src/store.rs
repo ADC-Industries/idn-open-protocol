@@ -3,7 +3,7 @@
 //! Manager's `voice/` folder, or one the host program gives it (a schema of its Postgres);
 //! the recordings themselves are files in that folder (`record.rs`).
 
-use crate::model::{Channel, Handset, Settings, UserSettings};
+use crate::model::{Channel, Handset, Person, Settings, UserSettings};
 use idn_common::sync::LockOk as _;
 use idn_store::{Table, Write};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ const TRANSMISSIONS: Table<u64, [u8]> = Table::new("transmissions");
 const USERS: Table<str, [u8]> = Table::new("users");
 /// Handsets by id (§V.13).
 const HANDSETS: Table<str, [u8]> = Table::new("handsets");
+/// People the site's program signed in, by its id for them (§V.13).
+const PEOPLE: Table<str, [u8]> = Table::new("people");
 
 /// Every table of Voice's store, for a program moving an old `voice.redb` into its own
 /// store (`idn_store::snapshot::move_from_redb`).
@@ -31,6 +33,7 @@ pub const TABLES: &[&dyn idn_store::snapshot::AnyTable] = &[
     &TRANSMISSIONS,
     &USERS,
     &HANDSETS,
+    &PEOPLE,
 ];
 
 fn db_err(e: impl std::fmt::Display) -> io::Error {
@@ -83,6 +86,33 @@ pub struct Transmission {
     pub from_id: Option<String>,
 }
 
+/// Which transmissions [`Store::transmissions`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pick {
+    /// Started at or after this (ms).
+    pub since_ms: i64,
+    /// Started before this (ms); `None`: any time.
+    pub until_ms: Option<i64>,
+    /// Only ids below this (paging back from the last one given).
+    pub before_id: Option<u64>,
+    /// At most this many, the newest.
+    pub limit: usize,
+    /// Newest first; else oldest first.
+    pub newest_first: bool,
+}
+
+impl Default for Pick {
+    fn default() -> Self {
+        Pick {
+            since_ms: 0,
+            until_ms: None,
+            before_id: None,
+            limit: usize::MAX,
+            newest_first: false,
+        }
+    }
+}
+
 impl Transmission {
     /// Who talked ([`crate::hub::Who::key`]).
     pub fn from_key(&self) -> &str {
@@ -128,7 +158,7 @@ enum Job {
 }
 
 /// The writer's loop: each batch of jobs waiting in one transaction.
-fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>) {
+fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>, log_name: Option<&str>) {
     while let Ok(first) = rx.recv() {
         let mut jobs = vec![first];
         while jobs.len() < 256 {
@@ -174,7 +204,10 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>) {
             Ok(())
         });
         if let Err(e) = r {
-            idn_open_protocol::log::log(&format!("voice: writing messages and recordings: {e}"));
+            crate::log_as(
+                log_name,
+                &format!("voice: writing messages and recordings: {e}"),
+            );
         }
         for a in answers {
             let _ = a.send(());
@@ -184,21 +217,25 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>) {
 
 impl Store {
     /// Voice's own redb file, `dir/voice.redb` (the folder made if missing).
-    pub fn open(dir: &Path) -> io::Result<Store> {
+    pub fn open(dir: &Path, log_name: Option<String>) -> io::Result<Store> {
         std::fs::create_dir_all(dir)?;
-        Store::open_store(idn_store::Store::open_redb(&dir.join("voice.redb"))?)
+        Store::open_store(
+            idn_store::Store::open_redb(&dir.join("voice.redb"))?,
+            log_name,
+        )
     }
 
     /// Voice in a store the host program gives it (a redb file, or a schema of the host's
     /// Postgres: `Backend::sibling(…, "voice")`).
-    pub fn open_store(kv: idn_store::Store) -> io::Result<Store> {
+    pub fn open_store(kv: idn_store::Store, log_name: Option<String>) -> io::Result<Store> {
         kv.write(|w| {
             w.create_table(CHANNELS)?;
             w.create_table(META)?;
             w.create_table(MESSAGES)?;
             w.create_table(TRANSMISSIONS)?;
             w.create_table(USERS)?;
-            w.create_table(HANDSETS)
+            w.create_table(HANDSETS)?;
+            w.create_table(PEOPLE)
         })?;
         let (next_message, next_transmission) = kv.read(|r| {
             let get = |k: &str| -> io::Result<u64> { Ok(meta_u64(r.get(META, k)?).max(1)) };
@@ -208,7 +245,7 @@ impl Store {
         let d = kv.clone();
         let thread = std::thread::Builder::new()
             .name("idn-voice-store".into())
-            .spawn(move || write_jobs(&d, &rx))?;
+            .spawn(move || write_jobs(&d, &rx, log_name.as_deref()))?;
         Ok(Store {
             kv,
             next_message: AtomicU64::new(next_message),
@@ -323,6 +360,31 @@ impl Store {
         self.kv.write(|w| w.remove(HANDSETS, id).map(|_| ()))
     }
 
+    // ---- people the site's program signed in (§V.13)
+
+    pub fn people(&self) -> io::Result<Vec<Person>> {
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(PEOPLE, .., false, |_, v| {
+                if let Ok(p) = serde_json::from_slice::<Person>(&v) {
+                    out.push(p);
+                }
+                Ok(true)
+            })
+        })?;
+        Ok(out)
+    }
+
+    pub fn put_person(&self, p: &Person) -> io::Result<()> {
+        let v = serde_json::to_vec(p).map_err(db_err)?;
+        self.kv
+            .write(|w| w.insert(PEOPLE, p.assigned.id.as_str(), v.as_slice()))
+    }
+
+    pub fn remove_person(&self, id: &str) -> io::Result<()> {
+        self.kv.write(|w| w.remove(PEOPLE, id).map(|_| ()))
+    }
+
     // ---- messages
 
     /// A message, numbered at once and written down by the writer.
@@ -422,34 +484,54 @@ impl Store {
     }
 
     /// Transmissions that started at or after `since_ms` and match `keep`, oldest first, at
-    /// most `n`.
+    /// most `n` (the newest).
     pub fn transmissions_since(
         &self,
         since_ms: i64,
         n: usize,
         keep: impl Fn(&Transmission) -> bool,
     ) -> io::Result<Vec<Transmission>> {
+        let pick = Pick {
+            since_ms,
+            limit: n,
+            ..Pick::default()
+        };
+        self.transmissions(&pick, keep)
+    }
+
+    /// The transmissions `pick` names that match `keep`: the newest [`Pick::limit`], in
+    /// the order it asks. `keep` is asked in the scan, newest first, which stops at the
+    /// limit or at one older than [`Pick::since_ms`] (ids grow with time).
+    pub fn transmissions(
+        &self,
+        pick: &Pick,
+        keep: impl Fn(&Transmission) -> bool,
+    ) -> io::Result<Vec<Transmission>> {
+        use std::ops::Bound;
         self.flush();
         let mut out = Vec::new();
-        // Newest first (ids grow with time), until older than `since_ms`.
+        let below = pick
+            .before_id
+            .as_ref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
         self.kv.read(|r| {
-            r.scan(TRANSMISSIONS, .., true, |_, v| {
+            r.scan(TRANSMISSIONS, (Bound::Unbounded, below), true, |_, v| {
                 let Ok(x) = serde_json::from_slice::<Transmission>(&v) else {
                     return Ok(true);
                 };
-                if x.start_ms < since_ms {
+                if x.start_ms < pick.since_ms {
                     return Ok(false);
                 }
-                if keep(&x) {
-                    out.push(x);
-                    if out.len() >= n {
-                        return Ok(false);
-                    }
+                if pick.until_ms.is_some_and(|u| x.start_ms >= u) || !keep(&x) {
+                    return Ok(true);
                 }
-                Ok(true)
+                out.push(x);
+                Ok(out.len() < pick.limit)
             })
         })?;
-        out.reverse();
+        if !pick.newest_first {
+            out.reverse();
+        }
         Ok(out)
     }
 
@@ -519,7 +601,7 @@ mod tests {
             from_id: None,
         };
         {
-            let s = Store::open(&d).unwrap();
+            let s = Store::open(&d, None).unwrap();
             for i in 0..5 {
                 s.add_message("c:1", "a", &format!("m{i}"), i).unwrap();
             }
@@ -527,7 +609,7 @@ mod tests {
             s.put_transmission(&t(id)).unwrap();
             assert_eq!(s.history("c:1", 10).unwrap().len(), 5);
         }
-        let s = Store::open(&d).unwrap();
+        let s = Store::open(&d, None).unwrap();
         let m = s.add_message("c:1", "a", "after", 9).unwrap();
         assert_eq!(m.seq, 6);
         assert_eq!(s.next_transmission().unwrap(), 2);
@@ -541,7 +623,7 @@ mod tests {
     #[test]
     fn channels_messages_and_transmissions_are_kept() {
         let d = dir("keep");
-        let s = Store::open(&d).unwrap();
+        let s = Store::open(&d, None).unwrap();
         let c = s
             .put_channel(Channel {
                 id: 0,
@@ -606,7 +688,7 @@ mod tests {
         assert_eq!(s.prune(7000).unwrap(), vec![id]);
         assert!(s.history(&in_channel(1), 10).unwrap().is_empty());
         drop(s);
-        let s = Store::open(&d).unwrap();
+        let s = Store::open(&d, None).unwrap();
         assert_eq!(s.channels().unwrap().len(), 2);
     }
 
@@ -621,7 +703,7 @@ mod tests {
         .unwrap();
         assert!(h.driver.is_none() && !h.revoked && h.secret_sha256.is_empty());
         {
-            let s = Store::open(&d).unwrap();
+            let s = Store::open(&d, None).unwrap();
             s.put_handset(&h).unwrap();
             s.put_handset(&Handset {
                 id: "hdef".into(),
@@ -632,8 +714,67 @@ mod tests {
             .unwrap();
             s.remove_handset("hdef").unwrap();
         }
-        let s = Store::open(&d).unwrap();
+        let s = Store::open(&d, None).unwrap();
         assert_eq!(s.handsets().unwrap(), vec![h]);
+        drop(s);
+    }
+
+    /// Transmissions picked by time, by id (paging back), by a filter in the scan, at most
+    /// a number (the newest), oldest or newest first.
+    #[test]
+    fn transmissions_are_picked() {
+        let d = dir("pick");
+        let s = Store::open(&d, None).unwrap();
+        // Ids 1 to 10, started at 1000, 2000, … ; the even ones in channel 2.
+        for i in 1..=10u64 {
+            let id = s.next_transmission().unwrap();
+            assert_eq!(id, i);
+            s.put_transmission(&Transmission {
+                id,
+                channel: Some(if i % 2 == 0 { 2 } else { 1 }),
+                to: Vec::new(),
+                from: "ann".into(),
+                start_ms: i as i64 * 1000,
+                end_ms: i as i64 * 1000 + 500,
+                frames: 1,
+                handset: None,
+                from_id: None,
+            })
+            .unwrap();
+        }
+        let ids = |p: Pick, even: bool| -> Vec<u64> {
+            s.transmissions(&p, |t| !even || t.channel == Some(2))
+                .unwrap()
+                .iter()
+                .map(|t| t.id)
+                .collect()
+        };
+        // The newest 3, oldest first (as before), or newest first.
+        let three = Pick {
+            limit: 3,
+            ..Pick::default()
+        };
+        assert_eq!(ids(three.clone(), false), [8, 9, 10]);
+        let newest = Pick {
+            newest_first: true,
+            ..three.clone()
+        };
+        assert_eq!(ids(newest.clone(), false), [10, 9, 8]);
+        // The next page back.
+        let back = Pick {
+            before_id: Some(8),
+            ..newest
+        };
+        assert_eq!(ids(back, false), [7, 6, 5]);
+        // A time window: started at 3000 up to before 7000; the even ones.
+        let window = Pick {
+            since_ms: 3000,
+            until_ms: Some(7000),
+            ..Pick::default()
+        };
+        assert_eq!(ids(window.clone(), false), [3, 4, 5, 6]);
+        assert_eq!(ids(window, true), [4, 6]);
+        assert_eq!(ids(three, true), [6, 8, 10]);
         drop(s);
     }
 }

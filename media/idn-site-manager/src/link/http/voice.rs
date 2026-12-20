@@ -36,6 +36,17 @@ pub(crate) fn door_addrs(sm: &SiteManager) -> crate::voice::PublicUrls {
     })
 }
 
+/// Voice's publications to `sm`'s event stream as live notices
+/// ([`SiteManager::voice_notice`]), holding it weakly.
+pub(crate) fn notices(sm: &SiteManager) -> crate::voice::Notices {
+    let w = sm.downgrade();
+    Arc::new(move |topic: &str, body: &serde_json::Value| {
+        if let Some(sm) = w.upgrade() {
+            sm.voice_notice(topic, body);
+        }
+    })
+}
+
 /// Starts Voice and gives its routes; `None` if it can't start (logged).
 pub(super) fn start(app: &App) -> Option<axum::Router> {
     let sm = &app.sm;
@@ -46,6 +57,7 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         authority: sm.authority().clone(),
         logins: Arc::new(idn_web::Logins::default()),
         broker: Some(sm.broker().clone()),
+        notices: Some(notices(sm)),
         backend: Some(sm.backend().clone()),
         caller: Some(caller),
         sessions: None,
@@ -54,7 +66,9 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         api_port: None,
         https: sm.sidecar().and_then(|s| s.voice_https),
         door: sm.door(),
+        door_site: sm.door_site_name(),
         door_addrs: Some(door_addrs(sm)),
+        log_name: sm.log_name(),
         public_urls: Some({
             let w = sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())

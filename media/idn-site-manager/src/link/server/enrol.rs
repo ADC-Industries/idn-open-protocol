@@ -32,7 +32,7 @@ impl SiteManager {
     /// certificate, is no machine of the site and is sent nothing until an administrator
     /// admits it ([`admit_waiting`](Self::admit_waiting)); it asks again by itself and is enrolled at its
     /// first asking after that. The request must be made before the token runs out; it
-    /// then stands for as long as the token's record is kept ([`Config::tokens_kept`]).
+    /// then stands for as long as the token's record is kept ([`InboxLimits::tokens_kept`]).
     pub fn mint_token_waiting(
         &self,
         name: Option<String>,
@@ -163,10 +163,10 @@ impl SiteManager {
         Ok(gone)
     }
 
-    /// Drops the tokens that ran out longer than [`Config::tokens_kept`] ago, used or not
+    /// Drops the tokens that ran out longer than [`InboxLimits::tokens_kept`] ago, used or not
     /// (they were kept for ever, and listed). The number dropped.
     pub(super) fn prune_tokens(&self) -> io::Result<u64> {
-        let before = wire::now_ms() - self.0.cfg.tokens_kept.as_millis() as i64;
+        let before = wire::now_ms() - self.0.cfg.inbox.tokens_kept.as_millis() as i64;
         self.0.store.write(|w| {
             w.retain(TOKENS, |_, b| {
                 serde_json::from_slice::<TokenRecord>(b).map_or(true, |t| t.expires_ms >= before)

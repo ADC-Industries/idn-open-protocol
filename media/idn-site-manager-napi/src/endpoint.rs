@@ -6,7 +6,10 @@ use crate::js_err;
 use crate::stream::{NativeStream, StreamOptions};
 use axum::body::Body;
 use idn_common::sync::LockOk as _;
-use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
+use idn_site_manager::link::server::{
+    Config, Door, FilesSet, InboxSet, LinkSet, Listen, OffSite, SidecarOptions, SiteManager,
+    StoreAt,
+};
 use napi_derive::napi;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -48,13 +51,17 @@ pub struct EndpointOptions {
     /// `/idn/link` to: `127.0.0.1:0` unless set (a free port; `info().linkAddress`).
     /// Loopback only (`127.0.0.1` or `[::1]`).
     pub link: Option<String>,
-    /// UDP for the link's QUIC upgrade (`0.0.0.0:29206`); off unless set.
+    /// UDP for the link's QUIC upgrade (`0.0.0.0:29206`), or `shared`: the door
+    /// `openDoor()` opened for the process, which its machines reach by its site's name;
+    /// off unless set.
     pub quic: Option<String>,
     /// Where machines reach the QUIC port: `host:port` addresses (as forwarded, a VPN's),
     /// in the order they try them, at most 8 (sidecar §SC.7). Taken as any value so that
-    /// one that isn't a list of texts is refused with a message of its own.
+    /// one that isn't a list of texts is refused with a message of its own. Not with
+    /// `quic: 'shared'` (the door's are given to `openDoor()`).
     pub quic_public: Option<serde_json::Value>,
-    /// STUN servers for hole punching (only with `quic`); empty: none.
+    /// STUN servers for hole punching (only with `quic`); empty: none. Not with
+    /// `quic: 'shared'` (the door's are given to `openDoor()`).
     pub stun: Option<Vec<String>>,
     /// Machine links wait until the application applies its revocations once after each
     /// start (sidecar §SC.5); on unless set off.
@@ -77,8 +84,22 @@ pub struct EndpointOptions {
     pub name: Option<String>,
     /// IDN Voice for this endpoint's site (its users, audit, folder): served at `/voice`
     /// on the link's loopback port, its API in process too (`/voice/api/…`), and with
-    /// `quic` its QUIC on that port too (`idn-voice/1`); off unless set.
+    /// `quic` its QUIC on that port too (`idn-voice/1`; on the shared door, for handsets
+    /// that send the site's name); off unless set.
     pub voice: Option<bool>,
+    /// The inbox's limits and the dead letters, tokens and downlink retries: an object
+    /// with any of `max_items`, `max_mb`, `dead_max_per_machine`, `dead_max_days`,
+    /// `downlink_retry_s`, `downlink_tries`, `tokens_kept_days`; what is left out keeps
+    /// its default. Taken as any value so that a bad key is refused with a message of its
+    /// own.
+    pub inbox: Option<serde_json::Value>,
+    /// The large files' limits: an object with any of `max_gb`, `store_max_gb`, `rate`
+    /// (bytes per second; none: no cap) and `fetches`; what is left out keeps its default.
+    pub files: Option<serde_json::Value>,
+    /// The machine links' limits (`link` is the loopback address): an object with any of
+    /// `per_address`, `ipv6_block`, `sample_s`, `test_mb`, `test_ms`, `test_busy_kbps`,
+    /// `stream_max` and `stream_idle_s`; what is left out keeps its default.
+    pub link_limits: Option<serde_json::Value>,
 }
 
 /// Where an endpoint is in its life.
@@ -100,10 +121,15 @@ pub(crate) struct Inner {
     name: String,
     /// Voice runs with it, at `/voice` on the link's port.
     voice: bool,
+    /// `quic: 'shared'`: its QUIC on the process's door, taken at `start()`.
+    shared_door: bool,
+    /// The process's door while this endpoint uses it (from its start to its close).
+    door_use: Mutex<Option<crate::door::DoorUse>>,
     /// The endpoint's own runtime: everything the engine spawns runs on it, so closing
-    /// it ends every task that holds the engine, and the database closes.
+    /// it ends every task that holds the engine, and the database closes. Taken by
+    /// `close()`, with no handle to it kept: the endpoint's object, until it is collected,
+    /// holds nothing of the runtime (a handle kept its scheduler, timers and I/O driver).
     rt: Mutex<Option<tokio::runtime::Runtime>>,
-    handle: tokio::runtime::Handle,
     phase: AtomicU8,
     running: Mutex<Option<Running>>,
     /// Tells when the engine (and its database) has closed.
@@ -147,21 +173,32 @@ impl Inner {
             .ok_or_else(|| not_running(self.phase.load(Ordering::Relaxed)))
     }
 
+    /// The endpoint's runtime, until `close()` has taken it.
+    fn handle(&self) -> napi::Result<tokio::runtime::Handle> {
+        self.rt
+            .lock_ok()
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+            .ok_or_else(|| not_running(self.phase.load(Ordering::Relaxed)))
+    }
+
     /// Runs `f` on the endpoint's runtime (the engine spawns tasks of its own as it goes:
     /// they must live and die with it) and waits for it from napi's.
     pub(crate) async fn on_runtime<T: Send + 'static>(
         &self,
         f: impl std::future::Future<Output = napi::Result<T>> + Send + 'static,
     ) -> napi::Result<T> {
-        self.handle
-            .spawn(f)
-            .await
+        // (The handle not held while it runs: a close meanwhile lets the runtime go.)
+        let task = self.handle()?.spawn(f);
+        task.await
             .map_err(|e| js_err(format_args!("the endpoint stopped meanwhile ({e})")))?
     }
 
-    /// Spawns `f` on the endpoint's runtime, not waited for.
+    /// Spawns `f` on the endpoint's runtime, not waited for (nothing once it is closed).
     pub(crate) fn spawn(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
-        drop(self.handle.spawn(f));
+        if let Ok(h) = self.handle() {
+            drop(h.spawn(f));
+        }
     }
 
     /// One line in the log, after the endpoint's name.
@@ -193,7 +230,7 @@ fn log_name(given: Option<&str>, schema: Option<&str>, data_dir: &std::path::Pat
 
 /// `quicPublic` checked: an array of `host:port` texts, in order (blanks and repeats left
 /// out, at most 8); anything else (a single text too) refused, saying what is expected.
-fn quic_public_option(v: Option<serde_json::Value>) -> napi::Result<Vec<String>> {
+pub(crate) fn quic_public_option(v: Option<serde_json::Value>) -> napi::Result<Vec<String>> {
     let list = match v {
         None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
         Some(serde_json::Value::String(_)) => {
@@ -217,6 +254,19 @@ fn quic_public_option(v: Option<serde_json::Value>) -> napi::Result<Vec<String>>
         }
     };
     idn_nat::punch::public_list(&list).map_err(|e| js_err(format_args!("quicPublic: {e}")))
+}
+
+/// An option that is an object of limits (`inbox`, `files`, `linkLimits`): `None` when
+/// not given, else the object; anything else is refused naming the option.
+fn limits_object(
+    option: &str,
+    v: Option<serde_json::Value>,
+) -> napi::Result<Option<serde_json::Value>> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v @ serde_json::Value::Object(_)) => Ok(Some(v)),
+        Some(other) => Err(js_err(format_args!("{option}: {other}: an object"))),
+    }
 }
 
 /// The proxies whose forwarded-address headers are believed: loopback and `given`, or
@@ -317,20 +367,53 @@ impl NativeEndpoint {
                 "link: {link}: a loopback address only (127.0.0.1 or [::1], with a port)"
             )));
         }
-        let quic = o.quic.as_deref().map(|q| addr("quic", q)).transpose()?;
+        let shared_door = o
+            .quic
+            .as_deref()
+            .is_some_and(|q| q.trim().eq_ignore_ascii_case("shared"));
+        if shared_door && (o.quic_public.as_ref().is_some_and(|v| !v.is_null()) || o.stun.is_some())
+        {
+            return Err(js_err(
+                "quicPublic and stun aren't an endpoint's with quic: 'shared': they are the door's (openDoor())",
+            ));
+        }
+        let quic = match o.quic.as_deref() {
+            Some(q) if !shared_door => Some(addr("quic", q)?),
+            _ => None,
+        };
         let quic_public = quic_public_option(o.quic_public)?;
         let voice = o.voice.unwrap_or(false);
+        // A key a set doesn't know, or a value of the wrong kind, is refused here, naming
+        // the option; a value out of range, at `start()`.
+        let inbox = limits_object("inbox", o.inbox)?
+            .map(serde_json::from_value::<InboxSet>)
+            .transpose()
+            .map_err(|e| js_err(format_args!("inbox: {e}")))?;
+        let files = limits_object("files", o.files)?
+            .map(serde_json::from_value::<FilesSet>)
+            .transpose()
+            .map_err(|e| js_err(format_args!("files: {e}")))?;
+        let link_limits = limits_object("linkLimits", o.link_limits)?
+            .map(serde_json::from_value::<LinkSet>)
+            .transpose()
+            .map_err(|e| js_err(format_args!("linkLimits: {e}")))?;
         let mut config = Config {
             data_dir: PathBuf::from(&o.data_dir),
-            quic,
-            public_urls: o
-                .public_urls
-                .iter()
-                .map(|u| u.trim().to_owned())
-                .filter(|u| !u.is_empty())
-                .collect(),
-            quic_public,
-            sidecar: Some(SidecarOptions {
+            door: quic.map_or(Door::None, Door::Own),
+            listen: Listen {
+                public_urls: o
+                    .public_urls
+                    .iter()
+                    .map(|u| u.trim().to_owned())
+                    .filter(|u| !u.is_empty())
+                    .collect(),
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                quic_public,
+                ..OffSite::default()
+            },
+            endpoint: Some(SidecarOptions {
                 revocations_first: o.revocations_first.unwrap_or(true),
                 voice,
                 // Never a port of its own: Voice is served on the endpoint's (and its QUIC
@@ -349,13 +432,25 @@ impl NativeEndpoint {
         if let Some(st) = &o.store {
             let pg = pg_config(st)?;
             schema = Some(pg.schema().to_owned());
-            config.store_at = Some(idn_store::Backend::Postgres(pg));
+            config.store = StoreAt {
+                at: Some(idn_store::Backend::Postgres(pg)),
+                ..StoreAt::default()
+            };
+        }
+        if let Some(set) = &inbox {
+            set.apply(&mut config.inbox);
+        }
+        if let Some(set) = &files {
+            set.apply(&mut config.files);
+        }
+        if let Some(set) = &link_limits {
+            set.apply(&mut config.link);
         }
         let trust = trusted_proxies(o.trust_proxy.as_deref())?;
         let name = log_name(o.name.as_deref(), schema.as_deref(), &config.data_dir);
         config.log_name = Some(name.clone());
         if let Some(s) = o.stun {
-            config.stun = s.into_iter().filter(|s| !s.trim().is_empty()).collect();
+            config.off_site.stun = s.into_iter().filter(|s| !s.trim().is_empty()).collect();
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(o.worker_threads.unwrap_or(2).clamp(1, 16) as usize)
@@ -364,7 +459,6 @@ impl NativeEndpoint {
             .enable_all()
             .build()
             .map_err(js_err)?;
-        let handle = rt.handle().clone();
         Ok(NativeEndpoint {
             inner: Arc::new(Inner {
                 config,
@@ -372,8 +466,9 @@ impl NativeEndpoint {
                 trust,
                 name,
                 voice,
+                shared_door,
+                door_use: Mutex::new(None),
                 rt: Mutex::new(Some(rt)),
-                handle,
                 phase: AtomicU8::new(NEW),
                 running: Mutex::new(None),
                 probe: Mutex::new(None),
@@ -405,12 +500,31 @@ impl NativeEndpoint {
         if p != STARTING {
             return Err(not_running(p));
         }
-        let (config, link, trust, voice) = (
+        let (mut config, link, trust, voice) = (
             inner.config.clone(),
             inner.link,
             inner.trust.clone(),
             inner.voice,
         );
+        // On the process's door: taken now (held until its close), refused when none is
+        // open.
+        if inner.shared_door {
+            match crate::door::take_use() {
+                Ok(u) => {
+                    config.door = Door::Shared(u.door());
+                    *inner.door_use.lock_ok() = Some(u);
+                }
+                Err(e) => {
+                    let _ = inner.phase.compare_exchange(
+                        STARTING,
+                        FAILED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    return Err(e);
+                }
+            }
+        }
         let started = inner
             .on_runtime(async move {
                 start_engine(config, link, trust, voice)
@@ -443,6 +557,7 @@ impl NativeEndpoint {
                     // here, before close() shuts the runtime and looks at the database.
                     Some(running) => {
                         stop_engine(&inner, running).await;
+                        drop(inner.door_use.lock_ok().take());
                         Err(js_err("the endpoint was closed while it started"))
                     }
                 }
@@ -454,6 +569,7 @@ impl NativeEndpoint {
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 );
+                drop(inner.door_use.lock_ok().take());
                 Err(e)
             }
         }
@@ -490,6 +606,42 @@ impl NativeEndpoint {
         self.inner
             .on_runtime(async move { call(api, &key, &method, &path, body, ctype).await })
             .await
+    }
+
+    /// A request as bytes both ways (a recording's download, a body that isn't JSON):
+    /// `method`, `path` (with its query), the `body`'s bytes, and `headers` of the
+    /// caller's (the key's `Authorization` is the endpoint's own). Resolves to
+    /// `{status, headers, body}` whatever the status, `body` the answer's bytes.
+    #[napi]
+    pub async fn request_raw(
+        &self,
+        method: String,
+        path: String,
+        body: Option<napi::bindgen_prelude::Buffer>,
+        headers: Option<std::collections::HashMap<String, String>>,
+    ) -> napi::Result<RawAnswer> {
+        let (api, key) = self.inner.api()?;
+        let body = body.map(|b| b.to_vec()).unwrap_or_default();
+        let headers = headers.unwrap_or_default();
+        if headers
+            .keys()
+            .any(|h| h.eq_ignore_ascii_case("authorization"))
+        {
+            return Err(js_err(
+                "requestRaw: the Authorization header is the endpoint's own",
+            ));
+        }
+        let (status, headers, bytes) = self
+            .inner
+            .on_runtime(async move {
+                call_raw(api, &key, &method, &path, Body::from(body), &headers).await
+            })
+            .await?;
+        Ok(RawAnswer {
+            status: u32::from(status),
+            headers,
+            body: bytes.into(),
+        })
     }
 
     /// A request whose body is a file, streamed from disk (a release, `PUT /api/releases`).
@@ -567,6 +719,8 @@ impl NativeEndpoint {
         if let Some(running) = running {
             stop_engine(&inner, running).await;
         }
+        // The process's door no longer used by it (`closeDoor()` may close it now).
+        drop(inner.door_use.lock_ok().take());
         // The runtime last: what is still running on it (a link's task, a stream, a disk
         // step) ends with it, and with them the last handles to the engine.
         let rt = inner.rt.lock_ok().take();
@@ -575,14 +729,19 @@ impl NativeEndpoint {
             if let Some(rt) = rt {
                 rt.shutdown_timeout(Duration::from_secs(1));
             }
-            let Some(p) = probe else {
-                return true;
-            };
-            let until = std::time::Instant::now() + Duration::from_millis(500);
-            while !p.is_closed() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            p.is_closed()
+            let closed = probe.is_none_or(|p| {
+                let until = std::time::Instant::now() + Duration::from_millis(500);
+                while !p.is_closed() && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                p.is_closed()
+            });
+            // What the endpoint held, freed now, given back to the system: the
+            // allocator keeps freed memory resident in the arenas of the threads that
+            // used it (the runtime's, the database's), which have ended. (Here, off the
+            // event loop: it walks every arena.)
+            idn_common::memory::trim();
+            closed
         })
         .await
         .unwrap_or_else(|e| {
@@ -633,7 +792,7 @@ fn info(inner: &Inner) -> serde_json::Value {
         "running": phase == RUNNING,
         "name": inner.name,
         "dataDir": inner.config.data_dir.display().to_string(),
-        "publicUrls": inner.config.public_urls,
+        "publicUrls": inner.config.listen.public_urls,
         "linkAddress": link.map(|a| a.to_string()),
         "linkHost": link.map(|a| a.ip().to_string()),
         "linkPort": link.map(|a| a.port()),
@@ -671,7 +830,7 @@ async fn start_engine(
             std::fs::create_dir_all(&config.data_dir)?;
         }
     }
-    let public = config.public_urls.join(", ");
+    let public = config.listen.public_urls.join(", ");
     let sm = SiteManager::start(config).await?;
     let probe = sm.closed_probe();
     // A key of this endpoint's own, never shown: the API is called in process only.
@@ -749,6 +908,16 @@ fn is_voice(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// What `requestRaw()` resolves to (index.d.ts `RawAnswer`).
+#[napi(object)]
+pub struct RawAnswer {
+    pub status: u32,
+    /// The answer's headers, names in lower case (one given twice: its values joined
+    /// with `, `).
+    pub headers: std::collections::HashMap<String, String>,
+    pub body: napi::bindgen_prelude::Buffer,
+}
+
 /// One API request through the engine's router, in process (no socket), as the
 /// application with its key: the sidecar's rules, checks, audit (`api`) and errors.
 /// Voice's API (`/voice/api/…`) too: the key is an administrator there.
@@ -760,6 +929,30 @@ async fn call(
     body: Body,
     ctype: Option<&str>,
 ) -> napi::Result<serde_json::Value> {
+    let mut headers = std::collections::HashMap::new();
+    if let Some(t) = ctype {
+        headers.insert("content-type".to_owned(), t.to_owned());
+    }
+    let (status, _, bytes) = call_raw(api, key, method, path, body, &headers).await?;
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into())
+    };
+    Ok(serde_json::json!({ "status": status, "body": body }))
+}
+
+/// [`call`] with the caller's `headers`, answered as bytes: the status, the answer's
+/// headers and its body.
+async fn call_raw(
+    api: axum::Router,
+    key: &str,
+    method: &str,
+    path: &str,
+    body: Body,
+    headers: &std::collections::HashMap<String, String>,
+) -> napi::Result<(u16, std::collections::HashMap<String, String>, Vec<u8>)> {
     use axum::http::{Method, Request, header};
     use tower::ServiceExt as _;
     let voice = path.starts_with("/voice/api/");
@@ -777,8 +970,12 @@ async fn call(
         .method(method)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {key}"));
-    if let Some(t) = ctype {
-        req = req.header(header::CONTENT_TYPE, t);
+    for (name, value) in headers {
+        let name = header::HeaderName::from_bytes(name.trim().as_bytes())
+            .map_err(|e| js_err(format_args!("header {name:?}: {e}")))?;
+        let value = header::HeaderValue::from_str(value)
+            .map_err(|e| js_err(format_args!("header {name}: {e}")))?;
+        req = req.header(name, value);
     }
     if voice {
         // Nothing crosses a network here: as private as HTTPS, which Voice asks for
@@ -801,15 +998,20 @@ async fn call(
         Err(never) => match never {},
     };
     let status = resp.status().as_u16();
+    let mut answered: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (name, value) in resp.headers() {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        answered
+            .entry(name.as_str().to_owned())
+            .and_modify(|v| {
+                v.push_str(", ");
+                v.push_str(&value);
+            })
+            .or_insert(value);
+    }
     // Larger than any answer the API gives (a machine's logs are the largest).
     let bytes = axum::body::to_bytes(resp.into_body(), 256 << 20)
         .await
         .map_err(js_err)?;
-    let body = if bytes.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into())
-    };
-    Ok(serde_json::json!({ "status": status, "body": body }))
+    Ok((status, answered, bytes.to_vec()))
 }

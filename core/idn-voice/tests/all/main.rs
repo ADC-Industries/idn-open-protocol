@@ -5,4 +5,6 @@
 
 mod handsets;
 mod link;
+mod people;
+mod recordings;
 mod voice;

@@ -236,6 +236,7 @@ fn phones_are_told_where_a_running_voice_is() {
         authority: a,
         logins: Default::default(),
         broker: None,
+        notices: None,
         backend: None,
         caller: None,
         sessions: None,
@@ -244,7 +245,9 @@ fn phones_are_told_where_a_running_voice_is() {
         api_port: None,
         https: None,
         door: None,
+        door_site: None,
         door_addrs: None,
+        log_name: None,
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(&cfg.dir).unwrap();
@@ -451,6 +454,7 @@ fn the_link_is_served_on_the_door_without_https() {
         idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), Default::default()).unwrap(),
     );
     let port = door.local_addr().unwrap().port();
+    let site = idn_link::tls::site_name_of(&a.ca_der()).unwrap();
     let parts = super::Parts {
         public_urls: Some(Arc::new(|| {
             vec!["wss://hub.example.com/idn/link".to_owned()]
@@ -466,6 +470,7 @@ fn the_link_is_served_on_the_door_without_https() {
         authority: a,
         logins: Default::default(),
         broker: None,
+        notices: None,
         backend: None,
         caller: None,
         sessions: None,
@@ -474,6 +479,8 @@ fn the_link_is_served_on_the_door_without_https() {
         api_port: None,
         https: Some(None),
         door: Some(door.clone()),
+        door_site: None,
+        log_name: Some("acme".into()),
     };
     let running = super::start_inner(parts).unwrap();
     assert_eq!(running.port, None, "no HTTPS port");
@@ -488,6 +495,8 @@ fn the_link_is_served_on_the_door_without_https() {
     assert!(info.get("cert_sha256").is_none(), "{info}");
     assert_eq!(info["link"]["port"], port);
     assert_eq!(info["link"]["cert_sha256"], pin.as_str());
+    // The site's name told on a door of its own too (any name is taken there).
+    assert_eq!(info["link"]["server_name"], site.as_str());
     // (Exact where no configured addresses of the process's own come in between.)
     let plain = idn_common::switches::value("IDN_VOICE_URLS").is_none();
     let addrs = |info: &serde_json::Value| info["link"]["addrs"].clone();
@@ -577,4 +586,182 @@ fn the_link_is_served_on_the_door_without_https() {
         assert!(std::time::Instant::now() < end, "Voice left the door");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Takes the one certificate whose SHA-256 is `.0`, whatever its name (a handset's pin).
+#[derive(Debug)]
+struct Pinned([u8; 32], Arc<rustls::crypto::CryptoProvider>);
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use std::sync::Arc;
+
+impl rustls::client::danger::ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if idn_open_protocol::hash::sha256(end_entity.as_ref()) == self.0 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the pinned certificate".into()))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.1.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A handset's QUIC to Voice at `port` on loopback, sending `name` as the server name
+/// and pinning `pin`: Voice's answer to an `auth` that signs nobody in, or why the
+/// connection didn't come up.
+async fn dial(port: u16, name: &str, pin: [u8; 32]) -> Result<serde_json::Value, String> {
+    let provider = idn_open_protocol::secure::crypto_provider();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned(pin, provider)))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![idn_voice::link::ALPN.as_bytes().to_vec()];
+    let cfg = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let conn = ep
+        .connect_with(cfg, ([127, 0, 0, 1], port).into(), name)
+        .map_err(|e| e.to_string())?
+        .await
+        .map_err(|e| e.to_string())?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let auth = serde_json::json!({"t": "auth", "credential": "idnv1.not-enrolled"}).to_string();
+    let mut f = (auth.len() as u32 + 1).to_le_bytes().to_vec();
+    f.push(0);
+    f.extend_from_slice(auth.as_bytes());
+    send.write_all(&f).await.map_err(|e| e.to_string())?;
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await.map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; u32::from_le_bytes(len) as usize];
+    recv.read_exact(&mut b).await.map_err(|e| e.to_string())?;
+    conn.close(0u32.into(), b"done");
+    serde_json::from_slice(&b[1..]).map_err(|e| e.to_string())
+}
+
+/// Two sites' Voices on one door several sites share: each added for its site's name
+/// (told to handsets as `link.server_name`), a handset sending a site's name reaches that
+/// site's Voice (its certificate, its answer), a name of no site on the door or none at
+/// all reaches neither; one Voice stopped leaves the door, the other stays.
+#[test]
+fn two_sites_voices_share_a_door_each_by_its_name() {
+    use serde_json::json;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-shared-door");
+    let rt = runtime();
+    let _g = rt.enter();
+    let door = Arc::new(
+        idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), Default::default()).unwrap(),
+    );
+    let port = door.local_addr().unwrap().port();
+    let site = |n: &str| {
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: dir.join(n).join("authority"),
+            passphrase: Some("voice".into()),
+        })
+        .unwrap();
+        let name = idn_link::tls::site_name_of(&a.ca_der()).unwrap();
+        let parts = super::Parts {
+            public_urls: None,
+            door_addrs: None,
+            dir: dir.join(n).join("sm"),
+            users: Arc::new(crate::users::Users::new(&dir.join(n))),
+            authority: a,
+            logins: Default::default(),
+            broker: None,
+            notices: None,
+            backend: None,
+            caller: None,
+            sessions: None,
+            audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
+            trust: Default::default(),
+            api_port: None,
+            https: Some(None),
+            door: Some(door.clone()),
+            door_site: Some(name.clone()),
+            log_name: Some(n.into()),
+        };
+        let running = super::start_inner(parts).unwrap();
+        let crt =
+            std::fs::read(dir.join(n).join("sm").join("voice").join("panel-p256.crt")).unwrap();
+        (running, name, idn_open_protocol::hash::sha256(&crt))
+    };
+    let (one, name_one, pin_one) = site("one");
+    let (two, name_two, pin_two) = site("two");
+    assert_ne!(name_one, name_two);
+    assert_ne!(pin_one, pin_two);
+    assert_eq!(door.services_of(&name_one), ["voice"]);
+    assert_eq!(door.services_of(&name_two), ["voice"]);
+    // Each told with its own name.
+    for (r, name) in [(&one, &name_one), (&two, &name_two)] {
+        let info = super::info(r.found().as_ref(), Some("10.0.0.5:29200"), None);
+        assert_eq!(info["link"]["port"], port);
+        assert_eq!(info["link"]["server_name"], name.as_str(), "{info}");
+    }
+    rt.block_on(async {
+        // Each name reaches its own site's Voice: its certificate, and Voice answering.
+        for (name, pin) in [(&name_one, pin_one), (&name_two, pin_two)] {
+            let m = dial(port, name, pin).await.unwrap();
+            assert_eq!(
+                (&m["t"], &m["what"]),
+                (&json!("error"), &json!("auth")),
+                "{m}"
+            );
+        }
+        // A site's name never reaches the other's Voice.
+        assert!(dial(port, &name_one, pin_two).await.is_err());
+        // A name of no site on the door, or an address (no name sent): turned away.
+        let unknown = "ffffffffffffffffffffffffffffffff.site.idn";
+        assert!(dial(port, unknown, pin_one).await.is_err());
+        assert!(dial(port, "127.0.0.1", pin_one).await.is_err());
+    });
+    assert!(door.turned_away(&name_one).unknown_site >= 2);
+    // One stopped: its Voice leaves the door, the other's stays and answers.
+    drop(one);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !door.services_of(&name_one).is_empty() {
+        assert!(
+            std::time::Instant::now() < end,
+            "site one's Voice left the door"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(door.services_of(&name_two), ["voice"]);
+    rt.block_on(async {
+        assert!(dial(port, &name_one, pin_one).await.is_err());
+        assert!(dial(port, &name_two, pin_two).await.is_ok());
+    });
+    drop(two);
 }

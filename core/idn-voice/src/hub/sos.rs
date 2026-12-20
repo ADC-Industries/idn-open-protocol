@@ -127,10 +127,10 @@ impl Hub {
         ev["event"] = json!("sos");
         self.host.publish("events", &ev, false);
         self.host.audit(&from, "voice.sos", a);
-        idn_open_protocol::log::log(&format!(
-            "voice: SOS from {from} (handset {}), alert {id}",
-            tag.name
-        ));
+        crate::log_as(
+            self.log_name.as_deref(),
+            &format!("voice: SOS from {from} (handset {}), alert {id}", tag.name),
+        );
         Ok(id)
     }
 

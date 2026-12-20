@@ -1,12 +1,15 @@
 //! What a client is given: where the server is (QUIC on the link, the WebSocket), how to
 //! trust it (each one's certificate SHA-256), who it is (the credential), and a session to
 //! resume. From JSON for the C ABI; the enrolment answer's fields keep their names
-//! (`urls`, `cert_sha256`, `link`, `link_cert_sha256`), so an app may pass it as it came,
-//! with the credential; so do the Site Manager's `GET /api/v1/voice` answer's (`https`,
-//! `cert_sha256`, `link` as an object), with a site token as the credential.
+//! (`urls`, `cert_sha256`, `link`, `link_cert_sha256`, `link_server_name`), so an app may
+//! pass it as it came, with the credential; so do the Site Manager's `GET /api/v1/voice`
+//! answer's (`https`, `cert_sha256`, `link` as an object), with a site token as the
+//! credential.
 
+use idn_nat::upgrade::BusyTimings;
 use idn_voice_audio::hello as H;
 use serde_json::Value;
+use std::time::Duration;
 
 /// How the client reaches the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,6 +76,15 @@ pub struct Config {
     pub link: Vec<String>,
     /// The SHA-256 of the link listener's leaf certificate. QUIC is tried only with it.
     pub link_cert_sha256: Option<[u8; 32]>,
+    /// The TLS server name sent on the link (the site's name, `<32 hex>.site.idn`, as
+    /// the enrolment answer and the Site Manager's answer give it): on a UDP port several
+    /// sites share it picks this site's Voice. `None`: `hello`'s (`link.quic.server_name`),
+    /// else the address's host. Only a name: the server is trusted by its pin alone.
+    pub link_server_name: Option<String>,
+    /// When the link's port, having no room now (a door closes the connection as busy,
+    /// or refuses it), is tried again: soon and at random within these waits, a few times
+    /// in a row, before that counts as QUIC failing (1–5 s, then 2–10 s, 5 times).
+    pub link_busy: BusyTimings,
     /// The WebSocket's addresses (`wss://…/voice/ws`), tried in order.
     pub urls: Vec<String>,
     /// The SHA-256 of the HTTPS port's leaf certificate; `None`: public authorities.
@@ -134,6 +146,8 @@ impl Config {
             credential: credential.to_owned(),
             link: Vec::new(),
             link_cert_sha256: None,
+            link_server_name: None,
+            link_busy: BusyTimings::default(),
             urls: Vec::new(),
             cert_sha256: None,
             resume: None,
@@ -178,13 +192,16 @@ impl Config {
     /// ```json
     /// {"credential": "idnv1.h4kq2x7ma.n3…",
     ///  "link": ["192.168.1.5:29206"], "link_cert_sha256": "3F:1A:…",
+    ///  "link_server_name": "3f1a…(32 hex).site.idn",
     ///  "urls": ["https://192.168.1.5:29203/voice"], "cert_sha256": "3F:1A:…",
     ///  "resume": "q3…", "have": "17:204,22:9",
     ///  "app": "Fleet Driver", "version": "2.4.0",
     ///  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
     ///  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
     ///  "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
-    ///  "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
+    ///  "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false,
+    ///  "link_busy_first_ms": [1000, 5000], "link_busy_then_ms": [2000, 10000],
+    ///  "link_busy_tries": 5}
     /// ```
     ///
     /// `urls` may be the enrolment's base addresses (`https://…/voice`) or WebSocket ones
@@ -194,9 +211,9 @@ impl Config {
     ///
     /// The Site Manager's `GET /api/v1/voice` answer is read too: `https` (Voice's HTTPS
     /// origin, `https://HOST:PORT`; its `/voice` added) joins `urls`, and `link` may be
-    /// its object, `{"port", "addrs", "cert_sha256"}`: the addresses (and the port on each
-    /// `urls` host) for QUIC, its certificate's SHA-256 as `link_cert_sha256` unless that
-    /// is given.
+    /// its object, `{"port", "addrs", "cert_sha256", "server_name"}`: the addresses (and the
+    /// port on each `urls` host) for QUIC, its certificate's SHA-256 as `link_cert_sha256`
+    /// and its server name as `link_server_name` unless those are given.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| format!("config: {e}"))?;
         if !v.is_object() {
@@ -225,6 +242,7 @@ impl Config {
             }
         }
         c.link_cert_sha256 = fingerprint(&v["link_cert_sha256"], "link_cert_sha256")?;
+        c.link_server_name = name(&v["link_server_name"], "link_server_name")?;
         match &v["link"] {
             l @ Value::Object(_) => {
                 c.link = strings(&l["addrs"], "link.addrs")?;
@@ -243,6 +261,9 @@ impl Config {
                 }
                 if c.link_cert_sha256.is_none() {
                     c.link_cert_sha256 = fingerprint(&l["cert_sha256"], "link.cert_sha256")?;
+                }
+                if c.link_server_name.is_none() {
+                    c.link_server_name = name(&l["server_name"], "link.server_name")?;
                 }
             }
             l => c.link = strings(l, "link")?,
@@ -279,6 +300,21 @@ impl Config {
         c.hold_sos_s = num("hold_sos_s", c.hold_sos_s)?;
         c.hold_cmds = num("hold_cmds", c.hold_cmds)?;
         c.fec_loss_pct = num("fec_loss_pct", c.fec_loss_pct as u64)?.min(255) as u8;
+        let window = |key: &str, default: (Duration, Duration)| match &v[key] {
+            Value::Null => Ok(default),
+            Value::Array(a) if a.len() == 2 => match (a[0].as_u64(), a[1].as_u64()) {
+                (Some(least), Some(most)) => {
+                    Ok((Duration::from_millis(least), Duration::from_millis(most)))
+                }
+                _ => Err(format!("{key}: [least, most] in ms")),
+            },
+            _ => Err(format!("{key}: [least, most] in ms")),
+        };
+        c.link_busy = BusyTimings {
+            first: window("link_busy_first_ms", c.link_busy.first)?,
+            then: window("link_busy_then_ms", c.link_busy.then)?,
+            tries: num("link_busy_tries", c.link_busy.tries.into())?.min(u32::MAX.into()) as u32,
+        };
         c.listen = match &v["listen"] {
             Value::Null => true,
             Value::Bool(b) => *b,
@@ -307,6 +343,11 @@ impl Config {
             if split_host_port(l).is_none() {
                 return Err(format!("link: {l:?} is not host:port"));
             }
+        }
+        if let Some(n) = self.link_server_name.take() {
+            let checked = server_name(&n)
+                .ok_or_else(|| format!("link_server_name: {n:?} is not a host name"))?;
+            self.link_server_name = Some(checked);
         }
         self.urls = self
             .urls
@@ -360,7 +401,36 @@ impl Config {
         }
         range("hold_cmds", self.hold_cmds, 1, 10_000)?;
         range("fec_loss_pct", self.fec_loss_pct as u64, 0, 50)?;
+        for (key, (least, most)) in [
+            ("link_busy_first_ms", self.link_busy.first),
+            ("link_busy_then_ms", self.link_busy.then),
+        ] {
+            let (least, most) = (least.as_millis() as u64, most.as_millis() as u64);
+            range(key, least, 0, 60_000)?;
+            range(key, most, least, 60_000)?;
+        }
+        range("link_busy_tries", self.link_busy.tries.into(), 0, 20)?;
         Ok(())
+    }
+}
+
+/// A TLS server name as the link sends it: a DNS name (not an address), lower case;
+/// `None` if it can't be one.
+pub(crate) fn server_name(n: &str) -> Option<String> {
+    let n = n.trim().trim_end_matches('.').to_ascii_lowercase();
+    match rustls::pki_types::ServerName::try_from(n.as_str()) {
+        Ok(rustls::pki_types::ServerName::DnsName(_)) => Some(n),
+        _ => None,
+    }
+}
+
+/// An optional name (an empty one: none); its check is [`Config::check`]'s.
+fn name(v: &Value, key: &str) -> Result<Option<String>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(format!("{key}: a host name")),
     }
 }
 
@@ -567,13 +637,19 @@ mod tests {
             (10, 60, 60, 5)
         );
         let bad = |j: &str| Config::from_json(j).unwrap_err();
-        assert!(bad(r#"{"credential": "c", "urls": ["https://h"], "hold_cmd_s": 0}"#)
-            .contains("hold_cmd_s"));
-        assert!(bad(r#"{"credential": "c", "urls": ["https://h"], "hold_cmds": 0}"#)
-            .contains("hold_cmds"));
+        assert!(
+            bad(r#"{"credential": "c", "urls": ["https://h"], "hold_cmd_s": 0}"#)
+                .contains("hold_cmd_s")
+        );
+        assert!(
+            bad(r#"{"credential": "c", "urls": ["https://h"], "hold_cmds": 0}"#)
+                .contains("hold_cmds")
+        );
         // An SOS never waits less than the other commands.
-        assert!(bad(r#"{"credential": "c", "urls": ["https://h"], "hold_sos_s": 60}"#)
-            .contains("hold_sos_s"));
+        assert!(
+            bad(r#"{"credential": "c", "urls": ["https://h"], "hold_sos_s": 60}"#)
+                .contains("hold_sos_s")
+        );
     }
 
     #[test]
@@ -696,6 +772,73 @@ mod tests {
                 .unwrap_err()
                 .contains("off")
         );
+    }
+
+    /// The link's server name from the enrolment answer (`link_server_name`) or the Site
+    /// Manager's (`link.server_name`), lower case; an address or a bad name refused. The
+    /// busy waits: the defaults, or as given, in range.
+    #[test]
+    fn the_link_s_server_name_and_busy_waits_are_read_and_checked() {
+        let pin = "ab".repeat(32);
+        let site = "00112233445566778899AABBCCDDEEFF.site.idn";
+        let c = Config::from_json(&format!(
+            r#"{{"credential": "c", "link": ["h:1"], "link_cert_sha256": "{pin}",
+                "link_server_name": "{site}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            c.link_server_name.as_deref(),
+            Some("00112233445566778899aabbccddeeff.site.idn")
+        );
+        assert_eq!(c.link_busy, BusyTimings::default());
+        let c = Config::from_voice_info(
+            &format!(
+                r#"{{"link": {{"port": 29206, "addrs": ["h:29206"], "cert_sha256": "{pin}",
+                    "server_name": "{site}"}}}}"#
+            ),
+            "idn1.t",
+        )
+        .unwrap();
+        assert_eq!(
+            c.link_server_name.as_deref(),
+            Some("00112233445566778899aabbccddeeff.site.idn")
+        );
+        // None given, or an empty one: none.
+        let c = Config::from_json(&format!(
+            r#"{{"credential": "c", "link": ["h:1"], "link_cert_sha256": "{pin}",
+                "link_server_name": ""}}"#
+        ))
+        .unwrap();
+        assert_eq!(c.link_server_name, None);
+        let bad = |extra: &str| {
+            Config::from_json(&format!(
+                r#"{{"credential": "c", "link": ["h:1"], "link_cert_sha256": "{pin}", {extra}}}"#
+            ))
+            .unwrap_err()
+        };
+        assert!(bad(r#""link_server_name": "10.0.0.5""#).contains("link_server_name"));
+        assert!(bad(r#""link_server_name": "a b""#).contains("link_server_name"));
+        assert!(bad(r#""link_server_name": 5"#).contains("link_server_name"));
+        // The busy waits as given.
+        let c = Config::from_json(&format!(
+            r#"{{"credential": "c", "link": ["h:1"], "link_cert_sha256": "{pin}",
+                "link_busy_first_ms": [10, 50], "link_busy_then_ms": [20, 80],
+                "link_busy_tries": 9}}"#
+        ))
+        .unwrap();
+        let ms = Duration::from_millis;
+        assert_eq!(
+            c.link_busy,
+            BusyTimings {
+                first: (ms(10), ms(50)),
+                then: (ms(20), ms(80)),
+                tries: 9,
+            }
+        );
+        assert!(bad(r#""link_busy_first_ms": [50, 10]"#).contains("link_busy_first_ms"));
+        assert!(bad(r#""link_busy_then_ms": [0, 60001]"#).contains("link_busy_then_ms"));
+        assert!(bad(r#""link_busy_then_ms": 5"#).contains("link_busy_then_ms"));
+        assert!(bad(r#""link_busy_tries": 21"#).contains("link_busy_tries"));
     }
 
     #[test]

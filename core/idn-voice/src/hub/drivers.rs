@@ -3,10 +3,9 @@
 
 use super::handsets::handset_id;
 use super::{Hub, now_ms};
-use crate::model::{Access, Driver, Handset};
+use crate::model::{Driver, Handset};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 impl Hub {
     /// The site's program assigns `driver` to handset `key` (its id or name), or clears it
@@ -22,17 +21,7 @@ impl Hub {
         let mut driver = driver;
         if let Some(d) = &mut driver {
             d.check()?;
-            d.id = d.id.trim().to_owned();
-            d.name = d.name.trim().to_owned();
-            d.roles = d.roles.iter().map(|r| r.trim().to_owned()).collect();
-            let mut seen = BTreeSet::new();
-            d.channels = d
-                .channels
-                .iter()
-                .map(|c| c.trim().to_owned())
-                .filter(|c| seen.insert(c.to_lowercase()))
-                .collect();
-            d.since_ms = now_ms();
+            d.tidy(now_ms());
         }
         let (h, before, moved) = {
             let mut hs = self.hs.lock_ok();
@@ -68,19 +57,12 @@ impl Hub {
             );
             self.handset_follow(&o.id);
         }
-        let chans = self.channels();
-        let (mut found, mut unknown, mut gated) = (Vec::new(), Vec::new(), Vec::new());
-        for n in driver.iter().flat_map(|d| d.channels.iter()) {
-            match chans.iter().find(|c| c.name.eq_ignore_ascii_case(n)) {
-                Some(c) => {
-                    found.push(c.name.clone());
-                    if matches!(c.access, Access::Password { .. } | Access::Auth { .. }) {
-                        gated.push(c.name.clone());
-                    }
-                }
-                None => unknown.push(n.clone()),
-            }
-        }
+        let (found, gated, unknown) = self.channels_named(
+            driver
+                .as_ref()
+                .map(|d| d.channels.as_slice())
+                .unwrap_or_default(),
+        );
         match &driver {
             Some(d) => self.host.audit(
                 by,
@@ -88,6 +70,7 @@ impl Hub {
                 json!({
                     "handset": h.name, "driver": d.id, "name": d.name, "roles": d.roles,
                     "channels": found, "past_gates": gated, "unknown_channels": unknown,
+                    "talk_default": d.talk_default, "direct": d.direct,
                 }),
             ),
             None => self.host.audit(

@@ -243,6 +243,43 @@ pub fn read(dir: &Path, id: u64) -> io::Result<Vec<(u32, Vec<u8>)>> {
     Ok(out)
 }
 
+/// A recording's frames read one by one from its file, as [`read`] gives them all: a long
+/// recording isn't held in memory to be sent. A frame cut short at the file's end (a
+/// write that didn't finish) ends it.
+pub struct Frames {
+    file: io::BufReader<File>,
+}
+
+impl Frames {
+    /// The frames of transmission `id` in `dir`; `NotFound` when it has no file.
+    pub fn open(dir: &Path, id: u64) -> io::Result<Frames> {
+        Ok(Frames {
+            file: io::BufReader::new(File::open(path(dir, id))?),
+        })
+    }
+}
+
+impl Iterator for Frames {
+    /// (ms from its start, the Opus packet), or the error reading it.
+    type Item = io::Result<(u32, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut head = [0u8; 6];
+        match self.file.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return None,
+            Err(e) => return Some(Err(e)),
+        }
+        let ms = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let mut data = vec![0u8; u16::from_le_bytes([head[4], head[5]]) as usize];
+        match self.file.read_exact(&mut data) {
+            Ok(()) => Some(Ok((ms, data))),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
 pub fn remove(dir: &Path, id: u64) {
     let _ = std::fs::remove_file(path(dir, id));
 }
@@ -274,7 +311,17 @@ mod tests {
         assert_eq!(f[0].1, b"one");
         assert_eq!(f[1].1.len(), 300);
         assert!(f[1].0 >= f[0].0);
+        // Read one by one: the same frames.
+        let one_by_one: Vec<(u32, Vec<u8>)> =
+            Frames::open(&d, 7).unwrap().map(Result::unwrap).collect();
+        assert_eq!(one_by_one, f);
+        // A frame cut short at the end is left out.
+        let mut b = std::fs::read(path(&d, 7)).unwrap();
+        b.truncate(b.len() - 10);
+        std::fs::write(path(&d, 7), &b).unwrap();
+        assert_eq!(Frames::open(&d, 7).unwrap().count(), 1);
         remove(&d, 7);
+        assert!(Frames::open(&d, 7).is_err());
         assert!(read(&d, 7).is_err());
     }
 

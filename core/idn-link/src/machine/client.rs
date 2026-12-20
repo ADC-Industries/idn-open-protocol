@@ -318,6 +318,11 @@ struct UpgradeState {
     ping_s: std::sync::atomic::AtomicU64,
     /// Held while a batch is on its way: a move to QUIC waits for its answer.
     sending: tokio::sync::Mutex<()>,
+    /// A door with no room for the site's address (`idn://`): QUIC tried again soon a
+    /// few times ([`crate::busy`]); kept from one link to the next.
+    busy: Mutex<crate::busy::Busy>,
+    /// The last QUIC link's hello ended as the door's busy close.
+    hello_busy: std::sync::atomic::AtomicBool,
 }
 
 type Downlink = Arc<dyn Fn(&Item) -> bool + Send + Sync>;
@@ -420,6 +425,8 @@ impl LinkClient {
                 retry: Mutex::new(Retry::new(&LinkTimings::default())),
                 ping_s: LinkTimings::default().ping_s.into(),
                 sending: tokio::sync::Mutex::new(()),
+                busy: Mutex::default(),
+                hello_busy: Default::default(),
             },
             streams: Default::default(),
             files,
@@ -837,22 +844,52 @@ async fn ask(link: &Link, it: &Item, timeout: Duration) -> io::Result<(u8, Vec<u
 }
 
 /// Connects to the first address that answers: QUIC (`idn://`) first, briefly, then the
-/// WebSocket (`wss://`, `ws://`).
-pub async fn connect_any(urls: &[String], tls: rustls::ClientConfig) -> io::Result<Link> {
-    connect_any_at(urls, tls).await.map(|(l, _)| l)
+/// WebSocket (`wss://`, `ws://`). `name`: the site's name, sent over QUIC
+/// ([`crate::tls::site_name`]).
+pub async fn connect_any(
+    urls: &[String],
+    tls: rustls::ClientConfig,
+    name: &str,
+) -> io::Result<Link> {
+    connect_any_at(urls, tls, name).await.map(|r| r.link)
 }
 
-/// [`connect_any`], with the address that answered.
+/// What [`connect_any_at`] reached.
+pub struct Reached {
+    /// The link.
+    pub link: Link,
+    /// The address that answered.
+    pub url: String,
+    /// QUIC was tried and a door had no room ([`crate::busy`]): worth trying again soon.
+    pub quic_busy: bool,
+}
+
+/// [`connect_any`], with the address that answered and whether QUIC's door was busy.
 pub async fn connect_any_at(
     urls: &[String],
     tls: rustls::ClientConfig,
-) -> io::Result<(Link, String)> {
+    name: &str,
+) -> io::Result<Reached> {
     let mut last = err("the site has no address");
+    let mut quic_busy = false;
     for u in urls.iter().filter(|u| u.starts_with("idn://")) {
-        match tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], tls.clone())).await
+        match tokio::time::timeout(
+            QUIC_FIRST,
+            transport::connect_quic(&u[6..], tls.clone(), name),
+        )
+        .await
         {
-            Ok(Ok(l)) => return Ok((l, u.clone())),
-            Ok(Err(e)) => last = e,
+            Ok(Ok(link)) => {
+                return Ok(Reached {
+                    link,
+                    url: u.clone(),
+                    quic_busy,
+                });
+            }
+            Ok(Err(e)) => {
+                quic_busy |= crate::busy::classify(&e) == crate::busy::Attempt::Busy;
+                last = e;
+            }
             Err(_) => last = err(format!("{u}: no answer in 2 s")),
         }
     }
@@ -861,7 +898,13 @@ pub async fn connect_any_at(
         .filter(|u| u.starts_with("ws://") || u.starts_with("wss://"))
     {
         match transport::connect_ws(u, tls.clone()).await {
-            Ok(l) => return Ok((l, u.clone())),
+            Ok(link) => {
+                return Ok(Reached {
+                    link,
+                    url: u.clone(),
+                    quic_busy,
+                });
+            }
             Err(e) => last = e,
         }
     }

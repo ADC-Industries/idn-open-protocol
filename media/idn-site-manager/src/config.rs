@@ -291,14 +291,18 @@ impl SmConfig {
     /// ([`crate::link::server::Config::link_from_env`]: `IDN_QUIC_PUBLIC`, `IDN_STUN`,
     /// `IDN_PORTMAP`, the tunnel …).
     pub fn link_component(&self) -> io::Result<crate::host::LinkComponent> {
-        let server = crate::link::server::Config {
+        use crate::link::server::{Config, Door, Listen};
+        let server = Config {
             data_dir: self.dir.clone(),
-            quic: self.quic.value,
-            public_urls: self.public_urls.value.clone(),
-            mqtt: self.mqtt_to_start(),
-            mqtt_commands: self.mqtt_commands.value,
-            http: Some(self.http.value),
-            ..crate::link::server::Config::default()
+            door: self.quic.value.map_or(Door::None, Door::Own),
+            listen: Listen {
+                public_urls: self.public_urls.value.clone(),
+                mqtt: self.mqtt_to_start(),
+                mqtt_commands: self.mqtt_commands.value,
+                http: Some(self.http.value),
+                ..Listen::default()
+            },
+            ..Config::default()
         }
         .link_from_env()?;
         Ok(crate::host::LinkComponent {

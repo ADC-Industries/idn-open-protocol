@@ -12,6 +12,8 @@ use super::*;
 pub(super) struct QueuedHost {
     inner: Arc<dyn Host>,
     queue: Arc<Publishing>,
+    /// Its Voice's name in log lines ([`crate::VoiceConfig::log_name`]).
+    log_name: Option<String>,
 }
 
 /// What waits for the host.
@@ -46,7 +48,7 @@ struct Publishing {
 }
 
 impl QueuedHost {
-    pub(super) fn wrap(inner: Arc<dyn Host>) -> Arc<dyn Host> {
+    pub(super) fn wrap(inner: Arc<dyn Host>, log_name: Option<String>) -> Arc<dyn Host> {
         let queue = Arc::new(Publishing::default());
         let (host, q) = (inner.clone(), queue.clone());
         // (Ends when the hub, and so this host, goes: `stop` set by its Drop.)
@@ -79,7 +81,11 @@ impl QueuedHost {
                     }
                 }
             });
-        Arc::new(QueuedHost { inner, queue })
+        Arc::new(QueuedHost {
+            inner,
+            queue,
+            log_name,
+        })
     }
 }
 
@@ -110,9 +116,10 @@ impl Host for QueuedHost {
         if g.audits.len() >= AUDITS_MAX
             && let Some((w, a, _)) = g.audits.pop_front()
         {
-            idn_open_protocol::log::log(&format!(
-                "voice: an audit record ({w}: {a}) dropped: {AUDITS_MAX} waiting"
-            ));
+            crate::log_as(
+                self.log_name.as_deref(),
+                &format!("voice: an audit record ({w}: {a}) dropped: {AUDITS_MAX} waiting"),
+            );
         }
         g.audits
             .push_back((who.to_owned(), action.to_owned(), detail));

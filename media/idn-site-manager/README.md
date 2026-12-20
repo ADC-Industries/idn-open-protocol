@@ -95,7 +95,7 @@ next time it connects (idn-link.md §L.4.5).
     `PATH`, and on Windows also at `cloudflared\cloudflared.exe` under
     `%ProgramFiles(x86)%` and `%ProgramFiles%` (where its installer puts it), again
     every minute until it is there. A program that hosts the Site Manager can say where
-    it is instead (`link::server::Config::cloudflared`), also for a tunnel set through
+    it is instead (`link::server::Config::off_site.cloudflared`), also for a tunnel set through
     the API. Its state: `GET /api/site`
     (`tunnel`).
 

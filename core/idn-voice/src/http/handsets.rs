@@ -167,15 +167,20 @@ fn credential_answer(
             &v.hub.link_outside(),
         )
     });
-    Json(json!({
+    let mut answer = json!({
         "handset": {"id": h.id, "name": h.name},
         "credential": credential,
         "urls": urls,
         "cert_sha256": v.cfg.cert_sha256,
         "link": link,
-        "link_cert_sha256": offer.map(|o| o.cert_sha256),
-    }))
-    .into_response()
+        "link_cert_sha256": offer.as_ref().map(|o| o.cert_sha256.clone()),
+    });
+    // The TLS server name to send there (the site's name: on a door several sites
+    // share, it picks this site's Voice).
+    if let Some(name) = offer.and_then(|o| o.server_name) {
+        answer["link_server_name"] = json!(name);
+    }
+    Json(answer).into_response()
 }
 
 #[derive(Deserialize)]

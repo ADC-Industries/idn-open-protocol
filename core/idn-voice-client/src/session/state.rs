@@ -89,9 +89,11 @@ pub(crate) struct State {
     pub have: BTreeMap<u32, u32>,
     pub(super) heard: HashMap<u32, std::time::Instant>,
     pub link: Link,
-    /// The link's addresses and certificate as `hello` gives them (`link.quic`).
+    /// The link's addresses, certificate and server name as `hello` gives them
+    /// (`link.quic`).
     pub(super) quic_addrs: Vec<String>,
     pub(super) quic_pin: Option<[u8; 32]>,
+    pub(super) quic_server_name: Option<String>,
     pub transport: Option<Transport>,
     /// The connection is to the server pinned: QUIC (always pinned), or a WebSocket whose
     /// certificate matched `cert_sha256`. Only then is `hello`'s `link.quic` learnt.
@@ -197,6 +199,8 @@ pub(crate) struct Shared {
     pub net_gen: AtomicU64,
     pub net_drive: Notify,
     pub endpoints: Mutex<Endpoints>,
+    /// The busy answers from QUIC's port in a row (`link_busy`): it is tried again soon.
+    pub busy: Mutex<idn_nat::upgrade::Busy>,
     /// Bytes handed to the connection's writer (sound and JSON), for how long a `ping`
     /// behind them may take.
     pub written: AtomicU64,
@@ -223,6 +227,7 @@ impl Shared {
             link: Link::from_config(&cfg),
             quic_addrs: Vec::new(),
             quic_pin: None,
+            quic_server_name: None,
             transport: None,
             pinned: false,
             talk: None,
@@ -238,6 +243,7 @@ impl Shared {
         let outbox =
             Mutex::new(Outbox::new(cfg.hold_mic_s, 20).with_cmd_limits(CmdLimits::of(&cfg)));
         let mic = Mutex::new(Mic::new(cfg.fec_loss_pct));
+        let busy = Mutex::new(idn_nat::upgrade::Busy::new(cfg.link_busy));
         Shared {
             outbox,
             out_ready: Notify::new(),
@@ -255,6 +261,7 @@ impl Shared {
             net_gen: AtomicU64::new(0),
             net_drive: Notify::new(),
             endpoints: Mutex::new(Endpoints::default()),
+            busy,
             written: AtomicU64::new(0),
             path: Mutex::new(Path::default()),
             datagrams_out: AtomicU64::new(0),
@@ -277,10 +284,10 @@ impl Shared {
         self.state.lock_ok().link
     }
 
-    /// Where QUIC goes and the pin it checks: the configuration's addresses, then
-    /// `hello`'s (`link.quic`: its port on each server host, its addresses); the
-    /// configuration's `link_cert_sha256`, else `hello`'s (learnt over a pinned
-    /// connection only). None: QUIC isn't tried.
+    /// Where QUIC goes, the pin it checks and the name it sends: the configuration's
+    /// addresses, then `hello`'s (`link.quic`: its port on each server host, its
+    /// addresses); the configuration's `link_cert_sha256` and `link_server_name`, else
+    /// `hello`'s (learnt over a pinned connection only). None: QUIC isn't tried.
     pub(super) fn quic_target(&self) -> Option<LinkTarget> {
         if self.cfg.transport == TransportChoice::WebSocket {
             return None;
@@ -298,7 +305,16 @@ impl Shared {
                 addrs.push(a.clone());
             }
         }
-        (!addrs.is_empty()).then_some(LinkTarget { addrs, pin })
+        let server_name = self
+            .cfg
+            .link_server_name
+            .clone()
+            .or_else(|| st.quic_server_name.clone());
+        (!addrs.is_empty()).then_some(LinkTarget {
+            addrs,
+            pin,
+            server_name,
+        })
     }
 
     /// As `quic_target().is_some()`, nothing copied: the session's loop asks it for every
@@ -313,7 +329,8 @@ impl Shared {
             && !(self.cfg.link.is_empty() && st.quic_addrs.is_empty())
     }
 
-    /// `hello`'s `link.quic`: where the link is, and its certificate's hash.
+    /// `hello`'s `link.quic`: where the link is, its certificate's hash and the server name
+    /// to send there.
     pub(super) fn learn_quic(&self, st: &mut State, q: &Value) {
         if !q.is_object() {
             return;
@@ -337,6 +354,9 @@ impl Shared {
         if let Some(pin) = q["cert_sha256"].as_str().and_then(parse_fingerprint) {
             st.quic_pin = Some(pin);
         }
+        st.quic_server_name = q["server_name"]
+            .as_str()
+            .and_then(crate::config::server_name);
     }
 
     pub(super) fn connected_on(&self, conn: &Conn) {
@@ -485,6 +505,7 @@ mod tests {
             link: Link::from_config(&Config::new("c")),
             quic_addrs: Vec::new(),
             quic_pin: None,
+            quic_server_name: None,
             transport: None,
             pinned: false,
             talk: None,

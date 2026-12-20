@@ -87,7 +87,25 @@ impl LinkClient {
                 }
                 continue;
             }
-            match self.try_quic(link, &offer, creds).await {
+            let tried = self.try_quic(link, &offer, creds).await;
+            // The door had no room: tried again soon, not a failure (`crate::busy`);
+            // nothing said or reported while the tries last.
+            let soon = matches!(tried, Err((_, true)))
+                && self
+                    .0
+                    .upgrade
+                    .retry
+                    .lock_ok()
+                    .busy(std::time::Instant::now());
+            match tried {
+                Err((why, _)) if soon => {
+                    if said.as_deref() != Some("busy") {
+                        idn_open_protocol::log::log(&format!(
+                            "link: the Site Manager's door is busy, QUIC again soon: {why}"
+                        ));
+                        said = Some("busy".to_owned());
+                    }
+                }
                 Ok((q, via)) => {
                     self.0.upgrade.retry.lock_ok().succeeded();
                     self.0.status.lock_ok().quic_error = None;
@@ -99,12 +117,15 @@ impl LinkClient {
                     let _ = tokio::time::timeout(Duration::from_secs(10), sending).await;
                     return (q, via);
                 }
-                Err(why) => {
-                    self.0
-                        .upgrade
-                        .retry
-                        .lock_ok()
-                        .failed(std::time::Instant::now());
+                Err((why, busy)) => {
+                    // (Busy past its tries: `Retry::busy` counted it a failure already.)
+                    if !busy {
+                        self.0
+                            .upgrade
+                            .retry
+                            .lock_ok()
+                            .failed(std::time::Instant::now());
+                    }
                     self.0.status.lock_ok().quic_error = Some(why.clone());
                     if said.as_ref() != Some(&why) {
                         idn_open_protocol::log::log(&format!(
@@ -125,24 +146,34 @@ impl LinkClient {
     }
 
     /// One attempt at the offer: each address offered in turn, one after another (each
-    /// waited for `quic_timeout_s`), then hole punching.
+    /// waited for `quic_timeout_s`), then hole punching. Failed: why, and whether a door
+    /// that answered had no room ([`crate::busy`]).
     async fn try_quic(
         &self,
         link: &Link,
         offer: &Offer,
         creds: &Arc<DeviceCreds>,
-    ) -> Result<(Link, &'static str), String> {
+    ) -> Result<(Link, &'static str), (String, bool)> {
         let t = offer.timings.clamped();
+        let name =
+            crate::tls::site_name_of_anchor(&creds.anchor).map_err(|e| (e.to_string(), false))?;
+        let mut busy = false;
         // Addresses that failed alike said once ("QUIC at a, b: no answer …"), so the
         // reason stays short with several offered.
         let mut direct: Vec<(String, Vec<&str>)> = Vec::new();
         for a in &offer.quic {
-            let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
-            let why = match tokio::time::timeout(t.quic_timeout(), transport::connect_quic(a, tls))
-                .await
+            let tls = crate::tls::client_config(creds).map_err(|e| (e.to_string(), false))?;
+            let why = match tokio::time::timeout(
+                t.quic_timeout(),
+                transport::connect_quic(a, tls, &name),
+            )
+            .await
             {
                 Ok(Ok(l)) => return Ok((l, "direct")),
-                Ok(Err(e)) => e.to_string(),
+                Ok(Err(e)) => {
+                    busy |= crate::busy::classify(&e) == crate::busy::Attempt::Busy;
+                    e.to_string()
+                }
                 Err(_) => "no answer (the port isn't forwarded, or UDP is blocked)".to_owned(),
             };
             match direct.iter_mut().find(|(w, _)| *w == why) {
@@ -156,24 +187,27 @@ impl LinkClient {
             .collect();
         // One address per family the Site Manager could learn, IPv4 first.
         for p in &offer.punch {
-            match self.punch(link, p, offer, creds).await {
+            match self.punch(link, p, offer, creds, &name, &mut busy).await {
                 Ok(l) => return Ok((l, "punched")),
                 Err(e) => whys.push(e),
             }
         }
-        Err(whys.join("; "))
+        Err((whys.join("; "), busy))
     }
 
     /// Hole punching (idn-link.md §L.4.4): this machine's public address learned by STUN from the
     /// socket QUIC will use, sent to the Site Manager (which punches towards it from its
     /// QUIC socket and answers with its own address as of now), a few packets sent
-    /// towards the Site Manager, then QUIC from the same socket.
+    /// towards the Site Manager, then QUIC from the same socket (sending `name`, the
+    /// site's). `busy` set when that QUIC's door had no room.
     async fn punch(
         &self,
         link: &Link,
         sm: &str,
         offer: &Offer,
         creds: &Arc<DeviceCreds>,
+        name: &str,
+        busy: &mut bool,
     ) -> Result<Link, String> {
         let sm: SocketAddr = sm
             .parse()
@@ -210,9 +244,10 @@ impl LinkClient {
             .await
             .map_err(|e| format!("hole punching failed: {e}"))?;
         let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
-        transport::connect_quic_from(sock, now, tls, offer.timings.quic_timeout())
+        transport::connect_quic_from(sock, now, tls, offer.timings.quic_timeout(), name)
             .await
             .map_err(|e| {
+                *busy |= crate::busy::classify(&e) == crate::busy::Attempt::Busy;
                 format!(
                     "hole punching failed: no QUIC answer from {now} ({e}): a symmetric NAT \
                      or a firewall on the way"

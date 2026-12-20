@@ -14,8 +14,8 @@ use super::*;
 /// How much of what was handed over is kept for a later refusal.
 const RECENT_MAX_BYTES: u64 = 256 << 20;
 
-/// Dead letters are pruned past their limits ([`Config::dead_max_per_machine`],
-/// [`Config::dead_max_age`]) at most this often (as they are made, and hourly), and what
+/// Dead letters are pruned past their limits ([`InboxLimits::dead_max_per_machine`],
+/// [`InboxLimits::dead_max_age`]) at most this often (as they are made, and hourly), and what
 /// a pruning dropped is logged then, once for them all.
 const DEAD_PRUNE_EVERY: Duration = Duration::from_secs(60);
 /// The most dead letters dropped in one write.
@@ -406,8 +406,8 @@ impl SiteManager {
                 self.log(&format!(
                     "site manager: {n} dead letter(s) dropped past their limits ({} a \
                      machine, {} days; IDN_DEAD_MAX_PER_MACHINE, IDN_DEAD_MAX_DAYS), {} so far",
-                    self.0.cfg.dead_max_per_machine,
-                    self.0.cfg.dead_max_age.as_secs() / 86_400,
+                    self.0.cfg.inbox.dead_max_per_machine,
+                    self.0.cfg.inbox.dead_max_age.as_secs() / 86_400,
                     self.dead_dropped()
                 ));
                 self.dead_announce();
@@ -418,12 +418,12 @@ impl SiteManager {
 
     /// Dead letters past their limits dropped, oldest first, in writes of at most
     /// [`DEAD_DROP_PER_WRITE`]: each machine's beyond its newest
-    /// [`Config::dead_max_per_machine`], and each last refused longer than
-    /// [`Config::dead_max_age`] ago (one refused again meanwhile stays). Each counted in
+    /// [`InboxLimits::dead_max_per_machine`], and each last refused longer than
+    /// [`InboxLimits::dead_max_age`] ago (one refused again meanwhile stays). Each counted in
     /// [`COUNTS`]. How many were dropped. (none ever was, and a machine's
     /// full inbox made them without end, filling the disk all the same.)
     pub(super) fn dead_prune(&self) -> io::Result<u64> {
-        let before_ms = wire::now_ms() - self.0.cfg.dead_max_age.as_millis() as i64;
+        let before_ms = wire::now_ms() - self.0.cfg.inbox.dead_max_age.as_millis() as i64;
         let mut rows = Vec::new();
         self.0.store.read(|r| {
             r.scan(DEAD, .., false, |k, v| {
@@ -433,7 +433,7 @@ impl SiteManager {
                 Ok(true)
             })
         })?;
-        let gone = dead_to_drop(&rows, self.0.cfg.dead_max_per_machine, before_ms);
+        let gone = dead_to_drop(&rows, self.0.cfg.inbox.dead_max_per_machine, before_ms);
         let mut dropped = 0;
         for some in gone.chunks(DEAD_DROP_PER_WRITE) {
             dropped += self.0.store.write(|w| {
@@ -588,14 +588,15 @@ impl SiteManager {
     }
 
     /// Machine `fp`'s oldest items out of the inbox, in the write `w`, when it has more
-    /// there than the inbox's limit for one machine ([`Config::inbox_max_items`],
-    /// [`Config::inbox_max_bytes`]; a stopped application, or a hold of 0, would otherwise
+    /// there than the inbox's limit for one machine ([`InboxLimits::max_items`],
+    /// [`InboxLimits::max_mb`]; a stopped application, or a hold of 0, would otherwise
     /// fill the disk), until it is 1% under it. Each is kept as a
     /// dead letter by `site manager`, code `inbox_full`, the reason saying so, without
     /// its item (kept, the items would fill the disk all the same). The dead letters'
     /// numbers, to be told once the write is done ([`inbox_trimmed`](Self::inbox_trimmed)).
     pub(super) fn inbox_trim_in(&self, w: &idn_store::Write<'_>, fp: &str) -> io::Result<Vec<u64>> {
-        let (most_items, most_bytes) = (self.0.cfg.inbox_max_items, self.0.cfg.inbox_max_bytes);
+        let inbox = &self.0.cfg.inbox;
+        let (most_items, most_bytes) = (inbox.max_items, inbox.max_mb.saturating_mul(1 << 20));
         let taken = inbox_trim_rows(w, fp, most_items, most_bytes)?;
         let mut made = Vec::with_capacity(taken.len());
         if taken.is_empty() {
@@ -970,9 +971,10 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-retry-done");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -999,10 +1001,14 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-dead-prune");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
-            dead_max_per_machine: 3,
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            inbox: InboxLimits {
+                dead_max_per_machine: 3,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await

@@ -110,7 +110,7 @@ pub struct Online {
     /// Why the machine's last attempt to move to QUIC failed (idn-link.md §L.4.4).
     pub quic_error: Option<String>,
     /// The link's round trip (ms): the Site Manager's own ping, every
-    /// [`Config::link_sample`] (10 s), either transport; none until the first answer.
+    /// [`LinkLimits::sample`] (10 s), either transport; none until the first answer.
     pub rtt_ms: Option<f64>,
     /// The link's traffic and loss each way, whether it counts as slow, and its last link
     /// test (idn-link.md §L.4.9).

@@ -90,11 +90,7 @@ fn a_backup_holds_a_copy_of_the_open_store() {
             link: Some(host::LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
-                server: idn_site_manager::link::server::Config {
-                    quic: None,
-                    mqtt: None,
-                    ..Default::default()
-                },
+                server: idn_site_manager::link::server::Config::default(),
             }),
         },
         |_| {},
@@ -123,9 +119,9 @@ fn a_backup_holds_a_copy_of_the_open_store() {
     // no `audit.jsonl` is written beside it.
     let audit = link.audit_log(0, 100).unwrap();
     assert!(
-        audit
-            .iter()
-            .any(|(_, a)| a["action"].as_str().is_some_and(|x| x.contains("backup_schedule"))),
+        audit.iter().any(|(_, a)| a["action"]
+            .as_str()
+            .is_some_and(|x| x.contains("backup_schedule"))),
         "{audit:?}"
     );
     assert!(!dir.join("audit.jsonl").exists());

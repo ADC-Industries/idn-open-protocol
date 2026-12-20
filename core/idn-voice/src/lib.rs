@@ -14,13 +14,14 @@ pub mod http;
 pub mod hub;
 pub mod link;
 pub mod model;
+pub mod ogg;
 pub mod record;
 mod session;
 pub mod store;
 mod web;
 pub mod ws;
 
-pub use link::{LinkOffer, VoiceLink};
+pub use link::{LinkName, LinkOffer, VoiceLink};
 
 use idn_common::switches;
 use std::path::PathBuf;
@@ -172,6 +173,14 @@ pub struct VoiceConfig {
     /// their enrolment answer after the one they came by, and the first is the QR code's
     /// unless the request names one. `IDN_VOICE_URLS`, comma-separated.
     pub urls: Vec<String>,
+    /// The name its log lines start with (`[name] voice: …`), when several Voices run in
+    /// one process; `None`: no prefix.
+    pub log_name: Option<String>,
+}
+
+/// One log line of a Voice, after its name when it has one ([`VoiceConfig::log_name`]).
+pub(crate) fn log_as(name: Option<&str>, msg: &str) {
+    idn_open_protocol::log::log(&idn_open_protocol::log::named_line(name, msg));
 }
 
 impl VoiceConfig {
@@ -184,6 +193,7 @@ impl VoiceConfig {
             cert_sha256: switches::value("IDN_VOICE_CERT_SHA256")
                 .and_then(|v| model::fingerprint_text(&v)),
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
+            log_name: None,
         }
     }
 }
@@ -331,7 +341,7 @@ impl Voice {
     /// Opens its store (`voice.redb` in its folder) and starts the quarter-second tick,
     /// the retention and the IEM feeds.
     pub fn start(cfg: VoiceConfig, host: Arc<dyn Host>) -> std::io::Result<Voice> {
-        let store = store::Store::open(&cfg.dir)?;
+        let store = store::Store::open(&cfg.dir, cfg.log_name.clone())?;
         Voice::start_on(cfg, store, host)
     }
 
@@ -343,7 +353,7 @@ impl Voice {
         kv: idn_store::Store,
         host: Arc<dyn Host>,
     ) -> std::io::Result<Voice> {
-        let store = store::Store::open_store(kv)?;
+        let store = store::Store::open_store(kv, cfg.log_name.clone())?;
         Voice::start_on(cfg, store, host)
     }
 
@@ -352,7 +362,7 @@ impl Voice {
         store: store::Store,
         host: Arc<dyn Host>,
     ) -> std::io::Result<Voice> {
-        let hub = hub::Hub::new(store, cfg.dir.clone(), host)?;
+        let hub = hub::Hub::new(store, cfg.dir.clone(), host, cfg.log_name.clone())?;
         let cfg = Arc::new(cfg);
         let v = Voice {
             feeds: feeds::Feeds::new(cfg.clone()),

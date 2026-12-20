@@ -6,9 +6,12 @@
 //!   plain only to loopback, or with `allow_plain` where the site allows plain handsets),
 //!   `?resume=TOKEN&have=…` to come back.
 //! - **QUIC** (the link, `idn-voice/1`): one bidirectional stream; the first frame a JSON
-//!   `auth` with the credential, `resume` and `have`. QUIC datagrams are taken in too (a
-//!   `datagram` site sends sound that way: each one sound message, as the stream's kind-1
-//!   payload), and the session sends its own through [`Conn::quic_connection`].
+//!   `auth` with the credential, `resume` and `have`. The site's name as the TLS server
+//!   name when known (on a UDP port several sites share it picks the site's Voice). QUIC
+//!   datagrams are taken in too (a `datagram` site sends sound that way: each one sound
+//!   message, as the stream's kind-1 payload), and the session sends its own through
+//!   [`Conn::quic_connection`]. A port with no room now closes the connection as busy
+//!   ([`Refused::Busy`]): tried again soon.
 //!
 //! Either way the server's first message is `hello` (or `bye`/`error` and the end).
 
@@ -102,10 +105,54 @@ pub(crate) enum Refused {
     Credential(String),
     /// Anything else (the network, a timeout, a certificate): try again later.
     Other(String),
+    /// QUIC's port had no room now (the connection closed as busy, or refused): nothing
+    /// against the path. Tried again soon (`again_in`, once the session has counted it:
+    /// [`idn_nat::upgrade::Busy`]), not counted as QUIC failing.
+    Busy {
+        why: String,
+        again_in: Option<Duration>,
+    },
 }
 
 fn other(e: impl std::fmt::Display) -> Refused {
     Refused::Other(e.to_string())
+}
+
+/// Whether a QUIC connection's end is a door's "no room now": closed with
+/// [`idn_nat::upgrade::BUSY`], or refused by QUIC itself (the port's handshakes at their
+/// most). (As the site link's `idn_link::busy::is_busy`, which this library doesn't
+/// depend on.)
+pub(crate) fn is_busy(e: &quinn::ConnectionError) -> bool {
+    match e {
+        quinn::ConnectionError::ApplicationClosed(c) => {
+            c.error_code == quinn::VarInt::from_u32(idn_nat::upgrade::BUSY)
+        }
+        quinn::ConnectionError::ConnectionClosed(c) => {
+            c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+        }
+        _ => false,
+    }
+}
+
+/// A QUIC connection's end as why it didn't come up.
+fn ended(e: quinn::ConnectionError) -> Refused {
+    if is_busy(&e) {
+        Refused::Busy {
+            why: format!("busy: {e}"),
+            again_in: None,
+        }
+    } else {
+        other(e)
+    }
+}
+
+/// A failure on `conn` (`e`, on its stream) as why it didn't come up: busy when the
+/// connection was closed so.
+fn lost(conn: &quinn::Connection, e: impl std::fmt::Display) -> Refused {
+    match conn.close_reason() {
+        Some(c) if is_busy(&c) => ended(c),
+        _ => other(e),
+    }
 }
 
 /// `TALKER:SEQ,…` and the token as a query, percent-encoded.
@@ -357,12 +404,14 @@ pub(crate) struct LinkTimes {
 /// The least an address is given to answer, however many there are.
 const ADDRESS_FLOOR: Duration = Duration::from_millis(1_000);
 
-/// Where QUIC goes: the link's addresses (`host:port`, in order) and the SHA-256 its
-/// certificate must have.
+/// Where QUIC goes: the link's addresses (`host:port`, in order), the SHA-256 its
+/// certificate must have, and the TLS server name to send (the site's name; `None`: each
+/// address's host).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinkTarget {
     pub addrs: Vec<String>,
     pub pin: [u8; 32],
+    pub server_name: Option<String>,
 }
 
 impl LinkTarget {
@@ -381,7 +430,6 @@ pub(crate) async fn quic(
     resume: Option<&ResumeState>,
 ) -> Result<(Conn, Value), Refused> {
     use crate::LockOk as _;
-    let pin = to.pin;
     let mut last = Refused::Other("no link address".into());
     // Each address its share of the time (a handshake alone waits out the idle timeout):
     // one that never answers (a LAN address from the road, a dead IPv6) leaves the rest
@@ -405,7 +453,7 @@ pub(crate) async fn quic(
                 Ok(e) => {
                     match tokio::time::timeout(
                         each,
-                        quic_one(cfg, &e, addr, &host, pin, times, resume),
+                        quic_one(cfg, &e, addr, &host, to, times, resume),
                     )
                     .await
                     {
@@ -418,6 +466,14 @@ pub(crate) async fn quic(
             match r {
                 Ok(c) => return Ok(c),
                 Err(Refused::Credential(e)) => return Err(Refused::Credential(e)),
+                // The site's port answered: it has no room now, whichever address
+                // reaches it.
+                Err(Refused::Busy { why, again_in }) => {
+                    return Err(Refused::Busy {
+                        why: format!("{l}: {why}"),
+                        again_in,
+                    });
+                }
                 Err(Refused::Other(e)) => last = Refused::Other(format!("{l}: {e}")),
             }
         }
@@ -430,11 +486,11 @@ async fn quic_one(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
     host: &str,
-    pin: [u8; 32],
+    to: &LinkTarget,
     times: LinkTimes,
     resume: Option<&ResumeState>,
 ) -> Result<(Conn, Value), Refused> {
-    let tls = tls::link_config(pin).map_err(other)?;
+    let tls = tls::link_config(to.pin).map_err(other)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(other)?;
     let mut qc = quinn::ClientConfig::new(Arc::new(crypto));
     let mut t = quinn::TransportConfig::default();
@@ -448,18 +504,19 @@ async fn quic_one(
     t.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE));
     t.datagram_send_buffer_size(DATAGRAM_SEND);
     qc.transport_config(Arc::new(t));
-    // The pin, not the name, is checked; the name only has to be one.
-    let name = if rustls::pki_types::ServerName::try_from(host).is_ok() {
-        host
-    } else {
-        "idn-link"
+    // The site's name when known: on a port several sites share it picks the site's
+    // Voice. The pin, not the name, is checked; else the name only has to be one.
+    let name = match &to.server_name {
+        Some(n) => n.as_str(),
+        None if rustls::pki_types::ServerName::try_from(host).is_ok() => host,
+        None => "idn-link",
     };
     let conn = endpoint
         .connect_with(qc, addr, name)
         .map_err(other)?
         .await
-        .map_err(other)?;
-    let (mut send, mut recv) = conn.open_bi().await.map_err(other)?;
+        .map_err(ended)?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(ended)?;
     let mut auth = json!({"t": "auth", "credential": cfg.credential});
     if let Some(r) = resume.filter(|r| !r.token.is_empty()) {
         auth["resume"] = json!(r.token);
@@ -471,15 +528,17 @@ async fn quic_one(
         auth["app"] = json!(cfg.app);
         auth["version"] = json!(cfg.app_version);
     }
+    // (A port with no room closes the connection as busy once its handshake is done:
+    // seen here, on the stream.)
     write_frame(&mut send, KIND_JSON, auth.to_string().as_bytes())
         .await
-        .map_err(other)?;
+        .map_err(|e| lost(&conn, e))?;
     let hello = loop {
         match read_frame(&mut recv, MAX_FROM_SERVER).await {
             Ok(Some((KIND_JSON, b))) => break first(&String::from_utf8_lossy(&b))?,
             Ok(Some(_)) => continue,
-            Ok(None) => return Err(other("closed before hello")),
-            Err(e) => return Err(other(e)),
+            Ok(None) => return Err(lost(&conn, "closed before hello")),
+            Err(e) => return Err(lost(&conn, e)),
         }
     };
     let (in_tx, rx) = mpsc::channel(WRITER_QUEUE);
@@ -554,6 +613,97 @@ async fn quic_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port with no room now closes the connection as busy (as a door does, code
+    /// `0x11`): told apart from another close; the site's name went as the server name.
+    #[tokio::test]
+    async fn a_busy_close_is_told_apart_and_the_site_s_name_is_sent() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["idn-link".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let der = cert.der().clone();
+        let pin = tls::sha256(der.as_ref());
+        let mut st = rustls::ServerConfig::builder_with_provider(tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![der],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+                ),
+            )
+            .unwrap();
+        st.alpn_protocols = vec![tls::ALPN_VOICE.to_vec()];
+        let sc = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(st).unwrap(),
+        ));
+        let server = quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        // Each connection closed at once with the next code; the name it sent told.
+        let (named_tx, mut named) = mpsc::unbounded_channel::<Option<String>>();
+        tokio::spawn(async move {
+            for code in [idn_nat::upgrade::BUSY, 0x10] {
+                let Some(incoming) = server.accept().await else {
+                    return;
+                };
+                let Ok(c) = incoming.await else { continue };
+                let name = c
+                    .handshake_data()
+                    .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                    .and_then(|d| d.server_name);
+                let _ = named_tx.send(name);
+                c.close(code.into(), b"busy: try again");
+            }
+            // (Held until the client has read the closes.)
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let cfg = Config::new("idnv1.h.s");
+        let to = LinkTarget {
+            addrs: vec![addr.to_string()],
+            pin,
+            server_name: Some("00112233445566778899aabbccddeeff.site.idn".into()),
+        };
+        let endpoints = std::sync::Mutex::new(Endpoints::default());
+        let times = LinkTimes {
+            keepalive: Duration::from_secs(5),
+            idle: Duration::from_secs(30),
+            connect: Duration::from_secs(3),
+        };
+        let r = quic(&cfg, &to, &endpoints, times, None).await;
+        assert!(
+            matches!(r, Err(Refused::Busy { again_in: None, .. })),
+            "{:?}",
+            r.err()
+        );
+        assert_eq!(
+            named.recv().await.flatten().as_deref(),
+            Some("00112233445566778899aabbccddeeff.site.idn")
+        );
+        // Another close: an ordinary failure.
+        let r = quic(&cfg, &to, &endpoints, times, None).await;
+        assert!(matches!(r, Err(Refused::Other(_))), "{:?}", r.err());
+        assert!(named.recv().await.is_some());
+        // The test of what counts as busy, as the site link's.
+        let app = |code: u32| {
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: quinn::VarInt::from_u32(code),
+                reason: Vec::<u8>::new().into(),
+            })
+        };
+        assert!(is_busy(&app(idn_nat::upgrade::BUSY)));
+        assert!(!is_busy(&app(0)));
+        assert!(is_busy(&quinn::ConnectionError::ConnectionClosed(
+            quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::CONNECTION_REFUSED,
+                frame_type: None,
+                reason: Vec::<u8>::new().into(),
+            }
+        )));
+        assert!(!is_busy(&quinn::ConnectionError::TimedOut));
+    }
 
     #[test]
     fn the_resume_goes_in_the_query_encoded() {

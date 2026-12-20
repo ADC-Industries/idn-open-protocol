@@ -21,6 +21,7 @@ mod enrol;
 pub mod frames;
 mod handsets;
 mod messages;
+mod people;
 mod presence;
 mod publish;
 mod sessions;
@@ -30,6 +31,7 @@ mod talk;
 mod tick;
 pub use frames::{Budget, FRAME_QUEUE_MAX, FrameQueue};
 pub use handsets::CREDENTIAL_PREFIX;
+pub use people::PERSON_PREFIX;
 use publish::QueuedHost;
 
 /// A connected session's number.
@@ -89,6 +91,29 @@ pub struct Who {
     /// about again every few seconds ([`crate::Host::is_program`]); the session ends once
     /// the key no longer holds (changed or withdrawn).
     pub program_key: Option<SiteToken>,
+    /// A person the site's program signed in ([`crate::model::Person`]): `name` is the
+    /// name it gave, `ident` `person:<its id>`.
+    pub person: Option<PersonTag>,
+    /// The dispatch permission given by the site's program with a person (the site's
+    /// `dispatch` list counts too).
+    pub host_dispatch: bool,
+    /// Channels its assignment (a driver's, a person's) lets it listen in only.
+    pub listen_only: Vec<u32>,
+    /// Its assignment's default talk channel, by name: found among the channels as they
+    /// are when it is told.
+    pub talk_default: Option<String>,
+    /// Its assignment's direct-talk rules.
+    pub direct: crate::model::DirectRules,
+}
+
+/// Which person (of the site's program) a session is, and the credential it signed in
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PersonTag {
+    /// The program's id for them.
+    pub id: String,
+    /// The credential's hash: a session is made only while it is still the person's.
+    pub secret: String,
 }
 
 /// A site token, or the program's key, a session signed in with: never shown (its
@@ -111,18 +136,24 @@ impl Who {
     }
 
     /// Whether `target` (a name or handset key, as calls and direct messages give it) is
-    /// this session: a site user by name, a handset by its key alone.
+    /// this session: a site user by name, a handset or a person by its key alone.
     pub fn answers_to(&self, target: &str) -> bool {
         self.user
             && self.feed.is_none()
             && self.key() == target
             && self.handset.is_some() == is_handset_key(target)
+            && self.person.is_some() == is_person_key(target)
     }
 }
 
 /// Whether a key is a handset's (`driver:…`, `handset:…`).
 pub fn is_handset_key(k: &str) -> bool {
     k.starts_with("driver:") || k.starts_with("handset:")
+}
+
+/// Whether a key is a person's of the site's program (`person:…`).
+pub fn is_person_key(k: &str) -> bool {
+    k.starts_with("person:")
 }
 
 /// Which handset a session is, and its driver.
@@ -347,6 +378,12 @@ pub struct Hub {
     /// Handsets (§V.13) by id, as stored. Taken before `st` when both are (a session of
     /// a handset made under both, so a revoke can't slip between), never after.
     hs: Mutex<BTreeMap<String, Handset>>,
+    /// People the site's program signed in, by its id for them, as stored. Taken before
+    /// `st` when both are, never after (as `hs`).
+    people: Mutex<BTreeMap<String, crate::model::Person>>,
+    /// WebSocket connections still to sign in by their first message (the site's
+    /// `auth_waiting` in all, `auth_waiting_per_address` from one address).
+    pub(crate) signing_in: idn_web::limits::ConnSlots,
     /// The site's byte budget for queued sound (`frame_budget_mb`).
     pub budget: Arc<Budget>,
     /// Wrong enrolment codes (§V.13.1): by address (IPv6 by /64) and site-wide.
@@ -370,6 +407,8 @@ pub struct Hub {
     /// Taken before `admin`, `hs` and `st`, never under them.
     pub(crate) edits: Mutex<()>,
     pub dir: PathBuf,
+    /// Its Voice's name in log lines ([`crate::VoiceConfig::log_name`]).
+    pub(crate) log_name: Option<String>,
     pub host: Arc<dyn Host>,
     /// When the signed-in sessions were last checked against the site's users.
     users_checked: Mutex<Instant>,
@@ -437,15 +476,18 @@ fn uses_datagrams<'a>(
 
 /// Whether `who` has the dispatch permission under `settings`.
 fn is_dispatch(who: &Who, settings: &Settings) -> bool {
-    who.admin || listed(who, &settings.dispatch).is_some()
+    who.admin || who.host_dispatch || listed(who, &settings.dispatch).is_some()
 }
 
 /// Whether `who` matches an entry of a list of users and roles.
 fn listed(who: &Who, list: &[crate::model::Allowed]) -> Option<bool> {
     let mut talk = None;
     for a in list {
-        // (A user entry names a site user: never a handset, whatever its name.)
-        let hit = (who.handset.is_none() && a.user.as_deref() == Some(who.name.as_str()))
+        // (A user entry names a site user: never a handset or a program's person,
+        // whatever its name.)
+        let hit = (who.handset.is_none()
+            && who.person.is_none()
+            && a.user.as_deref() == Some(who.name.as_str()))
             || a.role
                 .as_deref()
                 .is_some_and(|r| who.roles.iter().any(|x| x == r));
@@ -469,7 +511,8 @@ pub fn may(who: &Who, c: &Channel, password_ok: bool) -> Option<bool> {
     if who.feed.is_some() {
         return (who.feed == Some(c.id)).then_some(who.program != Program::Out);
     }
-    let talk_kind = !c.is_iem() && !who.talk_off.contains(&c.id);
+    let talk_kind =
+        !c.is_iem() && !who.talk_off.contains(&c.id) && !who.listen_only.contains(&c.id);
     if who.admin || who.granted.contains(&c.id) {
         return Some(talk_kind);
     }
@@ -483,7 +526,12 @@ pub fn may(who: &Who, c: &Channel, password_ok: bool) -> Option<bool> {
 }
 
 impl Hub {
-    pub fn new(store: Store, dir: PathBuf, host: Arc<dyn Host>) -> std::io::Result<Arc<Hub>> {
+    pub fn new(
+        store: Store,
+        dir: PathBuf,
+        host: Arc<dyn Host>,
+        log_name: Option<String>,
+    ) -> std::io::Result<Arc<Hub>> {
         // Recordings of talks cut short by a stop (never indexed, never removed by the
         // retention): removed now.
         if let Ok(rd) = std::fs::read_dir(dir.join("rec")) {
@@ -510,6 +558,11 @@ impl Hub {
             .into_iter()
             .map(|h| (h.id.clone(), h))
             .collect();
+        let people = store
+            .people()?
+            .into_iter()
+            .map(|p| (p.assigned.id.clone(), p))
+            .collect();
         let recorder = record::Writer::start(&dir)?;
         Ok(Arc::new(Hub {
             st: Mutex::new(State {
@@ -521,6 +574,8 @@ impl Hub {
                 ..Default::default()
             }),
             hs: Mutex::new(hs),
+            people: Mutex::new(people),
+            signing_in: idn_web::limits::ConnSlots::new(usize::MAX, usize::MAX),
             budget: Arc::new(Budget::new(settings_budget)),
             enrols: Mutex::default(),
             store,
@@ -529,7 +584,8 @@ impl Hub {
             admin: Mutex::default(),
             edits: Mutex::default(),
             dir,
-            host: QueuedHost::wrap(host),
+            host: QueuedHost::wrap(host, log_name.clone()),
+            log_name,
             users_checked: Mutex::new(Instant::now()),
             guest_audits: Mutex::default(),
             link_on,

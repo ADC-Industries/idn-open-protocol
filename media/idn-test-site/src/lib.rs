@@ -178,10 +178,10 @@ impl Builder {
                     http: SocketAddr::from(([127, 0, 0, 1], 0)),
                     api_key: idn_open_protocol::random::token_hex(24),
                     server: idn_site_manager::link::server::Config {
-                        quic: None,
-                        mqtt: None,
-                        stun: Vec::new(),
-                        portmap: false,
+                        off_site: idn_site_manager::link::server::OffSite {
+                            stun: Vec::new(),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 }),

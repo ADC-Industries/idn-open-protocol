@@ -1,0 +1,516 @@
+//! People the site's program signs in (§V.13.9): a session identity for a client that is
+//! neither a handset nor a site user (a dispatcher in a browser, a driver on a shared
+//! tablet), with a credential of its own for a while; the channels it is put in, to talk
+//! or to listen only; its default talk channel; and the direct-talk rules an assignment
+//! (a person's, a driver's) sets.
+
+use super::handsets::same;
+use super::*;
+use crate::model::{ChannelGrant, Driver, Person, Reach};
+use idn_open_protocol::hash::sha256_hex;
+use idn_open_protocol::random;
+
+/// What a person's credential starts with: `idnp1.<record's credential id>.<secret>`.
+pub const PERSON_PREFIX: &str = "idnp1.";
+/// People a site keeps at most.
+const MAX_PEOPLE: usize = 10_000;
+
+/// Why a person's sessions end.
+const REPLACED: &str = "your sign-in was replaced";
+const WITHDRAWN: &str = "your sign-in was withdrawn";
+const EXPIRED: &str = "your sign-in expired";
+
+/// What finds a person's record from its credential: never the program's own id.
+fn new_cred_id() -> String {
+    format!("p{}", random::token_b32(5))
+}
+
+/// A credential: what finds the record, and 256 secret bits.
+fn new_credential(cred_id: &str) -> String {
+    format!("{PERSON_PREFIX}{cred_id}.{}", random::token_b32(32))
+}
+
+/// Whether `rule` (whom someone may reach directly, as their assignment says) lets them
+/// reach `target` (a key): anyone; only people with the dispatch permission (every
+/// session of the target has it; none on: left to the caller's "isn't on"); nobody.
+/// Someone with the dispatch permission reaches anyone.
+pub(super) fn reaches(st: &State, me: &Who, rule: Option<Reach>, target: &str) -> bool {
+    if is_dispatch(me, &st.settings) {
+        return true;
+    }
+    match rule {
+        None | Some(Reach::Anyone) => true,
+        Some(Reach::Nobody) => false,
+        Some(Reach::Dispatch) => st
+            .sessions
+            .values()
+            .filter(|x| x.who.answers_to(target))
+            .all(|x| is_dispatch(&x.who, &st.settings)),
+    }
+}
+
+/// The id of `who`'s default talk channel (its assignment's, by name, any case) among the
+/// channels it may be in now; `None` where it has none or that channel isn't one of them.
+pub(super) fn talk_default_id(st: &State, who: &Who) -> Option<u32> {
+    let name = who.talk_default.as_deref()?.trim();
+    st.channels
+        .values()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .filter(|c| may(who, c, false).is_some())
+        .map(|c| c.id)
+}
+
+/// The `channels` message for `who`: the channels it may enter, and its default talk
+/// channel found again among them.
+pub(super) fn channels_message(st: &State, who: &Who) -> Value {
+    json!({
+        "t": "channels",
+        "channels": Hub::channel_list(st, who),
+        "talk_default": talk_default_id(st, who),
+    })
+}
+
+/// The `settings` a session is told it has: its own, and `instant_fixed` where its
+/// assignment fixes who may talk to it straight away.
+pub(super) fn settings_json(who: &Who, own: &UserSettings) -> Value {
+    match who.direct.instant_from {
+        Some(fixed) => json!({"instant_from": fixed, "instant_fixed": true}),
+        None => json!(own),
+    }
+}
+
+impl Hub {
+    /// The channels an assignment names, as they are now (by name, any case): those it is
+    /// put in, and of those the ones it listens in only.
+    pub(super) fn assigned(&self, chans: &[ChannelGrant]) -> (Vec<u32>, Vec<u32>) {
+        let st = self.st.lock_ok();
+        let (mut granted, mut listen) = (Vec::new(), Vec::new());
+        for g in chans {
+            let found = st
+                .channels
+                .values()
+                .find(|c| c.name.eq_ignore_ascii_case(g.name.trim()));
+            if let Some(c) = found {
+                granted.push(c.id);
+                if !g.talk {
+                    listen.push(c.id);
+                }
+            }
+        }
+        for l in [&mut granted, &mut listen] {
+            l.sort_unstable();
+            l.dedup();
+        }
+        (granted, listen)
+    }
+
+    /// Who a person's session is: the name the program gave, `person:<id>` its key, its
+    /// roles and channels, the dispatch permission if given. Never an administrator,
+    /// never a site user's identity.
+    pub fn person_who(&self, p: &Person) -> Who {
+        let a = &p.assigned;
+        let (granted, listen_only) = self.assigned(&a.channels);
+        Who {
+            name: a.name.clone(),
+            ident: Some(format!("person:{}", a.id)),
+            user: true,
+            roles: a.roles.clone(),
+            granted,
+            listen_only,
+            person: Some(PersonTag {
+                id: a.id.clone(),
+                secret: p.secret_sha256.clone(),
+            }),
+            host_dispatch: p.dispatch,
+            talk_default: a.talk_default.clone(),
+            direct: a.direct,
+            ..Default::default()
+        }
+    }
+
+    /// The person a credential (`idnp1.…`) is, while it works (not withdrawn, replaced or
+    /// past its time).
+    pub fn person_by_credential(&self, token: &str) -> Option<Person> {
+        let rest = token.strip_prefix(PERSON_PREFIX)?;
+        let (cred_id, _) = rest.split_once('.')?;
+        let given = sha256_hex(token.as_bytes());
+        let people = self.people.lock_ok();
+        let p = people.values().find(|p| p.cred_id == cred_id)?;
+        let ok = p.expires_ms > now_ms() && same(&p.secret_sha256, &given);
+        ok.then(|| p.clone())
+    }
+
+    /// Whether person `tag`'s record still has the credential it signed in with, and it
+    /// works (under `people`, held by the caller).
+    pub(super) fn person_live(people: &BTreeMap<String, Person>, tag: &PersonTag) -> bool {
+        people
+            .get(&tag.id)
+            .is_some_and(|p| p.expires_ms > now_ms() && same(&p.secret_sha256, &tag.secret))
+    }
+
+    fn person_sessions(st: &State, id: &str) -> Vec<Sid> {
+        st.sessions
+            .iter()
+            .filter(|(_, s)| s.who.person.as_ref().is_some_and(|p| p.id == id))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
+    /// Ends the sessions of person `id` (every one, or those signed in with another
+    /// credential than `but`).
+    fn person_end(&self, id: &str, but: Option<&str>, why: &str) {
+        let mut st = self.st.lock_ok();
+        for sid in Self::person_sessions(&st, id) {
+            let kept = but.is_some_and(|b| {
+                st.sessions[&sid]
+                    .who
+                    .person
+                    .as_ref()
+                    .is_some_and(|p| p.secret == b)
+            });
+            if !kept {
+                self.end_session_locked(&mut st, sid, why);
+            }
+        }
+    }
+
+    /// The site's program signs a person in, or changes them (`given`: who they are,
+    /// their channels, default talk channel and direct-talk rules; `dispatch`; their
+    /// credential working `ttl_s`, the site's `person_ttl_s` when not given). Given again
+    /// for the same id, it replaces what was given: a new credential (the old one stops
+    /// working and its sessions end), or with `keep` the one it had (its sessions stay
+    /// and become who it is now). Audited. The answer, as the driver route's, with the
+    /// credential (none where kept).
+    pub fn person_put(
+        &self,
+        given: Driver,
+        dispatch: bool,
+        ttl_s: Option<u64>,
+        keep: bool,
+        by: &str,
+    ) -> Result<Value, String> {
+        let mut a = given;
+        a.check_as("person")?;
+        let now = now_ms();
+        a.tidy(now);
+        let set = self.settings();
+        let ttl = ttl_s.unwrap_or(set.person_ttl_s as u64);
+        if !(60..=set.person_ttl_max_s as u64).contains(&ttl) {
+            return Err(format!("ttl_s: 60 to {}", set.person_ttl_max_s));
+        }
+        let expires_ms = now + ttl as i64 * 1000;
+        let (p, credential, before) = {
+            let mut people = self.people.lock_ok();
+            let before = people.get(&a.id).cloned();
+            if before.is_none() && people.len() >= MAX_PEOPLE {
+                return Err(format!("{MAX_PEOPLE} people at most"));
+            }
+            let kept = before.as_ref().filter(|_| keep);
+            let (cred_id, secret, credential) = match kept {
+                Some(b) => (b.cred_id.clone(), b.secret_sha256.clone(), None),
+                None => {
+                    let cred_id = before
+                        .as_ref()
+                        .map_or_else(new_cred_id, |b| b.cred_id.clone());
+                    let c = new_credential(&cred_id);
+                    (cred_id, sha256_hex(c.as_bytes()), Some(c))
+                }
+            };
+            let p = Person {
+                assigned: a,
+                dispatch,
+                cred_id,
+                secret_sha256: secret,
+                expires_ms,
+            };
+            self.store.put_person(&p).map_err(|e| e.to_string())?;
+            people.insert(p.assigned.id.clone(), p.clone());
+            (p, credential, before)
+        };
+        let id = p.assigned.id.clone();
+        if credential.is_some() && before.is_some() {
+            self.person_end(&id, Some(&p.secret_sha256), REPLACED);
+        }
+        self.person_follow(&id);
+        let (found, gated, unknown) = self.channels_named(&p.assigned.channels);
+        self.host.audit(
+            by,
+            "voice.person.assign",
+            json!({
+                "person": id, "name": p.assigned.name, "roles": p.assigned.roles,
+                "dispatch": p.dispatch, "channels": found, "past_gates": gated,
+                "unknown_channels": unknown, "talk_default": p.assigned.talk_default,
+                "direct": p.assigned.direct, "expires_ms": p.expires_ms,
+                "credential": if credential.is_some() { "new" } else { "kept" },
+            }),
+        );
+        Ok(json!({
+            "person": {"id": id, "name": p.assigned.name, "key": format!("person:{id}")},
+            "credential": credential,
+            "expires_ms": p.expires_ms,
+            "channels": found,
+            "past_gates": gated,
+            "unknown_channels": unknown,
+        }))
+    }
+
+    /// Of an assignment's channels: those found (their names now), those of them entered
+    /// past a Password or Auth gate, and the names found nowhere.
+    pub(super) fn channels_named(
+        &self,
+        chans: &[ChannelGrant],
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let all = self.channels();
+        let (mut found, mut gated, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+        for g in chans {
+            match all.iter().find(|c| c.name.eq_ignore_ascii_case(&g.name)) {
+                Some(c) => {
+                    found.push(c.name.clone());
+                    if matches!(c.access, Access::Password { .. } | Access::Auth { .. }) {
+                        gated.push(c.name.clone());
+                    }
+                }
+                None => unknown.push(g.name.clone()),
+            }
+        }
+        (found, gated, unknown)
+    }
+
+    /// Person `id` forgotten: its credential stops working, its sessions end. Audited.
+    pub fn person_remove(&self, id: &str, by: &str) -> Result<(), String> {
+        {
+            let mut people = self.people.lock_ok();
+            if !people.contains_key(id) {
+                return Err(format!("no person {id}"));
+            }
+            self.store.remove_person(id).map_err(|e| e.to_string())?;
+            people.remove(id);
+        }
+        self.person_end(id, None, WITHDRAWN);
+        self.host
+            .audit(by, "voice.person.remove", json!({"person": id}));
+        Ok(())
+    }
+
+    /// Every person as the program sees them, with their sessions on now.
+    pub fn people_list(&self) -> Vec<Value> {
+        let list: Vec<Person> = self.people.lock_ok().values().cloned().collect();
+        let mut on: HashMap<String, usize> = HashMap::new();
+        for s in self.st.lock_ok().sessions.values() {
+            if let Some(p) = &s.who.person {
+                *on.entry(p.id.clone()).or_default() += 1;
+            }
+        }
+        list.iter()
+            .map(|p| {
+                let mut v = p.public();
+                v["connected"] = json!(on.get(&p.assigned.id).copied().unwrap_or(0));
+                v
+            })
+            .collect()
+    }
+
+    /// People whose credential's time has passed: forgotten, their sessions ended,
+    /// audited `voice.person.expired`. From the tick.
+    pub(super) fn people_expire(&self) {
+        let now = now_ms();
+        let due: Vec<Person> = {
+            let mut people = self.people.lock_ok();
+            let due: Vec<Person> = people
+                .values()
+                .filter(|p| p.expires_ms <= now)
+                .cloned()
+                .collect();
+            for p in &due {
+                match self.store.remove_person(&p.assigned.id) {
+                    Ok(()) => {
+                        people.remove(&p.assigned.id);
+                    }
+                    Err(e) => crate::log_as(
+                        self.log_name.as_deref(),
+                        &format!(
+                            "voice: person {} past its time not removed: {e}",
+                            p.assigned.id
+                        ),
+                    ),
+                }
+            }
+            due.into_iter()
+                .filter(|p| !people.contains_key(&p.assigned.id))
+                .collect()
+        };
+        for p in due {
+            self.person_end(&p.assigned.id, None, EXPIRED);
+            self.host.audit(
+                "voice",
+                "voice.person.expired",
+                json!({"person": p.assigned.id, "name": p.assigned.name, "expires_ms": p.expires_ms}),
+            );
+        }
+    }
+
+    /// A person's session just connected: its assignment's channels joined.
+    pub(super) fn person_connected(&self, st: &mut State, sid: Sid) {
+        let Some(granted) = st
+            .sessions
+            .get(&sid)
+            .filter(|s| s.who.person.is_some())
+            .map(|s| s.who.granted.clone())
+        else {
+            return;
+        };
+        self.join_granted(st, sid, &granted);
+    }
+
+    /// Person `id`'s record changed (given again with its credential kept, or its
+    /// channels found again): its live sessions become who it is now, as a handset's do
+    /// when its driver changes.
+    pub(super) fn person_follow(&self, id: &str) {
+        let Some(p) = self.people.lock_ok().get(id).cloned() else {
+            return self.person_end(id, None, WITHDRAWN);
+        };
+        let who = self.person_who(&p);
+        let settings = self.store.user_settings(who.key());
+        let dispatch = self.dispatch(&who);
+        let mut st = self.st.lock_ok();
+        for sid in Self::person_sessions(&st, id) {
+            // (Signed in with another credential: ended, not followed.)
+            if st.sessions[&sid].who.person.as_ref() != who.person.as_ref() {
+                continue;
+            }
+            self.follow_locked(&mut st, sid, &who, &settings, dispatch);
+        }
+        Self::presence_changed(&mut st);
+    }
+
+    /// Every connected person's assigned channels found again (a channel renamed, made,
+    /// removed).
+    pub(super) fn regrant_people(&self) {
+        let ids: BTreeSet<String> = self
+            .st
+            .lock_ok()
+            .sessions
+            .values()
+            .filter_map(|s| s.who.person.as_ref().map(|p| p.id.clone()))
+            .collect();
+        for id in ids {
+            self.person_follow(&id);
+        }
+    }
+
+    /// The people on now, each once: `{id, name, key}`.
+    pub(super) fn people_on(st: &State) -> Vec<Value> {
+        let mut seen = BTreeSet::new();
+        st.sessions
+            .values()
+            .filter_map(|s| {
+                let p = s.who.person.as_ref()?;
+                seen.insert(p.id.as_str())
+                    .then(|| json!({"id": p.id, "name": s.who.name, "key": s.who.key()}))
+            })
+            .collect()
+    }
+
+    /// Whether `key` is a person the program signed in (`person:<id>`), known now.
+    pub(super) fn person_known_now(&self, key: &str) -> bool {
+        key.strip_prefix("person:")
+            .is_some_and(|id| self.people.lock_ok().contains_key(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hub::{Hub, Out};
+    use crate::store::Store;
+    use crate::{Host, LoginRefused, User};
+    use idn_common::sync::LockOk as _;
+    use std::sync::Arc;
+
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            None
+        }
+        fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            Vec::new()
+        }
+        fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+    }
+
+    fn hub(d: &idn_common::testing::TempDir) -> Arc<Hub> {
+        let store = Store::open(d.path(), None).unwrap();
+        Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap()
+    }
+
+    fn given(id: &str) -> crate::model::Driver {
+        serde_json::from_value(serde_json::json!({"id": id, "name": "Kim"})).unwrap()
+    }
+
+    /// People are kept over a restart (only the credential's hash); one past its time is
+    /// refused, forgotten at the next tick, and its live session ends saying so.
+    #[test]
+    fn a_person_is_kept_until_its_time_then_its_session_ends() {
+        let d = idn_common::testing::TempDir::new("voice-people");
+        let cred = {
+            let h = hub(&d);
+            let r = h
+                .person_put(given("K1"), false, None, false, "test")
+                .unwrap();
+            let cred = r["credential"].as_str().unwrap().to_owned();
+            let kept = h.store.people().unwrap();
+            assert_eq!(kept.len(), 1);
+            assert!(!serde_json::to_string(&kept[0]).unwrap().contains(&cred));
+            // The site's default time: 12 hours.
+            let left = r["expires_ms"].as_i64().unwrap() - super::now_ms();
+            assert!((43_100_000..=43_200_000).contains(&left), "{left}");
+            cred
+        };
+        let h = hub(&d);
+        let p = h.person_by_credential(&cred).expect("kept over a restart");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sid, _) = h.connect(h.person_who(&p), tx).unwrap();
+        h.people.lock_ok().get_mut("K1").unwrap().expires_ms = super::now_ms() - 1;
+        assert!(h.person_by_credential(&cred).is_none());
+        h.tick();
+        let mut why = None;
+        while let Ok(o) = rx.try_recv() {
+            if let Out::Close(w) = o {
+                why = Some(w);
+            }
+        }
+        assert_eq!(why.as_deref(), Some("your sign-in expired"));
+        assert!(h.who(sid).is_none());
+        assert!(h.store.people().unwrap().is_empty());
+        assert!(h.people_list().is_empty());
+    }
+
+    /// A person's session isn't made once its credential is replaced, and the `user`
+    /// entry of an allow list doesn't take a person of that name.
+    #[test]
+    fn a_replaced_credential_signs_in_no_more() {
+        let d = idn_common::testing::TempDir::new("voice-people-replaced");
+        let h = hub(&d);
+        let r = h
+            .person_put(given("K2"), false, Some(600), false, "test")
+            .unwrap();
+        let old = h
+            .person_by_credential(r["credential"].as_str().unwrap())
+            .unwrap();
+        let who = h.person_who(&old);
+        h.person_put(given("K2"), false, Some(600), false, "test")
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(h.connect(who.clone(), tx).is_err());
+        let allow = [crate::model::Allowed {
+            user: Some("Kim".into()),
+            role: None,
+            talk: true,
+        }];
+        assert_eq!(super::listed(&who, &allow), None);
+        assert!(!super::is_dispatch(&who, &h.settings()));
+    }
+}

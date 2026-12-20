@@ -9,7 +9,7 @@ use common::{dir, free_tcp, free_udp, wait};
 
 use bytes::Bytes;
 use idn_node::link::client::{LinkClient, LinkConfig, Value};
-use idn_site_manager::link::server::{Config, SiteManager};
+use idn_site_manager::link::server::{Config, Door, Listen, OffSite, SiteManager};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{Packet, PublishProperties};
 use rumqttc::v5::{AsyncClient, Event, MqttOptions};
@@ -47,11 +47,17 @@ impl Hub {
         let sm = rt
             .block_on(SiteManager::start(Config {
                 data_dir: dir.to_owned(),
-                quic: Some(format!("127.0.0.1:{udp}").parse().unwrap()),
-                public_urls: vec![format!("idn://127.0.0.1:{udp}")],
-                mqtt: Some(format!("127.0.0.1:{mqtt}").parse().unwrap()),
-                mqtt_commands: commands,
-                stun: Vec::new(),
+                door: Door::Own(format!("127.0.0.1:{udp}").parse().unwrap()),
+                listen: Listen {
+                    public_urls: vec![format!("idn://127.0.0.1:{udp}")],
+                    mqtt: Some(format!("127.0.0.1:{mqtt}").parse().unwrap()),
+                    mqtt_commands: commands,
+                    ..Listen::default()
+                },
+                off_site: OffSite {
+                    stun: Vec::new(),
+                    ..OffSite::default()
+                },
                 ..Config::default()
             }))
             .unwrap();
@@ -340,7 +346,7 @@ fn commands_and_requests_go_both_ways() {
 /// What a Site Manager is built with unless something says otherwise.
 #[test]
 fn mqtt_commands_are_off_by_default() {
-    assert!(!Config::default().mqtt_commands);
+    assert!(!Config::default().listen.mqtt_commands);
 }
 
 /// The default (`IDN_MQTT_COMMANDS` off, idn-site-manager.md §SM.6): the broker is a broker. What a client

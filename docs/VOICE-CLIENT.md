@@ -2,7 +2,7 @@
 
 For developers of Voice clients: a handset app (such as an Android app for the Inrico
 B01), a console, a program. Everything here is what the server (`core/idn-voice`:
-`http.rs`, `http/handsets.rs`, `ws.rs`, `link.rs`, `session.rs`, `hub.rs` and `hub/`)
+`http.rs`, `http/handsets.rs`, `http/people.rs`, `ws.rs`, `link.rs`, `session.rs`, `hub.rs` and `hub/`)
 does; the design is spec/extensions/idn-voice.md (§V.8 the protocol, §V.13 handsets and
 drivers, §V.14 Voice over IDN's link).
 
@@ -41,7 +41,7 @@ One IDN Site Manager serves Voice (spec/extensions/idn-site-manager.md §SM.12):
 |---|---|---|
 | On the site's network | `https://HOST:29203/voice` (`IDN_VOICE_HTTPS`; its own self-signed certificate) | `wss://HOST:29203/voice/ws` |
 | Through the site's tunnel | `https://NAME/voice` (the tunnel's certificate, from a public authority) | `wss://NAME/voice/ws` |
-| Plain HTTP on the link's port | `http://HOST:8080/voice`, for browsers only | — |
+| Plain HTTP on the link's port | `http://HOST:8080/voice`: site users' sign-in (cookie, login) and guests only; a handset's or person's credential and a site token get 403 unless the site turned `plain_handsets` on | `ws://HOST:8080/voice/ws` (same rule) |
 
 IDN's link (QUIC, §12) is on the site's door, UDP **29206** (the Site Manager's one
 internet port, `IDN_QUIC`; idn-nat.md §NAT.6), beside the machines' link. Through a
@@ -95,11 +95,36 @@ neither).
   is withdrawn (or the user is removed) the session ends with `bye` "your sign-in token
   expired or was withdrawn"; get a new token (they live 12 hours at most) and connect
   again before then.
+- **A person the site's program signs in** (its own dispatcher in a browser, a driver
+  on a shared tablet; §5): the credential `POST BASE/api/person` gave the program,
+  `idnp1.<id part>.<secret>`, as a handset's: `Authorization: Bearer idnp1.…` on the
+  WebSocket upgrade, the link's `auth` `credential` (§12), or the first message (below).
+  **Over HTTPS only**, as a handset's (403 "handsets only over HTTPS" otherwise). Its key
+  is `person:<id>` (the program's id), given in `hello.me.key` and presence; its name is
+  the one the program gave, only shown. It is never a site user (a channel's `user` entry
+  never names one, whatever its name) and never an administrator: Voice's REST routes
+  don't take its credential, but `GET BASE/api/me`. It works until the program withdraws
+  it, gives the person again with a new one, or its time passes (`ttl_s`, 12 hours by
+  default); then its sessions end with `bye` "your sign-in was withdrawn", "your sign-in
+  was replaced" or "your sign-in expired" and it is refused. A person may be signed in on
+  several devices at once (each its own session); a person's session never resumes:
+  connect again.
+- **Signing in by the first message** (a browser can't set a header on a WebSocket, and
+  a credential never goes in a URL): `GET BASE/ws?auth=first`, then within 10 s the
+  first text message `{"t": "auth", "credential": "…"}` (a handset's also with `resume`
+  and `have`, §6), taken as the link's `auth` is: a person's credential, a handset's, a
+  site token, the API key. Anything else first, nothing in time or a credential that
+  isn't one: `{"t": "error", "what": "auth", "error": "why"}`, then the socket is closed.
+  A credential that crosses HTTPS only is refused on a socket that didn't come by HTTPS
+  (Voice's own port, the site's tunnel). At most `auth_waiting` (64) sockets wait to sign
+  in at once, `auth_waiting_per_address` (8) from one address (IPv6 by /64; behind the
+  site's tunnel, the client's own): one more is refused with 429 at the upgrade.
 - **A guest**: `GET BASE/ws?guest=NAME` (Guest and password channels only).
 
 `GET BASE/api/me` → a handset: `{"name", "admin": false, "dispatch", "handset": {"id",
-"name", "driver"}, "cert_sha256"}`; a user `{"name", "admin", "dispatch"}`; nobody
-`{"name": null}`.
+"name", "driver"}, "cert_sha256"}`; a person (its Bearer): `{"name", "admin": false,
+"dispatch", "person": {"id", "name"}, "expires_ms"}`; a user `{"name", "admin",
+"dispatch"}`; nobody `{"name": null}`.
 
 ## 3. Enrolment and the site's certificate
 
@@ -133,7 +158,8 @@ POST BASE/api/enrol   {"code": "k7mpq-2xhwd", "device": "Inrico B01 / Android 9"
        "urls": ["https://192.168.1.5:29203/voice", "https://voice.example.com/voice"],
        "cert_sha256": "3F:1A:…",
        "link": ["192.168.1.5:29206", "voice.example.com:29206"],
-       "link_cert_sha256": "9C:04:…" }
+       "link_cert_sha256": "9C:04:…",
+       "link_server_name": "3f1a…(32 hex).site.idn" }
 → 403 {"ok": false, "error": "wrong or expired code"}
 → 429 {"ok": false, "error": "too many tries; wait a minute"}   (5 wrong a minute per address, IPv6 by /64; 60 for the whole site)
 → 403 {"ok": false, "error": "handsets only over HTTPS …"}       (plain HTTP)
@@ -145,7 +171,7 @@ credential of that handset stops working and its sessions end.
 
 **Provisioned by the dispatch system** (no code): `POST BASE/api/handsets {"name": "Truck 12",
 "issue": "credential"}` (the API key) → `{"handset": {"id", "name"}, "credential",
-"urls", "cert_sha256", "link", "link_cert_sha256"}`; `POST BASE/api/handsets/{handset}/credential` gives an existing
+"urls", "cert_sha256", "link", "link_cert_sha256", "link_server_name"}`; `POST BASE/api/handsets/{handset}/credential` gives an existing
 handset a new one (the old one stops working at once).
 
 ### 3.2 Pinning the certificate
@@ -173,6 +199,10 @@ handset a new one (the old one stops working at once).
   is still served with that certificate: `cert_sha256` is then absent and
   `link_cert_sha256` (or `link.cert_sha256` in the Site Manager's answer about Voice)
   is the only pin, for QUIC alone.
+- **The link's server name.** `link_server_name` (`hello`'s `link.quic.server_name`, the
+  Site Manager's answer's `link.server_name`) is the name to send as the TLS server name
+  (SNI) on IDN's link: the site's name, `<32 hex>.site.idn`. It names the site, it isn't
+  checked against the certificate (the pin is). Absent where the server tells none.
 - **When it changes**: today the certificate is made once (valid to 2046) and never
   renewed; it changes only if the Site Manager's files are lost (a site backup carries
   them). A changed certificate means enrolling again (a new code, or a new credential
@@ -181,8 +211,8 @@ handset a new one (the old one stops working at once).
 
 ## 4. The control WebSocket
 
-`GET BASE/ws` with the sign-in (§2); `?resume=TOKEN&have=…` for a handset coming back
-(§6). JSON text messages each way, each an object with `t` (its type); sound as binary
+`GET BASE/ws` with the sign-in (§2), or `?auth=first` and the sign-in as the first
+message (§2); `?resume=TOKEN&have=…` for a handset coming back (§6). JSON text messages each way, each an object with `t` (its type); sound as binary
 messages (§7). A message to the server is 64 KiB at most; one from it, 4 MiB at most
 (`history`, `missed`, a large site's `presence` or `hello` pass 64 KiB: allow for
 them). The server never drops a JSON message; it sends waiting ones between sound
@@ -199,13 +229,16 @@ Send `{"t": "ping"}` every `link.ping_s` (10 s) from `hello`; the server answers
 
 ### 4.2 Server → client
 
-**`hello`** (first, and again when a handset's driver changes or it resumes):
+**`hello`** (first, and again when a handset's driver changes, a person is given again
+with another name, roles, dispatch, default talk channel or direct-talk rules, or a
+handset resumes):
 
 ```json
 {"t": "hello", "sid": 17,
  "me": {"name": "Dan Smith", "user": true, "admin": false, "dispatch": false,
         "roles": ["driver"], "handset": {"id": "h4kq2x7ma", "name": "Truck 12"},
-        "driver": {"id": "D1042", "name": "Dan Smith"}},
+        "driver": {"id": "D1042", "name": "Dan Smith"}, "key": "driver:D1042",
+        "talk_default": 3},
  "channels": [ {CHANNEL}, … ],
  "joined": [{"channel": 3, "may_talk": true}],
  "users": ["ann", "Dan Smith", "Handset Truck 7"],
@@ -215,7 +248,8 @@ Send `{"t": "ping"}` every `link.ping_s` (10 s) from `hello`; the server answers
           "jitter_start_ms": 200, "jitter_max_ms": 2000,
           "link_connect_ms": 3000, "link_retry_s": 60, "link_keepalive_ms": 5000,
           "quic": {"port": 29206, "addrs": ["voice.example.com:29206"],
-                   "cert_sha256": "9C:04:…"}},
+                   "cert_sha256": "9C:04:…",
+                   "server_name": "3f1a…(32 hex).site.idn"}},
  "resume": "q3…", "resumed": false, "backlog": 0}
 ```
 
@@ -229,7 +263,14 @@ the host you reached the server by at `port` first, then `addrs`. `resume`, `res
 only; keep the newest `resume` of every `hello`. A second `hello`
 replaces what the client knew of itself (identity, rights, channel list, `joined`).
 `users` is empty for a guest. A handset without a driver is `"Handset NAME"` with the
-role `handset`.
+role `handset`. A person's `me` has `"person": {"id", "name"}` (null for everyone else)
+and `key` `person:<id>`; `handset` and `driver` null, no `resume`. `me.talk_default`: the id
+of the channel the assignment names as its default talk channel (§5), where it is in it
+and may talk there; else null (no assignment, none named, a name that is no channel).
+It is only a hint for the client's talk button: the server talks nowhere by itself.
+`settings`: the session's own (`instant_from`), or `{"instant_from", "instant_fixed":
+true}` where its assignment sets who may talk to it straight away (§5): show it, don't
+offer to change it.
 
 **CHANNEL** (in `hello` and `channels`; only those the session may enter):
 
@@ -259,14 +300,14 @@ who joined); talk into it, expect no sound back.
 
 | Message | Fields | When |
 |---|---|---|
-| `channels` | `channels` [CHANNEL] | the list changed |
-| `presence` | `users` [site users' names], `handsets` [{`id`, `name`, `key`, `driver` {`id`, `name`} or null, `state` `on`/`reconnecting`}] | someone came or went (signed-in sessions only) |
+| `channels` | `channels` [CHANNEL], `talk_default` (as `hello.me`'s, as it is now) | the list changed, or what the session may do in it |
+| `presence` | `users` [site users' names], `handsets` [{`id`, `name`, `key`, `driver` {`id`, `name`} or null, `state` `on`/`reconnecting`}], `people` [{`id`, `name`, `key`}] (people the program signed in, each once however many sessions) | someone came or went (signed-in sessions only) |
 | `joined` | `channel`, `may_talk` | joined (also for a driver's assigned channels) |
 | `left` | `channel`, `why`: `left`, `access changed`, `channel removed`, `your role changed`, `driver changed` | out of a channel |
 | `rejoined` | `channels` [id] | a fresh handset connection took over its earlier session's channels |
 | `members` | `channel`, `members` [name] | a channel's members changed (each tick, 250 ms) |
 | `talkers` | `channel`, `talkers` [{`sid`, `name`, `key`}]: `key` who the talker is for good (a site user's name, a handset's `handset:<id>` or `driver:<id>`, as `presence` and `instant` give it), the same through a rename and apart from a namesake; null for a guest or a program | who talks there |
-| `talking` | `on`, `n` (the talk start's number, as your `talk` gave it), `latency` and `frame_ms` (on: the talk's mode and frame length, its channel's, else the site's; encode in this length if you guessed otherwise), `why` (off): `released`, `replaced`, `time limit`, `too long`, `no sound`, `taken`, `left`, `access changed`, `your role changed`, `driver changed`, `talk switched off`, `link lost`, `a new recording` | your own talk started or ended |
+| `talking` | `on`, `n` (the talk start's number, as your `talk` gave it; present when talking goes off too), `latency` and `frame_ms` (on: the talk's mode and frame length, its channel's, else the site's; encode in this length if you guessed otherwise), `why` (off): `released`, `replaced`, `time limit`, `too long`, `no sound`, `taken`, `left`, `access changed`, `your role changed`, `driver changed`, `talk switched off`, `link lost`, `a new recording` | your own talk started or ended |
 | `busy` | `channel`, `by` | half duplex: someone has the floor (you weren't sent) |
 | `taken` | `channel`, `by` | dispatch took your floor (your talk ended) |
 | `instant` | `from` (their key: answer with `talk {user: from}`), `name`, `on` | someone talks to you directly |
@@ -276,25 +317,29 @@ who joined); talk into it, expect no sound back.
 | `history` | `to` {`channel`, `user`}, `messages` [MESSAGE] | answer to `history` (the newest 100) |
 | `missed` | `transmissions` [TRANSMISSION] | answer to `missed` (200 at most) |
 | `replay_end` | `id` | a replay's last frame was sent |
-| `settings` | `settings` {`instant_from`} | answer to `settings` |
+| `settings` | `settings` {`instant_from`} (with `instant_fixed`: true where the assignment sets it) | answer to `settings` |
 | `settings` | `latency`, `frame_ms`, `link` {as `hello`'s} (no `settings` field) | the site's sound settings changed (then `channels` with each channel's mode and jitter in effect): the frame length from your next talk (a talk on keeps its own), whether it goes as datagrams and the `link` block's jitter settings at once |
-
-A `settings` message so comes in two shapes: the answer to yours, with the `settings`
-object; and the site-wide one, sent to every session when the latency mode or the
-link's timing changes, without it. Tell them apart by the field: a client must not
-assume `m.settings` is there (read `latency`/`frame_ms`/`link` when it isn't).
 | `users` | `all` [name] | the site's users (signed-in sessions) |
 | `sos` | `sos` {SOS}, `realert` (true when sent again) | dispatch: an SOS (§9) |
 | `sos_sent` | `id` | the handset's SOS reached the server |
 | `sos_ack` | `id`, `by`, `time_ms` | an SOS was acknowledged |
 | `error` | `what` (the command), `error` | a command refused |
-| `bye` | `why` (e.g. `this handset was revoked`, `this handset expired`, `this handset connected again`, `resumed on another connection`, `your account was removed`, `too far behind`, `QUIC is off on this site`, `not an enrolled handset`) | the server ends the session |
+| `bye` | `why` (e.g. `this handset was revoked`, `this handset expired`, `this handset connected again`, `resumed on another connection`, `your account was removed`, `too far behind`, `QUIC is off on this site`, `not an enrolled handset`, `your sign-in was withdrawn`, `your sign-in was replaced`, `your sign-in expired`) | the server ends the session |
 | `pong` | | answer to `ping` |
 | `link` | `link` {as `hello`'s `link`} | on the WebSocket: the site's `link` setting changed (§12 step 5) |
 
+A `settings` message so comes in two shapes: the answer to yours, with the `settings`
+object; and the site-wide one, sent to every session when the latency mode or the
+link's timing changes, without it. Tell them apart by the field: a client must not
+assume `m.settings` is there (read `latency`/`frame_ms`/`link` when it isn't).
+
+Errors to commands come in the order the commands were sent: the server handles one
+command at a time.
+
 **MESSAGE**: `{"seq", "conv": "c:3" (a channel) or "d:A\nB" (two people's keys,
-sorted), "from", "text", "time_ms", "handset", "from_id"}` (`handset` and `from_id` only
-when a handset sent it: `from` is then its driver's name, `from_id` its key).
+sorted), "from", "text", "time_ms", "handset", "from_id"}` (`handset` only when a
+handset sent it, `from_id` when a handset or a person did: `from` is then the name shown,
+`from_id` its key).
 **TRANSMISSION**: `{"id", "channel" (or none: a call or instant talk), "to" [keys],
 "from", "from_id", "start_ms", "end_ms", "frames", "handset"}`.
 
@@ -309,16 +354,16 @@ sending it.
 | `ping` | | `pong` |
 | `join` | `channel`, `password` (password channels; five wrong a minute per address) | `members`, `joined`, `talkers`; or `error` (`wrong password`, `not allowed in this channel`, `the channel is full`, `no such channel`) |
 | `leave` | `channel` | `left` |
-| `talk` | `on`: true with one target: `channel` (id), `user` (a key: instant talk), `all`: true (dispatch: every channel you may talk in), `call` (id); `n`: your number for this start (u32, nonzero, a new one each time you send a start, again after a reconnect too; wrapping past 0 to 1) | `talking`, or `busy`, or `error` |
+| `talk` | `on`: true with one target: `channel` (id), `user` (a key: instant talk), `all`: true (dispatch: every channel you may talk in), `call` (id); `n`: your number for this start (u32, nonzero, a new one each time you send a start, again after a reconnect too; wrapping past 0 to 1) | `talking`, or `busy`, or `error` (`you can't talk in this channel`: a listen-only channel too; `KEY takes calls only`; `not allowed to talk to them directly`: your assignment's `talk_to`, §5) |
 | `talk` | `on`: false | `talking` (`released`) |
-| `call` | `user` (a key) | `call` (`ringing`); the callee gets `ring` |
+| `call` | `user` (a key) | `call` (`ringing`); the callee gets `ring`; or `error` (`not allowed to call them`: your assignment's `call_to`, §5) |
 | `answer` | `call`, `accept` (default true) | `call` (`answered` / `ended`) |
 | `hangup` | `call` | `call` (`ended`) |
 | `message` | `channel` or `user` (a key), `text` (1–2,000 characters; 30 a minute) | `message` to everyone it is for; or `error` |
 | `history` | `channel` or `user` (a key) | `history` |
 | `missed` | `since_ms` | `missed` (transmissions you may hear, not your own) |
 | `replay` | `id` | binary frames kind 2 in real time, then `replay_end`; one at a time |
-| `settings` | `settings` {`instant_from`: `anyone`, `dispatch`, `never`} | `settings` |
+| `settings` | `settings` {`instant_from`: `anyone`, `dispatch`, `never`} | `settings`; `error` `set by your organisation` where the assignment sets it |
 | `users` | | `users` |
 | `sos` | `position` {`lat`, `lon`} (optional, degrees), `text` (optional, 500 characters) | `sos_sent`; handsets only |
 | `sos_ack` | `id` | `sos_ack` to dispatch and the handset; dispatch only |
@@ -335,7 +380,7 @@ Examples:
 {"t": "sos", "position": {"lat": 53.3498, "lon": -6.2603}, "text": "slid off the road"}
 ```
 
-## 5. Drivers (the dispatch system)
+## 5. Drivers and people (the dispatch system)
 
 A handset's identity is its driver's, assigned by the dispatch system per handset (by its id or
 name). HTTP (`X-IDN-Voice` or `Authorization`; an administrator, or the API key):
@@ -344,7 +389,10 @@ name). HTTP (`X-IDN-Voice` or `Authorization`; an administrator, or the API key)
 POST BASE/api/driver
 {"handset": "Truck 12",
  "driver": {"id": "D1042", "name": "Dan Smith", "roles": ["driver"],
-            "channels": ["Dispatch", "Yard"]}}
+            "channels": ["Dispatch", {"name": "Yard", "talk": false}],
+            "talk_default": "Dispatch",
+            "direct": {"instant_from": "dispatch", "talk_to": "nobody",
+                       "call_to": "dispatch"}}}
 → {"handset": {…}, "channels": ["Dispatch", "Yard"], "past_gates": ["Dispatch"],
    "unknown_channels": []}
 
@@ -352,8 +400,79 @@ POST BASE/api/driver   {"handset": "Truck 12", "driver": null}      (off shift)
 ```
 
 This is the only way in: nothing is commanded over MQTT, where Voice only publishes.
-Driver: `id` 1–128 characters, `name` 1–64, at most 32 `roles` and 100 `channels`
-(names). A driver assigned to a second handset leaves the first.
+Driver: `id` 1–128 characters, `name` 1–64, at most 32 `roles` and 100 `channels`. A
+driver assigned to a second handset leaves the first.
+
+**An assignment** (a driver's, a person's below) says:
+
+- `channels`: each a channel's name (any case), to join and talk in, or `{"name",
+  "talk": false}` to join and listen in only (its talk refused there, `may_talk` false,
+  whatever the channel's `allow` gives). A name given twice counts once (the first).
+  Names are kept as given and looked up again whenever channels change.
+- `talk_default` (optional): a channel's name, the one the client's talk button should
+  use when nothing else is chosen; given to the session as `hello.me.talk_default` and
+  `channels`' `talk_default` (its id, or null where it is no channel the session is in
+  and may talk in). Only a hint: the server talks nowhere by itself.
+- `direct` (optional, each field optional; any other field is refused):
+  `instant_from` (`anyone`, `dispatch`, `never`): who may talk to them straight away
+  (instant talk), fixed: their own `settings` can't change it (`error` "set by your
+  organisation") and `hello.settings` says `"instant_fixed": true`. `talk_to`
+  (`anyone`, `dispatch`, `nobody`): whom they may talk to straight away (otherwise
+  `error` "not allowed to talk to them directly"; answering back into instant talk they
+  just had from someone is always allowed, for the 10 s it stays open). `call_to` (`anyone`, `dispatch`,
+  `nobody`): whom they may call (otherwise `error` "not allowed to call them").
+  `dispatch` means someone with the dispatch permission (§11's `dispatch`, or a person
+  given `dispatch`). Someone with the dispatch permission may always talk to and call
+  anyone, theirs aside (the target's `instant_from` `never` still holds). Left out:
+  `instant_from` as the session's own setting, the others `anyone`. Drivers kept to
+  dispatch: `{"instant_from": "dispatch", "talk_to": "nobody", "call_to": "dispatch"}`.
+
+**A person the site's program signs in** (its own dispatcher in a browser, a driver on a
+shared tablet: no handset, no enrolment):
+
+```
+POST BASE/api/person
+{"person": {"id": "U17", "name": "Lee Ann", "roles": ["dispatcher"],
+            "channels": ["Dispatch", {"name": "Yard", "talk": false}],
+            "talk_default": "Dispatch", "dispatch": true,
+            "direct": {"call_to": "anyone"}},
+ "ttl_s": 43200, "credential": "new"}
+→ {"person": {"id": "U17", "name": "Lee Ann", "key": "person:U17"},
+   "credential": "idnp1.pk3m9x2qa.…", "expires_ms": 1764230400000,
+   "channels": ["Dispatch", "Yard"], "past_gates": ["Dispatch", "Yard"],
+   "unknown_channels": []}
+
+DELETE BASE/api/person/U17           → {}   (404 for an id it doesn't know)
+GET BASE/api/people                  → [{"id", "name", "key", "roles", "channels",
+                                         "dispatch", "talk_default", "direct",
+                                         "since_ms", "expires_ms", "connected"}]
+```
+
+An administrator or the API key, as the driver route, and over HTTPS only (the answer
+carries a credential; 403 otherwise, as for handsets). `person`: an assignment (above:
+`id` 1–128 characters, the program's own, `name` 1–64, `roles`, `channels`,
+`talk_default`, `direct`) and `dispatch` (true: the dispatch permission, whatever the
+site's `dispatch` list says). `ttl_s`: how long the credential works, 60 s up to the
+site's `person_ttl_max_s` (24 h), by default its `person_ttl_s` (12 h). The credential
+is shown once (keep it as a secret: it is all a session needs); the server keeps only
+its hash. Give it to the browser or tablet, which signs in with it (§2), as often and
+on as many devices as it likes until it ends.
+
+Given again (the same `id`): what was given before is replaced. `credential` `new` (the
+default): a new credential; the old one stops working and its sessions end (`bye` "your
+sign-in was replaced"). `keep`: the credential stays (the answer's `credential` null)
+and so do its sessions, which become who the person is now as a handset's do when its
+driver changes (below): `left`/`joined` and `talk` as the channels say now, a new `hello`
+where the name, roles, `dispatch`, `talk_default` or `direct` changed, else `channels`.
+`ttl_s` (or the default) counts again from now either way. `DELETE` withdraws the
+person: its sessions end (`bye` "your sign-in was withdrawn") and it is forgotten. Past
+its time it is forgotten too, its sessions ending with `bye` "your sign-in expired".
+`connected`: its sessions on now. At most 10,000 people at once. Every change is
+audited (`voice.person.assign`, `voice.person.remove`, `voice.person.expired`), never the
+credential.
+
+A person's sessions join its channels at once, past their passwords and Auth lists,
+as a driver's do; their messages and talk carry `person:<id>` as `from_id`/`key`.
 
 What the handset sees, at once if connected: its talk and calls end; `left` (`driver
 changed`) for every channel the previous assignment put it in and those the driver may
@@ -437,10 +556,13 @@ may be lost: §12.)
 | 13– | the Opus packet |
 
   Decode one stream per (talker, channel) (and one for replay), mix them yourself, each
-  channel at its own volume. Packets may be 10 or 20 ms in any mode (the web client
-  stays at 20 ms; a talk may start before a mode change reached its talker): decode
+  channel at its own volume. Packets may be 10 or 20 ms in any mode (a web client's
+  encoder stays at 20 ms where the browser can't make 10 ms frames; a talk may start
+  before a mode change reached its talker): decode
   each by its own duration. A gap in `seq` is a packet the server didn't get (or
   dropped for a link too slow for `ws_queue_s`): use the decoder's loss concealment.
+  A web client has no decoder to ask: it fills a lost packet itself from the last
+  sound played, mirrored at the joint and fading.
 - **Jitter buffer**: adaptive, in ms (not in frames). Start at the channel's
   `jitter_start_ms` (200 ms by default; in the `low` and `datagram` modes the server
   gives the smaller start in effect, 20 ms by default, possibly below 20), grow after a stall (an underrun) up to `jitter_max_ms` (2000 ms), and shrink
@@ -490,10 +612,16 @@ Administrators (a site user's session) or the API key:
 | `POST /api/handsets/{handset}/reinstate` | | the handset, a revoked one active again with the credential it had (no new enrolment); 400 where it isn't revoked, was never enrolled (give it a new code) or its expiry has passed (clear or move it first) |
 | `POST /api/handsets/{handset}/talk` | `channel` (id), `on` | the handset: its talk in that channel switched off (a talk there ends at once, `why` `talk switched off`; it stays in the channel listening, `may_talk` false in its `channels`) or on again; kept with the handset (`talk_off`) |
 | `POST /api/driver` | `handset`, `driver` or null | §5 |
+| `POST /api/person` | `person`, `ttl_s`, `credential` (`new`, `keep`); over HTTPS only | §5: `person` {`id`, `name`, `key`}, `credential` (null where kept), `expires_ms`, `channels`, `past_gates`, `unknown_channels` |
+| `DELETE /api/person/{id}` | | `{}` (its sessions end); 404 for an id it doesn't know |
+| `GET /api/people` | | [{`id`, `name`, `key`, `roles`, `channels`, `dispatch`, `talk_default`, `direct`, `since_ms`, `expires_ms`, `connected`}] |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `sos` |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos` |
 | `GET /api/presence` | | the same |
+| `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, and `bytes` (its file's size) while its file is there]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
+| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). 404 for an unknown id or a recording whose file is gone |
+| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone) |
 | `POST /api/messages` | `channel` (name or id), `text`, `from` | the message |
 | `POST /api/links` | `user` | a one-time console sign-in link |
 | `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels (with `store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps; `latency`: `standard`, `low` or `datagram` sets the channel's own mode, `null` unsets (the site's), left out keeps; an IEM `source` may be `SOURCE|ch=N`, N 1–63) |
@@ -509,13 +637,36 @@ MQTT on the site's broker (`idn/site/voice/…`):
 
 | Topic | |
 |---|---|
-| `presence` (retained) | `{"users", "handsets", "time_ms"}` |
+| `presence` (retained) | `{"users", "handsets", "people", "time_ms"}` |
 | `messages/CHANNEL` | each MESSAGE in a channel |
-| `events` | `talk_start`/`talk_end` (`from`, `handset`, `target`, `why`, `time_ms`), `sos`, `sos_realert`, `sos_ack` |
+| `events` | `talk_start`/`talk_end`: `{"event", "from", "key", "handset", "target", "why", "time_ms"}`: `key` who talks for good, as `talkers` gives it (null for a guest or a program), `handset` its name (handsets only), `target` `{"channel", "channel_id"}` (the name as it is now and the id), `{"all": true}`, `{"user"}` or `{"call"}`, `why` (`talk_end`) as `talking`'s; `sos`, `sos_realert`: the SOS (§9) with `"event"`, its `position` and `text` as the handset sent them (null and empty when it sent none); `sos_ack`: `{"event", "id", "handset", "from", "by", "time_ms"}` |
 
 These are Voice's own topics, to read: `idn/site/…` is the Site Manager's subtree and no
 client publishes there. Voice takes no commands over MQTT — a program posts a message,
-assigns a driver or acknowledges an SOS over the HTTP API above.
+assigns a driver, signs a person in or acknowledges an SOS over the HTTP API above.
+
+**A Site Manager run as an application's endpoint** (the sidecar, the Node.js binding)
+has no broker its application reads: there the same publications come on its event
+stream (`GET /api/stream`, the binding's `stream()`) as live notices, beside the inbox's
+items and the journal's events: `{"msg": "voice", "type", "body"}`, `type` one of
+`voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`, `voice.talk_end`
+(an `events` publication: `voice.` and its `event`), `voice.message` (`messages/CHANNEL`)
+and `voice.presence` (`presence`, sent when it changes), and `body` exactly what the
+broker gets. They are not journaled and nothing acknowledges them; a stream that connects
+later gets none of those before it, so at its start read the state with `GET
+BASE/api/presence` and `GET BASE/api/sos`. A reader that falls behind by more than the
+room (`IDN_STREAM_VOICE_NOTICES`, the binding's `inbox.voice_notices`: 1024) loses the
+oldest, never holding Voice up: the endpoint's `GET /api/health` counts them in
+`voice_notices_dropped`. A full Site Manager publishes on its broker as before.
+
+**Recordings and backups.** Each recording is two things: its entry in Voice's store (the
+`transmissions` table of `voice/voice.redb` in the Site Manager's folder, or with a
+database store the schema `<schema>__voice`) and its sound, a file
+`<data>/voice/rec/ID.vfr`. A backup needs both. The Site Manager's own backup file
+(§SM.8) leaves `voice/rec/` out (it is large and written while talks are recorded): copy
+that folder beside it, or back the data folder up whole; an endpoint's snapshot
+(`POST /api/snapshot`) copies it with the rest. They are kept for the site's `keep_days`
+(§11), then the entry and the file go together.
 
 ## 11. Settings
 
@@ -535,7 +686,11 @@ range or for a name that isn't a setting); `GET` gives `{"settings", "users", "q
 | `code_length` | 10 | 10–16 | an enrolment code's characters |
 | `enrol_per_minute` | 5 | 1–100 | wrong codes a minute per address (IPv6: per /64) |
 | `enrol_all_per_minute` | 60 | 1–10000 | ... for the whole site |
-| `plain_handsets` | false | | accept handset credentials, enrolment and provisioning over plain HTTP |
+| `plain_handsets` | false | | accept handset credentials, enrolment and provisioning over plain HTTP (people's credentials and site tokens too) |
+| `person_ttl_s` | 43200 | 60 – `person_ttl_max_s` | a person's credential works this long when the program gives no `ttl_s` (§5) |
+| `person_ttl_max_s` | 86400 | 60–2592000 | ... and at most |
+| `auth_waiting` | 64 | 1–10000 | WebSockets (`?auth=first`) waiting for their sign-in at once |
+| `auth_waiting_per_address` | 8 | 1–1000 | ... from one address (IPv6: per /64) |
 | `sos_merge_s` | 5 | 0–60 | SOS presses this close are one |
 | `sos_realert_s` | 30 | 0–3600 | an open SOS sent to dispatch again (0: never) |
 | `talk_silence_s` | 3 | 1–60 | a talk without sound ends |
@@ -563,8 +718,12 @@ messages.
 
 **Connecting.** UDP to each `HOST:PORT` in turn: the host you reached the server by at
 `link.quic.port`, then `link.quic.addrs` (at enrolment: the answer's `link`). ALPN
-`idn-voice/1`; any server name (the certificate is checked by its pin, not its name);
-no client certificate. Check the server's leaf certificate against `link_cert_sha256`
+`idn-voice/1`; as the TLS server name (SNI) send `link_server_name` (`link.quic.server_name`)
+when you have it, else any name (the certificate is checked by its pin, not its name);
+no client certificate. A program that hosts several sites on one UDP port (a shared door)
+gives each connection to the site its server name names: one that sends another site's
+name, an address or no name there reaches no Voice (the handshake fails), so a client
+of your own must send it. On a site's own port any name is taken. Check the server's leaf certificate against `link_cert_sha256`
 (§3.2) and refuse anything else. Keep-alive every `link.link_keepalive_ms` (5000); idle
 timeout `link.idle_timeout_s`. No 0-RTT. Take QUIC datagrams (advertise a datagram
 receive buffer): they carry sound in the `datagram` mode (below).
@@ -616,22 +775,37 @@ dropped, not held.
 ```
 
 `resume` and `have` as on the WebSocket (§6), only when coming back. An app signed in
-as a site user gives its site token (`idn1.…`, §2) as `credential`; the site's program
-may give its Bearer token (the API key); no cookies, no guests.
+as a site user gives its site token (`idn1.…`, §2) as `credential`; a person the site's
+program signed in, its credential (`idnp1.…`, §5); the site's program may give its
+Bearer token (the API key); no cookies, no guests. The WebSocket takes the same frame
+as its first message with `?auth=first` (§2).
 The answer is `hello` (§4.2), then everything as on the WebSocket; or
 `{"t": "error", "what": "auth", "error": "…"}`: close the connection then (the server
 closes it with code 1 after 2 s). Errors: `not an enrolled handset (revoked, or enrolled
-again)`, `not a credential of this site`, `the first frame is auth`, `QUIC is off on
-this site: use the WebSocket`. A server with many connections not yet signed in (64,
-or 8 from your address) refuses more for a moment: retry, or use the WebSocket.
+again)`, `not a sign-in of this site (withdrawn, replaced or expired)` (a person's),
+`not a credential of this site`, `the first frame is auth`, `QUIC is off on
+this site: use the WebSocket`.
+
+**Busy.** A port with many connections not yet signed in has no room for more for a
+moment: 64 in all or 8 from your address (the connection is refused: QUIC's
+`CONNECTION_REFUSED`), or, on a port several sites share, 16 for one site (closed right
+after the handshake with application code `0x11`, reason `busy: try again`). Nothing is
+wrong with the path: try QUIC again soon, at random (so a site's handsets coming back
+together spread out), 1–5 s after the first such answer and 2–10 s after each next, up
+to 5 in a row; only then count it as QUIC failing (step 2 below). The library does this
+by itself (`link_busy_first_ms`, `link_busy_then_ms`, `link_busy_tries` in its
+configuration), connecting and while on the WebSocket alike, so a rush of handsets past
+the limit all get in without anyone's help.
 
 **Fallback and retry.**
 
 1. Try QUIC first, giving it `link.link_connect_ms` (3000 ms; before the first `hello`,
    3000) across the addresses.
 2. Not connected (UDP blocked, a carrier dropping it, `quic: null`, an auth error saying
-   it's off): use the WebSocket (§4) as before.
-3. On the WebSocket, try QUIC again every `link.link_retry_s` (60 s) in the background.
+   it's off, a busy port past its tries): use the WebSocket (§4) as before. A busy answer
+   within its tries is tried again soon instead (above).
+3. On the WebSocket, try QUIC again every `link.link_retry_s` (60 s) in the background
+   (a busy answer: again soon, as above).
    When it connects, sign in with the newest resume token and your `have`: the session
    moves to QUIC (`hello` `resumed: true`) and the server ends the WebSocket (`bye`
    "resumed on another connection"); then close the WebSocket.

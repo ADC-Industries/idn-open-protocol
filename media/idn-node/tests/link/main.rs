@@ -10,6 +10,7 @@ mod link;
 mod mqtt;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod shared_door;
 mod sidecar;
 mod sql;
 mod stage2;

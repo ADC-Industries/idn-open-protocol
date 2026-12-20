@@ -328,7 +328,8 @@ fn hello_says_where_the_link_is_and_its_certificate() {
     sh.on_json(
         &hello(
             json!({"port": 29203, "addrs": ["voice.example.com:29203", "bad"],
-                          "cert_sha256": "ab".repeat(32)}),
+                          "cert_sha256": "ab".repeat(32),
+                          "server_name": "00112233445566778899AABBCCDDEEFF.site.idn"}),
         ),
         true,
     );
@@ -341,8 +342,12 @@ fn hello_says_where_the_link_is_and_its_certificate() {
                 "voice.example.com:29203".into()
             ],
             pin: [0xab; 32],
+            server_name: Some("00112233445566778899aabbccddeeff.site.idn".into()),
         })
     );
+    // An offer with no name (a server that tells none): none sent.
+    sh.on_json(&hello(offer()), true);
+    assert_eq!(sh.quic_target().unwrap().server_name, None);
     assert_eq!(sh.state.lock_ok().token.as_deref(), Some("t1"));
     // The site turned it off.
     sh.on_json(&hello(Value::Null), false);
@@ -354,6 +359,18 @@ fn hello_says_where_the_link_is_and_its_certificate() {
     mine.state.lock_ok().pinned = true;
     mine.on_json(&hello(offer()), true);
     assert_eq!(mine.quic_target().unwrap().pin, [0xcd; 32]);
+    // A configured name too.
+    let named = shared(
+        r#"{"credential": "c", "urls": ["https://h/voice"], "link_server_name": "aa.site.idn"}"#,
+    );
+    named.state.lock_ok().pinned = true;
+    let mut told = offer();
+    told["server_name"] = json!("bb.site.idn");
+    named.on_json(&hello(told), true);
+    assert_eq!(
+        named.quic_target().unwrap().server_name.as_deref(),
+        Some("aa.site.idn")
+    );
     // A WebSocket-only client never tries it.
     let ws = shared(
         r#"{"credential": "c", "urls": ["https://h/voice"], "link": ["h:1"], "link_cert_sha256": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB", "transport": "websocket"}"#,
@@ -383,6 +400,7 @@ fn a_quic_only_client_keeps_trying_quic_after_the_site_turns_it_off() {
         Some(LinkTarget {
             addrs: vec!["h:1".into()],
             pin: [0xab; 32],
+            server_name: None,
         })
     );
     assert_eq!(auto.quic_target(), None);

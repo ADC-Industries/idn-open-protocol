@@ -108,7 +108,7 @@ pub(super) struct Shared {
     /// Its life, whatever its mode: stopping, the journal's channel.
     pub(super) life: Life,
     /// Machine links open now per remote address, and their limit
-    /// ([`Config::links_per_address`]).
+    /// ([`LinkLimits::per_address`]).
     pub(super) per_address: per_address::PerAddress,
     /// The sidecar's state (idn-site-manager-sidecar.md); idle when it isn't one.
     pub(super) sidecar: sidecar::State,
@@ -126,21 +126,20 @@ pub(super) struct Shared {
     pub(super) tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// The site's door (idn-nat.md §NAT.6): one UDP port for every internet-facing service.
     pub(super) door: Mutex<Option<Arc<idn_nat::door::Door>>>,
-    /// The machine link's service on it, for STUN and hole punching (idn-link.md §L.4.4).
+    /// The machine link's service on it (idn-link.md §L.4.4).
     pub(super) quic: Mutex<Option<Arc<transport::QuicServer>>>,
+    /// The door's port: its public addresses, STUN, the router's mapping, hole punching
+    /// (its own door's, or the one several sites share).
+    pub(super) port: Mutex<Option<Arc<machine_links::Port>>>,
     /// How machines can reach QUIC, and a count bumped when that changes (each WebSocket
-    /// link's offer is sent again).
+    /// link's offer is sent again). On a door several sites share, the port's part is the
+    /// door's (`SiteManager::reach_core`).
     pub(super) reach: Mutex<Reach>,
     pub(super) offers: tokio::sync::watch::Sender<u64>,
-    /// Asks STUN again now (the servers changed, or a machine wants to punch).
-    pub(super) stun_now: tokio::sync::Notify,
     /// When each machine last had the Site Manager punch towards it.
     pub(super) punched: Mutex<HashMap<String, std::time::Instant>>,
     /// Each machine's direct-link asks in the last minute (idn-link.md §L.4.6).
     pub(super) direct_asks: Mutex<HashMap<String, Vec<std::time::Instant>>>,
-    /// Port mapping on the router: maps or renews now (turned on or off); the mapping
-    /// held, deleted on a clean stop.
-    pub(super) portmap_now: tokio::sync::Notify,
     /// The site media setting changed: the gateway started again or stopped.
     pub(super) site_media_now: tokio::sync::Notify,
     /// The DDNS updater's and the tunnel's tasks, ended when they change.
@@ -148,10 +147,6 @@ pub(super) struct Shared {
     pub(super) tunnel_task: Mutex<Option<tokio::task::AbortHandle>>,
     /// The site media gateway as it runs now.
     pub(super) gateway: Mutex<site_media::GatewayNow>,
-    pub(super) mapping: Mutex<Option<idn_nat::portmap::Mapping>>,
-    /// Held while the router is asked (a mapping made or renewed, or deleted), so a
-    /// delete on a stop comes after a mapping in flight and deletes what it made.
-    pub(super) portmap_busy: tokio::sync::Mutex<()>,
     /// Large files over the link (idn-link.md §L.9.2): the store, the fetches under way.
     pub(super) files: files::State,
     /// Live streams (idn-link.md §L.9.3): handlers, open streams per machine, the audit's notes.
@@ -164,6 +159,11 @@ impl SiteManager {
     pub fn log(&self, msg: &str) {
         log_as(self.0.cfg.log_name.as_deref(), msg);
     }
+
+    /// The name its log lines start with ([`Config::log_name`]), when it has one.
+    pub(crate) fn log_name(&self) -> Option<String> {
+        self.0.cfg.log_name.clone()
+    }
 }
 
 /// `msg` in the log after `name` when there is one ([`Config::log_name`]).
@@ -171,13 +171,7 @@ pub(crate) fn log_as(name: Option<&str>, msg: &str) {
     idn_open_protocol::log::log(&named_line(name, msg));
 }
 
-/// A log line `msg` after `name` (`[name] msg`); as it is without one.
-pub(crate) fn named_line(name: Option<&str>, msg: &str) -> String {
-    match name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => format!("[{n}] {msg}"),
-        None => msg.to_owned(),
-    }
-}
+pub(crate) use idn_open_protocol::log::named_line;
 
 /// What every Site Manager keeps for its life, whatever its mode (they were the sidecar's
 /// state).

@@ -33,13 +33,16 @@ fn message_ok(text: &str) -> Result<(), String> {
 impl Hub {
     // ---- messages
 
-    /// Whether `key` is someone a direct message may go to: a site user by name, or a
+    /// Whether `key` is someone a direct message may go to: a site user by name, a
     /// handset by its key (`handset:ID` of a handset kept, `driver:ID` of a driver
-    /// assigned to one). Any text was taken, and became a key in the store of its own
+    /// assigned to one), or a person of the site's program (`person:ID`). Any text was taken, and became a key in the store of its own
     /// (up to a frame's 64 KiB), kept until the retention removed it.
     fn person_known(&self, key: &str) -> bool {
         if !crate::model::valid_name(key) {
             return false;
+        }
+        if is_person_key(key) {
+            return self.person_known_now(key);
         }
         if is_handset_key(key) {
             let hs = self.hs.lock_ok();

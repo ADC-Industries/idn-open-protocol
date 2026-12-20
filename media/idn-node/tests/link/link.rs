@@ -8,7 +8,7 @@ use crate::common;
 use common::{dir, free_tcp, free_udp, wait};
 
 use idn_node::link::client::{LinkClient, LinkConfig};
-use idn_site_manager::link::server::{Config, SiteManager};
+use idn_site_manager::link::server::{Config, Door, Listen, OffSite, SiteManager};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -48,11 +48,20 @@ impl Hub {
         }
         let mut cfg = Config {
             data_dir: dir.to_owned(),
-            quic: quic.then(|| format!("127.0.0.1:{udp}").parse().unwrap()),
-            public_urls: urls,
-            mqtt: None,
-            // No STUN server on the internet asked from tests.
-            stun: Vec::new(),
+            door: if quic {
+                Door::Own(format!("127.0.0.1:{udp}").parse().unwrap())
+            } else {
+                Door::None
+            },
+            listen: Listen {
+                public_urls: urls,
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                // No STUN server on the internet asked from tests.
+                stun: Vec::new(),
+                ..OffSite::default()
+            },
             ..Config::default()
         };
         f(&mut cfg);
@@ -256,7 +265,7 @@ fn a_machine_keeps_the_site_managers_new_addresses() {
     // address the link came in at (P) is kept last beside the new list, as a list that
     // doesn't reach the Site Manager from here can't take away the one that does.
     let hub = Hub::start_with(&d.join("hub"), p, free_udp(), false, true, |c| {
-        c.public_urls = vec![at(q)];
+        c.listen.public_urls = vec![at(q)];
     });
     wait("linked again", 60, || n.status().connected);
     wait("the new addresses kept", 20, || {
@@ -270,7 +279,7 @@ fn a_machine_keeps_the_site_managers_new_addresses() {
     hub.stop();
     // Moved to Q only: found there.
     let hub = Hub::start_with(&d.join("hub"), q, free_udp(), false, true, |c| {
-        c.public_urls = vec![at(q)];
+        c.listen.public_urls = vec![at(q)];
     });
     wait("linked at the new address", 90, || n.status().connected);
     n.send("a.moved", b"2".to_vec()).unwrap();
@@ -499,9 +508,9 @@ fn a_websocket_link_moves_to_quic_at_the_address_offered_and_back() {
     let d = dir("upgrade");
     let (http, udp, dead) = (free_tcp(), free_udp(), free_udp());
     let hub = Hub::start_with(&d.join("hub"), http, udp, true, true, |c| {
-        c.public_urls.retain(|u| u.starts_with("ws://"));
-        c.quic_public = vec![format!("127.0.0.1:{dead}")];
-        c.link.quic_timeout_s = 1;
+        c.listen.public_urls.retain(|u| u.starts_with("ws://"));
+        c.off_site.quic_public = vec![format!("127.0.0.1:{dead}")];
+        c.link.timings.quic_timeout_s = 1;
     });
     let n = node(&d);
     n.enrol(&hub.token(None, Duration::from_secs(60))).unwrap();
@@ -596,8 +605,8 @@ fn a_websocket_link_moves_to_quic_by_hole_punching() {
     let stun = stun_server(&stun_rt, None);
     let (http, udp) = (free_tcp(), free_udp());
     let hub = Hub::start_with(&d.join("hub"), http, udp, true, true, |c| {
-        c.public_urls.retain(|u| u.starts_with("ws://"));
-        c.stun = vec![stun.clone()];
+        c.listen.public_urls.retain(|u| u.starts_with("ws://"));
+        c.off_site.stun = vec![stun.clone()];
     });
     wait("the Site Manager's address learned", 10, || {
         hub.sm.reach().learned == Some(format!("127.0.0.1:{udp}").parse().unwrap())
@@ -627,8 +636,8 @@ fn a_symmetric_nat_keeps_the_websocket_and_says_so() {
     let one = stun_server(&stun_rt, None);
     let two = stun_server(&stun_rt, Some(udp));
     let hub = Hub::start_with(&d.join("hub"), http, udp, true, true, |c| {
-        c.public_urls.retain(|u| u.starts_with("ws://"));
-        c.stun = vec![one.clone(), two.clone()];
+        c.listen.public_urls.retain(|u| u.starts_with("ws://"));
+        c.off_site.stun = vec![one.clone(), two.clone()];
     });
     wait("the Site Manager's address learned", 10, || {
         hub.sm.reach().learned.is_some()
@@ -651,7 +660,7 @@ fn a_symmetric_nat_keeps_the_websocket_and_says_so() {
 }
 
 /// Snapshots are every Site Manager's, not the sidecar's alone: one without
-/// `Config::sidecar` writes one into its snapshot folder.
+/// `Config::endpoint` writes one into its snapshot folder.
 #[test]
 fn a_site_manager_that_is_not_a_sidecar_takes_snapshots() {
     let d = dir("full-snapshot");

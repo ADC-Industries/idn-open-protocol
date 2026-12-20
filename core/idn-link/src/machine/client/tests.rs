@@ -60,7 +60,7 @@ fn a_join_never_answered_gives_up() {
                 .unwrap(),
         );
         let port = door.local_addr().unwrap().port();
-        let server = transport::QuicServer::on_door(door, creds, ca);
+        let server = transport::QuicServer::on_door(door, creds, ca, None);
         // The Site Manager: takes the join's stream and its item, and never answers.
         tokio::spawn(async move {
             while let Some(link) = server.accept().await {
@@ -267,4 +267,74 @@ fn a_client_on_its_own_offers_its_start_name() {
     assert_eq!(c.name_now(), "test machine");
     assert_eq!(c.status().name, "test machine");
     c.stop();
+}
+
+/// The site's name picks its service on a door several sites share: a door with no room
+/// for the site closes the connection as busy, and the client reads that as busy (tried
+/// again soon), not as QUIC failing; another site's name isn't answered at all. A door of
+/// one site's own takes any name (an older machine's `idn-site-manager` too).
+#[test]
+fn a_busy_door_is_read_as_busy_and_the_name_picks_the_site() {
+    use crate::busy::{Attempt, classify};
+    let dir = idn_common::testing::TempDir::new("link-door-busy");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (creds, ca) = (a.server_creds(), a.ca_der());
+    let fp: [u8; 32] = idn_common::hex::unhex(&a.ca_fingerprint())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let name = crate::tls::site_name(&fp);
+    assert_eq!(name, crate::tls::site_name_of(&ca).unwrap());
+    runtime().block_on(async move {
+        let tls = || crate::tls::join_config(fp, Arc::default()).unwrap();
+        let limits = idn_nat::door::DoorLimits {
+            handshakes_per_site: 1,
+            ..transport::door_limits()
+        };
+        let shared =
+            Arc::new(idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), limits).unwrap());
+        let at = shared.local_addr().unwrap().to_string();
+        // The site's service, its arrivals not taken: each holds the site's place.
+        let _site = transport::QuicServer::on_door(
+            shared.clone(),
+            creds.clone(),
+            ca.clone(),
+            Some(name.clone()),
+        );
+        let first = transport::connect_quic(&at, tls(), &name)
+            .await
+            .expect("room for one");
+        let e = transport::connect_quic(&at, tls(), &name)
+            .await
+            .err()
+            .expect("no room for a second");
+        assert_eq!(classify(&e), Attempt::Busy, "{e}");
+        assert_eq!(shared.turned_away(&name).busy, 1);
+        // Another site's name: no such site on this door, the handshake fails.
+        let other = crate::tls::site_name(&[7u8; 32]);
+        let e = transport::connect_quic(&at, tls(), &other)
+            .await
+            .err()
+            .expect("not a site of this door");
+        assert_eq!(classify(&e), Attempt::Failed, "{e}");
+        assert_eq!(shared.turned_away(&name).unknown_site, 1);
+        drop(first);
+        // A door of one site's own: the site's name and the old one both reach it.
+        let own = Arc::new(
+            idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), transport::door_limits())
+                .unwrap(),
+        );
+        let at = own.local_addr().unwrap().to_string();
+        let _own = transport::QuicServer::on_door(own, creds, ca, None);
+        for n in [name.as_str(), crate::tls::SERVER_NAME] {
+            let l = transport::connect_quic(&at, tls(), n)
+                .await
+                .unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert_eq!(l.alpn, crate::tls::ALPN_JOIN);
+        }
+    });
 }

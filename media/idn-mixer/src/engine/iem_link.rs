@@ -974,12 +974,28 @@ fn serve(sh: &Arc<Shared>, sock: &UdpSocket) {
             // (Windows says a phone's port closed as an error on the next receive.)
             Err(_) => {}
         }
-        if swept.elapsed() >= Duration::from_millis(100) {
-            swept = Instant::now();
+        let now = Instant::now();
+        let since = now.saturating_duration_since(swept);
+        if since >= Duration::from_millis(100) {
+            swept = now;
+            // A sweep this late: the desk itself wasn't running (its process stopped and
+            // continued, as a debugger or a paused machine does), so no phone could be
+            // heard meanwhile; each gets a whole timeout again from now rather than being
+            // dropped as quiet for time the desk was asleep.
+            if since >= SWEEP_STALL {
+                for x in sh.iem.sessions.lock_ok().map.values_mut() {
+                    x.last = now;
+                }
+            }
             sweep(sh, sock);
         }
     }
 }
+
+/// A gap this long between the sessions' sweeps (due every 100 ms) means the desk itself
+/// was not running: a phone keeps its session alive every second, and is let go after
+/// five without one.
+const SWEEP_STALL: Duration = Duration::from_secs(1);
 
 /// Sessions not renewed within the timeout, or whose token no longer holds (checked again
 /// every [`TOKEN_RECHECK`]; a `control` one: also once the desk's `iem_control` is off),

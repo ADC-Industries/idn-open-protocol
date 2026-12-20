@@ -104,6 +104,57 @@ test('a store that is not a Postgres database, or a bad schema, is refused', asy
   await ep.close();
 });
 
+/** The limits objects: a key they don't know is refused by the constructor, a value out of range by start(). */
+test('inbox, files and linkLimits are checked: unknown keys at once, ranges at the start', async (t) => {
+  const dir = tempDir(t);
+  const options = (extra) => ({
+    dataDir: path.join(dir, 'site'),
+    publicUrls: ['ws://127.0.0.1:1/idn/link'],
+    ...extra,
+  });
+  for (const [name, bad] of [
+    ['inbox', { max_item: 5 }],
+    ['files', { max_gb: 1, nope: true }],
+    ['linkLimits', { per_address: 'many' }],
+  ]) {
+    assert.throws(() => new idn.Endpoint(options({ [name]: bad })), new RegExp(name), name);
+  }
+  for (const name of ['inbox', 'files', 'linkLimits']) {
+    assert.throws(() => new idn.Endpoint(options({ [name]: [1] })), new RegExp(`${name}.*an object`), name);
+  }
+  // A range the engine refuses, naming the field, when the endpoint starts.
+  const ep = new idn.Endpoint(options({ inbox: { max_items: 0 } }));
+  await assert.rejects(ep.start(), /inbox\.max_items/);
+  await ep.close();
+  // Values in range, every key: it starts.
+  const set = await idn.Endpoint.open(
+    options({
+      inbox: {
+        max_items: 50,
+        max_mb: 8,
+        dead_max_per_machine: 20,
+        dead_max_days: 7,
+        downlink_retry_s: 5,
+        downlink_tries: 3,
+        tokens_kept_days: 2,
+      },
+      files: { max_gb: 2, store_max_gb: 10, rate: 10_000_000, fetches: 2 },
+      linkLimits: {
+        per_address: 8,
+        ipv6_block: 56,
+        sample_s: 20,
+        test_mb: 16,
+        test_ms: 2000,
+        test_busy_kbps: 500,
+        stream_max: 8,
+        stream_idle_s: 60,
+      },
+    }),
+  );
+  assert.equal(set.info().running, true);
+  await set.close();
+});
+
 /** The link is the application's own loopback port, never a listener others reach (§J.6). */
 test('a link address that is not loopback is refused', async (t) => {
   const dir = tempDir(t);

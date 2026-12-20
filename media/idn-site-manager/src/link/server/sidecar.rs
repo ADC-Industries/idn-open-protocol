@@ -46,7 +46,7 @@ const STOP_VOICE_WITHIN: Duration = Duration::from_secs(2);
 const JOURNAL_DRAIN_WITHIN: Duration = Duration::from_secs(1);
 const JOURNAL_DRAIN_EVERY: Duration = Duration::from_millis(10);
 
-/// How the Site Manager runs as an application's endpoint ([`Config::sidecar`]).
+/// How the Site Manager runs as an application's endpoint ([`Config::endpoint`]).
 #[derive(Debug, Clone)]
 pub struct SidecarOptions {
     /// Machine links wait after each start until the application has applied its
@@ -78,13 +78,22 @@ pub(crate) struct State {
     revocations_applied: AtomicBool,
     /// The stream connected now: told to end when another takes its place.
     stream: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Voice's live notices to the streams connected now ([`SiteManager::voice_notice`]):
+    /// never kept, never sent again; a reader that falls behind loses the oldest.
+    voice: tokio::sync::broadcast::Sender<Arc<serde_json::Value>>,
+    /// Voice's notices a slow reader lost, since the start.
+    voice_dropped: std::sync::atomic::AtomicU64,
 }
 
 impl State {
-    pub(crate) fn new() -> State {
+    /// With room for `voice_notices` of Voice's notices for each stream's reader (the
+    /// inbox limits' `voice_notices`).
+    pub(crate) fn new(voice_notices: usize) -> State {
         State {
             revocations_applied: AtomicBool::new(false),
             stream: Mutex::new(None),
+            voice: tokio::sync::broadcast::channel(voice_notices.max(1)).0,
+            voice_dropped: Default::default(),
         }
     }
 }
@@ -129,7 +138,7 @@ impl SiteManager {
 
     /// The sidecar's options; `None`: the usual Site Manager (the inbox to MQTT).
     pub fn sidecar(&self) -> Option<&SidecarOptions> {
-        self.0.cfg.sidecar.as_ref()
+        self.0.cfg.endpoint.as_ref()
     }
 
     /// Whether IDN Voice is served: always, but for a sidecar that didn't turn it on.
@@ -139,6 +148,39 @@ impl SiteManager {
 
     fn revocations_first(&self) -> bool {
         self.sidecar().is_some_and(|s| s.revocations_first)
+    }
+
+    /// One of Voice's publications (its topic under `idn/site/voice/` and the body it
+    /// publishes there) to the event stream as a live notice, `{"msg": "voice", "type",
+    /// "body"}` ([`VoiceNotice`]): `presence` → `voice.presence`, `messages/…` →
+    /// `voice.message`, an `events` one → `voice.` and its `event`. Not journaled and
+    /// never sent again: a stream connected later gets none. Never waits (a reader that
+    /// falls behind loses the oldest, counted).
+    pub(crate) fn voice_notice(&self, topic: &str, body: &serde_json::Value) {
+        let Some(kind) = voice_notice_type(topic, body) else {
+            return;
+        };
+        let v = serde_json::to_value(VoiceNotice {
+            msg: "voice",
+            kind,
+            body: body.clone(),
+        })
+        .unwrap_or_default();
+        // (No stream connected: nobody to tell.)
+        let _ = self.0.sidecar.voice.send(Arc::new(v));
+    }
+
+    /// A stream's own receiver of Voice's notices, from now on.
+    pub(crate) fn voice_notices(&self) -> tokio::sync::broadcast::Receiver<Arc<serde_json::Value>> {
+        self.0.sidecar.voice.subscribe()
+    }
+
+    /// `n` of Voice's notices a slow stream reader lost.
+    pub(crate) fn voice_notices_lost(&self, n: u64) {
+        self.0.sidecar.voice_dropped.fetch_add(n, Ordering::Relaxed);
+        self.log(&format!(
+            "site manager: event stream: {n} of Voice's notices dropped (the reader is behind)"
+        ));
     }
 
     /// Whether the application has applied its revocations since this start.
@@ -217,8 +259,11 @@ impl SiteManager {
     /// never cuts the links' close or the store settling short.
     pub async fn shutdown(&self) {
         self.0.life.stopping.store(true, Ordering::Relaxed);
-        // The port mapping's keeper woken, to see the stop, and the held commands' waits.
-        self.0.portmap_now.notify_one();
+        // The port mapping's keeper woken, to see the stop (a door of its own: a shared
+        // door's is the process's), and the held commands' waits.
+        if let Some(p) = self.own_port() {
+            p.stop();
+        }
         self.0.commands_let_go.notify_waiters();
         let settle = async {
             // The stream told to end.
@@ -344,6 +389,8 @@ impl SiteManager {
                 .lock_ok()
                 .as_ref()
                 .is_some_and(|tx| !tx.is_closed()),
+            voice_notices_dropped: self.0.sidecar.voice_dropped.load(Ordering::Relaxed),
+            door: self.door_health(),
         };
         serde_json::to_value(health).unwrap_or_default()
     }
@@ -477,9 +524,10 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-stop-journal");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -516,9 +564,10 @@ mod tests {
         crate::set_password(&d, "second-password").unwrap();
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -535,9 +584,10 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-inbox-depth");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -586,6 +636,89 @@ mod tests {
         sm.shutdown().await;
     }
 
+    /// Voice's publications reach a stream as live notices, in order, from its start
+    /// (nothing from before), each its `type` and the body as published; a reader behind
+    /// by more than the room loses the oldest, counted in the health.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_notices_reach_the_stream_and_a_slow_reader_loses_the_oldest() {
+        use serde_json::json;
+        let d = idn_common::testing::TempDir::new("idn-sm-voice-notices");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            inbox: InboxLimits {
+                voice_notices: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let voice = |due: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+            due.into_iter().filter(|m| m["msg"] == "voice").collect()
+        };
+        // Before any stream: nobody's, and never sent later.
+        sm.voice_notice("events", &json!({"event": "sos", "id": 1}));
+        let (_, mut pump) = sm.event_pump(None, None, None).await.unwrap();
+        assert!(voice(pump.due().await.unwrap().0).is_empty());
+        let sos = json!({"event": "sos", "id": 2, "handset": {"id": "h1", "name": "Truck 12"},
+            "position": {"lat": 53.3498, "lon": -6.2603}, "text": "slid off the road"});
+        let presence = json!({"users": ["ann"], "handsets": [], "time_ms": 5});
+        let message = json!({"seq": 3, "conv": "c:1", "from": "ann", "text": "hi", "time_ms": 6});
+        sm.voice_notice("events", &sos);
+        sm.voice_notice("presence", &presence);
+        sm.voice_notice("messages/Crew", &message);
+        // (Not a topic Voice publishes: no notice.)
+        sm.voice_notice("elsewhere", &json!({}));
+        tokio::time::timeout(Duration::from_secs(10), pump.changed())
+            .await
+            .expect("woken by a notice");
+        assert_eq!(
+            voice(pump.due().await.unwrap().0),
+            [
+                json!({"msg": "voice", "type": "voice.sos", "body": sos}),
+                json!({"msg": "voice", "type": "voice.presence", "body": presence}),
+                json!({"msg": "voice", "type": "voice.message", "body": message}),
+            ]
+        );
+        assert_eq!(sm.health()["voice_notices_dropped"], 0);
+        // 20 while the reader reads nothing: the oldest 4 lost, the newest 16 sent.
+        for i in 0..20 {
+            sm.voice_notice("events", &json!({"event": "talk_start", "time_ms": i}));
+        }
+        let got = voice(pump.due().await.unwrap().0);
+        let times: Vec<i64> = got
+            .iter()
+            .map(|m| m["body"]["time_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(times, (4..20).collect::<Vec<_>>());
+        assert!(got.iter().all(|m| m["type"] == "voice.talk_start"));
+        assert_eq!(sm.health()["voice_notices_dropped"], 4);
+        sm.shutdown().await;
+    }
+
+    #[test]
+    fn voice_notice_types_follow_the_topics() {
+        use serde_json::json;
+        let t = |topic: &str, body: serde_json::Value| voice_notice_type(topic, &body);
+        assert_eq!(t("presence", json!({})).as_deref(), Some("voice.presence"));
+        assert_eq!(
+            t("messages/Crew", json!({})).as_deref(),
+            Some("voice.message")
+        );
+        for e in ["sos", "sos_realert", "sos_ack", "talk_start", "talk_end"] {
+            assert_eq!(
+                t("events", json!({ "event": e })),
+                Some(format!("voice.{e}"))
+            );
+        }
+        assert_eq!(t("events", json!({})), None);
+        assert_eq!(t("other", json!({"event": "sos"})), None);
+    }
+
     /// New tags show in the machine list at once: the list's copy of the records, kept a
     /// second, isn't given out once a record changed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -593,9 +726,10 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-tags-at-once");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -639,9 +773,10 @@ mod tests {
         crate::tokens::mark_logins_off(&d).unwrap();
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -668,9 +803,10 @@ mod tests {
         crate::set_password(&d, "first-password").unwrap();
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await
@@ -717,4 +853,59 @@ pub(crate) struct Health {
     /// Each machine with items waiting, the one whose oldest is oldest first.
     pub inbox_by_machine: Vec<InboxMachine>,
     pub stream_connected: bool,
+    /// Voice's live notices the stream's reader lost (it fell behind), since the start.
+    pub voice_notices_dropped: u64,
+    /// The QUIC door; `None` while QUIC is off.
+    pub door: Option<DoorHealth>,
+}
+
+/// The QUIC door in the health (the napi binding's `DoorHealth`, held to its index.d.ts by
+/// `crate::dts`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct DoorHealth {
+    /// A door several sites in the process share.
+    pub shared: bool,
+    /// The address its socket is bound to.
+    pub addr: String,
+    /// The QUIC addresses machines are offered now, in the order they try them.
+    pub public: Vec<String>,
+    /// Its address as STUN last saw it (IPv4 first); `None`: none learned.
+    pub learned: Option<String>,
+    /// What the door turned away.
+    pub turned_away: DoorTurnedAway,
+}
+
+/// What a door turned away ([`DoorHealth::turned_away`]; the napi binding's
+/// `DoorTurnedAway`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct DoorTurnedAway {
+    /// This site's connections closed as busy (its handshakes at their most), since the
+    /// door opened.
+    pub busy: u64,
+    /// Handshakes on the whole door that named a site it doesn't serve.
+    pub unknown_site: u64,
+}
+
+/// One of Voice's live notices on the event stream ([`SiteManager::voice_notice`]; the
+/// napi binding's `VoiceMessage`, held to its index.d.ts by `crate::dts`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VoiceNotice {
+    pub msg: &'static str,
+    /// `voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`,
+    /// `voice.talk_end`, `voice.message`, `voice.presence`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Exactly what Voice publishes on the site's broker for it.
+    pub body: serde_json::Value,
+}
+
+/// A notice's `type` for Voice's publication on `topic` (`body` an `events` one's):
+/// `None` for a topic it doesn't publish.
+pub(crate) fn voice_notice_type(topic: &str, body: &serde_json::Value) -> Option<String> {
+    match topic {
+        "presence" => Some("voice.presence".into()),
+        "events" => body["event"].as_str().map(|e| format!("voice.{e}")),
+        t if t.starts_with("messages/") => Some("voice.message".into()),
+        _ => None,
+    }
 }

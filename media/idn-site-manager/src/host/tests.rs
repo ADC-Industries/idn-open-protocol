@@ -1548,11 +1548,7 @@ fn one_audit_with_the_link_component() {
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
-                server: crate::link::server::Config {
-                    quic: None,
-                    mqtt: None,
-                    ..Default::default()
-                },
+                server: crate::link::server::Config::default(),
             }),
         },
         |_| {},
@@ -1610,11 +1606,7 @@ fn with_link(name: &str) -> (idn_common::testing::TempDir, Handle) {
             link: Some(LinkComponent {
                 http: "127.0.0.1:0".parse().unwrap(),
                 api_key: "test-key-0123456789abcdef0123456789".into(),
-                server: crate::link::server::Config {
-                    quic: None,
-                    mqtt: None,
-                    ..Default::default()
-                },
+                server: crate::link::server::Config::default(),
             }),
         },
         |_| {},
@@ -2425,8 +2417,11 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
             http: format!("127.0.0.1:{http_port}").parse().unwrap(),
             api_key: "test-key-0123456789abcdef0123456789".into(),
             server: crate::link::server::Config {
-                quic: (mode == 3).then(|| "127.0.0.1:0".parse().unwrap()),
-                mqtt: None,
+                door: if mode == 3 {
+                    crate::link::server::Door::Own("127.0.0.1:0".parse().unwrap())
+                } else {
+                    crate::link::server::Door::None
+                },
                 ..Default::default()
             },
         }),

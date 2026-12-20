@@ -256,6 +256,16 @@ pub const ALL: &[Switch] = &[
         "idn-display: HDR pictures tone-mapped on its GPU, decoded there or on the CPU (§D.1)",
     ),
     s(
+        "IDN_DOOR_HANDSHAKES",
+        Value,
+        "Site Manager tenants: QUIC connections being set up at once on the door they share, in all (default 64; 1 to 4096)",
+    ),
+    s(
+        "IDN_DOOR_HANDSHAKES_PER_SITE",
+        Value,
+        "Site Manager tenants: QUIC connections being set up at once on the shared door for one site; one more is told to try again soon (default 16; 1 to the door's)",
+    ),
+    s(
         "IDN_DOWNLINK_HOLD_DAYS",
         Value,
         "Node: days a `to/` message no device has subscribed for is held at the local MQTT endpoint (default 7; 0 until taken)",
@@ -810,6 +820,11 @@ pub const ALL: &[Switch] = &[
         "IDN_STREAM_IDLE_S",
         Value,
         "Site Manager: seconds a stream with no bytes either way stays open (default 1800)",
+    ),
+    s(
+        "IDN_STREAM_VOICE_NOTICES",
+        Value,
+        "Site Manager as an endpoint: Voice's live notices held for the event stream's reader; past it the oldest go (default 1024; 16 to 65536)",
     ),
     s(
         "IDN_STUN",

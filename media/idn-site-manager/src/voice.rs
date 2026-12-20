@@ -37,6 +37,10 @@ pub(crate) struct Parts {
     pub logins: Arc<Logins>,
     /// The site's broker (`idn/site/voice/…`).
     pub broker: Option<idn_mqtt::Broker>,
+    /// Voice's publications handed to the link component's event stream too, as live
+    /// notices (an application's endpoint has no broker it reads); `None`: the broker
+    /// alone.
+    pub notices: Option<Notices>,
     /// Where the site's store is kept: Voice's beside it (`voice/voice.redb`, or the
     /// schema `SCHEMA__voice`, idn-store.md §ST.8).
     pub backend: Option<idn_store::Backend>,
@@ -58,6 +62,10 @@ pub(crate) struct Parts {
     /// The site's door (idn-nat.md §NAT.6), where Voice's link is served (§V.14), with
     /// or without the HTTPS port; `None`: no QUIC for handsets (they use the WebSocket).
     pub door: Option<Arc<idn_nat::door::Door>>,
+    /// On a door several sites share, the site's name there
+    /// ([`SiteManager::door_site_name`](crate::link::server::SiteManager::door_site_name)):
+    /// Voice takes only the connections that name it. `None`: the door is the site's own.
+    pub door_site: Option<String>,
     /// Where the door is reached from outside now (`host:port` as forwarded: the public
     /// QUIC addresses and the router's mapping, as machines are offered them); among the
     /// link's addresses handsets are told. `None`: none.
@@ -66,10 +74,18 @@ pub(crate) struct Parts {
     /// component's: `IDN_PUBLIC_URLS` or the API's, and its tunnel's); handsets are told
     /// Voice's at each ([`voice_urls`]). `None`: no link component, none.
     pub public_urls: Option<PublicUrls>,
+    /// The name its log lines start with (`[name] …`), when several Site Managers run in
+    /// one process; `None`: no prefix. Voice's own lines take it too
+    /// ([`VoiceConfig::log_name`]).
+    pub log_name: Option<String>,
 }
 
 /// The site's public addresses now (`wss://hub.example.com/idn/link`, …).
 pub(crate) type PublicUrls = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// Where Voice's publications go beside the broker: (its topic under `idn/site/voice/`,
+/// the body). Never waits.
+pub(crate) type Notices = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
 
 /// Voice's view of the Site Manager. (The API's state only weakly: Voice's tasks never
 /// hold it up, or the last of it could go on Voice's own threads as Voice shut down.)
@@ -238,6 +254,9 @@ impl Host for SiteHost {
             );
             let _ = b.publish(&msg);
         }
+        if let Some(n) = &self.0.notices {
+            n(topic, body);
+        }
     }
 }
 
@@ -341,6 +360,11 @@ pub(crate) fn info(
         let addrs = idn_voice::link::addrs_outside(offer.port, hosts, &hub.link_outside());
         out["link"] = json!({"port": offer.port, "addrs": addrs,
             "cert_sha256": offer.cert_sha256});
+        // The TLS server name to send there: the site's name, which picks this site's
+        // Voice on a door several sites share.
+        if let Some(name) = offer.server_name {
+            out["link"]["server_name"] = json!(name);
+        }
     }
     out["latency"] = json!(hub.settings().latency.as_str());
     let mut channels = hub.channels();
@@ -422,10 +446,11 @@ fn with_port(host: &str, port: u16) -> String {
 
 /// Starts Voice; `None` if it can't (logged).
 pub(crate) fn start(parts: Parts) -> Option<Running> {
+    let name = parts.log_name.clone();
     match start_inner(parts) {
         Ok(r) => Some(r),
         Err(e) => {
-            idn_open_protocol::log::log(&format!("site manager: Voice off: {e}"));
+            crate::link::server::log_as(name.as_deref(), &format!("site manager: Voice off: {e}"));
             None
         }
     }
@@ -438,8 +463,21 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     // (Taken: held by the link alone, never by Voice's host, so a stopped Voice keeps no
     // door open.)
     let parts_door = parts.door.take();
+    // The name handsets send to Voice's QUIC: the site's (idn-link.md §L.4.1), told on a
+    // door of its own too; on a shared door the one Voice's connections are picked by.
+    let link_name = match (
+        parts.door_site.take(),
+        idn_link::tls::site_name_of(&parts.authority.ca_der()),
+    ) {
+        (Some(site), _) => idn_voice::LinkName::Routed(site),
+        (None, Ok(name)) => idn_voice::LinkName::Told(name),
+        (None, Err(_)) => idn_voice::LinkName::None,
+    };
     let rt = idn_common::runtime::build("idn-voice", Some(VOICE_WORKERS))?;
     let mut cfg = VoiceConfig::new(parts.dir.join("voice"));
+    cfg.log_name = parts.log_name.clone();
+    let name = parts.log_name.clone();
+    let say = move |msg: &str| crate::link::server::log_as(name.as_deref(), msg);
     std::fs::create_dir_all(&cfg.dir)?;
     cfg.codec = idn_common::paths::find_program("idn-codec", false);
     // IEM feeds reach it on loopback, plain HTTP.
@@ -461,7 +499,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         match idn_web::self_signed(&cfg.dir, "IDN Site Manager (Voice)") {
             Ok((tls, fp)) => (Some(tls), idn_voice::model::fingerprint_text(&fp)),
             Err(e) => {
-                idn_open_protocol::log::log(&format!(
+                say(&format!(
                     "site manager: Voice's HTTPS and link off (its certificate: {e})"
                 ));
                 (None, None)
@@ -502,14 +540,14 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
             v.serve_tls(l, tls, rt.handle()).map(|()| p)
         }) {
             Ok(p) => {
-                idn_open_protocol::log::log(&format!(
+                say(&format!(
                     "site manager: Voice over HTTPS on {} (certificate SHA-256 {})",
                     std::net::SocketAddr::new(addr.ip(), p),
                     v.cfg.cert_sha256.as_deref().unwrap_or("?")
                 ));
                 port = Some(p);
             }
-            Err(e) => idn_open_protocol::log::log(&format!(
+            Err(e) => say(&format!(
                 "site manager: Voice HTTPS off ({addr}: {e}); handsets need the HTTP port's \
                  tunnel"
             )),
@@ -518,7 +556,9 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     // The link on the site's door, with the same certificate (one pin), whether or not
     // the HTTPS port is served.
     let link = match (&parts_door, &pin) {
-        (Some(door), Some(fp)) => serve_link(&v, door, tls_certs, fp, rt.handle()),
+        (Some(door), Some(fp)) => {
+            serve_link(&v, door, tls_certs, fp, &link_name, rt.handle(), &say)
+        }
         _ => None,
     };
     Ok(Running {
@@ -556,29 +596,35 @@ fn bind_tcp(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener
 }
 
 /// Voice over IDN's link (§V.14) on the site's door, presenting `certs` (Voice's
-/// certificate, its HTTPS port's too, SHA-256 `fp`); `None` if it can't (logged: handsets
-/// then use the WebSocket).
+/// certificate, its HTTPS port's too, SHA-256 `fp`), the server name handsets send as
+/// `name` says; `None` if it can't (logged: handsets then use the WebSocket).
 fn serve_link(
     v: &Voice,
     door: &Arc<idn_nat::door::Door>,
     certs: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
     fp: &str,
+    name: &idn_voice::LinkName,
     rt: &tokio::runtime::Handle,
+    say: &dyn Fn(&str),
 ) -> Option<idn_voice::VoiceLink> {
     let r = certs
         .ok_or_else(|| std::io::Error::other("no certificate"))
-        .and_then(|c| v.serve_link(door, c, fp, rt));
+        .and_then(|c| v.serve_link(door, c, fp, name, rt));
     match r {
         Ok(l) => {
-            idn_open_protocol::log::log(&format!(
-                "site manager: Voice over IDN's link on the door, UDP {} (certificate SHA-256 {})",
+            let door = match name {
+                idn_voice::LinkName::Routed(site) => format!("the shared door as {site}"),
+                _ => "the door".to_owned(),
+            };
+            say(&format!(
+                "site manager: Voice over IDN's link on {door}, UDP {} (certificate SHA-256 {})",
                 l.port(),
                 l.cert_sha256()
             ));
             Some(l)
         }
         Err(e) => {
-            idn_open_protocol::log::log(&format!(
+            say(&format!(
                 "site manager: Voice's link off ({e}); handsets use the WebSocket"
             ));
             None

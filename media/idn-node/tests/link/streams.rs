@@ -14,7 +14,7 @@ use idn_link::config::{ForwardConfig, ServiceConfig};
 use idn_link::stream::Class;
 use idn_node::link::client::{LinkClient, LinkConfig, runtime};
 use idn_node::link::streams;
-use idn_site_manager::link::server::{Config, Service, SiteManager, Target};
+use idn_site_manager::link::server::{Config, Listen, OffSite, Service, SiteManager, Target};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -39,10 +39,14 @@ impl Hub {
         let http = free_tcp();
         let mut cfg = Config {
             data_dir: dir.to_owned(),
-            quic: None,
-            public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
-            mqtt: None,
-            stun: Vec::new(),
+            listen: Listen {
+                public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..OffSite::default()
+            },
             ..Config::default()
         };
         f(&mut cfg);
@@ -129,7 +133,7 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
     let d = dir("streams-site");
     let echo = echo_server();
     let hub = Hub::start(&d.join("hub"), |c| {
-        c.services = vec![
+        c.link.services = vec![
             Service {
                 name: "app.api".into(),
                 target: Target::Tcp(format!("127.0.0.1:{echo}")),
@@ -141,7 +145,7 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
                 tags: vec!["role=stage".into()],
             },
         ];
-        c.stream_max = 4;
+        c.link.stream_max = 4;
     });
     // A service the hosting program serves itself: answers in capitals.
     hub.sm
@@ -240,7 +244,7 @@ fn the_application_and_another_machine_open_a_machines_service() {
     let d = dir("streams-machine");
     let echo = echo_server();
     let hub = Hub::start(&d.join("hub"), |c| {
-        c.services = vec![
+        c.link.services = vec![
             Service {
                 name: "stage.who".into(),
                 target: Target::Machine {

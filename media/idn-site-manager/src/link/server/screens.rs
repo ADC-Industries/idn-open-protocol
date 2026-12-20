@@ -736,9 +736,10 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-screen-end");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await

@@ -35,6 +35,142 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.41-Beta76] — 2026-12-20 (pre-release)
+
+### Changed
+
+- Voice's log lines start with the endpoint's name (`[name] voice: …`) when the Site Manager has one, as the Site Manager's own do (`VoiceConfig::log_name`); the answer to a pushed module file also names an SQL connection in it as ignored (`warnings`; `putModule` resolves to `{ warnings }`).
+- `link::server::Config` is grouped: `door` (`Door::Own(addr)` or `Door::None`), `listen`,
+  `off_site`, `link`, `inbox`, `files` and `store`, each its own type with its own
+  `Default`, beside `data_dir`, `log_name`, `endpoint` and `snapshot_dirs`. A Rust host
+  that builds one changes its field names when it moves over (a compile-time change; the
+  environment variables and the saved files are unchanged). `authority`, `store` (an
+  opened store), `users`, `journal` and `updates` are no longer settings. Two sizes are
+  now in MiB, not bytes. Old → new (`docs/HOSTING.md` has the same table):
+
+  | Old | New |
+  |---|---|
+  | `quic` | `door` |
+  | `public_urls`, `mqtt`, `mqtt_commands`, `http`, `discovery` | `listen.<same>` |
+  | `quic_public`, `stun`, `portmap`, `portmap_gateway`, `ddns`, `tunnel`, `cloudflared` | `off_site.<same>` |
+  | `link` | `link.timings` |
+  | `links_per_address`, `link_ipv6_block`, `link_sample` | `link.per_address`, `link.ipv6_block`, `link.sample` |
+  | `link_test_bytes` (bytes) | `link.test_mb` (MiB) |
+  | `link_test_time`, `link_test_busy_kbps` | `link.test_time`, `link.test_busy_kbps` |
+  | `services`, `stream_max`, `stream_idle` | `link.<same>` |
+  | `inbox_max_items`, `inbox_max_bytes` (bytes) | `inbox.max_items`, `inbox.max_mb` (MiB) |
+  | `dead_max_per_machine`, `dead_max_age`, `downlink_retry`, `downlink_tries`, `tokens_kept` | `inbox.<same>` |
+  | `file_max_gb`, `files_max_gb` | `files.max_gb`, `files.store_max_gb` |
+  | `file_rate`, `file_fetches` | `files.rate`, `files.fetches` |
+  | `file_index_still`, `file_index_rewalk`, `file_index_names`, `file_index_changed`, `file_index_watch` | `files.index_<same>` |
+  | `store_at`, `store_schema` | `store.at`, `store.schema` |
+  | `sidecar` | `endpoint` |
+
+- Every range of the link settings is checked each time a Site Manager starts, whoever
+  set the value (the environment, a host, an application's options, a tenants file): one
+  out of range is refused, and the error names the field (`inbox.max_items: 0: items, 1
+  to …`).
+- Every QUIC connection of a machine, a Site Manager's link or a site-to-site link now
+  carries the site's name as its TLS server name: `<32 hex>.site.idn`, from the first 16
+  bytes of the SHA-256 of the site CA's public key (`idn_link::tls::site_name`). A Site
+  Manager on a port of its own takes any name, as before.
+- A QUIC connection is told "admitted" a moment after its handshake (twice the round
+  trip plus 100 ms, at most 1 s) before the link is used: a door that is full closes it
+  in that time with `busy: try again` (close code `0x11`), and the client tries again
+  after 1–5 s, then 2–10 s, five times in all (`idn_link::busy`), before it falls back.
+- `files.rate: 0` is refused (it used to mean "no cap"): leave the key out for the default.
+- Voice: `GET /api/recordings` returns 200 entries unless `limit` says otherwise (at most
+  1000), and each entry also has `duration_ms` and `bytes`. The talk events
+  (`talk_start`, `talk_end`) also carry the talker's `key` and the `channel_id`.
+- Voice (Rust hosts): a driver's `channels` are grants (`"Name"` or
+  `{"name": …, "talk": false}`), no longer plain names: a compile-time change.
+- Voice (Rust hosts): `Voice::serve_link` takes the TLS server name handsets are told
+  and whether the door picks Voice by it (`idn_voice::LinkName`: `None`, `Told(name)` on
+  a door of the site's own, `Routed(name)` on a door several sites share): a
+  compile-time change.
+
+### Added
+
+- `@adc-industries/idn-site-manager` and the tenants file: an endpoint takes the objects
+  `inbox` (`max_items`, `max_mb`, `dead_max_per_machine`, `dead_max_days`,
+  `downlink_retry_s`, `downlink_tries`, `tokens_kept_days`), `files` (`max_gb`,
+  `store_max_gb`, `rate`, `fetches`) and, for the machine links' limits, `link`
+  (`per_address`, `ipv6_block`, `sample_s`, `test_mb`, `test_ms`, `test_busy_kbps`,
+  `stream_max`, `stream_idle_s`; the Node.js option is `linkLimits`, as `link` is the
+  loopback address there). Keys left out keep their defaults; a key that isn't listed is
+  refused when the endpoint is made.
+- One UDP port for many Site Managers in one process (the shared door): each endpoint is
+  reached by its site's name on the same port. `SharedDoor::open(addr, off_site,
+  DoorOptions)` with `Door::Shared(door)` in a Site Manager's settings; in a tenants file
+  the top-level `quic` and `quic_public` with `"quic": "shared"` in a tenant; in
+  `@adc-industries/idn-site-manager` `openDoor(addr, opts)`, `closeDoor()` and an
+  endpoint's `quic: 'shared'`. The door holds the port's address learning (STUN), its
+  port mapping and its public addresses once for all of them. At most 64 handshakes run
+  at a time, 16 for one site (`IDN_DOOR_HANDSHAKES`, `IDN_DOOR_HANDSHAKES_PER_SITE`, or
+  the door's options): more are told `busy: try again` and come back by themselves. A
+  machine older than this release can't name its site: on a shared door it is turned
+  away and uses the WebSocket link. Voice's QUIC is on the shared door too, for its
+  site's name only: `voice: true` with `quic: 'shared'` is taken.
+- Voice tells handsets the TLS server name to send on IDN's link (the site's name,
+  `<32 hex>.site.idn`): `link.server_name` in the Site Manager's `GET /api/v1/voice`
+  (`voiceInfo()`), `link_server_name` in the enrolment answer, `server_name` in `hello`'s
+  `link.quic`; told on a door of the site's own too, where any name is still taken.
+  `idn-voice-client` sends it (its configuration's `link_server_name`, else `hello`'s); a
+  client of your own must send it to reach Voice on a shared door
+  (docs/VOICE-CLIENT.md §12).
+- `idn-voice-client`: a QUIC connection the port closes as busy (code `0x11`) or refuses
+  is tried again soon, at random (1–5 s, then 2–10 s, up to 5 in a row:
+  `link_busy_first_ms`, `link_busy_then_ms`, `link_busy_tries`), not counted as QUIC
+  failing; only past those tries does it go to the WebSocket. While on the WebSocket a
+  busy QUIC try is tried again as soon, not at the next `link_retry_s`.
+- The Site Manager's health (`/health`, the endpoint's `health()`) has `door`: `shared`,
+  `addr`, `public`, `learned` and `turned_away` (`busy`, `unknown_site`).
+- `@adc-industries/idn-site-manager`: `requestRaw()`, a request to the endpoint's HTTP API
+  whose answer comes back as bytes (a recording's sound).
+- Voice: people the host program signs in. `POST /voice/api/person` (name, role, channel
+  grants, `ttl_s`; 12 hours unless set, `person_ttl_s` / `person_ttl_max_s` in the
+  settings) answers a credential `idnp1.…` for one browser session; `DELETE
+  /api/person/{id}` ends it, `GET /api/people` lists them, `"credential": "keep"` renews
+  one without a new credential. A browser opens `GET /ws?auth=first` and sends
+  `{"t":"auth","credential":…}` as its first message within 10 s (never in the address);
+  at most 64 such sockets wait at a time, 8 from one address (`auth_waiting`,
+  `auth_waiting_per_address`). Presence lists them (`presence.people`).
+- Voice: what a person or a driver may do is the host's to set: a channel grant with
+  `"talk": false` (listen only), `talk_default` (the channel a handset's talk key opens
+  on; in `hello.me` and `channels`), and `direct` (`instant_from`, `talk_to`, `call_to`:
+  `anyone`, `dispatch` or `nobody`) with `instant_fixed`. Answering back to someone who
+  just talked to you directly is always allowed for 10 s.
+- Voice's notices on the endpoint's stream: `{"msg":"voice","type":…,"body":…}` for
+  `voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`,
+  `voice.talk_end`, `voice.message` and `voice.presence`. Not kept and not replayed: at
+  most `inbox.voice_notices` wait for a slow reader (1024; `IDN_STREAM_VOICE_NOTICES`),
+  the oldest dropped and counted in health (`voice_notices_dropped`).
+- Voice recordings: `GET /api/recordings` filters (`since_ms`, `until_ms`, `channel`,
+  `from_id`, `handset`, `limit`, `before_id`, `order`), and `GET
+  /api/recordings/{id}/sound` answers the sound as an Ogg Opus file (`?format=raw` for
+  the packets as kept). Lost packets aren't filled in; no byte ranges.
+- `@adc-industries/idn-voice-web` (`media/idn-voice-web`): Voice for a browser as a
+  JavaScript library with no user interface and no dependencies (`VoiceClient`: sign-in
+  by credential, as a guest or by cookie; channels, talk, direct talk, calls, messages,
+  SOS, presence; Opus by WebCodecs, playback by an AudioWorklet, reconnecting by
+  itself). Its README lists the browser checks to do by hand.
+
+### Fixed
+
+- The push channel (`GET /api/v1/events`) of the desk, the switcher, the display service
+  and the Node's and Site Manager's panels no longer drops a healthy listener when the
+  program's process is stopped and continued (a debugger, a paused machine): a socket
+  call cut short by the stop is made again, and after a gap in its own running the
+  channel gives its client a whole quiet limit again and pings it at once. HTTP requests
+  are no longer cut by such a stop either, and the desk no longer drops its IEM phones
+  as quiet after one.
+- `@adc-industries/idn-site-manager`: `close()` gives the memory the endpoint freed back
+  to the system (Linux with glibc), and a closed endpoint's object no longer holds its
+  runtime's scheduler and I/O driver until it is collected.
+- The desk, playing a recording in a section loop: a change to the loop (its ends or its
+  speed) while it plays no longer skips one block of sound now and then (a few
+  milliseconds, when the change came while the next block was being made).
+
 ## [v0.4.40-Beta75] — 2026-12-20 (pre-release)
 
 ### Changed

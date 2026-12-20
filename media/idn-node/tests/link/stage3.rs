@@ -9,7 +9,7 @@ use common::{dir, free_tcp, free_udp, wait};
 
 use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_node::link::modules::Supervisor;
-use idn_site_manager::link::server::{Config, Role, SiteManager};
+use idn_site_manager::link::server::{Config, Door, Listen, OffSite, Role, SiteManager};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -29,10 +29,15 @@ fn hub(d: &Path) -> Hub {
     let sm = rt
         .block_on(SiteManager::start(Config {
             data_dir: d.join("hub"),
-            quic: Some(format!("127.0.0.1:{udp}").parse().unwrap()),
-            public_urls: vec![format!("idn://127.0.0.1:{udp}")],
-            mqtt: None,
-            stun: Vec::new(),
+            door: Door::Own(format!("127.0.0.1:{udp}").parse().unwrap()),
+            listen: Listen {
+                public_urls: vec![format!("idn://127.0.0.1:{udp}")],
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..OffSite::default()
+            },
             ..Config::default()
         }))
         .unwrap();

@@ -370,9 +370,10 @@ impl Hub {
                         json!({"handset": h.id, "name": h.name, "action": h.at_expiry, "expires_ms": h.expires_ms}),
                     );
                 }
-                Err(e) => idn_open_protocol::log::log(&format!(
-                    "voice: handset {id} past its expiry not changed: {e}"
-                )),
+                Err(e) => crate::log_as(
+                    self.log_name.as_deref(),
+                    &format!("voice: handset {id} past its expiry not changed: {e}"),
+                ),
             }
         }
     }

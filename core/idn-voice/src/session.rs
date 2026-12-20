@@ -66,14 +66,17 @@ pub(crate) enum In {
 impl Writer {
     /// A JSON message; `false`: the session ends (the connection gone, or a message
     /// longer than clients take, 4 MiB: never sent, logged).
-    async fn json(&mut self, v: &Value) -> bool {
+    async fn json(&mut self, v: &Value, log_name: Option<&str>) -> bool {
         let text = v.to_string();
         let too_long = |n: usize| {
-            idn_open_protocol::log::log(&format!(
-                "voice: a {} message of {n} bytes not sent (at most {}): the session ends",
-                v["t"],
-                crate::link::MAX_FROM_SERVER
-            ));
+            crate::log_as(
+                log_name,
+                &format!(
+                    "voice: a {} message of {n} bytes not sent (at most {}): the session ends",
+                    v["t"],
+                    crate::link::MAX_FROM_SERVER
+                ),
+            );
             false
         };
         match self {
@@ -158,6 +161,7 @@ async fn write_out(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Out>,
     sound: &crate::hub::FrameQueue,
     stall: Duration,
+    log_name: Option<&str>,
 ) -> Result<(), Stall> {
     loop {
         // A client that stopped reading: closed, nothing dropped (a handset resumes).
@@ -165,7 +169,7 @@ async fn write_out(
         // reason: a `bye` behind what it hasn't read would never reach it).
         if rx.len() > CONTROL_BEHIND {
             watched(
-                wr.json(&json!({"t": "bye", "why": reason::bye::BEHIND})),
+                wr.json(&json!({"t": "bye", "why": reason::bye::BEHIND}), log_name),
                 rx,
                 Duration::ZERO,
             )
@@ -191,10 +195,15 @@ async fn write_out(
         };
         let Some(o) = o else { return Ok(()) };
         let sent = match o {
-            Out::Json(v) => watched(wr.json(&v), rx, stall).await?,
+            Out::Json(v) => watched(wr.json(&v, log_name), rx, stall).await?,
             Out::Frame(b) => watched(wr.sound(b), rx, stall).await?,
             Out::Close(why) => {
-                watched(wr.json(&json!({"t": "bye", "why": why})), rx, stall).await?;
+                watched(
+                    wr.json(&json!({"t": "bye", "why": why}), log_name),
+                    rx,
+                    stall,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -291,7 +300,9 @@ pub(crate) async fn run(
                 Ok(c) => c,
                 Err(why) => {
                     let bye = json!({"t": "bye", "why": why});
-                    let _ = tokio::time::timeout(LINGER, wr.json(&bye)).await;
+                    let _ =
+                        tokio::time::timeout(LINGER, wr.json(&bye, voice.cfg.log_name.as_deref()))
+                            .await;
                     wr.close().await;
                     return;
                 }
@@ -366,17 +377,18 @@ pub(crate) async fn run(
     });
     let sound = frames.clone();
     let writer_name = name.clone();
+    let writer_log = voice.cfg.log_name.clone();
     // A write that takes nothing for the idle timeout: the client is as gone as one that
     // sends nothing for it (the session ends; a handset resumes).
     let stall = idle;
     let mut writer = tokio::spawn(async move {
-        match write_out(&mut wr, &mut rx, &sound, stall).await {
+        match write_out(&mut wr, &mut rx, &sound, stall, writer_log.as_deref()).await {
             Ok(()) => wr.close().await,
             Err(s) => {
-                idn_open_protocol::log::log(&format!(
-                    "voice: {writer_name}: {}; its connection closed",
-                    s.why()
-                ));
+                crate::log_as(
+                    writer_log.as_deref(),
+                    &format!("voice: {writer_name}: {}; its connection closed", s.why()),
+                );
                 wr.abandon(s.why());
             }
         }
@@ -454,9 +466,10 @@ pub(crate) async fn run(
     }
     let dropped = frames.dropped.load(std::sync::atomic::Ordering::Relaxed);
     if dropped > 0 {
-        idn_open_protocol::log::log(&format!(
-            "voice: {name}: {dropped} sound frames dropped so far (a slow or lost link)"
-        ));
+        crate::log_as(
+            voice.cfg.log_name.as_deref(),
+            &format!("voice: {name}: {dropped} sound frames dropped so far (a slow or lost link)"),
+        );
     }
     drop(tx);
     writer.abort();

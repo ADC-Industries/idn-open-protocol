@@ -91,7 +91,7 @@ pub(super) fn serve_mqtt_without_api(
     if cfg.api_port.is_some()
         && api.is_none()
         && let (Some(l), Some(lc)) = (link, cfg.link.as_ref())
-        && let Some(addr) = lc.server.mqtt
+        && let Some(addr) = lc.server.listen.mqtt
     {
         match l.rt.block_on(l.sm.serve_mqtt_tcp(addr)) {
             Ok(()) => say(format!(
@@ -187,6 +187,7 @@ pub(super) fn start_voice(
         broker: link
             .map(|l| l.sm.broker().clone())
             .or_else(|| api.and_then(|p| p.state.mqtt.as_ref().map(|m| m.broker().clone()))),
+        notices: link.map(|l| crate::link::http::voice::notices(&l.sm)),
         backend: Some(backend.clone()),
         caller,
         sessions: api.map(|p| Arc::downgrade(&p.state)),
@@ -195,7 +196,9 @@ pub(super) fn start_voice(
         api_port: api.map(|p| p.port),
         https: None,
         door: link.and_then(|l| l.sm.door()),
+        door_site: link.and_then(|l| l.sm.door_site_name()),
         door_addrs: link.map(|l| crate::link::http::voice::door_addrs(&l.sm)),
+        log_name: link.and_then(|l| l.sm.log_name()),
         public_urls: link.map(|l| {
             let w = l.sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())
@@ -230,8 +233,10 @@ pub(super) fn serve_link_part(
 ) -> Result<(), String> {
     // The broker's TCP port asked for (`IDN_MQTT`, a container's): the API keeps it,
     // so it is turned on there (and stays on, as on the API).
-    if let (Some(at), Some(m)) = (lc.server.mqtt, api.and_then(|p| p.state.mqtt.as_ref()))
-        && let Err(e) = m.set(true, &at.to_string())
+    if let (Some(at), Some(m)) = (
+        lc.server.listen.mqtt,
+        api.and_then(|p| p.state.mqtt.as_ref()),
+    ) && let Err(e) = m.set(true, &at.to_string())
     {
         say(format!("site MQTT: {e}"));
     }
@@ -239,7 +244,10 @@ pub(super) fn serve_link_part(
         Ok(at) => {
             say(format!(
                 "IDN Site Manager link: HTTP {at}, QUIC {}, site CA {}",
-                lc.server.quic.map_or("off".into(), |q| q.to_string()),
+                lc.server
+                    .door
+                    .addr()
+                    .map_or("off".into(), |q| q.to_string()),
                 l.sm.ca_fingerprint()
             ));
             Ok(())
@@ -270,18 +278,20 @@ pub(super) fn start_link(
     let rt = idn_common::runtime::build("idn-site-link", None)?;
     let mut c = l.server.clone();
     c.data_dir = dir.to_owned();
-    c.authority = Some(a.clone());
-    c.store = Some((store.clone(), backend.clone()));
-    c.users = Some(users.clone());
-    c.journal = Some(parts.journal.clone());
-    c.updates = Some(parts.updates.clone());
-    c.discovery = Some(discovery);
+    c.listen.discovery = Some(discovery);
     if api {
-        c.mqtt = None;
+        c.listen.mqtt = None;
     }
     // (A sidecar runs on its own, never inside: `idn-site-manager` with `IDN_SIDECAR`.)
-    c.sidecar = None;
-    let sm = rt.block_on(crate::link::server::SiteManager::start(c))?;
+    c.endpoint = None;
+    let given = crate::link::server::HostParts {
+        authority: Some(a.clone()),
+        store: Some((store.clone(), backend.clone())),
+        users: Some(users.clone()),
+        journal: Some(parts.journal.clone()),
+        updates: Some(parts.updates.clone()),
+    };
+    let sm = rt.block_on(crate::link::server::SiteManager::start_with(c, given))?;
     Ok(LinkRunning {
         rt,
         sm,

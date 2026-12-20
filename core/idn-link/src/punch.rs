@@ -172,9 +172,13 @@ impl Offer {
 /// offer; after a failure, `retry_s` doubling up to `retry_max_s` (a quarter shorter at
 /// random, so machines that failed together don't all come back together); after a QUIC
 /// link that worked `stable_s` ends, at once with the wait started over; after one that
-/// ended soon, the next wait.
+/// ended soon, the next wait. A door with no room is tried again soon, a few times in a
+/// row, without growing the wait ([`crate::busy`]).
 #[derive(Debug, Clone)]
-pub struct Retry(Upgrade);
+pub struct Retry {
+    upgrade: Upgrade,
+    busy: crate::busy::Busy,
+}
 
 impl LinkTimings {
     /// The timings of core's upgrade policy, from these (clamped).
@@ -192,34 +196,54 @@ impl LinkTimings {
 impl Retry {
     /// Nothing due until an offer.
     pub fn new(t: &LinkTimings) -> Retry {
-        Retry(Upgrade::new(t.upgrade()))
+        Retry {
+            upgrade: Upgrade::new(t.upgrade()),
+            busy: crate::busy::Busy::default(),
+        }
     }
 
     /// An offer came: new addresses are tried at once; the same ones keep the wait.
     pub fn offered(&mut self, offer: &Offer, now: Instant) {
-        self.0.set_timings(offer.timings.upgrade());
+        self.upgrade.set_timings(offer.timings.upgrade());
         let key = offer.any().then(|| offer.key());
-        self.0.offered(key.as_deref(), now);
+        self.upgrade.offered(key.as_deref(), now);
     }
 
     /// The attempt failed: the next after a growing wait.
     pub fn failed(&mut self, now: Instant) {
-        self.0.failed(now);
+        self.busy.reset();
+        self.upgrade.failed(now);
+    }
+
+    /// The attempt found the door with no room: tried again soon (true), the wait not
+    /// grown; past the tries in a row, a failure (false, the next after a growing wait).
+    pub fn busy(&mut self, now: Instant) -> bool {
+        match self.busy.busy() {
+            Some(wait) => {
+                self.upgrade.try_at(now + wait);
+                true
+            }
+            None => {
+                self.upgrade.failed(now);
+                false
+            }
+        }
     }
 
     /// The link moved to QUIC: nothing to try while it lasts.
     pub fn succeeded(&mut self) {
-        self.0.succeeded();
+        self.busy.reset();
+        self.upgrade.succeeded();
     }
 
     /// The QUIC link ended after `lasted`: a short one counts as a failure.
     pub fn ended(&mut self, lasted: Duration, now: Instant) {
-        self.0.ended(lasted, now);
+        self.upgrade.ended(lasted, now);
     }
 
     /// How long until the next try; `None`: nothing to try.
     pub fn due_in(&self, now: Instant) -> Option<Duration> {
-        self.0.due_in(now)
+        self.upgrade.due_in(now)
     }
 }
 
@@ -317,5 +341,50 @@ mod tests {
         // An offer withdrawn: nothing to try.
         r.offered(&Offer::default(), now);
         assert_eq!(r.due_in(now), None);
+    }
+
+    /// A busy door: soon again, five times in a row, the wait not grown; the sixth is a
+    /// failure; a failure or a success between starts the row over.
+    #[test]
+    fn a_busy_door_is_tried_again_soon_and_isnt_a_failure() {
+        let now = Instant::now();
+        let mut r = Retry::new(&LinkTimings::default());
+        r.offered(&offer(&["sm.example.com:29206"], &[]), now);
+        for n in 0..5 {
+            assert!(r.busy(now), "try {n}");
+            let w = r.due_in(now).unwrap();
+            assert!(
+                w >= Duration::from_secs(1) && w < Duration::from_secs(10),
+                "{w:?}"
+            );
+        }
+        // Past the tries: an ordinary failure, the first of the growing waits (30 s).
+        assert!(!r.busy(now));
+        let w = r.due_in(now).unwrap();
+        assert!(
+            w >= Duration::from_millis(22_500) && w <= Duration::from_secs(30),
+            "{w:?}"
+        );
+        // Then busy again: soon, the row started over.
+        assert!(r.busy(now));
+        assert!(r.due_in(now).unwrap() < Duration::from_secs(5));
+        // Busy answers between failures don't grow the wait: the next failure waits
+        // what the second would have.
+        r.failed(now);
+        let w2 = r.due_in(now).unwrap();
+        assert!(
+            w2 >= Duration::from_secs(45) && w2 <= Duration::from_secs(60),
+            "{w2:?}"
+        );
+        for _ in 0..4 {
+            assert!(r.busy(now));
+        }
+        r.succeeded();
+        assert_eq!(r.due_in(now), None);
+        // (The row started over with the success: five more soon.)
+        r.ended(Duration::from_secs(3600), now);
+        for _ in 0..5 {
+            assert!(r.busy(now));
+        }
     }
 }

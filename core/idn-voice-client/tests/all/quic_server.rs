@@ -32,7 +32,13 @@ fn link_listener(srv: &Server) -> idn_voice::VoiceLink {
         .unwrap(),
     );
     srv.voice
-        .serve_link(&door, certs, &pin, srv.rt.handle())
+        .serve_link(
+            &door,
+            certs,
+            &pin,
+            &idn_voice::LinkName::None,
+            srv.rt.handle(),
+        )
         .unwrap()
 }
 

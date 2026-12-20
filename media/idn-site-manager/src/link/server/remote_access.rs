@@ -195,7 +195,7 @@ impl DdnsAccess {
 
 impl TunnelAccess {
     /// The tunnel to run for this setting. `program`: where the host said `cloudflared`
-    /// is ([`Config::cloudflared`], else its start settings' tunnel's); none said:
+    /// is ([`OffSite::cloudflared`], else its start settings' tunnel's); none said:
     /// `IDN_CLOUDFLARED`, else looked for.
     fn settings(
         &self,
@@ -241,13 +241,16 @@ impl TunnelAccess {
 }
 
 impl SiteManager {
-    /// Where the host said `cloudflared` is: [`Config::cloudflared`], else its start
+    /// Where the host said `cloudflared` is: [`OffSite::cloudflared`], else its start
     /// settings' tunnel's program.
     fn cloudflared(&self) -> Option<&std::path::Path> {
         let cfg = &self.0.cfg;
-        cfg.cloudflared
-            .as_deref()
-            .or_else(|| cfg.tunnel.as_ref().and_then(|t| t.program.as_deref()))
+        cfg.off_site.cloudflared.as_deref().or_else(|| {
+            cfg.off_site
+                .tunnel
+                .as_ref()
+                .and_then(|t| t.program.as_deref())
+        })
     }
 
     /// The remote access setting now (tokens left out).
@@ -297,6 +300,7 @@ impl SiteManager {
         let http = self
             .0
             .cfg
+            .listen
             .http
             .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
         let tunnel = ra
@@ -307,6 +311,15 @@ impl SiteManager {
         ra.site_media.check()?;
         let public = machine_links::quic_public_checked(&ra.quic_public)?;
         let stun = machine_links::stun_checked(&ra.stun)?;
+        // On a door several sites share these three are the door's: the same as shown
+        // pass (a page sends back what it read), a change is refused.
+        let shared = self.door_is_shared();
+        if shared {
+            let now = self.reach_core();
+            if public != now.public || stun != now.stun || ra.portmap != now.portmap {
+                return Err(shared_door_refusal());
+            }
+        }
         // Then kept: the tokens (their own private file), then the settings in one write.
         // The settings not written, the tokens before are put back: a token never stays
         // beside settings it wasn't given for.
@@ -319,9 +332,11 @@ impl SiteManager {
         idn_common::fsutil::write_private(&tokens_at, &serde_json::to_vec(&t).unwrap_or_default())?;
         let mut media_changed = false;
         let kept = self.update_settings(|s| {
-            s.quic_public = Some(public.clone());
-            s.stun = Some(stun.clone());
-            s.portmap = Some(ra.portmap);
+            if !shared {
+                s.quic_public = Some(public.clone());
+                s.stun = Some(stun.clone());
+                s.portmap = Some(ra.portmap);
+            }
             s.remote = Some(SavedRemote {
                 ddns: ra.ddns.clone(),
                 tunnel: ra.tunnel.clone(),
@@ -342,9 +357,11 @@ impl SiteManager {
             return Err(e);
         }
         // Then taken up, all of it (nothing here can fail).
-        self.quic_public_now(public);
-        self.stun_servers_now(stun);
-        self.portmap_now(ra.portmap);
+        if !shared {
+            self.quic_public_now(public);
+            self.stun_servers_now(stun);
+            self.portmap_now(ra.portmap);
+        }
         if media_changed {
             self.0.site_media_now.notify_one();
         }
@@ -363,8 +380,8 @@ impl SiteManager {
         {
             Some(r) => (r.ddns, r.tunnel),
             None => (
-                self.0.cfg.ddns.as_ref().map(DdnsAccess::of),
-                self.0.cfg.tunnel.as_ref().map(TunnelAccess::of),
+                self.0.cfg.off_site.ddns.as_ref().map(DdnsAccess::of),
+                self.0.cfg.off_site.tunnel.as_ref().map(TunnelAccess::of),
             ),
         }
     }
@@ -380,8 +397,8 @@ impl SiteManager {
     fn import_remote_once(&self) {
         let cfg = &self.0.cfg;
         let (ddns, tunnel) = (
-            cfg.ddns.as_ref().map(DdnsAccess::of),
-            cfg.tunnel.as_ref().map(TunnelAccess::of),
+            cfg.off_site.ddns.as_ref().map(DdnsAccess::of),
+            cfg.off_site.tunnel.as_ref().map(TunnelAccess::of),
         );
         let tokens = RemoteTokens {
             ddns: ddns.as_ref().and_then(|d| d.token.clone()),
@@ -427,16 +444,22 @@ impl SiteManager {
     /// (a provider gone) is logged and off.
     pub(super) fn remote_at_start(&self) -> (Option<ddns::Settings>, Option<tunnel::Settings>) {
         let cfg = &self.0.cfg;
-        if self.saved_settings().remote.is_none() && (cfg.ddns.is_some() || cfg.tunnel.is_some()) {
+        if self.saved_settings().remote.is_none()
+            && (cfg.off_site.ddns.is_some() || cfg.off_site.tunnel.is_some())
+        {
             self.import_remote_once();
         }
         let s = self.saved_settings();
         let Some(r) = s.remote.map(|r| r.with_tokens(&self.0.cfg.data_dir)) else {
-            return (self.0.cfg.ddns.clone(), self.0.cfg.tunnel.clone());
+            return (
+                self.0.cfg.off_site.ddns.clone(),
+                self.0.cfg.off_site.tunnel.clone(),
+            );
         };
         let http = self
             .0
             .cfg
+            .listen
             .http
             .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
         let d = r.ddns.as_ref().and_then(|d| {
@@ -469,7 +492,7 @@ impl SiteManager {
             self.0.ddns.clone(),
             move || {
                 me.upgrade()
-                    .map(|s| s.reach.lock_ok().stun.clone())
+                    .map(|s| SiteManager(s).reach_core().stun)
                     .unwrap_or_default()
             },
             self.0.cfg.log_name.clone(),
@@ -496,7 +519,7 @@ impl SiteManager {
         };
         // A quick tunnel's name changes at each start, and its machines' links end with
         // the old one: without an address of their own they can't learn the new.
-        if t.mode == tunnel::Mode::Quick && self.0.cfg.public_urls.is_empty() {
+        if t.mode == tunnel::Mode::Quick && self.0.cfg.listen.public_urls.is_empty() {
             self.log(
                 "tunnel: warning: machines joined through a quick tunnel lose it at its next start: set IDN_PUBLIC_URLS or use a token tunnel",
             );
@@ -518,13 +541,12 @@ impl SiteManager {
 
     /// Each service's reach from off site now.
     pub(super) fn services_reach(&self, r: &Reach) -> Services {
-        let door: Vec<&'static str> = self
-            .0
-            .door
-            .lock_ok()
-            .as_ref()
-            .map(|d| d.services())
-            .unwrap_or_default();
+        // (On a shared door: this site's services, not the other sites'.)
+        let door: Vec<&'static str> = match (self.door(), self.door_site_name()) {
+            (Some(d), Some(site)) => d.services_of(&site),
+            (Some(d), None) => d.services(),
+            (None, _) => Vec::new(),
+        };
         let outside = r.quic && (!r.public.is_empty() || r.mapped.is_some() || r.learned.is_some());
         let websocket = self.0.tunnel_url.lock_ok().is_some()
             || self

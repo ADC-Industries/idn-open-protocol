@@ -25,6 +25,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod handsets;
+pub(crate) mod people;
+mod recordings;
 
 /// A login lasts this long without use.
 const LOGIN_FOR: Duration = Duration::from_secs(12 * 3600);
@@ -113,22 +115,15 @@ pub(crate) fn says_https(headers: &HeaderMap, peer: IpAddr, tls: bool) -> bool {
 }
 
 pub(crate) fn needs_https(v: &Voice) -> Response {
-    let to = v
-        .cfg
-        .cert_sha256
-        .as_ref()
-        .map_or(String::new(), |_| " (this server's HTTPS port)".to_owned());
-    err(
-        StatusCode::FORBIDDEN,
-        format!("handsets only over HTTPS{to}"),
-    )
+    err(StatusCode::FORBIDDEN, people::https_only(v))
 }
 
 /// The site user a request is signed in as: Voice's own login, else the Site Manager's.
-/// Never from a handset's credential (a handset is no site user, and never an
+/// Never from a handset's or a person's credential (neither is a site user, nor ever an
 /// administrator).
 fn user_of(v: &Voice, headers: &HeaderMap) -> Option<User> {
-    if handset_bearer(headers).is_some() {
+    let person = idn_web::bearer(headers).is_some_and(|t| t.starts_with(crate::hub::PERSON_PREFIX));
+    if handset_bearer(headers).is_some() || person {
         return None;
     }
     let own = cookie(headers, COOKIE).and_then(|t| {
@@ -171,6 +166,8 @@ pub(crate) const NOT_OURS: &str = "not a credential of this site";
 pub(crate) enum Credential {
     /// A handset's (`idnv1.…`, §V.13.3).
     Handset,
+    /// A person's the site's program signed in (`idnp1.…`).
+    Person,
     /// A Site Manager site token for Voice (an app's, `app:voice`).
     SiteToken,
     /// The site program's (the Site Manager's API key) or a person's, as the host takes a
@@ -179,8 +176,8 @@ pub(crate) enum Credential {
 }
 
 impl Credential {
-    /// Whether it crosses HTTPS only (a handset's credential, a site token: secrets that
-    /// can be replayed, §V.13.2).
+    /// Whether it crosses HTTPS only (a handset's credential, a person's, a site token:
+    /// secrets that can be replayed, §V.13.2).
     pub(crate) fn needs_https(self) -> bool {
         self != Credential::Bearer
     }
@@ -191,6 +188,13 @@ impl Credential {
 /// lasts; else the site program or a person, as the host takes the Bearer. `Err`: why it
 /// is refused.
 pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who), &'static str> {
+    if credential.starts_with(crate::hub::PERSON_PREFIX) {
+        return v
+            .hub
+            .person_by_credential(credential)
+            .map(|p| (Credential::Person, v.hub.person_who(&p)))
+            .ok_or(people::NOT_A_PERSON);
+    }
     if credential.starts_with(crate::hub::CREDENTIAL_PREFIX) {
         return v
             .hub
@@ -280,6 +284,7 @@ fn admin(v: &Voice, h: &HeaderMap) -> Result<User, Response> {
 pub fn router(v: Voice) -> Router {
     let r = Router::new();
     let r = handsets::routes(r);
+    let r = people::routes(r);
     r.route("/ws", get(ws))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
@@ -288,8 +293,9 @@ pub fn router(v: Voice) -> Router {
         .route("/api/channels", get(channels_list).post(channel_put))
         .route("/api/channels/{id}", delete(channel_remove))
         .route("/api/settings", get(settings_get).post(settings_put))
-        .route("/api/recordings", get(recordings))
-        .route("/api/recordings/{id}", delete(recording_remove))
+        .route("/api/recordings", get(recordings::list))
+        .route("/api/recordings/{id}", delete(recordings::remove))
+        .route("/api/recordings/{id}/sound", get(recordings::sound))
         .route("/api/presence", get(presence))
         .route("/api/messages", post(post_message))
         .route("/api/links", post(link_make))
@@ -306,6 +312,8 @@ struct WsQuery {
     resume: Option<String>,
     /// ... and its last `seq` from each talker: `TALKER:SEQ,…`.
     have: Option<String>,
+    /// `first`: signed in by the first message (`auth`), not the upgrade.
+    auth: Option<String>,
 }
 
 async fn ws(
@@ -317,6 +325,9 @@ async fn ws(
     up: WebSocketUpgrade,
 ) -> Response {
     let peer_ip = peer.ip();
+    if let Some(a) = q.auth.as_deref() {
+        return people::auth_first(v, &headers, peer_ip, tls.is_some(), a, up);
+    }
     let bearer = idn_web::bearer(&headers);
     // Who a Bearer is, asked off the runtime that carries everyone's sound (the store, the
     // host's users: a round trip on Postgres), as the link asks it.
@@ -347,8 +358,8 @@ async fn ws(
     } else if let Some(Ok((_, who))) =
         identified.filter(|r| r.as_ref().is_ok_and(|(kind, _)| kind.needs_https()))
     {
-        // A handset (§V.13), or a Site Manager site token for Voice (an app's,
-        // `app:voice`), who it is as the link takes it: an app, not a page (a browser
+        // A handset (§V.13), a person the site's program signed in, or a Site Manager
+        // site token for Voice (an app's, `app:voice`), who it is as the link takes it: an app, not a page (a browser
         // can't set this header on a WebSocket), so no Origin to check; never over plain
         // HTTP on the network (a secret in the clear, replayable).
         if !safe_for_handsets(&v, &headers, peer_ip, tls.is_some()) {
@@ -360,6 +371,8 @@ async fn ws(
             StatusCode::UNAUTHORIZED,
             "not an enrolled handset (revoked, or enrolled again)",
         );
+    } else if bearer.is_some_and(|t| t.starts_with(crate::hub::PERSON_PREFIX)) {
+        return err(StatusCode::UNAUTHORIZED, people::NOT_A_PERSON);
     } else if let Some(who) = signed_in_off_runtime(&v, &headers).await {
         // A signed-in browser's socket only from this server's own page (another site's
         // page would otherwise talk and listen as the user).
@@ -502,6 +515,24 @@ async fn me(
                 StatusCode::UNAUTHORIZED,
                 "not an enrolled handset (revoked, or enrolled again)",
             ),
+        };
+    }
+    if let Some(t) = idn_web::bearer(&headers).filter(|t| t.starts_with(crate::hub::PERSON_PREFIX))
+    {
+        if !safe_for_handsets(&v, &headers, peer.ip(), tls.is_some()) {
+            return needs_https(&v);
+        }
+        return match v.hub.person_by_credential(t) {
+            Some(p) => {
+                let who = v.hub.person_who(&p);
+                Json(json!({
+                    "name": who.name, "admin": false, "dispatch": v.hub.dispatch(&who),
+                    "person": {"id": p.assigned.id, "name": p.assigned.name},
+                    "expires_ms": p.expires_ms,
+                }))
+                .into_response()
+            }
+            None => err(StatusCode::UNAUTHORIZED, people::NOT_A_PERSON),
         };
     }
     match user_of(&v, &headers) {
@@ -827,46 +858,6 @@ async fn settings_put(
         }
         Err(e) => bad(e),
     }
-}
-
-#[derive(Deserialize)]
-struct RecQuery {
-    #[serde(default)]
-    since_ms: i64,
-}
-
-async fn recordings(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    Query(q): Query<RecQuery>,
-) -> Response {
-    if let Err(e) = admin(&v, &headers) {
-        return e;
-    }
-    match v.hub.store.transmissions_since(q.since_ms, 1000, |_| true) {
-        Ok(list) => Json(json!(list)).into_response(),
-        Err(e) => bad(e),
-    }
-}
-
-async fn recording_remove(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    Path(id): Path<u64>,
-) -> Response {
-    if !asked_here(&headers) {
-        return not_here();
-    }
-    let who = match admin(&v, &headers) {
-        Ok(u) => u,
-        Err(e) => return e,
-    };
-    let _ = v.hub.store.remove_transmission(id);
-    crate::record::remove(&v.hub.dir, id);
-    v.hub
-        .host
-        .audit(&who.name, "voice.recording.remove", json!({"id": id}));
-    Json(json!({})).into_response()
 }
 
 // ---- programs (§V.10)

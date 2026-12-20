@@ -1880,7 +1880,7 @@ WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its 
   `machine:NAME/service` (that machine's service, relayed; it sees
   `{"from": {"fp", "name"}}`) or `handler` (the hosting program's); `@tags`: only machines
   with one of these tags (`role=stage`, or `role` for any value). In-process:
-  `server::Config::services` (`Service { name, target: Target::Tcp | Machine | Handler,
+  `server::Config::link.services` (`Service { name, target: Target::Tcp | Machine | Handler,
   tags }`) and `link().serve_streams(name, class, |StreamIncoming { machine, name, service,
   payload, stream }| …)` (a service of that name in the list sets its tags; without one,
   every machine may; `class` its side's place on the link unless the opener asked
@@ -1934,7 +1934,7 @@ Files of any size up to the limits, in the background, resumable, both ways; kep
   `IDN_FILES_MAX_GB` (100, the store in all: 507 when a new upload or offer doesn't fit),
   `IDN_FILE_RATE` (bytes per second each way; off by default), `IDN_FILE_FETCHES` (4 at
   once per machine each way). File streams have the lowest priority on a QUIC link.
-  In-process: `server::Config::{file_max_gb, files_max_gb, file_rate, file_fetches}`,
+  In-process: `server::Config::files.{max_gb, store_max_gb, rate, fetches}`,
   `SiteManager::{put_file, files, file, delete_file, offer_file}`.
 
 ### A machine's screen (idn-site-manager.md §SM.10.8)

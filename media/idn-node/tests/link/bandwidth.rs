@@ -8,7 +8,7 @@ use common::{dir, free_tcp, free_udp, wait};
 
 use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_site_manager::link::server::{
-    Config, LinkNeedChange, LinkTest, Machine, SiteManager, TestRefused,
+    Config, Door, LinkNeedChange, LinkTest, Listen, Machine, OffSite, SiteManager, TestRefused,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -32,14 +32,23 @@ impl Hub {
         let (http, udp) = (free_tcp(), free_udp());
         let mut cfg = Config {
             data_dir: dir.to_owned(),
-            quic: quic.then(|| format!("127.0.0.1:{udp}").parse().unwrap()),
-            public_urls: vec![if quic {
-                format!("idn://127.0.0.1:{udp}")
+            door: if quic {
+                Door::Own(format!("127.0.0.1:{udp}").parse().unwrap())
             } else {
-                format!("ws://127.0.0.1:{http}/idn/link")
-            }],
-            mqtt: None,
-            stun: Vec::new(),
+                Door::None
+            },
+            listen: Listen {
+                public_urls: vec![if quic {
+                    format!("idn://127.0.0.1:{udp}")
+                } else {
+                    format!("ws://127.0.0.1:{http}/idn/link")
+                }],
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..OffSite::default()
+            },
             ..Config::default()
         };
         f(&mut cfg);
@@ -136,9 +145,9 @@ impl Hub {
 fn both_ways_within_the_byte_cap(quic: bool) {
     let d = dir(if quic { "bw-cap-quic" } else { "bw-cap-ws" });
     let hub = Hub::start(&d.join("hub"), quic, |c| {
-        c.link_test_bytes = 1 << 20;
-        c.link_test_time = Duration::from_secs(10);
-        c.link_sample = Duration::from_secs(2);
+        c.link.test_mb = 1;
+        c.link.test_time = Duration::from_secs(10);
+        c.link.sample = Duration::from_secs(2);
     });
     let (n, fp) = hub.join(&d, "FAR-PC");
     assert_eq!(
@@ -223,8 +232,8 @@ fn a_link_test_on_quic_keeps_to_its_byte_cap() {
 fn a_link_test_keeps_to_its_time_limit_and_runs_once_at_a_time() {
     let d = dir("bw-time");
     let hub = Hub::start(&d.join("hub"), false, |c| {
-        c.link_test_bytes = 1 << 30;
-        c.link_test_time = Duration::from_millis(300);
+        c.link.test_mb = 1024;
+        c.link.test_time = Duration::from_millis(300);
     });
     let (n, fp) = hub.join(&d, "FAR-PC");
     // No such machine, and one that isn't on the link.
@@ -269,8 +278,8 @@ fn a_link_test_keeps_to_its_time_limit_and_runs_once_at_a_time() {
 fn a_test_under_what_is_needed_tells_site_link_slow() {
     let d = dir("bw-slow");
     let hub = Hub::start(&d.join("hub"), false, |c| {
-        c.link_test_bytes = 256 << 10;
-        c.link_test_time = Duration::from_secs(2);
+        c.link.test_mb = 1;
+        c.link.test_time = Duration::from_secs(2);
     });
     let (n, fp) = hub.join(&d, "FAR-PC");
     let need = hub

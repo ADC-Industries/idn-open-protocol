@@ -14,7 +14,7 @@ impl SiteManager {
     /// reaches it with its Node's link (`LinkHandle::library` of a hosted Node). Each
     /// operation is one stream, the file transfers sent behind everything else on the
     /// link. Every machine of the site may, unless a service named
-    /// [`SERVICE`] in [`Config::services`] (target `handler`) says which by their tags.
+    /// [`SERVICE`] in [`LinkLimits::services`] (target `handler`) says which by their tags.
     /// The library isn't kept open by this: it ends with the program's last handle, and
     /// is no longer served then.
     pub fn serve_library(&self, library: &Arc<LibraryServer>) -> io::Result<()> {

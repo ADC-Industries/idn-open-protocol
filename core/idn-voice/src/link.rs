@@ -23,8 +23,9 @@ pub(crate) use idn_voice_audio::link::{KIND_JSON, KIND_SOUND};
 pub(crate) const DONE: u32 = 0;
 const REFUSED: u32 = 1;
 pub(crate) const PROTOCOL: u32 = 2;
-/// The stream and the `auth` frame come within this long, both together (§V.14).
-const AUTH_WITHIN: Duration = Duration::from_secs(10);
+/// The stream and the `auth` frame come within this long, both together (§V.14); a
+/// WebSocket's first message too, where it signs in by it.
+pub(crate) const AUTH_WITHIN: Duration = Duration::from_secs(10);
 /// What a client may send ahead of Voice's reading on the whole connection, and what
 /// Voice holds unacknowledged (a slow client's backlog stays in Voice's own queue, which
 /// drops what is too old, not in QUIC's). Its one stream holds at most the door's stream
@@ -45,6 +46,43 @@ pub struct LinkOffer {
     pub addrs: Vec<String>,
     /// The SHA-256 of the listener's certificate, `AA:BB:…`: what clients pin.
     pub cert_sha256: String,
+    /// The TLS server name clients send (the site's name on IDN's link, idn-link.md
+    /// §L.4.1): on a door several sites share it picks this site's Voice. `None`: any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+/// The TLS server name handsets send to Voice's QUIC, and how the door takes it
+/// ([`Voice::serve_link`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LinkName {
+    /// None told: the door gives Voice every connection of its ALPN.
+    #[default]
+    None,
+    /// Told to handsets (the offer's `server_name`) on a door of the site's own: Voice
+    /// gets every connection of its ALPN, whatever name it sends.
+    Told(String),
+    /// Told, on a door several sites share: Voice gets only the connections that send it
+    /// (compared in lower case); others are the other sites'.
+    Routed(String),
+}
+
+impl LinkName {
+    /// The name handsets are told; `None`: none.
+    pub fn told(&self) -> Option<&str> {
+        match self {
+            LinkName::None => None,
+            LinkName::Told(n) | LinkName::Routed(n) => Some(n),
+        }
+    }
+
+    /// The site the door gives Voice's connections for; `None`: any.
+    fn routed(&self) -> Option<String> {
+        match self {
+            LinkName::Routed(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Voice's service on the site's door; dropped, it stops taking connections and Voice's
@@ -182,14 +220,16 @@ pub(crate) async fn read_frame(r: &mut quinn::RecvStream) -> io::Result<Option<(
 impl Voice {
     /// Serves Voice over IDN's link on the site's `door` (idn-nat.md §NAT.6), ALPN
     /// `idn-voice/1`, presenting `certs` (Voice's HTTPS certificate: one pin for both),
-    /// whose SHA-256 is `cert_sha256` (hex, with or without colons); connections run on
-    /// `rt`. Hold what it returns: dropped, Voice leaves the door. Offered to clients while
-    /// the site's `link` setting is on.
+    /// whose SHA-256 is `cert_sha256` (hex, with or without colons), the TLS server name
+    /// handsets send as `name` says (on a door several sites share: the site's, which
+    /// picks this Voice); connections run on `rt`. Hold what it returns: dropped, Voice
+    /// leaves the door. Offered to clients while the site's `link` setting is on.
     pub fn serve_link(
         &self,
         door: &Arc<idn_nat::door::Door>,
         certs: Arc<dyn rustls::server::ResolvesServerCert>,
         cert_sha256: &str,
+        name: &LinkName,
         rt: &tokio::runtime::Handle,
     ) -> io::Result<VoiceLink> {
         let pin = crate::model::fingerprint_text(cert_sha256)
@@ -206,6 +246,7 @@ impl Voice {
             }),
             // The same every time (one resolver, asked at each handshake: a certificate it
             // renews counts there), so asked once.
+            site: name.routed(),
             tls_changes: Some(idn_nat::door::TlsChanges::new()),
             // One stream both ways (no one-way streams), bytes ahead each way, and the
             // site's idle timeout (`idle_timeout_s`: roaming handsets stay silent longer
@@ -248,7 +289,7 @@ impl Voice {
             .abort_handle();
         let offer = self
             .hub
-            .set_link_offer(self.link_offer_at(Some((port, &pin))));
+            .set_link_offer(self.link_offer_at(Some((port, &pin)), name.told().map(str::to_owned)));
         Ok(VoiceLink {
             port,
             cert_sha256: pin,
@@ -263,15 +304,20 @@ impl Voice {
     /// there (hex, with or without colons); `None`: not offered. For a host whose own link
     /// listener hands `idn-voice/1` connections to [`Voice::serve_link_connection`].
     pub fn offer_link(&self, at: Option<(u16, &str)>) {
-        self.hub.set_link_offer(self.link_offer_at(at));
+        self.hub.set_link_offer(self.link_offer_at(at, None));
     }
 
-    fn link_offer_at(&self, at: Option<(u16, &str)>) -> Option<LinkOffer> {
+    fn link_offer_at(
+        &self,
+        at: Option<(u16, &str)>,
+        server_name: Option<String>,
+    ) -> Option<LinkOffer> {
         at.and_then(|(port, fp)| {
             Some(LinkOffer {
                 port,
                 addrs: addrs(port, self.urls().iter().map(String::as_str)),
                 cert_sha256: crate::model::fingerprint_text(fp)?,
+                server_name,
             })
         })
     }
@@ -310,8 +356,9 @@ impl Voice {
             }
             _ => None,
         };
-        let Some(auth) = auth.filter(|a| a["t"] == "auth") else {
-            return refuse(&conn, &mut send, "the first frame is auth").await;
+        let auth = match crate::http::people::auth_message(auth) {
+            Ok(a) => a,
+            Err(why) => return refuse(&conn, &mut send, why).await,
         };
         if !self.hub.settings().link {
             return refuse(
@@ -321,29 +368,12 @@ impl Voice {
             )
             .await;
         }
-        let credential = auth["credential"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        // Who it is as the WebSocket takes a Bearer (no cookies or guests over the link),
-        // asked off the runtime (the store, the host's users: a round trip on Postgres).
-        let v = self.clone();
-        let who = tokio::task::spawn_blocking(move || crate::http::identify(&v, &credential))
-            .await
-            .unwrap_or(Err(crate::http::NOT_OURS));
-        let who = match who {
-            Ok((_, who)) => who,
-            Err(why) => return refuse(&conn, &mut send, why).await,
+        // Who it is as the WebSocket takes a Bearer (no cookies or guests over the link;
+        // QUIC is TLS, so every credential crosses it).
+        let signed = match crate::http::people::sign_in(self, &auth, true).await {
+            Ok(s) => s,
+            Err(why) => return refuse(&conn, &mut send, &why).await,
         };
-        let resume = auth["resume"]
-            .as_str()
-            .map(str::to_owned)
-            .filter(|_| who.handset.is_some());
-        let have = auth["have"]
-            .as_str()
-            .map(str::to_owned)
-            .filter(|_| resume.is_some());
         // Signed in: no longer counted among the connections still proving who they are.
         drop(pending);
         crate::session::run(
@@ -352,10 +382,10 @@ impl Voice {
                 Reader::Link(recv, conn.clone()),
                 Writer::Link(send, conn.clone()),
             ),
-            who,
+            signed.who,
             peer,
-            resume,
-            have,
+            signed.resume,
+            signed.have,
         )
         .await;
         // (A `bye` sent: read before the close, as an error is.)

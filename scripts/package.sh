@@ -255,7 +255,7 @@ cp "$LB/libidn_audio_plugins.so" "$H/IDN.vst3/Contents/x86_64-linux/IDN.so"
 for x in decode_bench compose_bench avsync stream_log beep_offset audio_chain gpu_recv; do
   if [ -f "$LB/examples/$x" ]; then cp "$LB/examples/$x" "$H/"; else echo "package.sh: $x didn't build (left out)" >&2; fi
 done
-for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link site_viewer helper_host; do
+for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link site_viewer helper_host handset; do
   [ -f "$LB/examples/$x" ] && cp "$LB/examples/$x" "$H/"
 done
 cp $K/h264/uhd.h264 $K/h264/uhd_1slice.h264 $K/h264/uhd.mp4 "$H/"
@@ -429,6 +429,17 @@ if [ -n "$NAPI_ON" ]; then
   [ "$(tar -xzOf "$NAPI" package/BUILD.txt 2>/dev/null)" = "$TAG" ] \
     || { echo "package: $NAPI isn't build $TAG" >&2; exit 1; }
   cp "$NAPI" "$OUT/"
+  # The browser Voice library beside it: plain JavaScript, packed as it is in the source
+  # (nothing is built), with the tag it was packed for.
+  WEB="$STAGE/voice-web"
+  rm -rf "$WEB" "$OUT"/adc-industries-idn-voice-web-*.tgz
+  mkdir -p "$WEB"
+  cp -r media/idn-voice-web/index.js media/idn-voice-web/index.d.ts media/idn-voice-web/src \
+    media/idn-voice-web/README.md media/idn-voice-web/package.json "$WEB/"
+  echo "$TAG" > "$WEB/BUILD.txt"
+  (cd "$WEB" && npm pack --silent --pack-destination "$OUT" > /dev/null)
+  [ -f "$OUT/adc-industries-idn-voice-web-$VER.tgz" ] \
+    || { echo "package: no browser Voice library packed" >&2; exit 1; }
 fi
 # The Android libraries (AARs: display, in-ear monitoring) and their test apps (the lab's,
 # in the handoff).

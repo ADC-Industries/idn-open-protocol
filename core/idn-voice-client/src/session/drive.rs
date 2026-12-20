@@ -218,6 +218,7 @@ fn take_over(
     live: &mut Liveness,
 ) -> Handled {
     *conn = next;
+    sh.busy.lock_ok().reset();
     *net_at = sh.net_gen.load(Ordering::SeqCst);
     *live = Liveness::new(Instant::now(), sh.written.load(Ordering::Relaxed));
     requeue(sh);
@@ -293,13 +294,17 @@ pub(super) async fn drive(
             }
             return bye_end(why, start.elapsed() < LIVED);
         }
-        let quic_retry = conn.transport == Transport::WebSocket
-            && candidate.is_none()
-            && sh.has_quic_target();
+        let quic_retry =
+            conn.transport == Transport::WebSocket && candidate.is_none() && sh.has_quic_target();
         let retry_at = retry.due().map(Instant::from_std);
         let (waiting, unconfirmed, p, oldest_ping) = {
             let ob = sh.outbox.lock_ok();
-            (ob.waiting() > 0, ob.unconfirmed(), ob.pace(), ob.oldest_ping())
+            (
+                ob.waiting() > 0,
+                ob.unconfirmed(),
+                ob.pace(),
+                ob.oldest_ping(),
+            )
         };
         // The frame length changed (set at a talk's start): a backlog at its pace.
         if p != pace_period {
@@ -416,9 +421,22 @@ pub(super) async fn drive(
             }
             r = finished(&mut candidate) => {
                 candidate = None;
-                if let Some(Ok(next)) = r {
+                match r {
                     // On QUIC now; the WebSocket is let go without a word.
-                    h = take_over(sh, &mut conn, next, &mut net_at, &mut live);
+                    Some(Ok(next)) => {
+                        h = take_over(sh, &mut conn, next, &mut net_at, &mut live);
+                    }
+                    // QUIC's port had no room now: tried again soon, not at the next
+                    // `link_retry_s`, a few times in a row.
+                    Some(Err(Refused::Busy { .. })) => {
+                        let soon = sh.busy.lock_ok().busy();
+                        if let Some(wait) = soon {
+                            retry.try_at((Instant::now() + wait).into_std());
+                        }
+                    }
+                    _ => {
+                        sh.busy.lock_ok().reset();
+                    }
                 }
             }
         }
@@ -479,9 +497,15 @@ mod tests {
         assert_eq!(live.dead_at(None, &link), Some(t + Duration::from_secs(3)));
         // The oldest of a ping and the blocked writer.
         let p = (t + Duration::from_secs(2), 1_000);
-        assert_eq!(live.dead_at(Some(p), &link), Some(t + Duration::from_secs(3)));
+        assert_eq!(
+            live.dead_at(Some(p), &link),
+            Some(t + Duration::from_secs(3))
+        );
         live.pinged(Some(p), p.0, 1_000);
-        assert_eq!(live.dead_at(Some(p), &link), Some(p.0 + Duration::from_secs(3)));
+        assert_eq!(
+            live.dead_at(Some(p), &link),
+            Some(p.0 + Duration::from_secs(3))
+        );
     }
 
     /// A `bye` while QUIC is tried: a resume there, or a fresh session there that took
@@ -495,9 +519,18 @@ mod tests {
         assert!(!moved_to_candidate("this handset was revoked"));
         // Without a candidate: a take-over just after connecting is resumed, a later one
         // ends the session; the resumable reasons are resumed.
-        assert!(matches!(bye_end(bye::TAKEN_OVER.into(), true), End::Dropped(_)));
-        assert!(matches!(bye_end(bye::TAKEN_OVER.into(), false), End::Bye(_)));
-        assert!(matches!(bye_end(bye::BEHIND.into(), false), End::Dropped(_)));
+        assert!(matches!(
+            bye_end(bye::TAKEN_OVER.into(), true),
+            End::Dropped(_)
+        ));
+        assert!(matches!(
+            bye_end(bye::TAKEN_OVER.into(), false),
+            End::Bye(_)
+        ));
+        assert!(matches!(
+            bye_end(bye::BEHIND.into(), false),
+            End::Dropped(_)
+        ));
         assert!(matches!(
             bye_end("this handset was revoked".into(), true),
             End::Bye(_)

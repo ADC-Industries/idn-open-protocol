@@ -105,9 +105,9 @@ pub struct LinkComponent {
     pub api_key: String,
     /// The rest: QUIC, the addresses tokens give machines, STUN, port mapping, the
     /// broker's TCP port when the Site Manager has no API to keep it, commands over MQTT.
-    /// Its `data_dir`, `authority`, `store` and `users` are the Site Manager's
-    /// ([`Config::dir`], its site authority, its one store and its users), whatever they
-    /// say here.
+    /// Its `data_dir` is the Site Manager's ([`Config::dir`]), whatever it says here; its
+    /// site authority, store, users, event log and update manager are the Site
+    /// Manager's too.
     pub server: crate::link::server::Config,
 }
 

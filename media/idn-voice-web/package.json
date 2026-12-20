@@ -1,0 +1,33 @@
+{
+  "name": "@adc-industries/idn-voice-web",
+  "version": "0.4.41",
+  "description": "IDN Voice in the browser: a client library with no user interface (control WebSocket, Opus through WebCodecs, playback through an AudioWorklet)",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "author": "ADC Industries",
+  "type": "module",
+  "main": "index.js",
+  "module": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./worklet.js": "./src/worklet.js"
+  },
+  "sideEffects": false,
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "src/",
+    "README.md",
+    "BUILD.txt"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-force-exit \"tests/*.test.js\""
+  }
+}

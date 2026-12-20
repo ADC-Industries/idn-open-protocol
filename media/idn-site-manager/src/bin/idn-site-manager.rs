@@ -58,6 +58,11 @@
 //!   `IDN_HTTP`, `IDN_STUN`, `IDN_LOG_JSON` (on) and `IDN_TRUST_PROXY` (the default of a
 //!   tenant that names none) stay the process's. SIGHUP reads the file again: tenants
 //!   gone from it are stopped, new ones started; one still there is left as it runs.
+//!   The file's own `"quic"` (and `"quic_public"`) is a UDP port tenants share: a
+//!   tenant's `"quic": "shared"` takes its machines' QUIC links there, each told apart
+//!   by its site's name. The door's STUN and port mapping are the process's
+//!   (`IDN_STUN`, `IDN_PORTMAP…`), its limits `IDN_DOOR_HANDSHAKES` and
+//!   `IDN_DOOR_HANDSHAKES_PER_SITE`; it is read at the start only.
 //!
 //! Commands (the folder `IDN_DATA`, else the service's; the server stopped):
 //!
@@ -99,7 +104,7 @@
 use idn_common::switches;
 use idn_site_manager::config::{self, SmConfig};
 use idn_site_manager::link::on_off;
-use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
+use idn_site_manager::link::server::{Config, Door, Listen, SidecarOptions, SiteManager};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -214,10 +219,8 @@ fn admin_password_flags(rest: &[String]) -> Option<(bool, bool, Option<Vec<Strin
         } else if a == "--revoke-tokens" {
             i += 1;
             Some(rest.get(i)?.as_str())
-        } else if let Some(v) = a.strip_prefix("--revoke-tokens=") {
-            Some(v)
         } else {
-            return None;
+            Some(a.strip_prefix("--revoke-tokens=")?)
         };
         if let Some(ids) = ids {
             revoke.get_or_insert_with(Vec::new).extend(
@@ -483,12 +486,15 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     let sm = SiteManager::start(
         Config {
             data_dir: data.clone(),
-            quic,
-            public_urls: public_urls.clone(),
-            mqtt,
-            mqtt_commands: config.mqtt_commands.value,
-            sidecar: Some(sidecar_options),
-            http: Some(config.http.value),
+            door: quic.map_or(Door::None, Door::Own),
+            listen: Listen {
+                public_urls: public_urls.clone(),
+                mqtt,
+                mqtt_commands: config.mqtt_commands.value,
+                http: Some(config.http.value),
+                ..Listen::default()
+            },
+            endpoint: Some(sidecar_options),
             ..Config::default()
         }
         .link_from_env()?,
@@ -719,18 +725,52 @@ mod tenants {
     use super::*;
     use idn_site_manager::link::kept_api_key;
     use idn_site_manager::link::private_volume;
+    use idn_site_manager::link::server::{
+        DoorOptions, FilesSet, InboxSet, LinkSet, OffSite, SharedDoor, StoreAt,
+    };
     use idn_site_manager::link::tenants::{TenantOptions, Tenants, normal_host};
     use idn_web::TrustedProxies;
     use std::collections::BTreeSet;
     use std::io;
     use std::net::IpAddr;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
-    /// The tenants file: `{"tenants": [ … ]}`.
+    /// The tenants file: `{"tenants": [ … ]}`, and the door they may share.
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
+        /// A UDP address for QUIC that tenants share (each machine's connection goes to
+        /// the tenant whose site it names): a tenant's `"quic": "shared"` uses it. Read at
+        /// the start only.
+        #[serde(default)]
+        quic: Option<SocketAddr>,
+        /// Where machines on the WebSocket may reach that door: `host:port` addresses, in
+        /// the order they try them, at most 8. Read at the start only.
+        #[serde(default)]
+        quic_public: Vec<String>,
         tenants: Vec<Entry>,
+    }
+
+    /// A tenant's QUIC: a UDP address of its own, or the file's shared door.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Quic {
+        Own(SocketAddr),
+        Shared,
+    }
+
+    impl<'de> serde::Deserialize<'de> for Quic {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Quic, D::Error> {
+            let s = <String as serde::Deserialize>::deserialize(d)?;
+            if s.trim().eq_ignore_ascii_case("shared") {
+                return Ok(Quic::Shared);
+            }
+            s.trim().parse().map(Quic::Own).map_err(|_| {
+                serde::de::Error::custom(format!(
+                    "quic {s:?}: an address (host:port) or \"shared\""
+                ))
+            })
+        }
     }
 
     /// One tenant in the file.
@@ -754,12 +794,13 @@ mod tenants {
         /// The folders its snapshots may be written into.
         #[serde(default)]
         snapshot_dirs: Vec<PathBuf>,
-        /// Its own UDP address for QUIC links (none: WebSocket only). QUIC can't be routed
-        /// by host: IDN's TLS names no site, so each tenant needs its own port.
+        /// QUIC links (none: WebSocket only): a UDP address of its own, or `"shared"`: the
+        /// file's door, which its machines reach by its site's name.
         #[serde(default)]
-        quic: Option<SocketAddr>,
-        /// Where machines on the WebSocket may reach that port: `host:port` addresses (as
-        /// forwarded, a VPN's), in the order they try them, at most 8.
+        quic: Option<Quic>,
+        /// Where machines on the WebSocket may reach its own port: `host:port` addresses
+        /// (as forwarded, a VPN's), in the order they try them, at most 8. None on the
+        /// shared door (the file's `quic_public` are the door's).
         #[serde(default)]
         quic_public: Vec<String>,
         /// The tunnels or proxies whose forwarded-address headers are believed (none
@@ -776,6 +817,15 @@ mod tenants {
         /// Its schema when `IDN_STORE` is Postgres (needed then, each tenant's own).
         #[serde(default)]
         schema: Option<String>,
+        /// Its own inbox limits (left out: the process's).
+        #[serde(default)]
+        inbox: InboxSet,
+        /// Its own large files' limits (left out: the process's).
+        #[serde(default)]
+        files: FilesSet,
+        /// Its own machine links' limits (left out: the process's).
+        #[serde(default)]
+        link: LinkSet,
     }
 
     fn yes() -> bool {
@@ -783,7 +833,7 @@ mod tenants {
     }
 
     /// The tenants file read and checked: no host or volume twice.
-    fn load(file: &Path) -> io::Result<Vec<Entry>> {
+    fn load(file: &Path) -> io::Result<File> {
         let b = std::fs::read(file)
             .map_err(|e| idn_common::err::other(format_args!("{}: {e}", file.display())))?;
         let f: File = serde_json::from_slice(&b)
@@ -821,15 +871,39 @@ mod tenants {
                 _ => {}
             }
         }
-        Ok(f.tenants)
+        Ok(f)
     }
 
-    /// Starts a tenant's Site Manager and adds it.
+    /// The file's shared door opened, when it names one: its public addresses the file's,
+    /// STUN and port mapping the process's (`IDN_STUN`, `IDN_PORTMAP…`), its handshake
+    /// limits `IDN_DOOR_HANDSHAKES` and `IDN_DOOR_HANDSHAKES_PER_SITE`.
+    fn open_door(f: &File, base: &Config) -> io::Result<Option<Arc<SharedDoor>>> {
+        let Some(addr) = f.quic else {
+            if !f.quic_public.is_empty() {
+                say("quic_public at the top of the tenants file does nothing without quic");
+            }
+            return Ok(None);
+        };
+        let mut opts = DoorOptions {
+            timings: base.link.timings.clone(),
+            ..Default::default()
+        };
+        opts.from_env()?;
+        let off_site = OffSite {
+            quic_public: f.quic_public.clone(),
+            ..base.off_site.clone()
+        };
+        SharedDoor::open(addr, off_site, opts).map(Some)
+    }
+
+    /// Starts a tenant's Site Manager and adds it. `"shared"` without the file's door, or
+    /// with its own `quic_public`, is refused.
     async fn add(
         tenants: &Tenants,
         e: &Entry,
         base: &Config,
         env_trust: &TrustedProxies,
+        door: Option<&Arc<SharedDoor>>,
     ) -> io::Result<()> {
         private_volume(&e.data)?;
         let api_key = match (&e.api_key, &e.api_key_file) {
@@ -851,38 +925,28 @@ mod tenants {
         let quic_public = idn_nat::punch::public_list(&e.quic_public).map_err(|why| {
             idn_common::err::invalid_input(format!("tenant {}: quic_public: {why}", e.host))
         })?;
+        let door = match (e.quic, door) {
+            (Some(Quic::Shared), None) => {
+                return Err(idn_common::err::invalid_input(
+                    "quic \"shared\": the tenants file has no quic of its own to share",
+                ));
+            }
+            (Some(Quic::Shared), Some(_)) if !quic_public.is_empty() => {
+                return Err(idn_common::err::invalid_input(
+                    "quic_public with quic \"shared\": the door's are set at the top of the file",
+                ));
+            }
+            (Some(Quic::Shared), Some(d)) => Door::Shared(d.clone()),
+            (Some(Quic::Own(a)), _) => Door::Own(a),
+            (None, _) => Door::None,
+        };
         if e.public_urls.is_empty() {
             say(&format!(
                 "tenant {}: no public_urls: its tokens won't tell machines where to connect",
                 e.host
             ));
         }
-        let sm = SiteManager::start(Config {
-            data_dir: e.data.clone(),
-            quic: e.quic,
-            public_urls: e.public_urls.clone(),
-            mqtt: None,
-            // The tenant's own, never `IDN_QUIC_PUBLIC` (another tenant's port).
-            quic_public,
-            sidecar: Some(SidecarOptions {
-                revocations_first: e.revocations_first,
-                voice: false,
-                voice_https: None,
-            }),
-            // Never the process's DDNS updater: a tenant's names are its own business.
-            ddns: None,
-            tunnel: None,
-            // The tenant's own, never `IDN_SNAPSHOT_DIR` (shared by every tenant).
-            snapshot_dirs: e.snapshot_dirs.clone(),
-            store_schema: e
-                .schema
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            ..base.clone()
-        })
-        .await?;
+        let sm = SiteManager::start(config_of(e, base, door, quic_public)).await?;
         let trust = TrustedProxies {
             loopback: e.trust_loopback,
             addrs: e
@@ -899,23 +963,81 @@ mod tenants {
             "tenant {}: site CA {}, QUIC {}, machines reach it at {}",
             e.host,
             sm.ca_fingerprint(),
-            e.quic.map_or("off".into(), |q| q.to_string()),
+            match (e.quic, sm.door_site_name()) {
+                (Some(Quic::Own(a)), _) => a.to_string(),
+                (Some(Quic::Shared), Some(site)) => format!("on the shared door as {site}"),
+                _ => "off".into(),
+            },
             e.public_urls.join(", ")
         ));
         Ok(())
     }
 
+    /// A tenant's settings: the process's (`base`) with the tenant's own over them, its
+    /// door and QUIC addresses (`quic_public`) checked already. Ranges are checked at its
+    /// start.
+    fn config_of(e: &Entry, base: &Config, door: Door, quic_public: Vec<String>) -> Config {
+        let mut c = Config {
+            data_dir: e.data.clone(),
+            door,
+            listen: Listen {
+                public_urls: e.public_urls.clone(),
+                mqtt: None,
+                ..base.listen.clone()
+            },
+            off_site: OffSite {
+                // The tenant's own, never `IDN_QUIC_PUBLIC` (another tenant's port).
+                quic_public,
+                // Never the process's DDNS updater: a tenant's names are its own business.
+                ddns: None,
+                tunnel: None,
+                ..base.off_site.clone()
+            },
+            endpoint: Some(SidecarOptions {
+                revocations_first: e.revocations_first,
+                voice: false,
+                voice_https: None,
+            }),
+            // The tenant's own, never `IDN_SNAPSHOT_DIR` (shared by every tenant).
+            snapshot_dirs: e.snapshot_dirs.clone(),
+            store: StoreAt {
+                schema: e
+                    .schema
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                ..base.store.clone()
+            },
+            ..base.clone()
+        };
+        e.inbox.apply(&mut c.inbox);
+        e.files.apply(&mut c.files);
+        e.link.apply(&mut c.link);
+        c
+    }
+
     /// The file read again: tenants gone from it stopped and removed, new ones started;
     /// one still there left as it runs. A file that can't be read changes nothing.
     #[cfg(unix)]
-    async fn reload(file: &Path, tenants: &Tenants, base: &Config, env_trust: &TrustedProxies) {
-        let entries = match load(file) {
-            Ok(e) => e,
+    async fn reload(
+        file: &Path,
+        tenants: &Tenants,
+        base: &Config,
+        env_trust: &TrustedProxies,
+        door: Option<&Arc<SharedDoor>>,
+    ) {
+        let f = match load(file) {
+            Ok(f) => f,
             Err(e) => {
                 say(&format!("{e}: the tenants left as they are"));
                 return;
             }
         };
+        if f.quic.is_some() != door.is_some() {
+            say("the shared door (quic, quic_public) is read at the start only");
+        }
+        let entries = f.tenants;
         let wanted: BTreeSet<String> = entries
             .iter()
             .filter_map(|e| normal_host(&e.host))
@@ -929,7 +1051,7 @@ mod tenants {
         let running: BTreeSet<String> = tenants.hosts().into_iter().collect();
         for e in &entries {
             if normal_host(&e.host).is_some_and(|h| !running.contains(&h))
-                && let Err(err) = add(tenants, e, base, env_trust).await
+                && let Err(err) = add(tenants, e, base, env_trust, door).await
             {
                 say(&format!("tenant {}: not started: {err}", e.host));
             }
@@ -937,14 +1059,20 @@ mod tenants {
     }
 
     /// SIGHUP: the file read again (Unix; elsewhere at start only).
-    async fn reloads(file: PathBuf, tenants: Tenants, base: Config, env_trust: TrustedProxies) {
+    async fn reloads(
+        file: PathBuf,
+        tenants: Tenants,
+        base: Config,
+        env_trust: TrustedProxies,
+        door: Option<Arc<SharedDoor>>,
+    ) {
         #[cfg(unix)]
         {
             match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
                 Ok(mut hup) => {
                     while hup.recv().await.is_some() {
                         say("SIGHUP: the tenants file read again");
-                        reload(&file, &tenants, &base, &env_trust).await;
+                        reload(&file, &tenants, &base, &env_trust, door.as_ref()).await;
                     }
                 }
                 Err(e) => say(&format!(
@@ -953,7 +1081,7 @@ mod tenants {
             }
         }
         #[cfg(not(unix))]
-        let _ = (file, tenants, base, env_trust);
+        let _ = (file, tenants, base, env_trust, door);
         std::future::pending::<()>().await
     }
 
@@ -971,11 +1099,14 @@ mod tenants {
         }
         let env_trust = TrustedProxies::from_env();
         let tenants = Tenants::new();
-        let entries = load(file)?;
+        let f = load(file)?;
+        // The door tenants share: the process's; one that can't open stops the start.
+        let door = open_door(&f, &base)?;
+        let entries = f.tenants;
         // One tenant that can't start (a damaged volume, a QUIC port taken) doesn't keep
         // the others from serving: said, left out, tried again at the next SIGHUP.
         for e in &entries {
-            if let Err(err) = add(&tenants, e, &base, &env_trust).await {
+            if let Err(err) = add(&tenants, e, &base, &env_trust, door.as_ref()).await {
                 say(&format!("tenant {}: not started: {err}", e.host));
             }
         }
@@ -1006,7 +1137,13 @@ mod tenants {
             let _ = gone.wait_for(|g| *g).await;
         })
         .into_future();
-        let reloading = reloads(file.to_owned(), tenants.clone(), base, env_trust);
+        let reloading = reloads(
+            file.to_owned(),
+            tenants.clone(),
+            base,
+            env_trust,
+            door.clone(),
+        );
         let stopping = async {
             match stop {
                 Some(rx) => {
@@ -1015,8 +1152,14 @@ mod tenants {
                 None => stopped().await,
             }
             say("stopping");
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(4), tenants.shutdown()).await;
+            // Then the shared door: its mapping on the router deleted, and closed.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                tenants.shutdown().await;
+                if let Some(d) = &door {
+                    d.shutdown().await;
+                }
+            })
+            .await;
             let _ = go.send(true);
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
             say("stopped (connections still open were cut)");

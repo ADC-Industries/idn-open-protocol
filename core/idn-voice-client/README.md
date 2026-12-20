@@ -240,6 +240,7 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
 ```json
 {"credential": "idnv1.h4kq2x7ma.n3…",
  "link": ["192.168.1.5:29203"], "link_cert_sha256": "3F:1A:…",
+ "link_server_name": "3f1a…(32 hex).site.idn",
  "urls": ["https://192.168.1.5:29203/voice", "https://voice.example.com/voice"],
  "cert_sha256": "3F:1A:…",
  "resume": "q3…", "have": "17:204,22:9",
@@ -247,7 +248,9 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
  "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
- "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
+ "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false,
+ "link_busy_first_ms": [1000, 5000], "link_busy_then_ms": [2000, 10000],
+ "link_busy_tries": 5}
 ```
 
 The enrolment or provisioning answer's fields keep their names: pass it with the
@@ -266,8 +269,12 @@ copy of the one before, so a frame the server dropped for a slow listener is reb
 from the next (out of the same 24 kbit/s). Opus adds FEC only from about 10 %; 0 turns
 it off. `listen` (default true): false lets sound that comes go at once (a talk-only
 app). The Site Manager's `GET /api/v1/voice` answer is read too (`https`, Voice's
-origin, `/voice` added; `link` as its object `{"port", "addrs", "cert_sha256"}`), so it
-may be passed with the credential added (`Config::from_voice_info` in Rust).
+origin, `/voice` added; `link` as its object `{"port", "addrs", "cert_sha256",
+"server_name"}`), so it may be passed with the credential added
+(`Config::from_voice_info` in Rust). `link_server_name` (or `link.server_name`): the TLS
+server name sent on the link, the site's name (below); else `hello`'s. The busy waits
+(`link_busy_first_ms`, `link_busy_then_ms`: `[least, most]`, 0–60000 each;
+`link_busy_tries`, 0–20): when QUIC's port, having no room now, is tried again (below).
 
 ## A talk through a dead zone
 
@@ -346,7 +353,10 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
   `hello.link.quic.cert_sha256`; no authority is ever asked. What `hello` says of the
   link (addresses and pin) is learnt only over a pinned connection: QUIC, or a WebSocket
   whose certificate matched `cert_sha256` (not over plain HTTP or a public authority's
-  certificate, where anyone in the path could say it). No client
+  certificate, where anyone in the path could say it). The TLS server name is the site's
+  name (`link_server_name`, else `hello.link.quic.server_name`; else the address's host):
+  on a UDP port several sites share it picks the site's Voice, and is never checked
+  against the certificate. No client
   certificate is needed (a throwaway Ed25519 one is shown if a listener asks); the first
   frame signs in: `{"t": "auth", "credential", "resume", "have", "app", "version"}`.
   One bidirectional stream; frames are a u32 little-endian length, a kind byte (0 JSON,
@@ -359,6 +369,11 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
   server's certificate must hash to `cert_sha256`; one that doesn't (or no pin) is
   checked against public authorities (a tunnel's certificate), as VOICE-CLIENT.md §3.2
   says.
+- **Busy**: a port with no room now closes the QUIC connection as busy (code `0x11`) or
+  refuses it. That isn't QUIC failing: QUIC is tried again after a random 1–5 s, then
+  2–10 s, up to 5 times in a row (`link_busy_*`), before the WebSocket; on the WebSocket
+  a busy try is tried again as soon, not at the next `link_retry_s`. So a rush of
+  handsets past a shared port's limit for one site all get in by themselves.
 - **Fallback and moving over**: QUIC that doesn't connect in `link_connect_ms` (3 s) →
   the WebSocket; on the WebSocket QUIC is tried every `link_retry_s` (60 s) and the
   session moves over (resumed) when it connects. `network_changed` moves QUIC to a new

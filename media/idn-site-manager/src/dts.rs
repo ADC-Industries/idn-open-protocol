@@ -108,6 +108,26 @@ fn health_is_the_engine_s() {
 }
 
 #[test]
+fn voice_message_is_the_engine_s() {
+    assert_eq!(
+        interface("VoiceMessage"),
+        schema_fields::<crate::link::server::sidecar::VoiceNotice>()
+    );
+}
+
+#[test]
+fn door_health_is_the_engine_s() {
+    assert_eq!(
+        interface("DoorHealth"),
+        schema_fields::<crate::link::server::sidecar::DoorHealth>()
+    );
+    assert_eq!(
+        interface("DoorTurnedAway"),
+        schema_fields::<crate::link::server::sidecar::DoorTurnedAway>()
+    );
+}
+
+#[test]
 fn hello_is_the_engine_s() {
     assert_eq!(
         interface("HelloMessage"),

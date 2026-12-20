@@ -149,11 +149,23 @@ impl Hub {
                     .answerable
                     .get(&(me.clone(), name.clone()))
                     .is_some_and(|t| t.elapsed() < ANSWER_WINDOW);
+                // Whom the talker's assignment lets it talk to (the site's program's);
+                // answering back into talk just had from them is always allowed.
+                if !answering && !people::reaches(&st, &who, who.direct.talk_to, name) {
+                    return Err("not allowed to talk to them directly".into());
+                }
                 if !answering {
                     // `None` only where the answer window closed between the read above
                     // and this lock: read it here instead of refusing a call that is
                     // allowed. Rare, so the hub's lock is still off the store in practice.
-                    let takes = takes_instant
+                    // Fixed by the one spoken to's assignment, else their own setting.
+                    let fixed = st
+                        .sessions
+                        .values()
+                        .filter(|x| x.who.answers_to(name))
+                        .find_map(|x| x.who.direct.instant_from);
+                    let takes = fixed
+                        .or(takes_instant)
                         .unwrap_or_else(|| self.store.user_settings(name).instant_from);
                     let allowed = match takes {
                         InstantFrom::Anyone => true,
@@ -261,9 +273,10 @@ impl Hub {
             );
         }
         let mut ev = json!({"event": "talk_start", "from": who.name, "target": target_json(&st, &target), "time_ms": start_ms});
+        // Who talks for good, as `talkers` gives it (null for a guest or a program).
+        ev["key"] = json!((who.user && who.feed.is_none()).then(|| who.key()));
         if let Some(h) = &who.handset {
             ev["handset"] = json!(h.name);
-            ev["key"] = json!(who.key());
         }
         self.host.publish("events", &ev, false);
         Ok(())
@@ -299,6 +312,12 @@ impl Hub {
             .get(&id)
             .map(|s| s.who.key().to_owned())
             .unwrap_or_default();
+        // (The event's: as `talkers` gives it, null for a guest or a program.)
+        let talker = st
+            .sessions
+            .get(&id)
+            .filter(|s| s.who.user && s.who.feed.is_none())
+            .map(|s| s.who.key().to_owned());
         self.finish_talk(t);
         // Every floor it holds (an all-call's in a channel it has left since too).
         st.floor.retain(|_, holder| *holder != id);
@@ -314,7 +333,7 @@ impl Hub {
         if let Some(s) = st.sessions.get(&id) {
             send(s, json!({"t": "talking", "on": false, "why": why, "n": n}));
         }
-        let mut ev = json!({"event": "talk_end", "from": name, "target": target_json(st, &target), "why": why, "time_ms": now_ms()});
+        let mut ev = json!({"event": "talk_end", "from": name, "key": talker, "target": target_json(st, &target), "why": why, "time_ms": now_ms()});
         if let Some(h) = handset {
             ev["handset"] = json!(h);
         }
@@ -580,7 +599,9 @@ const MAX_SEQ_GAP: u32 = 50;
 
 fn target_json(st: &State, t: &Target) -> Value {
     match t {
-        Target::Channel(c) => json!({"channel": st.channels.get(c).map(|c| c.name.clone())}),
+        Target::Channel(c) => {
+            json!({"channel": st.channels.get(c).map(|c| c.name.clone()), "channel_id": c})
+        }
         Target::All => json!({"all": true}),
         Target::User(n) => json!({"user": n}),
         Target::Call(c) => json!({"call": c}),

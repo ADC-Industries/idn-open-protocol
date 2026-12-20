@@ -165,25 +165,7 @@ impl SiteManager {
                 "actions can only be set in a machine's own files".into(),
             ));
         }
-        let mut warnings = Vec::new();
-        for d in &parsed.modbus {
-            for p in d.points.iter().filter(|p| p.writable) {
-                warnings.push(format!(
-                    "{}/{}: writable is ignored here (only a machine's own files can allow writes)",
-                    d.name, p.name
-                ));
-            }
-        }
-        if parsed.mqtt.is_some() {
-            warnings.push("[mqtt] is ignored here (it is set on the machine itself)".into());
-        }
-        // (idn-link.md §L.9.3: a pushed file can't open a machine's ports.)
-        if parsed.streams.is_some() || !parsed.service.is_empty() || !parsed.forward.is_empty() {
-            warnings.push(
-                "[streams], [[service]] and [[forward]] are ignored here (set on the machine itself)"
-                    .into(),
-            );
-        }
+        let warnings = pushed_warnings(&parsed);
         // (The store's commit off the runtime's workers.)
         let (sc, n, t) = (scope.clone(), name.to_owned(), text.to_owned());
         sidecar::blocking(self, move |sm| sm.0.settings.put(Kind::Module, &sc, &n, &t)).await?;
@@ -554,9 +536,58 @@ pub(crate) fn lan_settings(mut cfg: serde_json::Value) -> serde_json::Value {
     cfg
 }
 
+/// What a machine ignores in a pushed file `s`, as short texts for the caller (the
+/// machine's own files alone may carry these).
+fn pushed_warnings(s: &idn_link::config::Settings) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for d in &s.modbus {
+        for p in d.points.iter().filter(|p| p.writable) {
+            warnings.push(format!(
+                "{}/{}: writable is ignored here (only a machine's own files can allow writes)",
+                d.name, p.name
+            ));
+        }
+    }
+    if s.mqtt.is_some() {
+        warnings.push("[mqtt] is ignored here (it is set on the machine itself)".into());
+    }
+    // (idn-link.md §L.9.3: a pushed file can't open a machine's ports.)
+    if s.streams.is_some() || !s.service.is_empty() || !s.forward.is_empty() {
+        warnings.push(
+            "[streams], [[service]] and [[forward]] are ignored here (set on the machine itself)"
+                .into(),
+        );
+    }
+    // (A query may run on a connection the machine's own files name; a pushed file can't
+    // add one.)
+    for c in s.sql.iter().flat_map(|q| &q.connection) {
+        warnings.push(format!(
+            "sql: connection '{}' in a pushed file is ignored; connections come from the machine's own settings",
+            c.name
+        ));
+    }
+    warnings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pushed file's SQL connection is named in the answer as ignored; a file with
+    /// none says nothing.
+    #[test]
+    fn a_pushed_sql_connection_is_warned_about() {
+        let with: idn_link::config::Settings = toml::from_str(
+            "[sql]\nenabled = true\n[[sql.connection]]\nname = \"plant\"\ndriver = \"x\"\n",
+        )
+        .unwrap();
+        let w = pushed_warnings(&with);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("sql: connection 'plant'"), "{w:?}");
+        let without: idn_link::config::Settings =
+            toml::from_str("[sql]\nenabled = true\n").unwrap();
+        assert!(pushed_warnings(&without).is_empty());
+    }
 
     /// One definition, two ways (E6): the LAN's settings are the link's, less what the
     /// trust connection carries itself.

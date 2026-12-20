@@ -4,7 +4,7 @@
 
 use super::handsets::{CREDENTIAL_PREFIX, expired, same};
 use super::{FrameQueue, HandsetTag, Hub, Out, Sid, State, Who, is_dispatch, may, now_ms, send};
-use crate::model::{Driver, Handset};
+use crate::model::{Handset, UserSettings};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::hash::sha256_hex;
 use idn_open_protocol::random;
@@ -44,16 +44,22 @@ impl Hub {
             secret: h.secret_sha256.clone(),
         };
         match &h.driver {
-            Some(d) => Who {
-                name: d.name.clone(),
-                ident: Some(format!("driver:{}", d.id)),
-                user: true,
-                roles: d.roles.clone(),
-                handset: Some(tag),
-                granted: self.granted(d),
-                talk_off: h.talk_off.clone(),
-                ..Default::default()
-            },
+            Some(d) => {
+                let (granted, listen_only) = self.assigned(&d.channels);
+                Who {
+                    name: d.name.clone(),
+                    ident: Some(format!("driver:{}", d.id)),
+                    user: true,
+                    roles: d.roles.clone(),
+                    handset: Some(tag),
+                    granted,
+                    listen_only,
+                    talk_off: h.talk_off.clone(),
+                    talk_default: d.talk_default.clone(),
+                    direct: d.direct,
+                    ..Default::default()
+                }
+            }
             None => Who {
                 name: format!("Handset {}", h.name),
                 ident: Some(format!("handset:{}", h.id)),
@@ -64,24 +70,6 @@ impl Hub {
                 ..Default::default()
             },
         }
-    }
-
-    /// The channels a driver's assignment names, as they are now (by name, any case).
-    fn granted(&self, d: &Driver) -> Vec<u32> {
-        let st = self.st.lock_ok();
-        let mut ids: Vec<u32> = d
-            .channels
-            .iter()
-            .filter_map(|n| {
-                st.channels
-                    .values()
-                    .find(|c| c.name.eq_ignore_ascii_case(n.trim()))
-                    .map(|c| c.id)
-            })
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
     }
 
     fn handset_sessions(st: &State, id: &str) -> Vec<Sid> {
@@ -99,8 +87,9 @@ impl Hub {
             .is_some_and(|r| !r.revoked && !expired(r, now_ms()) && same(&r.secret_sha256, secret))
     }
 
-    /// Joins `sid` to its driver's channels it isn't in, noting them as the assignment's.
-    fn join_granted(&self, st: &mut State, sid: Sid, granted: &[u32]) {
+    /// Joins `sid` to its assignment's channels it isn't in (a driver's, a person's),
+    /// noting them as the assignment's.
+    pub(super) fn join_granted(&self, st: &mut State, sid: Sid, granted: &[u32]) {
         for &c in granted {
             let inside = st
                 .sessions
@@ -313,9 +302,10 @@ impl Hub {
         drop(st);
     }
 
-    /// Every connected driver's assigned channels found again (a channel renamed, made,
-    /// removed): each session follows its record.
+    /// Every connected driver's and person's assigned channels found again (a channel
+    /// renamed, made, removed): each session follows its record.
     pub(super) fn regrant(&self) {
+        self.regrant_people();
         let ids: BTreeSet<String> = self
             .st
             .lock_ok()
@@ -348,9 +338,37 @@ impl Hub {
         let dispatch = self.dispatch(&who);
         let mut st = self.st.lock_ok();
         for sid in Self::handset_sessions(&st, id) {
+            self.follow_locked(&mut st, sid, &who, &settings, dispatch);
+        }
+        Self::presence_changed(&mut st);
+    }
+
+    /// Session `sid` (a handset's, a person's) becomes `who`, as its record says now:
+    /// another person (a driver changed or cleared), or the same with another name, roles,
+    /// dispatch, default talk channel or direct-talk rules, has its talk and calls ended,
+    /// the channels the old assignment put it in left (another person's), those it may no
+    /// longer be in left, a fresh `hello`, its assignment's channels joined. The same
+    /// person otherwise: the assignment's channels followed (left where no longer assigned
+    /// and not otherwise allowed, joined where newly assigned, talk in each as it allows
+    /// now).
+    pub(super) fn follow_locked(
+        &self,
+        st: &mut State,
+        sid: Sid,
+        who: &Who,
+        settings: &UserSettings,
+        dispatch: bool,
+    ) {
+        {
             let old = st.sessions[&sid].who.clone();
             let same_person = old.key() == who.key();
-            if same_person && old.roles == who.roles && old.name == who.name {
+            if same_person
+                && old.roles == who.roles
+                && old.name == who.name
+                && old.host_dispatch == who.host_dispatch
+                && old.direct == who.direct
+                && old.talk_default == who.talk_default
+            {
                 // (Renamed handset, or its channels found again.)
                 if let Some(s) = st.sessions.get_mut(&sid) {
                     s.who = who.clone();
@@ -367,19 +385,22 @@ impl Hub {
                             s.by_driver.remove(&c);
                         }
                         // Joined through the assignment, never with its password: it
-                        // stays only if the handset may be there without it.
+                        // stays only if it may be there without it.
                         if st
                             .channels
                             .get(&c)
-                            .and_then(|ch| may(&who, ch, false))
+                            .and_then(|ch| may(who, ch, false))
                             .is_none()
                         {
-                            self.leave_locked(&mut st, sid, c, reason::talk::DRIVER_CHANGED);
+                            self.leave_locked(st, sid, c, reason::talk::DRIVER_CHANGED);
                         }
                     }
-                    self.join_granted(&mut st, sid, &who.granted);
+                    self.join_granted(st, sid, &who.granted);
                 }
-                if old.granted != who.granted || old.talk_off != who.talk_off {
+                if old.granted != who.granted
+                    || old.talk_off != who.talk_off
+                    || old.listen_only != who.listen_only
+                {
                     // Talk in each channel it is in as the assignment and its talk switches
                     // allow now: one no longer assigned may be listen-only for its roles,
                     // one switched off is (its talk there ends at once); one assigned it was
@@ -392,7 +413,7 @@ impl Hub {
                     };
                     let mine: Vec<u32> = st.sessions[&sid].channels.keys().copied().collect();
                     for c in mine {
-                        let Some(talk) = st.channels.get(&c).and_then(|ch| may(&who, ch, true))
+                        let Some(talk) = st.channels.get(&c).and_then(|ch| may(who, ch, true))
                         else {
                             continue;
                         };
@@ -400,23 +421,20 @@ impl Hub {
                             s.channels.insert(c, talk);
                         }
                         if !talk {
-                            self.talk_taken_locked(&mut st, sid, c, why);
+                            self.talk_taken_locked(st, sid, c, why);
                         }
                     }
                     // (Its `may_talk` in each channel, as it is now.)
                     if let Some(s) = st.sessions.get(&sid) {
-                        send(
-                            s,
-                            json!({"t": "channels", "channels": Self::channel_list(&st, &who)}),
-                        );
+                        send(s, super::people::channels_message(st, who));
                     }
                 }
-                continue;
+                return;
             }
-            self.stop_talk_locked(&mut st, sid, reason::talk::DRIVER_CHANGED);
+            self.stop_talk_locked(st, sid, reason::talk::DRIVER_CHANGED);
             let calls = st.calls_of(sid);
             for c in calls {
-                self.end_call_locked(&mut st, c, "driver changed");
+                self.end_call_locked(st, c, "driver changed");
             }
             // Every channel the old assignment put it in goes with it, Open and Guest
             // ones too.
@@ -426,7 +444,7 @@ impl Hub {
                 st.sessions[&sid].by_driver.iter().copied().collect()
             };
             for c in assigned {
-                self.leave_locked(&mut st, sid, c, reason::talk::DRIVER_CHANGED);
+                self.leave_locked(st, sid, c, reason::talk::DRIVER_CHANGED);
             }
             if let Some(s) = st.sessions.get_mut(&sid) {
                 s.who = who.clone();
@@ -439,8 +457,8 @@ impl Hub {
                 // A password channel stays only for the same person, and only one they
                 // entered with its password (not one their assignment put them in).
                 let typed = same_person && !st.sessions[&sid].by_driver.contains(&c);
-                match st.channels.get(&c).and_then(|ch| may(&who, ch, typed)) {
-                    None => self.leave_locked(&mut st, sid, c, "driver changed"),
+                match st.channels.get(&c).and_then(|ch| may(who, ch, typed)) {
+                    None => self.leave_locked(st, sid, c, "driver changed"),
                     Some(talk) => {
                         if let Some(s) = st.sessions.get_mut(&sid) {
                             s.channels.insert(c, talk);
@@ -448,9 +466,14 @@ impl Hub {
                     }
                 }
             }
-            let token = Self::new_token(&mut st, sid);
+            // (Handsets resume; a person's sessions don't.)
+            let token = who
+                .handset
+                .is_some()
+                .then(|| Self::new_token(st, sid))
+                .flatten();
             if let Some(s) = st.sessions.get(&sid) {
-                let mut hello = Self::hello(&st, sid, &who, &settings, dispatch);
+                let mut hello = Self::hello(st, sid, who, settings, dispatch);
                 if let Some(t) = token {
                     hello["resume"] = json!(t);
                     hello["resumed"] = json!(false);
@@ -462,8 +485,7 @@ impl Hub {
                     }
                 }
             }
-            self.join_granted(&mut st, sid, &who.granted);
+            self.join_granted(st, sid, &who.granted);
         }
-        Self::presence_changed(&mut st);
     }
 }

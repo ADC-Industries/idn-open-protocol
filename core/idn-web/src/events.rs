@@ -25,20 +25,92 @@ pub const PING_EVERY: Duration = Duration::from_secs(15);
 /// No frame from the client for this long (a pong counts) ends the channel (a tablet
 /// that slept kept its connection, and a thread, for good): three pings unanswered.
 pub const QUIET_LIMIT: Duration = Duration::from_secs(45);
+/// A channel that looks again this long after it last looked was itself not running (its
+/// process stopped and continued, as a debugger or a paused machine does, or starved): it
+/// can't have heard its client meanwhile, so the client gets a whole [`QUIET_LIMIT`] again
+/// from then, and a ping at once. (A channel looks every [`TICK`]; shorter gaps can't make
+/// a client that answers its pings look quiet.)
+pub const STALL: Duration = Duration::from_secs(5);
 
 /// How a channel makes sure its client is still there: a ping every `ping_every`, and
-/// the channel ended when nothing came back for `quiet_limit`.
+/// the channel ended when nothing came back for `quiet_limit` while it was running (a gap
+/// of `stall` or more in its own looking starts both afresh).
 #[derive(Debug, Clone, Copy)]
 struct Keepalive {
     ping_every: Duration,
     quiet_limit: Duration,
+    stall: Duration,
 }
 
 impl Keepalive {
     const DEFAULT: Keepalive = Keepalive {
         ping_every: PING_EVERY,
         quiet_limit: QUIET_LIMIT,
+        stall: STALL,
     };
+}
+
+/// A channel's keepalive deadlines, judged at the `now` each call is given: when the
+/// client was last heard, when it was last pinged, when the channel last looked.
+#[derive(Debug, Clone, Copy)]
+struct Deadlines {
+    keep: Keepalive,
+    heard: std::time::Instant,
+    pinged: std::time::Instant,
+    looked: std::time::Instant,
+    /// A ping owed at once (after a stall).
+    ping_now: bool,
+}
+
+/// What a channel's look finds is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    Nothing,
+    Ping,
+    /// Nothing heard for the quiet limit: the channel ends.
+    Quiet,
+}
+
+impl Deadlines {
+    fn new(keep: Keepalive, now: std::time::Instant) -> Deadlines {
+        Deadlines {
+            keep,
+            heard: now,
+            pinged: now,
+            looked: now,
+            ping_now: false,
+        }
+    }
+
+    /// A frame came from the client.
+    fn heard(&mut self, now: std::time::Instant) {
+        self.heard = now;
+    }
+
+    /// The channel looks (once a round, after its read). A look that comes a stall or
+    /// more after the one before: this end was not running, so the client is given the
+    /// whole quiet limit again from now and pinged at once (judging it by time this end
+    /// was asleep dropped healthy clients after a pause).
+    fn look(&mut self, now: std::time::Instant) -> Due {
+        if now.saturating_duration_since(self.looked) >= self.keep.stall {
+            self.heard = now;
+            self.ping_now = true;
+        }
+        self.looked = now;
+        if now.saturating_duration_since(self.heard) >= self.keep.quiet_limit {
+            return Due::Quiet;
+        }
+        if self.ping_now || now.saturating_duration_since(self.pinged) >= self.keep.ping_every {
+            return Due::Ping;
+        }
+        Due::Nothing
+    }
+
+    /// The ping went.
+    fn pinged(&mut self, now: std::time::Instant) {
+        self.pinged = now;
+        self.ping_now = false;
+    }
 }
 
 /// What a channel's `next` gives: messages to send, and whether to end it after them (a
@@ -55,7 +127,8 @@ impl From<Vec<String>> for Next {
 }
 
 /// Runs one client's channel until it closes, a send fails, it goes quiet past
-/// [`QUIET_LIMIT`] or `next` says to end: each tick `next` gives what to send now (each a
+/// [`QUIET_LIMIT`] (time this end itself wasn't running not counted against it: [`STALL`])
+/// or `next` says to end: each tick `next` gives what to send now (each a
 /// JSON text); each message the client sends goes to `on_message`, whose answer (when there
 /// is one) is sent back at once. A message that isn't JSON, or a binary one, is answered
 /// with an error. The server pings every [`PING_EVERY`] however much else it sends.
@@ -77,11 +150,11 @@ fn run_kept(
     use std::time::Instant;
     // (The pings on a clock of their own: a desk that sends often still pings, or a
     // client that only listens would have nothing to answer and be ended as quiet.)
-    let (mut heard, mut pinged) = (Instant::now(), Instant::now());
+    let mut deadlines = Deadlines::new(keep, Instant::now());
     loop {
         let got = ws.read();
         if got.is_ok() {
-            heard = Instant::now();
+            deadlines.heard(Instant::now());
         }
         match got {
             Ok(Message::Text(t)) => {
@@ -107,15 +180,20 @@ fn run_kept(
                 return;
             }
             Ok(_) => {}
-            // Nothing this tick (a read's timeout).
+            // Nothing this tick (a read's timeout; or the read cut short by the process
+            // being stopped and continued: on Linux a socket read with a timeout then
+            // fails with EINTR, and a healthy client was dropped).
             Err(tungstenite::Error::Io(e))
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
                 ) => {}
             Err(_) => return,
         }
-        if heard.elapsed() >= keep.quiet_limit {
+        let due = deadlines.look(Instant::now());
+        if due == Due::Quiet {
             let _ = ws.close(None);
             let _ = ws.flush();
             return;
@@ -131,11 +209,11 @@ fn run_kept(
             let _ = ws.flush();
             return;
         }
-        if pinged.elapsed() >= keep.ping_every {
+        if due == Due::Ping {
             if ws.send(Message::Ping(Default::default())).is_err() {
                 return;
             }
-            pinged = Instant::now();
+            deadlines.pinged(Instant::now());
         }
     }
 }
@@ -607,6 +685,7 @@ mod tests {
         let keep = Keepalive {
             ping_every: Duration::from_millis(100),
             quiet_limit: Duration::from_millis(300),
+            stall: Duration::from_secs(1),
         };
         let (mut client, run) = busy_channel(keep);
         let (start, mut pings, mut texts) = (Instant::now(), 0, 0);
@@ -631,6 +710,76 @@ mod tests {
         let took = start.elapsed();
         assert!(took < 10 * keep.quiet_limit, "let go after {took:?}");
         drop(client);
+    }
+
+    /// Looks every `step` after `from` until `to`, sending each ping due (answered at once
+    /// when `answers`): when the client was found quiet, if it was.
+    fn looks(
+        d: &mut Deadlines,
+        t0: std::time::Instant,
+        (from, to, step): (Duration, Duration, Duration),
+        answers: bool,
+    ) -> Option<Duration> {
+        let mut t = from;
+        while t < to {
+            t += step;
+            match d.look(t0 + t) {
+                Due::Quiet => return Some(t),
+                Due::Ping => {
+                    d.pinged(t0 + t);
+                    if answers {
+                        d.heard(t0 + t);
+                    }
+                }
+                Due::Nothing => {}
+            }
+        }
+        None
+    }
+
+    /// Running, a client that answers its pings stays and one that doesn't is let go at
+    /// the quiet limit; after a gap in the channel's own looking (its process stopped and
+    /// continued) the client gets a ping at once and a whole limit again from then, however
+    /// long the gap; a squeeze shorter than a stall changes nothing.
+    #[test]
+    fn a_pause_of_the_server_itself_doesnt_end_its_client() {
+        let s = Duration::from_secs;
+        let t0 = std::time::Instant::now();
+        let fresh = || Deadlines::new(Keepalive::DEFAULT, t0);
+
+        assert_eq!(looks(&mut fresh(), t0, (s(0), s(600), TICK), true), None);
+        assert_eq!(
+            looks(&mut fresh(), t0, (s(0), s(120), TICK), false),
+            Some(QUIET_LIMIT)
+        );
+
+        // Nothing heard for 14 s (no ping due yet), then the server stopped.
+        for pause in [STALL, s(40), s(60), s(3600)] {
+            let mut d = fresh();
+            assert_eq!(looks(&mut d, t0, (s(0), s(14), TICK), true), None);
+            let woke = s(14) + pause;
+            assert_eq!(d.look(t0 + woke), Due::Ping, "{pause:?}");
+            d.pinged(t0 + woke);
+            let mut silent = d;
+            assert_eq!(
+                looks(&mut d, t0, (woke, woke + s(600), TICK), true),
+                None,
+                "{pause:?}"
+            );
+            assert_eq!(
+                looks(&mut silent, t0, (woke, woke + s(120), TICK), false),
+                Some(woke + QUIET_LIMIT),
+                "{pause:?}"
+            );
+        }
+
+        // Looked at only every 5 s less a millisecond: a silent client still let go.
+        let step = STALL - Duration::from_millis(1);
+        let ended = looks(&mut fresh(), t0, (s(0), s(120), step), false).unwrap();
+        assert!(
+            ended >= QUIET_LIMIT && ended < QUIET_LIMIT + step,
+            "{ended:?}"
+        );
     }
 
     /// A change older than the last applied to its control is skipped; other controls are

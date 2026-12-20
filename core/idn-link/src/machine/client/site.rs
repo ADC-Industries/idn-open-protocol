@@ -296,7 +296,10 @@ impl LinkClient {
     ) -> io::Result<JoinAnswer> {
         let seen = Arc::new(Mutex::new(None));
         let tls = crate::tls::join_config(token.ca_fingerprint, seen.clone())?;
-        let link = connect_any(&token.urls, tls).await?;
+        // (The site's name from the token's fingerprint, as an enrolled machine's from its
+        // CA: it picks the site on a UDP port several sites share.)
+        let name = crate::tls::site_name(&token.ca_fingerprint);
+        let link = connect_any(&token.urls, tls, &name).await?;
         let spki = self.0.sites.key().spki();
         let ca_der = seen
             .lock_ok()

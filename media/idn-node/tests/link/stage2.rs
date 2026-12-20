@@ -11,7 +11,7 @@ use bytes::Bytes;
 use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_node::link::modbus::sim;
 use idn_node::link::modules::{MqttConfig, Supervisor};
-use idn_site_manager::link::server::{Config, SiteManager};
+use idn_site_manager::link::server::{Config, Door, Listen, OffSite, SiteManager};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{Packet, Publish, PublishProperties};
 use rumqttc::v5::{AsyncClient, Event, MqttOptions};
@@ -46,11 +46,17 @@ fn hub_changed(d: &Path, commands: bool, f: impl FnOnce(&mut Config)) -> Hub {
     let (udp, mqtt) = (free_udp(), free_tcp());
     let mut cfg = Config {
         data_dir: d.join("hub"),
-        quic: Some(format!("127.0.0.1:{udp}").parse().unwrap()),
-        public_urls: vec![format!("idn://127.0.0.1:{udp}")],
-        mqtt: Some(format!("127.0.0.1:{mqtt}").parse().unwrap()),
-        mqtt_commands: commands,
-        stun: Vec::new(),
+        door: Door::Own(format!("127.0.0.1:{udp}").parse().unwrap()),
+        listen: Listen {
+            public_urls: vec![format!("idn://127.0.0.1:{udp}")],
+            mqtt: Some(format!("127.0.0.1:{mqtt}").parse().unwrap()),
+            mqtt_commands: commands,
+            ..Listen::default()
+        },
+        off_site: OffSite {
+            stun: Vec::new(),
+            ..OffSite::default()
+        },
         ..Config::default()
     };
     f(&mut cfg);
@@ -916,7 +922,9 @@ fn a_message_sent_down_before_the_local_endpoint_starts_waits_for_it() {
 #[test]
 fn a_message_nothing_took_goes_again_once_the_endpoint_starts_after_the_link() {
     let d = dir("down-later");
-    let h = hub_changed(&d, false, |c| c.downlink_retry = Duration::from_secs(1));
+    let h = hub_changed(&d, false, |c| {
+        c.inbox.downlink_retry = Duration::from_secs(1)
+    });
     // No node.toml: the endpoint is off as the Node starts, nothing is waited for.
     let n = node(&d, &h, "Batch");
     let fp =

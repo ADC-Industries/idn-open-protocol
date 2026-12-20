@@ -9,8 +9,7 @@ impl SiteManager {
         match it.kind.as_str() {
             idn_link::punch::PUNCH => {
                 let asked = body.get("addr").and_then(|a| a.as_str()).unwrap_or("");
-                let q = self.0.quic.lock_ok().clone();
-                let Some(q) = q else {
+                let Some(q) = self.port() else {
                     return (
                         wire::ST_REFUSED,
                         b"QUIC is off on this Site Manager".to_vec(),
@@ -54,7 +53,7 @@ impl SiteManager {
                     p.insert(fp.to_owned(), now);
                 }
                 // The mapping as it is now (a router may have moved it since the offer).
-                let public = match self.public_for_punch(&q, local, to).await {
+                let public = match q.public_for_punch(local, to).await {
                     Ok(a) => a,
                     Err(e) => return (wire::ST_ERROR, format!("STUN: {e}").into_bytes()),
                 };
@@ -78,7 +77,7 @@ impl SiteManager {
             idn_link::punch::DIRECT_ASK => self.direct_ask(fp, &body).await,
             // Its STUN servers, for a direct link's address (on QUIC no offer brings them).
             idn_link::punch::DIRECT_STUN => {
-                let stun = self.0.reach.lock_ok().stun.clone();
+                let stun = self.reach_core().stun;
                 (
                     wire::ST_OK,
                     serde_json::to_vec(&serde_json::json!({ "stun": stun })).unwrap_or_default(),
@@ -147,7 +146,7 @@ impl SiteManager {
         }
         // Only towards a source the site's Discovery Server has at that address: nothing
         // else of another machine (a loopback-only service, a firewalled port) is reached.
-        let Some(ds) = self.0.cfg.discovery else {
+        let Some(ds) = self.0.cfg.listen.discovery else {
             return refuse("this Site Manager has no Discovery Server to check sources against");
         };
         let listed = tokio::task::spawn_blocking(move || {
@@ -193,7 +192,7 @@ impl SiteManager {
             "from": fp,
             "addr": addr.to_string(),
             "port": to.port(),
-            "stun": self.0.reach.lock_ok().stun.clone(),
+            "stun": self.reach_core().stun,
         });
         match self
             .remote_command(

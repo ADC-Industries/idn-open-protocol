@@ -36,13 +36,15 @@ struct ByDeadline {
 
 impl Read for ByDeadline {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        let left = self
-            .end
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "request too slow"))?;
-        self.s.set_read_timeout(Some(left))?;
-        let n = self.s.read(b)?;
+        let n = again_if_interrupted(|| {
+            let left = self
+                .end
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "request too slow"))?;
+            self.s.set_read_timeout(Some(left))?;
+            self.s.read(b)
+        })?;
         // Each 64 KiB that comes earns a second more: an upload of a large body (a media
         // file, a release) was cut off after 10 s however fast it came; one sent a byte at
         // a time still ends by the first deadline.
@@ -53,10 +55,23 @@ impl Read for ByDeadline {
 
 impl Write for ByDeadline {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.s.write(b)
+        again_if_interrupted(|| self.s.write(b))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.s.flush()
+    }
+}
+
+/// A socket call made again when a signal cut it short (EINTR): on Linux a read or write
+/// on a socket with a timeout is never restarted after the process was stopped and
+/// continued (a debugger, SIGSTOP/SIGCONT, a paused machine), and failing it ended a
+/// healthy request or WebSocket.
+fn again_if_interrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            done => return done,
+        }
     }
 }
 
@@ -325,14 +340,14 @@ impl Checked {
 impl Read for Checked {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         self.allowed()?;
-        self.io.read(b)
+        again_if_interrupted(|| self.io.read(b))
     }
 }
 
 impl Write for Checked {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         self.allowed()?;
-        self.io.write(b)
+        again_if_interrupted(|| self.io.write(b))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.io.flush()

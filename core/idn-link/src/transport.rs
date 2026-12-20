@@ -75,7 +75,7 @@ impl Link {
     pub async fn open(&self) -> io::Result<(Send, Recv)> {
         match &self.inner {
             Inner::Quic(c, _) => {
-                let (s, r) = c.open_bi().await.map_err(err)?;
+                let (s, r) = c.open_bi().await.map_err(crate::busy::io_error)?;
                 Ok((Box::new(s), Box::new(r)))
             }
             Inner::Mux(m) => m.open().await,
@@ -86,7 +86,7 @@ impl Link {
     pub async fn accept(&self) -> io::Result<(Send, Recv)> {
         match &self.inner {
             Inner::Quic(c, _) => {
-                let (s, r) = c.accept_bi().await.map_err(err)?;
+                let (s, r) = c.accept_bi().await.map_err(crate::busy::io_error)?;
                 Ok((Box::new(s), Box::new(r)))
             }
             Inner::Mux(m) => m.accept().await,
@@ -274,8 +274,21 @@ fn quic_transport() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
-/// Connects over QUIC to `host:port`.
-pub async fn connect_quic(hostport: &str, tls: rustls::ClientConfig) -> io::Result<Link> {
+/// A QUIC connection is watched after its handshake for the door closing it as busy (a
+/// door with no room closes a connection as soon as its handshake is done), so the caller
+/// learns it from the connect, not from the link's first use: two round trips and this...
+pub const ADMIT_EXTRA: Duration = Duration::from_millis(100);
+/// ... at most this.
+pub const ADMIT_MOST: Duration = Duration::from_secs(1);
+
+/// Connects over QUIC to `host:port`, sending `name` as the TLS server name (the site's,
+/// [`crate::tls::site_name`]: on a UDP port several sites share it picks the site). A
+/// door that had no room ends it with an error [`crate::busy::classify`] reads as busy.
+pub async fn connect_quic(
+    hostport: &str,
+    tls: rustls::ClientConfig,
+    name: &str,
+) -> io::Result<Link> {
     let addr = tokio::net::lookup_host(hostport)
         .await?
         .next()
@@ -285,16 +298,25 @@ pub async fn connect_quic(hostport: &str, tls: rustls::ClientConfig) -> io::Resu
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    connect_quic_on(quinn::Endpoint::client(bind)?, addr, tls, CONNECT_TIMEOUT).await
+    connect_quic_on(
+        quinn::Endpoint::client(bind)?,
+        addr,
+        tls,
+        CONNECT_TIMEOUT,
+        name,
+    )
+    .await
 }
 
 /// Connects over QUIC to `addr` from a socket of the caller's: the one hole punching
-/// learned the public address of and opened the NAT from (idn-link.md §L.4.4).
+/// learned the public address of and opened the NAT from (idn-link.md §L.4.4); `name` as
+/// for [`connect_quic`].
 pub async fn connect_quic_from(
     sock: std::net::UdpSocket,
     addr: SocketAddr,
     tls: rustls::ClientConfig,
     timeout: Duration,
+    name: &str,
 ) -> io::Result<Link> {
     let ep = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -302,7 +324,7 @@ pub async fn connect_quic_from(
         sock,
         Arc::new(quinn::TokioRuntime),
     )?;
-    connect_quic_on(ep, addr, tls, timeout).await
+    connect_quic_on(ep, addr, tls, timeout, name).await
 }
 
 async fn connect_quic_on(
@@ -310,17 +332,23 @@ async fn connect_quic_on(
     addr: SocketAddr,
     tls: rustls::ClientConfig,
     timeout: Duration,
+    name: &str,
 ) -> io::Result<Link> {
     let mut cfg = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(err)?,
     ));
     cfg.transport_config(quic_transport());
     ep.set_default_client_config(cfg);
-    let connecting = ep.connect(addr, crate::tls::SERVER_NAME).map_err(err)?;
+    let connecting = ep.connect(addr, name).map_err(err)?;
     let conn = tokio::time::timeout(timeout, connecting)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("UDP {addr}: no answer")))?
-        .map_err(err)?;
+        .map_err(crate::busy::io_error)?;
+    // A door with no room closes it now: said here (the error kept for the caller).
+    let watch = (conn.rtt() * 2 + ADMIT_EXTRA).min(ADMIT_MOST);
+    if let Ok(e) = tokio::time::timeout(watch, conn.closed()).await {
+        return Err(crate::busy::io_error(e));
+    }
     // The endpoint lives as long as the connection.
     let (c, e) = (conn.clone(), ep.clone());
     tokio::spawn(async move {
@@ -370,14 +398,19 @@ const LINK_LIMITS: idn_nat::door::Limits = idn_nat::door::Limits {
 impl QuicServer {
     /// The machine link on `door`, presenting `creds`' certificate with the site CA `ca_der`
     /// after it and checking machines' against `creds`' anchor ([`crate::tls::door_tls`]).
+    /// `site`: on a door several sites share, this site's name
+    /// ([`crate::tls::site_name`]), which its machines send; `None` on a door of its own
+    /// (any name taken, an older machine's too).
     pub fn on_door(
         door: Arc<idn_nat::door::Door>,
         creds: Arc<idn_open_protocol::trust::pki::DeviceCreds>,
         ca_der: Vec<u8>,
+        site: Option<String>,
     ) -> QuicServer {
         let links = door.add(idn_nat::door::Service {
             name: "machine link",
             tls: Box::new(move || crate::tls::door_tls(&creds, &ca_der)),
+            site,
             // Made from what is fixed here (the key, the two certificates; the anchor is
             // shared, its CRL read at each check): the same every time, so asked once.
             tls_changes: Some(idn_nat::door::TlsChanges::new()),

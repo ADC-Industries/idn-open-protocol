@@ -12,7 +12,7 @@
 //!   [`SiteManager::offer_file`] (a message `idn.file.offer` sent down, store and forward);
 //!   the machine fetches it, and only machines it was offered to may (`<id>.to.json`).
 //!
-//! Limits ([`Config`]): the largest file, the store's total (a new upload or fetch that
+//! Limits ([`Config::files`]): the largest file, the store's total (a new upload or fetch that
 //! doesn't fit is refused, nothing deleted for it), a byte rate each way, fetches at once
 //! per machine each way.
 //!
@@ -33,7 +33,9 @@ mod entries;
 mod index;
 mod transfers;
 use entries::*;
-pub(super) use entries::{MAX_NAMES, MAX_TOUCHED, REWALK, STILL_FOR};
+pub(super) use entries::{
+    CHANGED, MAX_NAMES, MAX_TOUCHED, NAMES, REWALK, REWALK_S, STILL_FOR, STILL_MS,
+};
 pub(super) use index::FolderIndex;
 #[cfg(test)]
 use index::*;
@@ -167,14 +169,14 @@ impl State {
                 }
             }
         }
-        let cap = cfg.files_max_gb.max(1) << 30;
-        let mut rate = cfg.file_rate.filter(|r| *r > 0);
+        let cap = cfg.files.store_max_gb.max(1) << 30;
+        let mut rate = cfg.files.rate.filter(|r| *r > 0);
         // (`IDN_FILE_RATE` below the floor is refused; a program's own setting is raised.)
         if let Some(r) = rate.filter(|r| *r < lf::RATE_FLOOR) {
             log_as(
                 cfg.log_name.as_deref(),
                 &format!(
-                    "site manager: file_rate {r} bytes per second is below {}; {} used",
+                    "site manager: files.rate {r} bytes per second is below {}; {} used",
                     lf::RATE_FLOOR,
                     lf::RATE_FLOOR
                 ),
@@ -186,7 +188,7 @@ impl State {
         if s.watch == Some(true) && !fw::AVAILABLE {
             log_as(
                 cfg.log_name.as_deref(),
-                "site manager: file_index_watch is on, but this system has no folder watch \
+                "site manager: files.index_watch is on, but this system has no folder watch \
                  here (Linux only so far): the file store's folder time and full walk used",
             );
         }
@@ -197,10 +199,10 @@ impl State {
             budget: Budget::new(move || cap.saturating_sub(ix.committed())),
             index,
             folder,
-            max: cfg.file_max_gb.max(1) << 30,
+            max: cfg.files.max_gb.max(1) << 30,
             cap,
             rate,
-            per_link: cfg.file_fetches.max(1),
+            per_link: cfg.files.fetches.max(1),
             uploads: Mutex::new(HashMap::new()),
             fetching: Mutex::new(HashSet::new()),
             fetches: Mutex::new(HashMap::new()),
@@ -297,9 +299,14 @@ impl State {
     }
 }
 
-impl Config {
-    /// Large files' settings from the environment (idn-link.md §L.9.2).
-    pub(super) fn files_from_env(&mut self) -> io::Result<()> {
+impl FileLimits {
+    /// These limits from the environment: large files' (idn-link.md §L.9.2):
+    /// `IDN_FILE_MAX_GB`, `IDN_FILES_MAX_GB`, `IDN_FILE_RATE` (bytes per second; `off`:
+    /// none) and `IDN_FILE_FETCHES`; the file store's index: `IDN_FILE_INDEX_STILL_MS`
+    /// (100 to 60000), `IDN_FILE_INDEX_REWALK_S` (5 to 86400), `IDN_FILE_INDEX_NAMES` (100
+    /// to 5000000), `IDN_FILE_INDEX_CHANGED` (16 to 1000000) and `IDN_FILE_INDEX_WATCH`
+    /// (`auto`, `on`, `off`).
+    pub fn from_env(&mut self) -> io::Result<()> {
         let number = |name: &str, min: u64| -> io::Result<Option<u64>> {
             let Some(v) = idn_common::switches::value(name) else {
                 return Ok(None);
@@ -312,13 +319,13 @@ impl Config {
             }
         };
         if let Some(n) = number("IDN_FILE_MAX_GB", 1)? {
-            self.file_max_gb = n;
+            self.max_gb = n;
         }
         if let Some(n) = number("IDN_FILES_MAX_GB", 1)? {
-            self.files_max_gb = n;
+            self.store_max_gb = n;
         }
         if let Some(v) = idn_common::switches::value("IDN_FILE_RATE") {
-            self.file_rate = if idn_common::switches::says_off(&v) {
+            self.rate = if idn_common::switches::says_off(&v) {
                 None
             } else {
                 // Bytes per second: a number meant as MB/s would crawl.
@@ -335,7 +342,7 @@ impl Config {
             };
         }
         if let Some(n) = number("IDN_FILE_FETCHES", 1)? {
-            self.file_fetches = n as usize;
+            self.fetches = n as usize;
         }
         // The folder's index.
         let ranged = |b: &Bounds| -> io::Result<Option<u64>> {
@@ -344,19 +351,19 @@ impl Config {
                 .transpose()
         };
         if let Some(n) = ranged(&STILL_MS)? {
-            self.file_index_still = Duration::from_millis(n);
+            self.index_still = Duration::from_millis(n);
         }
         if let Some(n) = ranged(&REWALK_S)? {
-            self.file_index_rewalk = Duration::from_secs(n);
+            self.index_rewalk = Duration::from_secs(n);
         }
         if let Some(n) = ranged(&NAMES)? {
-            self.file_index_names = n as usize;
+            self.index_names = n as usize;
         }
         if let Some(n) = ranged(&CHANGED)? {
-            self.file_index_changed = n as usize;
+            self.index_changed = n as usize;
         }
         if let Some(v) = idn_common::switches::value("IDN_FILE_INDEX_WATCH") {
-            self.file_index_watch = watch_setting(&v)?;
+            self.index_watch = watch_setting(&v)?;
         }
         Ok(())
     }

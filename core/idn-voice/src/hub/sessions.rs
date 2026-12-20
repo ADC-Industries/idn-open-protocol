@@ -35,8 +35,16 @@ impl Hub {
         {
             return Err("not an enrolled handset".into());
         }
+        // A person's the same way (its credential withdrawn, replaced or past its time).
+        let people = self.people.lock_ok();
+        if let Some(p) = &who.person
+            && !Self::person_live(&people, p)
+        {
+            return Err("your sign-in was withdrawn or has expired".into());
+        }
         let mut st = self.st.lock_ok();
         drop(hs);
+        drop(people);
         // Guests counted under the same lock as they are added: each one connected was
         // kept and audited without end (wide run 2026-12-03).
         if let Some(from) = who.guest_from {
@@ -78,6 +86,8 @@ impl Hub {
         if who.user && who.feed.is_none() {
             Self::presence_changed(&mut st);
         }
+        // A person of the site's program: into its assignment's channels at once.
+        self.person_connected(&mut st, id);
         Ok((id, frames))
     }
 

@@ -209,6 +209,9 @@ impl LinkClient {
     }
 }
 
+/// The site's name handsets are told to send (on a door of the site's own: any is taken).
+const SITE_NAME: &str = "00112233445566778899aabbccddeeff.site.idn";
+
 /// Voice on a door of its own on loopback, with a key of the test's own.
 fn serve_link(v: &idn_voice::Voice) -> idn_voice::VoiceLink {
     let id = LinkConfig::ephemeral().identity;
@@ -223,8 +226,14 @@ fn serve_link(v: &idn_voice::Voice) -> idn_voice::VoiceLink {
         )
         .unwrap(),
     );
-    v.serve_link(&door, certs, &pin, &tokio::runtime::Handle::current())
-        .unwrap()
+    v.serve_link(
+        &door,
+        certs,
+        &pin,
+        &idn_voice::LinkName::Told(SITE_NAME.into()),
+        &tokio::runtime::Handle::current(),
+    )
+    .unwrap()
 }
 
 /// A handset provisioned by the site's program: its credential, where the link is and its
@@ -239,6 +248,7 @@ async fn provision(addr: SocketAddr, admin: &str, name: &str) -> (String, Socket
     )
     .await;
     assert_eq!(st, 200, "{r}");
+    assert_eq!(r["link_server_name"], SITE_NAME, "{r}");
     (
         r["credential"].as_str().unwrap().to_owned(),
         r["link"][0].as_str().unwrap().parse().unwrap(),
@@ -265,6 +275,7 @@ async fn a_handset_signs_in_and_talks_over_the_link() {
 
     let mut b = Client::connect(addr, &bob, "").await;
     assert_eq!(b.hello["link"]["quic"]["port"], link.port());
+    assert_eq!(b.hello["link"]["quic"]["server_name"], SITE_NAME);
     assert_eq!(b.hello["link"]["link_connect_ms"], 3000);
     b.send(json!({"t": "join", "channel": crew})).await;
     b.wait("joined").await;

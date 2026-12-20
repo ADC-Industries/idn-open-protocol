@@ -47,7 +47,9 @@ pub(super) async fn finished<T>(c: &mut Option<Task<T>>) -> Option<T> {
 
 pub(super) type Connected = Result<(Conn, Value), Refused>;
 
-/// One connection made: QUIC first (within `link_connect_ms`), then each WebSocket.
+/// One connection made: QUIC first (within `link_connect_ms`), then each WebSocket. QUIC's
+/// port with no room now (busy): QUIC again soon, the WebSocket not tried meanwhile, a few
+/// times in a row (`link_busy`); past them, as QUIC failing.
 async fn connect(sh: &Shared) -> Connected {
     let (resume, link) = {
         let st = sh.state.lock_ok();
@@ -62,9 +64,28 @@ async fn connect(sh: &Shared) -> Connected {
         )
         .await
         {
-            Ok(Ok(c)) => return Ok(c),
-            Ok(Err(e)) => last = Some(e),
+            Ok(Ok(c)) => {
+                sh.busy.lock_ok().reset();
+                return Ok(c);
+            }
+            Ok(Err(Refused::Busy { why, .. })) => {
+                let soon = sh.busy.lock_ok().busy();
+                match soon {
+                    Some(wait) => {
+                        return Err(Refused::Busy {
+                            why,
+                            again_in: Some(wait),
+                        });
+                    }
+                    None => last = Some(Refused::Other(why)),
+                }
+            }
+            Ok(Err(e)) => {
+                sh.busy.lock_ok().reset();
+                last = Some(e);
+            }
             Err(_) => {
+                sh.busy.lock_ok().reset();
                 last = Some(Refused::Other(format!(
                     "QUIC: no answer in {} ms",
                     link.connect.as_millis()
@@ -247,6 +268,18 @@ pub(crate) async fn run(sh: Arc<Shared>, mut close: watch::Receiver<bool>) {
                 sh.emit(Event::Closed { why });
                 break;
             }
+            // QUIC's port had no room now: again after its own short wait, the back-off
+            // not grown.
+            Err(Refused::Busy { why, again_in }) => {
+                attempt += 1;
+                sh.emit(Event::Reconnecting { attempt, why });
+                let soon = again_in.unwrap_or(RETRY_FIRST);
+                tokio::select! {
+                    _ = tokio::time::sleep(soon) => {}
+                    _ = async { let _ = close.wait_for(|c| *c).await; } => break,
+                }
+                continue;
+            }
             Err(Refused::Other(why)) => why,
         };
         attempt += 1;
@@ -271,7 +304,10 @@ mod tests {
         let mut b = backoff();
         for plain in [1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 10.0] {
             let w = b.next().as_secs_f64();
-            assert!(w <= plain && w >= plain * (1.0 - RETRY_JITTER) - 1e-9, "{w} for {plain}");
+            assert!(
+                w <= plain && w >= plain * (1.0 - RETRY_JITTER) - 1e-9,
+                "{w} for {plain}"
+            );
         }
         b.reset();
         assert!(b.next() <= RETRY_FIRST);

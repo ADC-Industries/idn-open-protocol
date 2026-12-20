@@ -311,11 +311,9 @@ pub(super) fn read_ahead(
                 0
             };
             let gone = g.queue.split_off(kept);
-            let here = match (gone.front(), plan, looper.as_ref()) {
-                (Some(&(at, _)), _, _) => at,
-                (None, Some(_), Some(l)) => l.place(),
-                _ => g.read_at,
-            };
+            // (Nothing dropped: on from the last block read ahead, not from where the
+            // stretcher got to with a block it was making meanwhile, which is not played.)
+            let here = gone.front().map_or(g.read_at, |&(at, _)| at);
             // (An edit moved what plays there: the place goes with the sound.)
             let moved = std::mem::take(&mut g.moved);
             let here = moved_to(&moved, here);

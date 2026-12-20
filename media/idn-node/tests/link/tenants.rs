@@ -11,7 +11,7 @@ use crate::common;
 use common::{dir, free_tcp, wait};
 
 use idn_node::link::client::{LinkClient, LinkConfig};
-use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
+use idn_site_manager::link::server::{Config, Listen, SidecarOptions, SiteManager};
 use idn_site_manager::link::tenants::{TenantOptions, Tenants};
 use idn_web::TrustedProxies;
 use serde_json::Value;
@@ -31,10 +31,11 @@ const FORWARDED: &str = "203.0.113.7";
 fn start_sm(rt: &tokio::runtime::Runtime, data: &Path, url: String) -> SiteManager {
     rt.block_on(SiteManager::start(Config {
         data_dir: data.to_owned(),
-        quic: None,
-        public_urls: vec![url],
-        mqtt: None,
-        sidecar: Some(SidecarOptions {
+        listen: Listen {
+            public_urls: vec![url],
+            ..Listen::default()
+        },
+        endpoint: Some(SidecarOptions {
             revocations_first: false,
             voice: false,
             voice_https: None,

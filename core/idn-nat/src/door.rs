@@ -67,6 +67,11 @@ pub struct Limits {
 pub struct Service {
     /// For logs ("machine link", "voice"...).
     pub name: &'static str,
+    /// The site it answers for, on a door several sites share: the TLS server name its
+    /// clients send (compared in lower case). `None`: any name, a door of one site's
+    /// own. A client naming a site takes that site's service; one naming none of the
+    /// door's sites takes a service without a site, if the door has one for its ALPN.
+    pub site: Option<String>,
     /// Its TLS (a changed certificate counts from the next connection): asked for each
     /// connection, or, with [`tls_changes`](Self::tls_changes), once and kept until a change
     /// is told.
@@ -110,6 +115,10 @@ pub struct DoorLimits {
     pub handshakes: usize,
     /// ... and from one address (IPv6: one /64).
     pub handshakes_per_address: usize,
+    /// ... and for one site of a door several share (connections set up or not yet
+    /// signed in, counted from the end of the handshake), so that one site's rush can't
+    /// use up the door. One more is closed with [`BUSY`]: the client tries again soon.
+    pub handshakes_per_site: usize,
     /// A handshake not finished by then: dropped.
     pub handshake_timeout: Duration,
     /// Until the ALPN is known.
@@ -130,6 +139,7 @@ impl Default for DoorLimits {
         DoorLimits {
             handshakes: 64,
             handshakes_per_address: 8,
+            handshakes_per_site: 16,
             handshake_timeout: Duration::from_secs(10),
             start: Limits {
                 bi_streams: 2,
@@ -156,9 +166,71 @@ pub struct Arrival {
     pub counted: Counted,
 }
 
-/// One connection counted against the door's limits (see [`Arrival::counted`]): the
-/// shared per-address counter's slot (an IPv6 address counted by its /64).
-pub type Counted = idn_web::limits::ConnSlot;
+/// One connection counted against the door's limits until dropped (see
+/// [`Arrival::counted`]): the shared per-address counter's slot (an IPv6 address counted
+/// by its /64) and, on a door several sites share, its site's.
+pub struct Counted {
+    _address: idn_web::limits::ConnSlot,
+    _site: Option<SiteSlot>,
+}
+
+/// The close code of a connection the door had no room for (its site's connections not
+/// yet signed in at their most): nothing is wrong with the path, so the client tries
+/// again soon and doesn't count it as QUIC failing ([`crate::upgrade::Busy`]).
+pub const BUSY: u32 = crate::upgrade::BUSY;
+
+/// What the door counts by site: the connections not yet signed in now, and those it
+/// turned away.
+#[derive(Default)]
+struct Sites {
+    busy: std::collections::HashMap<String, usize>,
+    refused: std::collections::HashMap<String, u64>,
+    /// Handshakes that named a site the door has no service for.
+    unknown: u64,
+}
+
+/// One connection counted for its site until dropped.
+struct SiteSlot {
+    sites: Arc<Mutex<Sites>>,
+    site: String,
+}
+
+impl Drop for SiteSlot {
+    fn drop(&mut self) {
+        let mut s = self.sites.lock_ok();
+        if let Some(n) = s.busy.get_mut(&self.site) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                s.busy.remove(&self.site);
+            }
+        }
+    }
+}
+
+/// A slot for one more connection of `site`, at most `most` at once; none left: counted
+/// as turned away.
+fn site_slot(sites: &Arc<Mutex<Sites>>, site: &str, most: usize) -> Option<SiteSlot> {
+    let mut s = sites.lock_ok();
+    let n = s.busy.get(site).copied().unwrap_or(0);
+    if n >= most {
+        *s.refused.entry(site.to_owned()).or_default() += 1;
+        return None;
+    }
+    s.busy.insert(site.to_owned(), n + 1);
+    Some(SiteSlot {
+        sites: sites.clone(),
+        site: site.to_owned(),
+    })
+}
+
+/// What a door turned away, for its sites' health figures ([`Door::turned_away`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnedAway {
+    /// Connections of the site closed with [`BUSY`] (its handshake limit).
+    pub busy: u64,
+    /// Handshakes on the whole door that named a site it has no service for.
+    pub unknown_site: u64,
+}
 
 /// What one address is counted as (the shared rule).
 pub use idn_web::limits::address_key;
@@ -174,6 +246,7 @@ pub struct Door {
     socket: Arc<SharedUdp>,
     services: Arc<Mutex<Vec<Entry>>>,
     limits: DoorLimits,
+    sites: Arc<Mutex<Sites>>,
     /// The last QUIC config made (its retry-token key stays for the door's life), and the
     /// services' TLS kept.
     base: Base,
@@ -213,27 +286,36 @@ impl Door {
         )?;
         let services: Arc<Mutex<Vec<Entry>>> = Arc::default();
         let base: Base = Arc::default();
+        let sites: Arc<Mutex<Sites>> = Arc::default();
         tokio::spawn(accepting(
             endpoint.clone(),
             services.clone(),
             limits,
             base.clone(),
+            sites.clone(),
         ));
         Ok(Door {
             endpoint,
             socket,
             services,
             limits,
+            sites,
             base,
         })
     }
 
-    /// Adds a service; its connections arrive on the receiver (dropped: refused again).
-    pub fn add(&self, service: Service) -> mpsc::Receiver<Arrival> {
+    /// Adds a service, in the place of one of its name and site; its connections arrive
+    /// on the receiver (dropped: the service is gone from the door, its clients refused
+    /// again; the door and its other services stay).
+    pub fn add(&self, mut service: Service) -> mpsc::Receiver<Arrival> {
+        service.site = service.site.map(|n| n.to_ascii_lowercase());
         let (tx, rx) = mpsc::channel(64);
         let entries: Vec<(Arc<Service>, mpsc::Sender<Arrival>)> = {
             let mut s = self.services.lock_ok();
-            s.retain(|e| e.service.name != service.name);
+            s.retain(|e| {
+                !e.tx.is_closed()
+                    && (e.service.name != service.name || e.service.site != service.site)
+            });
             s.push(Entry {
                 service: Arc::new(service),
                 tx,
@@ -244,8 +326,8 @@ impl Door {
         };
         // The endpoint takes no connection at all without a config of its own (each one
         // then gets its own from `accepting`, with the services live at that moment).
-        match server_config(&entries, &self.limits, &self.base) {
-            Ok((c, _)) => self.endpoint.set_server_config(Some(c)),
+        match server_config(&entries, &self.limits, &self.base, &self.sites) {
+            Ok((c, _, _)) => self.endpoint.set_server_config(Some(c)),
             Err(e) => idn_common::log::log(&format!("door: {e}")),
         }
         rx
@@ -264,6 +346,33 @@ impl Door {
             .filter(|e| !e.tx.is_closed())
             .map(|e| e.service.name)
             .collect()
+    }
+
+    /// The services taking connections now that `site`'s clients reach: the site's own,
+    /// and those for any site.
+    pub fn services_of(&self, site: &str) -> Vec<&'static str> {
+        let site = site.to_ascii_lowercase();
+        self.services
+            .lock_ok()
+            .iter()
+            .filter(|e| !e.tx.is_closed())
+            .filter(|e| e.service.site.as_deref().is_none_or(|s| s == site))
+            .map(|e| e.service.name)
+            .collect()
+    }
+
+    /// What the door turned away: `site`'s connections closed for its handshake limit,
+    /// and the handshakes on the whole door that named a site it doesn't serve.
+    pub fn turned_away(&self, site: &str) -> TurnedAway {
+        let s = self.sites.lock_ok();
+        TurnedAway {
+            busy: s
+                .refused
+                .get(&site.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0),
+            unknown_site: s.unknown,
+        }
     }
 
     /// The door's address as `server` (a STUN server) sees it.
@@ -321,6 +430,7 @@ async fn accepting(
     services: Arc<Mutex<Vec<Entry>>>,
     l: DoorLimits,
     base: Base,
+    sites: Arc<Mutex<Sites>>,
 ) {
     let busy = idn_web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
     while let Some(incoming) = ep.accept().await {
@@ -338,7 +448,7 @@ async fn accepting(
             .filter(|e| !e.tx.is_closed())
             .map(|e| (e.service.clone(), e.tx.clone()))
             .collect();
-        let (cfg, offered) = match server_config(&entries, &l, &base) {
+        let (cfg, offered, chosen) = match server_config(&entries, &l, &base, &sites) {
             Ok(c) => c,
             Err(e) => {
                 idn_common::log::log(&format!("door: {e}"));
@@ -346,6 +456,7 @@ async fn accepting(
                 continue;
             }
         };
+        let sites = sites.clone();
         tokio::spawn(async move {
             let peer = incoming.remote_address();
             let r = async {
@@ -370,13 +481,29 @@ async fn accepting(
                 .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
                 .and_then(|d| d.protocol)
                 .unwrap_or_default();
-            let Some((service, tx)) = offered
-                .iter()
-                .find(|(_, alpns)| alpns.contains(&alpn))
-                .and_then(|(i, _)| entries.get(*i).cloned())
-            else {
+            // The service its hello chose (by the site named and the ALPNs offered); the
+            // ALPN agreed must be one of its own.
+            let picked = (*chosen.lock_ok())
+                .and_then(|k| offered.get(k))
+                .filter(|(_, alpns)| alpns.contains(&alpn))
+                .and_then(|(i, _)| entries.get(*i).cloned());
+            let Some((service, tx)) = picked else {
                 conn.close(0x10u32.into(), b"no service named");
                 return;
+            };
+            let site = match &service.site {
+                Some(name) => match site_slot(&sites, name, l.handshakes_per_site) {
+                    Some(slot) => Some(slot),
+                    None => {
+                        conn.close(BUSY.into(), b"busy: try again");
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let counted = Counted {
+                _address: counted,
+                _site: site,
             };
             let lim = (service.limits)();
             conn.set_max_concurrent_bi_streams(lim.bi_streams.into());
@@ -493,11 +620,14 @@ fn server_config(
     entries: &[(Arc<Service>, mpsc::Sender<Arrival>)],
     l: &DoorLimits,
     base: &Base,
-) -> io::Result<(quinn::ServerConfig, Offered)> {
+    sites: &Arc<Mutex<Sites>>,
+) -> io::Result<(quinn::ServerConfig, Offered, Chosen)> {
     let mut tls_each = Vec::new();
     let mut offered = Vec::new();
+    let mut names = Vec::new();
     for (i, t) in services_tls(entries, base) {
         offered.push((i, t.alpns.clone()));
+        names.push(entries[i].0.site.clone());
         tls_each.push(t);
     }
     if tls_each.is_empty() {
@@ -508,7 +638,7 @@ fn server_config(
         .iter()
         .filter_map(|(s, _)| (s.limits)().idle_timeout)
         .fold(l.idle_timeout, Duration::max);
-    let chosen: Arc<Mutex<Option<usize>>> = Arc::default();
+    let chosen: Chosen = Arc::default();
     let alpns: Vec<Vec<u8>> = tls_each.iter().flat_map(|t| t.alpns.clone()).collect();
     let each = Arc::new(tls_each);
     let provider = idn_open_protocol::secure::crypto_provider();
@@ -519,7 +649,12 @@ fn server_config(
             each: each.clone(),
             chosen: chosen.clone(),
         }))
-        .with_cert_resolver(Arc::new(Certs { each, chosen }));
+        .with_cert_resolver(Arc::new(Certs {
+            each,
+            names,
+            sites: sites.clone(),
+            chosen: chosen.clone(),
+        }));
     tls.alpn_protocols = alpns;
     // (No 0-RTT: a replayed first message could repeat a command.)
     tls.max_early_data_size = 0;
@@ -551,15 +686,47 @@ fn server_config(
     c.transport_config(Arc::new(t));
     c.migration(true);
     kept.quic = Some(c.clone());
-    Ok((c, offered))
+    Ok((c, offered, chosen))
 }
 
-/// The services' certificates: the first service with an ALPN the client offers chooses
-/// (the same service rustls takes the ALPN of: the list is in service order).
-#[derive(Debug)]
+/// The service one connection's hello chose: its place among the services' TLS.
+type Chosen = Arc<Mutex<Option<usize>>>;
+
+/// The services' certificates. The service is chosen by the site the client names (its
+/// TLS server name) and the ALPNs it offers: the first service of that site with one of
+/// them, else the first without a site with one (a door of one site's own, where the
+/// name says nothing).
 struct Certs {
     each: Arc<Vec<Arc<ServiceTls>>>,
-    chosen: Arc<Mutex<Option<usize>>>,
+    /// Each service's site, in the order of `each`.
+    names: Vec<Option<String>>,
+    sites: Arc<Mutex<Sites>>,
+    chosen: Chosen,
+}
+
+impl std::fmt::Debug for Certs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Certs")
+            .field("services", &self.each.len())
+            .finish()
+    }
+}
+
+/// The place of the service a hello takes: of the site `named` with an ALPN among
+/// `theirs`, else without a site with one.
+fn choose(
+    each: &[Arc<ServiceTls>],
+    names: &[Option<String>],
+    named: Option<&str>,
+    theirs: &[Vec<u8>],
+) -> Option<usize> {
+    let offers = |t: &Arc<ServiceTls>| t.alpns.iter().any(|a| theirs.contains(a));
+    let of = |site: Option<&str>| {
+        each.iter()
+            .zip(names)
+            .position(|(t, n)| n.as_deref() == site && offers(t))
+    };
+    named.and_then(|n| of(Some(n))).or_else(|| of(None))
 }
 
 impl std::fmt::Debug for ServiceTls {
@@ -576,15 +743,24 @@ impl ResolvesServerCert for Certs {
             .alpn()
             .map(|a| a.map(<[u8]>::to_vec).collect())
             .unwrap_or_default();
-        let i = self
-            .each
-            .iter()
-            .position(|t| t.alpns.iter().any(|a| theirs.contains(a)));
+        let named = hello.server_name().map(str::to_ascii_lowercase);
+        let i = choose(&self.each, &self.names, named.as_deref(), &theirs);
         *self.chosen.lock_ok() = i;
-        // No service in common: answer with the first one's certificate anyway, so that
-        // rustls's ALPN check ends the handshake (no_application_protocol), not a
-        // certificate error.
-        self.each[i.unwrap_or(0)].certs.resolve(hello)
+        if let Some(i) = i {
+            return self.each[i].certs.resolve(hello);
+        }
+        // No service for it. On a door where every service is some site's, the name is
+        // of a site not served here: no certificate, the handshake ends (and is
+        // counted). Else answer with a service's certificate anyway, so that rustls's
+        // ALPN check ends the handshake (no_application_protocol), not a certificate
+        // error.
+        match self.names.iter().position(Option::is_none) {
+            Some(any) => self.each[any].certs.resolve(hello),
+            None => {
+                self.sites.lock_ok().unknown += 1;
+                None
+            }
+        }
     }
 }
 
@@ -712,6 +888,7 @@ mod tests {
     ) -> Arc<Service> {
         let asked = asked.clone();
         Arc::new(Service {
+            site: None,
             name,
             tls: Box::new(move || {
                 let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -735,7 +912,8 @@ mod tests {
 
     /// One connection's config made: the ALPNs offered, in order.
     fn connect(entries: &[(Arc<Service>, mpsc::Sender<Arrival>)], base: &Base) -> Vec<String> {
-        let (_, offered) = server_config(entries, &DoorLimits::default(), base).unwrap();
+        let (_, offered, _) =
+            server_config(entries, &DoorLimits::default(), base, &Arc::default()).unwrap();
         offered
             .into_iter()
             .flat_map(|(_, a)| a)
@@ -781,6 +959,7 @@ mod tests {
         let link = {
             let (asked, told) = (asked.clone(), changes.clone());
             Arc::new(Service {
+                site: None,
                 name: "link",
                 tls: Box::new(move || {
                     let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -825,6 +1004,7 @@ mod tests {
         let link = {
             let asked = asked.clone();
             Arc::new(Service {
+                site: None,
                 name: "link",
                 tls: Box::new(move || {
                     let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -842,7 +1022,7 @@ mod tests {
             })
         };
         let e = entries(&[&link]);
-        assert!(server_config(&e, &DoorLimits::default(), &base).is_err());
+        assert!(server_config(&e, &DoorLimits::default(), &base, &Arc::default()).is_err());
         assert_eq!(connect(&e, &base), ["link-2"]);
         assert_eq!(connect(&e, &base), ["link-2"]);
         assert_eq!(asked.load(Ordering::SeqCst), 2);
@@ -876,5 +1056,69 @@ mod tests {
         assert_eq!(a_asked.load(Ordering::SeqCst), 1);
         assert_eq!(b_asked.load(Ordering::SeqCst), 2);
         assert_eq!(a2_asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// A hello takes the service of the site it names with an ALPN it offers; one
+    /// naming no site of the door's takes a service without a site, and none where
+    /// every service is some site's.
+    #[test]
+    fn a_hello_takes_its_sites_service() {
+        let tls = |alpn: &str| {
+            Arc::new(ServiceTls {
+                alpns: vec![alpn.as_bytes().to_vec()],
+                certs: Arc::new(rustls::server::ResolvesServerCertUsingSni::new()),
+                clients: None,
+            })
+        };
+        let each = vec![tls("link"), tls("voice"), tls("link"), tls("link")];
+        let names = vec![
+            Some("a.site".to_owned()),
+            Some("a.site".to_owned()),
+            Some("b.site".to_owned()),
+            None,
+        ];
+        let offer = |a: &str| vec![a.as_bytes().to_vec()];
+        assert_eq!(
+            choose(&each, &names, Some("a.site"), &offer("link")),
+            Some(0)
+        );
+        assert_eq!(
+            choose(&each, &names, Some("a.site"), &offer("voice")),
+            Some(1)
+        );
+        assert_eq!(
+            choose(&each, &names, Some("b.site"), &offer("link")),
+            Some(2)
+        );
+        // A site without that service, a name of no site, no name: the one without a site.
+        assert_eq!(choose(&each, &names, Some("b.site"), &offer("voice")), None);
+        assert_eq!(
+            choose(&each, &names, Some("c.site"), &offer("link")),
+            Some(3)
+        );
+        assert_eq!(choose(&each, &names, None, &offer("link")), Some(3));
+        // Every service some site's: an unknown name takes none.
+        assert_eq!(
+            choose(&each[..3], &names[..3], Some("c.site"), &offer("link")),
+            None
+        );
+        assert_eq!(choose(&each[..3], &names[..3], None, &offer("link")), None);
+    }
+
+    /// A site's connections not yet signed in are counted to its limit, one more is
+    /// turned away and counted, and a slot let go makes room; another site is not held
+    /// up by it.
+    #[test]
+    fn a_sites_rush_doesnt_use_up_the_door() {
+        let sites: Arc<Mutex<Sites>> = Arc::default();
+        let a: Vec<_> = (0..2).map(|_| site_slot(&sites, "a", 2).unwrap()).collect();
+        assert!(site_slot(&sites, "a", 2).is_none());
+        assert!(site_slot(&sites, "a", 2).is_none());
+        let _b = site_slot(&sites, "b", 2).unwrap();
+        assert_eq!(sites.lock_ok().refused.get("a"), Some(&2));
+        assert_eq!(sites.lock_ok().refused.get("b"), None);
+        drop(a);
+        assert!(!sites.lock_ok().busy.contains_key("a"));
+        assert!(site_slot(&sites, "a", 2).is_some());
     }
 }

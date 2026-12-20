@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Machine links open at once from one address by default ([`super::Config::links_per_address`]).
+/// Machine links open at once from one address by default ([`super::LinkLimits::per_address`]).
 pub const LINKS_PER_ADDRESS: usize = 128;
 
 /// The prefix length IPv6 addresses are counted by by default
-/// ([`super::Config::link_ipv6_block`]): a /64, what one machine or one home is commonly
+/// ([`super::LinkLimits::ipv6_block`]): a /64, what one machine or one home is commonly
 /// given.
 pub const IPV6_BLOCK: u8 = 64;
 

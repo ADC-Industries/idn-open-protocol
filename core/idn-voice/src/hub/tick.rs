@@ -7,10 +7,11 @@ impl Hub {
     // ---- time
 
     /// Every quarter second: half-duplex limits, the longest talk, unanswered calls,
-    /// handsets past their expiry.
+    /// handsets and people's credentials past their expiry.
     pub fn tick(&self) {
         self.follow_users();
         self.handset_expire();
+        self.people_expire();
         let mut st = self.st.lock_ok();
         let now = Instant::now();
         let silence = Duration::from_secs(st.settings.talk_silence_s as u64);

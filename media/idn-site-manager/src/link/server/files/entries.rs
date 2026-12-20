@@ -27,11 +27,11 @@ pub(in crate::link::server) const MAX_TOUCHED: usize = 4096;
 
 /// A number setting of the index: its name, lowest and highest values, and what it counts
 /// (for the refusal).
-pub(super) struct Bounds {
+pub(in crate::link::server) struct Bounds {
     pub(super) name: &'static str,
-    pub(super) lo: u64,
-    pub(super) hi: u64,
-    pub(super) what: &'static str,
+    pub(in crate::link::server) lo: u64,
+    pub(in crate::link::server) hi: u64,
+    pub(in crate::link::server) what: &'static str,
 }
 
 impl Bounds {
@@ -53,7 +53,7 @@ impl Bounds {
 }
 
 /// `IDN_FILE_INDEX_STILL_MS`: below 100 ms a change in one tick of a coarse clock is missed.
-pub(super) const STILL_MS: Bounds = Bounds {
+pub(in crate::link::server) const STILL_MS: Bounds = Bounds {
     name: "IDN_FILE_INDEX_STILL_MS",
     lo: 100,
     hi: 60_000,
@@ -61,7 +61,7 @@ pub(super) const STILL_MS: Bounds = Bounds {
 };
 
 /// `IDN_FILE_INDEX_REWALK_S`: a full walk at most a day apart.
-pub(super) const REWALK_S: Bounds = Bounds {
+pub(in crate::link::server) const REWALK_S: Bounds = Bounds {
     name: "IDN_FILE_INDEX_REWALK_S",
     lo: 5,
     hi: 86_400,
@@ -70,7 +70,7 @@ pub(super) const REWALK_S: Bounds = Bounds {
 
 /// `IDN_FILE_INDEX_NAMES`: 5 000 000 names are up to about 1.6 GB (2.5 GB with 255-byte
 /// names).
-pub(super) const NAMES: Bounds = Bounds {
+pub(in crate::link::server) const NAMES: Bounds = Bounds {
     name: "IDN_FILE_INDEX_NAMES",
     lo: 100,
     hi: 5_000_000,
@@ -78,7 +78,7 @@ pub(super) const NAMES: Bounds = Bounds {
 };
 
 /// `IDN_FILE_INDEX_CHANGED`.
-pub(super) const CHANGED: Bounds = Bounds {
+pub(in crate::link::server) const CHANGED: Bounds = Bounds {
     name: "IDN_FILE_INDEX_CHANGED",
     lo: 16,
     hi: 1_000_000,
@@ -104,7 +104,7 @@ pub(super) fn watch_setting(v: &str) -> io::Result<Option<bool>> {
     }
 }
 
-/// The index's settings ([`Config`]'s `file_index_…`).
+/// The index's settings ([`FileLimits`]'s `index_…`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct IndexSettings {
     pub(super) still: Duration,
@@ -122,11 +122,11 @@ impl IndexSettings {
     pub(super) fn of(cfg: &Config) -> IndexSettings {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         IndexSettings {
-            still: Duration::from_millis(STILL_MS.clamp(ms(cfg.file_index_still))),
-            rewalk: Duration::from_secs(REWALK_S.clamp(cfg.file_index_rewalk.as_secs())),
-            names: NAMES.clamp(cfg.file_index_names as u64) as usize,
-            changed: CHANGED.clamp(cfg.file_index_changed as u64) as usize,
-            watch: cfg.file_index_watch,
+            still: Duration::from_millis(STILL_MS.clamp(ms(cfg.files.index_still))),
+            rewalk: Duration::from_secs(REWALK_S.clamp(cfg.files.index_rewalk.as_secs())),
+            names: NAMES.clamp(cfg.files.index_names as u64) as usize,
+            changed: CHANGED.clamp(cfg.files.index_changed as u64) as usize,
+            watch: cfg.files.index_watch,
         }
     }
 

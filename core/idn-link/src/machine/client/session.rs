@@ -40,9 +40,9 @@ impl LinkClient {
                 }
             };
             // The QUIC link a WebSocket link just moved to, or a new connection.
-            let (link, via) = match next.take() {
+            let (link, via, quic_busy) = match next.take() {
                 Some((l, via, was)) if was.same_link(&site) && !self.stopped() => {
-                    (Ok(l), Some(via))
+                    (Ok(l), Some(via), false)
                 }
                 Some((l, _, _)) => {
                     l.close("the site changed");
@@ -51,24 +51,35 @@ impl LinkClient {
                 None => {
                     let tls =
                         crate::tls::client_config(&creds).unwrap_or_else(|_| unreachable_cfg());
+                    // (The site's name, sent over QUIC: it picks the site on a UDP port
+                    // several sites share.)
+                    let name = site_name(&creds);
                     // Every address in turn can take minutes (a dead one costs 2 s for
                     // QUIC, 10 s for a WebSocket): a site change or a stop cuts it short.
                     let r = tokio::select! {
-                        r = connect_any_at(&site.urls, tls) => r,
+                        r = connect_any_at(&site.urls, tls, &name) => r,
                         _ = self.0.kick.notified() => continue,
                     };
-                    let r = r.map(|(l, u)| {
-                        *self.0.site.url_now.lock_ok() = Some(u);
-                        l
+                    let quic_busy = r.as_ref().is_ok_and(|r| r.quic_busy);
+                    let r = r.map(|r| {
+                        *self.0.site.url_now.lock_ok() = Some(r.url);
+                        r.link
                     });
-                    (r, None)
+                    (r, None, quic_busy)
                 }
             };
             match link {
                 Ok(link) => {
                     let began = std::time::Instant::now();
                     self.0.status.lock_ok().quic_via = via;
-                    let (why, moved) = self.session(link, &site, &creds, via).await;
+                    let (why, moved) = self.session(link, &site, &creds, via, quic_busy).await;
+                    // The door closed it as busy before its hello was answered: QUIC
+                    // tried again soon, not counted as failing (`crate::busy`).
+                    let hello_busy = self
+                        .0
+                        .upgrade
+                        .hello_busy
+                        .swap(false, std::sync::atomic::Ordering::Relaxed);
                     if let Some((l, via)) = moved {
                         next = Some((l, via, site.clone()));
                         backoff.reset();
@@ -90,25 +101,32 @@ impl LinkClient {
                     if via.is_some() {
                         // The QUIC link moved to ended: back on the WebSocket, QUIC is
                         // tried again later.
-                        self.0
-                            .upgrade
-                            .retry
-                            .lock_ok()
-                            .ended(lasted, std::time::Instant::now());
-                        self.0.status.lock_ok().quic_error = Some(format!(
-                            "the QUIC link ended after {} s: {why}",
-                            lasted.as_secs()
-                        ));
+                        let now = std::time::Instant::now();
+                        let mut retry = self.0.upgrade.retry.lock_ok();
+                        if !(hello_busy && retry.busy(now)) {
+                            retry.ended(lasted, now);
+                            drop(retry);
+                            self.0.status.lock_ok().quic_error = Some(format!(
+                                "the QUIC link ended after {} s: {why}",
+                                lasted.as_secs()
+                            ));
+                        }
                     }
                     self.0.status.lock_ok().quic_via = None;
                     // A session that ended at once (the Site Manager couldn't store what
                     // was sent, a store error here) waits before the next, growing: it
                     // was connected again at once, over and over.
                     if lasted < Duration::from_secs(10) {
+                        let soon = if hello_busy && via.is_none() {
+                            self.busy_wait()
+                        } else {
+                            None
+                        };
                         self.set_error(why);
+                        let wait = soon.unwrap_or_else(|| backoff.next());
                         // (Not cut short by new items: each would start it again; a site
                         // change or a stop does.)
-                        let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
+                        let _ = tokio::time::timeout(wait, self.0.kick.notified()).await;
                     } else {
                         // One that worked a while and then closed (a tunnel closes idle
                         // WebSockets, and restarts its edges): reopened at once, quietly;
@@ -121,11 +139,23 @@ impl LinkClient {
                     }
                 }
                 Err(e) => {
+                    // A door with no room (and no WebSocket that answered): soon again.
+                    let soon = match crate::busy::classify(&e) {
+                        crate::busy::Attempt::Busy => self.busy_wait(),
+                        crate::busy::Attempt::Failed => None,
+                    };
                     self.set_error(e);
-                    let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
+                    let wait = soon.unwrap_or_else(|| backoff.next());
+                    let _ = tokio::time::timeout(wait, self.0.kick.notified()).await;
                 }
             }
         }
+    }
+
+    /// One more busy answer from the site's door: the wait before QUIC is tried again;
+    /// `None` once the tries in a row are used up (an ordinary wait then).
+    fn busy_wait(&self) -> Option<Duration> {
+        self.0.upgrade.busy.lock_ok().busy()
     }
 
     fn creds(&self, site: &LinkSite) -> io::Result<Arc<DeviceCreds>> {
@@ -139,13 +169,15 @@ impl LinkClient {
 
     /// One connection, until it ends; returns why, and the QUIC link it moved to (and
     /// how it was reached) if it did. `via`: how this one was reached, if it is a QUIC
-    /// link a WebSocket link moved to.
+    /// link a WebSocket link moved to. `quic_busy`: QUIC was tried first and its door had
+    /// no room (on the WebSocket, QUIC is tried again soon).
     async fn session(
         &self,
         link: Link,
         site: &LinkSite,
         creds: &Arc<DeviceCreds>,
         via: Option<&'static str>,
+        quic_busy: bool,
     ) -> (String, Option<(Link, &'static str)>) {
         let on_ws = link.transport == "websocket";
         // Hello: the Site Manager answers with the settings; and, for the
@@ -179,8 +211,20 @@ impl LinkClient {
             }
             Err(e) => {
                 link.close("hello failed");
+                if link.transport == "quic"
+                    && crate::busy::classify(&e) == crate::busy::Attempt::Busy
+                {
+                    self.0
+                        .upgrade
+                        .hello_busy
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 return (format!("hello: {e}"), None);
             }
+        }
+        // On QUIC: the door had room, the busy answers in a row start over.
+        if link.transport == "quic" {
+            self.0.upgrade.busy.lock_ok().reset();
         }
         {
             let mut st = self.0.status.lock_ok();
@@ -225,17 +269,30 @@ impl LinkClient {
             m = self.upgrade(&link, creds), if on_ws => ("moved to QUIC".to_owned(), Some(m)),
             _ = async {
                 // On the WebSocket, QUIC again now and then: when it answers, this link
-                // ends and the next one is QUIC.
+                // ends and the next one is QUIC. After a door with no room, soon.
                 let Some(u) = quic_url.filter(|_| on_ws) else {
                     return std::future::pending().await;
                 };
                 let max = quic_retry_max();
-                for n in 0u32.. {
-                    tokio::time::sleep(quic_recheck_wait(n, max)).await;
+                let name = site_name(&creds2);
+                let mut n = 0u32;
+                let mut soon = if quic_busy { self.busy_wait() } else { None };
+                loop {
+                    let wait = soon.take().unwrap_or_else(|| {
+                        n += 1;
+                        quic_recheck_wait(n - 1, max)
+                    });
+                    tokio::time::sleep(wait).await;
                     let Ok(cfg) = crate::tls::client_config(&creds2) else { continue };
-                    if let Ok(Ok(l)) = tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], cfg)).await {
-                        l.close("probe");
-                        return;
+                    match tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], cfg, &name)).await {
+                        Ok(Ok(l)) => {
+                            l.close("probe");
+                            return;
+                        }
+                        Ok(Err(e)) if crate::busy::classify(&e) == crate::busy::Attempt::Busy => {
+                            soon = self.busy_wait();
+                        }
+                        _ => self.0.upgrade.busy.lock_ok().reset(),
                     }
                 }
             } => ("QUIC reachable again".to_owned(), None),
@@ -403,6 +460,13 @@ impl LinkClient {
             None => Vec::new(),
         }
     }
+}
+
+/// The name the site goes by over QUIC ([`crate::tls::site_name`]), from its CA; a CA
+/// that doesn't read gives the WebSocket's name (its handshake fails anyway).
+fn site_name(creds: &DeviceCreds) -> String {
+    crate::tls::site_name_of_anchor(&creds.anchor)
+        .unwrap_or_else(|_| crate::tls::SERVER_NAME.to_owned())
 }
 
 /// A configuration that fails every handshake (certificates that don't load end in a

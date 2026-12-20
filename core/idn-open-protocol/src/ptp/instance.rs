@@ -314,8 +314,8 @@ const STEP_NS: f64 = 5_000_000.0;
 const LOCK_AFTER: Duration = Duration::from_secs(10);
 
 /// A follower's lock (idn-clock.md §C.2): won by being within the limit (50 µs) for 10 s,
-/// then held while within 1 ms; lost after 2 s beyond that, or at once beyond 5 ms (lab
-/// lt18, a Dante Via leader: one reading past 50 µs lost it, and every one after reset
+/// then held while within 1 ms; lost after 2 s beyond that, or at once beyond 5 ms (seen
+/// with a Dante Via leader: one reading past 50 µs lost it, and every one after reset
 /// the 10 s: both ways silent for 50 s).
 #[derive(Debug, Default)]
 struct Lock {

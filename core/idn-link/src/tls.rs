@@ -20,8 +20,35 @@ pub const ALPN_LINK: &[u8] = b"idn-machine/1";
 /// The ALPN of a machine joining with a token (idn-site-manager.md §SM.4.4): no certificate yet; it pins the CA
 /// by the token's fingerprint.
 pub const ALPN_JOIN: &[u8] = b"idn-machine-join/1";
-/// The name TLS is told; certificates are checked by key, not by name.
+/// The name TLS is told on the WebSocket; certificates are checked by key, not by name.
+/// (Over QUIC a machine sends its site's name, [`site_name`].)
 pub const SERVER_NAME: &str = "idn-site-manager";
+
+/// What a site's name ends with ([`site_name`]).
+pub const SITE_NAME_END: &str = ".site.idn";
+
+/// The name a site goes by on a UDP port several sites share (idn-link.md §L.4.1): the TLS
+/// server name its machines send over QUIC, which picks the site's service on that port.
+/// Made from the site CA's fingerprint as tokens carry it (the SHA-256 of the CA's public
+/// key, §E.10.1): its first 16 bytes in lower-case hex, then [`SITE_NAME_END`]. Only a
+/// name: certificates are still checked by key, whatever was sent.
+pub fn site_name(ca_fingerprint: &[u8; 32]) -> String {
+    format!(
+        "{}{SITE_NAME_END}",
+        idn_common::hex::hex(&ca_fingerprint[..16])
+    )
+}
+
+/// [`site_name`] of the site whose CA certificate (DER) is `ca_der`.
+pub fn site_name_of(ca_der: &[u8]) -> io::Result<String> {
+    site_name_of_anchor(&Anchor::new(ca_der.to_vec())?)
+}
+
+/// [`site_name`] of the site whose CA `anchor` holds.
+pub fn site_name_of_anchor(anchor: &Anchor) -> io::Result<String> {
+    let spki = anchor.ca_der_spki()?;
+    Ok(site_name(&idn_open_protocol::hash::sha256(&spki)))
+}
 
 use idn_common::err::other as err;
 
@@ -183,4 +210,41 @@ impl ServerCertVerifier for PinnedCa {
         Ok(ServerCertVerified::assertion())
     }
     idn_pin::ed25519_tls13_signatures!(algs);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idn_open_protocol::trust::pki::Ca;
+
+    #[test]
+    fn a_sites_name_is_its_ca_fingerprints_first_half() {
+        assert_eq!(
+            site_name(&[0u8; 32]),
+            "00000000000000000000000000000000.site.idn"
+        );
+        let mut fp = [0u8; 32];
+        for (i, b) in fp.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17);
+        }
+        assert_eq!(site_name(&fp), "00112233445566778899aabbccddeeff.site.idn");
+        // A DNS name TLS takes as it is.
+        assert!(ServerName::try_from(site_name(&fp)).is_ok());
+    }
+
+    /// A joining machine knows the fingerprint from its token, an enrolled one has the
+    /// CA: both send the same name.
+    #[test]
+    fn the_token_and_the_ca_give_the_same_name() {
+        let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        let from_token: [u8; 32] = idn_common::hex::unhex(&ca.fingerprint())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let name = site_name_of(&ca.cert_der()).unwrap();
+        assert_eq!(name, site_name(&from_token));
+        assert_eq!(name, format!("{}.site.idn", &ca.fingerprint()[..32]));
+        let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+        assert_ne!(site_name_of(&other.cert_der()).unwrap(), name);
+    }
 }

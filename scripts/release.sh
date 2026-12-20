@@ -11,6 +11,7 @@
 # The assets (spec/extensions/idn-node.md §N.12.3): IDN is libraries an application
 # builds into itself from the tagged source, so a release carries only what is not built
 # with cargo alone: adc-industries-idn-site-manager-VER.tgz (the napi binding),
+# adc-industries-idn-voice-web-VER.tgz (Voice for a browser, plain JavaScript),
 # idn-android-VER-TAG.aar and idn-iem-VER-TAG.aar (the Android libraries), SHA256SUMS.
 # The zips of built programs package.sh makes beside them are the lab's (and the check
 # that every program builds for Windows and Linux): never attached. The Site Manager
@@ -57,10 +58,13 @@ else
 fi
 rm -rf "$OUT/release"
 (cd "$OUT" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
-# The assets alone: the napi tarball and the Android libraries, never the programs' zips.
+# The assets alone: the napi tarball, the browser Voice library and the Android libraries, never the programs' zips.
 REL="$OUT/release"
 mkdir -p "$REL"
-for f in "$OUT/$NAPI_NAME" "$OUT/idn-android-$VT.aar" "$OUT/idn-iem-$VT.aar"; do
+WEB_NAME="adc-industries-idn-voice-web-$VER.tgz"
+[ "$(tar -xzOf "$OUT/$WEB_NAME" package/BUILD.txt 2>/dev/null || true)" = "$TAG" ] \
+  || { echo "release: $OUT/$WEB_NAME isn't build $TAG (scripts/package.sh --napi $TAG packs it)" >&2; exit 1; }
+for f in "$OUT/$NAPI_NAME" "$OUT/$WEB_NAME" "$OUT/idn-android-$VT.aar" "$OUT/idn-iem-$VT.aar"; do
   [ -f "$f" ] || { echo "release: no $f (scripts/package.sh --napi --android $TAG makes it)" >&2; exit 1; }
   cp "$f" "$REL/"
 done

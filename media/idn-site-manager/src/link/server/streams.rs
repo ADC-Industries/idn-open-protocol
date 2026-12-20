@@ -4,8 +4,8 @@
 //! application opens ([`SiteManager::open_stream`], the API's WebSocket
 //! `GET /api/machines/{fp}/streams/{service}`).
 //!
-//! At most [`Config::stream_max`] streams are open on one machine's link, both ways; a
-//! stream with no bytes either way for [`Config::stream_idle`] is ended; a link that drops
+//! At most [`LinkLimits::stream_max`] streams are open on one machine's link, both ways; a
+//! stream with no bytes either way for [`LinkLimits::stream_idle`] is ended; a link that drops
 //! ends its streams. Each open and refusal is logged with the machine, the service and
 //! the reason; the audit records `stream.open` and `stream.refused` once a minute per
 //! machine and service.
@@ -163,7 +163,7 @@ pub(crate) struct State {
 
 impl SiteManager {
     /// Serves `name` in-process (idn-link.md §L.9.3): each stream a machine opens to it goes
-    /// to `handler`. A service of that name in [`Config::services`] (target `handler`)
+    /// to `handler`. A service of that name in [`LinkLimits::services`] (target `handler`)
     /// sets which machines may; without one, every machine of the site may. Replaces one
     /// served under that name. Its side of each stream is sent in `class` (or the class
     /// the opener asked for, [`stream::class_in`]).
@@ -187,9 +187,9 @@ impl SiteManager {
     }
 
     /// Relays the site service `name` to `machine`'s service `service` (the machine by
-    /// name or fingerprint), as a [`Target::Machine`] in [`Config::services`] does, set
+    /// name or fingerprint), as a [`Target::Machine`] in [`LinkLimits::services`] does, set
     /// while running; `None`: no longer. A service of that name in
-    /// [`Config::services`] comes first; one served in-process ([`serve_streams`](Self::serve_streams))
+    /// [`LinkLimits::services`] comes first; one served in-process ([`serve_streams`](Self::serve_streams))
     /// is used only while no relay is set.
     pub fn relay_streams(&self, name: &str, to: Option<(&str, &str)>) -> io::Result<()> {
         if !wire::valid_kind(name) || name.starts_with("idn.") {
@@ -279,7 +279,7 @@ impl SiteManager {
                 format!("{service}: refused: {}", stream::TOO_MANY),
             )
         })?;
-        let idle = Some(self.0.cfg.stream_idle);
+        let idle = Some(self.0.cfg.link.stream_idle);
         stream::open_within(&link, service, &payload, idle, Some(slot), wait, class).await
     }
 
@@ -292,7 +292,7 @@ impl SiteManager {
         open.retain(|k, c| k == fp || c.now() > 0);
         open.entry(fp.to_owned())
             .or_default()
-            .take(self.0.cfg.stream_max)
+            .take(self.0.cfg.link.stream_max)
     }
 
     /// Streams open now on machine `fp`'s link, both ways.
@@ -365,6 +365,7 @@ impl SiteManager {
         let svc = self
             .0
             .cfg
+            .link
             .services
             .iter()
             .find(|x| x.name == service)
@@ -377,7 +378,7 @@ impl SiteManager {
                 .stream_refused(fp, &service, s, wire::ST_REFUSED, why)
                 .await;
         }
-        let idle = Some(self.0.cfg.stream_idle);
+        let idle = Some(self.0.cfg.link.stream_idle);
         // The opener's class, else (to a handler) the handler's.
         let asked = stream::class_in(&payload);
         let target = svc
@@ -450,7 +451,7 @@ impl SiteManager {
             }
             Some(Target::Handler) | None => {
                 let Some((theirs, h)) = handler else {
-                    let (st, why) = if svc_known(&self.0.cfg.services, &service) {
+                    let (st, why) = if svc_known(&self.0.cfg.link.services, &service) {
                         (wire::ST_ERROR, "not served now")
                     } else {
                         (wire::ST_UNKNOWN, "no such service")

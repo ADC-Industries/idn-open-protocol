@@ -9,7 +9,7 @@ use common::{dir, free_tcp, wait};
 
 use futures::{SinkExt, StreamExt};
 use idn_node::link::client::{LinkClient, LinkConfig};
-use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
+use idn_site_manager::link::server::{Config, Listen, SidecarOptions, SiteManager};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,10 +36,11 @@ impl Hub {
         let sm = loop {
             match rt.block_on(SiteManager::start(Config {
                 data_dir: data.to_owned(),
-                quic: None,
-                public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
-                mqtt: None,
-                sidecar: Some(SidecarOptions {
+                listen: Listen {
+                    public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
+                    ..Listen::default()
+                },
+                endpoint: Some(SidecarOptions {
                     revocations_first,
                     voice: false,
                     voice_https: None,

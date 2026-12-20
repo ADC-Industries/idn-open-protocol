@@ -10,10 +10,12 @@
 use idn_open_protocol::log::Format;
 use napi_derive::napi;
 
+mod door;
 mod endpoint;
 mod stream;
 
-pub use endpoint::{EndpointOptions, NativeEndpoint, StoreOptions};
+pub use door::{DoorOpenOptions, close_door, open_door};
+pub use endpoint::{EndpointOptions, NativeEndpoint, RawAnswer, StoreOptions};
 pub use stream::NativeStream;
 
 /// The engine's log lines as JSON lines on stdout, as the sidecar writes them (`{"level",

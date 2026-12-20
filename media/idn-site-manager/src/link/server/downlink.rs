@@ -23,7 +23,7 @@ enum Tried {
     /// the items behind it.
     Refused(&'static str, String),
     /// Not taken now (no answer, the link failed, nothing on the machine takes a message
-    /// yet): kept and sent again, up to [`Config::downlink_tries`] tries.
+    /// yet): kept and sent again, up to [`InboxLimits::downlink_tries`] tries.
     Again(String),
 }
 
@@ -263,14 +263,14 @@ impl SiteManager {
                             &format!(
                                 "site manager: down to {}: reading its queue: {e} (tried again in {} s)",
                                 &fp[..fp.len().min(8)],
-                                self.0.cfg.downlink_retry.as_secs()
+                                self.0.cfg.inbox.downlink_retry.as_secs()
                             ),
                         ),
                         "queue read errors",
                     );
                     tokio::select! {
                         _ = link.closed() => return,
-                        _ = tokio::time::sleep(self.0.cfg.downlink_retry) => {}
+                        _ = tokio::time::sleep(self.0.cfg.inbox.downlink_retry) => {}
                     }
                     continue;
                 }
@@ -316,7 +316,7 @@ impl SiteManager {
                 Tried::Refused(code, why) => (code, why),
                 Tried::Again(why) => {
                     let tries = self.down_tried(&key);
-                    let most = self.0.cfg.downlink_tries;
+                    let most = self.0.cfg.inbox.downlink_tries;
                     if tries < most {
                         // Kept, and sent again after the retry interval while this link
                         // lasts, else at the next one. The rest wait behind it, in order.
@@ -324,11 +324,11 @@ impl SiteManager {
                             "site manager: down {id} ({}) to {name}: {why} (try {tries} of \
                              {most}; kept, sent again in {} s or at its next link)",
                             it.kind,
-                            self.0.cfg.downlink_retry.as_secs()
+                            self.0.cfg.inbox.downlink_retry.as_secs()
                         ));
                         tokio::select! {
                             _ = link.closed() => return,
-                            _ = tokio::time::sleep(self.0.cfg.downlink_retry) => {}
+                            _ = tokio::time::sleep(self.0.cfg.inbox.downlink_retry) => {}
                         }
                         continue;
                     }
@@ -361,7 +361,7 @@ impl SiteManager {
                     ));
                     tokio::select! {
                         _ = link.closed() => return,
-                        _ = tokio::time::sleep(self.0.cfg.downlink_retry) => {}
+                        _ = tokio::time::sleep(self.0.cfg.inbox.downlink_retry) => {}
                     }
                 }
             }

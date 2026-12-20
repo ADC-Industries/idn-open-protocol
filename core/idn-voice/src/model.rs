@@ -316,6 +316,21 @@ pub struct Settings {
     /// ... and on the whole site. 1–10000, default 200.
     #[serde(default = "d_guests_all")]
     pub guests_all: u32,
+    /// A person's credential from the site's program works this long when the program
+    /// gives no `ttl_s`, seconds. 60 to `person_ttl_max_s`, default 43200 (12 hours).
+    #[serde(default = "d_person_ttl")]
+    pub person_ttl_s: u32,
+    /// ... and at most this long. 60–2592000, default 86400 (24 hours).
+    #[serde(default = "d_person_ttl_max")]
+    pub person_ttl_max_s: u32,
+    /// WebSocket connections waiting to sign in by their first message (`?auth=first`)
+    /// at once on the whole site. 1–10000, default 64.
+    #[serde(default = "d_auth_waiting")]
+    pub auth_waiting: u32,
+    /// ... and from one address (IPv6: its /64; behind a trusted proxy, the client's).
+    /// 1–1000, default 8.
+    #[serde(default = "d_auth_waiting_per_address")]
+    pub auth_waiting_per_address: u32,
 }
 
 fn thirty() -> u32 {
@@ -368,6 +383,18 @@ fn d_ping() -> u32 {
 }
 fn d_guests_all() -> u32 {
     200
+}
+fn d_person_ttl() -> u32 {
+    12 * 3600
+}
+fn d_person_ttl_max() -> u32 {
+    24 * 3600
+}
+fn d_auth_waiting() -> u32 {
+    64
+}
+fn d_auth_waiting_per_address() -> u32 {
+    8
 }
 
 impl Default for Settings {
@@ -425,6 +452,15 @@ impl Settings {
         )?;
         within("guests_per_address", self.guests_per_address, 1, 1000)?;
         within("guests_all", self.guests_all, 1, 10_000)?;
+        within("person_ttl_max_s", self.person_ttl_max_s, 60, 30 * 86_400)?;
+        within("person_ttl_s", self.person_ttl_s, 60, self.person_ttl_max_s)?;
+        within("auth_waiting", self.auth_waiting, 1, 10_000)?;
+        within(
+            "auth_waiting_per_address",
+            self.auth_waiting_per_address,
+            1,
+            1000,
+        )?;
         Ok(())
     }
 
@@ -610,9 +646,17 @@ pub struct Driver {
     /// Matched against Auth lists and the dispatch list as a user's roles are.
     #[serde(default)]
     pub roles: Vec<String>,
-    /// Voice channels (by name) they are put in, past their Password or Auth gates.
+    /// Voice channels (by name) they are put in, past their Password or Auth gates; each
+    /// to talk in, or to listen in only.
     #[serde(default)]
-    pub channels: Vec<String>,
+    pub channels: Vec<ChannelGrant>,
+    /// The channel (by name) their client talks into by default: shown to the client,
+    /// nothing enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_default: Option<String>,
+    /// Who may talk to them directly, and whom they may talk to and call.
+    #[serde(default, skip_serializing_if = "DirectRules::is_empty")]
+    pub direct: DirectRules,
     /// When assigned.
     #[serde(default)]
     pub since_ms: i64,
@@ -621,20 +665,157 @@ pub struct Driver {
 impl Driver {
     /// Checked as given: an id, a name, at most 32 roles and [`MAX_CHANNELS`] channels.
     pub fn check(&self) -> Result<(), String> {
+        self.check_as("driver")
+    }
+
+    /// [`Driver::check`], its errors naming `what` (a driver, a person).
+    pub fn check_as(&self, what: &str) -> Result<(), String> {
         let id = self.id.trim();
         if id.is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control) {
-            return Err("driver id: 1 to 128 characters".into());
+            return Err(format!("{what} id: 1 to 128 characters"));
         }
         if !valid_name(&self.name) {
-            return Err("driver name: 1 to 64 characters".into());
+            return Err(format!("{what} name: 1 to 64 characters"));
         }
         if self.roles.len() > 32 || !self.roles.iter().all(|r| valid_name(r)) {
-            return Err("driver roles: at most 32, each 1 to 64 characters".into());
+            return Err(format!("{what} roles: at most 32, each 1 to 64 characters"));
         }
-        if self.channels.len() > MAX_CHANNELS || !self.channels.iter().all(|c| valid_name(c)) {
-            return Err(format!("driver channels: at most {MAX_CHANNELS} names"));
+        if self.channels.len() > MAX_CHANNELS || !self.channels.iter().all(|c| valid_name(&c.name))
+        {
+            return Err(format!("{what} channels: at most {MAX_CHANNELS} names"));
+        }
+        if self.talk_default.as_deref().is_some_and(|c| !valid_name(c)) {
+            return Err(format!("{what} talk_default: a channel's name"));
         }
         Ok(())
+    }
+
+    /// Trimmed, its channels named once each (the first of a name, any case), and
+    /// assigned now.
+    pub fn tidy(&mut self, now_ms: i64) {
+        self.id = self.id.trim().to_owned();
+        self.name = self.name.trim().to_owned();
+        self.roles = self.roles.iter().map(|r| r.trim().to_owned()).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        self.channels = std::mem::take(&mut self.channels)
+            .into_iter()
+            .map(|c| ChannelGrant {
+                name: c.name.trim().to_owned(),
+                talk: c.talk,
+            })
+            .filter(|c| seen.insert(c.name.to_lowercase()))
+            .collect();
+        self.talk_default = self.talk_default.take().map(|c| c.trim().to_owned());
+        self.since_ms = now_ms;
+    }
+}
+
+/// A channel an assignment (a driver's, a person's) puts someone in: by name, to talk in
+/// (written as the name alone) or to listen in only (`{"name", "talk": false}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelGrant {
+    pub name: String,
+    pub talk: bool,
+}
+
+impl Serialize for ChannelGrant {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.talk {
+            s.serialize_str(&self.name)
+        } else {
+            serde_json::json!({"name": self.name, "talk": false}).serialize(s)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChannelGrant {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Given {
+            Name(String),
+            Full {
+                name: String,
+                #[serde(default = "yes")]
+                talk: bool,
+            },
+        }
+        Ok(match Given::deserialize(d)? {
+            Given::Name(name) => ChannelGrant { name, talk: true },
+            Given::Full { name, talk } => ChannelGrant { name, talk },
+        })
+    }
+}
+
+/// Whom someone may reach directly (instant talk, calls): anyone, only people with the
+/// dispatch permission, or nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    Anyone,
+    Dispatch,
+    Nobody,
+}
+
+/// Direct-talk rules the site's program sets with an assignment (a driver's, a person's);
+/// each left out keeps what the person, or the site, has without it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectRules {
+    /// Who may talk to them straight away: fixed (their own `settings` can't change it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instant_from: Option<InstantFrom>,
+    /// Whom they may talk to straight away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_to: Option<Reach>,
+    /// Whom they may call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_to: Option<Reach>,
+}
+
+impl DirectRules {
+    pub fn is_empty(&self) -> bool {
+        *self == DirectRules::default()
+    }
+}
+
+/// A person the site's program signs in with a credential of its own (§V.13): not a site
+/// account, not a handset (a dispatcher in a browser, a driver on a shared tablet).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    /// Who they are, as given: the program's id, the name shown, roles, channels, the
+    /// default talk channel and the direct-talk rules.
+    #[serde(flatten)]
+    pub assigned: Driver,
+    /// The dispatch permission, given by the program (the site's `dispatch` list applies
+    /// too).
+    #[serde(default)]
+    pub dispatch: bool,
+    /// What finds the record from its credential (`idnp1.<this>.<secret>`): never the
+    /// program's id, which may be any text.
+    pub cred_id: String,
+    /// The credential's SHA-256 (hex). The credential itself is the program's alone.
+    pub secret_sha256: String,
+    /// When the credential stops working (Unix ms).
+    pub expires_ms: i64,
+}
+
+impl Person {
+    /// As the program sees it (no hashes).
+    pub fn public(&self) -> serde_json::Value {
+        let a = &self.assigned;
+        serde_json::json!({
+            "id": a.id,
+            "name": a.name,
+            "key": format!("person:{}", a.id),
+            "roles": a.roles,
+            "channels": a.channels,
+            "dispatch": self.dispatch,
+            "talk_default": a.talk_default,
+            "direct": a.direct,
+            "since_ms": a.since_ms,
+            "expires_ms": self.expires_ms,
+        })
     }
 }
 
@@ -838,6 +1019,14 @@ mod tests {
             ..Settings::default()
         };
         assert!(bad.check().is_err());
+        // A person's credential: 12 hours unless given, 24 at most; within the maximum.
+        assert_eq!((s.person_ttl_s, s.person_ttl_max_s), (43_200, 86_400));
+        let bad = Settings {
+            person_ttl_s: 90_000,
+            ..Settings::default()
+        };
+        assert!(bad.check().is_err());
+        assert_eq!((s.auth_waiting, s.auth_waiting_per_address), (64, 8));
         // Guests: 10 an address and 200 the site by default, at least one each.
         assert_eq!((s.guests_per_address, s.guests_all), (10, 200));
         let bad = Settings {
@@ -855,6 +1044,52 @@ mod tests {
         for n in ["a/b", "a+", "#", "x\0y", "", "\n"] {
             assert!(channel_name_error(n).is_some(), "{n:?}");
         }
+    }
+
+    /// An assignment's channel is a name (to talk in) or `{"name", "talk"}`; one stored
+    /// as a name loads as before, and one to talk in is written as its name.
+    #[test]
+    fn assignment_channels_and_direct_rules() {
+        let d: Driver = serde_json::from_value(serde_json::json!({
+            "id": "D1", "name": "Dan",
+            "channels": ["Yard", {"name": "Gate", "talk": false}, {"name": "Shop"}],
+        }))
+        .unwrap();
+        assert_eq!(
+            d.channels,
+            vec![
+                ChannelGrant {
+                    name: "Yard".into(),
+                    talk: true
+                },
+                ChannelGrant {
+                    name: "Gate".into(),
+                    talk: false
+                },
+                ChannelGrant {
+                    name: "Shop".into(),
+                    talk: true
+                },
+            ]
+        );
+        assert!(d.direct.is_empty() && d.talk_default.is_none());
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(
+            v["channels"],
+            serde_json::json!(["Yard", {"name": "Gate", "talk": false}, "Shop"])
+        );
+        assert!(v.get("direct").is_none() && v.get("talk_default").is_none());
+        let r: DirectRules =
+            serde_json::from_value(serde_json::json!({"talk_to": "nobody"})).unwrap();
+        assert_eq!(r.talk_to, Some(Reach::Nobody));
+        assert_eq!(r.instant_from, None);
+        // A misspelt rule is refused, not left out.
+        assert!(
+            serde_json::from_value::<DirectRules>(serde_json::json!({"talk_too": "x"})).is_err()
+        );
+        let mut long = d.clone();
+        long.talk_default = Some(String::new());
+        assert!(long.check_as("person").unwrap_err().starts_with("person "));
     }
 
     #[test]

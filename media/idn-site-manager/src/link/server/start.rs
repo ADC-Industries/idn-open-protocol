@@ -5,10 +5,21 @@ use super::*;
 impl SiteManager {
     /// Opens the volume (creating the site CA on first start) and starts listening on
     /// QUIC; the WebSocket side is [`SiteManager::router`], served by the caller's HTTP
-    /// server.
-    pub async fn start(mut cfg: Config) -> io::Result<SiteManager> {
-        cfg.quic_public = machine_links::quic_public_checked(&cfg.quic_public)?;
-        let (store, backend, opened_here) = open_store(&cfg)?;
+    /// server. The settings are checked first ([`Config::check`]): one out of range is
+    /// refused, named.
+    pub async fn start(cfg: Config) -> io::Result<SiteManager> {
+        SiteManager::start_with(cfg, HostParts::default()).await
+    }
+
+    /// [`start`](Self::start) as the link part of a full Site Manager ([`crate::host`]):
+    /// its site authority, store, users, event log and update manager given in `parts`.
+    pub(crate) async fn start_with(mut cfg: Config, parts: HostParts) -> io::Result<SiteManager> {
+        cfg.check()?;
+        cfg.off_site.quic_public = machine_links::quic_public_checked(&cfg.off_site.quic_public)?;
+        // A link part of a full Site Manager: that one follows the command line, and
+        // already took what it left at its start.
+        let part_of_host = parts.authority.is_some();
+        let (store, backend, opened_here) = open_store(&cfg, parts.store)?;
         // What the site CA and other libraries write in the folder on their own reaches
         // the store within this long; the Site Manager's own writes are sent at once
         // (`files_changed`). (The Site Manager that opened it set this up already.)
@@ -24,11 +35,11 @@ impl SiteManager {
         // one opened here from its first moment; one given (the Site Manager's, already
         // there) kept there from now on.
         let settings = crate::site_settings::SiteSettings::open(&store)?;
-        let authority = authority_at_start(&cfg, &store, &settings)?;
+        let authority = authority_at_start(&cfg, parts.authority, &store, &settings)?;
         // The site password changed while it was stopped (the `admin-password` command, a
         // file put in place): the administrator's tokens withdrawn now, as after any change
         // (§SM.3.5). (The Site Manager this is part of did so already.)
-        if cfg.authority.is_none() {
+        if !part_of_host {
             take_command_line_at_start(&cfg, &authority, &store);
         }
         let (saved, offers) = link_state_at_start(&cfg, &store)?;
@@ -37,15 +48,13 @@ impl SiteManager {
             &authority.ca_der(),
         )?);
         let (events, _) = broadcast::channel(1024);
-        let (broker, hooks, journal) = broker_at_start(&cfg, &store, &backend)?;
-        let updates = match &cfg.updates {
-            Some(u) => u.clone(),
-            None => crate::updates::Updates::new(&cfg.data_dir, authority.clone(), store.clone()),
-        };
+        let (broker, hooks, journal) = broker_at_start(&cfg, parts.journal, &store, &backend)?;
+        let updates = parts.updates.unwrap_or_else(|| {
+            crate::updates::Updates::new(&cfg.data_dir, authority.clone(), store.clone())
+        });
         let reach = reach_at_start(&cfg, &saved);
-        let users = cfg
+        let users = parts
             .users
-            .clone()
             .unwrap_or_else(|| Arc::new(crate::users::Users::new(&cfg.data_dir)));
         let audit_writer = users_audit::AuditWriter::new(users.audit_file(), cfg.log_name.clone());
         let sm = SiteManager(Arc::new(Shared {
@@ -92,36 +101,31 @@ impl SiteManager {
             tasks: Mutex::new(Vec::new()),
             door: Mutex::new(None),
             quic: Mutex::new(None),
+            port: Mutex::new(None),
             reach: Mutex::new(reach),
             offers: tokio::sync::watch::channel(0).0,
-            stun_now: tokio::sync::Notify::new(),
             punched: Mutex::new(HashMap::new()),
             direct_asks: Mutex::new(HashMap::new()),
-            portmap_now: tokio::sync::Notify::new(),
             site_media_now: tokio::sync::Notify::new(),
             ddns_task: Mutex::new(None),
             tunnel_task: Mutex::new(None),
             gateway: Mutex::default(),
-            mapping: Mutex::new(None),
-            portmap_busy: tokio::sync::Mutex::new(()),
             files: files::State::new(&cfg),
             streams: Default::default(),
             life: Life::new(),
-            per_address: per_address::PerAddress::new(cfg.links_per_address, cfg.link_ipv6_block),
-            sidecar: sidecar::State::new(),
+            per_address: per_address::PerAddress::new(cfg.link.per_address, cfg.link.ipv6_block),
+            sidecar: sidecar::State::new(cfg.inbox.voice_notices),
             store_kept: Mutex::new(store_kept),
         }));
         // From here on a failed step ends what the start began (its tasks hold it, and
         // with it the store, the broker, DDNS and the tunnel); let go once started.
         let mut started = StartGuard(Some(sm.clone()));
         sm.wire_up_at_start();
-        if let Some(addr) = cfg.mqtt {
+        if let Some(addr) = cfg.listen.mqtt {
             sm.serve_mqtt_tcp(addr).await?;
         }
         sm.start_services(&cfg, hooks)?;
-        if let Some(addr) = cfg.quic {
-            sm.open_door(addr)?;
-        }
+        sm.open_door(&cfg)?;
         // Remote sites' and off-site machines' media and trust over their links.
         sm.start_site_media()?;
         sm.keep_pruning();
@@ -130,7 +134,7 @@ impl SiteManager {
         // in Postgres): looked at every 5 s, as at its start, off the runtime's workers (a
         // file read and a look for another; in Postgres one query of the notes). (The
         // Site Manager this is part of looks itself.)
-        if cfg.authority.is_none() {
+        if !part_of_host {
             sm.keep_following_command_line();
         }
         started.0 = None;
@@ -176,7 +180,7 @@ impl SiteManager {
         self.sidecar_start()?;
         // (Its tasks for its life are kept, to be ended by `shutdown`: each holds it, and
         // with it the store and the QUIC port, as long as it runs.)
-        if cfg.sidecar.is_none() {
+        if cfg.endpoint.is_none() {
             self.keep_task(tokio::spawn(self.clone().deliver()));
         }
         self.keep_task(tokio::spawn(self.clone().hooks(hooks)));
@@ -194,28 +198,82 @@ impl SiteManager {
         Ok(())
     }
 
-    /// The QUIC door opened on `addr`, and the tasks that keep its public address and
-    /// take its links started.
-    fn open_door(&self, addr: SocketAddr) -> io::Result<()> {
-        let door = Arc::new(idn_nat::door::Door::bind(addr, transport::door_limits())?);
+    /// The QUIC door opened (one of its own) or joined (a shared one), and the tasks that
+    /// take its links started; a door of its own also keeps its public address and the
+    /// router's mapping. Nothing while QUIC is off.
+    fn open_door(&self, cfg: &Config) -> io::Result<()> {
+        let (port, site) = match &cfg.door {
+            Door::None => return Ok(()),
+            Door::Own(addr) => {
+                let door = Arc::new(idn_nat::door::Door::bind(*addr, transport::door_limits())?);
+                let r = self.0.reach.lock_ok().clone();
+                let port = machine_links::Port::new(
+                    door,
+                    machine_links::PortSettings {
+                        public: r.public,
+                        stun: r.stun,
+                        portmap: r.portmap,
+                        gateway: cfg.off_site.portmap_gateway,
+                        timings: self.link_timings(),
+                        log_name: cfg.log_name.clone(),
+                        shared: false,
+                    },
+                );
+                // Its public address learned by STUN, for hole punching, and the router
+                // asked to forward it when that is on (idn-link.md §L.4.4).
+                port.start();
+                (port, None)
+            }
+            Door::Shared(shared) => {
+                let site = idn_link::tls::site_name_of(&self.0.authority.ca_der())?;
+                (shared.port().clone(), Some(site))
+            }
+        };
+        let door = port.door().clone();
         let (creds, ca) = (self.0.authority.server_creds(), self.0.authority.ca_der());
-        let q = Arc::new(transport::QuicServer::on_door(door.clone(), creds, ca));
-        self.log(&format!(
-            "site manager: the door (QUIC) on UDP {}",
-            q.local_addr()?
+        let q = Arc::new(transport::QuicServer::on_door(
+            door.clone(),
+            creds,
+            ca,
+            site.clone(),
         ));
+        // Kept first: a failed start ends them (`end_tasks`).
         *self.0.door.lock_ok() = Some(door);
         *self.0.quic.lock_ok() = Some(q.clone());
-        // Its public address learned by STUN, for hole punching (idn-link.md §L.4.4).
-        self.keep_task(tokio::spawn(self.clone().learn_public()));
-        // And by asking the router to forward it, when that is on (idn-link.md §L.4.4).
-        self.keep_task(tokio::spawn(self.clone().keep_port_mapped()));
+        *self.0.port.lock_ok() = Some(port.clone());
+        let at = q.local_addr()?;
+        self.log(&match &site {
+            Some(site) => format!("site manager: on the shared door (QUIC) on UDP {at} as {site}"),
+            None => format!("site manager: the door (QUIC) on UDP {at}"),
+        });
+        // What the door offers changed (a public address learned or mapped): each machine
+        // on the WebSocket sent its offer again.
+        let mut changes = port.changes();
+        let offers = self.0.offers.clone();
+        self.keep_task(tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                offers.send_modify(|n| *n += 1);
+            }
+        }));
+        // Its links, each served by a task of this loop's: ended with it, so a Site Manager
+        // that stops on a shared door lets go of its own connections there.
         let me = self.clone();
         self.keep_task(tokio::spawn(async move {
-            while let Some(link) = q.accept().await {
-                let me = me.clone();
-                tokio::spawn(async move { me.link(link).await });
+            let mut running = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    link = q.accept() => match link {
+                        Some(link) => {
+                            let me = me.clone();
+                            running.spawn(async move { me.link(link).await });
+                        }
+                        None => break,
+                    },
+                    Some(_) = running.join_next(), if !running.is_empty() => {}
+                }
             }
+            // The door closed: the links on it are ending; each task ends with its own.
+            while running.join_next().await.is_some() {}
         }));
         Ok(())
     }
@@ -267,13 +325,18 @@ impl SiteManager {
 
     /// The tasks kept for its life ended and its QUIC endpoint closed (the last of a
     /// stop): what they held (the Site Manager, its store, the UDP port) let go.
+    /// On a door several sites share, only its own service leaves it (its links' tasks
+    /// ended, their connections closed with them); the door stays for the others.
     pub(crate) fn end_tasks(&self) {
         for t in std::mem::take(&mut *self.0.tasks.lock_ok()) {
             t.abort();
         }
         self.0.quic.lock_ok().take();
-        if let Some(d) = self.0.door.lock_ok().take() {
-            d.close();
+        self.0.door.lock_ok().take();
+        if let Some(p) = self.0.port.lock_ok().take()
+            && !p.shared
+        {
+            p.close();
         }
     }
 
@@ -295,21 +358,21 @@ impl SiteManager {
 /// The Site Manager's folder made and its store opened (or the one given taken), its
 /// tables made and a restore's renewal done: the store, its backend, and whether it
 /// was opened here.
-fn open_store(cfg: &Config) -> io::Result<(Store, Backend, bool)> {
+fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Store, Backend, bool)> {
     std::fs::create_dir_all(&cfg.data_dir)?;
     updates::sweep_release_parts(&cfg.data_dir);
     // The store first: on Postgres it puts the state folder's files back (the site CA's
     // folder, the settings) before anything there is opened (idn-store.md §ST.6). The
     // Site Manager this is part of opened it already, before its site authority.
-    let (store, backend, opened_here) = match &cfg.store {
-        Some((s, b)) => (s.clone(), b.clone(), false),
+    let (store, backend, opened_here) = match given {
+        Some((s, b)) => (s, b, false),
         None => {
-            let mut backend = match &cfg.store_at {
+            let mut backend = match &cfg.store.at {
                 Some(b) => b.clone(),
                 None => Backend::from_env(&cfg.data_dir.join("site.redb"))?,
             }
             .program("idn-site-manager");
-            if let Some(schema) = &cfg.store_schema {
+            if let Some(schema) = &cfg.store.schema {
                 backend = backend.with_schema(schema)?;
             }
             let store = Store::open(&backend)?;
@@ -354,13 +417,14 @@ fn open_store(cfg: &Config) -> io::Result<(Store, Backend, bool)> {
 /// here with its lists in the store.
 fn authority_at_start(
     cfg: &Config,
+    given: Option<Authority>,
     store: &Store,
     settings: &crate::site_settings::SiteSettings,
 ) -> io::Result<Authority> {
-    let authority = match &cfg.authority {
+    let authority = match given {
         Some(a) => {
             a.keep_options_in(Arc::new(settings.clone()))?;
-            a.clone()
+            a
         }
         None => {
             let dir = cfg.data_dir.join("authority");
@@ -419,9 +483,11 @@ fn link_state_at_start(
     Ok((saved, offers))
 }
 
-/// The site's broker opened on its store, and the site's event log published on it.
+/// The site's broker opened on its store, and the site's event log (the one given, else
+/// one opened on the store) published on it.
 fn broker_at_start(
     cfg: &Config,
+    journal: Option<crate::journal::Journal>,
     store: &Store,
     backend: &Backend,
 ) -> io::Result<(
@@ -434,7 +500,7 @@ fn broker_at_start(
     // the file it always was and takes no schema or connections of the database.
     let mqtt_at = cfg.data_dir.join("mqtt.redb");
     let mqtt_at_file = mqtt_at.clone();
-    let mqtt_backend = if cfg.sidecar.is_some() {
+    let mqtt_backend = if cfg.endpoint.is_some() {
         Backend::Redb(mqtt_at)
     } else {
         backend.sibling(&mqtt_at, "mqtt")?
@@ -443,10 +509,10 @@ fn broker_at_start(
     // A broker that ran on `mqtt.redb` before: moved in at the first start on Postgres.
     idn_store::snapshot::move_from_redb(&mqtt_store, &mqtt_at_file, idn_mqtt::TABLES)?;
     let (broker, hooks) = Broker::open_store(mqtt_store)?;
-    broker.set_commands(cfg.mqtt_commands);
+    broker.set_commands(cfg.listen.mqtt_commands);
     // The site's one event log, published on this broker (§SM.6.2).
-    let journal = match &cfg.journal {
-        Some(j) => j.clone(),
+    let journal = match journal {
+        Some(j) => j,
         None => crate::journal::Journal::open(store)?,
     };
     journal.set_broker(broker.clone());
@@ -457,13 +523,16 @@ fn broker_at_start(
 /// settings (checked already).
 fn reach_at_start(cfg: &Config, saved: &SavedSettings) -> Reach {
     Reach {
-        quic: cfg.quic.is_some(),
+        quic: cfg.door.is_some(),
         public: saved
             .quic_public
             .clone()
-            .unwrap_or_else(|| cfg.quic_public.clone()),
-        stun: saved.stun.clone().unwrap_or_else(|| cfg.stun.clone()),
-        portmap: saved.portmap.unwrap_or(cfg.portmap),
+            .unwrap_or_else(|| cfg.off_site.quic_public.clone()),
+        stun: saved
+            .stun
+            .clone()
+            .unwrap_or_else(|| cfg.off_site.stun.clone()),
+        portmap: saved.portmap.unwrap_or(cfg.off_site.portmap),
         ..Default::default()
     }
 }

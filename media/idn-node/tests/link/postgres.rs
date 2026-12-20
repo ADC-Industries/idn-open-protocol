@@ -6,7 +6,7 @@
 use crate::common;
 use common::{dir, free_udp};
 
-use idn_site_manager::link::server::{Config, Role, SiteManager};
+use idn_site_manager::link::server::{Config, Door, Listen, OffSite, Role, SiteManager, StoreAt};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -20,10 +20,15 @@ fn start(data: &Path) -> (tokio::runtime::Runtime, std::io::Result<SiteManager>)
     let udp = free_udp();
     let sm = rt.block_on(SiteManager::start(Config {
         data_dir: data.to_owned(),
-        quic: Some(format!("127.0.0.1:{udp}").parse().unwrap()),
-        public_urls: vec![format!("idn://127.0.0.1:{udp}")],
-        mqtt: None,
-        stun: Vec::new(),
+        door: Door::Own(format!("127.0.0.1:{udp}").parse().unwrap()),
+        listen: Listen {
+            public_urls: vec![format!("idn://127.0.0.1:{udp}")],
+            ..Listen::default()
+        },
+        off_site: OffSite {
+            stun: Vec::new(),
+            ..OffSite::default()
+        },
         ..Config::default()
     }));
     (rt, sm)
@@ -87,7 +92,7 @@ fn a_redb_folder_moves_into_postgres() {
 }
 
 /// Two Site Managers in one process, each with a store the program names
-/// (`Config::store_at`) and none in the environment: each in its own schema, what one
+/// (`Config::store.at`) and none in the environment: each in its own schema, what one
 /// holds unseen by the other, and still there after a restart.
 #[test]
 fn two_in_one_process_each_have_their_own_named_store() {
@@ -112,11 +117,19 @@ fn two_in_one_process_each_have_their_own_named_store() {
         let sm = rt
             .block_on(SiteManager::start(Config {
                 data_dir: data.to_owned(),
-                quic: Some(format!("127.0.0.1:{udp}").parse().unwrap()),
-                public_urls: vec![format!("idn://127.0.0.1:{udp}")],
-                mqtt: None,
-                stun: Vec::new(),
-                store_at: Some(idn_store::Backend::Postgres(cfg.clone())),
+                door: Door::Own(format!("127.0.0.1:{udp}").parse().unwrap()),
+                listen: Listen {
+                    public_urls: vec![format!("idn://127.0.0.1:{udp}")],
+                    ..Listen::default()
+                },
+                off_site: OffSite {
+                    stun: Vec::new(),
+                    ..OffSite::default()
+                },
+                store: StoreAt {
+                    at: Some(idn_store::Backend::Postgres(cfg.clone())),
+                    ..StoreAt::default()
+                },
                 ..Config::default()
             }))
             .unwrap();

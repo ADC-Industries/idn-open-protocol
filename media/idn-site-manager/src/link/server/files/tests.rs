@@ -5,7 +5,10 @@ fn pending_offers_count_against_the_cap() {
     let d = std::env::temp_dir().join(format!("idn-sm-files-{}", lf::new_id()));
     let cfg = Config {
         data_dir: d.clone(),
-        files_max_gb: 1,
+        files: FileLimits {
+            store_max_gb: 1,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let st = State::new(&cfg);
@@ -82,9 +85,10 @@ async fn only_the_machines_final_answer_drops_an_offer() {
     let d = idn_common::testing::TempDir::new("idn-sm-files-final");
     let sm = SiteManager::start(Config {
         data_dir: d.path().to_owned(),
-        quic: None,
-        mqtt: None,
-        stun: Vec::new(),
+        off_site: OffSite {
+            stun: Vec::new(),
+            ..Default::default()
+        },
         ..Default::default()
     })
     .await
@@ -277,7 +281,10 @@ fn the_index_sees_changes_from_outside() {
     let d = idn_common::testing::TempDir::new("idn-sm-files-index-outside");
     let st = State::new(&Config {
         data_dir: d.path().to_owned(),
-        file_index_watch: Some(false),
+        files: FileLimits {
+            index_watch: Some(false),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let dir = st.folder.dir().to_owned();
@@ -360,7 +367,10 @@ fn a_listing_that_fails_keeps_the_index() {
     let d = idn_common::testing::TempDir::new("idn-sm-files-index-fails");
     let st = State::new(&Config {
         data_dir: d.path().to_owned(),
-        file_index_watch: Some(false),
+        files: FileLimits {
+            index_watch: Some(false),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let dir = st.folder.dir().to_owned();
@@ -491,10 +501,13 @@ fn the_index_settings_have_bounds() {
         (STILL_FOR, REWALK, MAX_NAMES, MAX_TOUCHED, None)
     );
     let s = IndexSettings::of(&Config {
-        file_index_still: Duration::ZERO,
-        file_index_rewalk: Duration::from_secs(1 << 40),
-        file_index_names: 1,
-        file_index_changed: usize::MAX,
+        files: FileLimits {
+            index_still: Duration::ZERO,
+            index_rewalk: Duration::from_secs(1 << 40),
+            index_names: 1,
+            index_changed: usize::MAX,
+            ..Default::default()
+        },
         ..Default::default()
     });
     assert_eq!(s.still, Duration::from_millis(STILL_MS.lo));
@@ -522,7 +535,10 @@ fn the_offers_waiting_come_from_the_index() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-index-offers");
         let st = State::new(&Config {
             data_dir: d.path().to_owned(),
-            file_index_watch: watch,
+            files: FileLimits {
+                index_watch: watch,
+                ..Default::default()
+            },
             ..Default::default()
         });
         let dir = st.folder.dir().to_owned();
@@ -561,8 +577,11 @@ fn lost_news_walks_the_folder_whole() {
     let d = idn_common::testing::TempDir::new("idn-sm-files-index-lost");
     let st = State::new(&Config {
         data_dir: d.path().to_owned(),
-        file_index_watch: Some(false),
-        file_index_rewalk: Duration::from_secs(REWALK_S.hi),
+        files: FileLimits {
+            index_watch: Some(false),
+            index_rewalk: Duration::from_secs(REWALK_S.hi),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let dir = st.folder.dir().to_owned();
@@ -594,9 +613,12 @@ fn the_watch_hears_changes_at_once() {
     let d = idn_common::testing::TempDir::new("idn-sm-files-index-watch");
     let st = State::new(&Config {
         data_dir: d.path().to_owned(),
-        file_index_watch: Some(true),
-        // (No full walk on the timer here, however slow the machine.)
-        file_index_rewalk: Duration::from_secs(REWALK_S.hi),
+        files: FileLimits {
+            index_watch: Some(true),
+            // (No full walk on the timer here, however slow the machine.)
+            index_rewalk: Duration::from_secs(REWALK_S.hi),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let dir = st.folder.dir().to_owned();
@@ -649,8 +671,11 @@ fn an_overflow_of_the_watch_walks_the_folder_whole() {
     let d = idn_common::testing::TempDir::new("idn-sm-files-index-overflow");
     let st = State::new(&Config {
         data_dir: d.path().to_owned(),
-        file_index_watch: Some(true),
-        file_index_rewalk: Duration::from_secs(REWALK_S.hi),
+        files: FileLimits {
+            index_watch: Some(true),
+            index_rewalk: Duration::from_secs(REWALK_S.hi),
+            ..Default::default()
+        },
         ..Default::default()
     });
     let dir = st.folder.dir().to_owned();

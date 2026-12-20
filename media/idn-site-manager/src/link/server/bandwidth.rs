@@ -12,14 +12,14 @@ use super::*;
 use crate::site_api::ApiError;
 use idn_link::bandwidth::{self as bw, Ask, Dir, Leg};
 
-/// How often a link is sampled by default ([`Config::link_sample`]).
+/// How often a link is sampled by default ([`LinkLimits::sample`]).
 pub const SAMPLE_DEFAULT: Duration = Duration::from_secs(10);
-/// The most bytes one way of a link test sends by default, MiB ([`Config::link_test_bytes`]).
+/// The most one way of a link test sends by default, MiB ([`LinkLimits::test_mb`]).
 pub const TEST_MB_DEFAULT: u64 = 16;
-/// The longest one way of a link test sends by default, ms ([`Config::link_test_time`]).
+/// The longest one way of a link test sends by default, ms ([`LinkLimits::test_time`]).
 pub const TEST_MS_DEFAULT: u64 = 5000;
 /// The traffic either way over which a link test is refused by default, kbit/s
-/// ([`Config::link_test_busy_kbps`]).
+/// ([`LinkLimits::test_busy_kbps`]).
 pub const TEST_BUSY_KBPS_DEFAULT: u64 = 2000;
 /// Link tests running at once on the site at most.
 pub const TESTS_AT_ONCE: usize = 2;
@@ -440,14 +440,14 @@ impl SiteManager {
         }
     }
 
-    /// Samples machine `fp`'s link every [`Config::link_sample`] while it is the machine's
+    /// Samples machine `fp`'s link every [`LinkLimits::sample`] while it is the machine's
     /// (number `id`): the round trip by a ping of the Site Manager's own (answered by the
     /// machine at once, with its packet counts on QUIC), the traffic and loss each way
     /// since the last sample, and the slow state judged again. A sample a link test
     /// overlaps is dropped (its traffic is the test's), and so is the first (the ping's
     /// own span).
     pub(super) async fn measure_link(self, fp: String, link: Link, id: u64) {
-        let every = self.0.cfg.link_sample;
+        let every = self.0.cfg.link.sample;
         let mut base = (std::time::Instant::now(), link.stats(), None);
         let mut seen_changes = 0u64;
         // The first round's span is the ping alone: its round trip, no rates.
@@ -513,7 +513,7 @@ impl SiteManager {
     /// started_ms, max_bytes, max_ms, need_up_kbps, need_down_kbps}`. `ask` may carry
     /// `need_up_kbps` / `need_down_kbps` (none: the site's [`LinkNeed`]). Refused (409)
     /// while one of this machine runs, while [`TESTS_AT_ONCE`] run on the site, and while
-    /// the link carries more than [`Config::link_test_busy_kbps`] either way; 503 when
+    /// the link carries more than [`LinkLimits::test_busy_kbps`] either way; 503 when
     /// the machine isn't on the link, 404 for no such machine. The result goes into its
     /// `online.bandwidth.test` and a `site_link_tested` event.
     pub fn link_test(
@@ -534,9 +534,13 @@ impl SiteManager {
         let need_up = need_of("need_up_kbps", site.up_kbps)?;
         let need_down = need_of("need_down_kbps", site.down_kbps)?;
         let cfg = &self.0.cfg;
-        let max_bytes = cfg.link_test_bytes.clamp(1, bw::MAX_BYTES);
+        let max_bytes = cfg
+            .link
+            .test_mb
+            .saturating_mul(1 << 20)
+            .clamp(1, bw::MAX_BYTES);
         let max_ms =
-            (cfg.link_test_time.as_millis() as u64).clamp(1, bw::MAX_TIME.as_millis() as u64);
+            (cfg.link.test_time.as_millis() as u64).clamp(1, bw::MAX_TIME.as_millis() as u64);
         let test = LinkTest {
             state: RUNNING.to_owned(),
             started_ms: wire::now_ms(),
@@ -597,7 +601,7 @@ impl SiteManager {
                 "{running} link tests run on the site already; try again when one ends"
             )));
         }
-        let busy = self.0.cfg.link_test_busy_kbps;
+        let busy = self.0.cfg.link.test_busy_kbps;
         let carried = o
             .bandwidth
             .up_kbps

@@ -7,7 +7,7 @@ impl Hub {
 
     pub fn call(&self, id: Sid, user: &str) -> Result<u64, String> {
         let mut st = self.st.lock_ok();
-        let Some(me) = st.sessions.get_mut(&id) else {
+        let Some(me) = st.sessions.get(&id) else {
             return Err("gone".into());
         };
         if !me.who.user {
@@ -16,6 +16,13 @@ impl Hub {
         if me.who.key() == user {
             return Err("that's you".into());
         }
+        // Whom the caller's assignment lets it call (the site's program's).
+        if !people::reaches(&st, &me.who, me.who.direct.call_to, user) {
+            return Err("not allowed to call them".into());
+        }
+        let Some(me) = st.sessions.get_mut(&id) else {
+            return Err("gone".into());
+        };
         // Each call rings the callee and is audited: [`CALLS_PER_MINUTE`] at most.
         if !me.calls.allow(Some(CALLS_PER_MINUTE)) {
             return Err("too many calls: wait a minute".into());

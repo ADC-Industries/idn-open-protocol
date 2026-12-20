@@ -55,28 +55,81 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 - `api_key: String`: the application's key for `/api/…` (`Authorization: Bearer …`).
   `idn_site_manager::link::api_key(dir)` gives `IDN_API_KEY`, or else the key kept in
   `<dir>/api.key` (made the first time).
-- `server: idn_site_manager::link::server::Config`: QUIC, the addresses tokens give
-  machines, STUN, port mapping, the broker's TCP port, commands over MQTT, DDNS, the
-  tunnel. Its `data_dir`, `authority`, `store` and `users` are always the Site Manager's,
-  whatever you put there. `Default` gives no listeners and the default timings.
-  `link_from_env()` fills it from `IDN_QUIC_PUBLIC` (public `host:port` addresses, comma
-  separated), `IDN_STUN`, `IDN_PORTMAP`, the tunnel's `IDN_TUNNEL…` and the rest (its doc
-  comment lists them).
+- `server: idn_site_manager::link::server::Config`: the settings of the link part, in
+  groups (each has its own `Default`, so `Config { door, ..Default::default() }` is a
+  whole one):
+  - `door: Door`: the UDP port for QUIC links (`Door::Own(addr)`; `Door::Shared(door)`:
+    one several Site Managers in the process share, see below; `Door::None`: WebSocket
+    only);
+  - `listen: Listen`: `public_urls` (the addresses tokens give machines), `mqtt` (the
+    broker's TCP port), `mqtt_commands`, `http`, `discovery`;
+  - `off_site: OffSite`: how machines off the site reach the door: `quic_public`,
+    `stun`, `portmap`, `portmap_gateway`, `ddns`, `tunnel`, `cloudflared`;
+  - `link: LinkLimits`: `timings`, `per_address`, `ipv6_block`, `sample`, `test_mb`,
+    `test_time`, `test_busy_kbps`, `services`, `stream_max`, `stream_idle`;
+  - `inbox: InboxLimits`: `max_items`, `max_mb`, `dead_max_per_machine`,
+    `dead_max_age`, `downlink_retry`, `downlink_tries`, `tokens_kept`, `voice_notices`
+    (Voice's live notices held for the event stream's reader);
+  - `files: FileLimits`: `max_gb`, `store_max_gb`, `rate`, `fetches`, and the file
+    index's `index_still`, `index_rewalk`, `index_names`, `index_changed`,
+    `index_watch`;
+  - `store: StoreAt`: `at` and `schema`, where the store is kept when the program names
+    it;
+  - `data_dir`, `log_name`, `endpoint` (an application's own endpoint) and
+    `snapshot_dirs`.
 
-`server.cloudflared: Option<PathBuf>` is where `cloudflared` is installed. A host that
-installs it gives its path here instead of setting an environment variable (see "Remote
-access" below).
+  Its `data_dir` is always the Site Manager's, whatever you put there, and the site's
+  store, authority and users are shared with it. `Default` gives no listeners and the
+  default timings. `link_from_env()` fills it from `IDN_QUIC_PUBLIC` (public
+  `host:port` addresses, comma separated), `IDN_STUN`, `IDN_PORTMAP`, the tunnel's
+  `IDN_TUNNEL…` and the rest (its doc comment lists them). Every range is checked each
+  time the Site Manager starts, whoever set the value (the environment, a host, a tenants
+  file); a value out of range is refused with a text naming the field
+  (`inbox.max_items: 0: items, 1 to …`).
+
+`server.off_site.cloudflared: Option<PathBuf>` is where `cloudflared` is installed. A host
+that installs it gives its path here instead of setting an environment variable (see
+"Remote access" below).
+
+For a host that moved over from the flat settings, the fields are named as follows
+(`link_from_env()` and the environment variables are unchanged):
+
+| Old | New |
+|---|---|
+| `quic: Option<SocketAddr>` | `door` (`Door::Own(addr)` or `Door::None`) |
+| `public_urls`, `mqtt`, `mqtt_commands`, `http`, `discovery` | `listen.<same>` |
+| `quic_public`, `stun`, `portmap`, `portmap_gateway`, `ddns`, `tunnel`, `cloudflared` | `off_site.<same>` |
+| `link` (`LinkTimings`) | `link.timings` |
+| `links_per_address`, `link_ipv6_block`, `link_sample` | `link.per_address`, `link.ipv6_block`, `link.sample` |
+| `link_test_bytes` (bytes) | `link.test_mb` (MiB) |
+| `link_test_time`, `link_test_busy_kbps` | `link.test_time`, `link.test_busy_kbps` |
+| `services`, `stream_max`, `stream_idle` | `link.<same>` |
+| `inbox_max_items`, `inbox_max_bytes` (bytes) | `inbox.max_items`, `inbox.max_mb` (MiB) |
+| `dead_max_per_machine`, `dead_max_age`, `downlink_retry`, `downlink_tries`, `tokens_kept` | `inbox.<same>` |
+| `file_max_gb`, `files_max_gb` | `files.max_gb`, `files.store_max_gb` |
+| `file_rate`, `file_fetches` | `files.rate`, `files.fetches` |
+| `file_index_still`, `file_index_rewalk`, `file_index_names`, `file_index_changed`, `file_index_watch` | `files.index_still`, `files.index_rewalk`, `files.index_names`, `files.index_changed`, `files.index_watch` |
+| `store_at`, `store_schema` | `store.at`, `store.schema` |
+| `sidecar` | `endpoint` |
+| `authority`, `store` (an opened store), `users`, `journal`, `updates` | not settings any more: the Site Manager shares its own |
 
 ```rust
 use idn_site_manager::host::{self, Config, LinkComponent};
+use idn_site_manager::link::server::{Listen, OffSite};
 
 let http: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
 let link = LinkComponent {
     http,
     api_key: idn_site_manager::link::api_key(&dir)?,
     server: idn_site_manager::link::server::Config {
-        http: Some(http), // a quick tunnel reaches this address
-        cloudflared: Some(install_dir.join("cloudflared").join("cloudflared.exe")),
+        listen: Listen {
+            http: Some(http), // a quick tunnel reaches this address
+            ..Default::default()
+        },
+        off_site: OffSite {
+            cloudflared: Some(install_dir.join("cloudflared").join("cloudflared.exe")),
+            ..Default::default()
+        },
         ..Default::default()
     }
     .link_from_env()?,
@@ -284,8 +337,8 @@ the entry is left out until an address is learned, and needs a STUN server set.
 The tunnel runs `cloudflared`, which is installed separately. The program is found in this
 order:
 
-1. `link::server::Config::cloudflared`, where the host said it is;
-2. the program of the start settings' tunnel (`link::server::Config::tunnel`);
+1. `link::server::Config::off_site.cloudflared`, where the host said it is;
+2. the program of the start settings' tunnel (`link::server::Config::off_site.tunnel`);
 3. `IDN_CLOUDFLARED`;
 4. `cloudflared` on the `PATH`;
 5. on Windows, `cloudflared\cloudflared.exe` under `%ProgramFiles(x86)%`, then under
@@ -294,6 +347,65 @@ order:
 A path given in 1–3 that isn't a file counts as not found; the `PATH` isn't searched then.
 A program not found is looked for again every minute, so installing it later needs no
 restart.
+
+### Several sites on one QUIC port
+
+A program that runs several link-only Site Managers (one per tenant, `SiteManager::start`)
+can give them one UDP port for QUIC instead of one each. Open the door once, then give it
+to each Site Manager:
+
+```rust
+use idn_site_manager::link::server::{Config, Door, DoorOptions, OffSite, SharedDoor, SiteManager};
+
+// Inside the runtime its tasks (STUN, the router's mapping) are to run on.
+let door = SharedDoor::open(
+    "0.0.0.0:29206".parse()?,
+    OffSite { quic_public: vec!["203.0.113.5:29206".into()], ..OffSite::default() },
+    DoorOptions::default(), // or `from_env()` for IDN_DOOR_HANDSHAKES…
+)?;
+let a = SiteManager::start(Config {
+    data_dir: "/srv/tenants/a".into(),
+    door: Door::Shared(door.clone()),
+    ..Config::default()
+}).await?;
+```
+
+- Each machine sends its site's name on every QUIC connection:
+  `<32 hex digits>.site.idn`, the first half of the SHA-256 of the site CA's public key
+  (`idn_link::tls::site_name`; `SiteManager::door_site_name()` gives it). The door hands
+  the connection to that site. A name the door doesn't serve gets no certificate.
+  Machines of older builds don't send it: on a shared door they stay on the WebSocket
+  (give their site a door of its own for QUIC).
+- The door's public addresses, STUN servers, port mapping and router are the door's,
+  taken from the `OffSite` given to `open` (its other fields aren't used). A Site
+  Manager on it offers its machines the door's addresses, and sends its offer again when
+  they change. Its own `off_site.quic_public` must be empty (`Config::check` refuses
+  it). `set_quic_public`, `set_stun_servers`, `set_portmap`, and those three fields of
+  `set_remote_access` when they differ from what the door has, answer
+  "the door is shared: set on the process".
+- `DoorOptions::handshakes_per_site` (16) and `handshakes` (64): connections being set up
+  at once for one site, and in all. One more for a site is closed with code `BUSY`
+  (`0x11`); one more in all is refused. A machine takes either as "try again soon" (after
+  1–5 s, then 2–10 s, at most five times in a row), not as QUIC failing, and stays on the
+  WebSocket meanwhile. The program's `IDN_DOOR_HANDSHAKES_PER_SITE` and
+  `IDN_DOOR_HANDSHAKES` set them through `DoorOptions::from_env`.
+- A Site Manager that stops (`shutdown`) leaves the door: its connections there end, the
+  door stays open for the others. The door closes when the last `Arc<SharedDoor>` is
+  dropped (each Site Manager holds one in its `Config`), or at `close()`. `shutdown()`
+  deletes the router's mapping first (1 s at most).
+- The health's `door` says `shared`, `addr`, `public` (offered now), `learned` (STUN) and
+  `turned_away` (`busy` for this site, `unknown_site` for the whole door).
+- The tenants program does the same with a top-level `"quic"` (and `"quic_public"`) in
+  its file and `"quic": "shared"` for a tenant. The Node.js binding has
+  `openDoor(addr, opts)`, `closeDoor()` and an endpoint's `quic: 'shared'`.
+- A Site Manager's Voice (the binding's `voice: true` with `quic: 'shared'`) is served on
+  the shared door too, for its site's name only. Handsets are told the name with the
+  link's addresses and pin (`link.server_name` in `GET /api/v1/voice`, `link_server_name`
+  in the enrolment answer, `server_name` in `hello`'s `link.quic`) and send it as the TLS
+  server name; `idn-voice-client` does by itself, and tries again soon when the door
+  answers busy (docs/VOICE-CLIENT.md §12). A handset that sends no name or another
+  site's reaches no Voice on the shared door. A Voice on a door of its own tells the name
+  too and takes any. (The tenants program runs no Voice.)
 
 ## 2. Hosting the mixing desk
 

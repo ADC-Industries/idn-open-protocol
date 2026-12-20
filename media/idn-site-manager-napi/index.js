@@ -176,6 +176,16 @@ class Endpoint {
     throw new IdnError(r.status, why, r.body);
   }
 
+  /**
+   * A request as bytes both ways: `body` a Buffer (or a string, sent as UTF-8), `headers`
+   * the caller's (not Authorization). Resolves to { status, headers, body: Buffer }
+   * whatever the status.
+   */
+  requestRaw(method, apiPath, body, headers) {
+    const bytes = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+    return this.#native.requestRaw(method, apiPath, bytes, headers ?? null);
+  }
+
   // ---- the event stream (sidecar §SC.3)
 
   /** { eventsAfter, stream, window }: the cursor the application kept, and its stream id. */
@@ -349,7 +359,8 @@ class Endpoint {
 
   /**
    * Where phones find Voice: { enabled, urls, latency, talkback }, and `link` (its QUIC on
-   * the `quic` port) with `quic` set; { enabled: false } when it doesn't run.
+   * the `quic` port, or on the shared door with `quic: 'shared'`; `link.server_name` the
+   * TLS server name to send there) with `quic` set; { enabled: false } when it doesn't run.
    */
   voiceInfo() {
     return this.request('GET', '/api/voice');
@@ -517,6 +528,20 @@ function markRestored(store) {
   return native.markRestored(store);
 }
 
+/**
+ * Opens the QUIC door endpoints in this process may share (`quic: 'shared'`), on UDP
+ * `addr`; one at a time. { quicPublic, stun, handshakesPerSite, handshakes }. Resolves to
+ * { addr }.
+ */
+function openDoor(addr, opts) {
+  return native.openDoor(addr, opts ?? null);
+}
+
+/** Closes the door `openDoor()` opened; rejects while an endpoint uses it. */
+function closeDoor() {
+  return native.closeDoor();
+}
+
 /** Where the engine's log lines go, for the whole process: 'json' (stdout), 'plain' (stderr), 'off'. */
 function setLogMode(mode) {
   native.setLogMode(mode);
@@ -534,7 +559,9 @@ module.exports = {
   Endpoint,
   EventStream,
   IdnError,
+  closeDoor,
   markRestored,
+  openDoor,
   restoreSnapshot,
   setLogMode,
   setProgramsDir,

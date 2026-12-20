@@ -151,10 +151,7 @@ impl Hub {
 
     fn broadcast_channels(st: &State) {
         for s in st.sessions.values() {
-            send(
-                s,
-                json!({"t": "channels", "channels": Self::channel_list(st, &s.who)}),
-            );
+            send(s, people::channels_message(st, &s.who));
         }
     }
 
@@ -256,12 +253,14 @@ impl Hub {
             }
             *t = Instant::now();
         }
-        // (Handsets aren't site accounts: their identity follows their record, §V.13. The
-        // site's program isn't one either: its key is followed, as a site token is.)
+        // (Handsets aren't site accounts: their identity follows their record, §V.13, as
+        // a program's person's does. The site's program isn't one either: its key is
+        // followed, as a site token is.)
         let followed = |s: &Session| {
             s.who.user
                 && s.who.feed.is_none()
                 && s.who.handset.is_none()
+                && s.who.person.is_none()
                 && !s.who.api
                 && s.who.site_token.is_none()
         };
@@ -562,8 +561,8 @@ mod tests {
     #[test]
     fn a_settings_save_waits_for_one_under_way_before_writing_the_store() {
         let d = idn_common::testing::TempDir::new("voice-admin");
-        let store = Store::open(d.path()).unwrap();
-        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost)).unwrap();
+        let store = Store::open(d.path(), None).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost), None).unwrap();
         let was = hub.settings().plain_handsets;
         let mut s = hub.settings();
         s.plain_handsets = !was;

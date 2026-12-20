@@ -238,10 +238,11 @@ mod tests {
         let d = idn_common::testing::TempDir::new("idn-sm-compat-changed");
         let sm = SiteManager::start(Config {
             data_dir: d.path().to_owned(),
-            quic: None,
-            mqtt: None,
-            stun: Vec::new(),
-            sidecar: Some(SidecarOptions::default()),
+            endpoint: Some(SidecarOptions::default()),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
             ..Default::default()
         })
         .await

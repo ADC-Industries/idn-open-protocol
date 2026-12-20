@@ -125,7 +125,7 @@ pub fn start(ip: Ipv4Addr, own: String, arc_port: u16, dir: PathBuf, heard: Opti
 mod tests {
     use super::*;
 
-    /// Lab lt18: a device that refuses the channel-list reads (Dante Via) is listed with
+    /// A device that refuses the channel-list reads (Dante Via) is listed with
     /// the transmit channels it announces, by their IDs.
     #[test]
     fn announced_channels_listed_when_reads_fail() {

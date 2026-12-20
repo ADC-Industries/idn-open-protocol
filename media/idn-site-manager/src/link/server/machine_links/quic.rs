@@ -7,7 +7,7 @@ use super::*;
 impl SiteManager {
     /// How machines on the WebSocket can reach QUIC now.
     pub fn reach(&self) -> Reach {
-        let mut r = self.0.reach.lock_ok().clone();
+        let mut r = self.reach_core();
         r.services = self.services_reach(&r);
         let g = self.0.gateway.lock_ok().clone();
         r.site_media = SiteMediaReach {
@@ -20,12 +20,14 @@ impl SiteManager {
 
     /// The link's timings sent to machines.
     pub fn link_timings(&self) -> LinkTimings {
-        self.0.cfg.link.clamped()
+        self.0.cfg.link.timings.clamped()
     }
 
     /// Sets the public QUIC `host:port` addresses, in the order machines try them (empty:
     /// none), kept on the volume; machines on the WebSocket are offered them at once.
+    /// Refused on a door several sites share (they are the door's).
     pub fn set_quic_public(&self, public: &[String]) -> io::Result<()> {
+        self.not_on_shared_door()?;
         let public = quic_public_checked(public)?;
         self.update_settings(|s| s.quic_public = Some(public.clone()))?;
         self.quic_public_now(public);
@@ -35,7 +37,10 @@ impl SiteManager {
     /// The public QUIC addresses taken up (already kept): machines on the WebSocket are
     /// offered them at once.
     pub(in crate::link::server) fn quic_public_now(&self, public: Vec<String>) {
-        self.0.reach.lock_ok().public = public;
+        self.0.reach.lock_ok().public = public.clone();
+        if let Some(p) = self.own_port() {
+            p.set_public(public);
+        }
         self.0.offers.send_modify(|n| *n += 1);
     }
 
@@ -43,11 +48,13 @@ impl SiteManager {
     /// them: the public ones as set, then the one the router mapped, each once (none while
     /// QUIC is off here).
     pub fn quic_addresses(&self) -> Vec<String> {
-        quic_addresses_of(&self.0.reach.lock_ok())
+        quic_addresses_of(&self.reach_core())
     }
 
     /// Sets the STUN servers (none: no hole punching), kept on the volume; asked at once.
+    /// Refused on a door several sites share (they are the door's).
     pub fn set_stun_servers(&self, servers: &[String]) -> io::Result<()> {
+        self.not_on_shared_door()?;
         let list = stun_checked(servers)?;
         self.update_settings(|s| s.stun = Some(list.clone()))?;
         self.stun_servers_now(list);
@@ -56,16 +63,10 @@ impl SiteManager {
 
     /// The STUN servers taken up (already kept): asked at once.
     pub(in crate::link::server) fn stun_servers_now(&self, list: Vec<String>) {
-        {
-            let mut r = self.0.reach.lock_ok();
-            r.stun = list;
-            if r.stun.is_empty() {
-                r.learned = None;
-                r.learned_v4 = None;
-                r.stun_error = None;
-            }
+        self.0.reach.lock_ok().stun = list.clone();
+        if let Some(p) = self.own_port() {
+            p.set_stun(list);
         }
-        self.0.stun_now.notify_one();
         self.0.offers.send_modify(|n| *n += 1);
     }
 
@@ -95,7 +96,7 @@ impl SiteManager {
 
     /// What a machine on the WebSocket is offered now.
     pub fn quic_offer(&self) -> idn_link::punch::Offer {
-        let r = self.0.reach.lock_ok().clone();
+        let r = self.reach_core();
         if !r.quic {
             return idn_link::punch::Offer {
                 timings: self.link_timings(),
@@ -114,123 +115,6 @@ impl SiteManager {
                 .collect(),
             stun: r.stun,
             timings: self.link_timings(),
-        }
-    }
-
-    /// The QUIC socket's public address of one family as a STUN server sees it (IPv6 or
-    /// IPv4; IPv4 from an IPv6 socket goes v4-mapped): the servers in turn until one
-    /// answers, each waited for `each`, their names looked up within `lookup`. Only asked,
-    /// not kept.
-    pub(super) async fn ask_stun(
-        &self,
-        q: &idn_link::transport::QuicServer,
-        v6: bool,
-        each: Duration,
-        lookup: Duration,
-    ) -> io::Result<SocketAddr> {
-        let servers = self.0.reach.lock_ok().stun.clone();
-        if servers.is_empty() {
-            return Err(err("no STUN server is set"));
-        }
-        let mut last = err(format!(
-            "no {} STUN server could be found",
-            if v6 { "IPv6" } else { "IPv4" }
-        ));
-        for at in idn_nat::stun::resolve_within(&servers, v6, 2, lookup).await {
-            match q.public_addr(at, each).await {
-                Ok(a) => return Ok(a),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
-    }
-
-    /// Keeps a public address learned (`v4_on_v6`: an IPv6 socket's IPv4 one); says so
-    /// when it is new. Machines aren't offered it from here (see `learn_public`).
-    pub(super) fn keep_learned(&self, v4_on_v6: bool, a: SocketAddr) {
-        let changed = {
-            let mut guard = self.0.reach.lock_ok();
-            let r = &mut *guard;
-            let now = wire::now_ms();
-            let (at, ms) = if v4_on_v6 {
-                (&mut r.learned_v4, &mut r.learned_v4_ms)
-            } else {
-                (&mut r.learned, &mut r.learned_ms)
-            };
-            let changed = *at != Some(a);
-            *at = Some(a);
-            *ms = now;
-            changed
-        };
-        if changed {
-            self.log(&format!("site manager: QUIC seen from outside at {a}"));
-        }
-    }
-
-    /// Asks STUN for the QUIC socket's public addresses and keeps them: its own family's
-    /// and, on an IPv6 socket bound to `[::]`, its IPv4 one too (such a socket takes IPv4
-    /// as v4-mapped unless it is v6-only, so machines with IPv4 only can punch to it; on a
-    /// v6-only one, Windows' default, the request can't leave and nothing is learned).
-    /// Ok if either was learned; the error (kept for the settings page) if neither.
-    pub(in crate::link::server) async fn refresh_public(&self) -> io::Result<()> {
-        /// Each STUN server's answer waited for, and the names' lookup, in the background.
-        const EACH: Duration = Duration::from_secs(3);
-        const LOOKUP: Duration = Duration::from_secs(10);
-        let q = self.0.quic.lock_ok().clone();
-        let Some(q) = q else {
-            return Err(err("QUIC is off on this Site Manager"));
-        };
-        let local = q.local_addr()?;
-        let dual = local.is_ipv6() && local.ip().is_unspecified();
-        let (own, v4) = tokio::join!(self.ask_stun(&q, local.is_ipv6(), EACH, LOOKUP), async {
-            if dual {
-                Some(self.ask_stun(&q, false, EACH, LOOKUP).await)
-            } else {
-                None
-            }
-        });
-        if let Ok(a) = &own {
-            self.keep_learned(false, *a);
-        }
-        if let Some(Ok(a)) = &v4 {
-            self.keep_learned(true, *a);
-        }
-        let result = match (own, v4) {
-            (Ok(_), _) | (_, Some(Ok(_))) => Ok(()),
-            (Err(e), _) => Err(e),
-        };
-        self.0.reach.lock_ok().stun_error = result.as_ref().err().map(|e| e.to_string());
-        result
-    }
-
-    /// Keeps the QUIC socket's public addresses current: at the start, every
-    /// `stun_every_s` and when asked. An address last learned is kept through a failed
-    /// query. The offer goes out again when the addresses it carries changed since it last
-    /// did, here only (a punch's own asking keeps what it learns without sending every
-    /// machine a new offer each time).
-    pub(in crate::link::server) async fn learn_public(self) {
-        let mut said = None;
-        let mut offered: Vec<String> = Vec::new();
-        loop {
-            let on = !self.0.reach.lock_ok().stun.is_empty();
-            if on && let Err(e) = self.refresh_public().await {
-                let e = e.to_string();
-                if said.as_ref() != Some(&e) {
-                    self.log(&format!("site manager: hole punching: {e}"));
-                    said = Some(e);
-                }
-            } else {
-                said = None;
-            }
-            // The offered addresses too: a `*:port` entry follows the learned address.
-            let o = self.quic_offer();
-            let now: Vec<String> = o.quic.into_iter().chain(o.punch).collect();
-            if now != offered {
-                offered = now;
-                self.0.offers.send_modify(|n| *n += 1);
-            }
-            let every = Duration::from_secs(self.link_timings().stun_every_s);
-            let _ = tokio::time::timeout(every, self.0.stun_now.notified()).await;
         }
     }
 
@@ -281,56 +165,13 @@ impl SiteManager {
             }
         }
     }
-
-    /// The QUIC socket's public address to answer a punch towards `to` with, of `to`'s
-    /// family: the one learned in the last `PUNCH_FRESH`, else STUN asked again briefly
-    /// (`PUNCH_STUN_EACH` per server, `PUNCH_STUN_WITHIN` in all, so the answer is well
-    /// inside the machine's `PUNCH_WAIT`), else the one learned before. A router may have
-    /// moved the mapping since the offer, so an old one is checked first.
-    pub(super) async fn public_for_punch(
-        &self,
-        q: &idn_link::transport::QuicServer,
-        local: SocketAddr,
-        to: SocketAddr,
-    ) -> io::Result<SocketAddr> {
-        use idn_link::punch::{PUNCH_FRESH, PUNCH_STUN_EACH, PUNCH_STUN_WITHIN};
-        let v4_on_v6 = local.is_ipv6() && to.ip().to_canonical().is_ipv4();
-        let (had, at) = {
-            let r = self.0.reach.lock_ok();
-            if v4_on_v6 {
-                (r.learned_v4, r.learned_v4_ms)
-            } else {
-                (r.learned, r.learned_ms)
-            }
-        };
-        let fresh = i64::try_from(PUNCH_FRESH.as_millis()).unwrap_or(i64::MAX);
-        if let Some(a) = had
-            && wire::now_ms().saturating_sub(at) < fresh
-        {
-            return Ok(a);
-        }
-        let v6 = local.is_ipv6() && !v4_on_v6;
-        let asked = tokio::time::timeout(
-            PUNCH_STUN_WITHIN,
-            self.ask_stun(q, v6, PUNCH_STUN_EACH, PUNCH_STUN_EACH),
-        )
-        .await;
-        match asked {
-            Ok(Ok(a)) => {
-                self.keep_learned(v4_on_v6, a);
-                Ok(a)
-            }
-            Ok(Err(e)) => had.ok_or(e),
-            Err(_) => had.ok_or_else(|| err("STUN: no answer in time")),
-        }
-    }
 }
 
 /// The addresses offered for `r` (idn-link.md §L.4.4): the public ones in order, then the
 /// one the router mapped, each once; none while QUIC is off. A public entry `*:port`
 /// stands for the address STUN learned (IPv4 first) with that port: a forwarded port on
 /// an address that changes. It is left out until an address is learned.
-fn quic_addresses_of(r: &Reach) -> Vec<String> {
+pub(super) fn quic_addresses_of(r: &Reach) -> Vec<String> {
     if !r.quic {
         return Vec::new();
     }

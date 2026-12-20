@@ -8,7 +8,7 @@ use crate::common;
 use common::{dir, free_tcp, wait};
 
 use idn_node::link::client::{LinkClient, LinkConfig};
-use idn_site_manager::link::server::{Config, SiteManager};
+use idn_site_manager::link::server::{Config, Listen, OffSite, SiteManager};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -28,10 +28,14 @@ impl Hub {
         let http = free_tcp();
         let cfg = Config {
             data_dir: dir.to_owned(),
-            quic: None,
-            public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
-            mqtt: None,
-            stun: Vec::new(),
+            listen: Listen {
+                public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
+                ..Listen::default()
+            },
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..OffSite::default()
+            },
             ..Config::default()
         };
         let sm = rt.block_on(SiteManager::start(cfg)).unwrap();

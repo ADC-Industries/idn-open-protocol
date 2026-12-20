@@ -79,6 +79,25 @@ fn set(_opt: Opt, _value: usize) -> bool {
     false
 }
 
+/// The memory glibc holds free given back to the system now (`malloc_trim(0)`: the free
+/// pages of every arena, not only the top of the main heap). For a library in a process
+/// it doesn't own (where [`tune`] isn't its to call), after a large part of it was let go
+/// (an endpoint closed, its threads ended): their arenas keep what was freed resident
+/// otherwise. It walks every arena under its lock, so call it off any thread that must
+/// not wait. Whether anything was given back; elsewhere than Linux with glibc: nothing,
+/// `false`.
+pub fn trim() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: glibc's own call, safe from any thread at any time.
+        unsafe { libc::malloc_trim(0) == 1 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The defaults are what glibc takes (unless this test's environment sets its own).
@@ -93,6 +112,17 @@ mod tests {
             assert_eq!(got, Some((Some(256 * 1024), Some(4))));
         } else {
             assert_eq!(got, None);
+        }
+    }
+
+    /// A trim after a large allocation is freed runs, and does nothing elsewhere than
+    /// glibc.
+    #[test]
+    fn a_trim_runs() {
+        drop(vec![1u8; 8 << 20]);
+        let gave = super::trim();
+        if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+            assert!(!gave);
         }
     }
 }

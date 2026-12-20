@@ -2,7 +2,9 @@
 //! (spec/extensions/idn-nat.md NAT.4): at once for something new offered; after a failure,
 //! a wait that grows up to a most (shortened at random, so peers that failed together
 //! don't all come back together); after a QUIC link that worked a while ends, at once with
-//! the wait started over; after one that ended soon, the next wait.
+//! the wait started over; after one that ended soon, the next wait. A door that answered
+//! "busy" ([`BUSY`]) is tried again soon, a few times, before that counts as a failure
+//! ([`Busy`]).
 //!
 //! Nothing here knows the transports or the offer: the caller says what happened and asks
 //! how long until the next try. The Site Manager's machine link (idn-link.md §L.4.4) and the Voice client
@@ -45,7 +47,11 @@ impl UpgradeTimings {
             retry,
             retry_max: self.retry_max.clamp(retry, RETRY_MOST),
             stable: self.stable.min(RETRY_MOST),
-            jitter: if self.jitter.is_finite() { self.jitter.clamp(0.0, 1.0) } else { 0.0 },
+            jitter: if self.jitter.is_finite() {
+                self.jitter.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -169,11 +175,128 @@ pub fn spread(least: Duration, more: Duration) -> Duration {
     least + Duration::from_millis(h.finish() % ms)
 }
 
+/// The close code of a QUIC connection a door had no room for (its site's connections
+/// being set up at their most, NAT.6): nothing is wrong with the path, so the client tries
+/// again soon ([`Busy`]) and doesn't count it as QUIC failing.
+pub const BUSY: u32 = 0x11;
+
+/// When a busy door is tried again: settings with defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyTimings {
+    /// The wait after the first busy answer in a row: from the first to the second, at
+    /// random (1 to 5 s).
+    pub first: (Duration, Duration),
+    /// The wait after each later one (2 to 10 s).
+    pub then: (Duration, Duration),
+    /// Busy answers in a row tried again soon (5); the one after counts as a failure.
+    pub tries: u32,
+}
+
+impl Default for BusyTimings {
+    fn default() -> BusyTimings {
+        BusyTimings {
+            first: (Duration::from_secs(1), Duration::from_secs(5)),
+            then: (Duration::from_secs(2), Duration::from_secs(10)),
+            tries: 5,
+        }
+    }
+}
+
+impl BusyTimings {
+    /// The range the wait after busy answer `n` in a row (0: the first) is taken from;
+    /// `None` once the tries are used up.
+    pub fn window(&self, n: u32) -> Option<(Duration, Duration)> {
+        if n >= self.tries {
+            return None;
+        }
+        let (least, most) = if n == 0 { self.first } else { self.then };
+        Some((least, most.max(least)))
+    }
+}
+
+/// The busy answers in a row, and the waits they give.
+#[derive(Debug, Clone, Default)]
+pub struct Busy {
+    timings: BusyTimings,
+    /// Busy answers since the last attempt that wasn't one.
+    streak: u32,
+}
+
+impl Busy {
+    /// With these timings, no busy answer yet.
+    pub fn new(timings: BusyTimings) -> Busy {
+        Busy { timings, streak: 0 }
+    }
+
+    /// One more busy answer: the wait before QUIC is tried again (random within its
+    /// window); `None` once the tries in a row are used up (the streak starts over, and
+    /// the caller counts a failure).
+    pub fn busy(&mut self) -> Option<Duration> {
+        match self.timings.window(self.streak) {
+            Some((least, most)) => {
+                self.streak += 1;
+                Some(spread(least, most - least))
+            }
+            None => {
+                self.streak = 0;
+                None
+            }
+        }
+    }
+
+    /// An attempt that wasn't a busy answer (QUIC worked, or failed otherwise): the
+    /// streak starts over.
+    pub fn reset(&mut self) {
+        self.streak = 0;
+    }
+
+    /// Busy answers in a row so far.
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
+
+    #[test]
+    fn a_busy_door_is_tried_again_soon_a_few_times() {
+        let t = BusyTimings::default();
+        let s = Duration::from_secs;
+        assert_eq!(t.window(0), Some((s(1), s(5))));
+        for n in 1..5 {
+            assert_eq!(t.window(n), Some((s(2), s(10))));
+        }
+        assert_eq!(t.window(5), None);
+        let mut b = Busy::new(t);
+        let first = b.busy().unwrap();
+        assert!(first >= s(1) && first < s(5), "{first:?}");
+        for _ in 1..5 {
+            let w = b.busy().unwrap();
+            assert!(w >= s(2) && w < s(10), "{w:?}");
+        }
+        assert_eq!(b.streak(), 5);
+        // The sixth in a row: an ordinary failure, and the streak starts over.
+        assert_eq!(b.busy(), None);
+        assert_eq!(b.streak(), 0);
+        assert!(b.busy().unwrap() < s(5));
+        // Anything but a busy answer starts it over too.
+        b.busy();
+        b.reset();
+        assert_eq!(b.streak(), 0);
+        // Fixed waits: exact.
+        let mut fixed = Busy::new(BusyTimings {
+            first: (s(3), s(3)),
+            then: (s(4), s(4)),
+            tries: 2,
+        });
+        assert_eq!(fixed.busy(), Some(s(3)));
+        assert_eq!(fixed.busy(), Some(s(4)));
+        assert_eq!(fixed.busy(), None);
+    }
 
     fn growing() -> UpgradeTimings {
         UpgradeTimings {
@@ -287,7 +410,10 @@ mod tests {
             jitter: f64::NAN,
         });
         let t = r.timings();
-        assert_eq!((t.retry, t.retry_max, t.stable, t.jitter), (S(1), S(1), RETRY_MOST, 0.0));
+        assert_eq!(
+            (t.retry, t.retry_max, t.stable, t.jitter),
+            (S(1), S(1), RETRY_MOST, 0.0)
+        );
         r.failed(now);
         assert_eq!(r.due_in(now), Some(S(1)));
         // A wait too long for a clock, and a most below the first.
@@ -298,7 +424,10 @@ mod tests {
             jitter: 7.0,
         });
         let t = r.timings();
-        assert_eq!((t.retry, t.retry_max, t.jitter), (RETRY_MOST, RETRY_MOST, 1.0));
+        assert_eq!(
+            (t.retry, t.retry_max, t.jitter),
+            (RETRY_MOST, RETRY_MOST, 1.0)
+        );
         r.failed(now);
         assert!(r.due_in(now).unwrap() <= RETRY_MOST);
     }

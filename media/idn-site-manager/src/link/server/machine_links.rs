@@ -6,11 +6,14 @@
 use super::*;
 
 mod inbox;
+mod port;
 mod portmap;
 mod punch;
 mod quic;
+pub(super) use port::{Port, PortSettings};
 #[cfg(test)]
 use punch::*;
+use quic::quic_addresses_of;
 pub(super) use quic::{quic_public_checked, stun_checked};
 
 impl SiteManager {
@@ -38,7 +41,7 @@ impl SiteManager {
         if refused.log {
             self.log(&format!(
                 "site manager: links from {} refused: {} open from there already (IDN_LINK_PER_ADDRESS; said once a minute)",
-                refused.from, self.0.cfg.links_per_address
+                refused.from, self.0.cfg.link.per_address
             ));
         }
     }

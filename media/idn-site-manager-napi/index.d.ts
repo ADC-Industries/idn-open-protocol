@@ -12,8 +12,12 @@ export interface EndpointOptions {
   publicUrls: string[];
   /** Where the link is served for the application to forward `/idn/link` to: a loopback `ip:port` only (default `127.0.0.1:0`). */
   link?: string;
-  /** UDP for the link's QUIC upgrade (`0.0.0.0:29206`); off unless set. */
-  quic?: string;
+  /**
+   * UDP for the link's QUIC upgrade (`0.0.0.0:29206`), or `'shared'`: the door `openDoor()`
+   * opened for the process (taken at `start()`, which rejects when none is open), which this
+   * endpoint's machines reach by its site's name. Off unless set.
+   */
+  quic?: string | 'shared';
   /**
    * Where machines reach the QUIC port: `host:port` addresses (as forwarded, a VPN's), in
    * the order machines try them, at most 8. Put the address most machines reach first.
@@ -21,7 +25,7 @@ export interface EndpointOptions {
    * port (a forwarded port on an address that changes).
    */
   quicPublic?: string[];
-  /** STUN servers for hole punching (with `quic` only). */
+  /** STUN servers for hole punching (with `quic` only). Not with `quic: 'shared'` (the door's). */
   stun?: string[];
   /** Machine links wait for the first applyRevocations() after each start (default true). */
   revocationsFirst?: boolean;
@@ -54,10 +58,78 @@ export interface EndpointOptions {
    * (`request('GET', '/voice/api/channels')`, the endpoint's key an administrator there).
    * No HTTPS port of its own: handsets use the WebSocket at `/voice/ws` through the
    * application's HTTPS, and with `quic` set Voice's QUIC too (ALPN `idn-voice/1` on that
-   * UDP port, its own certificate pinned: voiceInfo()'s `link`). Voice that can't start is
+   * UDP port, its own certificate pinned: voiceInfo()'s `link`). With `quic: 'shared'`
+   * Voice's QUIC is on the process's door, reached by handsets that send the site's name
+   * (voiceInfo()'s `link.server_name`) as the TLS server name. Voice that can't start is
    * logged and voiceInfo() says `enabled: false`; the endpoint runs on.
    */
   voice?: boolean;
+  /**
+   * The inbox, the dead letters, what goes down and the tokens kept. Left out: the defaults.
+   * Unlike the options around it, the keys inside are snake_case, as in the tenants file.
+   * A key that isn't one of these is refused by the constructor; a value out of range by
+   * start(), naming it (`inbox.max_items: 0: items, 1 to …`).
+   */
+  inbox?: InboxLimits;
+  /** The large files over the link and the file store. Keys snake_case; left out: the defaults. */
+  files?: FileLimits;
+  /**
+   * The machine links' limits (`link` is the loopback address, so this is `linkLimits`).
+   * Keys snake_case; left out: the defaults.
+   */
+  linkLimits?: LinkLimits;
+}
+
+export interface InboxLimits {
+  /** The most items one machine has in the inbox, at least 1 (default 100000). */
+  max_items?: number;
+  /** The most MiB one machine has in the inbox, at least 1 (default 512). */
+  max_mb?: number;
+  /** The most dead letters kept for one machine, at least 1 (default 1000). */
+  dead_max_per_machine?: number;
+  /** Days a dead letter is kept after it was last refused, 1 to 3650 (default 30). */
+  dead_max_days?: number;
+  /** Seconds before a message nothing on the machine took goes down again, at least 1 (default 30). */
+  downlink_retry_s?: number;
+  /** Tries of an item sent down before it is a dead letter, at least 1 (default 10). */
+  downlink_tries?: number;
+  /** Days an enrolment token is kept after it ran out, 0 to 3650 (default 30). */
+  tokens_kept_days?: number;
+  /**
+   * Voice's live notices held for the stream's reader, 16 to 65536 (default 1024, taken up
+   * to a power of two); past it the oldest go (`Health.voice_notices_dropped`).
+   */
+  voice_notices?: number;
+}
+
+export interface FileLimits {
+  /** The largest file over the link, GiB, at least 1 (default 16). */
+  max_gb?: number;
+  /** The file store in all, GiB, at least 1 (default 100). */
+  store_max_gb?: number;
+  /** Bytes per second at most for files each way, at least 65536; left out: no cap. */
+  rate?: number;
+  /** Fetches at once per machine's link each way, at least 1 (default 4). */
+  fetches?: number;
+}
+
+export interface LinkLimits {
+  /** Machine links open at once from one remote address; 0: no limit (default 128). */
+  per_address?: number;
+  /** The prefix length IPv6 addresses are counted by, 32 to 128 (default 64). */
+  ipv6_block?: number;
+  /** Seconds between samples of each machine link's figures, 2 to 300 (default 10). */
+  sample_s?: number;
+  /** The most MiB one way of a link test sends, 1 to 1024 (default 16). */
+  test_mb?: number;
+  /** The longest one way of a link test sends, ms, 200 to 30000 (default 5000). */
+  test_ms?: number;
+  /** A link test is refused while the link carried more than this, kbit/s; 0: never refused (default 2000). */
+  test_busy_kbps?: number;
+  /** Open streams per machine's link at most, at least 1 (default 64). */
+  stream_max?: number;
+  /** Seconds a stream with no bytes either way lasts, at least 10 (default 1800). */
+  stream_idle_s?: number;
 }
 
 /** An endpoint's store in Postgres. `dataDir` is still needed (keys and files). */
@@ -120,9 +192,11 @@ export interface VoiceInfo {
    * host as the QUIC port is reached from outside where `quicPublic` or the router's
    * mapping names it, else at `port`, then those other outside addresses, the machine's
    * name last; `cert_sha256` the certificate to pin there (`AA:BB:…`, stable across
-   * restarts: kept in `dataDir/voice/`).
+   * restarts: kept in `dataDir/voice/`); `server_name` the TLS server name handsets send
+   * there (the site's name, `<32 hex>.site.idn`): on a shared door (`quic: 'shared'`) it
+   * picks this endpoint's Voice, and a handset that sends another reaches none.
    */
-  link?: { port: number; addrs: string[]; cert_sha256: string };
+  link?: { port: number; addrs: string[]; cert_sha256: string; server_name?: string };
   latency?: 'standard' | 'low' | 'datagram';
   /** The channels with `talkback` on. */
   talkback?: string[];
@@ -229,7 +303,36 @@ export interface ErrorMessage {
   error: string;
 }
 
-export type StreamMessage = HelloMessage | ItemMessage | EventMessage | ClosingMessage | ErrorMessage;
+/** Voice's notices on the stream (`VoiceMessage.type`). */
+export type VoiceNoticeType =
+  | 'voice.sos' | 'voice.sos_realert' | 'voice.sos_ack' | 'voice.talk_start' | 'voice.talk_end'
+  | 'voice.message' | 'voice.presence';
+
+/**
+ * One of Voice's live notices (with `voice`): an SOS, its re-alert and acknowledgement, a
+ * talk's start and end, a message in a channel, who is on (sent when it changes). `body` is
+ * exactly what Voice publishes on the site's MQTT for it (docs/VOICE-CLIENT.md §10). Not
+ * journaled, nothing to acknowledge, and never sent again: a stream that connects later gets
+ * none of those before it, so read `GET /voice/api/presence` and `GET /voice/api/sos` for the
+ * state at its start. A reader that falls behind by more than the room
+ * (`inbox.voice_notices`, 1024) loses the oldest (`Health.voice_notices_dropped`).
+ */
+export interface VoiceMessage {
+  msg: 'voice';
+  type: VoiceNoticeType | (string & {});
+  /**
+   * `voice.sos`, `voice.sos_realert`: `{event, id, handset: {id, name}, from, driver,
+   * first_ms, time_ms, position: {lat, lon} | null, text, count}`; `voice.sos_ack`: `{event,
+   * id, handset, from, by, time_ms}`; `voice.talk_start`, `voice.talk_end`: `{event, from,
+   * key, target: {channel, channel_id} | {all} | {user} | {call}, handset?, why (end),
+   * time_ms}`; `voice.message`: a MESSAGE `{seq, conv, from, text, time_ms, handset?,
+   * from_id?}`; `voice.presence`: `{users, handsets, time_ms}`.
+   */
+  body: Record<string, unknown>;
+}
+
+export type StreamMessage =
+  | HelloMessage | ItemMessage | EventMessage | VoiceMessage | ClosingMessage | ErrorMessage;
 
 export interface StreamOptions {
   /** The last event `n` the application handled… */
@@ -407,6 +510,57 @@ export interface Health {
   /** Each machine with items waiting, the one whose oldest is oldest first. */
   inbox_by_machine: InboxMachine[];
   stream_connected: boolean;
+  /** Voice's live notices the stream's reader lost (it fell behind), since the start. */
+  voice_notices_dropped: number;
+  /** The QUIC door; null while QUIC is off. */
+  door: DoorHealth | null;
+}
+
+/** The QUIC door in the health (`Health.door`). */
+export interface DoorHealth {
+  /** A door several endpoints in the process share (`openDoor()`). */
+  shared: boolean;
+  /** The address its socket is bound to. */
+  addr: string;
+  /** The QUIC addresses machines are offered now, in the order they try them. */
+  public: string[];
+  /** Its address as STUN last saw it (IPv4 first); null: none learned. */
+  learned: string | null;
+  turned_away: DoorTurnedAway;
+}
+
+/** What the door turned away (`DoorHealth.turned_away`). */
+export interface DoorTurnedAway {
+  /**
+   * This endpoint's machines told to try again soon: its connections being set up were at
+   * their most (`handshakesPerSite`). Since the door opened.
+   */
+  busy: number;
+  /** Connections on the whole door that named a site it doesn't serve. */
+  unknown_site: number;
+}
+
+/** What `openDoor()` takes besides the address. */
+export interface DoorOptions {
+  /**
+   * Where machines on the WebSocket may reach the door: `host:port` addresses, in the order
+   * they try them, at most 8 (`'*:port'`: the address STUN learns, with that port).
+   */
+  quicPublic?: string[];
+  /** STUN servers for hole punching; empty: none. Unless set, the engine's defaults. */
+  stun?: string[];
+  /** Connections being set up at once for one endpoint's site: 16 unless set (1 to `handshakes`). */
+  handshakesPerSite?: number;
+  /** Connections being set up at once in all: 64 unless set (1 to 4096). */
+  handshakes?: number;
+}
+
+/** What `requestRaw()` resolves to. */
+export interface RawAnswer {
+  status: number;
+  /** The answer's headers, names in lower case. */
+  headers: Record<string, string>;
+  body: Buffer;
 }
 
 /** One machine's items waiting in the inbox (`Health.inbox_by_machine`). */
@@ -435,6 +589,17 @@ export declare class Endpoint {
    * an administrator); rejects with IdnError for a non-2xx status.
    */
   request(method: string, path: string, body?: unknown, opts?: { text?: string; file?: string }): Promise<any>;
+  /**
+   * A request as bytes both ways (a download, a body that isn't JSON): `body` a Buffer or a
+   * string (sent as UTF-8), `headers` the caller's (not `Authorization`, the endpoint's own).
+   * Resolves whatever the status.
+   */
+  requestRaw(
+    method: string,
+    path: string,
+    body?: Buffer | string | null,
+    headers?: Record<string, string> | null,
+  ): Promise<RawAnswer>;
 
   stream(opts?: StreamOptions): EventStream;
   events(opts?: { after?: number; limit?: number }): Promise<{ stream: string; events_reset: boolean; events: EventMessage[] }>;
@@ -471,7 +636,7 @@ export declare class Endpoint {
   resolveDeadLetter(n: number, note?: string): Promise<null>;
 
   modules(): Promise<Array<{ scope: string; name: string; toml: string; json: unknown }>>;
-  putModule(scope: string, name: string, settings: string | Record<string, unknown>): Promise<unknown>;
+  putModule(scope: string, name: string, settings: string | Record<string, unknown>): Promise<{ warnings: string[] }>;
   removeModule(scope: string, name: string): Promise<null>;
 
   releases(): Promise<unknown[]>;
@@ -507,6 +672,12 @@ export declare class Endpoint {
   /**
    * Stops cleanly within 10 s; `closed`: whether the database was closed by then. A start()
    * in progress finishes first (and rejects); a second close() resolves as the first.
+   *
+   * Memory: by the time it resolves the endpoint's runtime and its threads have ended and
+   * what the engine held is freed; on Linux with glibc the allocator is then asked to give
+   * its free pages back to the system, so they don't stay counted in the process's resident
+   * memory. The endpoint object itself (and its streams) keep only a little until they are
+   * collected.
    */
   close(): Promise<{ closed: boolean }>;
 }
@@ -536,6 +707,15 @@ export declare function restoreSnapshot(from: string, dataDir: string, opts?: { 
  * store's tables. Marking twice is marking once.
  */
 export declare function markRestored(store: StoreOptions): Promise<void>;
+/**
+ * Opens the QUIC door endpoints in this process may share (`quic: 'shared'`) on UDP `addr`
+ * (`0.0.0.0:29206`): each endpoint's machines reach it by its site's name. Its public
+ * addresses, STUN servers and limits are given here, not to the endpoints. One at a time: a
+ * second call while one is open rejects. It runs on a runtime of the binding's own.
+ */
+export declare function openDoor(addr: string, opts?: DoorOptions): Promise<{ addr: string }>;
+/** Closes the door: rejects while an endpoint uses it (close those first). */
+export declare function closeDoor(): Promise<void>;
 export declare function setLogMode(mode: 'json' | 'plain' | 'off'): void;
 /**
  * IDN's programs folder for the whole process: where an endpoint's Voice finds

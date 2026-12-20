@@ -28,7 +28,7 @@ the C ABI for iOS: spec `idn-iem.md`, `media/idn-iem/README.md`. The desk's side
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-iem-0.4.40-Beta75.aar"))
+    implementation(files("libs/idn-iem-0.4.41-Beta76.aar"))
 }
 ```
 

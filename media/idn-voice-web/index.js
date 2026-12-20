@@ -1,0 +1,23 @@
+// IDN Voice in the browser: a client library with no user interface
+// (docs/VOICE-CLIENT.md). MIT OR Apache-2.0, ADC Industries.
+
+export { VoiceClient, VoiceError } from './src/client.js';
+export { BrowserAudio, createBrowserAudio, detectCapabilities } from './src/audio.js';
+export { Emitter } from './src/events.js';
+export { Jitter } from './src/jitter.js';
+export { Mixer, StreamPlayer } from './src/player.js';
+export {
+  HEADER,
+  KIND_IEM,
+  KIND_REPLAY,
+  KIND_TALK,
+  backoffMs,
+  buildFrame,
+  nextTalkNumber,
+  opusPacketDurationUs,
+  opusPacketSamples,
+  parseFrame,
+  socketUrl,
+  talkTarget,
+  uplinkFrame,
+} from './src/protocol.js';
