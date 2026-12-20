@@ -1021,76 +1021,12 @@ fn entries_are_made_changed_and_deleted() {
         .collect();
     assert_eq!(strs(&t[0]["added"]), std::slice::from_ref(&p1));
     assert!(strs(&t[0]["removed"]).is_empty() && strs(&t[0]["changed"]).is_empty());
-    assert!(t.iter().all(|e| e.get("conflicts").is_none()));
     let last = t.last().unwrap();
     assert_eq!(strs(&last["removed"]), [p2.clone(), p3.clone()]);
     let all = told(&lib, &s);
     for (n, e) in all.iter().enumerate() {
         assert_eq!(e["rev"], n as u64 + 1, "each change raises rev by one: {e}");
     }
-    lib.close().unwrap();
-}
-
-/// Two entries changed at once (the sync makes the second, `conflict_of` the first):
-/// told as `conflicts`; changing either ends it, on both; so does deleting one.
-#[test]
-fn a_pair_of_entries_ends_with_a_change_or_a_delete() {
-    let base = idn_common::testing::TempDir::new("lib-sets-conflicts");
-    let (lib, _, _) = library(&base);
-    let op = who("operator", "");
-    let s = make(&lib, &op, json!({"name": "Sunday"}));
-    let mk = |n: &str| entry(&lib, &op, json!({"set": s, "kind": "show", "name": n}));
-    let (p1, p2, p3) = (mk("one"), mk("two"), mk("three"));
-    let pair = |second: &str, first: &str| {
-        let mut ix = lib.index.lock_ok();
-        let x = ix.sets.get_mut(&s).unwrap();
-        x.entries.get_mut(second).unwrap().conflict_of = Some(first.to_owned());
-        let rev = ix.set_raise(&s);
-        ix.set_tell_entries(&s, rev, &[second.to_owned()], &[], &[]);
-    };
-    let conflict_of = |e: &str| lib.index.lock_ok().sets[&s].entries[e].conflict_of.clone();
-    let last = || told(&lib, &s).last().unwrap().clone();
-    pair(&p2, &p1);
-    assert_eq!(strs(&last()["conflicts"]), std::slice::from_ref(&p2));
-    assert_eq!(one(&lib, &op, &s)["entries"][1]["conflict_of"], json!(p1));
-    // The first changed: the second's pairing ends too.
-    let rev2 = lib.index.lock_ok().sets[&s].entries[&p2].rev;
-    ask(
-        &lib,
-        &op,
-        kinds::SET_ENTRY_CHANGE,
-        json!({"set": s, "id": p1, "name": "one!"}),
-    )
-    .unwrap();
-    assert_eq!(conflict_of(&p2), None);
-    assert_eq!(lib.index.lock_ok().sets[&s].entries[&p2].rev, rev2 + 1);
-    assert_eq!(strs(&last()["changed"]), [p1.clone(), p2.clone()]);
-    // The second changed, even to nothing new: it ends.
-    pair(&p3, &p1);
-    let v = ask(
-        &lib,
-        &op,
-        kinds::SET_ENTRY_CHANGE,
-        json!({"set": s, "id": p3}),
-    )
-    .unwrap();
-    assert!(v.get("conflict_of").is_none());
-    assert_eq!(conflict_of(&p3), None);
-    // One deleted: the other's ends.
-    pair(&p3, &p1);
-    ask(
-        &lib,
-        &op,
-        kinds::SET_ENTRY_DELETE,
-        json!({"set": s, "ids": [p1]}),
-    )
-    .unwrap();
-    assert_eq!(conflict_of(&p3), None);
-    let l = last();
-    assert_eq!(
-        (strs(&l["removed"]), strs(&l["changed"])),
-        (vec![p1.clone()], vec![p3.clone()])
-    );
     lib.close().unwrap();
 }
 
@@ -2047,148 +1983,6 @@ fn where_things_are_carries_its_own_times() {
     lib.close().unwrap();
 }
 
-/// Two entries kept twice settled by a choice: the content chosen under the first's
-/// id, the second gone, the other content kept as a version that gives it back; told
-/// with `chosen`. Refused for an entry not one of a pair, a bad `take`, or the first
-/// of more than one pair.
-#[test]
-fn a_choice_settles_an_entry_kept_twice() {
-    let base = idn_common::testing::TempDir::new("lib-sets-choose");
-    let (lib, _, _) = library(&base);
-    let op = who("operator", "ann");
-    let s = make(&lib, &op, json!({"name": "Sunday"}));
-    let mk = |n: &str, data: Value| {
-        entry(
-            &lib,
-            &op,
-            json!({"set": s, "kind": "show", "name": n, "data": data}),
-        )
-    };
-    // (A second beside `first`, as the sync makes one.)
-    let pair = |first: &str, name: &str| -> String {
-        let second = mk(name, json!({ "mine": name }));
-        let mut ix = lib.index.lock_ok();
-        let x = ix.sets.get_mut(&s).unwrap();
-        x.entries.get_mut(&second).unwrap().conflict_of = Some(first.to_owned());
-        let rev = ix.set_raise(&s);
-        ix.set_tell_entries(&s, rev, std::slice::from_ref(&second), &[], &[]);
-        second
-    };
-    let choose = |v: Value| ask(&lib, &op, kinds::SET_ENTRY_CHOOSE, v);
-    let rev_of = |e: &str| lib.index.lock_ok().sets[&s].entries[e].rev;
-    let p1 = mk("Theirs", json!({"theirs": true}));
-    let lone = mk("Alone", Value::Null);
-    let e = choose(json!({"set": s, "id": lone, "take": "mine"})).unwrap_err();
-    assert!(e.contains("kept twice"), "{e}");
-    let p2 = pair(&p1, "Mine");
-    let e = choose(json!({"set": s, "id": p1, "take": "both"})).unwrap_err();
-    assert!(e.contains("take"), "{e}");
-
-    // Theirs, named by the second: the first's content stays, the second goes.
-    let rev1 = rev_of(&p1).max(rev_of(&p2));
-    let v = choose(json!({"set": s, "id": p2, "take": "theirs"})).unwrap();
-    assert_eq!(
-        (id_of(&v), &v["name"], &v["data"]),
-        (p1.clone(), &json!("Theirs"), &json!({"theirs": true}))
-    );
-    assert!(v.get("conflict_of").is_none());
-    assert!(v["chosen_at"].as_u64().unwrap() > 0);
-    assert_eq!(v["rev"], rev1 + 1);
-    let set = whole(&lib, &op, &s);
-    assert_eq!(strs(&set["entries"]), [p1.clone(), lone.clone()]);
-    let last = told(&lib, &s).last().unwrap().clone();
-    assert_eq!(last["chosen"], json!(p1));
-    assert_eq!(strs(&last["removed"]), std::slice::from_ref(&p2));
-    assert_eq!(strs(&last["changed"]), std::slice::from_ref(&p1));
-    assert_eq!(last["changed"][0]["rev"], v["rev"]);
-    // The content not chosen: a version of the first, which gives it back.
-    let versions = lib.replaced(&op, Some(p1.as_str()))["versions"].clone();
-    assert_eq!(versions.as_array().unwrap().len(), 1);
-    let kept = &versions[0];
-    assert_eq!(
-        (&kept["what"], &kept["was"]["name"], &kept["was"]["set"]),
-        (&json!("entry"), &json!("Mine"), &json!(s))
-    );
-    let back = lib
-        .replaced_restore(&op, kept["id"].as_str().unwrap(), Rev::default(), None)
-        .unwrap();
-    assert_eq!(
-        (id_of(&back), &back["name"], &back["data"]),
-        (p1.clone(), &json!("Mine"), &json!({"mine": "Mine"}))
-    );
-    let versions = lib.replaced(&op, Some(p1.as_str()))["versions"].clone();
-    assert_eq!(
-        versions.as_array().unwrap().len(),
-        1,
-        "what it replaced, kept"
-    );
-    assert_eq!(versions[0]["was"]["name"], "Theirs");
-
-    // Mine, named by the first: the second's content under the first's id.
-    let p3 = pair(&p1, "Mine again");
-    let v = choose(json!({"set": s, "id": p1, "take": "mine"})).unwrap();
-    assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Mine again")));
-    assert!(!lib.index.lock_ok().sets[&s].entries.contains_key(&p3));
-    // Two beside the first: the one to choose named.
-    let (q1, q2) = (pair(&p1, "x"), pair(&p1, "y"));
-    let e = choose(json!({"set": s, "id": p1, "take": "mine"})).unwrap_err();
-    assert!(e.contains("more than one"), "{e}");
-    let v = choose(json!({"set": s, "id": q2, "take": "mine"})).unwrap();
-    assert_eq!(v["name"], "y");
-    // (The other pairing ended with the change of the first.)
-    assert_eq!(lib.index.lock_ok().sets[&s].entries[&q1].conflict_of, None);
-
-    // "first" and "second" are the words too. The second says whose change made it,
-    // with that campus's name once known; one without that knowledge says nothing.
-    const NORTH: &str = "00000000000000c1";
-    let r1 = mk("Second", json!({"second": true}));
-    {
-        let mut ix = lib.index.lock_ok();
-        ix.campus_names.insert(NORTH.to_owned(), json!("North"));
-        let x = ix.sets.get_mut(&s).unwrap();
-        let e = x.entries.get_mut(&r1).unwrap();
-        e.conflict_of = Some(p1.clone());
-        e.conflict_by = Some(NORTH.to_owned());
-        let rev = ix.set_raise(&s);
-        ix.set_tell_entries(&s, rev, std::slice::from_ref(&r1), &[], &[]);
-    }
-    let listed = |e: &str| -> Value {
-        one(&lib, &op, &s)["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|x| x["id"] == e)
-            .cloned()
-            .unwrap()
-    };
-    // (`at`: when that campus made its change, the second's own `changed`.)
-    let at = listed(&r1)["changed"].clone();
-    assert!(at.as_u64().is_some_and(|t| t > 0), "{at}");
-    let by = json!({"campus": NORTH, "name": "North", "at": at});
-    assert_eq!(listed(&r1)["conflict_by"], by);
-    assert!(listed(&p1).get("conflict_by").is_none());
-    assert!(listed(&p1)["changed"].as_u64().is_some());
-    assert!(listed(&lone).get("conflict_by").is_none());
-    let last = told(&lib, &s).last().unwrap().clone();
-    assert_eq!(last["conflicts"][0]["conflict_by"], by);
-    lib.index.lock_ok().campus_names.clear();
-    assert_eq!(
-        listed(&r1)["conflict_by"],
-        json!({"campus": NORTH, "name": null, "at": at})
-    );
-    let v = choose(json!({"set": s, "id": r1, "take": "second"})).unwrap();
-    assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Second")));
-    assert!(v.get("conflict_by").is_none());
-    // (A choice is no change of what is kept: its time stays.)
-    assert_eq!(v["changed"], at);
-    let r2 = pair(&p1, "Another");
-    assert!(listed(&r2).get("conflict_by").is_none());
-    let v = choose(json!({"set": s, "id": r2, "take": "first"})).unwrap();
-    assert_eq!((id_of(&v), &v["name"]), (p1.clone(), &json!("Second")));
-    assert!(!lib.index.lock_ok().sets[&s].entries.contains_key(&r2));
-    lib.close().unwrap();
-}
-
 /// Every set event names its set, its new `rev` and its place; a change of more than
 /// [`MAX_SET_EVENT_IDS`] ids comes as several events, all but the last with `"more":
 /// true`. `set_changes` gives the sets' events after a place (of one set when named),
@@ -2286,7 +2080,9 @@ fn set_events_are_split_and_caught_up() {
     // Past the newest: read again.
     assert_eq!(changes(seq(&c2) + 5, None)["reset"], true);
     // Older than what is kept: read again; what is kept still given.
-    {
+    // (The count is the whole feed's, so it is read under the lock the events were told
+    // under: another event of the library told meanwhile would take one of the ten.)
+    let now = {
         let mut ix = lib.index.lock_ok();
         for _ in 0..=index::SET_EVENTS_KEPT {
             ix.tell(
@@ -2295,14 +2091,12 @@ fn set_events_are_split_and_caught_up() {
                 Some(json!({"what": "order", "rev": 2})),
             );
         }
-    }
+        ix.seq()
+    };
     assert_eq!(changes(since, None)["reset"], true);
-    let now = lib.index.lock_ok().seq();
     let c3 = changes(now - 10, None);
-    // (The count is the whole feed's: another event of the library meanwhile takes
-    // one of the ten.)
     let n = c3["events"].as_array().unwrap().len();
-    assert!((9..=10).contains(&n), "{n}");
+    assert_eq!(n, 10);
     assert!(c3.get("reset").is_none());
     // Not kept through a close and an open: from before it, read again; from then on
     // as before.

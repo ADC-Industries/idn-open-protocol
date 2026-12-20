@@ -167,6 +167,7 @@ impl D3d12ToGpu {
                     size,
                     1,
                     1,
+                    None,
                 );
                 // Read only, and in the common state the decoder leaves it in, from which
                 // Direct3D 12 promotes it to a shader's read implicitly.
@@ -181,8 +182,11 @@ impl D3d12ToGpu {
                         format: wgpu::TextureFormat::NV12,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
+                        texture_binding_view_dimension: None,
                     },
                     wgpu::TextureUses::RESOURCE,
+                    // (The decoder's picture is in it: nothing to clear.)
+                    true,
                 );
                 if self.cache.len() >= 64 {
                     self.cache.clear();
@@ -201,6 +205,7 @@ impl D3d12ToGpu {
                     mip_level_count: Some(1),
                     base_array_layer: index as u32,
                     array_layer_count: Some(1),
+                    swizzle: Default::default(),
                 })
             };
             let y = plane(wgpu::TextureAspect::Plane0, wgpu::TextureFormat::R8Unorm);

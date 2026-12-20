@@ -90,7 +90,9 @@ pub fn init_in(app: &str, dir: &Path) {
     }));
     // For trying the path to the Site Manager: a thread of its own panics a second after
     // start (the program goes on), with `IDN_CRASH_TEST` set.
-    if idn_common::switches::value("IDN_CRASH_TEST").is_some_and(|v| !idn_common::switches::says_off(&v)) {
+    if idn_common::switches::value("IDN_CRASH_TEST")
+        .is_some_and(|v| !idn_common::switches::says_off(&v))
+    {
         let _ = std::thread::Builder::new()
             .name("idn-crash-test".into())
             .spawn(|| {
@@ -135,6 +137,29 @@ fn now_text() -> String {
     )
 }
 
+/// Whether `line` starts with a time as [`now_text`] writes it ("2026-12-19 10:00:00 ").
+fn has_stamp(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() > 19
+        && b[19] == b' '
+        && b[..19].iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b' ',
+            13 | 16 => *c == b':',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// `line` as the log file keeps it: with the time `now`, unless it carries one already (a
+/// line a program wrote on standard error with its own, which the log takes from there).
+fn stamped(now: &str, line: &str) -> String {
+    if has_stamp(line) {
+        format!("{line}\n")
+    } else {
+        format!("{now} {line}\n")
+    }
+}
+
 /// One line into the log file (with the time) and the recent lines.
 fn write_line(line: &str) {
     let Some(st) = STATE.get() else {
@@ -147,7 +172,7 @@ fn write_line(line: &str) {
             r.pop_front();
         }
     }
-    let stamped = format!("{} {line}\n", now_text());
+    let stamped = stamped(&now_text(), line);
     let mut f = st.file.lock_ok();
     let mut size = st.size.lock_ok();
     if *size + stamped.len() as u64 > MAX_LOG {
@@ -551,7 +576,7 @@ fn write_line_at_exit(line: &str) {
     if let Some(mut f) = st.file.try_lock_ok()
         && let Some(file) = f.as_mut()
     {
-        let _ = file.write_all(format!("{} {line}\n", now_text()).as_bytes());
+        let _ = file.write_all(stamped(&now_text(), line).as_bytes());
     }
 }
 
@@ -737,6 +762,24 @@ pub fn free_space(path: &Path) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
+    /// A line already carrying a time is not given a second one.
+    #[test]
+    fn a_stamped_line_is_not_stamped_again() {
+        let now = "2026-12-19 10:00:00";
+        assert_eq!(super::stamped(now, "hello"), "2026-12-19 10:00:00 hello\n");
+        assert_eq!(
+            super::stamped(now, "2026-12-19 09:59:58 hello"),
+            "2026-12-19 09:59:58 hello\n"
+        );
+        // Not a time: stamped as any line.
+        assert_eq!(
+            super::stamped(now, "2026-12-19 later"),
+            "2026-12-19 10:00:00 2026-12-19 later\n"
+        );
+        assert!(!super::has_stamp(""));
+        assert!(!super::has_stamp("2026-12-19 09:59:58"));
+    }
+
     #[test]
     fn owners_kept_as_text() {
         use super::Owner;

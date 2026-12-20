@@ -53,9 +53,10 @@ pub struct TunnelAccess {
 /// Everything that makes the site reachable from off site.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RemoteAccess {
-    /// The door's `host:port` as forwarded on the router by hand (`None`: none).
+    /// The door's public `host:port` addresses (forwarded on the router by hand, a VPN's),
+    /// in the order machines try them, at most 8 (empty: none).
     #[serde(default)]
-    pub quic_public: Option<String>,
+    pub quic_public: Vec<String>,
     /// STUN servers for hole punching (empty: no hole punching).
     #[serde(default)]
     pub stun: Vec<String>,
@@ -304,12 +305,7 @@ impl SiteManager {
             .map(|t| t.settings(http, self.cloudflared()))
             .transpose()?;
         ra.site_media.check()?;
-        let public =
-            machine_links::quic_public_checked(ra.quic_public.as_deref()).map_err(|_| {
-                idn_common::err::invalid_input(
-                    "quic_public: a host:port, as forwarded on the router",
-                )
-            })?;
+        let public = machine_links::quic_public_checked(&ra.quic_public)?;
         let stun = machine_links::stun_checked(&ra.stun)?;
         // Then kept: the tokens (their own private file), then the settings in one write.
         // The settings not written, the tokens before are put back: a token never stays
@@ -323,7 +319,7 @@ impl SiteManager {
         idn_common::fsutil::write_private(&tokens_at, &serde_json::to_vec(&t).unwrap_or_default())?;
         let mut media_changed = false;
         let kept = self.update_settings(|s| {
-            s.quic_public = Some(public.clone().unwrap_or_default());
+            s.quic_public = Some(public.clone());
             s.stun = Some(stun.clone());
             s.portmap = Some(ra.portmap);
             s.remote = Some(SavedRemote {
@@ -339,7 +335,7 @@ impl SiteManager {
                 None => std::fs::remove_file(&tokens_at),
             };
             if let Err(b) = back {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: the remote access tokens not put back: {b}"
                 ));
             }
@@ -405,7 +401,7 @@ impl SiteManager {
                 }
             })
         });
-        idn_open_protocol::log::log(&match kept {
+        self.log(&match kept {
             Ok(_) => format!(
                 "site manager: remote access: the start settings'{}{} taken into the saved \
                  settings, once: changed through the API from here on (IDN_DDNS…, \
@@ -445,12 +441,12 @@ impl SiteManager {
             .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
         let d = r.ddns.as_ref().and_then(|d| {
             d.settings()
-                .inspect_err(|e| idn_open_protocol::log::log(&format!("ddns: {e}")))
+                .inspect_err(|e| self.log(&format!("ddns: {e}")))
                 .ok()
         });
         let t = r.tunnel.as_ref().and_then(|t| {
             t.settings(http, self.cloudflared())
-                .inspect_err(|e| idn_open_protocol::log::log(&format!("tunnel: {e}")))
+                .inspect_err(|e| self.log(&format!("tunnel: {e}")))
                 .ok()
         });
         (d, t)
@@ -476,6 +472,7 @@ impl SiteManager {
                     .map(|s| s.reach.lock_ok().stun.clone())
                     .unwrap_or_default()
             },
+            self.0.cfg.log_name.clone(),
         ));
         *self.0.ddns_task.lock_ok() = Some(h.abort_handle());
         self.keep_task(h);
@@ -500,7 +497,7 @@ impl SiteManager {
         // A quick tunnel's name changes at each start, and its machines' links end with
         // the old one: without an address of their own they can't learn the new.
         if t.mode == tunnel::Mode::Quick && self.0.cfg.public_urls.is_empty() {
-            idn_open_protocol::log::log(
+            self.log(
                 "tunnel: warning: machines joined through a quick tunnel lose it at its next start: set IDN_PUBLIC_URLS or use a token tunnel",
             );
         }
@@ -513,6 +510,7 @@ impl SiteManager {
                     SiteManager(s).set_tunnel_url(a);
                 }
             },
+            self.0.cfg.log_name.clone(),
         ));
         *self.0.tunnel_task.lock_ok() = Some(h.abort_handle());
         self.keep_task(h);
@@ -527,7 +525,7 @@ impl SiteManager {
             .as_ref()
             .map(|d| d.services())
             .unwrap_or_default();
-        let outside = r.quic && (r.public.is_some() || r.mapped.is_some() || r.learned.is_some());
+        let outside = r.quic && (!r.public.is_empty() || r.mapped.is_some() || r.learned.is_some());
         let websocket = self.0.tunnel_url.lock_ok().is_some()
             || self
                 .public_urls()

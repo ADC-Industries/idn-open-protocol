@@ -252,7 +252,7 @@ impl Converter {
         self.hand
             .device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(sub),
+                submission_index: sub,
                 timeout: Some(std::time::Duration::from_secs(2)),
             })
             .map_err(err)?;
@@ -298,6 +298,7 @@ mod tests {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         hand.queue.write_texture(
             tex.as_image_copy(),

@@ -35,7 +35,7 @@ pub const ANSWER_MAX: usize = 5000;
 pub const PLUGIN_STATE: &str = "plugin_state";
 /// The settings that are not part of a mix: kept with the desk, the IEM mixes, the
 /// headphones and how solo is heard.
-pub const NOT_MIX: [&str; 20] = [
+pub const NOT_MIX: [&str; 21] = [
     "x32",
     "clock",
     "clock_device",
@@ -47,6 +47,7 @@ pub const NOT_MIX: [&str; 20] = [
     "edit_history_max",
     "edit_cut_fade_ms",
     "osc_client_keep_s",
+    "behind_ms",
     "player_patch",
     "auto_park",
     "iem_control",

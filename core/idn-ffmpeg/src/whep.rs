@@ -415,7 +415,8 @@ fn read_shared(udp: &SharedUdp, stop: &AtomicBool) {
                 log(&format!("the WebRTC socket failed: {x}"));
                 udp.failed.store(true, Ordering::Relaxed);
                 for r in udp.routes.lock_ok().sessions.values() {
-                    let _ = r.tx.try_send(Wake::Failed(io::Error::new(x.kind(), x.to_string())));
+                    let _ =
+                        r.tx.try_send(Wake::Failed(io::Error::new(x.kind(), x.to_string())));
                 }
                 return;
             }
@@ -892,8 +893,8 @@ fn start_session(
         .ok_or_else(|| io::Error::other("an answer without its ICE ufrag"))?
         .to_owned();
     // The viewer's STUN requests are signed with it (checked before they route).
-    let pwd = sdp_pwd(&answer)
-        .ok_or_else(|| io::Error::other("an answer without its ICE password"))?;
+    let pwd =
+        sdp_pwd(&answer).ok_or_else(|| io::Error::other("an answer without its ICE password"))?;
     // One queue for the session: its source's packets, and (from the shared socket's
     // reader) what the viewer sends.
     let (tx, rx) = sync_channel::<Wake>(256);

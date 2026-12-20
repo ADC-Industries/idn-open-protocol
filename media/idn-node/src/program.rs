@@ -54,8 +54,8 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
        idn-node secret set NAME --stdin
        idn-node module set NAME FILE | module on NAME | module off NAME
        idn-node token --new
-       idn-node update carrier PRODUCT --key HEX --run \"COMMAND … {package} …\" [--installed-version V]
-       idn-node update carrier [--clear]
+       idn-node update carrier [--state DIR] PRODUCT --key HEX --run \"COMMAND … {package} …\" [--installed-version V]
+       idn-node update carrier [--state DIR] [--clear]
        idn-node set [name=NAME] [server=HOST[:PORT]] [interface=IPV4] [passphrase=TEXT|-]
                    [require=true|false [confirm=yes]] [lan-password=TEXT|-]
                    [auto-site=true|false] [video-threads=N|auto] [video-parallel-decode=on|off] [video-processor=auto|gpu|cpu] [video-format=auto|speedhq|h264|hevc|av1]
@@ -360,7 +360,7 @@ pub fn main_at(before: usize) -> ExitCode {
             match rest.split_first() {
                 Some((c, rest)) if c == "carrier" => setup::update_carrier(&t, rest),
                 _ => args.fail(
-                    "update carrier PRODUCT --key HEX --run \"COMMAND {package}\" [--installed-version V] | update carrier [--clear]",
+                    "update carrier [--state DIR] PRODUCT --key HEX --run \"COMMAND {package}\" [--installed-version V] | update carrier [--state DIR] [--clear]",
                 ),
             }
         }
@@ -1245,6 +1245,19 @@ fn set(args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// The usage of `update carrier` names `--state`.
+    #[test]
+    fn the_usage_of_update_carrier_names_state() {
+        assert!(
+            super::USAGE
+                .lines()
+                .filter(|l| l.contains("idn-node update carrier"))
+                .all(|l| l.contains("--state DIR")),
+            "usage: {}",
+            super::USAGE
+        );
+    }
+
     /// The usage gives the Site Manager link's default ports as the port list does
     /// (idn-ports.md P.5).
     #[test]

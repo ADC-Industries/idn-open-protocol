@@ -117,7 +117,7 @@ pub fn font_names(path: &Path) -> Option<FontNames> {
 }
 
 /// A font's names for a file put in the library with its SHA-256 already known (an
-/// import, an upload, a file fetched for sync), read from `file` when the item's `kind`
+/// import, an upload, an item's new bytes), read from `file` when the item's `kind`
 /// is `font`: the background reads them only with a hash it works out, which such an
 /// item never needs. Read before the index is held (a font file is read whole).
 pub(crate) fn names_if_font(kind: &str, file: &Path) -> Option<FontNames> {
@@ -273,7 +273,7 @@ fn change(
 ) -> Result<Value, String> {
     let meta = lib.meta();
     // (The facts locked before the index, as everywhere.)
-    let facts = lib.facts.lock_ok();
+    let facts = lib.known.facts.lock_ok();
     let mut ix = lib.index.lock_ok();
     let id = ix.resolve(v["id"].as_str().unwrap_or("")).to_owned();
     let Some(e) = ix.items.get(&id) else {
@@ -445,7 +445,7 @@ fn fonts(lib: &LibraryServer, v: &Value) -> Result<Value, String> {
             .is_none_or(|w| got.is_some_and(|g| g.to_lowercase().contains(w.as_str())))
     };
     let meta = lib.meta();
-    let facts = lib.facts.lock_ok();
+    let facts = lib.known.facts.lock_ok();
     let ix = lib.index.lock_ok();
     let items: Vec<Value> = ix
         .items()

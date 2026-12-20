@@ -95,10 +95,137 @@ fn interface(given: Option<Ipv4Addr>) -> Result<Ipv4Addr, String> {
         .map_err(|e| format!("no network interface ({e}); set --interface"))
 }
 
+/// What the device's helpers borrow from [`run`] once it is on the network: `run` owns
+/// each piece and drops them in its own order.
+#[derive(Clone, Copy)]
+struct Shared<'a> {
+    args: &'a args::Args,
+    ip: Ipv4Addr,
+    rings: &'static idn_common::netrings::Rings,
+    clock: &'a Arc<SiteClock>,
+    stop: &'a Arc<AtomicBool>,
+    engine: &'a Arc<Engine>,
+    server: &'a Arc<Server>,
+    events: &'a std::sync::mpsc::Receiver<Event>,
+    state_file: &'a std::path::Path,
+    in_counts: &'a Arc<to_idn::Counts>,
+    out_counts: &'a Arc<from_idn::Counts>,
+}
+
+/// The IDN receiver while it runs: its router and the receiver itself.
+type IdnReceiver = (
+    idn_open_protocol::node::routing::Router,
+    Arc<idn_open_protocol::node::routing::AudioReceiver>,
+);
+
 fn run(args: args::Args, host: String) -> Result<(), String> {
     let node = Arc::new(
         Node::connect("IDN AoIP").map_err(|e| format!("needs this machine's IDN Node ({e})"))?,
     );
+    let (clock, stop) = site_clock()?;
+    let ip = interface(args.interface)?;
+    let aoip_dir = idn_common::paths::program_dir("aoip");
+    let state_dir = aoip_dir.join(&args.device_name);
+    // Renamed in the Node (or a new host name): the same device under its new name, its
+    // state moved over, not a new device (a new device ID, every
+    // subscription, name and multicast flow gone).
+    let renamed_from = state::follow_rename(&aoip_dir, &args.device_name, args.ports);
+    let _ = std::fs::create_dir_all(&state_dir);
+    let state_file = state_dir.join("device.json");
+    let receivers_ms = args.receivers_latency_ms.unwrap_or(args.latency_ms);
+    let mut device = make_device(&args, ip, receivers_ms, &state_file, &renamed_from);
+    let latency = u64::from(device.rx_latency_ns) * u64::from(rate()) / 1_000_000_000;
+
+    // The rings, in shared memory, and where a desk finds them.
+    let (rings, rings_file) = make_rings(&args, latency, &state_dir, &clock, &stop)?;
+
+    // The engine, then the device on the network.
+    let ring_sound = Arc::new(sound::RingSound::new(rings, args.rx, args.tx));
+    let engine = Arc::new(
+        Engine::start(clock.clone(), ring_sound.clone(), rate(), ip).map_err(|e| e.to_string())?,
+    );
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let beat = beat_source(&engine, &clock, &ring_sound);
+    let clock_status = clock_source(&clock);
+    unclash_name(ip, args.ports, &mut device);
+    // The name in use ("-2" or not; the start line gave the asked-for one).
+    let name_in_use = device.identity.name.clone();
+    let latency_in_use_ms = f64::from(device.rx_latency_ns) / 1e6;
+    let server = start_server(device, args.ports, ev_tx, beat, clock_status)?;
+    // Its goodbyes on a stop (SIGINT, SIGTERM).
+    let on_stop = register_goodbyes(&stop, &server);
+    say_on_network(&name_in_use, &args, latency_in_use_ms);
+
+    // Transmit flows the device has (multicast ones kept from before) into the engine.
+    let max_fpp = Arc::new(AtomicUsize::new(0));
+    let start_tx = tx_starter(&server, &engine, &max_fpp);
+    // A multicast flow's group checked and held before it sends (§2.6): another group
+    // when someone holds it. On a thread of its own (groups::spawn).
+    let groups = groups::spawn(server.clone(), ip, start_tx.clone())
+        .map_err(|e| format!("the multicast groups' thread: {e}"))?;
+    claim_multicast(&server, &groups);
+    server.announce();
+    // The network's devices read for the Site Manager (R.32 stage 1a): beside being one.
+    idn_aoip_device::devices::start(
+        ip,
+        args.device_name.clone(),
+        Ports::block(args.ports).arc,
+        state_dir.clone(),
+        server.mdns_heard(),
+    );
+
+    // IDN: the source and the receiver.
+    let mut threads = Vec::new();
+    let in_counts = Arc::new(to_idn::Counts::default());
+    let out_counts = Arc::new(from_idn::Counts::default());
+    let sh = Shared {
+        args: &args,
+        ip,
+        rings,
+        clock: &clock,
+        stop: &stop,
+        engine: &engine,
+        server: &server,
+        events: &ev_rx,
+        state_file: &state_file,
+        in_counts: &in_counts,
+        out_counts: &out_counts,
+    };
+    let publisher = make_publisher(&node, &args)?;
+    // The IDN source, kept to say where each of its channels comes from (§A.16).
+    let idn_out = start_idn_source(sh, &publisher, &host, latency, &mut threads)?;
+    // (Held while it runs: the routes go with it.)
+    let idn_receiver = start_idn_receiver(sh, &node, &host, receivers_ms, &max_fpp, &mut threads)?;
+
+    // The receive side.
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    threads.push(spawn_subscriber(sh, wake_rx)?);
+    let _ = wake_tx.send(());
+
+    // Until stopped or --seconds: the device's events, a line every 10 s.
+    let again = watch(
+        sh,
+        &start_tx,
+        &groups,
+        &wake_tx,
+        &idn_out,
+        &idn_receiver,
+        &threads,
+    );
+    finish(sh, on_stop, threads, &rings_file, &state_dir, publisher);
+    // Under the Node: started again at once; by hand: said, and ended with a failure.
+    if again {
+        if idn_common::switches::on("IDN_SUPERVISED") {
+            std::process::exit(idn_common::supervisor::AGAIN_NOW);
+        }
+        return Err("this machine's address changed: start it again".into());
+    }
+    Ok(())
+}
+
+/// The site clock once usable, said where it comes from, and followed until the stop
+/// flag returned with it is set.
+fn site_clock() -> Result<(Arc<SiteClock>, Arc<AtomicBool>), String> {
     let clock = Arc::new(SiteClock::default());
     clock.wait_usable()?;
     match idn_open_protocol::node::clock::ptp_grandmaster() {
@@ -109,16 +236,18 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     }
     let stop = Arc::new(AtomicBool::new(false));
     clock.follow(stop.clone()).map_err(|e| e.to_string())?;
-    let ip = interface(args.interface)?;
-    let aoip_dir = idn_common::paths::program_dir("aoip");
-    let state_dir = aoip_dir.join(&args.device_name);
-    // Renamed in the Node (or a new host name): the same device under its new name, its
-    // state moved over, not a new device (a new device ID, every
-    // subscription, name and multicast flow gone).
-    let renamed_from = state::follow_rename(&aoip_dir, &args.device_name, args.ports);
-    let _ = std::fs::create_dir_all(&state_dir);
-    let state_file = state_dir.join("device.json");
+    Ok((clock, stop))
+}
 
+/// The device as it starts: its identity, channels and latencies, with what it kept,
+/// saved once set.
+fn make_device(
+    args: &args::Args,
+    ip: Ipv4Addr,
+    receivers_ms: u32,
+    state_file: &std::path::Path,
+    renamed_from: &Option<String>,
+) -> Device {
     // The device: its identity, channels, latencies; what it kept.
     // A port block set: a second device on this address, its own process ID (and so
     // device ID, §1.1).
@@ -131,7 +260,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         args.tx,
     );
     device.format.rate = rate();
-    // The card's own hardware address and speed, as controllers show them (lab lt18:
+    // The card's own hardware address and speed, as controllers show them (without it
     // Dante Controller showed 00:00:00:00:00:00).
     if let Some(l) = idn_common::net::links().into_iter().find(|l| l.addr == ip) {
         if let Some(m) = l.mac {
@@ -142,11 +271,10 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         }
     }
     device.rx_latency_ns = args.latency_ms * 1_000_000;
-    let receivers_ms = args.receivers_latency_ms.unwrap_or(args.latency_ms);
     device.tx_latency_ns = receivers_ms * 1_000_000;
     state::started_with_latency(device.rx_latency_ns);
-    state::load(&state_file, &mut device);
-    if let Some(old) = &renamed_from {
+    state::load(state_file, &mut device);
+    if let Some(old) = renamed_from {
         // The name it is given now, over the one it kept.
         device.identity.name = args.device_name.clone();
         eprintln!(
@@ -163,7 +291,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     // In use from now on: flows, and the IDN source's time stamps.
     device.active_latency_ns = device.rx_latency_ns;
     // Kept from its first start (its device ID with it).
-    state::save(&state_file, &device);
+    state::save(state_file, &device);
     if let Some(from) = &args.subscribe_from {
         for (i, c) in device.rx.iter_mut().enumerate() {
             c.subscription = Some(Subscription {
@@ -174,9 +302,18 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         }
         println!("subscribed {} channels from {from:?}", args.rx);
     }
-    let latency = u64::from(device.rx_latency_ns) * u64::from(rate()) / 1_000_000_000;
+    device
+}
 
-    // The rings, in shared memory, and where a desk finds them.
+/// The rings in shared memory, their file for a desk on this machine (returned), and
+/// their sound kept going.
+fn make_rings(
+    args: &args::Args,
+    latency: u64,
+    state_dir: &std::path::Path,
+    clock: &Arc<SiteClock>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(&'static idn_common::netrings::Rings, std::path::PathBuf), String> {
     let rings: &'static idn_common::netrings::Rings = Box::leak(Box::new(
         idn_common::netrings::Rings::create(args.rx, args.tx, rate(), latency as u32)
             .map_err(|e| format!("the rings' shared memory: {e}"))?,
@@ -189,17 +326,20 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         );
     }
     sound::keep(rings, args.rx, clock.clone(), stop.clone()).map_err(|e| e.to_string())?;
+    Ok((rings, rings_file))
+}
 
-    // The engine, then the device on the network.
-    let ring_sound = Arc::new(sound::RingSound::new(rings, args.rx, args.tx));
-    let engine = Arc::new(
-        Engine::start(clock.clone(), ring_sound.clone(), rate(), ip).map_err(|e| e.to_string())?,
-    );
-    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+/// The device's beat: whether the clock is usable, its flows' latest packets and its
+/// channels' levels.
+fn beat_source(
+    engine: &Arc<Engine>,
+    clock: &Arc<SiteClock>,
+    ring_sound: &Arc<sound::RingSound>,
+) -> idn_aoip_device::server::BeatSource {
     let beat_engine = engine.clone();
     let beat_clock = clock.clone();
     let beat_sound = ring_sound.clone();
-    let beat = Arc::new(move || {
+    Arc::new(move || {
         let usable = beat_clock.site_ns().is_some();
         let slots: Vec<u32> = beat_engine
             .rx
@@ -214,13 +354,21 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
             rx_levels,
             rx_latency: (!slots.is_empty()).then_some((rate(), slots)),
         }
-    });
+    })
+}
+
+/// The clock's state for the device: whether it is usable, and its leader.
+fn clock_source(clock: &Arc<SiteClock>) -> idn_aoip_device::server::ClockSource {
     let leader_clock = clock.clone();
-    let clock_status = Arc::new(move || {
+    Arc::new(move || {
         let usable = leader_clock.site_ns().is_some();
         let leader = (*leader_clock.leader.read().ok()?)?;
         Some((usable, 0, leader))
-    });
+    })
+}
+
+/// The device's name, with "-2" when another device on the network answers for it.
+fn unclash_name(ip: Ipv4Addr, ports: Option<u16>, device: &mut Device) {
     // A name another device on the network already answers for (two machines from one
     // image, a device of that name): this one takes "-2" and says so.
     if idn_aoip_device::mdns::resolve(
@@ -229,7 +377,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         "_netaudio-arc",
         Duration::from_millis(600),
     )
-    .is_some_and(|r| r.addr != std::net::SocketAddr::from((ip, Ports::block(args.ports).arc)))
+    .is_some_and(|r| r.addr != std::net::SocketAddr::from((ip, Ports::block(ports).arc)))
     {
         let base: String = device.identity.name.chars().take(29).collect();
         let next = format!("{base}-2");
@@ -240,9 +388,16 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         state::clash_name(&device.identity.name, &next);
         device.identity.name = next;
     }
-    // The name in use ("-2" or not; the start line gave the asked-for one).
-    let name_in_use = device.identity.name.clone();
-    let latency_in_use_ms = f64::from(device.rx_latency_ns) / 1e6;
+}
+
+/// The device on the network, with this program's version.
+fn start_server(
+    device: Device,
+    ports: Option<u16>,
+    ev_tx: std::sync::mpsc::Sender<Event>,
+    beat: idn_aoip_device::server::BeatSource,
+    clock_status: idn_aoip_device::server::ClockSource,
+) -> Result<Arc<Server>, String> {
     let version = env!("CARGO_PKG_VERSION")
         .split('.')
         .map(|p| p.parse::<u16>().unwrap_or(0))
@@ -250,7 +405,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     let server = Arc::new(
         Server::start(
             device,
-            Ports::block(args.ports),
+            Ports::block(ports),
             ev_tx,
             beat,
             clock_status,
@@ -262,14 +417,23 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         )
         .map_err(|e| format!("the device on the network: {e}"))?,
     );
-    // Its goodbyes on a stop (SIGINT, SIGTERM).
-    let on_stop = {
-        let (st, sv) = (stop.clone(), server.clone());
-        idn_open_protocol::shutdown::register(move || {
-            st.store(true, Ordering::Relaxed);
-            sv.shutdown();
-        })
-    };
+    Ok(server)
+}
+
+/// On a stop: the stop flag set and the device's goodbyes said.
+fn register_goodbyes(
+    stop: &Arc<AtomicBool>,
+    server: &Arc<Server>,
+) -> idn_open_protocol::shutdown::Registration {
+    let (st, sv) = (stop.clone(), server.clone());
+    idn_open_protocol::shutdown::register(move || {
+        st.store(true, Ordering::Relaxed);
+        sv.shutdown();
+    })
+}
+
+/// The start line: the name, channels, latency and rate on the network.
+fn say_on_network(name_in_use: &str, args: &args::Args, latency_in_use_ms: f64) {
     println!(
         "on the network as {:?}: {} channels in, {} out, {} ms latency, {} Hz",
         name_in_use,
@@ -278,37 +442,41 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         latency_in_use_ms,
         rate()
     );
+}
 
-    // Transmit flows the device has (multicast ones kept from before) into the engine.
-    let max_fpp = Arc::new(AtomicUsize::new(0));
-    let start_tx = {
-        let (server, engine, max_fpp) = (server.clone(), engine.clone(), max_fpp.clone());
-        move |i: usize| {
-            let d = server.device.lock_ok();
-            let Some(f) = d.tx_flows.flows.get(i).and_then(|f| f.as_ref()) else {
-                return;
-            };
-            // (A multicast flow sends once its group is checked and held: started then.)
-            if f.multicast && !f.held {
-                return;
-            }
-            max_fpp.fetch_max(usize::from(f.fpp), Ordering::Release);
-            engine.tx.lock_ok().insert(
-                (i + 1) as u16,
-                TxRun::new(
-                    SocketAddr::from(f.to),
-                    f.channels.clone(),
-                    f.bytes,
-                    f.fpp,
-                    f.multicast,
-                ),
-            );
+/// Starts the device's transmit flow `i` in the engine (a multicast one once its group
+/// is held).
+fn tx_starter(
+    server: &Arc<Server>,
+    engine: &Arc<Engine>,
+    max_fpp: &Arc<AtomicUsize>,
+) -> impl Fn(usize) + Clone + Send + 'static {
+    let (server, engine, max_fpp) = (server.clone(), engine.clone(), max_fpp.clone());
+    move |i: usize| {
+        let d = server.device.lock_ok();
+        let Some(f) = d.tx_flows.flows.get(i).and_then(|f| f.as_ref()) else {
+            return;
+        };
+        // (A multicast flow sends once its group is checked and held: started then.)
+        if f.multicast && !f.held {
+            return;
         }
-    };
-    // A multicast flow's group checked and held before it sends (§2.6): another group
-    // when someone holds it. On a thread of its own (groups::spawn).
-    let groups = groups::spawn(server.clone(), ip, start_tx.clone())
-        .map_err(|e| format!("the multicast groups' thread: {e}"))?;
+        max_fpp.fetch_max(usize::from(f.fpp), Ordering::Release);
+        engine.tx.lock_ok().insert(
+            (i + 1) as u16,
+            TxRun::new(
+                SocketAddr::from(f.to),
+                f.channels.clone(),
+                f.bytes,
+                f.fpp,
+                f.multicast,
+            ),
+        );
+    }
+}
+
+/// The groups of the multicast flows the device kept, asked for.
+fn claim_multicast(server: &Server, groups: &std::sync::mpsc::Sender<groups::Ask>) {
     let multicast: Vec<usize> = server
         .device
         .lock_ok()
@@ -321,21 +489,11 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     for i in multicast {
         let _ = groups.send(groups::Ask::Claim((i + 1) as u16));
     }
-    server.announce();
-    // The network's devices read for the Site Manager (R.32 stage 1a): beside being one.
-    idn_aoip_device::devices::start(
-        ip,
-        args.device_name.clone(),
-        Ports::block(args.ports).arc,
-        state_dir.clone(),
-        server.mdns_heard(),
-    );
+}
 
-    // IDN: the source and the receiver.
-    let mut threads = Vec::new();
-    let in_counts = Arc::new(to_idn::Counts::default());
-    let out_counts = Arc::new(from_idn::Counts::default());
-    let publisher = if args.rx > 0 {
+/// The IDN source's publisher, when the device has channels in.
+fn make_publisher(node: &Node, args: &args::Args) -> Result<Option<Publisher>, String> {
+    if args.rx > 0 {
         // With the machine's site identity, as the desk's and the plugins' sources (lab
         // round: published without it, the site's own machines didn't see the
         // source, and a pool input's IDN route found "no source").
@@ -349,13 +507,34 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
                 .filter(|s| !s.is_empty()),
             ..Default::default()
         };
-        Some(Publisher::new(cfg).map_err(|e| format!("publisher: {e}"))?)
+        Ok(Some(
+            Publisher::new(cfg).map_err(|e| format!("publisher: {e}"))?,
+        ))
     } else {
-        None
-    };
-    // The IDN source, kept to say where each of its channels comes from (§A.16).
+        Ok(None)
+    }
+}
+
+/// The IDN source and its thread, when there is a publisher.
+fn start_idn_source(
+    sh: Shared,
+    publisher: &Option<Publisher>,
+    host: &str,
+    latency: u64,
+    threads: &mut Vec<std::thread::JoinHandle<()>>,
+) -> Result<Option<Arc<Output>>, String> {
+    let Shared {
+        args,
+        rings,
+        clock,
+        stop,
+        engine,
+        server,
+        in_counts,
+        ..
+    } = sh;
     let mut idn_out: Option<Arc<Output>> = None;
-    if let Some(p) = &publisher {
+    if let Some(p) = publisher {
         let out = Arc::new(
             Output::new(p, OutputConfig::new(&args.name)).map_err(|e| format!("output: {e}"))?,
         );
@@ -376,19 +555,39 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         );
         println!("into IDN as the source \"{host} ({})\"", args.name);
     }
-    // (Held while it runs: the routes go with it.)
+    Ok(idn_out)
+}
+
+/// The routable IDN receiver and the thread that writes its mix into the rings, when
+/// the device has channels out.
+fn start_idn_receiver(
+    sh: Shared,
+    node: &Arc<Node>,
+    host: &str,
+    receivers_ms: u32,
+    max_fpp: &Arc<AtomicUsize>,
+    threads: &mut Vec<std::thread::JoinHandle<()>>,
+) -> Result<Option<IdnReceiver>, String> {
+    let Shared {
+        args,
+        rings,
+        clock,
+        stop,
+        out_counts,
+        ..
+    } = sh;
     let mut idn_receiver = None;
     if args.tx > 0 {
         let receivers_latency = (receivers_ms * rate() / 1000) as usize;
         let lead = from_idn::lead(0);
-        let mixer = Mixer::new(rate(), args.tx as u16, &host);
+        let mixer = Mixer::new(rate(), args.tx as u16, host);
         mixer.set_output_delay(from_idn::output_delay(lead, receivers_latency));
         let floor = Arc::new(AtomicU32::new(from_idn::lane_floor_ms(
             lead,
             receivers_latency,
         )));
         idn_receiver = Some(from_idn::receiver(
-            &node,
+            node,
             &args.name,
             args.tx as u16,
             &mixer,
@@ -415,26 +614,48 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
             args.name
         );
     }
+    Ok(idn_receiver)
+}
 
-    // The receive side.
-    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
-    {
-        let sub = subscriber::Subscriber {
-            server: server.clone(),
-            engine: engine.clone(),
-            ip,
-            stop: stop.clone(),
-        };
-        threads.push(
-            std::thread::Builder::new()
-                .name("idn-aoip-subscribe".into())
-                .spawn(move || sub.run(wake_rx))
-                .map_err(|e| e.to_string())?,
-        );
-    }
-    let _ = wake_tx.send(());
+/// The thread that follows the device's subscriptions, woken by `wake_rx`.
+fn spawn_subscriber(
+    sh: Shared,
+    wake_rx: std::sync::mpsc::Receiver<()>,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let sub = subscriber::Subscriber {
+        server: sh.server.clone(),
+        engine: sh.engine.clone(),
+        ip: sh.ip,
+        stop: sh.stop.clone(),
+    };
+    std::thread::Builder::new()
+        .name("idn-aoip-subscribe".into())
+        .spawn(move || sub.run(wake_rx))
+        .map_err(|e| e.to_string())
+}
 
-    // Until stopped or --seconds: the device's events, a line every 10 s.
+/// The device's events until stopped, `--seconds` up, a thread ended or the address
+/// gone, a line every 10 s: true when it should start again on a new address.
+fn watch(
+    sh: Shared,
+    start_tx: &impl Fn(usize),
+    groups: &std::sync::mpsc::Sender<groups::Ask>,
+    wake_tx: &std::sync::mpsc::Sender<()>,
+    idn_out: &Option<Arc<Output>>,
+    idn_receiver: &Option<IdnReceiver>,
+    threads: &[std::thread::JoinHandle<()>],
+) -> bool {
+    let Shared {
+        args,
+        ip,
+        engine,
+        server,
+        stop,
+        events: ev_rx,
+        state_file,
+        out_counts,
+        ..
+    } = sh;
     let started = Instant::now();
     // The address it chose itself gone from the machine (DHCP gave another): started again
     // on the new one (it stayed on the old address, not listed). An
@@ -450,76 +671,19 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     let mut routes_said: Option<Vec<idn_open_protocol::node::routing::Route>> = None;
     while !stop.load(Ordering::Relaxed) {
         match ev_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Event::Flow(FlowEvent::Started(i) | FlowEvent::Changed(i))) => start_tx(i),
-            Ok(Event::Flow(FlowEvent::Stopped(i))) => {
-                engine.tx.lock_ok().remove(&((i + 1) as u16));
-            }
-            Ok(Event::Changed(c)) => {
-                use idn_aoip_device::arc::Change;
-                match c {
-                    Change::FlowCreated(n) => {
-                        let _ = groups.send(groups::Ask::Claim(n));
-                    }
-                    Change::FlowDeleted(n) => {
-                        engine.tx.lock_ok().remove(&n);
-                        let _ = groups.send(groups::Ask::Release(n));
-                    }
-                    Change::Subscription(_) => {
-                        let _ = wake_tx.send(());
-                    }
-                    Change::Latency(ns) => println!(
-                        "receive latency set to {:.1} ms: kept, used from the next start",
-                        f64::from(ns) / 1e6
-                    ),
-                    _ => {}
-                }
-                save_due = Some(Instant::now() + Duration::from_millis(500));
-            }
+            Ok(ev) => on_event(ev, start_tx, engine, groups, wake_tx, &mut save_due),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
         // Flows whose receiver went quiet (no keepalives for 4 s): their numbers free in
         // the device too, and off the flow pages.
-        for (n, to) in engine.take_expired() {
-            // Set up again by its receiver before this saw it expire (it is in the engine
-            // again, to the same address): the new flow, kept (its entry
-            // was freed while the engine sent it, and the number given to another).
-            if engine.tx.lock_ok().get(&n).is_some_and(|f| f.to == to) {
-                continue;
-            }
-            if server.device.lock_ok().tx_flows.expired(n, to) {
-                println!("flow {n} to {to}: no keepalives for 4 s; stopped");
-            }
-        }
+        expire_flows(engine, server);
         // A route to a channel the desk has is left out while it does: said once each time
         // that list changes (not each block).
-        if let Some((_, rx)) = &idn_receiver {
-            match idn_common::netrings::Claim::of_word(out_counts.desk.load(Ordering::Relaxed)) {
-                None => routes_said = None,
-                Some(k) => {
-                    let now = from_idn::routes_taken(&rx.routes(), Some(k));
-                    let changed = match &routes_said {
-                        None => !now.is_empty(),
-                        Some(was) => *was != now,
-                    };
-                    if changed {
-                        println!("{}", from_idn::routes_taken_line(&now));
-                    }
-                    routes_said = Some(now);
-                }
-            }
-        }
+        say_routes(idn_receiver, out_counts, &mut routes_said);
         if save_due.is_some_and(|t| Instant::now() >= t) {
             save_due = None;
-            {
-                // A copy saved: the device isn't held while the disk writes.
-                let copy = server.device.lock_ok().clone();
-                state::save(&state_file, &copy);
-                // Its subscriptions may have changed: the IDN source's origin with them.
-                if let Some(o) = &idn_out {
-                    o.set_audio_origin(&state::origin(&copy));
-                }
-            }
+            save_with_origin(server, state_file, idn_out);
         }
         if args
             .seconds
@@ -558,67 +722,179 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
                     break;
                 }
             }
-            let take = |a: &AtomicU32| {
-                let p = f32::from_bits(a.swap(0, Ordering::Relaxed));
-                if p > 0.0 {
-                    format!("{:.1} dBFS", 20.0 * p.log10())
-                } else {
-                    "silent".into()
-                }
-            };
-            let c = &engine.counts;
-            println!(
-                "{:5.0} s: in {} blocks ({} skips, peak {}), out {} blocks ({} skips, {} late, peak {}), packets {} sent {} received {} dropped, {} flows in {} out, clock {}{}",
-                started.elapsed().as_secs_f64(),
-                in_counts.blocks.load(Ordering::Relaxed),
-                in_counts.skipped.load(Ordering::Relaxed),
-                take(&in_counts.peak),
-                out_counts.blocks.load(Ordering::Relaxed),
-                out_counts.skipped.load(Ordering::Relaxed),
-                out_counts.late.load(Ordering::Relaxed),
-                take(&out_counts.peak),
-                c.sent.load(Ordering::Relaxed),
-                c.received.load(Ordering::Relaxed),
-                c.dropped.load(Ordering::Relaxed),
-                engine.rx.lock_ok().len(),
-                engine.tx.lock_ok().len(),
-                if clock.site_ns().is_some() {
-                    "usable"
-                } else {
-                    "not usable"
-                },
-                // The desk in the rings (R.33): the transmit channels it has.
-                match idn_common::netrings::Claim::of_word(out_counts.desk.load(Ordering::Relaxed))
-                {
-                    Some(k) => format!(", the desk on TX {k} of {}", args.tx),
-                    None => String::new(),
-                },
-            );
+            say_status(sh, started);
         }
     }
+    again
+}
+
+/// One of the device's events: a flow started, changed or stopped, or a change kept
+/// (saved soon after).
+fn on_event(
+    ev: Event,
+    start_tx: &impl Fn(usize),
+    engine: &Engine,
+    groups: &std::sync::mpsc::Sender<groups::Ask>,
+    wake_tx: &std::sync::mpsc::Sender<()>,
+    save_due: &mut Option<Instant>,
+) {
+    match ev {
+        Event::Flow(FlowEvent::Started(i) | FlowEvent::Changed(i)) => start_tx(i),
+        Event::Flow(FlowEvent::Stopped(i)) => {
+            engine.tx.lock_ok().remove(&((i + 1) as u16));
+        }
+        Event::Changed(c) => {
+            use idn_aoip_device::arc::Change;
+            match c {
+                Change::FlowCreated(n) => {
+                    let _ = groups.send(groups::Ask::Claim(n));
+                }
+                Change::FlowDeleted(n) => {
+                    engine.tx.lock_ok().remove(&n);
+                    let _ = groups.send(groups::Ask::Release(n));
+                }
+                Change::Subscription(_) => {
+                    let _ = wake_tx.send(());
+                }
+                Change::Latency(ns) => println!(
+                    "receive latency set to {:.1} ms: kept, used from the next start",
+                    f64::from(ns) / 1e6
+                ),
+                _ => {}
+            }
+            *save_due = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+}
+
+/// The engine's expired flows freed in the device, but for those set up again.
+fn expire_flows(engine: &Engine, server: &Server) {
+    for (n, to) in engine.take_expired() {
+        // Set up again by its receiver before this saw it expire (it is in the engine
+        // again, to the same address): the new flow, kept (its entry
+        // was freed while the engine sent it, and the number given to another).
+        if engine.tx.lock_ok().get(&n).is_some_and(|f| f.to == to) {
+            continue;
+        }
+        if server.device.lock_ok().tx_flows.expired(n, to) {
+            println!("flow {n} to {to}: no keepalives for 4 s; stopped");
+        }
+    }
+}
+
+/// The routes the desk's channels leave out, said when that list changes.
+fn say_routes(
+    idn_receiver: &Option<IdnReceiver>,
+    out_counts: &from_idn::Counts,
+    routes_said: &mut Option<Vec<idn_open_protocol::node::routing::Route>>,
+) {
+    if let Some((_, rx)) = idn_receiver {
+        match idn_common::netrings::Claim::of_word(out_counts.desk.load(Ordering::Relaxed)) {
+            None => *routes_said = None,
+            Some(k) => {
+                let now = from_idn::routes_taken(&rx.routes(), Some(k));
+                let changed = match &*routes_said {
+                    None => !now.is_empty(),
+                    Some(was) => *was != now,
+                };
+                if changed {
+                    println!("{}", from_idn::routes_taken_line(&now));
+                }
+                *routes_said = Some(now);
+            }
+        }
+    }
+}
+
+/// The device saved, and the IDN source's origin set from what was saved.
+fn save_with_origin(server: &Server, state_file: &std::path::Path, idn_out: &Option<Arc<Output>>) {
+    // A copy saved: the device isn't held while the disk writes.
+    let copy = server.device.lock_ok().clone();
+    state::save(state_file, &copy);
+    // Its subscriptions may have changed: the IDN source's origin with them.
+    if let Some(o) = idn_out {
+        o.set_audio_origin(&state::origin(&copy));
+    }
+}
+
+/// The line every 10 s: blocks, skips and peaks each way, packets, flows and the clock.
+fn say_status(sh: Shared, started: Instant) {
+    let Shared {
+        args,
+        clock,
+        engine,
+        in_counts,
+        out_counts,
+        ..
+    } = sh;
+    let take = |a: &AtomicU32| {
+        let p = f32::from_bits(a.swap(0, Ordering::Relaxed));
+        if p > 0.0 {
+            format!("{:.1} dBFS", 20.0 * p.log10())
+        } else {
+            "silent".into()
+        }
+    };
+    let c = &engine.counts;
+    println!(
+        "{:5.0} s: in {} blocks ({} skips, peak {}), out {} blocks ({} skips, {} late, peak {}), packets {} sent {} received {} dropped, {} flows in {} out, clock {}{}",
+        started.elapsed().as_secs_f64(),
+        in_counts.blocks.load(Ordering::Relaxed),
+        in_counts.skipped.load(Ordering::Relaxed),
+        take(&in_counts.peak),
+        out_counts.blocks.load(Ordering::Relaxed),
+        out_counts.skipped.load(Ordering::Relaxed),
+        out_counts.late.load(Ordering::Relaxed),
+        take(&out_counts.peak),
+        c.sent.load(Ordering::Relaxed),
+        c.received.load(Ordering::Relaxed),
+        c.dropped.load(Ordering::Relaxed),
+        engine.rx.lock_ok().len(),
+        engine.tx.lock_ok().len(),
+        if clock.site_ns().is_some() {
+            "usable"
+        } else {
+            "not usable"
+        },
+        // The desk in the rings (R.33): the transmit channels it has.
+        match idn_common::netrings::Claim::of_word(out_counts.desk.load(Ordering::Relaxed)) {
+            Some(k) => format!(", the desk on TX {k} of {}", args.tx),
+            None => String::new(),
+        },
+    );
+}
+
+/// Stopped: the device saved and gone from the network, its threads waited for, its
+/// files taken away and the publisher dropped.
+fn finish(
+    sh: Shared,
+    on_stop: idn_open_protocol::shutdown::Registration,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    rings_file: &std::path::Path,
+    state_dir: &std::path::Path,
+    publisher: Option<Publisher>,
+) {
+    let Shared {
+        stop,
+        server,
+        state_file,
+        ..
+    } = sh;
     stop.store(true, Ordering::Relaxed);
     {
         // A copy saved: the device isn't held while the disk writes.
         let copy = server.device.lock_ok().clone();
-        state::save(&state_file, &copy);
+        state::save(state_file, &copy);
     }
     server.shutdown();
     drop(on_stop);
     for t in threads {
         let _ = t.join();
     }
-    let _ = std::fs::remove_file(&rings_file);
+    let _ = std::fs::remove_file(rings_file);
     // Its list of the network goes with it.
     let _ = std::fs::remove_file(state_dir.join("devices.xml"));
     drop(publisher);
-    // Under the Node: started again at once; by hand: said, and ended with a failure.
-    if again {
-        if idn_common::switches::on("IDN_SUPERVISED") {
-            std::process::exit(idn_common::supervisor::AGAIN_NOW);
-        }
-        return Err("this machine's address changed: start it again".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -28,12 +28,7 @@ fn main() -> std::io::Result<()> {
     d.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(d);
     let adapter = block_on(instance.request_adapter(&Default::default())).expect("a GPU");
-    let features = adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: features,
-        ..Default::default()
-    }))
-    .expect("a device");
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).expect("a device");
     let hand = idn_open_protocol::gpu::GpuHandIn { device, queue };
     // Runs every access unit through `dec`, each picture to `got` (with its pts).
     let run = |dec: &mut Box<dyn VideoDecoder>,

@@ -285,12 +285,15 @@ fn set_for(status: &Mutex<Option<Status>>, run: u64, f: &mut dyn FnMut(&mut Stat
 }
 
 /// Runs the tunnel until the task is ended (cloudflared ends with it: its keeper dropped).
-/// `on_address`: the link's address through it, when it is known or changes.
+/// `on_address`: the link's address through it, when it is known or changes. Its lines
+/// in the log after `log_name` (the Site Manager's, when it has one).
 pub(crate) async fn run(
     s: Settings,
     status: Arc<Mutex<Option<Status>>>,
     on_address: impl Fn(String) + Send + Sync + 'static,
+    log_name: Option<String>,
 ) {
+    let say = move |msg: &str| crate::link::server::log_as(log_name.as_deref(), msg);
     let fixed = match &s.mode {
         Mode::Token { host: Some(h), .. } => Some(link_url(h)),
         _ => None,
@@ -326,7 +329,7 @@ pub(crate) async fn run(
             None => "cloudflared not found: install it, or set IDN_CLOUDFLARED to it".to_owned(),
         };
         if !said_missing {
-            idn_open_protocol::log::log(&format!("tunnel: {why}"));
+            say(&format!("tunnel: {why}"));
             said_missing = true;
         }
         set(&mut |st| {
@@ -362,7 +365,7 @@ pub(crate) async fn run(
             if again {
                 set(&mut |st| st.restarts += 1);
             }
-            idn_open_protocol::log::log(&format!("tunnel: cloudflared started ({mode} tunnel)"));
+            say(&format!("tunnel: cloudflared started ({mode} tunnel)"));
         }
         Event::Line { text: line, .. } => {
             let name = {
@@ -383,7 +386,7 @@ pub(crate) async fn run(
                     x.error = None;
                 });
                 if new {
-                    idn_open_protocol::log::log(&format!("tunnel: machines reach it at {a}"));
+                    say(&format!("tunnel: machines reach it at {a}"));
                     on_address(a);
                 }
             }
@@ -398,7 +401,7 @@ pub(crate) async fn run(
                 set(&mut |x| x.error = Some(l.clone()));
                 let mut r = run.lock_ok();
                 if r.last_err.is_none_or(|t| t.elapsed() >= ERR_EVERY) {
-                    idn_open_protocol::log::log(&format!("tunnel: cloudflared: {l}"));
+                    say(&format!("tunnel: cloudflared: {l}"));
                     r.last_err = Some(Instant::now());
                 }
             }
@@ -409,7 +412,7 @@ pub(crate) async fn run(
                 st.connected = false;
                 st.error = Some(why.clone());
             });
-            idn_open_protocol::log::log(&format!("tunnel: {why}"));
+            say(&format!("tunnel: {why}"));
         }
     });
     let _keeper = Keeper::start(spec);

@@ -245,6 +245,10 @@ async fn serve_with(
         }
         false => None,
     };
+    // The SQL module's query states for the status's `<sql>` (§N.47.6.4).
+    if let Some(l) = &link {
+        core.set_sql_states(l.sql_reader());
+    }
     // As the Windows service: the session agent (`idn-session`, §N.12.2) kept running in
     // every session someone is logged on in, as that user. (Off Windows the desktop's
     // autostart starts it.)

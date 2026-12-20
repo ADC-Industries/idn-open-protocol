@@ -2,10 +2,10 @@
 //! persistence, and a Discovery Server without an authority.
 
 use crate::common::{device, free_port, site, wait_connected, wait_event, wait_state};
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for, wait_until};
 use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::trust::{Enrollment, OptionScope, TrustState};
-use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -408,7 +408,7 @@ mod sessions {
         // Revoke the receiving device: the live session is cut and it can't come back,
         // not even in plain text or with the passphrase.
         site.authority.revoke(&e_in.fingerprint()).unwrap();
-        // Told at once (lab X-t4: the notice used to be lost and took ~8 s).
+        // Told at once (the notice used to be lost and took ~8 s).
         assert_eq!(
             wait_state(&e_in, 2, |s| *s == TrustState::Revoked),
             TrustState::Revoked

@@ -2,8 +2,7 @@
 //! each machine doing its part through rclone (`idn_cloud`): this Site Manager copies its
 //! scheduled site backups' folder (§N.42), the library its hosting program serves here
 //! ([`library_served`]) and Voice's recordings; each machine that holds files in its media
-//! library, recordings, or a library that syncs a set is sent the plan
-//! ([`idn_cloud::LINK_CLOUD`]) and copies those ([`machine_item`]: what it holds is in its
+//! library or recordings is sent the plan ([`idn_cloud::LINK_CLOUD`]) and copies those ([`machine_item`]: what it holds is in its
 //! answer; until that is known it is only asked, and one holding nothing is told none).
 //! Copies are readable without IDN (files under their names; site backups as the
 //! `.idnsite` files they are; a library with its index as JSON).
@@ -25,12 +24,8 @@
 //! leave out: a restore to another machine signs in again), when, how fast, what, and the
 //! machines' folders.
 //!
-//! The library's sync of chosen sets goes through the same remote, in `<folder>/sync`
-//! ([`SyncPlace`], kept to the plan by a [`SyncKeeper`]): for the library served here and,
-//! on each machine, the Node's own; each with an rclone of its own, started only while the
-//! library syncs a set. On each machine the copy and the sync share the plan's speed
-//! ([`SyncKeeper::speed`]): together within it, a change of it taken by what they send as
-//! they run.
+//! A change of the plan's speed alone is taken by the copy running ([`idn_cloud::Speed`]),
+//! not started again.
 //!
 //! What each copy does is watched ([`watch`]): a copy that fails, or that hasn't finished
 //! for the days set, is said as an event, and again when it finishes. A restore rehearsal
@@ -53,7 +48,6 @@ use std::sync::Weak;
 pub(super) const CLOUD_FILE: &str = "cloud-backup.json";
 /// rclone's working folder (its config and cache), left out of site backups.
 pub(super) const CLOUD_WORK: &str = "cloud";
-pub use idn_cloud::sync_place::{SYNC_FOLDER, SYNC_WORK, SyncKeeper, SyncPlace};
 /// A machine is told the plan again, and asked how its copy is doing, this often (s).
 const ASK_EVERY: u64 = 300;
 /// Machines are asked how their copies do this long after a "now" (s)…
@@ -125,8 +119,8 @@ pub(super) struct Running {
     asking: bool,
     /// The plan's hours held at the last look ([`Running::hours_now`]).
     in_hours: bool,
-    /// The served library's sync place, kept to the plan.
-    sync: Option<Arc<SyncKeeper>>,
+    /// The plan's speed the copy here runs at, kept from one copy to the next.
+    speed: Option<Arc<idn_cloud::Speed>>,
     /// What each copy last did, and what was said of it ([`watch::Record`]): read from
     /// [`watch::WATCH_FILE`] at the first look.
     record: Option<watch::Record>,
@@ -143,7 +137,7 @@ struct Machine {
     answer: Value,
     /// The "now" it was last sent ([`Running::now_at`]).
     now: u64,
-    /// What it holds that the plan copies or syncs, as it last said (`null`: not known).
+    /// What it holds that the plan copies, as it last said (`null`: not known).
     has: Value,
 }
 
@@ -271,13 +265,10 @@ fn copy_running(answer: &Value) -> bool {
 }
 
 /// Whether a machine holding `has` (as its answer says) needs the plan: it holds
-/// something the settings copy, or a library that syncs through the remote. `None` while
-/// not known (no answer saying it yet).
+/// something the settings copy. `None` while not known (no answer saying it yet).
 fn needs_plan(has: &Value, s: &Settings) -> Option<bool> {
     has.is_object().then(|| {
-        (s.library && has["library"] == true)
-            || (s.recordings && has["recordings"] == true)
-            || has["sync"] == true
+        (s.library && has["library"] == true) || (s.recordings && has["recordings"] == true)
     })
 }
 
@@ -584,19 +575,14 @@ impl State {
             }
             s
         };
-        // The served library's sync through the remote (an rclone of its own, started on
-        // a thread of its own: this runs on the panel's tick).
-        let keeper = self
+        let plan = self.plan_of(&s);
+        // (A change of the speed alone is taken by the copy running: not started again.)
+        let speed = self
             .cloud
             .lock_ok()
-            .sync
-            .get_or_insert_with(|| Arc::new(SyncKeeper::new(self.dir.join(SYNC_WORK))))
+            .speed
+            .get_or_insert_with(|| idn_cloud::Speed::new(""))
             .clone();
-        let plan = self.plan_of(&s);
-        keeper.follow_soon(plan.as_ref(), served_library(&self.dir).as_ref());
-        // (The copy here shares the plan's speed with that sync; a change of the speed
-        // alone is taken by the copy running: not started again.)
-        let speed = keeper.speed();
         if let Some(p) = &plan {
             speed.set_limit(&p.limit);
         }
@@ -646,26 +632,21 @@ impl State {
     }
 
     /// The Site Manager stopping: the copy here told to stop (waited for [`STOP_WAIT`] at
-    /// most), the served library's sync place taken back and its rclone stopped, a Google
-    /// sign-in under way let go of. Nothing is started again.
+    /// most), a Google sign-in under way let go of. Nothing is started again.
     pub(super) fn cloud_stop(&self) {
         // (A tick under way ends first: what it starts is stopped here.)
         let _one = TICK.lock_ok();
-        let (backup, ending, sync, sign_in, verifying) = {
+        let (backup, ending, sign_in, verifying) = {
             let mut c = self.cloud.lock_ok();
             c.stopped = true;
             (
                 c.backup.take(),
                 c.ending.take(),
-                c.sync.take(),
                 c.sign_in.take(),
                 c.verify.stop(),
             )
         };
         drop(sign_in);
-        if let Some(k) = sync {
-            k.stop();
-        }
         // (A restore rehearsal told to stop above: it sees it within a tenth of a second,
         // a call to rclone under way aside.)
         if let Some(v) = verifying
@@ -970,7 +951,7 @@ mod tests {
             machine: "Site Manager (aaaaaa)".into(),
             ..Default::default()
         };
-        let has = json!({"library": true, "recordings": false, "sync": false});
+        let has = json!({"library": true, "recordings": false});
         let item = |plan: Option<&Plan>, has: &Value| -> Value {
             serde_json::from_str(&machine_item(plan, "Stage PC (3fa9c1)", &s, has)).unwrap()
         };
@@ -1011,15 +992,10 @@ mod tests {
         assert_eq!(v["status"], true);
         assert!(v.get("plan").is_none());
         // Nothing to copy (an empty library, recordings not copied): told none.
-        let v = item(json!({"library": false, "recordings": true, "sync": false}));
+        let v = item(json!({"library": false, "recordings": true}));
         assert!(v.get("plan").is_some_and(Value::is_null));
-        // A library with files, or one that syncs a set: the plan.
-        assert!(
-            item(json!({"library": true, "recordings": false, "sync": false}))["plan"].is_object()
-        );
-        assert!(
-            item(json!({"library": false, "recordings": false, "sync": true}))["plan"].is_object()
-        );
+        // A library with files: the plan.
+        assert!(item(json!({"library": true, "recordings": false}))["plan"].is_object());
         assert_eq!(needs_plan(&Value::Null, &s), None);
     }
 

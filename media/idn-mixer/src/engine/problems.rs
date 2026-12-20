@@ -11,6 +11,8 @@
 //! - The X32's control link: `x32_unreachable` (`over` once it answers).
 //! - The desk's sound card (or network-audio device): `card_lost` (`over`).
 //! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
+//! - The clock: `behind` (blocks started past the desk's `behind_ms`; once a second at
+//!   most, no `over`).
 //! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
 //!   followed: not received, or stopped, or the desk's clock itself not running; `over`
 //!   once followed, or another clock or transmitter chosen).
@@ -40,6 +42,8 @@ pub const CLOCK_GRACE: Duration = Duration::from_secs(6);
 pub const SLOW_PER_ROUND: u64 = 10;
 /// Overloaded ends after this long without a late or slow block.
 pub const CALM_AFTER: Duration = Duration::from_secs(10);
+/// The desk is on time again (`behind` told) after this long within its threshold.
+pub const BEHIND_SETTLE: Duration = Duration::from_secs(1);
 
 /// One event: its name, level, text and fields.
 pub type Ev = (&'static str, &'static str, String, Value);
@@ -110,6 +114,23 @@ pub struct Look {
     pub slow_blocks: u64,
     pub block_ms: f64,
     pub period_ms: f64,
+    /// How the desk fell behind real time, and its clock's frames run (§M.39).
+    pub behind: BehindState,
+    /// The latest block start behind since the round before, ms.
+    pub behind_round_worst_ms: f64,
+    pub samples_run: u64,
+}
+
+/// The desk's time behind real time that was told, going on.
+#[derive(Debug)]
+struct BehindEpisode {
+    since: Instant,
+    /// The times behind counted before it began.
+    count0: u64,
+    /// The latest block start behind in it, ms.
+    worst_ms: f64,
+    /// Since when the desk has been within its threshold.
+    quiet_since: Option<Instant>,
 }
 
 /// A card side as the watch keeps it.
@@ -142,6 +163,9 @@ pub struct Watcher {
     late: Option<(u64, u64)>,
     overloaded: Option<(Instant, Value)>,
     calm_since: Option<Instant>,
+    /// The times behind counted at the last look, and the time behind told as going on.
+    behind_seen: Option<u64>,
+    behind_episode: Option<BehindEpisode>,
 }
 
 impl Watcher {
@@ -155,8 +179,70 @@ impl Watcher {
         self.x32(l, now, &mut out);
         self.cards(l, now, &mut out);
         self.clock(l, now, &mut out);
+        // (Before the load: an overload found in the same round is the newer event.)
+        self.behind(l, now, &mut out);
         self.load(l, now, &mut out);
         out
+    }
+
+    /// The desk's falling behind real time (§M.39), told on a change only: `behind` with
+    /// `now` true when it starts (a block past the threshold after being on time), and
+    /// with `now` false once it has stayed within the threshold for [`BEHIND_SETTLE`]
+    /// (a return shorter than that, and a time behind again meanwhile, belong to the one
+    /// going on). Nothing between. Not a problem: nothing to be over.
+    fn behind(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        let b = &l.behind;
+        // (The first look: only what is going on then.)
+        let seen = self.behind_seen.replace(b.count).unwrap_or(b.count);
+        let active = b.now || b.count > seen;
+        let Some(ep) = &mut self.behind_episode else {
+            if !active {
+                return;
+            }
+            self.behind_episode = Some(BehindEpisode {
+                since: now,
+                count0: seen.min(b.count.saturating_sub(1)),
+                worst_ms: l.behind_round_worst_ms.max(b.last_ms),
+                quiet_since: None,
+            });
+            let text = format!(
+                "the desk fell behind real time: a block started {:.1} ms late (more than {:.1} ms)",
+                b.last_ms, b.threshold_ms
+            );
+            out.push((
+                "behind",
+                "warning",
+                text,
+                json!({"now": true, "count": b.count, "last_ms": b.last_ms,
+                       "worst_ms": b.worst_ms, "total_ms": b.total_ms,
+                       "threshold_ms": b.threshold_ms, "samples_run": l.samples_run}),
+            ));
+            return;
+        };
+        ep.worst_ms = ep.worst_ms.max(l.behind_round_worst_ms);
+        if active {
+            ep.quiet_since = None;
+            return;
+        }
+        let quiet = *ep.quiet_since.get_or_insert(now);
+        if now.duration_since(quiet) < BEHIND_SETTLE {
+            return;
+        }
+        let lasted_ms = quiet.duration_since(ep.since).as_secs_f64() * 1000.0;
+        let (times, worst) = (b.count - ep.count0, ep.worst_ms);
+        self.behind_episode = None;
+        let text = format!(
+            "the desk is on time again: it was behind real time for {lasted_ms:.0} ms, up to {worst:.1} ms late"
+        );
+        out.push((
+            "behind",
+            "ok",
+            text,
+            json!({"now": false, "count": b.count, "times": times, "lasted_ms": lasted_ms,
+                   "episode_worst_ms": worst, "worst_ms": b.worst_ms,
+                   "total_ms": b.total_ms, "threshold_ms": b.threshold_ms,
+                   "samples_run": l.samples_run}),
+        ));
     }
 
     /// The transmitter chosen as the desk's clock: missing once not followed for
@@ -649,6 +735,9 @@ pub(super) fn look(sh: &Shared) -> Look {
     l.slow_blocks = sh.slow_blocks.load(Ordering::Relaxed);
     l.block_ms = sh.block_us.load(Ordering::Relaxed) as f64 / 1000.0;
     l.period_ms = sh.desk.lock_ok().block() as f64 * 1000.0 / f64::from(sh.rate);
+    l.behind = sh.behind.state(sh.rate);
+    l.behind_round_worst_ms = sh.behind.take_round_worst_ms();
+    l.samples_run = sh.behind.samples_run();
     l
 }
 

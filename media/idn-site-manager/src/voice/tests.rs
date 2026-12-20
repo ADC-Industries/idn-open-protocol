@@ -242,7 +242,9 @@ fn phones_are_told_where_a_running_voice_is() {
         audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
         trust: Default::default(),
         api_port: None,
+        https: None,
         door: None,
+        door_addrs: None,
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(&cfg.dir).unwrap();
@@ -426,4 +428,153 @@ fn handsets_are_told_the_public_addresses() {
         ]
     );
     assert!(super::voice_urls("").is_empty());
+}
+
+/// With the site's door and no HTTPS port of its own (an endpoint's Voice), the link is
+/// served there all the same: with the certificate in Voice's folder (the HTTPS port's,
+/// were it served), told as `link` with no `https`, each host the door's outside addresses
+/// name told as forwarded there, the rest of them after. Stopped, Voice leaves the door
+/// and holds it no longer.
+#[test]
+fn the_link_is_served_on_the_door_without_https() {
+    use serde_json::json;
+    use std::sync::Arc;
+    let dir = idn_common::testing::TempDir::new("idn-sm-voice-link-alone");
+    let rt = runtime();
+    let _g = rt.enter();
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: Some("voice".into()),
+    })
+    .unwrap();
+    let door = Arc::new(
+        idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), Default::default()).unwrap(),
+    );
+    let port = door.local_addr().unwrap().port();
+    let parts = super::Parts {
+        public_urls: Some(Arc::new(|| {
+            vec!["wss://hub.example.com/idn/link".to_owned()]
+        })),
+        door_addrs: Some(Arc::new(|| {
+            vec![
+                "hub.example.com:40000".to_owned(),
+                "203.0.113.5:41000".to_owned(),
+            ]
+        })),
+        dir: dir.join("sm"),
+        users: Arc::new(crate::users::Users::new(&dir)),
+        authority: a,
+        logins: Default::default(),
+        broker: None,
+        backend: None,
+        caller: None,
+        sessions: None,
+        audit: Arc::new(|_: &str, _: &str, _: serde_json::Value| {}),
+        trust: Default::default(),
+        api_port: None,
+        https: Some(None),
+        door: Some(door.clone()),
+    };
+    let running = super::start_inner(parts).unwrap();
+    assert_eq!(running.port, None, "no HTTPS port");
+    assert!(door.services().contains(&"voice"), "{:?}", door.services());
+    // The pin: the certificate in Voice's folder.
+    let crt = std::fs::read(dir.join("sm").join("voice").join("panel-p256.crt")).unwrap();
+    let pin = idn_common::hex::hex_upper_colons(&idn_open_protocol::hash::sha256(&crt));
+    let found = running.found().unwrap();
+    let info = super::info(Some(&found), Some("10.0.0.5:29200"), None);
+    assert_eq!(info["enabled"], true);
+    assert!(info.get("https").is_none(), "{info}");
+    assert!(info.get("cert_sha256").is_none(), "{info}");
+    assert_eq!(info["link"]["port"], port);
+    assert_eq!(info["link"]["cert_sha256"], pin.as_str());
+    // (Exact where no configured addresses of the process's own come in between.)
+    let plain = idn_common::switches::value("IDN_VOICE_URLS").is_none();
+    let addrs = |info: &serde_json::Value| info["link"]["addrs"].clone();
+    if plain {
+        assert_eq!(
+            addrs(&info),
+            json!([
+                format!("10.0.0.5:{port}"),
+                "hub.example.com:40000",
+                "203.0.113.5:41000"
+            ])
+        );
+        // Reached by a host the door's outside addresses name: as forwarded there.
+        let by_name = super::info(Some(&found), Some("hub.example.com"), None);
+        assert_eq!(
+            addrs(&by_name),
+            json!(["hub.example.com:40000", "203.0.113.5:41000"])
+        );
+        // In process (no host named): the machine's name last.
+        let name = idn_open_protocol::discovery::hostname().to_lowercase();
+        let inside = super::info(Some(&found), None, None);
+        assert_eq!(addrs(&inside)[0], "hub.example.com:40000");
+        assert_eq!(
+            addrs(&inside).as_array().and_then(|a| a.last()).cloned(),
+            Some(json!(super::with_port(&name, port)))
+        );
+    } else {
+        assert!(
+            addrs(&info)
+                .as_array()
+                .unwrap()
+                .contains(&json!("203.0.113.5:41000"))
+        );
+    }
+    // A handset dials it, pinning that certificate, and is answered.
+    rt.block_on(async {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(crt.clone()))
+            .unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(
+            idn_open_protocol::secure::crypto_provider(),
+        )
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tls.alpn_protocols = vec![idn_voice::link::ALPN.as_bytes().to_vec()];
+        let cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+        ));
+        let ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = ep
+            .connect_with(cfg, ([127, 0, 0, 1], port).into(), "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let auth = json!({"t": "auth", "credential": "idnv1.not-enrolled"}).to_string();
+        let mut f = (auth.len() as u32 + 1).to_le_bytes().to_vec();
+        f.push(0);
+        f.extend_from_slice(auth.as_bytes());
+        send.write_all(&f).await.unwrap();
+        let mut len = [0u8; 4];
+        recv.read_exact(&mut len).await.unwrap();
+        let mut b = vec![0u8; u32::from_le_bytes(len) as usize];
+        recv.read_exact(&mut b).await.unwrap();
+        assert_eq!(b[0], 0, "a JSON frame");
+        let m: serde_json::Value = serde_json::from_slice(&b[1..]).unwrap();
+        assert_eq!(
+            (&m["t"], &m["what"]),
+            (&json!("error"), &json!("auth")),
+            "{m}"
+        );
+        conn.close(0u32.into(), b"done");
+    });
+    // Stopped: the door no longer held by Voice, its service gone.
+    drop(found);
+    drop(running);
+    assert_eq!(
+        Arc::strong_count(&door),
+        1,
+        "the door held by the test alone"
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while door.services().contains(&"voice") {
+        assert!(std::time::Instant::now() < end, "Voice left the door");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }

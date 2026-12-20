@@ -161,7 +161,7 @@ async fn a_quick_tunnel_is_run_and_its_address_given() {
     let status = Arc::new(Mutex::new(None));
     let got = Arc::new(Mutex::new(Vec::<String>::new()));
     let g = got.clone();
-    let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a)));
+    let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a), None));
     let until = Instant::now() + Duration::from_secs(10);
     while status
         .lock_ok()
@@ -213,7 +213,7 @@ async fn a_quick_tunnels_name_is_its_first_banner_only() {
     let status = Arc::new(Mutex::new(None));
     let got = Arc::new(Mutex::new(Vec::<String>::new()));
     let g = got.clone();
-    let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a)));
+    let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a), None));
     let until = Instant::now() + Duration::from_secs(10);
     while status
         .lock_ok()
@@ -251,7 +251,7 @@ async fn a_token_tunnel_gets_its_token_and_is_started_again() {
     let status = Arc::new(Mutex::new(None));
     let got = Arc::new(Mutex::new(Vec::<String>::new()));
     let g = got.clone();
-    let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a)));
+    let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a), None));
     let until = Instant::now() + Duration::from_secs(10);
     // Why it ended, as said while it waited to start again (the new run's connected
     // line clears it).
@@ -290,7 +290,7 @@ async fn a_missing_program_is_said() {
     let mut s = parse("quick", None, None).unwrap().unwrap();
     s.program = Some(PathBuf::from("/nonexistent/cloudflared"));
     let status = Arc::new(Mutex::new(None));
-    let task = tokio::spawn(run(s, status.clone(), |_| {}));
+    let task = tokio::spawn(run(s, status.clone(), |_| {}, None));
     let until = Instant::now() + Duration::from_secs(5);
     while status
         .lock_ok()

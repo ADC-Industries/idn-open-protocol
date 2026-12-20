@@ -18,6 +18,16 @@ pub(super) fn api_keys_in(dir: &std::path::Path) -> Result<Vec<Value>, String> {
     }
 }
 
+/// A named API key's `name` in `v`, at its making and at a rename: trimmed, 1 to
+/// [`MAX_KEY_NAME`] characters.
+pub(super) fn key_name(v: &Value) -> Result<&str, String> {
+    let name = v["name"].as_str().map(str::trim).unwrap_or("");
+    if name.is_empty() || name.chars().count() > MAX_KEY_NAME {
+        return Err(format!("name: 1 to {MAX_KEY_NAME} characters"));
+    }
+    Ok(name)
+}
+
 /// The "not before" options of the revoked keys still within their life (kept).
 pub(super) fn revoked_key_options(
     dir: &std::path::Path,
@@ -293,10 +303,7 @@ impl State {
     /// long-lived key (Stream Deck, Companion); the key in the answer
     /// only.
     pub(crate) fn api_key_new(&self, v: &Value, by: &str) -> Result<Value, String> {
-        let name = v["name"].as_str().map(str::trim).unwrap_or("");
-        if name.is_empty() || name.chars().count() > 60 {
-            return Err("name: 1 to 60 characters".into());
-        }
+        let name = key_name(v)?;
         let ask = Ask::parse(&json!({"aud": v["aud"], "scope": v["scope"]}))?;
         let life = match &v["days"] {
             Value::Null => token::MAX_KEY_LIFE,
@@ -375,6 +382,29 @@ impl State {
             });
         }
         Ok(())
+    }
+
+    /// `POST /api/v1/api_key_rename {id, name}` (admin): the name the list shows, taken as
+    /// at the key's making ([`key_name`]). Refused for a key not listed, revoked or past
+    /// its life. The key itself is unchanged: its tokens go on working and still carry
+    /// the name it was made with.
+    pub(crate) fn api_key_rename(&self, v: &Value) -> Result<(), String> {
+        let id = v["id"].as_str().unwrap_or("");
+        let name = key_name(v)?;
+        let _one = self.keys_lock.lock_ok();
+        let mut list = self.api_keys_checked()?;
+        let k = list
+            .iter_mut()
+            .find(|k| k["id"] == id)
+            .ok_or(format!("no API key {id:?}"))?;
+        if k["revoked"] == true {
+            return Err(format!("API key {id:?} is revoked"));
+        }
+        if !key_holds(k, idn_common::epoch::secs()) {
+            return Err(format!("API key {id:?} has ended"));
+        }
+        k["name"] = json!(name);
+        self.store_api_keys(&list)
     }
 
     /// A machine asked for its newest release (idn-node.md §N.42): answered through its

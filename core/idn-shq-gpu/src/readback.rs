@@ -332,7 +332,7 @@ impl Reconstructor {
             }
             device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission.clone()),
+                    submission_index: submission.clone(),
                     timeout: Some(WAIT),
                 })
                 .map_err(|e| io::Error::other(format!("GPU: {e}")))?;

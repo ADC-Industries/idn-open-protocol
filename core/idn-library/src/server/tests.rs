@@ -186,27 +186,11 @@ fn admins_only_and_a_place_past_the_newest() {
         json!({"on": false, "height": 540, "kbps": 900})
     );
     assert!(!s.index.lock_ok().previews().on);
-    // The sync's size limit: administrators only over the site, the program beside the
-    // keeper too; refused out of bounds, and not changed by a request refused in part;
-    // shown in the space.
-    for bad in [
-        json!({"sync_max_mb": 5}),
-        json!({"sync_max_mb": index::SYNC_MAX_MB_MOST + 1, "token": admin}),
-        json!({"sync_max_mb": 5, "trash_days": 0, "token": admin}),
-    ] {
-        assert!(matches!(ask(kinds::SETTINGS, bad), Some(Reply::Error(_))));
-    }
-    assert_eq!(s.space()["sync_max_mb"], index::SYNC_MAX_MB);
-    let Some(Reply::Ok(b)) = ask(kinds::SETTINGS, json!({"sync_max_mb": 0, "token": admin})) else {
-        panic!("sync_max_mb refused")
-    };
-    let sp: Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(sp["sync_max_mb"], 0);
-    assert_eq!(
-        s.local(&json!({"op": "sync_max_mb", "mb": 5})).unwrap(),
-        json!({"sync_max_mb": 5})
-    );
-    assert!(s.local(&json!({"op": "sync_max_mb", "mb": -1})).is_err());
+    // The trash's days out of bounds: refused.
+    assert!(matches!(
+        ask(kinds::SETTINGS, json!({"trash_days": 0, "token": admin})),
+        Some(Reply::Error(_))
+    ));
     // A place past the newest (another index, or this one started again): at once.
     let (t, newest) = (Instant::now(), s.index.lock_ok().seq());
     let (_, next, missed) = s.changes(newest + 50, Duration::from_secs(5));
@@ -217,18 +201,6 @@ fn admins_only_and_a_place_past_the_newest() {
     let e = s.import(&base.join("Clip.mp4"), "", false).unwrap();
     assert!(!base.join("Clip.mp4").exists() && dir.join("Clip.mp4").is_file());
     assert_eq!(e.path, "Clip.mp4");
-    // Here only as an entry and over the sync's size limit (5 MB by now): too big.
-    let ix = s.index.lock_ok();
-    let mut en = ix.get(&e.id).unwrap().clone();
-    (en.away, en.size) = (true, 6 << 20);
-    let (meta, facts) = (BTreeMap::new(), BTreeMap::new());
-    let it = entry_item(&ix, &en, &meta, &facts).unwrap();
-    assert!(it.too_big && it.to_json()["too_big"] == true);
-    en.size = 5 << 20;
-    assert!(!entry_item(&ix, &en, &meta, &facts).unwrap().too_big);
-    (en.away, en.size) = (false, 6 << 20);
-    assert!(!entry_item(&ix, &en, &meta, &facts).unwrap().too_big);
-    drop(ix);
     drop(s);
 }
 
@@ -290,13 +262,13 @@ fn an_upload_never_sent_ends_once_idle() {
     assert!(matches!(offer(), Some(Reply::Error(e)) if e.contains("too many")));
     // One arriving: a byte more since it was last looked at.
     {
-        let mut ups = s.uploads.lock_ok();
+        let mut ups = s.inbound.uploads.lock_ok();
         let u = ups.get_mut(&tokens[0]).unwrap();
         u.state = "receiving";
         u.done.store(1, Ordering::Relaxed);
     }
     s.end_old_uploads(Instant::now() + UPLOAD_IDLE + Duration::from_secs(1));
-    let left: Vec<String> = s.uploads.lock_ok().keys().cloned().collect();
+    let left: Vec<String> = s.inbound.uploads.lock_ok().keys().cloned().collect();
     assert_eq!(left, [tokens[0].clone()]);
     assert!(matches!(offer(), Some(Reply::Ok(_))));
     drop(s);
@@ -370,7 +342,7 @@ fn an_upload_cut_part_way_is_taken_up_again() {
     // own. Its push stalled (no byte for a while): that upload, from its 500 bytes.
     assert_ne!(offer(&a, 1000), token);
     {
-        let mut ups = s.uploads.lock_ok();
+        let mut ups = s.inbound.uploads.lock_ok();
         let u = ups.get_mut(&token).unwrap();
         *u.stirred.lock_ok() = Instant::now()
             .checked_sub(UPLOAD_STALLED + Duration::from_secs(1))
@@ -451,7 +423,7 @@ fn large_library() {
     ix.save().unwrap();
     drop(ix);
     let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
-    s.stop.store(true, Ordering::Relaxed);
+    s.work.stop.store(true, Ordering::Relaxed);
     let t = Instant::now();
     let c = s.catalog();
     eprintln!("catalog ({} items): {:?}", c.items.len(), t.elapsed());
@@ -519,12 +491,12 @@ fn facts_of_items_gone_are_dropped() {
     let b = s.id_of("b.mp4").unwrap();
     s.delete(&b, "Presenter", None).unwrap();
     for id in [a.clone(), b.clone(), "0123456789abcdef".to_owned()] {
-        s.facts.lock_ok().insert(id, (1, 1, Value::Null));
+        s.known.facts.lock_ok().insert(id, (1, 1, Value::Null));
     }
     s.drop_stale_facts();
     let mut want = vec![a, b];
     want.sort();
-    let kept: Vec<String> = s.facts.lock_ok().keys().cloned().collect();
+    let kept: Vec<String> = s.known.facts.lock_ok().keys().cloned().collect();
     assert_eq!(kept, want);
     // Written so by the end at the latest.
     s.close().unwrap();
@@ -590,8 +562,9 @@ fn stand_in(s: &Arc<LibraryServer>) -> StandIn {
             })
         },
     );
-    s.copies
-        .get_or_init(|| Arc::new(Copies::new(&s.dir, s.stop.clone())))
+    s.previews
+        .copies
+        .get_or_init(|| Arc::new(Copies::new(&s.dir, s.work.stop.clone())))
         .set_maker(maker);
     si
 }
@@ -600,7 +573,7 @@ fn stand_in(s: &Arc<LibraryServer>) -> StandIn {
 fn probed_all(s: &LibraryServer) {
     assert!(
         idn_common::testing::wait_until(Duration::from_secs(10), || {
-            let facts = s.facts.lock_ok();
+            let facts = s.known.facts.lock_ok();
             let ix = s.index.lock_ok();
             ix.items().all(|e| {
                 facts
@@ -797,7 +770,7 @@ fn a_hosted_copy_removed_is_made_again() {
     std::fs::remove_file(&at).unwrap();
     assert!(s.preview_file(&talk).is_none());
     assert_ne!(
-        s.facts.lock_ok()[&talk].2["proxy"]["state"],
+        s.known.facts.lock_ok()[&talk].2["proxy"]["state"],
         "ready",
         "still told ready"
     );
@@ -844,7 +817,7 @@ fn hosted_copies_wait_retry_and_stop_at_close() {
         Duration::from_secs(10),
         || proxy_of(&s, &long)["state"] == "failed"
     ));
-    let p = s.facts.lock_ok()[&long].2["proxy"].clone();
+    let p = s.known.facts.lock_ok()[&long].2["proxy"].clone();
     let wait = p["retry_at"].as_u64().unwrap() - idn_common::epoch::secs();
     assert!((3590..=3600).contains(&wait), "{p}");
     assert_eq!(p["tries"], 1);
@@ -856,7 +829,7 @@ fn hosted_copies_wait_retry_and_stop_at_close() {
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(runs(), 1, "waiting");
     // Its wait over (as if an hour went by): made.
-    s.facts.lock_ok().get_mut(&long).unwrap().2["proxy"]["retry_at"] = json!(1);
+    s.known.facts.lock_ok().get_mut(&long).unwrap().2["proxy"]["retry_at"] = json!(1);
     s.set_previews(&json!({})).unwrap();
     assert!(idn_common::testing::wait_until(
         Duration::from_secs(10),
@@ -941,7 +914,7 @@ fn a_missing_ffmpeg_is_named_when_copies_are_turned_on() {
     );
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!s.item(&id).unwrap().thumb);
-    assert!(s.facts.lock_ok()[&id].2["thumb"].is_null());
+    assert!(s.known.facts.lock_ok()[&id].2["thumb"].is_null());
 }
 
 /// A stand-in for ffmpeg's thumbnails: writes "jpeg"; counts its runs.
@@ -956,7 +929,7 @@ fn thumb_stand_in(s: &LibraryServer) -> Arc<AtomicU64> {
                 && std::fs::write(to, b"jpeg").is_ok()
         },
     );
-    *s.thumb_maker.lock_ok() = Some(maker);
+    *s.thumbs.thumb_maker.lock_ok() = Some(maker);
     runs
 }
 
@@ -1059,11 +1032,11 @@ fn a_hosted_probe_out_of_time_waits() {
     let (slow, talk) = (s.id_of("Slow.mp4").unwrap(), s.id_of("Talk.mp4").unwrap());
     assert!(idn_common::testing::wait_until(
         Duration::from_secs(10),
-        || s.facts.lock_ok().contains_key(&talk) && slow_asks.load(Ordering::SeqCst) == 1
+        || s.known.facts.lock_ok().contains_key(&talk) && slow_asks.load(Ordering::SeqCst) == 1
     ));
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(slow_asks.load(Ordering::SeqCst), 1, "asked again at once");
-    assert!(!s.facts.lock_ok().contains_key(&slow));
+    assert!(!s.known.facts.lock_ok().contains_key(&slow));
     assert_eq!(s.item(&talk).unwrap().duration, Some(60.0));
     assert_eq!(s.item(&slow).unwrap().duration, None);
 }
@@ -1219,645 +1192,4 @@ fn a_hosted_library_serves_play_links() {
     // Closed: the port free.
     s.close().unwrap();
     assert!(std::net::TcpListener::bind(addr).is_ok());
-}
-
-/// Both kinds of sync step, as the library's threads run them (those may run one
-/// meanwhile: each kind runs one at a time).
-fn sync_round(s: &LibraryServer) {
-    s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
-    s.sync.files_step(&s.index, &|ix| s.saved(ix)).unwrap();
-    s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
-}
-
-/// A delete asked for every campus goes through the requests: taken where it is
-/// accepted, kept where it is refused.
-#[test]
-fn a_delete_for_every_campus_by_request() {
-    let base = idn_common::testing::TempDir::new("lib-everywhere");
-    let (la, lb, place) = (base.join("north"), base.join("south"), base.join("place"));
-    for d in [&la, &lb, &place] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let folder = place.to_str().unwrap();
-    let a = LibraryServer::open(&la, "North").unwrap();
-    let b = LibraryServer::open(&lb, "South").unwrap();
-    let top = a
-        .local(&json!({"op": "set_make", "name": "Easter"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let make = |name: &str| {
-        a.local(&json!({"op": "set_entry_make", "set": top, "kind": "song", "name": name}))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let (one, two, three) = (make("One"), make("Two"), make("Three"));
-    a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
-        .unwrap();
-    b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
-        .unwrap();
-    a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    sync_round(&a);
-    let st = b
-        .local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    assert_eq!(st["sets"][0]["deletes"], "local");
-    assert_eq!(st["sets"][0]["everywhere"], "accept");
-    sync_round(&b);
-    sync_round(&a);
-    let has = |s: &LibraryServer, id: &str| s.index.lock_ok().sets[&top].entries.contains_key(id);
-    assert!(has(&b, &one) && has(&b, &two) && has(&b, &three));
-
-    // Deleted here alone: kept there. For every campus: gone there too.
-    a.local(&json!({"op": "set_entry_delete", "set": top, "ids": [one]}))
-        .unwrap();
-    a.local(&json!({"op": "set_entry_delete", "set": top, "ids": [two],
-            "everywhere": true}))
-        .unwrap();
-    sync_round(&a);
-    sync_round(&b);
-    assert!(has(&b, &one), "a delete that stays local crossed");
-    assert!(!has(&b, &two), "a delete for every campus did not cross");
-
-    // Refused there: the next one stays.
-    assert!(
-        b.local(&json!({"op": "sync", "set": top, "everywhere": "sometimes"}))
-            .is_err()
-    );
-    let st = b
-        .local(&json!({"op": "sync", "set": top, "everywhere": "refuse"}))
-        .unwrap();
-    assert_eq!(st["sets"][0]["everywhere"], "refuse");
-    assert_eq!(st["sets"][0]["mode"], "both");
-    a.local(
-        &json!({"op": "set_entry_delete", "set": top, "ids": [three],
-            "everywhere": true}),
-    )
-    .unwrap();
-    sync_round(&a);
-    sync_round(&b);
-    assert!(has(&b, &three), "a refused delete was taken");
-    assert!(!has(&a, &three));
-}
-
-/// Two libraries syncing a set through a folder, opened in `base`: the set's id.
-fn two_syncing(base: &Path) -> (Arc<LibraryServer>, Arc<LibraryServer>, String) {
-    let (la, lb, place) = (base.join("north"), base.join("south"), base.join("place"));
-    for d in [&la, &lb, &place] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let folder = place.to_str().unwrap();
-    let a = LibraryServer::open(&la, "North").unwrap();
-    let b = LibraryServer::open(&lb, "South").unwrap();
-    assert!(
-        a.local(&json!({"op": "sync_now"})).is_err(),
-        "no place to sync through yet"
-    );
-    let top = a
-        .local(&json!({"op": "set_make", "name": "Easter"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
-        .unwrap();
-    b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
-        .unwrap();
-    a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    (a, b, top)
-}
-
-/// Asks each campus in turn for a pass until, twice running, neither has anything to
-/// send nor anything on its way in. How many turns it took.
-fn settle(a: &LibraryServer, b: &LibraryServer) -> usize {
-    let busy = |s: &Value| {
-        s["sets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["to_send"] == true || x["fetching"] != 0)
-    };
-    let mut quiet = 0;
-    for turn in 1..=12 {
-        let sa = a.sync_now(Duration::from_secs(20)).unwrap();
-        let sb = b.sync_now(Duration::from_secs(20)).unwrap();
-        quiet = if busy(&sa) || busy(&sb) { 0 } else { quiet + 1 };
-        if quiet == 2 {
-            return turn;
-        }
-    }
-    panic!("the two campuses never settled");
-}
-
-/// `sync_now` runs a pass of each kind at once and answers the sync's state after it;
-/// `to_send`, `pending` and `passes` move with the passes; two campuses settle by
-/// asking in turn. Refused without a place, and to a viewer.
-#[test]
-fn sync_now_runs_a_pass_and_reports() {
-    let base = idn_common::testing::TempDir::new("lib-sync-now");
-    let (a, b, top) = two_syncing(&base);
-    let st = a.local(&json!({"op": "sync_now", "wait_s": 20})).unwrap();
-    let set = &st["sets"][0];
-    assert!(set["passes"].as_u64().unwrap() >= 1, "{set}");
-    assert_eq!(set["to_send"], false, "{set}");
-    assert_eq!(set["pending"], 0, "{set}");
-    let passes = set["passes"].as_u64().unwrap();
-
-    // A change here: pending until a pass sends it.
-    a.local(&json!({"op": "set_entry_make", "set": top, "kind": "song", "name": "One"}))
-        .unwrap();
-    let set = a.sync_status()["sets"][0].clone();
-    assert_eq!(set["to_send"], true, "{set}");
-    assert!(set["pending"].as_u64().unwrap() >= 1, "{set}");
-    let set = a.sync_now(Duration::from_secs(20)).unwrap()["sets"][0].clone();
-    assert_eq!(set["to_send"], false, "{set}");
-    assert!(set["passes"].as_u64().unwrap() > passes, "{set}");
-
-    // The other campus takes the set; both settle.
-    b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    settle(&a, &b);
-    assert_eq!(b.index.lock_ok().sets[&top].entries.len(), 1);
-
-    // An operator may; a viewer may not.
-    let as_role = |role: &str| json!({"op": "sync_now", "as": {"role": role, "user": "desk"}});
-    assert!(a.local(&as_role("operator")).is_ok());
-    assert!(a.local(&as_role("viewer")).is_err());
-}
-
-/// `set_change` refuses the moves the sync can't carry, changing nothing: a synced
-/// top-level set under another set, a set of a synced tree out of it. A move inside
-/// the tree, and one into it from outside, travel. Its sync stopped, the top moves.
-#[test]
-fn set_change_refuses_moves_the_sync_cant_carry() {
-    let base = idn_common::testing::TempDir::new("lib-sync-moves");
-    let (a, b, top) = two_syncing(&base);
-    let make = |name: &str, parent: Option<&str>| {
-        a.local(&json!({"op": "set_make", "name": name, "parent": parent}))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let (sub, inner, other) = (
-        make("Sub", Some(top.as_str())),
-        make("Inner", Some(top.as_str())),
-        make("Elsewhere", None),
-    );
-    let mv =
-        |id: &str, parent: Value| a.local(&json!({"op": "set_change", "id": id, "parent": parent}));
-    let e = mv(&top, json!(other)).unwrap_err();
-    assert!(
-        e.contains(
-            "\"Easter\" is synced with other campuses as a top-level set; it can't be \
-                 moved under another set (stop its sync first)"
-        ),
-        "{e}"
-    );
-    let e = mv(&inner, Value::Null).unwrap_err();
-    assert!(
-        e.contains(
-            "\"Inner\" is part of the synced set \"Easter\"; it can only be moved inside it"
-        ),
-        "{e}"
-    );
-    assert!(mv(&inner, json!(other)).is_err());
-    {
-        let ix = a.index.lock_ok();
-        assert_eq!(ix.sets[&top].parent, None);
-        assert_eq!(ix.sets[&inner].parent.as_deref(), Some(top.as_str()));
-        assert!(ix.sets[&top].children.contains(&inner));
-    }
-    // Inside the tree; into it from outside.
-    mv(&inner, json!(sub)).unwrap();
-    mv(&other, json!(sub)).unwrap();
-    b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    settle(&a, &b);
-    {
-        let ix = b.index.lock_ok();
-        assert_eq!(ix.sets[&inner].parent.as_deref(), Some(sub.as_str()));
-        assert_eq!(ix.sets[&other].parent.as_deref(), Some(sub.as_str()));
-        assert_eq!(ix.sets[&sub].children, vec![inner.clone(), other.clone()]);
-        assert_eq!(ix.sets[&top].children, vec![sub.clone()]);
-    }
-    // Its sync stopped here, the top set moves like any other.
-    a.local(&json!({"op": "sync", "set": top, "mode": "off"}))
-        .unwrap();
-    let shelf = make("Shelf", None);
-    mv(&top, json!(shelf)).unwrap();
-    assert_eq!(
-        a.index.lock_ok().sets[&top].parent.as_deref(),
-        Some(shelf.as_str())
-    );
-}
-
-/// A media item taken out of a synced set with `set_items` is out at this campus
-/// only where deletes stay local; with `"everywhere": true` it leaves the set at
-/// every campus. `sync_left` lists the first, and `rejoin` takes it back.
-#[test]
-fn set_items_remove_is_here_only_unless_for_every_campus() {
-    let base = idn_common::testing::TempDir::new("lib-out-here");
-    let (la, lb, place, files) = (
-        base.join("north"),
-        base.join("south"),
-        base.join("place"),
-        base.join("files"),
-    );
-    for d in [&la, &lb, &place, &files] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    for f in ["Welcome.mp4", "Outro.mp4"] {
-        std::fs::write(files.join(f), f.as_bytes()).unwrap();
-    }
-    let folder = place.to_str().unwrap();
-    let a = LibraryServer::open(&la, "North").unwrap();
-    let b = LibraryServer::open(&lb, "South").unwrap();
-    b.sync.set_keep_free(0);
-    let w = a.import(&files.join("Welcome.mp4"), "", true).unwrap().id;
-    let o = a.import(&files.join("Outro.mp4"), "", true).unwrap().id;
-    let top = a
-        .local(&json!({"op": "set_make", "name": "Easter"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [w, o]}))
-        .unwrap();
-    a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
-        .unwrap();
-    b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
-        .unwrap();
-    a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    sync_round(&a);
-    b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    let rounds = || {
-        for _ in 0..3 {
-            sync_round(&b);
-            sync_round(&a);
-        }
-    };
-    rounds();
-    let items = |c: &LibraryServer| c.index.lock_ok().sets[&top].items.clone();
-    assert_eq!(items(&b), vec![w.clone(), o.clone()]);
-
-    let before = crate::sync::now_ms();
-    a.local(
-        &json!({"op": "set_items", "id": top, "how": "remove", "ids": [o],
-            "as": {"user": "ann"}}),
-    )
-    .unwrap();
-    let after = crate::sync::now_ms();
-    std::thread::sleep(Duration::from_millis(20));
-    rounds();
-    assert_eq!(items(&a), vec![w.clone()]);
-    assert_eq!(items(&b), vec![w.clone(), o.clone()]);
-    let left = a.sync_left(&top).unwrap();
-    assert_eq!(left.len(), 1, "{left:?}");
-    assert_eq!(
-        (&left[0]["what"], &left[0]["set"], &left[0]["item"]),
-        (&json!("set_item"), &json!(top), &json!(o))
-    );
-    // (Who took it out, and when: the call's, not the pass's.)
-    assert_eq!(left[0]["by"], "ann", "{left:?}");
-    let at = left[0]["at"].as_u64().unwrap();
-    assert!((before..=after).contains(&at), "{before} {at} {after}");
-    let key = left[0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(a.sync_rejoin(&top, &[key]).unwrap(), 1);
-    rounds();
-    assert_eq!(items(&a), vec![w.clone(), o.clone()]);
-    assert!(a.sync_left(&top).unwrap().is_empty());
-
-    a.local(
-        &json!({"op": "set_items", "id": top, "how": "remove", "ids": [o],
-            "everywhere": true}),
-    )
-    .unwrap();
-    rounds();
-    assert_eq!(items(&a), vec![w.clone()]);
-    assert_eq!(items(&b), vec![w.clone()]);
-    assert!(a.sync_left(&top).unwrap().is_empty());
-    assert!(b.index.lock_ok().get(&o).is_some(), "only out of the set");
-    drop(a);
-    drop(b);
-}
-
-/// Who deleted a thing, and whether for every campus, go with the delete: an item
-/// deleted through `local` for every campus goes at the other campus too, listed in
-/// `sync_left`'s `deleted` there; an entry deleted here alone stays there, saying who
-/// deleted it and that its campus let it go. `everywhere` on an item in no synced set
-/// is taken. An entry made or changed says when.
-#[test]
-fn who_deleted_goes_with_the_delete() {
-    let base = idn_common::testing::TempDir::new("lib-deleted-by");
-    let (la, lb, place, files) = (
-        base.join("north"),
-        base.join("south"),
-        base.join("place"),
-        base.join("files"),
-    );
-    for d in [&la, &lb, &place, &files] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    for f in ["Welcome.mp4", "Outro.mp4", "Other.mp4"] {
-        std::fs::write(files.join(f), f.as_bytes()).unwrap();
-    }
-    let folder = place.to_str().unwrap();
-    let a = LibraryServer::open(&la, "North").unwrap();
-    let b = LibraryServer::open(&lb, "South").unwrap();
-    b.sync.set_keep_free(0);
-    let w = a.import(&files.join("Welcome.mp4"), "", true).unwrap().id;
-    let o = a.import(&files.join("Outro.mp4"), "", true).unwrap().id;
-    let other = a.import(&files.join("Other.mp4"), "", true).unwrap().id;
-    let top = a
-        .local(&json!({"op": "set_make", "name": "Easter"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [w, o]}))
-        .unwrap();
-    let as_ann = |mut v: Value| {
-        v["as"] = json!({"user": "ann"});
-        a.local(&v)
-    };
-    let made =
-        as_ann(json!({"op": "set_entry_make", "set": top, "kind": "song", "name": "One"})).unwrap();
-    assert!(made["changed"].as_u64().is_some_and(|t| t > 0), "{made}");
-    let one = made["id"].as_str().unwrap().to_owned();
-    let two = as_ann(json!({"op": "set_entry_make", "set": top, "kind": "song", "name": "Two"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    a.local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
-        .unwrap();
-    b.local(&json!({"op": "sync", "name": "South campus", "folder": folder}))
-        .unwrap();
-    a.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    sync_round(&a);
-    b.local(&json!({"op": "sync", "set": top, "mode": "both"}))
-        .unwrap();
-    sync_round(&b);
-    sync_round(&a);
-    assert!(b.index.lock_ok().sets[&top].entries.contains_key(&two));
-    assert!(b.index.lock_ok().get(&o).is_some());
-
-    // Changed: a later time, as listed.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let changed =
-        as_ann(json!({"op": "set_entry_change", "set": top, "id": one, "name": "One again"}))
-            .unwrap();
-    assert!(changed["changed"].as_u64() > made["changed"].as_u64());
-    let listed = a.local(&json!({"op": "set_entries", "set": top})).unwrap();
-    let listed = listed["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["id"] == one.as_str())
-        .cloned()
-        .unwrap();
-    assert_eq!(listed["changed"], changed["changed"]);
-
-    // For every campus through `local`; an entry here alone.
-    a.local(&json!({"op": "delete", "id": o, "by": "DESK (ann)", "everywhere": true}))
-        .unwrap();
-    as_ann(json!({"op": "set_entry_delete", "set": top, "ids": [two]})).unwrap();
-    sync_round(&a);
-    sync_round(&b);
-    assert!(
-        b.index.lock_ok().get(&o).is_none(),
-        "a delete for every campus did not cross"
-    );
-    let d = b.sync_deleted(&top).unwrap();
-    let got = d
-        .iter()
-        .find(|x| x["id"] == o.as_str())
-        .unwrap_or_else(|| panic!("{d:?}"));
-    assert_eq!(
-        (&got["what"], &got["by"], &got["everywhere"], &got["name"]),
-        (
-            &json!("item"),
-            &json!("DESK (ann)"),
-            &json!(true),
-            &json!("Outro.mp4")
-        )
-    );
-    assert_eq!(got["campus"], a.sync_status()["campus"]);
-    let asked = b.local(&json!({"op": "sync_left", "set": top})).unwrap();
-    assert_eq!(asked["deleted"], json!(d));
-    // Kept there: who deleted it, not for every campus, its campus let it go.
-    assert!(b.index.lock_ok().sets[&top].entries.contains_key(&two));
-    let g = b.sync.gone_at(&two).expect("told");
-    assert_eq!(
-        (&g[0]["by"], &g[0]["everywhere"], &g[0]["kept"]),
-        (&json!("ann"), &json!(false), &json!("let_go"))
-    );
-    let left = a.sync_left(&top).unwrap();
-    let mine = left
-        .iter()
-        .find(|x| x["id"] == two.as_str())
-        .unwrap_or_else(|| panic!("{left:?}"));
-    assert_eq!(
-        (&mine["by"], &mine["everywhere"]),
-        (&json!("ann"), &json!(false))
-    );
-
-    // For every campus, an item in no synced set: taken, deleted here only.
-    a.local(&json!({"op": "delete", "id": other, "by": "DESK (ann)", "everywhere": true}))
-        .unwrap();
-    assert!(a.index.lock_ok().get(&other).is_none());
-}
-
-/// A program hosting its own library drives its sync itself, with no site: through
-/// the typed calls and through `local` alike, the campus named and a folder as the
-/// place, a set synced, the state read, items pinned and fetched; an operator and a
-/// viewer refused what they may not change.
-#[test]
-fn a_host_drives_its_own_sync() {
-    let base = idn_common::testing::TempDir::new("lib-host-sync");
-    let (la, lb, place, files) = (
-        base.join("north"),
-        base.join("south"),
-        base.join("place"),
-        base.join("files"),
-    );
-    for d in [&la, &lb, &place, &files] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    std::fs::write(files.join("Welcome.mp4"), b"welcome").unwrap();
-    std::fs::write(files.join("Outro.mp4"), b"outro").unwrap();
-    let folder = place.to_str().unwrap();
-    let a = LibraryServer::open(&la, "North").unwrap();
-    let b = LibraryServer::open(&lb, "South").unwrap();
-    // (The disk's free room not looked at for the files fetched.)
-    b.sync.set_keep_free(0);
-    // (Imported: hashed at once.)
-    let w = a.import(&files.join("Welcome.mp4"), "", true).unwrap().id;
-    let o = a.import(&files.join("Outro.mp4"), "", true).unwrap().id;
-    let top = a
-        .local(&json!({"op": "set_make", "name": "Easter"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [w, o]}))
-        .unwrap();
-
-    // The campus named and the folder as the place: through `local` at one, the
-    // typed call at the other (on demand there: entries only until asked for).
-    let st = a
-        .local(&json!({"op": "sync", "name": "North campus", "folder": folder}))
-        .unwrap();
-    assert_eq!(st["name"], "North campus");
-    assert_eq!(st["folder"], folder);
-    assert_eq!(st["place"], true);
-    let st = b
-        .sync_options(Some("South campus"), None, Some(folder), Some(true))
-        .unwrap();
-    assert_eq!(st["name"], "South campus");
-    assert_eq!(st["place"], true);
-    assert!(
-        b.sync_options(None, None, Some("not/a/full/path"), None)
-            .is_err()
-    );
-
-    // The set synced: published by the typed call, taken through `local`.
-    let st = a.sync_set(&top, "publish").unwrap();
-    assert_eq!(st["sets"][0]["set"], top.as_str());
-    assert_eq!(st["sets"][0]["mode"], "publish");
-    assert!(a.sync_set(&top, "sideways").is_err());
-    let st = b
-        .local(&json!({"op": "sync", "set": top, "mode": "take"}))
-        .unwrap();
-    assert_eq!(st["sets"][0]["mode"], "take");
-    sync_round(&a);
-    sync_round(&b);
-    let st = b.local(&json!({"op": "sync"})).unwrap();
-    assert_eq!(st["sets"][0]["campuses"][0]["name"], "North campus");
-    assert_eq!(b.sync_status()["sets"][0]["set"], top.as_str());
-    assert!(b.item(&w).unwrap().away && b.item(&o).unwrap().away);
-    assert!(b.item_state(&w).is_none());
-    // The place's sets, to choose one to take.
-    let p = b.local(&json!({"op": "sync_place"})).unwrap();
-    assert_eq!(p["place"], true);
-    assert_eq!(p["sets"][0]["set"], top.as_str());
-    assert_eq!(p["sets"][0]["name"], "Easter");
-    // Each campus in it by name, this one said to be here.
-    let campuses = p["sets"][0]["campuses"].as_array().unwrap().clone();
-    assert_eq!(campuses.len(), 2, "{campuses:?}");
-    let here: Vec<&Value> = campuses.iter().filter(|c| c["here"] == true).collect();
-    assert_eq!(here.len(), 1, "{campuses:?}");
-    assert_eq!(here[0]["name"], "South campus");
-    assert!(
-        campuses
-            .iter()
-            .any(|c| c["name"] == "North campus" && c["here"].is_null()),
-        "{campuses:?}"
-    );
-    assert_eq!(b.sync_in_place().unwrap(), p);
-
-    // Reading is open to all; a viewer changes nothing kept here, an operator not the
-    // sets synced nor the options.
-    let as_role = |role: &str, mut v: Value| {
-        v["as"] = json!({"role": role, "user": "desk"});
-        b.local(&v)
-    };
-    assert_eq!(
-        as_role("viewer", json!({"op": "sync"})).unwrap()["sets"][0]["mode"],
-        "take"
-    );
-    assert!(as_role("viewer", json!({"op": "sync_place"})).is_ok());
-    let pin = json!({"op": "pins", "holder": "show", "how": "add", "ids": [w]});
-    assert_eq!(
-        as_role("viewer", pin.clone()).unwrap_err(),
-        "a viewer doesn't change what is kept here"
-    );
-    assert_eq!(
-        as_role("viewer", json!({"op": "fetch", "ids": [o]})).unwrap_err(),
-        "a viewer doesn't change what is kept here"
-    );
-    assert_eq!(
-        as_role("viewer", json!({"op": "sync_let_go", "set": top})).unwrap_err(),
-        "a viewer doesn't change what is kept here"
-    );
-    assert_eq!(
-        as_role("viewer", json!({"op": "choose", "id": w, "take": "mine"})).unwrap_err(),
-        "a viewer doesn't change items"
-    );
-    for role in ["viewer", "operator"] {
-        let off = json!({"op": "sync", "set": top, "mode": "off"});
-        assert_eq!(as_role(role, off).unwrap_err(), LOCAL_ADMIN_ONLY);
-        let opt = json!({"op": "sync", "on_demand": false});
-        assert_eq!(as_role(role, opt).unwrap_err(), LOCAL_ADMIN_ONLY);
-    }
-    let st = b.sync_status();
-    assert_eq!(st["sets"][0]["mode"], "take");
-    assert_eq!(st["name"], "South campus");
-
-    // An operator pins one item and asks for another: both fetched.
-    assert_eq!(as_role("operator", pin).unwrap()["count"], 1);
-    assert!(b.pins("show", "nope", &[], &[], &BTreeMap::new()).is_err());
-    assert_eq!(
-        as_role("operator", json!({"op": "fetch", "ids": [o]})).unwrap()["fetching"],
-        1
-    );
-    sync_round(&b);
-    assert!(!b.item(&w).unwrap().away && !b.item(&o).unwrap().away);
-    assert!(b.item_state(&w).is_none() && b.item_state(&o).is_none());
-    assert_eq!(
-        std::fs::read(lb.join("Easter/Welcome.mp4")).unwrap(),
-        b"welcome"
-    );
-    // The typed calls: nothing left to fetch; a pin let go of; no choice waiting.
-    assert_eq!(b.fetch_here(std::slice::from_ref(&w)), 0);
-    assert_eq!(
-        b.pins(
-            "show",
-            "remove",
-            std::slice::from_ref(&w),
-            &[],
-            &BTreeMap::new()
-        )
-        .unwrap(),
-        0
-    );
-    assert!(b.choose(&w, true).is_err());
-    assert_eq!(
-        b.local(&json!({"op": "choose", "id": w, "take": "both"}))
-            .unwrap_err(),
-        "take: theirs or mine"
-    );
-
-    // Let go of on request, by an operator: both files, still listed; a set not
-    // synced refused, and a library keeping a full copy lets go of nothing.
-    let gone = as_role("operator", json!({"op": "sync_let_go", "set": top})).unwrap();
-    assert_eq!(gone, json!({"files": 2, "bytes": 12, "kept": 0}));
-    assert!(b.item(&w).unwrap().away && b.item(&o).unwrap().away);
-    assert!(!lb.join("Easter/Welcome.mp4").exists());
-    assert!(b.sync_let_go(&[], Some("0000000000000000")).is_err());
-    assert_eq!(
-        a.sync_let_go(&[], None).unwrap_err(),
-        "the library keeps a full copy"
-    );
-
-    // Stopped: its state forgotten, its items stay.
-    let st = b.sync_set(&top, "off").unwrap();
-    assert!(st["sets"].as_array().unwrap().is_empty());
-    assert!(b.item(&w).is_some());
-    assert!(
-        b.local(&json!({"op": "nothing"}))
-            .unwrap_err()
-            .contains("sync, sync_place, sync_now, pins, fetch, choose")
-    );
-    drop(a);
-    drop(b);
 }

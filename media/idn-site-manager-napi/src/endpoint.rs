@@ -50,8 +50,10 @@ pub struct EndpointOptions {
     pub link: Option<String>,
     /// UDP for the link's QUIC upgrade (`0.0.0.0:29206`); off unless set.
     pub quic: Option<String>,
-    /// Where machines reach the QUIC port, `host:port` as forwarded (sidecar §SC.7).
-    pub quic_public: Option<String>,
+    /// Where machines reach the QUIC port: `host:port` addresses (as forwarded, a VPN's),
+    /// in the order they try them, at most 8 (sidecar §SC.7). Taken as any value so that
+    /// one that isn't a list of texts is refused with a message of its own.
+    pub quic_public: Option<serde_json::Value>,
     /// STUN servers for hole punching (only with `quic`); empty: none.
     pub stun: Option<Vec<String>>,
     /// Machine links wait until the application applies its revocations once after each
@@ -65,6 +67,18 @@ pub struct EndpointOptions {
     pub max_blocking_threads: Option<u32>,
     /// The store in Postgres; the database file in `dataDir` unless set.
     pub store: Option<StoreOptions>,
+    /// The proxies (IP addresses) in front of the application whose forwarded-address
+    /// headers are believed, beside loopback (the application's own server): a machine's
+    /// address is then the one they forwarded. Unless set, loopback and the process's
+    /// `IDN_TRUST_PROXY`.
+    pub trust_proxy: Option<Vec<String>>,
+    /// The name the endpoint's log lines start with (`[name] …`). Unless set, its schema
+    /// when its store is in Postgres, else its state folder's name.
+    pub name: Option<String>,
+    /// IDN Voice for this endpoint's site (its users, audit, folder): served at `/voice`
+    /// on the link's loopback port, its API in process too (`/voice/api/…`), and with
+    /// `quic` its QUIC on that port too (`idn-voice/1`); off unless set.
+    pub voice: Option<bool>,
 }
 
 /// Where an endpoint is in its life.
@@ -80,6 +94,12 @@ const FAILED: u8 = 5;
 pub(crate) struct Inner {
     config: Config,
     link: SocketAddr,
+    /// Whose forwarded-address headers the link's port believes.
+    trust: idn_web::TrustedProxies,
+    /// The name its log lines start with.
+    name: String,
+    /// Voice runs with it, at `/voice` on the link's port.
+    voice: bool,
     /// The endpoint's own runtime: everything the engine spawns runs on it, so closing
     /// it ends every task that holds the engine, and the database closes.
     rt: Mutex<Option<tokio::runtime::Runtime>>,
@@ -143,6 +163,110 @@ impl Inner {
     pub(crate) fn spawn(&self, f: impl std::future::Future<Output = ()> + Send + 'static) {
         drop(self.handle.spawn(f));
     }
+
+    /// One line in the log, after the endpoint's name.
+    pub(crate) fn log(&self, msg: &str) {
+        log_named(&self.name, msg);
+    }
+}
+
+/// `msg` in the log after the endpoint's `name`, as its engine's lines are.
+fn log_named(name: &str, msg: &str) {
+    idn_open_protocol::log::log(&format!("[{name}] {msg}"));
+}
+
+/// The endpoint's name in the log: `given`, else its schema in Postgres, else its state
+/// folder's name (the whole path when it has none).
+fn log_name(given: Option<&str>, schema: Option<&str>, data_dir: &std::path::Path) -> String {
+    given
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .or(schema)
+        .map(str::to_owned)
+        .or_else(|| {
+            data_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| data_dir.display().to_string())
+}
+
+/// `quicPublic` checked: an array of `host:port` texts, in order (blanks and repeats left
+/// out, at most 8); anything else (a single text too) refused, saying what is expected.
+fn quic_public_option(v: Option<serde_json::Value>) -> napi::Result<Vec<String>> {
+    let list = match v {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(serde_json::Value::String(_)) => {
+            return Err(js_err(
+                "quicPublic: an array of host:port addresses (one address goes in an array of one)",
+            ));
+        }
+        Some(serde_json::Value::Array(a)) => a
+            .into_iter()
+            .map(|e| match e {
+                serde_json::Value::String(s) => Ok(s),
+                other => Err(js_err(format_args!(
+                    "quicPublic: {other}: each entry a host:port text"
+                ))),
+            })
+            .collect::<napi::Result<Vec<String>>>()?,
+        Some(other) => {
+            return Err(js_err(format_args!(
+                "quicPublic: {other}: an array of host:port addresses"
+            )));
+        }
+    };
+    idn_nat::punch::public_list(&list).map_err(|e| js_err(format_args!("quicPublic: {e}")))
+}
+
+/// The proxies whose forwarded-address headers are believed: loopback and `given`, or
+/// unless given, loopback and `IDN_TRUST_PROXY`.
+fn trusted_proxies(given: Option<&[String]>) -> napi::Result<idn_web::TrustedProxies> {
+    let Some(given) = given else {
+        return Ok(idn_web::TrustedProxies::from_env());
+    };
+    let mut addrs = Vec::new();
+    for a in given.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+        let ip = a
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| js_err(format_args!("trustProxy: {a:?}: an IP address")))?;
+        addrs.push(ip);
+    }
+    Ok(idn_web::TrustedProxies {
+        loopback: true,
+        addrs,
+    })
+}
+
+/// The store's place in Postgres from the options. Neither the URL nor a key is repeated
+/// in an error.
+pub(crate) fn pg_config(st: &StoreOptions) -> napi::Result<idn_store::PgConfig> {
+    if !idn_store::is_postgres_conn(st.url.trim()) {
+        return Err(js_err(
+            "store.url: a postgres:// URL or a key=value connection string",
+        ));
+    }
+    let schema = st.schema.as_deref().map_or("idn", str::trim);
+    let mut pg = idn_store::PgConfig::new(st.url.trim(), schema)
+        .map_err(|e| js_err(format_args!("store.schema: {e}")))?
+        .migrate(st.migrate.unwrap_or(false));
+    if let Some(ca) = st.ca.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        pg = pg.ca(std::path::Path::new(ca));
+    }
+    let key = |what: &str, v: &Option<String>| -> napi::Result<Option<[u8; 32]>> {
+        let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        idn_common::hex::unhex(v)
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(Some)
+            .ok_or_else(|| js_err(format_args!("store.{what}: 32 bytes as 64 hex digits")))
+    };
+    Ok(match (key("key", &st.key)?, key("keyOld", &st.key_old)?) {
+        (Some(k), old) => pg.files_key(k, old),
+        (None, Some(old)) => pg.files_key_old(old),
+        (None, None) => pg,
+    })
 }
 
 impl Drop for Inner {
@@ -194,11 +318,8 @@ impl NativeEndpoint {
             )));
         }
         let quic = o.quic.as_deref().map(|q| addr("quic", q)).transpose()?;
-        if let Some(p) = &o.quic_public
-            && !idn_nat::punch::valid_public(p)
-        {
-            return Err(js_err(format_args!("quicPublic: {p:?}: a host:port")));
-        }
+        let quic_public = quic_public_option(o.quic_public)?;
+        let voice = o.voice.unwrap_or(false);
         let mut config = Config {
             data_dir: PathBuf::from(&o.data_dir),
             quic,
@@ -208,10 +329,13 @@ impl NativeEndpoint {
                 .map(|u| u.trim().to_owned())
                 .filter(|u| !u.is_empty())
                 .collect(),
-            quic_public: o.quic_public.map(|p| p.trim().to_owned()),
+            quic_public,
             sidecar: Some(SidecarOptions {
                 revocations_first: o.revocations_first.unwrap_or(true),
-                voice: false,
+                voice,
+                // Never a port of its own: Voice is served on the endpoint's (and its QUIC
+                // on the door, with `quic`).
+                voice_https: Some(None),
             }),
             snapshot_dirs: o
                 .snapshot_dirs
@@ -221,37 +345,15 @@ impl NativeEndpoint {
                 .collect(),
             ..Config::default()
         };
+        let mut schema = None;
         if let Some(st) = &o.store {
-            // The URL isn't repeated in an error: it may hold a password.
-            if !idn_store::is_postgres_conn(st.url.trim()) {
-                return Err(js_err(
-                    "store.url: a postgres:// URL or a key=value connection string",
-                ));
-            }
-            let schema = st.schema.as_deref().map_or("idn", str::trim);
-            let mut pg = idn_store::PgConfig::new(st.url.trim(), schema)
-                .map_err(|e| js_err(format_args!("store.schema: {e}")))?
-                .migrate(st.migrate.unwrap_or(false));
-            if let Some(ca) = st.ca.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-                pg = pg.ca(std::path::Path::new(ca));
-            }
-            // Neither key is repeated in an error.
-            let key = |what: &str, v: &Option<String>| -> napi::Result<Option<[u8; 32]>> {
-                let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
-                    return Ok(None);
-                };
-                idn_common::hex::unhex(v)
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    .map(Some)
-                    .ok_or_else(|| js_err(format_args!("store.{what}: 32 bytes as 64 hex digits")))
-            };
-            pg = match (key("key", &st.key)?, key("keyOld", &st.key_old)?) {
-                (Some(k), old) => pg.files_key(k, old),
-                (None, Some(old)) => pg.files_key_old(old),
-                (None, None) => pg,
-            };
+            let pg = pg_config(st)?;
+            schema = Some(pg.schema().to_owned());
             config.store_at = Some(idn_store::Backend::Postgres(pg));
         }
+        let trust = trusted_proxies(o.trust_proxy.as_deref())?;
+        let name = log_name(o.name.as_deref(), schema.as_deref(), &config.data_dir);
+        config.log_name = Some(name.clone());
         if let Some(s) = o.stun {
             config.stun = s.into_iter().filter(|s| !s.trim().is_empty()).collect();
         }
@@ -267,6 +369,9 @@ impl NativeEndpoint {
             inner: Arc::new(Inner {
                 config,
                 link,
+                trust,
+                name,
+                voice,
                 rt: Mutex::new(Some(rt)),
                 handle,
                 phase: AtomicU8::new(NEW),
@@ -300,9 +405,18 @@ impl NativeEndpoint {
         if p != STARTING {
             return Err(not_running(p));
         }
-        let (config, link) = (inner.config.clone(), inner.link);
+        let (config, link, trust, voice) = (
+            inner.config.clone(),
+            inner.link,
+            inner.trust.clone(),
+            inner.voice,
+        );
         let started = inner
-            .on_runtime(async move { start_engine(config, link).await.map_err(js_err) })
+            .on_runtime(async move {
+                start_engine(config, link, trust, voice)
+                    .await
+                    .map_err(js_err)
+            })
             .await;
         match started {
             Ok((running, probe)) => {
@@ -352,9 +466,10 @@ impl NativeEndpoint {
     }
 
     /// A request to the engine's API, in process (the sidecar's routes, sidecar §SC.2 and
-    /// idn-site-manager.md §SM.11): `method`, `path` (`/api/…`, with its query), and a JSON
-    /// `body`, or `text` sent as plain text (a module's TOML). Resolves to `{status, body}`
-    /// whatever the status; `body` is the answer's JSON (null when empty).
+    /// idn-site-manager.md §SM.11; with `voice`, Voice's under `/voice/api/…` too):
+    /// `method`, `path` (with its query), and a JSON `body`, or `text` sent as plain text
+    /// (a module's TOML). Resolves to `{status, body}` whatever the status; `body` is the
+    /// answer's JSON (null when empty).
     #[napi]
     pub async fn request(
         &self,
@@ -471,13 +586,13 @@ impl NativeEndpoint {
         })
         .await
         .unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("idn endpoint: closing: {e}"));
+            inner.log(&format!("idn endpoint: closing: {e}"));
             false
         });
         inner.phase.store(CLOSED, Ordering::Release);
         inner.close_done.send_replace(Some(closed));
         if !closed {
-            idn_open_protocol::log::log(
+            inner.log(
                 "idn endpoint: closed with the database still open: it is checked at the next start",
             );
         }
@@ -506,7 +621,7 @@ async fn stop_engine(inner: &Inner, running: Running) {
         })
         .await;
     if let Err(e) = stopped {
-        idn_open_protocol::log::log(&format!("idn endpoint: closing: {e}"));
+        inner.log(&format!("idn endpoint: closing: {e}"));
     }
 }
 
@@ -516,22 +631,28 @@ fn info(inner: &Inner) -> serde_json::Value {
     let link = r.as_ref().map(|r| r.link);
     serde_json::json!({
         "running": phase == RUNNING,
+        "name": inner.name,
         "dataDir": inner.config.data_dir.display().to_string(),
         "publicUrls": inner.config.public_urls,
         "linkAddress": link.map(|a| a.to_string()),
         "linkHost": link.map(|a| a.ip().to_string()),
         "linkPort": link.map(|a| a.port()),
         "caFingerprint": r.as_ref().map(|r| r.sm.ca_fingerprint()),
+        "voice": inner.voice,
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
 
-/// The engine started, and the loopback server for its link. The port is taken first, so
-/// a port in use fails before the database is opened.
+/// The engine started, and the loopback server for its link (and Voice's routes, with
+/// `voice`). The port is taken first, so a port in use fails before the database is
+/// opened.
 async fn start_engine(
     config: Config,
     link: SocketAddr,
+    trust: idn_web::TrustedProxies,
+    voice: bool,
 ) -> std::io::Result<(Running, idn_site_manager::link::server::sidecar::Closed)> {
+    let name = config.log_name.clone().unwrap_or_default();
     let listener = tokio::net::TcpListener::bind(link)
         .await
         .map_err(|e| idn_common::err::other(format_args!("the link's port {link}: {e}")))?;
@@ -540,10 +661,13 @@ async fn start_engine(
     match idn_common::fsutil::private_dir(&config.data_dir) {
         Ok(_) => {}
         Err(e) => {
-            idn_open_protocol::log::log(&format!(
-                "idn endpoint: {}: not made private: {e}",
-                config.data_dir.display()
-            ));
+            log_named(
+                &name,
+                &format!(
+                    "idn endpoint: {}: not made private: {e}",
+                    config.data_dir.display()
+                ),
+            );
             std::fs::create_dir_all(&config.data_dir)?;
         }
     }
@@ -552,20 +676,39 @@ async fn start_engine(
     let probe = sm.closed_probe();
     // A key of this endpoint's own, never shown: the API is called in process only.
     let key = Arc::new(idn_open_protocol::random::token_hex(32));
-    let api = idn_site_manager::link::http::router_with(sm.clone(), key.to_string(), false);
-    let link_routes = api.clone().layer(axum::middleware::from_fn(only_link));
+    // (Voice, with `voice`, is started here, once: the link's port and the calls in
+    // process share it.)
+    let api = idn_site_manager::link::http::router_opts(
+        sm.clone(),
+        key.to_string(),
+        idn_site_manager::link::http::RouterOptions {
+            voice,
+            voice_routes: None,
+            trust,
+        },
+    );
+    let link_routes = api
+        .clone()
+        .layer(axum::middleware::from_fn_with_state(voice, only_link));
     let (stop_http, served) = idn_site_manager::link::http::serve(listener, link_routes);
+    let served_name = name.clone();
     let served = tokio::spawn(async move {
         if let Ok(Err(e)) = served.await {
-            idn_open_protocol::log::log(&format!("idn endpoint: the link's server: {e}"));
+            log_named(
+                &served_name,
+                &format!("idn endpoint: the link's server: {e}"),
+            );
         }
     });
-    idn_open_protocol::log::log(&format!(
-        "IDN Site Manager {} in process: site CA {}, link on {link}, machines \
-         reach it at {public}",
-        env!("CARGO_PKG_VERSION"),
-        sm.ca_fingerprint(),
-    ));
+    log_named(
+        &name,
+        &format!(
+            "IDN Site Manager {} in process: site CA {}, link on {link}, machines \
+             reach it at {public}",
+            env!("CARGO_PKG_VERSION"),
+            sm.ca_fingerprint(),
+        ),
+    );
     Ok((
         Running {
             sm,
@@ -579,23 +722,36 @@ async fn start_engine(
     ))
 }
 
-/// The loopback port serves the machines' link (and `/healthz`) only: the API is the
-/// application's, in process, never on a port.
+/// The loopback port serves the machines' link (and `/healthz`) only, and with `voice`
+/// Voice at `/voice`: the API is the application's, in process, never on a port.
 async fn only_link(
+    axum::extract::State(voice): axum::extract::State<bool>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    match req.uri().path() {
-        idn_link::transport::WS_PATH | "/healthz" => next.run(req).await,
-        _ => idn_web::axum::err(
-            axum::http::StatusCode::NOT_FOUND,
-            "only /idn/link and /healthz are served here",
-        ),
+    let path = req.uri().path();
+    if path == idn_link::transport::WS_PATH || path == "/healthz" || (voice && is_voice(path)) {
+        return next.run(req).await;
     }
+    idn_web::axum::err(
+        axum::http::StatusCode::NOT_FOUND,
+        if voice {
+            "only /idn/link, /healthz and /voice are served here"
+        } else {
+            "only /idn/link and /healthz are served here"
+        },
+    )
+}
+
+/// Whether `path` is Voice's (`/voice`, `/voice/…`).
+fn is_voice(path: &str) -> bool {
+    path.strip_prefix("/voice")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// One API request through the engine's router, in process (no socket), as the
 /// application with its key: the sidecar's rules, checks, audit (`api`) and errors.
+/// Voice's API (`/voice/api/…`) too: the key is an administrator there.
 async fn call(
     api: axum::Router,
     key: &str,
@@ -606,9 +762,10 @@ async fn call(
 ) -> napi::Result<serde_json::Value> {
     use axum::http::{Method, Request, header};
     use tower::ServiceExt as _;
-    if !path.starts_with("/api/") {
+    let voice = path.starts_with("/voice/api/");
+    if !path.starts_with("/api/") && !voice {
         return Err(js_err(format_args!(
-            "{path:?}: the API's paths start /api/"
+            "{path:?}: the API's paths start /api/ (Voice's /voice/api/)"
         )));
     }
     if path == "/api/stream" || path.starts_with("/api/stream?") {
@@ -623,9 +780,22 @@ async fn call(
     if let Some(t) = ctype {
         req = req.header(header::CONTENT_TYPE, t);
     }
-    let req = req
+    if voice {
+        // Nothing crosses a network here: as private as HTTPS, which Voice asks for
+        // before it gives a handset its credential.
+        req = req.header("x-forwarded-proto", "https");
+    }
+    let mut req = req
         .body(body)
         .map_err(|e| js_err(format_args!("{path:?}: {e}")))?;
+    if voice {
+        // Voice's handlers take the caller's address: this process, on loopback.
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))));
+    }
     let resp = match api.oneshot(req).await {
         Ok(r) => r,
         Err(never) => match never {},

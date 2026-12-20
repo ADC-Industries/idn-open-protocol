@@ -19,183 +19,7 @@ impl Switcher {
             .inputs
             .lock_ok()
             .values()
-            .map(|i| {
-                let (w, h) = i
-                    .pics
-                    .latest
-                    .lock_ok()
-                    .as_ref()
-                    .map_or((0, 0), |f| (f.width, f.height));
-                serde_json::to_value(t::Input {
-                    id: i.id,
-                    label: i.label.lock_ok().clone(),
-                    source: match &i.source {
-                        Source::Network(n) => t::InputSource {
-                            network: Some(n.clone()),
-                            ..Default::default()
-                        },
-                        Source::Colour(c) => t::InputSource {
-                            colour: Some(c.to_hex()),
-                            ..Default::default()
-                        },
-                        Source::Still { path, .. } => t::InputSource {
-                            picture: Some(path.clone()),
-                            ..Default::default()
-                        },
-                        Source::Feed => t::InputSource {
-                            feed: Some(true),
-                            ..Default::default()
-                        },
-                        Source::Delay { input, by_ms } => t::InputSource {
-                            delay: Some(json!({ "input": input, "ms": by_ms })),
-                            ..Default::default()
-                        },
-                        Source::Scene => t::InputSource {
-                            scene: Some(t::Scene {
-                                items: sh.layers.scenes.lock_ok().get(&i.id).map_or(Vec::new(), |v| {
-                                    v.iter().map(t::Layer::from).collect()
-                                }),
-                            }),
-                            ..Default::default()
-                        },
-                        Source::Ptz { camera, preset } => t::InputSource {
-                            ptz: Some(json!({"camera": camera, "preset": preset})),
-                            ..Default::default()
-                        },
-                        Source::Virtual { input, .. } => {
-                            let run = sh.cams.views.lock_ok().get(&i.id).copied();
-                            let (v, moving) = run.map_or((View::WHOLE, false), |r| r.now());
-                            let to = run.map_or(View::WHOLE, |r| r.to);
-                            let r = |x: f32| (x as f64 * 1e4).round() / 1e4;
-                            t::InputSource {
-                                r#virtual: Some(json!({
-                                    "input": input,
-                                    "view": {"x": r(v.x), "y": r(v.y), "zoom": r(v.zoom)},
-                                    "to": {"x": r(to.x), "y": r(to.y), "zoom": r(to.zoom)},
-                                    "moving": moving,
-                                })),
-                                ..Default::default()
-                            }
-                        }
-                        Source::Title => t::InputSource {
-                            title: Some(sh.titling.titles.lock_ok().get(&i.id).map_or(
-                                json!({"layers": []}),
-                                crate::title::Title::to_json,
-                            )),
-                            ..Default::default()
-                        },
-                        Source::Slideshow(show) => {
-                            let ctl = sh.media.slides.lock_ok().get(&i.id).cloned();
-                            let run = ctl.as_ref().map(|c| {
-                                let r = c.run.lock_ok();
-                                json!({"index": r.index, "picture": r.order.get(r.index),
-                                       "playing": r.playing, "ended": r.ended, "error": r.error})
-                            });
-                            t::InputSource {
-                                slideshow: Some(json!({
-                                    "pictures": show.pictures, "every": show.every,
-                                    "fade": show.fade, "loop": show.looped,
-                                    "shuffle": show.shuffle, "now": run,
-                                })),
-                                ..Default::default()
-                            }
-                        }
-                    },
-                    connected: i.status.connected.load(Ordering::Relaxed),
-                    // Receiving now (§S.3): in use (or kept active); else disconnected.
-                    active: i.link.active.load(Ordering::Relaxed),
-                    keep_active: i.link.keep_active.load(Ordering::Relaxed),
-                    on_air_snapshot: i
-                        .on_air_snapshot
-                        .lock_ok()
-                        .as_ref()
-                        .map(|(d, s)| json!({"desk": d, "snapshot": s})),
-                    width: w as u32,
-                    height: h as u32,
-                    fps: i.status.fps.load(Ordering::Relaxed) as f64 / 100.0,
-                    grid_skipped: i.status.off_grid.load(Ordering::Relaxed),
-                    frame_sync_ms: f64::from(i.pics.sync_us.load(Ordering::Relaxed)) / 1000.0,
-                    // Left out by its receiver above the program's rate (its own count,
-                    // this connection's).
-                    thinned: {
-                        // (In a block: the lock let go before the next field takes it
-                        // again; one statement holding it twice never returned.)
-                        let input = i.link.input.lock_ok();
-                        input.as_ref().map_or(0, |x| x.stats().thinned) as u64
-                    },
-                    delay: {
-                        let (picture_ms, sound_ms) = delays_of(i);
-                        let (pictures, bytes) = held_now(i);
-                        let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-                        t::InputDelay {
-                            picture_ms,
-                            sound_ms,
-                            held: pictures as u32,
-                            held_mb: mb(bytes),
-                            held_mb_most: mb(held_bytes_most()),
-                            hold_ms: picture_hold_ms(i),
-                            reached_ms: i.pics.reached_ms.load(Ordering::Relaxed),
-                            cut_short: cut_by(i).map(|c| c.name().to_owned()),
-                        }
-                    },
-                    camera: sh.cams.cameras.lock_ok().get(&i.id).map(|c| {
-                        // A VISCA camera's replies; none to read over the control channel.
-                        let replies = c.visca.as_ref().map(|l| l.status());
-                        json!({
-                            "control": c.control.to_json(),
-                            "preset": c.last_preset,
-                            "error": c.error,
-                            "reply": replies.map(|r| r.reply_json()),
-                            "answering": replies.map(|r| r.answering),
-                        })
-                    }),
-                    ptz_capable: i.status.ptz_capable.load(Ordering::Relaxed),
-                    // How its pictures are decoded, and the receiver's last error (30 s).
-                    decode: decode_state(
-                        i.status.decode_path.load(Ordering::Relaxed),
-                        *i.status.decoder.lock_ok(),
-                    )
-                    .to_owned(),
-                    error: i
-                        .status
-                        .last_error
-                        .lock_ok()
-                        .as_ref()
-                        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(30))
-                        .map(|(_, e)| e.clone()),
-                    // Lost while in use (§S.37): why, and the attempts to reach it since.
-                    lost: i.status.lost.lock_ok().clone(),
-                    attempts: {
-                        // (In a block: the lock let go before the next field takes it
-                        // again; one statement holding it twice never returned.)
-                        let input = i.link.input.lock_ok();
-                        input.as_ref().map_or(0, |x| x.stats().retries) as u64
-                    },
-                    data: sh.titling.title_data.lock_ok().get(&i.id).map(|d| {
-                        json!({
-                            "row": d.row,
-                            "rows": d.rows.len(),
-                            "columns": d.rows.first().map_or(Vec::new(), |r| r.keys().cloned().collect()),
-                            "advancing": d.advancing,
-                            "error": d.error,
-                            "read": d.read_at.is_some(),
-                        })
-                    }),
-                    filters: i.pics.filters.lock_ok().as_ref().map_or(Vec::new(), |c| {
-                        c.items().iter().map(crate::filter::Item::to_json).collect()
-                    }),
-                    // Tally: shown on program (on air) or on preview, itself or in a scene.
-                    program: on_air.contains(&i.id),
-                    preview: on_preview.contains(&i.id),
-                    chroma: crate::chroma::Native::from_code(
-                        i.status.chroma_in.load(Ordering::Relaxed),
-                    )
-                    .name()
-                    .to_owned(),
-                    summary: None,
-                })
-                .unwrap_or_default()
-            })
+            .map(|i| input_state(sh, i, &on_air, &on_preview))
             .collect();
         let tiles: Vec<Value> = self
             .multiview_layout()
@@ -209,108 +33,17 @@ impl Switcher {
             .values()
             .map(t::Layer::from)
             .collect();
-        let timers: Vec<Value> = {
-            let now = crate::clock::local_now();
-            sh.titling.timers.lock_ok().iter().map(|(name, t)| {
-                    let (secs, ended) = t.value(&now);
-                    json!({
-                        "name": name,
-                        "mode": match t.mode {
-                            TimerMode::Down(d) => json!({"down": d.as_secs_f64()}),
-                            TimerMode::Up => json!("up"),
-                            TimerMode::Until { hour, minute } => json!({"until": format!("{hour:02}:{minute:02}")}),
-                        },
-                        "running": t.since.is_some(),
-                        "ended": ended || t.ended,
-                        "seconds": secs,
-                        "value": crate::clock::duration_text(secs),
-                    })
-                }).collect::<Vec<_>>()
-        };
-        let captions = {
-            let c = sh.captions.lock_ok();
-            t::Captions {
-                on: c.on,
-                clear_after: c.clear_after,
-                recent: c.recent.iter().map(|x| json!(x)).collect(),
-                waiting: c.captioner.pending() as u64,
-                from: (!json!(c.from).is_null()).then(|| json!(c.from)),
-            }
-        };
+        let timers: Vec<Value> = timers_json(sh);
+        let captions = captions_state(sh);
         // The stream sound's input buffer (its underruns are gaps in the sound), with
         // whether it is locked to its source (idn-clock.md §C.3): the heard input's (in a
         // scene, its loudest input's), or, while the stream takes the sound routed to the
         // program's pair (a desk's mix, §S.26), that sound's lane (null before: a lab
         // check). Each routed lane too (the program's and the mixes' feeds), by sender.
         let heard = sh.sound.heard.lock_ok().clone();
-        let routes = sh
-            .routing
-            .receiver
-            .lock_ok()
-            .as_ref()
-            .map(|rx| rx.routes())
-            .unwrap_or_default();
-        // (As the frame's sound takes it, `ProgramSound::frame`. The routed lanes' lock
-        // taken alone, after the inputs' are let go.)
-        let lane = if program_takes_routed(&s, &routes) {
-            program_sender(&routes).and_then(|tx| {
-                let st = sh.routing.routed.lock_ok().get(tx)?.stats();
-                Some((json!({"routed": tx}), st))
-            })
-        } else {
-            heard.first().map(|h| h.0).and_then(|i| {
-                let slot = sh.inputs.lock_ok().get(&i).cloned()?;
-                let st = slot.sound.lane.lock_ok().as_ref()?.stats();
-                Some((json!({"input": i}), st))
-            })
-        };
-        let lane_json = lane.map(|(from, st)| {
-            json!({
-                "from": from,
-                "underruns": st.underruns, "pauses": st.pauses,
-                "target_ms": st.target_ms, "margin_ms": st.margin_ms,
-                "fill_ms": st.fill_ms, "source_block_ms": st.source_block_ms,
-                "dropped_ms": st.dropped_ms,
-                "by_time": st.by_time,
-                "lock": st.lock_state().json(),
-            })
-        });
-        let routed_lanes: Vec<Value> = sh
-            .routing
-            .routed
-            .lock_ok()
-            .iter()
-            .map(|(tx, l)| {
-                let st = l.stats();
-                json!({"from": tx, "by_time": st.by_time, "lock": st.lock_state().json()})
-            })
-            .collect();
-        let wipe_soft = |k: Kind| match k {
-            Kind::Wipe(_, soft) => Some(soft as f64),
-            _ => None,
-        };
-        let luma = |k: Kind| match k {
-            Kind::Luma {
-                pattern,
-                soft,
-                invert,
-            } => Some(json!({"pattern": pattern, "soft": soft, "invert": invert})),
-            _ => None,
-        };
-        let feeds: Vec<t::Feed> = {
-            let desks = sh.routing.desks.lock_ok();
-            sh.routing
-                .feeds
-                .lock_ok()
-                .iter()
-                .map(|(out, f)| t::Feed {
-                    output: json!(out),
-                    desk: f.desk.clone(),
-                    channels: [f.ch[0] as u32 + 1, f.ch[1] as u32 + 1],
-                    linked: desks.get(&f.desk).is_some_and(|(_, at)| heard_lately(*at)),
-                })
-                .collect()
-        };
+        let lane_json = program_lane_json(sh, &s, &heard);
+        let routed_lanes: Vec<Value> = routed_lanes_json(sh);
+        let feeds: Vec<t::Feed> = feeds_state(sh);
         json!({
             // (The public version: the timers' seconds moving on count, see `version`.)
             "version": s.version + sh.titling.timer_ticks.load(Ordering::Relaxed),
@@ -337,25 +70,7 @@ impl Switcher {
                 soft: wipe_soft(s.kind),
                 luma: luma(s.kind),
             },
-            "mixes": s.mixes.iter().map(|(id, m)| t::Mix {
-                id: *id,
-                name: m.name.clone(),
-                slot: m.slot as u32 + 1,
-                width: m.width as u32,
-                height: m.height as u32,
-                // (A following mix: the program's buses.)
-                program: if m.follow { s.program } else { m.program },
-                preview: if m.follow { s.preview } else { m.preview },
-                follows_program: m.follow,
-                transition: t::Transition {
-                    kind: m.kind.name().to_owned(),
-                    duration: m.duration as f64,
-                    position: m.position as f64,
-                    running: m.running,
-                    soft: wipe_soft(m.kind),
-                    luma: luma(m.kind),
-                },
-            }).collect::<Vec<_>>(),
+            "mixes": mixes_state(&s),
             "stingers": s.stingers.iter().map(|st| st.as_ref().map(|st| t::Stinger {
                 input: st.input,
                 duration: st.duration as f64,
@@ -363,33 +78,7 @@ impl Switcher {
             })).collect::<Vec<_>>(),
             "global_layers": global_layers,
             "ftb": t::Ftb { on: s.ftb, level: s.ftb_level as f64 },
-            "audio": {
-                "source": match &s.audio {
-                    AudioSource::None => json!("none"),
-                    AudioSource::FollowProgram => json!("program"),
-                    AudioSource::Input(id) => json!({"input": id}),
-                    AudioSource::Routed => json!("routed"),
-                    // (Wider than u16: channel 65535 from 0 is 65536.)
-                    AudioSource::Card { device, first } => json!({"card": device, "first": u32::from(*first) + 1}),
-                },
-                "routable": sh.routing.router.lock_ok().is_some(),
-                "gain_db": s.gain_db,
-                "card": self.card_status(),
-                "delay_ms": s.delay_ms,
-                "denoise": s.audio_denoise,
-                "take_feed": s.take_feed,
-                // The stream sound's input buffer (its underruns are gaps in the sound)
-                // and whether it is locked to its source.
-                "lane": lane_json,
-                // Each sender's routed sound while it is taken (the program's, the mixes'
-                // feeds): locked, or corrected and by how much.
-                "routed_lanes": routed_lanes,
-                // The inputs heard (a scene's several), each at its level, loudest first.
-                "heard": heard.iter().map(|&(id, g)| json!({
-                    "id": id,
-                    "gain_db": if g > 0.0 { (20.0 * g.log10() * 10.0).round() / 10.0 } else { -144.0 },
-                })).collect::<Vec<_>>(),
-            },
+            "audio": self.audio_state(&s, lane_json, routed_lanes, &heard),
             // The desks' feeds taken (§S.26), by this switcher's output.
             // `linked`: the desk heard from in the last 5 s (§S.37: its loss an event).
             "feeds": feeds,
@@ -413,26 +102,7 @@ impl Switcher {
                 _ => "",
             },
             "chroma": self.chroma_status(&s),
-            "triggers": s.triggers.iter().map(|t| json!({
-                "on": match &t.on {
-                    TriggerEvent::OnAir(id) => json!({"on_air": id}),
-                    TriggerEvent::TransitionEnd => json!("transition_end"),
-                    TriggerEvent::SlideshowEnd(id) => json!({"slideshow_end": id}),
-                    TriggerEvent::TimerEnd(name) => json!({"timer_end": name}),
-                },
-                "action": match &t.action {
-                    TriggerAction::Program(id) => json!({"program": id}),
-                    TriggerAction::Preview(id) => json!({"preview": id}),
-                    TriggerAction::Cut => json!("cut"),
-                    TriggerAction::Ftb { on } => json!({"ftb": on}),
-                    TriggerAction::LayerVisible { scene, layer, on } => {
-                        json!({"layer_visible": {"scene": scene, "layer": layer, "on": on}})
-                    }
-                    TriggerAction::Slide { input, action } => json!({"slide": {
-                        "input": input, "action": slide_action_name(*action),
-                    }}),
-                },
-            })).collect::<Vec<_>>(),
+            "triggers": triggers_json(&s),
             "timers": timers,
             "frame_ms": sh.clock.frame_us.load(Ordering::Relaxed) as f64 / 1000.0,
             // Where the last frame's time went: compositing (with the inputs' pictures
@@ -473,6 +143,45 @@ impl Switcher {
         })
     }
 
+    /// The state's `audio`: where the stream's sound comes from and how it is taken,
+    /// with its lanes (`lane_json`, `routed_lanes`) and the inputs `heard`.
+    fn audio_state(
+        &self,
+        s: &State,
+        lane_json: Option<Value>,
+        routed_lanes: Vec<Value>,
+        heard: &[(u32, f32)],
+    ) -> Value {
+        let sh = &self.shared;
+        json!({
+            "source": match &s.audio {
+                AudioSource::None => json!("none"),
+                AudioSource::FollowProgram => json!("program"),
+                AudioSource::Input(id) => json!({"input": id}),
+                AudioSource::Routed => json!("routed"),
+                // (Wider than u16: channel 65535 from 0 is 65536.)
+                AudioSource::Card { device, first } => json!({"card": device, "first": u32::from(*first) + 1}),
+            },
+            "routable": sh.routing.router.lock_ok().is_some(),
+            "gain_db": s.gain_db,
+            "card": self.card_status(),
+            "delay_ms": s.delay_ms,
+            "denoise": s.audio_denoise,
+            "take_feed": s.take_feed,
+            // The stream sound's input buffer (its underruns are gaps in the sound)
+            // and whether it is locked to its source.
+            "lane": lane_json,
+            // Each sender's routed sound while it is taken (the program's, the mixes'
+            // feeds): locked, or corrected and by how much.
+            "routed_lanes": routed_lanes,
+            // The inputs heard (a scene's several), each at its level, loudest first.
+            "heard": heard.iter().map(|&(id, g)| json!({
+                "id": id,
+                "gain_db": if g > 0.0 { (20.0 * g.log10() * 10.0).round() / 10.0 } else { -144.0 },
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     /// The compositor's chroma for the state (§S.2a): the setting in `s`, the mode in use
     /// and why, and the program output's pictures as last sent.
     fn chroma_status(&self, s: &State) -> t::Chroma {
@@ -489,6 +198,372 @@ impl Switcher {
             program_out: run.sent.name().to_owned(),
         }
     }
+}
+
+/// One input as the state has it (`on_air`, `on_preview`: the tally).
+fn input_state(
+    sh: &Shared,
+    i: &Arc<Slot>,
+    on_air: &std::collections::BTreeSet<u32>,
+    on_preview: &std::collections::BTreeSet<u32>,
+) -> Value {
+    let (w, h) = i
+        .pics
+        .latest
+        .lock_ok()
+        .as_ref()
+        .map_or((0, 0), |f| (f.width, f.height));
+    serde_json::to_value(t::Input {
+        id: i.id,
+        label: i.label.lock_ok().clone(),
+        source: input_source(sh, i),
+        connected: i.status.connected.load(Ordering::Relaxed),
+        // Receiving now (§S.3): in use (or kept active); else disconnected.
+        active: i.link.active.load(Ordering::Relaxed),
+        keep_active: i.link.keep_active.load(Ordering::Relaxed),
+        on_air_snapshot: i
+            .on_air_snapshot
+            .lock_ok()
+            .as_ref()
+            .map(|(d, s)| json!({"desk": d, "snapshot": s})),
+        width: w as u32,
+        height: h as u32,
+        fps: i.status.fps.load(Ordering::Relaxed) as f64 / 100.0,
+        grid_skipped: i.status.off_grid.load(Ordering::Relaxed),
+        frame_sync_ms: f64::from(i.pics.sync_us.load(Ordering::Relaxed)) / 1000.0,
+        // Left out by its receiver above the program's rate (its own count,
+        // this connection's).
+        thinned: {
+            // (In a block: the lock let go before the next field takes it
+            // again; one statement holding it twice never returned.)
+            let input = i.link.input.lock_ok();
+            input.as_ref().map_or(0, |x| x.stats().thinned) as u64
+        },
+        delay: {
+            let (picture_ms, sound_ms) = delays_of(i);
+            let (pictures, bytes) = held_now(i);
+            let mb = |b: usize| (b as f64 / 1_048_576.0 * 10.0).round() / 10.0;
+            t::InputDelay {
+                picture_ms,
+                sound_ms,
+                held: pictures as u32,
+                held_mb: mb(bytes),
+                held_mb_most: mb(held_bytes_most()),
+                hold_ms: picture_hold_ms(i),
+                reached_ms: i.pics.reached_ms.load(Ordering::Relaxed),
+                cut_short: cut_by(i).map(|c| c.name().to_owned()),
+            }
+        },
+        camera: sh.cams.cameras.lock_ok().get(&i.id).map(|c| {
+            // A VISCA camera's replies; none to read over the control channel.
+            let replies = c.visca.as_ref().map(|l| l.status());
+            json!({
+                "control": c.control.to_json(),
+                "preset": c.last_preset,
+                "error": c.error,
+                "reply": replies.map(|r| r.reply_json()),
+                "answering": replies.map(|r| r.answering),
+            })
+        }),
+        ptz_capable: i.status.ptz_capable.load(Ordering::Relaxed),
+        // How its pictures are decoded, and the receiver's last error (30 s).
+        decode: decode_state(
+            i.status.decode_path.load(Ordering::Relaxed),
+            *i.status.decoder.lock_ok(),
+        )
+        .to_owned(),
+        error: i
+            .status
+            .last_error
+            .lock_ok()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(30))
+            .map(|(_, e)| e.clone()),
+        // Lost while in use (§S.37): why, and the attempts to reach it since.
+        lost: i.status.lost.lock_ok().clone(),
+        attempts: {
+            // (In a block: the lock let go before the next field takes it
+            // again; one statement holding it twice never returned.)
+            let input = i.link.input.lock_ok();
+            input.as_ref().map_or(0, |x| x.stats().retries) as u64
+        },
+        data: sh.titling.title_data.lock_ok().get(&i.id).map(|d| {
+            json!({
+                "row": d.row,
+                "rows": d.rows.len(),
+                "columns": d.rows.first().map_or(Vec::new(), |r| r.keys().cloned().collect()),
+                "advancing": d.advancing,
+                "error": d.error,
+                "read": d.read_at.is_some(),
+            })
+        }),
+        filters: i.pics.filters.lock_ok().as_ref().map_or(Vec::new(), |c| {
+            c.items().iter().map(crate::filter::Item::to_json).collect()
+        }),
+        // Tally: shown on program (on air) or on preview, itself or in a scene.
+        program: on_air.contains(&i.id),
+        preview: on_preview.contains(&i.id),
+        chroma: crate::chroma::Native::from_code(i.status.chroma_in.load(Ordering::Relaxed))
+            .name()
+            .to_owned(),
+        summary: None,
+    })
+    .unwrap_or_default()
+}
+
+/// Where an input's pictures come from, with what its source is doing now.
+fn input_source(sh: &Shared, i: &Arc<Slot>) -> t::InputSource {
+    match &i.source {
+        Source::Network(n) => t::InputSource {
+            network: Some(n.clone()),
+            ..Default::default()
+        },
+        Source::Colour(c) => t::InputSource {
+            colour: Some(c.to_hex()),
+            ..Default::default()
+        },
+        Source::Still { path, .. } => t::InputSource {
+            picture: Some(path.clone()),
+            ..Default::default()
+        },
+        Source::Feed => t::InputSource {
+            feed: Some(true),
+            ..Default::default()
+        },
+        Source::Delay { input, by_ms } => t::InputSource {
+            delay: Some(json!({ "input": input, "ms": by_ms })),
+            ..Default::default()
+        },
+        Source::Scene => t::InputSource {
+            scene: Some(t::Scene {
+                items: sh
+                    .layers
+                    .scenes
+                    .lock_ok()
+                    .get(&i.id)
+                    .map_or(Vec::new(), |v| v.iter().map(t::Layer::from).collect()),
+            }),
+            ..Default::default()
+        },
+        Source::Ptz { camera, preset } => t::InputSource {
+            ptz: Some(json!({"camera": camera, "preset": preset})),
+            ..Default::default()
+        },
+        Source::Virtual { input, .. } => {
+            let run = sh.cams.views.lock_ok().get(&i.id).copied();
+            let (v, moving) = run.map_or((View::WHOLE, false), |r| r.now());
+            let to = run.map_or(View::WHOLE, |r| r.to);
+            let r = |x: f32| (x as f64 * 1e4).round() / 1e4;
+            t::InputSource {
+                r#virtual: Some(json!({
+                    "input": input,
+                    "view": {"x": r(v.x), "y": r(v.y), "zoom": r(v.zoom)},
+                    "to": {"x": r(to.x), "y": r(to.y), "zoom": r(to.zoom)},
+                    "moving": moving,
+                })),
+                ..Default::default()
+            }
+        }
+        Source::Title => t::InputSource {
+            title: Some(
+                sh.titling
+                    .titles
+                    .lock_ok()
+                    .get(&i.id)
+                    .map_or(json!({"layers": []}), crate::title::Title::to_json),
+            ),
+            ..Default::default()
+        },
+        Source::Slideshow(show) => {
+            let ctl = sh.media.slides.lock_ok().get(&i.id).cloned();
+            let run = ctl.as_ref().map(|c| {
+                let r = c.run.lock_ok();
+                json!({"index": r.index, "picture": r.order.get(r.index),
+                       "playing": r.playing, "ended": r.ended, "error": r.error})
+            });
+            t::InputSource {
+                slideshow: Some(json!({
+                    "pictures": show.pictures, "every": show.every,
+                    "fade": show.fade, "loop": show.looped,
+                    "shuffle": show.shuffle, "now": run,
+                })),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+/// The titles' timers, each with its value now.
+fn timers_json(sh: &Shared) -> Vec<Value> {
+    let now = crate::clock::local_now();
+    sh.titling.timers.lock_ok().iter().map(|(name, t)| {
+        let (secs, ended) = t.value(&now);
+        json!({
+            "name": name,
+            "mode": match t.mode {
+                TimerMode::Down(d) => json!({"down": d.as_secs_f64()}),
+                TimerMode::Up => json!("up"),
+                TimerMode::Until { hour, minute } => json!({"until": format!("{hour:02}:{minute:02}")}),
+            },
+            "running": t.since.is_some(),
+            "ended": ended || t.ended,
+            "seconds": secs,
+            "value": crate::clock::duration_text(secs),
+        })
+    }).collect::<Vec<_>>()
+}
+
+/// The captions' settings and what is shown and waiting.
+fn captions_state(sh: &Shared) -> t::Captions {
+    let c = sh.captions.lock_ok();
+    t::Captions {
+        on: c.on,
+        clear_after: c.clear_after,
+        recent: c.recent.iter().map(|x| json!(x)).collect(),
+        waiting: c.captioner.pending() as u64,
+        from: (!json!(c.from).is_null()).then(|| json!(c.from)),
+    }
+}
+
+/// The stream sound's input buffer: the routed sound's lane while the stream takes it,
+/// else the heard input's (the first of `heard`); `None` before there is one.
+fn program_lane_json(sh: &Shared, s: &State, heard: &[(u32, f32)]) -> Option<Value> {
+    let routes = sh
+        .routing
+        .receiver
+        .lock_ok()
+        .as_ref()
+        .map(|rx| rx.routes())
+        .unwrap_or_default();
+    // (As the frame's sound takes it, `ProgramSound::frame`. The routed lanes' lock
+    // taken alone, after the inputs' are let go.)
+    let lane = if program_takes_routed(s, &routes) {
+        program_sender(&routes).and_then(|tx| {
+            let st = sh.routing.routed.lock_ok().get(tx)?.stats();
+            Some((json!({"routed": tx}), st))
+        })
+    } else {
+        heard.first().map(|h| h.0).and_then(|i| {
+            let slot = sh.inputs.lock_ok().get(&i).cloned()?;
+            let st = slot.sound.lane.lock_ok().as_ref()?.stats();
+            Some((json!({"input": i}), st))
+        })
+    };
+    lane.map(|(from, st)| {
+        json!({
+            "from": from,
+            "underruns": st.underruns, "pauses": st.pauses,
+            "target_ms": st.target_ms, "margin_ms": st.margin_ms,
+            "fill_ms": st.fill_ms, "source_block_ms": st.source_block_ms,
+            "dropped_ms": st.dropped_ms,
+            "by_time": st.by_time,
+            "lock": st.lock_state().json(),
+        })
+    })
+}
+
+/// Each sender's routed sound lane, locked or corrected.
+fn routed_lanes_json(sh: &Shared) -> Vec<Value> {
+    sh.routing
+        .routed
+        .lock_ok()
+        .iter()
+        .map(|(tx, l)| {
+            let st = l.stats();
+            json!({"from": tx, "by_time": st.by_time, "lock": st.lock_state().json()})
+        })
+        .collect()
+}
+
+/// A wipe's soft edge.
+fn wipe_soft(k: Kind) -> Option<f64> {
+    match k {
+        Kind::Wipe(_, soft) => Some(soft as f64),
+        _ => None,
+    }
+}
+
+/// A luma wipe's pattern input, soft edge and direction.
+fn luma(k: Kind) -> Option<Value> {
+    match k {
+        Kind::Luma {
+            pattern,
+            soft,
+            invert,
+        } => Some(json!({"pattern": pattern, "soft": soft, "invert": invert})),
+        _ => None,
+    }
+}
+
+/// The desks' feeds taken, by this switcher's output.
+fn feeds_state(sh: &Shared) -> Vec<t::Feed> {
+    let desks = sh.routing.desks.lock_ok();
+    sh.routing
+        .feeds
+        .lock_ok()
+        .iter()
+        .map(|(out, f)| t::Feed {
+            output: json!(out),
+            desk: f.desk.clone(),
+            channels: [f.ch[0] as u32 + 1, f.ch[1] as u32 + 1],
+            linked: desks.get(&f.desk).is_some_and(|(_, at)| heard_lately(*at)),
+        })
+        .collect()
+}
+
+/// The mixes, each with its buses and transition.
+fn mixes_state(s: &State) -> Vec<t::Mix> {
+    s.mixes
+        .iter()
+        .map(|(id, m)| t::Mix {
+            id: *id,
+            name: m.name.clone(),
+            slot: m.slot as u32 + 1,
+            width: m.width as u32,
+            height: m.height as u32,
+            // (A following mix: the program's buses.)
+            program: if m.follow { s.program } else { m.program },
+            preview: if m.follow { s.preview } else { m.preview },
+            follows_program: m.follow,
+            transition: t::Transition {
+                kind: m.kind.name().to_owned(),
+                duration: m.duration as f64,
+                position: m.position as f64,
+                running: m.running,
+                soft: wipe_soft(m.kind),
+                luma: luma(m.kind),
+            },
+        })
+        .collect::<Vec<_>>()
+}
+
+/// The triggers: each one's event and action.
+fn triggers_json(s: &State) -> Vec<Value> {
+    s.triggers
+        .iter()
+        .map(|t| {
+            json!({
+                "on": match &t.on {
+                    TriggerEvent::OnAir(id) => json!({"on_air": id}),
+                    TriggerEvent::TransitionEnd => json!("transition_end"),
+                    TriggerEvent::SlideshowEnd(id) => json!({"slideshow_end": id}),
+                    TriggerEvent::TimerEnd(name) => json!({"timer_end": name}),
+                },
+                "action": match &t.action {
+                    TriggerAction::Program(id) => json!({"program": id}),
+                    TriggerAction::Preview(id) => json!({"preview": id}),
+                    TriggerAction::Cut => json!("cut"),
+                    TriggerAction::Ftb { on } => json!({"ftb": on}),
+                    TriggerAction::LayerVisible { scene, layer, on } => {
+                        json!({"layer_visible": {"scene": scene, "layer": layer, "on": on}})
+                    }
+                    TriggerAction::Slide { input, action } => json!({"slide": {
+                        "input": input, "action": slide_action_name(*action),
+                    }}),
+                },
+            })
+        })
+        .collect::<Vec<_>>()
 }
 
 /// An input's `decode` state: how its pictures are decoded (`path`: 0 none yet, 1 in

@@ -403,7 +403,7 @@ impl SiteManager {
         match self.dead_prune() {
             Ok(0) => {}
             Ok(n) => {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: {n} dead letter(s) dropped past their limits ({} a \
                      machine, {} days; IDN_DEAD_MAX_PER_MACHINE, IDN_DEAD_MAX_DAYS), {} so far",
                     self.0.cfg.dead_max_per_machine,
@@ -412,9 +412,7 @@ impl SiteManager {
                 ));
                 self.dead_announce();
             }
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: dead letters not pruned: {e}"))
-            }
+            Err(e) => self.log(&format!("site manager: dead letters not pruned: {e}")),
         }
     }
 
@@ -661,7 +659,7 @@ impl SiteManager {
         journal["event"] = INBOX_FULL.into();
         self.journal(journal);
         self.audit("site manager", fp, "inbox.full", ev);
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: {machine}: more in the inbox than its limit; its {} oldest items \
              are dead letters {first}-{last}, not kept",
             made.len()

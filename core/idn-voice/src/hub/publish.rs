@@ -114,7 +114,8 @@ impl Host for QueuedHost {
                 "voice: an audit record ({w}: {a}) dropped: {AUDITS_MAX} waiting"
             ));
         }
-        g.audits.push_back((who.to_owned(), action.to_owned(), detail));
+        g.audits
+            .push_back((who.to_owned(), action.to_owned(), detail));
         drop(g);
         self.queue.ready.notify_one();
     }
@@ -132,6 +133,9 @@ impl Host for QueuedHost {
     }
     fn public_urls(&self) -> Vec<String> {
         self.inner.public_urls()
+    }
+    fn link_addrs(&self) -> Vec<String> {
+        self.inner.link_addrs()
     }
     fn publish(&self, topic: &str, body: &Value, retain: bool) {
         let mut g = self.queue.q.lock_ok();

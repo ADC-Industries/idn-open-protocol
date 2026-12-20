@@ -43,8 +43,6 @@ pub(crate) fn entry_item(
         size: e.size,
         modified: e.mtime,
         used: e.used,
-        away: e.away,
-        too_big: e.away && ix.too_big_to_sync(e.size),
         local_only: e.local_only(),
         tags: e.tags.clone(),
         ..Default::default()
@@ -83,7 +81,6 @@ pub(crate) fn entry_item(
     }
     // A recording's facts, read from its folder (again only once it changed).
     if e.kind == crate::recording::KIND
-        && !e.away
         && let Some(dir) = ix.full(&e.path)
     {
         let r = crate::recording::listing(&dir, e.size, e.mtime);
@@ -149,7 +146,7 @@ impl LibraryServer {
         self.rescan();
         let name = self.name.lock_ok().clone();
         let meta = self.meta();
-        let facts = self.facts.lock_ok();
+        let facts = self.known.facts.lock_ok();
         let ix = self.index.lock_ok();
         // (From the index and the look it just took: the folder isn't walked again.)
         catalog_of(&ix, name, &meta, &facts)
@@ -159,7 +156,7 @@ impl LibraryServer {
     /// catalog made).
     pub fn item(&self, id: &str) -> Option<crate::Item> {
         let meta = self.meta();
-        let facts = self.facts.lock_ok();
+        let facts = self.known.facts.lock_ok();
         let ix = self.index.lock_ok();
         entry_item(&ix, ix.get(id)?, &meta, &facts)
     }
@@ -168,7 +165,7 @@ impl LibraryServer {
     pub(crate) fn meta(&self) -> Arc<BTreeMap<String, Value>> {
         // (Stamped before it is read: a file replaced meanwhile is only read again.)
         let now = stamp(&self.dir.join(META_DIR).join(META_FILE));
-        if let Some((at, m)) = &*self.meta.lock_ok()
+        if let Some((at, m)) = &*self.known.meta.lock_ok()
             && *at == now
         {
             return m.clone();
@@ -176,7 +173,7 @@ impl LibraryServer {
         let m = Arc::new(crate::read_meta(&self.dir));
         // (A file there but read as empty, maybe unreadable a moment: not kept.)
         if now.is_none() || !m.is_empty() {
-            *self.meta.lock_ok() = Some((now, m.clone()));
+            *self.known.meta.lock_ok() = Some((now, m.clone()));
         }
         m
     }
@@ -186,7 +183,7 @@ impl LibraryServer {
     /// thumbnails made here of them.
     pub(super) fn drop_stale_facts(&self) {
         // (The facts locked before the index, as everywhere.)
-        let mut facts = self.facts.lock_ok();
+        let mut facts = self.known.facts.lock_ok();
         let ix = self.index.lock_ok();
         let before = facts.len();
         facts.retain(|id, (_, _, f)| {
@@ -197,7 +194,7 @@ impl LibraryServer {
             keep
         });
         if facts.len() != before {
-            self.facts_dirty.store(true, Ordering::Relaxed);
+            self.work.facts_dirty.store(true, Ordering::Relaxed);
         }
     }
 
@@ -252,7 +249,7 @@ impl LibraryServer {
         // (A place past the newest is answered at once: `missed`.)
         while ix.seq() == since {
             let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() || self.stop.load(Ordering::Relaxed) {
+            if left.is_zero() || self.work.stop.load(Ordering::Relaxed) {
                 break;
             }
             ix = self
@@ -273,8 +270,7 @@ impl LibraryServer {
         let mut v = json!({"library_bytes": ix.bytes(), "free_bytes": free, "total_bytes": total,
             "items": ix.items().count(), "trash": ix.trash().len(),
             "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
-            "previews": self.previews_json(&ix), "sync_max_mb": ix.sync_max_mb(),
-            "sync": self.sync.space(&ix)});
+            "previews": self.previews_json(&ix)});
         if let Some(r) = self.thumbnail_maker() {
             v["thumbnails"] = json!({"made_here": true});
             if let Err(e) = r {
@@ -289,6 +285,7 @@ impl LibraryServer {
         let (free, _) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((u64::MAX, 0));
         // (Uploads already taken and still to come count: each alone would fit.)
         let coming: u64 = self
+            .inbound
             .uploads
             .lock_ok()
             .values()
@@ -374,34 +371,19 @@ impl LibraryServer {
         confirm: Option<&str>,
         seen: crate::merge::Rev,
     ) -> Result<Vec<String>, String> {
-        self.delete_for(id, by, confirm, seen, false)
-    }
-
-    /// [`delete_rev`](Self::delete_rev), for every campus when `everywhere` (sent as a
-    /// delete that travels, whatever this campus's own deletes do). Who deleted it, and
-    /// that, are told to the sync with the index still held: no pass sees the delete
-    /// without them.
-    pub(crate) fn delete_for(
-        &self,
-        id: &str,
-        by: &str,
-        confirm: Option<&str>,
-        seen: crate::merge::Rev,
-        everywhere: bool,
-    ) -> Result<Vec<String>, String> {
         // (The facts before the index, as everywhere: for the refusal's item.)
-        let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
+        let held = seen
+            .checks()
+            .then(|| (self.meta(), self.known.facts.lock_ok()));
         let mut ix = self.index.lock_ok();
         if let Some((meta, facts)) = &held {
             crate::merge::check_rev(&ix, id, seen, meta, facts)?;
         }
-        let its = ix.resolve(id).to_owned();
         let r = match confirm {
             Some(c) => ix.delete_in_use(id, by, c),
             None => ix.delete(id, by).map(|()| Vec::new()),
         };
         if r.is_ok() {
-            self.sync.deleted_by(&[its], by, everywhere);
             self.saved(&ix);
         }
         r
@@ -435,7 +417,9 @@ impl LibraryServer {
         by: &str,
     ) -> Result<crate::Item, String> {
         {
-            let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
+            let held = seen
+                .checks()
+                .then(|| (self.meta(), self.known.facts.lock_ok()));
             let mut ix = self.index.lock_ok();
             if let Some((meta, facts)) = &held {
                 crate::merge::check_rev(&ix, id, seen, meta, facts)?;
@@ -482,7 +466,9 @@ impl LibraryServer {
         seen: crate::merge::Rev,
         by: &str,
     ) -> Result<Entry, String> {
-        let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
+        let held = seen
+            .checks()
+            .then(|| (self.meta(), self.known.facts.lock_ok()));
         let mut ix = self.index.lock_ok();
         if let Some((meta, facts)) = &held {
             crate::merge::check_rev(&ix, id, seen, meta, facts)?;
@@ -614,19 +600,10 @@ impl LibraryServer {
         let mut ix = self.index.lock_ok();
         ix.set_previews(v)?;
         self.saved(&ix);
-        if let Some(c) = self.copies.get() {
-            self.previews_replan.store(true, Ordering::Relaxed);
+        if let Some(c) = self.previews.copies.get() {
+            self.previews.previews_replan.store(true, Ordering::Relaxed);
             c.wake();
         }
         Ok(self.previews_json(&ix))
-    }
-
-    /// The sync's size limit in MB (0: none, else 1 to [`index::SYNC_MAX_MB_MOST`]): a file
-    /// bigger than this isn't copied here or sent from here on its own ([`crate::sync`]).
-    pub fn set_sync_max_mb(&self, mb: u64) -> Result<(), String> {
-        let mut ix = self.index.lock_ok();
-        ix.set_sync_max_mb(mb)?;
-        self.saved(&ix);
-        Ok(())
     }
 }

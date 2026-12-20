@@ -386,7 +386,7 @@ impl Authority {
                 let _ = proto::send(&mut *w, notice);
             }
             // Close only our side of the TLS pipe: the pump sends the notice and a
-            // close_notify first. Closing the socket outright lost the notice (lab X-t4).
+            // close_notify first. Closing the socket outright lost the notice.
             let _ = w.shutdown(std::net::Shutdown::Write);
         }
     }

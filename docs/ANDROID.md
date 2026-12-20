@@ -6,7 +6,9 @@ step with the picture, and serves the same display API as a desktop display box 
 API, `docs/MEDIA-API.md` §9). Your app draws its own screens (not connected, identify, the
 logo); the library tells it when.
 
-(A musician's phone as an in-ear monitor is another library: `docs/ANDROID-IEM.md`.)
+(A musician's phone as an in-ear monitor is another library: `docs/ANDROID-IEM.md`.
+What the device's outbox keeps while it is offline, and how your app queues its own
+messages, values and files in it: `docs/ANDROID-OUTBOX.md`.)
 
 - **Library:** `idn-android-VER-TAG.aar`, a release asset of IDN, not on Maven.
   - It holds the Kotlin API `org.idn.android.IdnDisplay` and the native library for
@@ -30,7 +32,7 @@ logo); the library tells it when.
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.39-Beta74.aar"))
+    implementation(files("libs/idn-android-0.4.40-Beta75.aar"))
 }
 ```
 
@@ -83,7 +85,9 @@ class ScreenActivity : Activity() {
   seconds at worst, so call them off the main thread:
   - `joinWithCode`, `joinWithToken`, `askToJoin`;
   - `leave`;
-  - `close`.
+  - `close`;
+  - `queueMessage`, `queueValues`, `queueFile`: they wait for the disk, and a file while
+    it is copied.
 - **The screen's size** is the display mode's. When the mode changes, call
   `idn.screenSize(width, height)`. The SurfaceView's own size doesn't count: you lay it
   out as `place` says.
@@ -214,7 +218,14 @@ The device has one screen, `1`, named `HDMI`.
   - `discoveryServer`: the site's Discovery Server, `host:port`; null: looked for on the
     network;
   - `lanPort`, `localPort`: as above;
-  - `decodeLimit`: `auto` (default), `none`, or a limit (`2160p30`); see "Keeping up".
+  - `decodeLimit`: `auto` (default), `none`, or a limit (`2160p30`); see "Keeping up";
+  - `outboxMaxMb`: the outbox's limit in MB, 16 to 1024; null: 64
+    (`docs/ANDROID-OUTBOX.md`).
+- `idn.queueMessage(type, payload)` (`payload` a `ByteArray`, a `String` or a
+  `JSONObject`), `idn.queueValues(listOf(IdnValue(name, value)))`,
+  `idn.queueFile(name, path)`: your app's own items for the site, kept in the device's
+  outbox until the Site Manager has them. Each returns the item's id (32 hex digits), or
+  throws `IllegalStateException` with why not. See `docs/ANDROID-OUTBOX.md`.
 - `idn.resetDecodeLimit()`: forgets the steps down the decoder took (see "Keeping up").
 - `IdnDisplay.version()`: the native library's version.
 - `IdnDisplay.hardwareCodecs()`: the codecs this device decodes in hardware, preferred

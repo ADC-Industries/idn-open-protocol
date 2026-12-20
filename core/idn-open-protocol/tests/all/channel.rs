@@ -647,7 +647,7 @@ fn over_tcp_where_udp_is_blocked() {
 }
 
 /// A request with no answer in time on a live connection (a slow application): the
-/// connection stays (only a dead one is closed, lab F8), over QUIC and over TCP.
+/// connection stays (only a dead one is closed), over QUIC and over TCP.
 #[test]
 fn a_slow_answer_keeps_a_live_connection() {
     let site = site("chan-slow", Some("hall"));
@@ -764,7 +764,7 @@ fn back_to_quic_once_it_answers() {
     );
 }
 
-/// Over TCP both ways at once (lab F9): A serves a file B fetches while A makes calls of
+/// Over TCP both ways at once: A serves a file B fetches while A makes calls of
 /// its own to B; the two connections opened at once are one again (E.12.3), and what ran
 /// on the one closed ends at once and goes on over the other: the fetch finishes.
 #[test]
@@ -804,7 +804,7 @@ fn over_tcp_both_ways_at_once() {
         let (a2, fb2) = (a.clone(), fb.clone());
         let calls = std::thread::spawn(move || {
             // Each answered: one caught by the duplicate close before it went out is sent
-            // again over the other connection (lab N35).
+            // again over the other connection.
             for i in 0..6 {
                 let kind = if i % 2 == 0 { "test.echo" } else { "test.slow" };
                 if let Err(e) = a2.request(&fb2, kind, b"a", t) {

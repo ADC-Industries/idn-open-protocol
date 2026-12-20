@@ -1,7 +1,7 @@
 //! A picture on the GPU (a buffer and its planes): copying a plane into a texture, reading it back; the devices' keys and the buffers pictures are made in.
 
-use idn_common::sync::LockOk as _;
 use super::*;
+use idn_common::sync::LockOk as _;
 
 /// A picture handed over on the GPU: its planes in `buffer` (a copy of the sender's slot,
 /// the receiver's own), laid out as [`slot_layout`] lays them.
@@ -75,7 +75,7 @@ impl GpuPicture {
         let mut enc = hand.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&self.buffer, 0, &down, 0, used);
         let sub = hand.queue.submit([enc.finish()]);
-        map_read(&hand.device, down.slice(..used), Some(sub)).map_err(|e| {
+        map_read(&hand.device, down.slice(..used), sub).map_err(|e| {
             io::Error::other(format!("gpu/1: the picture could not be read back ({e})"))
         })?;
         let data = down

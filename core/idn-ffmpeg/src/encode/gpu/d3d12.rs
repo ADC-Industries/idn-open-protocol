@@ -87,7 +87,10 @@ impl Drop for D3d12Writer {
         // A wait that fails leaves them leaked, never freed while in use.
         unsafe {
             if self.fence.GetCompletedValue() < self.value {
-                let done = self.fence.SetEventOnCompletion(self.value, self.event).is_ok()
+                let done = self
+                    .fence
+                    .SetEventOnCompletion(self.value, self.event)
+                    .is_ok()
                     && WaitForSingleObject(self.event, NO_LIMIT_MS) == WAIT_OBJECT_0;
                 if !done {
                     idn_open_protocol::log::log(

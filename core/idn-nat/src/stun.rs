@@ -13,8 +13,8 @@ use std::time::Duration;
 
 /// The magic cookie every RFC 5389/8489 message carries.
 pub const MAGIC: u32 = 0x2112_A442;
-/// Cloudflare's public STUN server, the default.
-pub const DEFAULT_SERVER: &str = "stun.cloudflare.com:3478";
+/// The public STUN servers asked by default, in turn until one answers.
+pub const DEFAULT_SERVERS: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 /// The longest answer read; anything longer isn't a Binding answer from a STUN server.
 pub const MAX_MESSAGE: usize = 1280;
 
@@ -38,10 +38,10 @@ pub struct StunOptions {
 }
 
 impl Default for StunOptions {
-    /// Cloudflare's server, 3 s, two servers.
+    /// The default servers, 3 s, two servers.
     fn default() -> StunOptions {
         StunOptions {
-            servers: vec![DEFAULT_SERVER.to_owned()],
+            servers: DEFAULT_SERVERS.map(str::to_owned).to_vec(),
             timeout: Duration::from_secs(3),
             most: 2,
         }
@@ -305,10 +305,9 @@ pub async fn query(
         if tokio::time::Instant::now() >= deadline {
             return Err(match last_bad {
                 Some(b) => io::Error::other(format!("STUN {server}: {b}")),
-                None => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("STUN {server}: no answer"),
-                ),
+                None => {
+                    io::Error::new(io::ErrorKind::TimedOut, format!("STUN {server}: no answer"))
+                }
             });
         }
     }
@@ -381,7 +380,12 @@ mod tests {
         let mut bare = request(&tx).to_vec();
         bare[0..2].copy_from_slice(&BINDING_SUCCESS.to_be_bytes());
         assert_eq!(parse_response(&bare, &tx), Err(Bad::NoAddress));
-        for a in ["198.51.100.1:0", "0.0.0.0:5000", "224.0.0.1:5000", "169.254.3.4:5000"] {
+        for a in [
+            "198.51.100.1:0",
+            "0.0.0.0:5000",
+            "224.0.0.1:5000",
+            "169.254.3.4:5000",
+        ] {
             let b = success(&tx, a.parse().unwrap());
             assert_eq!(parse_response(&b, &tx), Err(Bad::NoAddress), "{a}");
         }
@@ -399,7 +403,13 @@ mod tests {
     fn only_one_hosts_addresses_are_usable() {
         let ok = |a: &str| usable(&a.parse().unwrap());
         let out = |a: &str| outside(&a.parse().unwrap());
-        for a in ["203.0.113.7:1", "10.1.2.3:1", "192.168.1.9:1", "[2001:db8::1]:1", "[fd00::1]:1"] {
+        for a in [
+            "203.0.113.7:1",
+            "10.1.2.3:1",
+            "192.168.1.9:1",
+            "[2001:db8::1]:1",
+            "[fd00::1]:1",
+        ] {
             assert!(ok(a) && out(a), "{a}");
         }
         for a in [
@@ -431,7 +441,9 @@ mod tests {
             let mut first = true;
             loop {
                 let (n, from) = server.recv_from(&mut buf).await.unwrap();
-                let Some(tx) = txid_of(&buf[..n]) else { continue };
+                let Some(tx) = txid_of(&buf[..n]) else {
+                    continue;
+                };
                 if first {
                     first = false; // lost
                     continue;

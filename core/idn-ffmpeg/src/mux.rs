@@ -463,7 +463,9 @@ impl Muxer {
     /// be whole is finished with this.
     pub fn finish(mut self, timeout: Duration) -> io::Result<()> {
         if !self.header {
-            return Err(io::Error::other("finishing a file whose header wasn't written"));
+            return Err(io::Error::other(
+                "finishing a file whose header wasn't written",
+            ));
         }
         // (Drop doesn't write the trailer again, and its close of a closed file does nothing.)
         self.header = false;

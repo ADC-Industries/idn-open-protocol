@@ -510,15 +510,18 @@ fn save(store: &idn_store::Store, v: &Saved) {
 
 /// Keeps the names current until the task is ended (or settings are refused: then it
 /// says why in `status` and stops). What it last sent is kept in the site's store
-/// `store` (`dir`: the Site Manager's folder). `stun`: the site's STUN servers now.
+/// `store` (`dir`: the Site Manager's folder). `stun`: the site's STUN servers now. Its
+/// lines in the log after `log_name` (the Site Manager's, when it has one).
 pub(crate) async fn run(
     s: Settings,
     store: idn_store::Store,
     dir: PathBuf,
     status: Arc<Mutex<Option<Status>>>,
     stun: impl Fn() -> Vec<String>,
+    log_name: Option<String>,
 ) {
-    idn_open_protocol::log::log(&format!(
+    let say = |msg: &str| crate::link::server::log_as(log_name.as_deref(), msg);
+    say(&format!(
         "ddns: keeping {} current by {}",
         s.hosts.join(", "),
         s.provider.name()
@@ -581,10 +584,7 @@ pub(crate) async fn run(
                             (Some(a), None) => a.to_string(),
                             (None, _) => "the address the provider sees".to_owned(),
                         };
-                        idn_open_protocol::log::log(&format!(
-                            "ddns: {} → {to}",
-                            s.hosts.join(", ")
-                        ));
+                        say(&format!("ddns: {} → {to}", s.hosts.join(", ")));
                     }
                     st.error = None;
                     said = None;
@@ -594,12 +594,12 @@ pub(crate) async fn run(
                 Outcome::Stop(why) | Outcome::Wait(_, why) | Outcome::Fail(why) => {
                     st.error = Some(why.clone());
                     if said.as_ref() != Some(why) {
-                        idn_open_protocol::log::log(&format!("ddns: {why}"));
+                        say(&format!("ddns: {why}"));
                         said = Some(why.clone());
                     }
                     match &outcome {
                         Outcome::Stop(_) => {
-                            idn_open_protocol::log::log(
+                            say(
                                 "ddns: stopped until the Site Manager starts again (check IDN_DDNS…)",
                             );
                             return;

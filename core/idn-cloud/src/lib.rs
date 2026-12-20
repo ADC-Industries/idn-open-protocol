@@ -11,12 +11,10 @@
 //! - [`Backup`]: the nightly copy of some folders to a remote, in the hours it may run,
 //!   at the speed it may take, each machine's in folders of its own; files deleted or
 //!   replaced here kept in the remote's dated `removed` folder for a number of days.
-//! - [`Speed`]: a plan's speed shared by the backup's copy and the library's sync on one
-//!   machine (together within it; a change holds for transfers under way).
+//! - [`Speed`]: a plan's speed shared by the copies sending for it on one machine
+//!   (together within it; a change holds for transfers under way).
 //! - [`drive`]: a Google Drive sign-in from a page whose browser isn't on this machine
 //!   (the address Google sends the browser to, pasted back).
-//! - [`Place`]: a shared place in a remote, files put, got, listed, uploaded and
-//!   downloaded (for sync between sites and items kept in the cloud).
 //! - [`verify`]: a restore rehearsal: the copies in a remote read back without restoring
 //!   them (every file read whole, a library's copy against the index it carries), nothing
 //!   written there.
@@ -25,21 +23,17 @@
 pub mod backup;
 pub mod drive;
 pub mod machine;
-pub mod place;
 pub mod rc;
 pub mod remote;
 pub mod sealed;
 pub mod speed;
-pub mod sync_place;
 pub mod verify;
 
 pub use backup::{Backup, Job, Plan};
-pub use place::{Entry, Place};
 pub use rc::Rclone;
 pub use remote::Remote;
 pub use sealed::Sealed;
 pub use speed::Speed;
-pub use sync_place::{SyncKeeper, SyncPlace};
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,27 +62,21 @@ pub const PINNED: &[(&str, &str)] = &[
 /// `{"plan": Plan's JSON (with the sign-in and the machine's folder) | null, "library":
 /// bool, "recordings": bool, "now"?: true}` (`null`: none; `now`: copy now, with the plan
 /// it comes with), or `{"status": true}`; answered with the machine's backup status and
-/// what it holds that a plan would copy or sync (`{"backup": Backup::status | null,
-/// "has": {"library", "recordings", "sync"}}`): the plan goes only to a machine holding
-/// something it copies or syncs, `{"status": true}` while that isn't known yet.
+/// what it holds that a plan would copy (`{"backup": Backup::status | null, "has":
+/// {"library", "recordings"}}`): the plan goes only to a machine holding something it
+/// copies, `{"status": true}` while that isn't known yet.
 pub const LINK_CLOUD: &str = "idn.cloud";
 
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):
 /// its trash, uploads arriving (sent to it, or put in its uploads folder by a program on
-/// its machine for an import: `idn_library::server::UPLOADS_DIR`), files the sync is
-/// still fetching from another campus, versions waiting for a choice, rclone's own files
-/// and this machine's key; anywhere,
-/// files still being written (a send from another machine, a download, a preview copy
-/// being made: the endings the library doesn't list as items).
-///
-/// `.library/sync.json` (the library's campus id for the sync) stays in the copy: a
-/// restore at the same campus needs it. A copy restored at another campus must have it
-/// removed first, so that the library there gets a campus id of its own.
+/// its machine for an import: `idn_library::server::UPLOADS_DIR`), versions, rclone's own
+/// files and this machine's key; anywhere, files still being written (a send from another
+/// machine, a download, a preview copy being made: the endings the library doesn't list
+/// as items).
 pub const LIBRARY_EXCLUDE: &[&str] = &[
     "/.library/trash/**",
     "/.library/incoming/**",
     "/.library/uploads/**",
-    "/.library/sync-incoming/**",
     "/.library/versions/**",
     "/.library/cloud/**",
     "/.library/cloud.key",

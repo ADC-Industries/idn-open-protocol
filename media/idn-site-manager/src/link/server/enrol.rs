@@ -88,7 +88,7 @@ impl SiteManager {
         let Some(rec) = decided else {
             return Ok(false);
         };
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: the machine waiting on token {id} ({}) was {}",
             rec.used_by.as_deref().unwrap_or(""),
             if admit { "admitted" } else { "refused" }
@@ -294,7 +294,7 @@ impl SiteManager {
                         "fingerprint": fp, "machine": asked, "token": rec.id,
                         "tags": rec.tags,
                     }));
-                    idn_open_protocol::log::log(&format!(
+                    self.log(&format!(
                         "site manager: {asked} asked to join with token {} and waits to be admitted",
                         rec.id
                     ));
@@ -336,7 +336,7 @@ impl SiteManager {
                     Ok(())
                 });
                 if let Err(u) = undone {
-                    idn_open_protocol::log::log(&format!(
+                    self.log(&format!(
                         "site manager: token {id} left used after a refused enrolment: {u}"
                     ));
                 }
@@ -361,7 +361,7 @@ impl SiteManager {
                 Ok(())
             });
             if let Err(e) = spent {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: token {id} not marked spent after its machine was admitted: {e}"
                 ));
             }
@@ -410,6 +410,7 @@ impl SiteManager {
             )?;
             Ok(m)
         })?;
+        self.records_changed();
         // The site CA's new device, sent to the store's copy of the folder.
         self.files_changed();
         self.emit(Event::Enrolled(Box::new(m.clone()), "token"));
@@ -420,7 +421,7 @@ impl SiteManager {
             serde_json::json!({ "fingerprint": m.fingerprint, "name": m.name,
                 "token": rec.0.id, "tags": m.tags }),
         );
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: {} joined with token {}",
             m.name, rec.0.id
         ));
@@ -449,7 +450,7 @@ impl SiteManager {
         match self.redeem(&it).await {
             Ok(answer) => wire::write_answer(&mut s, wire::ST_OK, &answer).await,
             Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: join refused: {e}"));
+                self.log(&format!("site manager: join refused: {e}"));
                 wire::write_answer(&mut s, wire::ST_REFUSED, e.to_string().as_bytes()).await
             }
         }
@@ -518,10 +519,11 @@ impl SiteManager {
                 return;
             }
             Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: {name}'s record: {e}"));
+                self.log(&format!("site manager: {name}'s record: {e}"));
                 return;
             }
         };
+        self.records_changed();
         self.files_changed();
         self.emit(Event::Enrolled(Box::new(m.clone()), method));
         self.audit(
@@ -618,10 +620,11 @@ impl SiteManager {
             Ok(Some((made, true))) => made,
             Ok(None) => return None,
             Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: {}'s record: {e}", m.name));
+                self.log(&format!("site manager: {}'s record: {e}", m.name));
                 return None;
             }
         };
+        self.records_changed();
         self.files_changed();
         let detail = serde_json::json!({ "fingerprint": m.fingerprint, "name": m.name });
         self.audit("machine", &m.topic, "machine.linked", detail.clone());
@@ -629,7 +632,7 @@ impl SiteManager {
         ev["event"] = "linked".into();
         ev["machine"] = m.topic.clone().into();
         self.journal(ev);
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: {} (joined on the LAN) connected over the link for the first time",
             m.name
         ));
@@ -672,13 +675,16 @@ impl SiteManager {
                 None => Ok(newly_listed),
             }
         });
+        if matches!(marked, Ok(true)) {
+            self.records_changed();
+        }
         if let Some((l, _, _)) = self.0.online.lock_ok().remove(fp) {
             l.close("revoked");
         }
         match marked {
             Ok(true) => self.emit(Event::Revoked(fp.to_owned())),
             Ok(false) => {}
-            Err(e) => idn_open_protocol::log::log(&format!("site manager: revoking {fp}: {e}")),
+            Err(e) => self.log(&format!("site manager: revoking {fp}: {e}")),
         }
     }
 
@@ -690,7 +696,7 @@ impl SiteManager {
         let marked = match self.update_machine(fp, |m| m.left = true) {
             Ok(m) => m,
             Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: {fp} left: {e}"));
+                self.log(&format!("site manager: {fp} left: {e}"));
                 None
             }
         };
@@ -769,15 +775,29 @@ impl SiteManager {
     /// connection's side.
     pub fn link_sides(&self) -> crate::machines::LinkSides {
         // Built at most once a second: what a panel waiting for changes asks for several
-        // times a second, and every list request, share it.
-        if let Some((at, sides)) = &*self.0.sides.lock_ok()
+        // times a second, and every list request, share it. A record changed since it was
+        // built (new tags, a revoke) builds it again at once.
+        let generation = self
+            .0
+            .records_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some((at, built_at, sides)) = &*self.0.sides.lock_ok()
+            && *built_at == generation
             && at.elapsed() < std::time::Duration::from_secs(1)
         {
             return sides.clone();
         }
         let sides = self.build_link_sides();
-        *self.0.sides.lock_ok() = Some((std::time::Instant::now(), sides.clone()));
+        *self.0.sides.lock_ok() = Some((std::time::Instant::now(), generation, sides.clone()));
         sides
+    }
+
+    /// The machines' records (or their LAN tags) were just changed: the next machine list
+    /// is built from them, not from a copy made before.
+    pub(super) fn records_changed(&self) {
+        self.0
+            .records_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     fn build_link_sides(&self) -> crate::machines::LinkSides {
@@ -874,7 +894,7 @@ impl SiteManager {
         fp: &str,
         change: impl FnOnce(&mut Machine),
     ) -> io::Result<Option<Machine>> {
-        self.0.store.write(|w| {
+        let r = self.0.store.write(|w| {
             let m: Option<Machine> = w
                 .get(MACHINES, fp)?
                 .and_then(|v| serde_json::from_slice(&v).ok());
@@ -890,7 +910,11 @@ impl SiteManager {
                 }
                 None => Ok(None),
             }
-        })
+        });
+        if matches!(r, Ok(Some(_))) {
+            self.records_changed();
+        }
+        r
     }
 
     /// Gives a machine new tags (`plant=PD`, …): its status says them at once, settings
@@ -952,6 +976,8 @@ impl SiteManager {
             }
         })?;
         if kept {
+            // Every machine list from now on says them, not one built before.
+            self.records_changed();
             Ok(())
         } else {
             // (A 404, as a pin of no such machine is: the request itself was well formed.)
@@ -981,9 +1007,7 @@ impl SiteManager {
         match self.update_machine(fp, |m| m.name = name.clone()) {
             Ok(Some(_)) => self.publish_status(fp),
             Ok(None) => {}
-            Err(e) => idn_open_protocol::log::log(&format!(
-                "site manager: {name} (renamed)'s record: {e}"
-            )),
+            Err(e) => self.log(&format!("site manager: {name} (renamed)'s record: {e}")),
         }
     }
 

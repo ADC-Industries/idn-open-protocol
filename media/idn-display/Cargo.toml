@@ -34,7 +34,7 @@ idn-common = { path = "../../core/idn-common" }
 # The source's sound on the display's sound card (an HDMI projector's speakers).
 idn-audio = { path = "../idn-audio" }
 # Drawing: Vulkan, DX12 or Metal (the version the switcher uses).
-wgpu = "30.0.1"
+wgpu = "31.0.1"
 # Windows and screens on Windows, X11, Wayland and macOS (Apache-2.0).
 # The viewer's clipboard, sent before a paste under remote control (R.25).
 idn-input = { path = "../../core/idn-input" }
@@ -57,7 +57,7 @@ drm = "0.15.0"
 libc = "0.2"
 # The screens' TVs over HDMI-CEC (§D.8.11): Linux's adapters only.
 idn-cec = { path = "../../core/idn-cec" }
-wgpu = { version = "30.0.1", features = ["drm"] }
+wgpu = { version = "31.0.1", features = ["drm"] }
 
 # IDN Camera on Windows 11 (§D.5): the virtual camera, and the shared memory its media
 # source (idn-vcam's DLL) reads.

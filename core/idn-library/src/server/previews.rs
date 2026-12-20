@@ -18,21 +18,22 @@ impl LibraryServer {
     /// copies stay on, and none is attempted until it is there (looked for again every
     /// [`RESCAN_EVERY`]); [`space`](Self::space)'s `previews` says so meanwhile (`"error"`).
     pub fn make_previews(self: &Arc<Self>, on: bool) -> Result<(), String> {
-        self.previews_on.store(on, Ordering::Relaxed);
+        self.previews.previews_on.store(on, Ordering::Relaxed);
         if !on {
-            *self.previews_waiting.lock_ok() = None;
-            if let Some(c) = self.copies.get() {
+            *self.previews.previews_waiting.lock_ok() = None;
+            if let Some(c) = self.previews.copies.get() {
                 c.clear();
                 c.wake();
             }
             return Ok(());
         }
         let copies = self
+            .previews
             .copies
-            .get_or_init(|| Arc::new(Copies::new(&self.dir, self.stop.clone())))
+            .get_or_init(|| Arc::new(Copies::new(&self.dir, self.work.stop.clone())))
             .clone();
         {
-            let mut w = self.previews_worker.lock_ok();
+            let mut w = self.previews.previews_worker.lock_ok();
             if w.is_none() {
                 let (weak, c) = (Arc::downgrade(self), copies.clone());
                 *w = Some(
@@ -45,7 +46,7 @@ impl LibraryServer {
         }
         // (The programs looked for now, so the caller hears at once what is missing.)
         let ready = self.previews_ready(&copies);
-        self.previews_replan.store(true, Ordering::Relaxed);
+        self.previews.previews_replan.store(true, Ordering::Relaxed);
         copies.wake();
         ready
     }
@@ -54,12 +55,12 @@ impl LibraryServer {
     /// ([`make_previews`](Self::make_previews)): `None` not; `Some(Err(why))` on but waiting
     /// for a program, named.
     pub fn preview_maker(&self) -> Option<Result<(), String>> {
-        self.previews_on
-            .load(Ordering::Relaxed)
-            .then(|| match &*self.previews_waiting.lock_ok() {
+        self.previews.previews_on.load(Ordering::Relaxed).then(|| {
+            match &*self.previews.previews_waiting.lock_ok() {
                 Some(e) => Err(e.clone()),
                 None => Ok(()),
-            })
+            }
+        })
     }
 
     /// Item `id`'s preview copy (MP4), when it has one: to serve it (a program serving its
@@ -70,6 +71,7 @@ impl LibraryServer {
     pub fn preview_file(&self, id: &str) -> Option<PathBuf> {
         let id = self.index.lock_ok().get(id)?.id.clone();
         let made_here = self
+            .known
             .facts
             .lock_ok()
             .get(&id)
@@ -85,7 +87,7 @@ impl LibraryServer {
     /// ready in the catalog) and the copies planned again now, so it is made again.
     pub(super) fn copy_gone(&self, id: &str) {
         {
-            let mut facts = self.facts.lock_ok();
+            let mut facts = self.known.facts.lock_ok();
             let Some((_, _, f)) = facts.get_mut(id) else {
                 return;
             };
@@ -94,14 +96,14 @@ impl LibraryServer {
             }
             f["proxy"] = Value::Null;
         }
-        self.facts_dirty.store(true, Ordering::Relaxed);
+        self.work.facts_dirty.store(true, Ordering::Relaxed);
         {
             let mut ix = self.index.lock_ok();
             ix.note_changed(id);
             self.touched(&ix);
         }
-        if let Some(c) = self.copies.get() {
-            self.previews_replan.store(true, Ordering::Relaxed);
+        if let Some(c) = self.previews.copies.get() {
+            self.previews.previews_replan.store(true, Ordering::Relaxed);
             c.wake();
         }
     }
@@ -110,7 +112,7 @@ impl LibraryServer {
     /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
     /// [`space`](Self::space).
     pub(super) fn previews_ready(&self, copies: &Copies) -> Result<(), String> {
-        let own = self.prober.lock_ok().is_some();
+        let own = self.known.prober.lock_ok().is_some();
         let r = if copies.stand_in() {
             Ok(())
         } else {
@@ -119,7 +121,7 @@ impl LibraryServer {
         if r.is_ok() && !own {
             self.set_prober(Arc::new(make::probe));
         }
-        *self.previews_waiting.lock_ok() = r.as_ref().err().cloned();
+        *self.previews.previews_waiting.lock_ok() = r.as_ref().err().cloned();
         r
     }
 
@@ -129,7 +131,7 @@ impl LibraryServer {
     pub(super) fn plan_previews(&self, copies: &Copies, store: &dyn CopyStore) {
         let meta = self.meta();
         let mut known: BTreeMap<String, Value> = {
-            let facts = self.facts.lock_ok();
+            let facts = self.known.facts.lock_ok();
             facts
                 .iter()
                 .filter(|(id, (size, mtime, _))| {
@@ -172,7 +174,7 @@ impl LibraryServer {
             .map_err(|_| "no preview copy (yet)")?;
         let mut v = json!({"state": "ready", "size": size,
                            "height": it.proxy.and_then(|p| p.height)});
-        let links = self.links.lock_ok().clone();
+        let links = self.play.links.lock_ok().clone();
         if let Some(l) = links {
             // (Named as the item, as an MP4: what a player shows.)
             let name = it.path.rsplit('/').next().unwrap_or(&it.path);
@@ -199,13 +201,13 @@ impl LibraryServer {
     /// it is there (looked for again every [`RESCAN_EVERY`]); [`space`](Self::space)'s
     /// `thumbnails` says so meanwhile (`"error"`).
     pub fn make_thumbnails(&self, on: bool) -> Result<(), String> {
-        self.thumbs_on.store(on, Ordering::Relaxed);
+        self.thumbs.thumbs_on.store(on, Ordering::Relaxed);
         if !on {
-            *self.thumbs_waiting.lock_ok() = None;
+            *self.thumbs.thumbs_waiting.lock_ok() = None;
             return Ok(());
         }
-        self.thumbs_served.store(true, Ordering::Relaxed);
-        self.thumbs_recheck.store(true, Ordering::Relaxed);
+        self.thumbs.thumbs_served.store(true, Ordering::Relaxed);
+        self.thumbs.thumbs_recheck.store(true, Ordering::Relaxed);
         // (The programs looked for now, so the caller hears at once what is missing.)
         self.thumbs_ready()
     }
@@ -214,12 +216,12 @@ impl LibraryServer {
     /// ([`make_thumbnails`](Self::make_thumbnails)): `None` not; `Some(Err(why))` on but
     /// waiting for a program, named.
     pub fn thumbnail_maker(&self) -> Option<Result<(), String>> {
-        self.thumbs_on
-            .load(Ordering::Relaxed)
-            .then(|| match &*self.thumbs_waiting.lock_ok() {
+        self.thumbs.thumbs_on.load(Ordering::Relaxed).then(|| {
+            match &*self.thumbs.thumbs_waiting.lock_ok() {
                 Some(e) => Err(e.clone()),
                 None => Ok(()),
-            })
+            }
+        })
     }
 
     /// Item `id`'s thumbnail (JPEG), when it has one: to serve it. Made here or by IDN
@@ -233,8 +235,8 @@ impl LibraryServer {
     /// stand-in), the `ffprobe` prober given when the host gave none. Why not kept for
     /// [`space`](Self::space).
     pub(super) fn thumbs_ready(&self) -> Result<(), String> {
-        let own = self.prober.lock_ok().is_some();
-        let r = if self.thumb_maker.lock_ok().is_some() {
+        let own = self.known.prober.lock_ok().is_some();
+        let r = if self.thumbs.thumb_maker.lock_ok().is_some() {
             Ok(())
         } else {
             make::can_thumb(!own)
@@ -242,7 +244,7 @@ impl LibraryServer {
         if r.is_ok() && !own {
             self.set_prober(Arc::new(make::probe));
         }
-        *self.thumbs_waiting.lock_ok() = r.as_ref().err().cloned();
+        *self.thumbs.thumbs_waiting.lock_ok() = r.as_ref().err().cloned();
         r
     }
 
@@ -252,10 +254,10 @@ impl LibraryServer {
     /// are its own).
     pub(super) fn next_thumb(&self) -> Option<ThumbJob> {
         let meta = self.meta();
-        let facts = self.facts.lock_ok();
+        let facts = self.known.facts.lock_ok();
         let ix = self.index.lock_ok();
         ix.items().find_map(|e| {
-            if e.away || e.kind == crate::recording::KIND {
+            if e.kind == crate::recording::KIND {
                 return None;
             }
             let (size, mtime, f) = facts.get(&e.id)?;
@@ -286,7 +288,7 @@ impl LibraryServer {
     /// they are for `file` (else it changed meanwhile: nothing kept). Told on the feed.
     pub(super) fn thumb_made(&self, id: &str, file: (u64, u64), made: bool) {
         {
-            let mut facts = self.facts.lock_ok();
+            let mut facts = self.known.facts.lock_ok();
             let Some((size, mtime, f)) = facts.get_mut(id) else {
                 return;
             };
@@ -298,7 +300,7 @@ impl LibraryServer {
             }
             f["thumb"] = json!(made);
         }
-        self.facts_dirty.store(true, Ordering::Relaxed);
+        self.work.facts_dirty.store(true, Ordering::Relaxed);
         let mut ix = self.index.lock_ok();
         ix.note_changed(id);
         self.touched(&ix);
@@ -334,7 +336,7 @@ impl LibraryServer {
                 "base_url: http://HOST:PORT (or https://), as clients reach the listener",
             ));
         }
-        let mut links = self.links.lock_ok();
+        let mut links = self.play.links.lock_ok();
         if links.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -346,9 +348,9 @@ impl LibraryServer {
         let w = idn_web::Server::default().start(
             listener,
             Arc::new(move |r: idn_web::Request| answers.answer(&r)),
-            self.stop.clone(),
+            self.work.stop.clone(),
         )?;
-        *self.links_worker.lock_ok() = Some(w);
+        *self.play.links_worker.lock_ok() = Some(w);
         *links = Some(l);
         Ok(())
     }
@@ -357,7 +359,7 @@ impl LibraryServer {
     /// ([`serve_links`](Self::serve_links)): `{"url", "expires"}`, `"size"` too when
     /// `size`.
     pub(super) fn link_to(&self, name: &str, path: PathBuf, size: bool) -> Option<Value> {
-        let links = self.links.lock_ok().clone()?;
+        let links = self.play.links.lock_ok().clone()?;
         let bytes = size.then(|| std::fs::metadata(&path).map_or(0, |m| m.len()));
         let mut v = links.make(name, path);
         if let Some(b) = bytes {
@@ -408,7 +410,7 @@ impl CopyStore for HostFacts {
         let Some(s) = self.0.upgrade() else {
             return Value::Null;
         };
-        let facts = s.facts.lock_ok();
+        let facts = s.known.facts.lock_ok();
         facts
             .get(id)
             .map_or(Value::Null, |(size, mtime, f)| copy_facts(*size, *mtime, f))
@@ -425,7 +427,7 @@ impl CopyStore for HostFacts {
             return false;
         };
         {
-            let mut facts = s.facts.lock_ok();
+            let mut facts = s.known.facts.lock_ok();
             let Some((size, mtime, f)) = facts.get_mut(id) else {
                 return false;
             };
@@ -437,7 +439,7 @@ impl CopyStore for HostFacts {
             }
             f["proxy"] = make::placed(v, place);
         }
-        s.facts_dirty.store(true, Ordering::Relaxed);
+        s.work.facts_dirty.store(true, Ordering::Relaxed);
         // (Told on the feed and in the catalog as the facts are; written with them.)
         let mut ix = s.index.lock_ok();
         ix.note_changed(id);
@@ -455,17 +457,17 @@ pub(super) fn previews_loop(lib: Weak<LibraryServer>, copies: Arc<Copies>) {
     let mut planned: Option<Instant> = None;
     loop {
         let Some(s) = lib.upgrade() else { return };
-        if s.stop.load(Ordering::Relaxed) {
+        if s.work.stop.load(Ordering::Relaxed) {
             return;
         }
-        if !s.previews_on.load(Ordering::Relaxed) {
+        if !s.previews.previews_on.load(Ordering::Relaxed) {
             drop(s);
             planned = None;
             copies.clear();
             copies.idle(Duration::from_secs(1));
             continue;
         }
-        if s.previews_replan.swap(false, Ordering::Relaxed) {
+        if s.previews.previews_replan.swap(false, Ordering::Relaxed) {
             planned = None;
         }
         if planned.is_none_or(|t| t.elapsed() >= RESCAN_EVERY) {

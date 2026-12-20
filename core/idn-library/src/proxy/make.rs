@@ -730,7 +730,6 @@ impl Copies {
             .items()
             .filter(|e| {
                 set.on
-                    && !e.away
                     && e.kind != crate::recording::KIND
                     && crate::kind_of(e.path.rsplit('/').next().unwrap_or(&e.path)) == Some("video")
             })

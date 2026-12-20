@@ -412,6 +412,12 @@ pub struct Connection {
     /// Statements run on each new connection (the site's own).
     #[serde(default)]
     pub init: Vec<String>,
+    /// A command may run a read it brings itself on this connection (`sql.run`): off unless
+    /// set here. Connections are the machine's own files', so only they turn it on.
+    #[serde(default)]
+    pub allow_run: bool,
+    /// The most such reads a minute (6 by default; 1 to 60).
+    pub run_per_minute: Option<u32>,
 }
 
 /// How a query runs and what it sends.

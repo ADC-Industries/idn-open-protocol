@@ -245,7 +245,7 @@ impl SiteManager {
     /// as the trust connection sends it); an empty one (said) when the store can't be read.
     fn site_options(&self) -> idn_open_protocol::trust::SiteOptions {
         let mut o = self.0.settings.options().unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("site manager: the site's options: {e}"));
+            self.log(&format!("site manager: the site's options: {e}"));
             Default::default()
         });
         let devices = self.0.authority.devices();
@@ -467,7 +467,7 @@ impl SiteManager {
         match tried {
             Tried::Taken(()) => {
                 if way == Some(Way::Trust) && ways.first() == Some(&Way::Link) {
-                    idn_open_protocol::log::log(&format!(
+                    self.log(&format!(
                         "site manager: settings to {name}: taken on the LAN (its link gave no \
                          answer)"
                     ));
@@ -475,13 +475,13 @@ impl SiteManager {
                 way.map_or("pending", Way::name)
             }
             Tried::Refused(why) => {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: settings to {name}: refused ({why})"
                 ));
                 "refused"
             }
             Tried::NoAnswer { why, .. } => {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: settings to {name}: not taken now ({why}); kept, sent \
                      when it is next reached"
                 ));

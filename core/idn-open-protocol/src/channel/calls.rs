@@ -167,8 +167,8 @@ impl Channel {
             let stall = self.stall;
             // Each step bounded: a peer that stopped reading doesn't hold the caller.
             let r = crate::quic::runtime().block_on(async move {
-                let mut s = within(stall, "opening the message's stream", conn.open_message())
-                    .await?;
+                let mut s =
+                    within(stall, "opening the message's stream", conn.open_message()).await?;
                 for piece in msg.chunks(CHUNK) {
                     within(stall, "sending the message", s.write_all(piece)).await?;
                 }
@@ -226,8 +226,8 @@ impl Channel {
             let Some(conn) = (!conns.is_empty()).then(|| conns.remove(0)) else {
                 // Every one tried; some endpoints never got it (their connection closed
                 // before it went out whole: one of two opened at once, E.12.3; a TCP one
-                // retired): once more to just those, over the device's connections now
-                // (lab N35). Never again to an endpoint it reached.
+                // retired): once more to just those, over the device's connections now.
+                // Never again to an endpoint it reached.
                 let resend = ports.resend();
                 if !std::mem::take(&mut again) || resend.is_empty() {
                     break;
@@ -327,7 +327,7 @@ impl Channel {
         }
         let mut last = None;
         let mut tried: Vec<usize> = Vec::new();
-        // A connection closed under the fetch (one of two opened at once, E.12.3; lab F9):
+        // A connection closed under the fetch (one of two opened at once, E.12.3):
         // once more over the device's connections now, resuming from what is held.
         for pass in 0..2 {
             if pass == 1 {

@@ -126,3 +126,28 @@ test('a link address that is not loopback is refused', async (t) => {
     await ep.close();
   }
 });
+
+/** quicPublic is a list, tried by machines in its order; a single string is refused (§J.2). */
+test('quicPublic takes a list of addresses, shown by the reach; a string is refused', async (t) => {
+  const dir = tempDir(t);
+  const options = (quicPublic) => ({
+    dataDir: path.join(dir, 'site'),
+    publicUrls: ['ws://127.0.0.1:1/idn/link'],
+    quic: '127.0.0.1:0',
+    stun: [],
+    quicPublic,
+  });
+  assert.throws(() => new idn.Endpoint(options('203.0.113.5:29206')), /quicPublic: an array of host:port/);
+  assert.throws(
+    () => new idn.Endpoint(options(['10.8.0.1:29206', 'hub.example.com'])),
+    (e) => /quicPublic/.test(e.message) && e.message.includes('hub.example.com'),
+  );
+  const ep = await idn.Endpoint.open(options(['10.8.0.1:29206', '203.0.113.5:29206']));
+  try {
+    const { reach } = await ep.request('GET', '/api/reach');
+    assert.equal(reach.quic, true);
+    assert.deepEqual(reach.public, ['10.8.0.1:29206', '203.0.113.5:29206']);
+  } finally {
+    await ep.close();
+  }
+});

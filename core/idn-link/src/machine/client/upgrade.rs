@@ -124,7 +124,8 @@ impl LinkClient {
         }
     }
 
-    /// One attempt at the offer: each forwarded address, then hole punching.
+    /// One attempt at the offer: each address offered in turn, one after another (each
+    /// waited for `quic_timeout_s`), then hole punching.
     async fn try_quic(
         &self,
         link: &Link,
@@ -132,17 +133,27 @@ impl LinkClient {
         creds: &Arc<DeviceCreds>,
     ) -> Result<(Link, &'static str), String> {
         let t = offer.timings.clamped();
-        let mut whys = Vec::new();
+        // Addresses that failed alike said once ("QUIC at a, b: no answer …"), so the
+        // reason stays short with several offered.
+        let mut direct: Vec<(String, Vec<&str>)> = Vec::new();
         for a in &offer.quic {
             let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
-            match tokio::time::timeout(t.quic_timeout(), transport::connect_quic(a, tls)).await {
+            let why = match tokio::time::timeout(t.quic_timeout(), transport::connect_quic(a, tls))
+                .await
+            {
                 Ok(Ok(l)) => return Ok((l, "direct")),
-                Ok(Err(e)) => whys.push(format!("QUIC at {a}: {e}")),
-                Err(_) => whys.push(format!(
-                    "QUIC at {a}: no answer (the port isn't forwarded, or UDP is blocked)"
-                )),
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "no answer (the port isn't forwarded, or UDP is blocked)".to_owned(),
+            };
+            match direct.iter_mut().find(|(w, _)| *w == why) {
+                Some((_, at)) => at.push(a.as_str()),
+                None => direct.push((why, vec![a.as_str()])),
             }
         }
+        let mut whys: Vec<String> = direct
+            .into_iter()
+            .map(|(why, at)| format!("QUIC at {}: {why}", at.join(", ")))
+            .collect();
         // One address per family the Site Manager could learn, IPv4 first.
         for p in &offer.punch {
             match self.punch(link, p, offer, creds).await {

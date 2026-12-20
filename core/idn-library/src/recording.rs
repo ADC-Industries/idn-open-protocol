@@ -6,9 +6,8 @@
 //! Such a folder is one item of kind [`KIND`]: its size the folder's total, its time its
 //! newest file's, so a change to any file reads its facts again ([`facts`]). The files in
 //! it are not items of their own and are never probed, thumbnailed or given preview
-//! copies. A recording is never synced between campuses; it is in the cloud backup with
-//! the rest of the library, except while it is being written ([`growing`]). Elsewhere in
-//! the library a `session.json` means nothing.
+//! copies. It is in the cloud backup with the rest of the library, except while it is
+//! being written ([`growing`]). Elsewhere in the library a `session.json` means nothing.
 //!
 //! While it records, the desk keeps [`LOCK`] in the folder ([`mark_growing`],
 //! [`clear_growing`]): the item is `growing`, and it can't be deleted, moved or left out

@@ -734,6 +734,24 @@ impl Store {
         }
     }
 
+    /// Marks the store at `b` restored ([`restored`](Self::restored)), for the host
+    /// that put a backup of the database back, before the program's next start. Opens the
+    /// schema as its program does (its lock taken, so refused with `AddrInUse` while a
+    /// program runs on it, in this process or another), sets the mark and closes again.
+    /// Nothing is made: a schema without the store's tables is an error. `Unsupported`
+    /// on redb (its restores are the program's own commands).
+    pub fn mark_restored(b: &Backend) -> io::Result<()> {
+        match b {
+            Backend::Redb(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "store: only a Postgres store is marked restored (a redb store is restored \
+                 from a snapshot)",
+            )),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(cfg) => pg::Pg::open(&cfg.clone().migrate(false))?.mark_restored(),
+        }
+    }
+
     /// Takes the restore mark away ([`restored`](Self::restored)) once what a restore
     /// needs is done. Nothing on redb.
     pub fn clear_restored(&self) -> io::Result<()> {

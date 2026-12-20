@@ -29,178 +29,8 @@ impl Switcher {
             discovery_server: cfg.discovery_server.clone(),
             ..Default::default()
         })?;
-        let mut program_cfg = fed_output_config(&cfg.name, &cfg.out_codec);
-        program_cfg.listed = cfg.publish_program;
-        let hdr = cfg.hdr != idn_open_protocol::color::Transfer::Sdr;
-        if hdr {
-            // Its colour said with every picture (§E.7), BT.2100.
-            program_cfg.color_info =
-                Some(idn_open_protocol::color::to_hdr::hdr_color_info(cfg.hdr));
-        }
-        let program_out = Arc::new(Output::new(&publisher, program_cfg)?);
-        program_out.set_frame_rate(cfg.fps);
-        let program_hdr = hdr.then(|| hdr_sender::HdrSender::new(program_out.clone(), cfg.hdr));
-        let preview_out = if cfg.preview_output {
-            let o = Output::new(
-                &publisher,
-                output_config(&format!("{} (Preview)", cfg.name)),
-            )?;
-            o.set_frame_rate(cfg.fps);
-            Some(o)
-        } else {
-            None
-        };
-        let multiview_out = if cfg.multiview_output {
-            let o = Output::new(
-                &publisher,
-                OutputConfig::new(&format!("{} (Multiview)", cfg.name)),
-            )?;
-            o.set_frame_rate(multiview_rate(cfg.fps));
-            Some(Arc::new(o))
-        } else {
-            None
-        };
-        // The monitor's sound on the network (§S.25), for a desk's headphones.
-        let monitor_net = Output::new(
-            &publisher,
-            output_config(&format!("{} (Monitor)", cfg.name)),
-        )?;
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                version: 1,
-                program: None,
-                preview: None,
-                kind: Kind::Mix,
-                duration: 1.0,
-                position: 0.0,
-                running: false,
-                ftb: false,
-                ftb_level: 0.0,
-                audio: AudioSource::FollowProgram,
-                gain_db: 0.0,
-                delay_ms: 0,
-                audio_denoise: false,
-                take_feed: false,
-                triggers: Vec::new(),
-                stingers: vec![None; STINGERS],
-                cut_done: false,
-                mixes: BTreeMap::new(),
-                monitor: Monitor::default(),
-                chroma: crate::chroma::ChromaPrefs::default(),
-            }),
-            changed: Condvar::new(),
-            inputs: Mutex::new(BTreeMap::new()),
-            next_id: AtomicU64::new(1),
-            stop: AtomicBool::new(false),
-            captions: Mutex::new(Captions::default()),
-            outs: OutputParts {
-                program_out,
-                program_hdr,
-                preview_out,
-                publisher: publisher.clone(),
-                mix_outs: Mutex::new(BTreeMap::new()),
-                next_mix: AtomicU64::new(1),
-            },
-            mv: MultiviewParts {
-                multiview_out: Mutex::new(multiview_out),
-                multiview_layout: Mutex::new(None),
-                multiview: Mutex::new((0, None)),
-                multiview_wanted: Mutex::new(Instant::now()),
-                multiview_jpeg: Mutex::new(None),
-                thumbs_wanted: Mutex::new(BTreeMap::new()),
-            },
-            layers: LayerParts {
-                scenes: Mutex::new(Arc::new(BTreeMap::new())),
-                globals: Mutex::new(BTreeMap::new()),
-                next_global: AtomicU64::new(1),
-                layer_fades: Mutex::new(BTreeMap::new()),
-            },
-            titling: TitleParts {
-                titles: Mutex::new(BTreeMap::new()),
-                title_texts: Mutex::new(BTreeMap::new()),
-                title_pictures: Mutex::new(BTreeMap::new()),
-                title_set: Mutex::new(()),
-                title_data: Mutex::new(BTreeMap::new()),
-                fonts: Mutex::new(None),
-                title_loader: Mutex::new(None),
-                timers: Mutex::new(BTreeMap::new()),
-                timer_ticks: AtomicU64::new(0),
-            },
-            cams: CameraParts {
-                cameras: Mutex::new(BTreeMap::new()),
-                recalls: Mutex::new(BTreeMap::new()),
-                views: Mutex::new(BTreeMap::new()),
-            },
-            media: MediaParts {
-                slides: Mutex::new(BTreeMap::new()),
-                loader: Mutex::new(None),
-                on_stinger: Mutex::new(None),
-            },
-            comp: GpuParts {
-                #[cfg(feature = "gpu")]
-                gpu_made: Mutex::new(None),
-                #[cfg(feature = "gpu")]
-                gpu_hand: Mutex::new(None),
-                #[cfg(feature = "gpu")]
-                gpu_seed: Mutex::new(None),
-                #[cfg(feature = "gpu")]
-                gpu_filters: Arc::default(),
-                views_on_gpu: AtomicBool::new(false),
-                mixes_on_gpu: AtomicBool::new(false),
-                hdr_path: std::sync::atomic::AtomicU8::new(0),
-                compositor: Mutex::new("CPU".into()),
-                chroma: Mutex::new(ChromaRun::default()),
-            },
-            sound: SoundParts {
-                mixer: Mixer::new(rate, 2, "switcher"),
-                heard: Mutex::new(Vec::new()),
-                tracks: Mutex::new(Vec::new()),
-                preview_mixer: Mixer::new(rate, 2, "switcher preview"),
-                #[cfg(feature = "card")]
-                card: Mutex::new(None),
-            },
-            routing: RoutingParts {
-                routed: Arc::default(),
-                routed_on: Arc::new(AtomicBool::new(false)),
-                routed_delay: Arc::default(),
-                router: Mutex::new(None),
-                receiver: Mutex::new(None),
-                routed_mixer: Mixer::new(rate, FEED_CHANNELS as u16, "switcher routed"),
-                feeds: Mutex::new(BTreeMap::new()),
-                desks: Mutex::new(BTreeMap::new()),
-                node: Mutex::new(None),
-            },
-            sources: SourceLists {
-                text_sources: Mutex::new(Vec::new()),
-                other_sources: Mutex::new(Vec::new()),
-                listed: Mutex::new(None),
-            },
-            monitor: MonitorParts {
-                monitor_mixer: Mixer::new(rate, 2, "switcher monitor"),
-                monitor_net,
-                monitor_out: Mutex::new(MonitorOut::default()),
-                monitor_ready: Condvar::new(),
-                #[cfg(feature = "card")]
-                monitor_card: Mutex::new(None),
-            },
-            clock: ClockParts {
-                frame_clock: Mutex::new(None),
-                source: Mutex::new("own"),
-                own_clock: AtomicBool::new(false),
-                frame_sync: AtomicBool::new(true),
-                own_forced: own_clock_asked(),
-                clock_runs: std::sync::atomic::AtomicU64::new(0),
-                frame_beat: idn_common::heartbeat::Heartbeat::new(),
-                usage: Mutex::new(Arc::default()),
-                frame_us: AtomicU64::new(0),
-                late: AtomicU64::new(0),
-                parts: Default::default(),
-                gpu_parts: Default::default(),
-                scene_parts: Default::default(),
-                worst: Mutex::new(Worst::default()),
-            },
-            cfg,
-        });
+        let outputs = open_outputs(&cfg, &publisher)?;
+        let shared = new_shared(cfg, rate, &publisher, outputs);
         // The routable receiver: routes come from the Node, sound into lanes while chosen.
         if let Some(node) = &shared.cfg.node {
             *shared.routing.node.lock_ok() = Some(node.clone());
@@ -224,56 +54,14 @@ impl Switcher {
         // stopped (else the clock ran on for the life of the process, its output on the
         // network).
         let mut started = StopOnDrop(Some(shared.clone()));
-        let clock = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-switcher-clock".into())
-                // Started again after a panic: the program goes on, the status says how
-                // often (the crash report has why).
-                .spawn(move || {
-                    idn_common::heartbeat::keep_running(
-                        "the switcher's frame clock",
-                        &shared.stop,
-                        &shared.clock.frame_beat,
-                        || frame_clock(&shared),
-                    )
-                })?
-        };
-        let triggers = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-switcher-triggers".into())
-                .spawn(move || triggers_watch(&shared))?
-        };
-        // Desks and IDN Data feeds are found with or without a Node (without one they
-        // were never listed, and a Node that couldn't be reached went unnoticed); only the
-        // desks' sound feeds need it.
-        let desks = {
-            let shared = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("idn-switcher-desks".into())
-                    .spawn(move || watch_desks(&shared))?,
-            )
-        };
-        let filters = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-switcher-filters".into())
-                .spawn(move || filters_tick(&shared))?
-        };
-        let titles = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-switcher-titles".into())
-                .spawn(move || titles_tick(&shared))?
-        };
-        let data = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-switcher-data".into())
-                .spawn(move || data_tick(&shared))?
-        };
+        let Threads {
+            clock,
+            triggers,
+            desks,
+            filters,
+            titles,
+            data,
+        } = spawn_threads(&shared)?;
         started.0 = None;
         Ok(Switcher {
             shared,
@@ -286,6 +74,282 @@ impl Switcher {
             data: Some(data),
         })
     }
+}
+
+/// The program's outputs on the network, opened at the start.
+struct Outputs {
+    program_out: Arc<Output>,
+    program_hdr: Option<hdr_sender::HdrSender>,
+    preview_out: Option<Output>,
+    multiview_out: Option<Arc<Output>>,
+    monitor_net: Output,
+}
+
+/// The program's output (with its HDR sender), the preview's and the multiview's when
+/// asked for, and the monitor's sound, on `publisher`.
+fn open_outputs(cfg: &SwitcherConfig, publisher: &Publisher) -> io::Result<Outputs> {
+    let mut program_cfg = fed_output_config(&cfg.name, &cfg.out_codec);
+    program_cfg.listed = cfg.publish_program;
+    let hdr = cfg.hdr != idn_open_protocol::color::Transfer::Sdr;
+    if hdr {
+        // Its colour said with every picture (§E.7), BT.2100.
+        program_cfg.color_info = Some(idn_open_protocol::color::to_hdr::hdr_color_info(cfg.hdr));
+    }
+    let program_out = Arc::new(Output::new(publisher, program_cfg)?);
+    program_out.set_frame_rate(cfg.fps);
+    let program_hdr = hdr.then(|| hdr_sender::HdrSender::new(program_out.clone(), cfg.hdr));
+    let preview_out = if cfg.preview_output {
+        let o = Output::new(publisher, output_config(&format!("{} (Preview)", cfg.name)))?;
+        o.set_frame_rate(cfg.fps);
+        Some(o)
+    } else {
+        None
+    };
+    let multiview_out = if cfg.multiview_output {
+        let o = Output::new(
+            publisher,
+            OutputConfig::new(&format!("{} (Multiview)", cfg.name)),
+        )?;
+        o.set_frame_rate(multiview_rate(cfg.fps));
+        Some(Arc::new(o))
+    } else {
+        None
+    };
+    // The monitor's sound on the network (§S.25), for a desk's headphones.
+    let monitor_net = Output::new(publisher, output_config(&format!("{} (Monitor)", cfg.name)))?;
+    Ok(Outputs {
+        program_out,
+        program_hdr,
+        preview_out,
+        multiview_out,
+        monitor_net,
+    })
+}
+
+/// The switcher's shared state as it starts: its settings `cfg` (at `rate`), its
+/// `outputs` on `publisher`, nothing on program.
+fn new_shared(
+    cfg: SwitcherConfig,
+    rate: u32,
+    publisher: &Publisher,
+    outputs: Outputs,
+) -> Arc<Shared> {
+    let Outputs {
+        program_out,
+        program_hdr,
+        preview_out,
+        multiview_out,
+        monitor_net,
+    } = outputs;
+    Arc::new(Shared {
+        state: Mutex::new(State {
+            version: 1,
+            program: None,
+            preview: None,
+            kind: Kind::Mix,
+            duration: 1.0,
+            position: 0.0,
+            running: false,
+            ftb: false,
+            ftb_level: 0.0,
+            audio: AudioSource::FollowProgram,
+            gain_db: 0.0,
+            delay_ms: 0,
+            audio_denoise: false,
+            take_feed: false,
+            triggers: Vec::new(),
+            stingers: vec![None; STINGERS],
+            cut_done: false,
+            mixes: BTreeMap::new(),
+            monitor: Monitor::default(),
+            chroma: crate::chroma::ChromaPrefs::default(),
+        }),
+        changed: Condvar::new(),
+        inputs: Mutex::new(BTreeMap::new()),
+        next_id: AtomicU64::new(1),
+        stop: AtomicBool::new(false),
+        captions: Mutex::new(Captions::default()),
+        outs: OutputParts {
+            program_out,
+            program_hdr,
+            preview_out,
+            publisher: publisher.clone(),
+            mix_outs: Mutex::new(BTreeMap::new()),
+            next_mix: AtomicU64::new(1),
+        },
+        mv: MultiviewParts {
+            multiview_out: Mutex::new(multiview_out),
+            multiview_layout: Mutex::new(None),
+            multiview: Mutex::new((0, None)),
+            multiview_wanted: Mutex::new(Instant::now()),
+            multiview_jpeg: Mutex::new(None),
+            thumbs_wanted: Mutex::new(BTreeMap::new()),
+        },
+        layers: LayerParts {
+            scenes: Mutex::new(Arc::new(BTreeMap::new())),
+            globals: Mutex::new(BTreeMap::new()),
+            next_global: AtomicU64::new(1),
+            layer_fades: Mutex::new(BTreeMap::new()),
+        },
+        titling: TitleParts {
+            titles: Mutex::new(BTreeMap::new()),
+            title_texts: Mutex::new(BTreeMap::new()),
+            title_pictures: Mutex::new(BTreeMap::new()),
+            title_set: Mutex::new(()),
+            title_data: Mutex::new(BTreeMap::new()),
+            fonts: Mutex::new(None),
+            title_loader: Mutex::new(None),
+            timers: Mutex::new(BTreeMap::new()),
+            timer_ticks: AtomicU64::new(0),
+        },
+        cams: CameraParts {
+            cameras: Mutex::new(BTreeMap::new()),
+            recalls: Mutex::new(BTreeMap::new()),
+            views: Mutex::new(BTreeMap::new()),
+        },
+        media: MediaParts {
+            slides: Mutex::new(BTreeMap::new()),
+            loader: Mutex::new(None),
+            on_stinger: Mutex::new(None),
+        },
+        comp: GpuParts {
+            #[cfg(feature = "gpu")]
+            gpu_made: Mutex::new(None),
+            #[cfg(feature = "gpu")]
+            gpu_hand: Mutex::new(None),
+            #[cfg(feature = "gpu")]
+            gpu_seed: Mutex::new(None),
+            #[cfg(feature = "gpu")]
+            gpu_filters: Arc::default(),
+            views_on_gpu: AtomicBool::new(false),
+            mixes_on_gpu: AtomicBool::new(false),
+            hdr_path: std::sync::atomic::AtomicU8::new(0),
+            compositor: Mutex::new("CPU".into()),
+            chroma: Mutex::new(ChromaRun::default()),
+        },
+        sound: SoundParts {
+            mixer: Mixer::new(rate, 2, "switcher"),
+            heard: Mutex::new(Vec::new()),
+            tracks: Mutex::new(Vec::new()),
+            preview_mixer: Mixer::new(rate, 2, "switcher preview"),
+            #[cfg(feature = "card")]
+            card: Mutex::new(None),
+        },
+        routing: RoutingParts {
+            routed: Arc::default(),
+            routed_on: Arc::new(AtomicBool::new(false)),
+            routed_delay: Arc::default(),
+            router: Mutex::new(None),
+            receiver: Mutex::new(None),
+            routed_mixer: Mixer::new(rate, FEED_CHANNELS as u16, "switcher routed"),
+            feeds: Mutex::new(BTreeMap::new()),
+            desks: Mutex::new(BTreeMap::new()),
+            node: Mutex::new(None),
+        },
+        sources: SourceLists {
+            text_sources: Mutex::new(Vec::new()),
+            other_sources: Mutex::new(Vec::new()),
+            listed: Mutex::new(None),
+        },
+        monitor: MonitorParts {
+            monitor_mixer: Mixer::new(rate, 2, "switcher monitor"),
+            monitor_net,
+            monitor_out: Mutex::new(MonitorOut::default()),
+            monitor_ready: Condvar::new(),
+            #[cfg(feature = "card")]
+            monitor_card: Mutex::new(None),
+        },
+        clock: ClockParts {
+            frame_clock: Mutex::new(None),
+            source: Mutex::new("own"),
+            own_clock: AtomicBool::new(false),
+            frame_sync: AtomicBool::new(true),
+            own_forced: own_clock_asked(),
+            clock_runs: std::sync::atomic::AtomicU64::new(0),
+            frame_beat: idn_common::heartbeat::Heartbeat::new(),
+            usage: Mutex::new(Arc::default()),
+            frame_us: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            parts: Default::default(),
+            gpu_parts: Default::default(),
+            scene_parts: Default::default(),
+            worst: Mutex::new(Worst::default()),
+        },
+        cfg,
+    })
+}
+
+/// The switcher's threads, started after its state is made.
+struct Threads {
+    clock: std::thread::JoinHandle<()>,
+    triggers: std::thread::JoinHandle<()>,
+    desks: Option<std::thread::JoinHandle<()>>,
+    filters: std::thread::JoinHandle<()>,
+    titles: std::thread::JoinHandle<()>,
+    data: std::thread::JoinHandle<()>,
+}
+
+/// The frame clock and the switcher's other threads started; `Err` when one can't be
+/// (those started already then see `stop`, set by the caller's guard).
+fn spawn_threads(shared: &Arc<Shared>) -> io::Result<Threads> {
+    let clock = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-switcher-clock".into())
+            // Started again after a panic: the program goes on, the status says how
+            // often (the crash report has why).
+            .spawn(move || {
+                idn_common::heartbeat::keep_running(
+                    "the switcher's frame clock",
+                    &shared.stop,
+                    &shared.clock.frame_beat,
+                    || frame_clock(&shared),
+                )
+            })?
+    };
+    let triggers = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-switcher-triggers".into())
+            .spawn(move || triggers_watch(&shared))?
+    };
+    // Desks and IDN Data feeds are found with or without a Node (without one they
+    // were never listed, and a Node that couldn't be reached went unnoticed); only the
+    // desks' sound feeds need it.
+    let desks = {
+        let shared = shared.clone();
+        Some(
+            std::thread::Builder::new()
+                .name("idn-switcher-desks".into())
+                .spawn(move || watch_desks(&shared))?,
+        )
+    };
+    let filters = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-switcher-filters".into())
+            .spawn(move || filters_tick(&shared))?
+    };
+    let titles = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-switcher-titles".into())
+            .spawn(move || titles_tick(&shared))?
+    };
+    let data = {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("idn-switcher-data".into())
+            .spawn(move || data_tick(&shared))?
+    };
+    Ok(Threads {
+        clock,
+        triggers,
+        desks,
+        filters,
+        titles,
+        data,
+    })
 }
 
 /// Sets `stop` (and wakes the threads waiting) when dropped still holding the switcher's

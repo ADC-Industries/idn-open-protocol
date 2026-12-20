@@ -5,7 +5,9 @@ mod off_site;
 use super::*;
 use idn_open_protocol::discovery::{self, BrowseOptions, Source};
 use idn_open_protocol::frame::{Limits, read_frame};
-use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent, InputStats, Transport};
+use idn_open_protocol::input::{
+    ConnectionState, Input, InputConfig, InputEvent, InputStats, Transport,
+};
 use std::net::TcpStream;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

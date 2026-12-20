@@ -122,14 +122,14 @@ mod imp {
             else {
                 return Ok(Table::default());
             };
-            fetch(&mut cursor, job.max_rows)
+            fetch(&mut cursor, job.max_rows, job.cut)
         })();
         // Never keep anything: a read leaves no change behind.
         let _ = c.rollback();
         r
     }
 
-    fn fetch(cursor: &mut impl Cursor, max_rows: usize) -> Result<Table, Fail> {
+    fn fetch(cursor: &mut impl Cursor, max_rows: usize, cut: bool) -> Result<Table, Fail> {
         let n = cursor.num_result_cols().map_err(|e| classify(&e))? as u16;
         let mut t = Table::default();
         let mut types = Vec::new();
@@ -138,9 +138,14 @@ mod imp {
                 .push(cursor.col_name(i).map_err(|e| classify(&e))?);
             types.push(cursor.col_data_type(i).map_err(|e| classify(&e))?);
         }
+        t.types = types.iter().map(type_name).collect();
         let mut bad_cols: Vec<String> = Vec::new();
         while let Some(mut row) = cursor.next_row().map_err(|e| classify(&e))? {
             if t.rows.len() >= max_rows {
+                if cut {
+                    t.cut = true;
+                    break;
+                }
                 return Err(Fail::Error(format!(
                     "more than {max_rows} rows; narrow the query"
                 )));
@@ -189,6 +194,13 @@ mod imp {
         }
     }
 
+    /// A column's type by name, without its sizes.
+    fn type_name(ty: &DataType) -> String {
+        let d = format!("{ty:?}");
+        let name = d.split([' ', '{', '(']).next().unwrap_or("");
+        name.to_ascii_lowercase()
+    }
+
     /// One value as JSON: numbers as numbers, bits as booleans, binary as base64, the rest
     /// (text, dates and times) as the driver gives them. `false`: it couldn't be read as it
     /// is (a null or a lossy text instead).
@@ -199,10 +211,7 @@ mod imp {
             | DataType::LongVarbinary { .. } => {
                 let mut b = Vec::new();
                 return Ok(if row.get_binary(col, &mut b).map_err(|e| classify(&e))? {
-                    (
-                        Json::String(idn_common::text::base64(&b)),
-                        true,
-                    )
+                    (Json::String(idn_common::text::base64(&b)), true)
                 } else {
                     (Json::Null, true)
                 });

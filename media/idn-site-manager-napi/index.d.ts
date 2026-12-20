@@ -2,7 +2,7 @@
 // Field names in answers are the engine's own (snake_case), as the sidecar's HTTP API
 // gives them; the options are camelCase.
 
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 
 export interface EndpointOptions {
@@ -14,8 +14,13 @@ export interface EndpointOptions {
   link?: string;
   /** UDP for the link's QUIC upgrade (`0.0.0.0:29206`); off unless set. */
   quic?: string;
-  /** Where machines reach the QUIC port, `host:port` as forwarded. */
-  quicPublic?: string;
+  /**
+   * Where machines reach the QUIC port: `host:port` addresses (as forwarded, a VPN's), in
+   * the order machines try them, at most 8. Put the address most machines reach first.
+   * `'*:port'` stands for this endpoint's public address as STUN learns it, with that
+   * port (a forwarded port on an address that changes).
+   */
+  quicPublic?: string[];
   /** STUN servers for hole punching (with `quic` only). */
   stun?: string[];
   /** Machine links wait for the first applyRevocations() after each start (default true). */
@@ -28,6 +33,31 @@ export interface EndpointOptions {
   maxBlockingThreads?: number;
   /** The store in the application's Postgres; the database file in `dataDir` unless set. */
   store?: StoreOptions;
+  /**
+   * The proxies (IP addresses) in front of the application whose forwarded-address headers
+   * (`X-Forwarded-For`, …) are believed, beside loopback (the application's own server, as
+   * handleUpgrade() forwards): a machine's address is then the client they saw. Unless set,
+   * loopback and the process's `IDN_TRUST_PROXY` (comma-separated addresses).
+   */
+  trustProxy?: string[];
+  /**
+   * The name the endpoint's log lines start with (`[name] …`), to tell several endpoints'
+   * lines apart. Unless set, its `store.schema` when its store is in Postgres, else the last
+   * part of `dataDir`.
+   */
+  name?: string;
+  /**
+   * IDN Voice for this endpoint's site (default false): its users, audit and state
+   * (`dataDir/voice/`, or the schema `<store.schema>__voice`) are this endpoint's. Served
+   * at `/voice` on the link's loopback port (forward it with handleRequest() and
+   * handleUpgrade(), behind the application's TLS); its API in process too
+   * (`request('GET', '/voice/api/channels')`, the endpoint's key an administrator there).
+   * No HTTPS port of its own: handsets use the WebSocket at `/voice/ws` through the
+   * application's HTTPS, and with `quic` set Voice's QUIC too (ALPN `idn-voice/1` on that
+   * UDP port, its own certificate pinned: voiceInfo()'s `link`). Voice that can't start is
+   * logged and voiceInfo() says `enabled: false`; the endpoint runs on.
+   */
+  voice?: boolean;
 }
 
 /** An endpoint's store in Postgres. `dataDir` is still needed (keys and files). */
@@ -55,6 +85,8 @@ export interface StoreOptions {
 
 export interface EndpointInfo {
   running: boolean;
+  /** The name its log lines start with. */
+  name: string;
   dataDir: string;
   publicUrls: string[];
   /** `127.0.0.1:41234`: where the machines' link is served (null before start). */
@@ -62,7 +94,38 @@ export interface EndpointInfo {
   linkHost: string | null;
   linkPort: number | null;
   caFingerprint: string | null;
+  /** The `voice` option: Voice at `/voice` on the link's port. */
+  voice: boolean;
   version: string;
+}
+
+/**
+ * Where phones find an endpoint's Voice (`GET /api/voice`, idn-site-manager.md §SM.12):
+ * `{ enabled: false }` while it doesn't run.
+ */
+export interface VoiceInfo {
+  enabled: boolean;
+  /**
+   * Voice's base addresses (its API under them, its WebSocket at `…/ws`): the process's
+   * `IDN_VOICE_URLS` if set, then each of `publicUrls` as `https://HOST/voice`
+   * (`ws://` ones as `http://`).
+   */
+  urls?: string[];
+  /** Voice's own HTTPS port and the certificate to pin: never on an endpoint. */
+  https?: string;
+  cert_sha256?: string;
+  /**
+   * Voice over the link's QUIC (with `quic`, while the site's `link` setting is on): the
+   * UDP port as bound; `addrs`, `host:port` each, as handsets dial them: each `publicUrls`
+   * host as the QUIC port is reached from outside where `quicPublic` or the router's
+   * mapping names it, else at `port`, then those other outside addresses, the machine's
+   * name last; `cert_sha256` the certificate to pin there (`AA:BB:…`, stable across
+   * restarts: kept in `dataDir/voice/`).
+   */
+  link?: { port: number; addrs: string[]; cert_sha256: string };
+  latency?: 'standard' | 'low' | 'datagram';
+  /** The channels with `talkback` on. */
+  talkback?: string[];
 }
 
 export type Tags = Record<string, string>;
@@ -104,7 +167,31 @@ export interface ItemMessage {
 export type KnownEvent =
   | 'joined' | 'recovered' | 'revoked' | 'revocations_applied' | 'online' | 'offline'
   | 'dead_letter' | 'linked' | 'version' | 'request' | 'join_requested' | 'join_code_burned'
-  | 'clock_unlocked' | 'probe_link' | 'audit' | 'note';
+  | 'clock_unlocked' | 'probe_link' | 'audit' | 'note' | 'compat_changed';
+
+/**
+ * A machine's version compatibility changed (`Machine.compat.status`), told once per change:
+ * never at a link whose status is the same as before. A machine's first link is told only
+ * when its status isn't `ok` (`from` is then `unknown`). Its `level` is `warning` unless
+ * `to` is `ok`.
+ */
+export interface CompatChangedEvent extends EventMessage {
+  event: 'compat_changed';
+  fingerprint: string;
+  machine: string;
+  name: string;
+  tags: Tags;
+  /** The status before, and now. */
+  from: CompatStatus;
+  to: CompatStatus;
+  /** Its version now, and before (null: none given). */
+  version: string | null;
+  previous_version: string | null;
+  /** What to show a person, unless `to` is `ok`. */
+  reason: string | null;
+}
+
+export type CompatStatus = 'ok' | 'too_old' | 'too_new' | 'unknown';
 
 /**
  * A journal event (the site's one event log, idn-site-manager.md §SM.7.5): keep the last `n`
@@ -284,7 +371,7 @@ export interface Machine {
   version: string;
   /** Its version against this Site Manager's; null without a link record. */
   compat: null | {
-    status: 'ok' | 'too_old' | 'too_new' | 'unknown';
+    status: CompatStatus;
     machine: string | null;
     engine: string;
     min: string;
@@ -315,7 +402,24 @@ export interface Health {
   machines: number;
   online: number;
   inbox_waiting: number | null;
+  /** The age of the oldest item waiting, ms; null when none waits (or the inbox can't be read). */
+  inbox_oldest_age_ms: number | null;
+  /** Each machine with items waiting, the one whose oldest is oldest first. */
+  inbox_by_machine: InboxMachine[];
   stream_connected: boolean;
+}
+
+/** One machine's items waiting in the inbox (`Health.inbox_by_machine`). */
+export interface InboxMachine {
+  fingerprint: string;
+  /** Its name on the link; null without a record. */
+  name: string | null;
+  /** Items not yet acknowledged. */
+  waiting: number;
+  /** Their size in the inbox, bytes. */
+  bytes: number;
+  /** The age of its oldest, ms. */
+  oldest_age_ms: number | null;
 }
 
 export declare class Endpoint {
@@ -326,7 +430,10 @@ export declare class Endpoint {
   info(): EndpointInfo;
   readonly linkAddress: { host: string | null; port: number | null };
 
-  /** A request to the engine's API (`/api/…`); rejects with IdnError for a non-2xx status. */
+  /**
+   * A request to the engine's API (`/api/…`; with `voice`, Voice's `/voice/api/…` too, as
+   * an administrator); rejects with IdnError for a non-2xx status.
+   */
   request(method: string, path: string, body?: unknown, opts?: { text?: string; file?: string }): Promise<any>;
 
   stream(opts?: StreamOptions): EventStream;
@@ -378,8 +485,24 @@ export declare class Endpoint {
   snapshot(dir: string): Promise<Record<string, unknown>>;
   audit(opts?: { after?: number; n?: number }): Promise<unknown[]>;
 
-  /** Hands an `/idn/link` WebSocket upgrade from the application's HTTP server to this endpoint. */
+  /** Where phones find Voice (`voice` option); `{ enabled: false }` without it. */
+  voiceInfo(): Promise<VoiceInfo>;
+
+  /**
+   * Hands an `/idn/link` WebSocket upgrade (with `voice`, `/voice/ws` too) from the
+   * application's HTTP server to this endpoint. X-Forwarded-For gets the peer added;
+   * X-Forwarded-Proto is `https` when the request came over this server's own TLS, else
+   * as received.
+   */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
+
+  /**
+   * Hands a plain HTTP request for `/voice/…` from the application's HTTP server to this
+   * endpoint's loopback port and its answer back, with the same forwarded headers as
+   * handleUpgrade(). The path is `req.originalUrl` when set, else `req.url`: the whole
+   * path, `/voice` included.
+   */
+  handleRequest(req: IncomingMessage, res: ServerResponse): void;
 
   /**
    * Stops cleanly within 10 s; `closed`: whether the database was closed by then. A start()
@@ -397,16 +520,30 @@ export declare class Endpoint {
  * process or another, whatever its store (close() it first).
  *
  * For an endpoint whose store is the database file in `dataDir` only. One whose `store` is
- * in Postgres is restored by restoring the database, then marking it restored before the
- * next start (in that endpoint's schema:
- * `INSERT INTO meta (key, value) VALUES ('restored', '1') ON CONFLICT (key) DO NOTHING;`):
- * a folder whose database was moved into Postgres
+ * in Postgres is restored by restoring the database, then markRestored() before the next
+ * start: a folder whose database was moved into Postgres
  * (`site.redb.moved` in it) is refused; one whose state was in Postgres from its first
  * start can't be told from the folder, so don't restore a snapshot into it (its files
  * come back from the database at the next start).
  */
 export declare function restoreSnapshot(from: string, dataDir: string, opts?: { replace?: boolean }): Promise<number>;
+/**
+ * Marks an endpoint's store in Postgres restored, once its database was put back from a
+ * backup and before the endpoint starts again: at that start the stream gets a new id and
+ * every unused enrolment token is voided. `store` is the endpoint's own `store` option (its
+ * URL and schema are what count; nothing is made). Rejects while an endpoint runs on that
+ * schema, in this process or another (close it first), and for a schema without the
+ * store's tables. Marking twice is marking once.
+ */
+export declare function markRestored(store: StoreOptions): Promise<void>;
 export declare function setLogMode(mode: 'json' | 'plain' | 'off'): void;
+/**
+ * IDN's programs folder for the whole process: where an endpoint's Voice finds
+ * `idn-codec` (its channels as sources, its IEM feeds) as it starts; unless set, the
+ * folder of Node.js's own executable. Set it before the first endpoint with `voice`
+ * starts. Once per process: false when it was set already.
+ */
+export declare function setProgramsDir(dir: string): boolean;
 export declare const version: string;
 /** `linux-x64-musl`, `linux-arm64-gnu`, …: the addon file this process loads. */
 export declare function platformTag(): string;

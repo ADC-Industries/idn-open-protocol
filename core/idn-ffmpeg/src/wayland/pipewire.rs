@@ -26,7 +26,8 @@ pub(super) type Cb = Option<unsafe extern "C" fn()>;
 pub(super) struct StreamEvents {
     pub(super) version: u32,
     pub(super) destroy: Cb,
-    pub(super) state_changed: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, *const c_char)>,
+    pub(super) state_changed:
+        Option<unsafe extern "C" fn(*mut c_void, c_int, c_int, *const c_char)>,
     pub(super) control_info: Cb,
     pub(super) io_changed: Cb,
     pub(super) param_changed: Option<unsafe extern "C" fn(*mut c_void, u32, *const u8)>,
@@ -124,16 +125,19 @@ pub(super) struct Lib {
     pub(super) thread_loop_unlock: unsafe extern "C" fn(*mut c_void),
     pub(super) thread_loop_destroy: unsafe extern "C" fn(*mut c_void),
     pub(super) context_new: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
-    pub(super) context_connect_fd: unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) -> *mut c_void,
+    pub(super) context_connect_fd:
+        unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) -> *mut c_void,
     pub(super) context_destroy: unsafe extern "C" fn(*mut c_void),
     pub(super) core_disconnect: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub(super) properties_new_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    pub(super) stream_new: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void,
+    pub(super) stream_new:
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void,
     pub(super) stream_add_listener:
         unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const StreamEvents, *mut c_void),
     pub(super) stream_connect:
         unsafe extern "C" fn(*mut c_void, c_int, u32, c_int, *mut *const u8, u32) -> c_int,
-    pub(super) stream_update_params: unsafe extern "C" fn(*mut c_void, *mut *const u8, u32) -> c_int,
+    pub(super) stream_update_params:
+        unsafe extern "C" fn(*mut c_void, *mut *const u8, u32) -> c_int,
     pub(super) stream_dequeue_buffer: unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer,
     pub(super) stream_queue_buffer: unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int,
     pub(super) stream_destroy: unsafe extern "C" fn(*mut c_void),

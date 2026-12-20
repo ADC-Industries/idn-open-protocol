@@ -124,19 +124,7 @@ impl Console {
             "render" => self.render(v).map(|_| ()),
             "render_cancel" => self.render_cancel(v["id"].as_u64()),
             "soundcheck" => self.soundcheck(v["name"].as_str()),
-            "soundcheck_transport" => {
-                use crate::record::Transport;
-                match v["action"].as_str().unwrap_or("") {
-                    "play" => self.soundcheck_transport(Transport::Play),
-                    "pause" => self.soundcheck_transport(Transport::Pause),
-                    "locate" => self.soundcheck_transport(Transport::Locate(
-                        v["seconds"].as_f64().unwrap_or(0.0),
-                    )),
-                    "loop" => self
-                        .soundcheck_transport(Transport::Loop(v["on"].as_bool().unwrap_or(true))),
-                    _ => Err("action: play, pause, locate or loop".into()),
-                }
-            }
+            "soundcheck_transport" => self.command_soundcheck_transport(v),
             "soundcheck_loop" => self.soundcheck_loop(v),
             // The track player (§M.32).
             "player_load" => self.player_command(cmd, v),
@@ -155,45 +143,13 @@ impl Console {
             // Its source and/or its delay (ms, §M.15): what isn't given stays (an `output`
             // with only a delay patched the output to nothing, silencing it).
             "output" => match num("out") {
-                Some(o) => {
-                    if v.get("source").is_none() && v.get("delay").is_none() {
-                        return Err("output: a source and/or a delay (ms)".into());
-                    }
-                    // The source checked before the delay is set: a refused one changes
-                    // nothing (the delay stayed, with an error).
-                    let src = match v.get("source") {
-                        Some(src) => {
-                            let src = src.as_str().ok_or("source: text")?;
-                            self.output_source_ok(src)?;
-                            Some(src)
-                        }
-                        None => None,
-                    };
-                    if let Some(d) = v.get("delay") {
-                        self.output_delay(o, d.as_f64().ok_or("delay: ms")?)?;
-                    }
-                    match src {
-                        Some(src) => self.patch_output(o, src),
-                        None => Ok(()),
-                    }
-                }
+                Some(o) => self.command_output(o, v),
                 None => Err("out: the desk output, from 1".into()),
             },
             "desk" => self.desk(v),
             // An X32 preamp behind a channel (§M.23.1): not a setting of the desk's.
             "preamp" => match num("n") {
-                Some(n) => {
-                    let flag = |k: &str| match &v[k] {
-                        Value::Null => Ok(None),
-                        Value::Bool(b) => Ok(Some(*b)),
-                        _ => Err(format!("{k}: true or false")),
-                    };
-                    let gain = match &v["gain_db"] {
-                        Value::Null => None,
-                        g => Some(g.as_f64().ok_or("gain_db: dB, -12 to 60")? as f32),
-                    };
-                    self.preamp(n, gain, flag("phantom")?, flag("invert")?)
-                }
+                Some(n) => self.command_preamp(n, v),
                 None => Err("n: the channel, from 1".into()),
             },
             "preset_save" => match num("n") {
@@ -276,45 +232,7 @@ impl Console {
                 None => Err("names: the snapshots, in order".into()),
             },
             "snapshot_recall" => {
-                let sc = &v["scope"];
-                // Channels: a list, true or absent (all), false (none); anything else is
-                // refused ("channels": false recalled every channel).
-                let channels = match &sc["channels"] {
-                    Value::Null | Value::Bool(true) => None,
-                    Value::Bool(false) => Some(Vec::new()),
-                    Value::Array(a) => Some(
-                        a.iter()
-                            .map(|n| n.as_u64().filter(|&n| n >= 1).map(|n| n as usize))
-                            .collect::<Option<Vec<_>>>()
-                            .ok_or("scope channels: numbers from 1")?,
-                    ),
-                    _ => return Err("scope channels: a list, true or false".into()),
-                };
-                let flag = |k: &str| match &sc[k] {
-                    Value::Null => Ok(true),
-                    Value::Bool(b) => Ok(*b),
-                    _ => Err(format!("scope {k}: true or false")),
-                };
-                let parts = match &sc["parts"] {
-                    Value::Null => None,
-                    p => Some(
-                        serde_json::from_value::<Vec<crate::engine::RecallPart>>(p.clone())
-                            .map_err(|_| {
-                                "scope parts: a list of levels, sends, processing, inputs, names"
-                            })?,
-                    ),
-                };
-                let fade_s = match &v["fade_s"] {
-                    Value::Null => None,
-                    f => Some(f.as_f64().ok_or("fade_s: seconds, 0 to 10")? as f32),
-                };
-                let scope = SnapshotRecallScope {
-                    channels,
-                    buses: flag("buses")?,
-                    outputs: flag("outputs")?,
-                    parts,
-                    fade_s,
-                };
+                let scope = recall_scope(v)?;
                 self.snapshot_recall_scoped(&name(), &scope)
             }
             "snapshot_delete" => self.snapshot_delete(&name()),
@@ -332,6 +250,58 @@ impl Console {
             "plugin_window" => self.plugin_editor(v).map(|_| ()),
             other => Err(format!("no command {other:?}")),
         }
+    }
+
+    /// `soundcheck_transport`: the virtual soundcheck's play, pause, locate or loop.
+    fn command_soundcheck_transport(&self, v: &Value) -> Result<(), String> {
+        use crate::record::Transport;
+        match v["action"].as_str().unwrap_or("") {
+            "play" => self.soundcheck_transport(Transport::Play),
+            "pause" => self.soundcheck_transport(Transport::Pause),
+            "locate" => {
+                self.soundcheck_transport(Transport::Locate(v["seconds"].as_f64().unwrap_or(0.0)))
+            }
+            "loop" => self.soundcheck_transport(Transport::Loop(v["on"].as_bool().unwrap_or(true))),
+            _ => Err("action: play, pause, locate or loop".into()),
+        }
+    }
+
+    /// `output` on desk output `o`: its source and/or its delay.
+    fn command_output(&self, o: usize, v: &Value) -> Result<(), String> {
+        if v.get("source").is_none() && v.get("delay").is_none() {
+            return Err("output: a source and/or a delay (ms)".into());
+        }
+        // The source checked before the delay is set: a refused one changes
+        // nothing (the delay stayed, with an error).
+        let src = match v.get("source") {
+            Some(src) => {
+                let src = src.as_str().ok_or("source: text")?;
+                self.output_source_ok(src)?;
+                Some(src)
+            }
+            None => None,
+        };
+        if let Some(d) = v.get("delay") {
+            self.output_delay(o, d.as_f64().ok_or("delay: ms")?)?;
+        }
+        match src {
+            Some(src) => self.patch_output(o, src),
+            None => Ok(()),
+        }
+    }
+
+    /// `preamp` on channel `n`: its gain, phantom power and polarity, where given.
+    fn command_preamp(&self, n: usize, v: &Value) -> Result<(), String> {
+        let flag = |k: &str| match &v[k] {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(*b)),
+            _ => Err(format!("{k}: true or false")),
+        };
+        let gain = match &v["gain_db"] {
+            Value::Null => None,
+            g => Some(g.as_f64().ok_or("gain_db: dB, -12 to 60")? as f32),
+        };
+        self.preamp(n, gain, flag("phantom")?, flag("invert")?)
     }
 
     /// Changes channel `n` (1-based) by a JSON merge patch of its settings
@@ -519,7 +489,7 @@ impl Console {
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
     /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`,
     /// `feedback`, `record_format`, `recordings_place`, `edit_history_max`,
-    /// `edit_cut_fade_ms`, `osc_client_keep_s`.
+    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`.
     /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
     /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
@@ -696,6 +666,17 @@ impl Console {
                         )
                     })?;
             }
+            // How late a block may start before the desk counts itself behind, ms.
+            if let Some(v) = patch.get("behind_ms") {
+                use crate::desk::{BEHIND_MS_MAX, BEHIND_MS_MIN};
+                s.behind_ms = v
+                    .as_f64()
+                    .map(|ms| ms as f32)
+                    .filter(|ms| (BEHIND_MS_MIN..=BEHIND_MS_MAX).contains(ms))
+                    .ok_or_else(|| {
+                        format!("behind_ms: {BEHIND_MS_MIN} to {BEHIND_MS_MAX} ms")
+                    })?;
+            }
             // The X32 whose preamps the desk controls (§M.23.1): "", "auto", an address.
             if let Some(a) = patch.get("x32").and_then(|x| x.get("address")) {
                 let a = a.as_str().ok_or("x32 address: text")?.trim();
@@ -724,6 +705,49 @@ impl Console {
             Ok(())
         })
     }
+}
+
+/// `snapshot_recall`'s scope: the channels, buses, outputs and parts recalled, and the
+/// fade.
+fn recall_scope(v: &Value) -> Result<SnapshotRecallScope, String> {
+    let sc = &v["scope"];
+    // Channels: a list, true or absent (all), false (none); anything else is
+    // refused ("channels": false recalled every channel).
+    let channels = match &sc["channels"] {
+        Value::Null | Value::Bool(true) => None,
+        Value::Bool(false) => Some(Vec::new()),
+        Value::Array(a) => Some(
+            a.iter()
+                .map(|n| n.as_u64().filter(|&n| n >= 1).map(|n| n as usize))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("scope channels: numbers from 1")?,
+        ),
+        _ => return Err("scope channels: a list, true or false".into()),
+    };
+    let flag = |k: &str| match &sc[k] {
+        Value::Null => Ok(true),
+        Value::Bool(b) => Ok(*b),
+        _ => Err(format!("scope {k}: true or false")),
+    };
+    let parts = match &sc["parts"] {
+        Value::Null => None,
+        p => Some(
+            serde_json::from_value::<Vec<crate::engine::RecallPart>>(p.clone())
+                .map_err(|_| "scope parts: a list of levels, sends, processing, inputs, names")?,
+        ),
+    };
+    let fade_s = match &v["fade_s"] {
+        Value::Null => None,
+        f => Some(f.as_f64().ok_or("fade_s: seconds, 0 to 10")? as f32),
+    };
+    let scope = SnapshotRecallScope {
+        channels,
+        buses: flag("buses")?,
+        outputs: flag("outputs")?,
+        parts,
+        fade_s,
+    };
+    Ok(scope)
 }
 
 /// A desk output's source as the output patch takes it, or why not.
@@ -902,6 +926,7 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "edit_history_max",
     "edit_cut_fade_ms",
     "osc_client_keep_s",
+    "behind_ms",
 ];
 
 /// A `desk` patch without those keys given as null.

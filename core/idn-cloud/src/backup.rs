@@ -1,8 +1,8 @@
 //! The nightly copy ([`Backup`]): some folders ([`Job`]) of one machine copied to a remote
 //! ([`Plan`]) in the hours they may be ([`Plan::from_hour`]–[`Plan::to_hour`], local
-//! time), at the speed they may take ([`Plan::limit`], shared with the library's sync on
-//! the same machine and changed as a copy runs: [`Speed`]), one after the other, each once
-//! a night.
+//! time), at the speed they may take ([`Plan::limit`], shared with the other copies on the
+//! same machine and changed as a copy runs: [`Speed`]), one after the other, each once a
+//! night.
 //!
 //! In the remote, under the plan's folder, each job of each machine has a folder of its
 //! own, `JOB/MACHINE` ([`Plan::machine`], made by [`machine_folder`]: the machine's name
@@ -87,7 +87,7 @@ pub struct Plan {
     pub from_hour: u8,
     pub to_hour: u8,
     /// The most it may send a second, as rclone writes it (`5M`); empty: no limit. Shared
-    /// on a machine by the backup's copy and the library's sync ([`Speed`]).
+    /// by the copies sending on a machine ([`Speed`]).
     pub limit: String,
     /// Days files deleted or replaced here are kept in the remote's `removed`.
     pub keep_days: u32,
@@ -359,9 +359,9 @@ impl Backup {
         Backup::start_sharing(after, work, plan, before, speed)
     }
 
-    /// [`Backup::start_after`], at `speed` (the plan's, shared with the library's sync
-    /// here: [`crate::SyncKeeper::speed`]) instead of the plan's own limit: its rclone
-    /// takes a share while it copies, and a change of it as it runs.
+    /// [`Backup::start_after`], at `speed` (the plan's, held by the caller from one copy to
+    /// the next) instead of the plan's own limit: its rclone takes a share while it copies,
+    /// and a change of it as it runs.
     pub fn start_sharing(
         after: Option<Stopping>,
         work: PathBuf,

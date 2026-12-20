@@ -64,19 +64,19 @@ test('the files are sealed under the key, and only that key opens them', { skip,
   const next = '22'.repeat(32);
   let n = 0;
   const fresh = () => path.join(dir, `d${n++}`);
-  const refused = (store) =>
+  const refused = (store, why) =>
     assert.rejects(
       open(t, fresh(), { schema: s, ...store }),
-      (e) => !e.message.includes(key) && !e.message.includes(next),
+      (e) => why.test(e.message) && !e.message.includes(key) && !e.message.includes(next),
     );
 
   const ep = await open(t, fresh(), { schema: s, key });
   const ca = ep.info().caFingerprint;
   await ep.close();
 
-  // No key, or another: refused, and nothing is changed by the try.
-  await refused({});
-  await refused({ key: next });
+  // No key, or another: refused, saying which, and nothing is changed by the try.
+  await refused({}, /a key is needed/);
+  await refused({ key: next }, /another key/);
   // The key again, from an empty folder: the same site.
   const same = await open(t, fresh(), { schema: s, key });
   assert.equal(same.info().caFingerprint, ca);
@@ -86,7 +86,7 @@ test('the files are sealed under the key, and only that key opens them', { skip,
   const moved = await open(t, fresh(), { schema: s, key: next, keyOld: key });
   assert.equal(moved.info().caFingerprint, ca);
   await moved.close();
-  await refused({ key });
+  await refused({ key }, /another key/);
   // The old key alone (here: the one in use) unseals; after that no key is needed.
   const opened = await open(t, fresh(), { schema: s, keyOld: next });
   assert.equal(opened.info().caFingerprint, ca);
@@ -110,4 +110,54 @@ test('a snapshot is never restored into a running endpoint on Postgres', { skip,
   await assert.rejects(idn.restoreSnapshot(from, dataDir, { replace: true }), /stop the Site Manager first/);
   assert.deepEqual(fs.readdirSync(dataDir).sort(), before);
   await ep.close();
+});
+
+test('a restored database is marked by markRestored(), never while its endpoint runs', { skip, timeout: 120000 }, async (t) => {
+  const dir = tempDir(t);
+  const s = schema('m');
+  const store = { url, migrate: true, schema: s };
+  const ep = await open(t, path.join(dir, 'a'), { schema: s });
+  const before = (await ep.events()).stream;
+  await assert.rejects(idn.markRestored(store), /in use/);
+  await ep.close();
+
+  await idn.markRestored(store);
+  // Twice is once.
+  await idn.markRestored(store);
+  // Its next start renews what a restore must: a new stream id.
+  const again = await open(t, path.join(dir, 'b'), { schema: s });
+  const after = (await again.events()).stream;
+  assert.notEqual(after, before);
+  await again.close();
+  // The mark taken at that start: the one after keeps the stream.
+  const third = await open(t, path.join(dir, 'c'), { schema: s });
+  assert.equal((await third.events()).stream, after);
+  await third.close();
+
+  // A schema the store never made: refused, nothing made in it.
+  await assert.rejects(idn.markRestored({ url, schema: schema('none') }), /no store tables/);
+});
+
+test("the database's own words come with a failed start, never the URL", { skip, timeout: 60000 }, async (t) => {
+  let other;
+  try {
+    other = new URL(url);
+  } catch {
+    t.skip('IDN_TEST_POSTGRES is not a URL');
+    return;
+  }
+  other.pathname = `/idn_no_such_database_${Date.now().toString(36)}`;
+  const dir = tempDir(t);
+  await assert.rejects(
+    idn.Endpoint.open({
+      dataDir: path.join(dir, 'site'),
+      publicUrls: ['ws://127.0.0.1:1/idn/link'],
+      store: { url: other.toString(), migrate: true, schema: schema('w') },
+    }),
+    (e) =>
+      /does not exist/.test(e.message) &&
+      /3D000/.test(e.message) &&
+      !e.message.includes('://') &&
+      (!other.password || !e.message.includes(other.password)),
+  );
 });

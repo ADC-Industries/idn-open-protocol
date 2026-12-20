@@ -105,53 +105,61 @@ pub(crate) fn request(
     kind: &str,
     v: &Value,
 ) -> Option<Result<Value, String>> {
+    use crate::server::refuse_unknown_fields as check;
     Some(match kind {
-        kinds::DUPLICATES => {
+        kinds::DUPLICATES => check(kind, v, &["prefer_holder", "kinds"]).map(|()| {
             let only = v["kinds"].as_array().map(|_| strings(&v["kinds"]));
-            Ok(lib.duplicates(v["prefer_holder"].as_str(), only.as_deref()))
-        }
+            lib.duplicates(v["prefer_holder"].as_str(), only.as_deref())
+        }),
         kinds::MERGE => {
-            let by = v["by"]
-                .as_str()
-                .map(str::trim)
-                .filter(|b| !b.is_empty())
-                .map_or_else(
-                    || {
-                        if who.user.is_empty() {
-                            "?".to_owned()
-                        } else {
-                            who.user.clone()
-                        }
-                    },
-                    str::to_owned,
-                );
-            // (Over the site: the machine it came from too, as a delete says.)
-            let by = if who.machine.is_empty() {
-                by
-            } else {
-                format!("{} ({by})", who.machine)
-            };
-            lib.merge(
-                who,
-                v["keep"].as_str().unwrap_or(""),
-                &strings(&v["drop"]),
-                &by,
-                v["holder"].as_str(),
-                v["confirm"] == true,
-            )
+            check(kind, v, &["keep", "drop", "by", "holder", "confirm"]).and_then(|()| {
+                let by = v["by"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map_or_else(
+                        || {
+                            if who.user.is_empty() {
+                                "?".to_owned()
+                            } else {
+                                who.user.clone()
+                            }
+                        },
+                        str::to_owned,
+                    );
+                // (Over the site: the machine it came from too, as a delete says.)
+                let by = if who.machine.is_empty() {
+                    by
+                } else {
+                    format!("{} ({by})", who.machine)
+                };
+                lib.merge(
+                    who,
+                    v["keep"].as_str().unwrap_or(""),
+                    &strings(&v["drop"]),
+                    &by,
+                    v["holder"].as_str(),
+                    v["confirm"] == true,
+                )
+            })
         }
         // (A program on the library's machine: the site's own request is answered before
         // it comes here.)
-        kinds::RESTORE => lib
-            .restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
-            .map(|e| json!({"id": e.id, "path": e.path})),
-        kinds::REPLACED => Ok(lib.replaced(who, v["of"].as_str())),
-        kinds::REPLACED_RESTORE => lib.replaced_restore(
-            who,
-            v["id"].as_str().unwrap_or(""),
-            Rev::of(v),
-            v["holder"].as_str(),
-        ),
+        kinds::RESTORE => check(kind, v, &["id"]).and_then(|()| {
+            lib.restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
+                .map(|e| json!({"id": e.id, "path": e.path}))
+        }),
+        kinds::REPLACED => check(kind, v, &["of"]).map(|()| lib.replaced(who, v["of"].as_str())),
+        kinds::REPLACED_RESTORE => {
+            check(kind, v, &["id", "rev", "overwrite", "holder"]).and_then(|()| {
+                lib.replaced_restore(
+                    who,
+                    v["id"].as_str().unwrap_or(""),
+                    Rev::of(v),
+                    v["holder"].as_str(),
+                )
+            })
+        }
         _ => return None,
     })
 }
@@ -293,7 +301,7 @@ impl LibraryServer {
     ) -> Result<Value, String> {
         // (The facts locked before the index, as everywhere.)
         let meta = self.meta();
-        let facts = self.facts.lock_ok();
+        let facts = self.known.facts.lock_ok();
         let mut ix = self.index.lock_ok();
         let r = ix.replaced.get(id).cloned().ok_or(NO_SUCH_VERSION)?;
         let by = who.label();
@@ -468,13 +476,11 @@ impl Index {
             if items.len() < 2 {
                 continue;
             }
-            // One that may travel first (none is merged into one that stays here), then
-            // held by the preferred holder, then in most sets, then the oldest.
+            // Held by the preferred holder first, then in most sets, then the oldest.
             let suggest = items
                 .iter()
                 .min_by_key(|e| {
                     (
-                        e.local_only(),
                         !preferred(e.id.as_str()),
                         std::cmp::Reverse(sets_of(e.id.as_str()).len()),
                         e.added,
@@ -523,11 +529,6 @@ impl Index {
         }
         if d.kind == crate::recording::KIND || k.kind == crate::recording::KIND {
             return Some("a recording isn't merged".into());
-        }
-        // (Merged into one that stays here, a synced item would be gone at the other
-        // campuses: kept the other way round, nothing is lost.)
-        if k.local_only() && !d.local_only() {
-            return Some("the item kept stays on this campus (an export): keep the other".into());
         }
         let (Some(a), Some(b)) = (&k.sha256, &d.sha256) else {
             return Some("its SHA-256 isn't worked out yet: try again shortly".into());

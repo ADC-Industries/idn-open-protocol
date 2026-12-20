@@ -24,21 +24,21 @@ impl Desk {
     /// (its delay line and filters held sound from before the mute), faded in.
     pub(super) fn rest_banks(&mut self, input: &[Vec<f32>], active: &[bool]) {
         let n = self.settings.channels.len();
-        if self.resting.len() != n {
-            self.ch_silent = vec![0; n];
-            self.ch_muted = vec![0; n];
-            self.resting = vec![false; n];
-            self.rested_muted = vec![false; n];
-            self.rest_stale = vec![false; n];
+        if self.rest.resting.len() != n {
+            self.rest.ch_silent = vec![0; n];
+            self.rest.ch_muted = vec![0; n];
+            self.rest.resting = vec![false; n];
+            self.rest.rested_muted = vec![false; n];
+            self.rest.rest_stale = vec![false; n];
         }
-        if self.tapped.0 != self.settings_gen || self.tapped.1.len() != n {
+        if self.rest.tapped.0 != self.patching.settings_gen || self.rest.tapped.1.len() != n {
             // (Its list reused: every fader move is a new generation, on the clock thread.)
-            let mut t = std::mem::take(&mut self.tapped.1);
+            let mut t = std::mem::take(&mut self.rest.tapped.1);
             t.clear();
             t.resize(n, false);
             // (The output patch as parsed with the settings: code review, parsed again
             // here on the clock thread before.)
-            for tap in &self.patch.1 {
+            for tap in &self.patching.patch.1 {
                 if let Tap::Pre(c) | Tap::Input(c) | Tap::PreEq(c) | Tap::PostEq(c) | Tap::Post(c) =
                     *tap
                     && let Some(x) = t.get_mut(c.wrapping_sub(1))
@@ -47,7 +47,7 @@ impl Desk {
                 }
             }
             // The IEM flow's channels (§M.26), sent whatever their fader and mute.
-            for &i in self.iem.iter() {
+            for &i in self.patching.iem.iter() {
                 if let Some(x) = t.get_mut(i) {
                     *x = true;
                 }
@@ -68,13 +68,13 @@ impl Desk {
                     }
                 }
             }
-            self.tapped = (self.settings_gen, t);
+            self.rest.tapped = (self.patching.settings_gen, t);
         }
         let zero = |v: Option<&Vec<f32>>| v.is_none_or(|v| v.iter().all(|&x| x == 0.0));
         for i in 0..n {
             let muted = self.muted(i);
-            self.ch_muted[i] = if muted {
-                self.ch_muted[i].saturating_add(1)
+            self.rest.ch_muted[i] = if muted {
+                self.rest.ch_muted[i].saturating_add(1)
             } else {
                 0
             };
@@ -83,9 +83,10 @@ impl Desk {
             let b = (own.input_b > 0)
                 .then(|| input.get(own.input_b - 1))
                 .flatten();
-            let quiet = zero(input.get(src.wrapping_sub(1))) && zero(b) && zero(self.prev.get(i));
-            self.ch_silent[i] = if quiet {
-                self.ch_silent[i].saturating_add(1)
+            let quiet =
+                zero(input.get(src.wrapping_sub(1))) && zero(b) && zero(self.lineup.prev.get(i));
+            self.rest.ch_silent[i] = if quiet {
+                self.rest.ch_silent[i].saturating_add(1)
             } else {
                 0
             };
@@ -97,33 +98,35 @@ impl Desk {
             let chans = bank..(bank + BANK).min(n);
             let rests = chans.clone().all(|i| {
                 let l = s.lead_of(i);
-                if self.tapped.1[i]
-                    || self.tapped.1.get(l).is_some_and(|t| *t)
-                    || self.analyze == Some(i)
+                if self.rest.tapped.1[i]
+                    || self.rest.tapped.1.get(l).is_some_and(|t| *t)
+                    || self.metering.analyze == Some(i)
                     || s.channels[l].solo
                     || talk == Some(i)
-                    || self.chains.contains_key(&channel_chain(l))
+                    || self.inserts.chains.contains_key(&channel_chain(l))
                 {
                     return false;
                 }
                 !active[i]
-                    || self.ch_muted[i] >= self.mute_rest
-                    || self.ch_silent[i] >= self.rest_after
+                    || self.rest.ch_muted[i] >= self.mute_rest
+                    || self.rest.ch_silent[i] >= self.rest_after
             });
             for i in chans {
-                if rests && !self.resting[i] {
-                    self.rested_muted[i] = self.ch_muted[i] > 0;
+                if rests && !self.rest.resting[i] {
+                    self.rest.rested_muted[i] = self.rest.ch_muted[i] > 0;
                     // (A silent rest begins after 10 s of silence through the strip.)
-                    self.rest_stale[i] =
-                        self.ch_muted[i] > 0 && self.ch_silent[i] < self.rest_after;
+                    self.rest.rest_stale[i] =
+                        self.rest.ch_muted[i] > 0 && self.rest.ch_silent[i] < self.rest_after;
                 } else if rests {
                     // While resting, its input metered as long as it is muted.
-                    self.rested_muted[i] = self.ch_muted[i] > 0;
-                } else if self.resting[i] && (self.rest_stale[i] || self.ch_muted[i] > 0) {
+                    self.rest.rested_muted[i] = self.rest.ch_muted[i] > 0;
+                } else if self.rest.resting[i]
+                    && (self.rest.rest_stale[i] || self.rest.ch_muted[i] > 0)
+                {
                     // Waking with old sound in its strip, or muted (its gains, frozen at
                     // rest, would let the first moment through): afresh, faded in.
                     // (In place: its lists and delay lines kept, nothing made or freed here.)
-                    let st = &mut self.strips[i];
+                    let st = &mut self.chans.strips[i];
                     st.start_afresh(&s.channels[s.lead_of(i)], hz);
                     st.fade_in = channel_fade(hz);
                     // Its suppressor kept, not made again on the clock thread (
@@ -135,17 +138,18 @@ impl Desk {
                     }
                 }
                 if !rests {
-                    self.rested_muted[i] = false;
-                    self.rest_stale[i] = false;
+                    self.rest.rested_muted[i] = false;
+                    self.rest.rest_stale[i] = false;
                 }
-                self.resting[i] = rests;
+                self.rest.resting[i] = rests;
             }
         }
     }
 
     /// The banks at rest now (§M.24), for the state and tests.
     pub fn resting_banks(&self) -> usize {
-        self.resting
+        self.rest
+            .resting
             .chunks(BANK)
             .filter(|b| !b.is_empty() && b[0])
             .count()

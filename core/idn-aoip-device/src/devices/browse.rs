@@ -16,7 +16,7 @@ pub(crate) const KNOWN_FOR: Duration = Duration::from_secs(45);
 /// A device that answered reads is kept this long after its last answer (three re-reads
 /// missed), whatever mDNS says.
 pub(crate) const ANSWERED_KEEPS: Duration = Duration::from_secs(90);
-/// Channels asked for (only while a device refuses the channel reads, lab lt18).
+/// Channels asked for (only while a device refuses the channel reads).
 pub(crate) const CHANNELS_EVERY: Duration = Duration::from_secs(30);
 
 /// Asks for `_netaudio-arc._udp` every 10 s and takes every answer heard on the mDNS port

@@ -456,13 +456,6 @@ impl Library {
         self.keep(op)
     }
 
-    /// The library's sync size limit changed through the keeper (`{"mb"?}`, MB; 0: none;
-    /// none given: as it is): `{"sync_max_mb"}` now. A file over it isn't copied between
-    /// campuses unless asked for.
-    pub fn sync_max_mb(&self, v: &Value) -> Result<Value, String> {
-        self.keep(json!({"op": "sync_max_mb", "mb": v["mb"]}))
-    }
-
     /// Gives item `id` a title (empty: its file's name) and tags: the item now.
     pub fn set_item(&self, id: &str, title: &str, tags: &[String]) -> Result<Value, String> {
         self.keep(json!({"op": "set", "id": id, "title": title, "tags": tags}))

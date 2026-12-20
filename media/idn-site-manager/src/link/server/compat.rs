@@ -58,6 +58,18 @@ fn reason(st: Status, machine: &str) -> Option<String> {
     }
 }
 
+/// Whether a machine's status changed with its hello: `(from, to)` when it did, `was`
+/// the version it had before (empty: none yet, shown as `unknown`) and `now` the one its
+/// hello gave. A first version that is `ok` is no change worth telling: a machine just
+/// joined, of a version this Site Manager works with.
+pub(crate) fn status_change(was: &str, now: &str) -> Option<(Status, Status)> {
+    let (from, to) = (status(was), status(now));
+    if from == to || (was.is_empty() && to == Status::Ok) {
+        return None;
+    }
+    Some((from, to))
+}
+
 /// A machine's compatibility as the API shows it: `status`, the machine's version
 /// (`machine`, null if it never said one), this Site Manager's (`engine`), the range it
 /// works with (`min`, `max`) and, unless `ok`, a `reason` to show.
@@ -83,8 +95,15 @@ impl SiteManager {
     /// After a machine's hello was taken (`m` its record with the version just
     /// given, `was` the version it had before): a status other than `ok`, or one that
     /// changed, logged and, as a sidecar, journalled as a `version` event. The first
-    /// link after joining (`was` empty) is a change only if not `ok`.
+    /// link after joining (`was` empty) is a change only if not `ok`. A status that
+    /// changed ([`status_change`]) is journalled once more as a `compat_changed` event,
+    /// with the status before and after: never at a link whose status is the same.
     pub(super) fn version_linked(&self, m: &Machine, was: &str) {
+        if self.sidecar().is_some()
+            && let Some((from, to)) = status_change(was, &m.version)
+        {
+            self.journal(compat_changed(m, was, from, to));
+        }
         let now = status(&m.version);
         let before = (!was.is_empty()).then(|| status(was));
         if now == Status::Ok && before.is_none_or(|b| b == Status::Ok) {
@@ -93,7 +112,7 @@ impl SiteManager {
         let compat = compat_json(&m.version);
         // Logged once per change, not at every reconnect of a machine left as it is.
         if before != Some(now) || was != m.version {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: {} ({}): version {}{}",
                 m.name,
                 if m.version.is_empty() {
@@ -131,6 +150,35 @@ impl SiteManager {
     }
 }
 
+/// The `compat_changed` event of machine `m` (its record with the version just given),
+/// whose status went from `from` (at version `was`) to `to`.
+fn compat_changed(m: &Machine, was: &str, from: Status, to: Status) -> serde_json::Value {
+    let who = if m.name.is_empty() {
+        m.fingerprint.as_str()
+    } else {
+        m.name.as_str()
+    };
+    let level = if to == Status::Ok { "info" } else { "warning" };
+    serde_json::json!({
+        "event": "compat_changed",
+        "fingerprint": m.fingerprint,
+        "machine": m.topic,
+        "name": m.name,
+        "tags": m.tags,
+        "from": from.as_str(),
+        "to": to.as_str(),
+        "version": (!m.version.is_empty()).then_some(m.version.as_str()),
+        "previous_version": (!was.is_empty()).then_some(was),
+        "reason": reason(to, &m.version),
+        "level": level,
+        "text": format!(
+            "{who}: version compatibility {} (was {})",
+            to.as_str(),
+            from.as_str()
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +202,97 @@ mod tests {
             NEWEST_SERIES,
             "NEWEST_SERIES isn't the engine's series"
         );
+    }
+
+    #[test]
+    fn a_status_change_is_told_once() {
+        // The same status at the next link: nothing.
+        assert_eq!(status_change(ENGINE, ENGINE), None);
+        assert_eq!(status_change("0.3.1", "0.3.2"), None);
+        assert_eq!(status_change("", ""), None);
+        // A first version that works: nothing; one that doesn't: from `unknown`.
+        assert_eq!(status_change("", ENGINE), None);
+        assert_eq!(
+            status_change("", "0.3.1"),
+            Some((Status::Unknown, Status::TooOld))
+        );
+        // Updated into the range, or out of it.
+        assert_eq!(
+            status_change("0.3.1", ENGINE),
+            Some((Status::TooOld, Status::Ok))
+        );
+        assert_eq!(
+            status_change(ENGINE, "0.5.0"),
+            Some((Status::Ok, Status::TooNew))
+        );
+        assert_eq!(
+            status_change("not a version", ENGINE),
+            Some((Status::Unknown, Status::Ok))
+        );
+    }
+
+    /// As a sidecar, a change is journalled once with both statuses; a link with the
+    /// same status adds no `compat_changed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_status_change_is_journalled() {
+        let d = idn_common::testing::TempDir::new("idn-sm-compat-changed");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            quic: None,
+            mqtt: None,
+            stun: Vec::new(),
+            sidecar: Some(SidecarOptions::default()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let from = sm.journal_last().unwrap();
+        let mut m = Machine {
+            fingerprint: "cd".repeat(32),
+            name: "old-one".into(),
+            topic: "old-one".into(),
+            tags: Default::default(),
+            enrolled_ms: 1,
+            last_seen_ms: 1,
+            version: ENGINE.into(),
+            carrier: String::new(),
+            revoked: false,
+            left: false,
+            online: None,
+        };
+        // Updated from a version too old into the range.
+        let me = sm.clone();
+        let m2 = m.clone();
+        tokio::task::spawn_blocking(move || me.version_linked(&m2, "0.3.1"))
+            .await
+            .unwrap();
+        // Linked again as it is: no change.
+        let (me, m2) = (sm.clone(), m.clone());
+        tokio::task::spawn_blocking(move || me.version_linked(&m2, ENGINE))
+            .await
+            .unwrap();
+        m.version = "0.5.0".into();
+        let (me, m2) = (sm.clone(), m.clone());
+        tokio::task::spawn_blocking(move || me.version_linked(&m2, ENGINE))
+            .await
+            .unwrap();
+        let changes: Vec<serde_json::Value> = sm
+            .journal_after(from, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["event"] == "compat_changed")
+            .collect();
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(changes[0]["fingerprint"], m.fingerprint.as_str());
+        assert_eq!(changes[0]["from"], "too_old");
+        assert_eq!(changes[0]["to"], "ok");
+        assert_eq!(changes[0]["previous_version"], "0.3.1");
+        assert_eq!(changes[0]["level"], "info");
+        assert_eq!(changes[1]["from"], "ok");
+        assert_eq!(changes[1]["to"], "too_new");
+        assert_eq!(changes[1]["version"], "0.5.0");
+        assert_eq!(changes[1]["level"], "warning");
+        sm.shutdown().await;
     }
 
     #[test]

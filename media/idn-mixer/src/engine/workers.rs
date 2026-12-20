@@ -6,7 +6,7 @@ use super::*;
 mod clock;
 mod routing;
 mod switchers;
-pub(super) use clock::{WorstLate, run};
+pub(super) use clock::{Behind, WorstLate, run};
 use routing::*;
 pub(super) use routing::{feed_outputs, send_feeds, send_routes, update_routed};
 use switchers::*;
@@ -306,7 +306,7 @@ pub(super) fn change_settings(
     let mut s = (*now).clone();
     f(&mut s)?;
     let s = s.normalised(n, outputs);
-    let iem_meter_hz = s.iem_meter_hz;
+    let (iem_meter_hz, behind_ms) = (s.iem_meter_hz, s.behind_ms);
     // The suppressors it turns on made first, the desk let go; the effect units of
     // a new kind, the output patch and the IEM lanes too. What they replace is
     // freed below, the desk let go.
@@ -320,6 +320,7 @@ pub(super) fn change_settings(
     super::moves::changed(sh, &now);
     // Mirrored in this edit's turn: two edits racing can't leave it the older one's.
     sh.iem_meter_hz.store(iem_meter_hz, Ordering::Relaxed);
+    sh.behind.set_threshold_ms(behind_ms);
     drop(old);
     drop(now);
     Ok(())
@@ -347,6 +348,49 @@ mod late_tests {
         assert_eq!(w.worst(), 80);
         w.note(900, false);
         assert_eq!(w.worst(), 900);
+    }
+
+    /// Falling behind: blocks past the threshold one after another are one time, a block
+    /// on time ends it; the worst of all and of the newest time, the time behind in
+    /// frames; the frames run counted apart.
+    #[test]
+    fn blocks_behind_one_after_another_count_once() {
+        use super::Behind;
+        let b = Behind::new(5.0);
+        let mut run = false;
+        // At the threshold: not behind.
+        assert!(!b.note(5_000, 128, &mut run));
+        assert!(b.note(9_000, 128, &mut run));
+        assert!(b.note(12_000, 128, &mut run));
+        assert!(b.note(6_000, 128, &mut run));
+        b.ran(4 * 128);
+        let s = b.state(48_000);
+        assert_eq!(
+            (s.count, s.worst_ms, s.last_ms, s.threshold_ms),
+            (1, 12.0, 12.0, 5.0)
+        );
+        assert!(s.now);
+        assert_eq!(b.take_round_worst_ms(), 12.0);
+        assert_eq!(b.take_round_worst_ms(), 0.0);
+        assert!((s.total_ms - 3.0 * 128.0 * 1000.0 / 48_000.0).abs() < 1e-9);
+        assert_eq!(b.samples_run(), 512);
+        // On time, then behind again (skipped blocks, 60 ms late): a second time, its
+        // own latest.
+        assert!(!b.note(100, 128, &mut run));
+        assert!(!b.state(48_000).now);
+        assert!(b.note(60_000, 10 * 128, &mut run));
+        let s = b.state(48_000);
+        assert_eq!((s.count, s.worst_ms, s.last_ms), (2, 60.0, 60.0));
+        assert!(!b.note(0, 128, &mut run));
+        assert!(b.note(7_000, 128, &mut run));
+        let s = b.state(48_000);
+        assert_eq!((s.count, s.worst_ms, s.last_ms), (3, 60.0, 7.0));
+        // The threshold raised: what was behind is on time now.
+        b.set_threshold_ms(10.0);
+        assert!(!b.note(7_000, 128, &mut run));
+        assert_eq!(b.state(48_000).threshold_ms, 10.0);
+        // Skipped blocks don't count as run.
+        assert_eq!(b.samples_run(), 512);
     }
 }
 

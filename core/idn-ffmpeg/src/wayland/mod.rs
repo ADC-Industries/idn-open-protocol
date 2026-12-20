@@ -28,6 +28,7 @@ mod portal;
 mod rgba;
 mod stream;
 
+pub use direct::{DirectInfo, DirectStream, direct_available};
 use pipewire::*;
 pub use portal::{
     Grant, PortalInput, ask, ask_with_control, is_wayland, remote_desktop_available, save_token,
@@ -35,7 +36,6 @@ pub use portal::{
 };
 use rgba::*;
 pub use stream::{ScreenStream, ShareDevice, Shot};
-pub use direct::{DirectInfo, DirectStream, direct_available};
 
 /// The moment (monotonic ns) a desktop's picture was captured: the time the desktop gave
 /// it (`pts`: PipeWire's buffer header, the capture protocol's presentation time; ns on
@@ -75,7 +75,12 @@ mod tests {
         assert_eq!(c.modifier, Some(0));
         assert!(c.modifiers.is_empty());
         // Shared memory: no modifier.
-        assert_eq!(pod::parse_format_full(&pod::enum_format()).unwrap().modifier, None);
+        assert_eq!(
+            pod::parse_format_full(&pod::enum_format())
+                .unwrap()
+                .modifier,
+            None
+        );
         assert_eq!(pod::buffers_dmabuf().len() % 8, 0);
     }
 
@@ -173,7 +178,12 @@ mod tests {
             (pod::RGBX, false),
             (pod::RGBA, false),
         ] {
-            let Shot::Memory { data, stride, bgr: b } = to_shot(fmt, &src, 1, 2, 8, None) else {
+            let Shot::Memory {
+                data,
+                stride,
+                bgr: b,
+            } = to_shot(fmt, &src, 1, 2, 8, None)
+            else {
                 panic!("in memory")
             };
             assert_eq!((&*data, stride, b), (&src[..], 8, bgr), "format {fmt}");
@@ -187,7 +197,10 @@ mod tests {
         let Shot::Memory { data, stride, bgr } = to_shot(pod::XRGB, &src, 1, 2, 8, None) else {
             panic!("in memory")
         };
-        assert_eq!((&*data, stride, bgr), (&[2, 3, 4, 255, 6, 7, 8, 255][..], 4, false));
+        assert_eq!(
+            (&*data, stride, bgr),
+            (&[2, 3, 4, 255, 6, 7, 8, 255][..], 4, false)
+        );
     }
 
     /// A desktop's picture is stamped when the desktop captured it, when it says so
@@ -199,8 +212,16 @@ mod tests {
         assert_eq!(captured(Some(came), came), came);
         assert_eq!(captured(None, came), came, "no header");
         assert_eq!(captured(Some(0), came), came, "a header left empty");
-        assert_eq!(captured(Some(came - 2_000_000_000), came), came, "another clock");
-        assert_eq!(captured(Some(came + 1_000_000), came), came, "not in the future");
+        assert_eq!(
+            captured(Some(came - 2_000_000_000), came),
+            came,
+            "another clock"
+        );
+        assert_eq!(
+            captured(Some(came + 1_000_000), came),
+            came,
+            "not in the future"
+        );
         // The buffers' header asked for: a whole number of 8-byte words.
         assert_eq!(pod::meta_header().len() % 8, 0);
     }

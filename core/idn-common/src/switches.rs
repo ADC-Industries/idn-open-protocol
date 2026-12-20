@@ -637,7 +637,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_QUIC_PUBLIC",
         Value,
-        "Site Manager: the host:port forwarded to its QUIC port, offered to machines on the WebSocket (idn-link.md §L.4.4)",
+        "Site Manager: the public host:port addresses of its QUIC port, comma separated (at most 8), offered in this order to machines on the WebSocket (idn-link.md §L.4.4)",
     ),
     s(
         "IDN_RCLONE",
@@ -814,7 +814,7 @@ pub const ALL: &[Switch] = &[
     s(
         "IDN_STUN",
         Value,
-        "Site Manager: STUN servers for hole punching, comma separated (default stun.cloudflare.com:3478; off: none, idn-link.md §L.4.4)",
+        "Site Manager: STUN servers for hole punching, comma separated (default stun.cloudflare.com:3478, stun.l.google.com:19302; off: none, idn-link.md §L.4.4)",
     ),
     s(
         "IDN_SUPERVISED",

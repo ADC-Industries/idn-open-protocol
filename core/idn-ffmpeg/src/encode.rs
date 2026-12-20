@@ -1003,7 +1003,9 @@ mod p216_tests {
             for r in 0..ch {
                 let (a, b) = (2 * r, (2 * r + 1).min(h - 1));
                 for c in 0..cw {
-                    out.push((c422[a * cw + c] as u32 + c422[b * cw + c] as u32).div_ceil(2) as u16);
+                    out.push(
+                        (c422[a * cw + c] as u32 + c422[b * cw + c] as u32).div_ceil(2) as u16,
+                    );
                 }
             }
             out

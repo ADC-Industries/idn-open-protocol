@@ -31,6 +31,7 @@ fn job(conn: &str, sql: &str, params: Vec<serde_json::Value>) -> Job {
         init: vec![],
         each: vec![],
         max_rows: 1000,
+        cut: false,
     }
 }
 

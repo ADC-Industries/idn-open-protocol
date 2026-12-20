@@ -237,9 +237,6 @@ fn a_sets_entries_folders_and_layout_come_back() {
             item: Some("00000000000000b2".into()),
             data: Some(json!({"slides": [1, 2, {"#1": "x"}], "deadbeefdeadbeef": null})),
             rev: 3,
-            conflict_of: None,
-            conflict_by: None,
-            chosen_at: 1_765_000_000_200,
             changed: 1_765_000_000_100,
         },
     );
@@ -250,8 +247,6 @@ fn a_sets_entries_folders_and_layout_come_back() {
             kind: "playlist".into(),
             name: "Songs".into(),
             rev: 1,
-            conflict_of: Some(e1.into()),
-            conflict_by: Some("00000000000000c1".into()),
             ..Default::default()
         },
     );
@@ -545,4 +540,72 @@ fn a_sets_parts_cut_short_are_left_out() {
     assert_eq!(back.sets[SID], kept);
     assert_eq!(back.sets[SID].entries[&e(2)].name, "Entry 2");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Records older versions wrote, with fields no longer kept (an item's `away`, an entry's
+/// `conflict_of`, `conflict_by` and `chosen_at`, a set's `gone_at`, the `sync_max_mb`
+/// setting), still load: those fields left out, an item whose file wasn't held here left
+/// out and counted, gone from the files at the next write.
+#[test]
+fn old_records_load() {
+    let d = dir("old-records");
+    let (a, b, c, sid) = (
+        "00000000000000a1",
+        "00000000000000b2",
+        "00000000000000c3",
+        "5e70000000000001",
+    );
+    let item = |id: &str, path: &str, extra: Value| {
+        let mut v = entry(id, path).to_json();
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    let set = json!({"id": sid, "name": "Sunday", "items": [a, b], "children": [], "rev": 2,
+    "gone_at": [{"campus": "00000000000000d4", "name": "Other", "at": 1}],
+    "entries": [
+        {"id": "e000000000000001", "kind": "presentation", "name": "Welcome", "rev": 3,
+            "chosen_at": 1_765_000_000_200u64},
+        {"id": "e000000000000002", "kind": "presentation", "name": "Welcome", "rev": 1,
+            "conflict_of": "e000000000000001", "conflict_by": "00000000000000d4"}
+    ]});
+    let snapshot = json!({"seq": 7, "trash_days": 0, "roots": {}, "top_sets": [sid],
+        "sync_max_mb": 5,
+        "items": [item(a, "a.mp4", json!({"too_big": true})),
+            item(b, "b.mp4", json!({"away": true}))],
+        "trash": [], "marks": {}, "gone": [], "sets": [set], "aliases": {}, "replaced": []});
+    let mut bytes = INDEX_MAGIC.to_vec();
+    bytes.extend_from_slice(&frame(&snapshot));
+    std::fs::write(d.join(META_DIR).join(crate::index::INDEX_FILE), bytes).unwrap();
+    // In the journal: one more not held here, and one held here before let go of.
+    let mut j = JOURNAL_MAGIC.to_vec();
+    j.extend_from_slice(&frame(
+        &json!({"item": item(c, "c.mp4", json!({"away": true}))}),
+    ));
+    j.extend_from_slice(&frame(
+        &json!({"item": item(a, "a.mp4", json!({"away": true}))}),
+    ));
+    j.extend_from_slice(&frame(&json!({"item": item(a, "a.mp4", json!({}))})));
+    std::fs::write(d.join(META_DIR).join(JOURNAL_FILE), j).unwrap();
+    let ix = Index::load(&d).unwrap();
+    assert_eq!(ix.items.keys().collect::<Vec<_>>(), [a]);
+    assert_eq!(ix.not_held_count(), 2);
+    let s = &ix.sets[sid];
+    assert_eq!(s.entries.len(), 2);
+    assert!(s.to_json().get("gone_at").is_none());
+    for e in s.entries.values() {
+        let v = e.to_json();
+        for k in ["conflict_of", "conflict_by", "chosen_at"] {
+            assert!(v.get(k).is_none(), "{k}: {v}");
+        }
+    }
+    assert!(ix.meta_json().get("sync_max_mb").is_none());
+    // Written (whole, as the next write is), and read again: nothing left to leave out.
+    ix.save().unwrap();
+    let again = Index::load(&d).unwrap();
+    assert_eq!(again.not_held_count(), 0);
+    assert_eq!(again.items.keys().collect::<Vec<_>>(), [a]);
+    assert!(again.items[a].to_json().get("too_big").is_none());
+    assert_eq!(again.sets[sid].entries.len(), 2);
 }

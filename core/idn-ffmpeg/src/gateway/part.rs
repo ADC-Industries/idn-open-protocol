@@ -413,7 +413,11 @@ mod tests {
             let first = |s: usize| *w.0.iter().find(|x| x.0 == s).unwrap();
             let (t1, t2) = (first(1), first(2));
             assert_eq!(t1.1, 0);
-            assert_eq!((t2.1, t2.3), (0, t1.3), "the second track starts with the first");
+            assert_eq!(
+                (t2.1, t2.3),
+                (0, t1.3),
+                "the second track starts with the first"
+            );
         }
     }
 
@@ -430,7 +434,13 @@ mod tests {
         // After the pause the program goes on 10 s later: the part's time carries on.
         let later: Vec<Arc<Pkt>> = program(2)
             .into_iter()
-            .map(|p| pkt(p.video, p.pts + if p.video { 900_000 } else { 480_000 }, p.key))
+            .map(|p| {
+                pkt(
+                    p.video,
+                    p.pts + if p.video { 900_000 } else { 480_000 },
+                    p.key,
+                )
+            })
             .collect();
         let n = w.0.len();
         for p in later {
@@ -458,14 +468,23 @@ mod tests {
         part.pause();
         let later: Vec<Arc<Pkt>> = program(2)
             .into_iter()
-            .map(|p| pkt(p.video, p.pts + if p.video { 900_000 } else { 480_000 }, p.key))
+            .map(|p| {
+                pkt(
+                    p.video,
+                    p.pts + if p.video { 900_000 } else { 480_000 },
+                    p.key,
+                )
+            })
             .collect();
         let n = w.0.len();
         for p in later {
             part.take(p, true, none, true, &mut w).unwrap();
         }
         let first_v = w.0[n..].iter().find(|x| x.0 == 0).unwrap();
-        let first_a = w.0[n..].iter().find(|x| x.0 == 1).expect("sound after the pause");
+        let first_a = w.0[n..]
+            .iter()
+            .find(|x| x.0 == 1)
+            .expect("sound after the pause");
         assert_eq!(first_a.1, (last_v + 3_000) * 48_000 / 90_000);
         assert!(first_v.1 >= last_v + 3_000 && first_v.1 < last_v + 3_000 + 3_000);
     }

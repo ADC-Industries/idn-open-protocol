@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod handlers;
+use handlers::*;
+
 /// A picture to show: its Y'CbCr planes, turned into RGB by the GPU as it draws (they
 /// were converted to RGBA here first: 12% of a core at 1080p30 and twice the upload),
 /// or RGBA where an HDR picture was tone-mapped (on the GPU, else on the CPU).
@@ -342,365 +345,93 @@ pub fn run(
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("idn-display-in".into())
-        .spawn(move || {
-            let sound = link.sound.lock_ok().clone();
-            let mut asked = channels_asked(cfg.audio.is_some(), sound.as_ref());
-            let make = || InputConfig {
-                receiver_name: cfg.receiver_name.clone(),
-                secure: cfg.secure.clone(),
-                discovery_server: cfg.discovery_server.clone(),
-                // The newest picture only: a late one is dropped, not shown late.
-                skip_late: true,
-                // For games: none waiting behind the one being shown.
-                queue: if cfg.game {
-                    2
-                } else {
-                    InputConfig::new("").queue
-                },
-                gpu: cfg.gpu.clone(),
-                // SpeedHQ's inverse DCT on the GPU, its pictures left there (§E.27):
-                // the CPU only reads the bitstream. `IDN_DISPLAY_GPU_DECODE=0`: decoded
-                // on the CPU (to compare).
-                coefficients: cfg.gpu.is_some()
-                    && idn_common::switches::on("IDN_DISPLAY_GPU_DECODE"),
-                // Sound handed over a little before its moment, played there by time or
-                // by level ([`lane_ms`]); pictures by time a refresh and a little early.
-                sync: cfg.sync.clone().map(|s| {
-                    let s = s.with_audio_lead(SOUND_LEAD);
-                    match cfg.lead {
-                        Some(l) => s.with_lead(l),
-                        None => s,
-                    }
-                }),
-                // The source's requests are shown (below): `identify/1` announced.
-                identify: true,
-                // Only the channels played: none without a sound card.
-                audio_channels: asked.clone(),
-                ..InputConfig::new(&cfg.source)
-            };
-            // Tried again while it can't open (the screen said "connecting" for ever
-            // with this thread gone).
-            let failed = |e: &std::io::Error| link.seen.lock_ok().reason = e.to_string();
-            let Some(input) = open_kept(&cfg.source, make, &stop, failed) else {
-                return;
-            };
-            let input = Arc::new(input);
-            *link.input.lock_ok() = Some(input.clone());
-            if cfg.game && !idn_common::rt::audio_this_thread() {
-                eprintln!(
-                    "idn-display: no real-time priority here (an rtprio limit or RealtimeKit)"
-                );
-            }
-            let playback = cfg.audio.as_ref().and_then(|d| {
-                let pc = idn_audio::PlaybackConfig {
-                    device: Some(d.clone()).filter(|d| !d.is_empty() && d != "default"),
-                    latency_ms: SOUND_MS,
-                    max_correction_ppm: 1000.0,
-                    device_buffer: None,
-                    ..Default::default()
-                };
-                match idn_audio::Playback::start(&pc) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        eprintln!("idn-display: sound card {d:?}: {e}");
-                        None
-                    }
-                }
-            });
-            let lane = playback.as_ref().map(|p| p.lane());
-            // When the lane's figures were last put in what was seen, and when the last
-            // sound block came.
-            let mut sound_said: Option<std::time::Instant> = None;
-            let mut sound_last: Option<std::time::Instant> = None;
-            let mut on_gpu_said = false;
-            let mut unshown_said = false;
-            // A picture too large for the GPU's buffers on the CPU alone; every one once the
-            // GPU fails (one 8K picture kept a display on the CPU for good: A2).
-            let mut tone = ToneOnGpu::new(cfg.gpu_software);
-            let mut recon = match &cfg.gpu {
-                Some(h) => idn_shq_gpu::OrCpu::adopt(h),
-                None => idn_shq_gpu::OrCpu::new(None),
-            };
-            while !stop.load(Ordering::Relaxed) {
-                if let Some(i) = input.take_identify() {
-                    identify(&cfg.source, i);
-                }
-                // The sound stopped (the pictures may go on): its figures are no longer
-                // said (§D.8.7: only while it plays; a lane that wasn't there was shown
-                // locked and playing).
-                if sound_stopped(sound_last, std::time::Instant::now()) {
-                    sound_last = None;
-                    sound_said = None;
-                    link.seen.lock_ok().sound = None;
-                }
-                // Other channels chosen (or the card didn't start): asked for from now on.
-                let want = channels_asked(lane.is_some(), link.sound.lock_ok().as_ref());
-                if want != asked {
-                    input.set_audio_channels(want.clone());
-                    asked = want;
-                }
-                match input.recv(Duration::from_millis(200)) {
-                    Some(InputEvent::Video(mut v)) => {
-                        let (w, h) = (v.picture.width, v.picture.height);
-                        // On the GPU (§E.27). Read back only for what needs the samples
-                        // here: HDR the GPU couldn't tone-map, tone-mapped on the CPU.
-                        let mut on_gpu = v.gpu.take();
-                        // SpeedHQ as coefficients: reconstructed there, as a picture
-                        // handed over there; on the CPU what the GPU can't take.
-                        if let Some(c) = v.picture.coefficients.take() {
-                            let rebuilt = recon.reconstruct_gpu_or_cpu(&c);
-                            if let Some(n) = recon.take_note() {
-                                eprintln!("idn-display: {}: {}", cfg.source, n.line());
-                                // The input's own decoder from now on (all the cores).
-                                if n.gpu_gone() {
-                                    input.set_coefficients(false);
-                                }
-                            }
-                            match rebuilt {
-                                idn_shq_gpu::Rebuilt::Gpu(g) => {
-                                    if !on_gpu_said {
-                                        eprintln!(
-                                            "idn-display: SpeedHQ reconstructed on the GPU"
-                                        );
-                                        on_gpu_said = true;
-                                    }
-                                    v.picture.planes = c
-                                        .planes
-                                        .iter()
-                                        .map(|p| idn_open_protocol::shq::Plane {
-                                            width: p.width,
-                                            height: p.height,
-                                            data: Vec::new(),
-                                        })
-                                        .collect();
-                                    on_gpu = Some(g);
-                                }
-                                idn_shq_gpu::Rebuilt::Cpu(p) => v.picture = p,
-                            }
-                        }
-                        if v.picture.planes.len() < 3 || w == 0 || h == 0 {
-                            continue;
-                        }
-                        // HDR on the GPU: tone-mapped there into RGBA (the CPU's
-                        // arithmetic), else read back for the CPU's. HDR decoded on the
-                        // CPU: its planes up and tone-mapped on the GPU (less to upload
-                        // than its RGBA, none of the work here), else on the CPU.
-                        let mut toned = None;
-                        let mut toned_from_memory = false;
-                        if let Some(g) = &on_gpu
-                            && v.rgb.transfer != Transfer::Sdr
-                        {
-                            let Some(hand) = &cfg.gpu else { continue };
-                            toned = tone.map(hand, g, (w as u32, h as u32), &v.rgb);
-                            if toned.is_none() {
-                                match g.read_planes(hand) {
-                                    Ok(data) => {
-                                        for (pl, d) in v.picture.planes.iter_mut().zip(data) {
-                                            pl.data = d;
-                                        }
-                                        on_gpu = None;
-                                    }
-                                    // Not shown: said once (the screen stayed black
-                                    // with nothing in the log), and counted.
-                                    Err(e) => {
-                                        if !unshown_said {
-                                            eprintln!(
-                                                "idn-display: HDR pictures on the GPU can't be tone-mapped there nor read back ({e}): not shown"
-                                            );
-                                            unshown_said = true;
-                                        }
-                                        link.seen.lock_ok().unshown += 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                        } else if v.rgb.transfer != Transfer::Sdr
-                            && let Some(hand) = &cfg.gpu
-                        {
-                            toned = tone.map_planes(
-                                hand,
-                                &v.picture.planes,
-                                (w as u32, h as u32),
-                                &v.rgb,
-                            );
-                            toned_from_memory = toned.is_some();
-                        }
-                        let p = &v.picture.planes;
-                        let kind = if let Some(rgba) = toned {
-                            Kind::GpuRgba(rgba)
-                        } else if let Some(picture) = on_gpu {
-                            let cb = &v.picture.planes[1];
-                            Kind::Gpu {
-                                chroma: (cb.width as u32, cb.height as u32),
-                                picture,
-                                rgb: v.rgb,
-                            }
-                        } else if v.rgb.transfer == Transfer::Sdr {
-                            let mut it = v.picture.planes.into_iter();
-                            let (y, cb, cr) =
-                                (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
-                            Kind::Planes {
-                                chroma: (cb.width as u32, cb.height as u32),
-                                y: y.data,
-                                cb: cb.data,
-                                cr: cr.data,
-                                rgb: v.rgb,
-                            }
-                        } else {
-                            // PQ / HLG: tone-mapped to SDR on the CPU, as the library does.
-                            let mut rgba = Vec::new();
-                            idn_open_protocol::color::planes_to_rgba_into(
-                                p,
-                                w,
-                                h,
-                                AlphaMode::Opaque,
-                                &v.rgb,
-                                &mut rgba,
-                            );
-                            Kind::Rgba(rgba)
-                        };
-                        {
-                            let mut s = link.seen.lock_ok();
-                            s.last_picture = Some(std::time::Instant::now());
-                            s.pictures += 1;
-                            s.size = Some((w as u32, h as u32));
-                            s.frame_rate = (v.header.frame_rate_d > 0).then(|| {
-                                v.header.frame_rate_n as f64 / v.header.frame_rate_d as f64
-                            });
-                            // (Decoded or handed over there: not a CPU's picture put
-                            // there to be tone-mapped.)
-                            s.on_gpu = matches!(kind, Kind::Gpu { .. } | Kind::GpuRgba(_))
-                                && !toned_from_memory;
-                            s.via = v.via;
-                        }
-                        let picture = Picture {
-                            width: w as u32,
-                            height: h as u32,
-                            kind,
-                        };
-                        // By time: queued with its moment, shown at its refresh. (The
-                        // screen is still woken: one due by the next refresh goes at
-                        // once.)
-                        match v.present_at.filter(|_| cfg.lead.is_some()) {
-                            Some(at) => latest.put_timed(at, picture),
-                            None => latest.put(picture),
-                        }
-                        woken();
-                    }
-                    // The source's capabilities: whether it takes keyboard and mouse.
-                    Some(InputEvent::Metadata { xml, .. }) if xml.contains("ndi_capabilities") => {
-                        let (k, v) = idn_open_protocol::remote::CAPABILITY;
-                        let takes = xml.contains(&format!("{k}=\"{v}\""));
-                        let st = input.stats();
-                        let trusted = st.encrypted
-                            && (st.site_trust || st.linked)
-                            && link
-                                .peer
-                                .as_deref()
-                                .is_none_or(|p| st.peer_fp.as_deref() == Some(p));
-                        if takes && !trusted {
-                            eprintln!(
-                                "idn-display: the source takes keyboard and mouse, but not over a session with {}: not sent",
-                                if link.peer.is_some() {
-                                    "the computer chosen"
-                                } else {
-                                    "a site member or a linked computer"
-                                }
-                            );
-                        }
-                        link.controllable.store(takes && trusted, Ordering::Relaxed);
-                    }
-                    // A latency probe's answer (R.25 stage 2): its round trip.
-                    Some(InputEvent::Metadata { xml, .. })
-                        if let Some(id) = idn_open_protocol::remote::probe_of(&xml) =>
-                    {
-                        if let Some(t) = link.probes.lock_ok().remove(&id) {
-                            link.probe_ms
-                                .lock_ok()
-                                .push(t.elapsed().as_secs_f64() * 1e3);
-                        }
-                    }
-                    Some(InputEvent::State(st)) => {
-                        // A new session (or none): control waits for its capabilities.
-                        link.controllable.store(false, Ordering::Relaxed);
-                        use idn_open_protocol::input::ConnectionState as C;
-                        let mut s = link.seen.lock_ok();
-                        match st {
-                            C::Connected(_) => s.connected = true,
-                            C::Routed { name, .. } => {
-                                s.connected = true;
-                                s.routed_to = Some(name);
-                            }
-                            C::Connecting => s.connected = false,
-                            C::Lost(why) => {
-                                s.connected = false;
-                                s.reason = why;
-                            }
-                        }
-                    }
-                    Some(InputEvent::Audio(a)) => {
-                        if let Some(lane) = &lane {
-                            // Its site time when it is on our grandmaster: played by time,
-                            // at the latency `lane_ms` gives (by level without one).
-                            let at = idn_open_protocol::audio::site_time(
-                                a.header.timestamp,
-                                a.header.metadata.as_deref(),
-                            );
-                            lane.follow_latency(lane_ms(
-                                lane.latency_ms(),
-                                at.is_some(),
-                                a.present_site_us,
-                                a.header.timestamp,
-                            ));
-                            let sound = link.sound.lock_ok().clone();
-                            match sound {
-                                // Left and right on the card's first two outputs.
-                                None => {
-                                    let map: Vec<(usize, u16)> = (0..a.channels.len().min(2))
-                                        .map(|c| (c, c as u16))
-                                        .collect();
-                                    lane.push_timed(
-                                        a.header.sample_rate,
-                                        &a.channels,
-                                        Some(&map[..]),
-                                        at,
-                                    );
-                                }
-                                // The channels chosen, in order, at their level (§D.8).
-                                Some((chosen, gain)) => {
-                                    let have = a.source_channels();
-                                    let found = picks(&chosen, have.as_deref(), a.channels.len());
-                                    let picked: Vec<Vec<f32>> = found
-                                        .iter()
-                                        .map(|&(i, _)| {
-                                            a.channels[i].iter().map(|x| x * gain).collect()
-                                        })
-                                        .collect();
-                                    let map: Vec<(usize, u16)> = found
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(k, &(_, o))| (k, o))
-                                        .collect();
-                                    lane.push_timed(
-                                        a.header.sample_rate,
-                                        &picked,
-                                        Some(&map[..]),
-                                        at,
-                                    );
-                                }
-                            }
-                            sound_last = Some(std::time::Instant::now());
-                            if sound_said.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                                sound_said = Some(std::time::Instant::now());
-                                link.seen.lock_ok().sound = Some(lane.stats());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        })
+        .spawn(move || receive(&cfg, &latest, &link, &stop, &woken))
         .expect("a thread")
+}
+
+/// The receiving thread: the input opened (tried again while it can't be), its sound on
+/// the card, then its events until `stop`.
+fn receive(
+    cfg: &Config,
+    latest: &Arc<Latest>,
+    link: &Arc<Link>,
+    stop: &Arc<AtomicBool>,
+    woken: &impl Fn(),
+) {
+    let sound = link.sound.lock_ok().clone();
+    let mut asked = channels_asked(cfg.audio.is_some(), sound.as_ref());
+    let make = || input_config(cfg, &asked);
+    // Tried again while it can't open (the screen said "connecting" for ever
+    // with this thread gone).
+    let failed = |e: &std::io::Error| link.seen.lock_ok().reason = e.to_string();
+    let Some(input) = open_kept(&cfg.source, make, stop, failed) else {
+        return;
+    };
+    let input = Arc::new(input);
+    *link.input.lock_ok() = Some(input.clone());
+    if cfg.game && !idn_common::rt::audio_this_thread() {
+        eprintln!("idn-display: no real-time priority here (an rtprio limit or RealtimeKit)");
+    }
+    let playback = start_playback(&cfg.audio);
+    let lane = playback.as_ref().map(|p| p.lane());
+    // When the lane's figures were last put in what was seen, and when the last
+    // sound block came.
+    let mut sound_said: Option<std::time::Instant> = None;
+    let mut sound_last: Option<std::time::Instant> = None;
+    // A picture too large for the GPU's buffers on the CPU alone; every one once the
+    // GPU fails (one 8K picture kept a display on the CPU for good: A2).
+    let mut pics = Pictures {
+        on_gpu_said: false,
+        unshown_said: false,
+        tone: ToneOnGpu::new(cfg.gpu_software),
+        recon: match &cfg.gpu {
+            Some(h) => idn_shq_gpu::OrCpu::adopt(h),
+            None => idn_shq_gpu::OrCpu::new(None),
+        },
+    };
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(i) = input.take_identify() {
+            identify(&cfg.source, i);
+        }
+        // The sound stopped (the pictures may go on): its figures are no longer
+        // said (§D.8.7: only while it plays; a lane that wasn't there was shown
+        // locked and playing).
+        if sound_stopped(sound_last, std::time::Instant::now()) {
+            sound_last = None;
+            sound_said = None;
+            link.seen.lock_ok().sound = None;
+        }
+        // Other channels chosen (or the card didn't start): asked for from now on.
+        let want = channels_asked(lane.is_some(), link.sound.lock_ok().as_ref());
+        if want != asked {
+            input.set_audio_channels(want.clone());
+            asked = want;
+        }
+        match input.recv(Duration::from_millis(200)) {
+            Some(InputEvent::Video(v)) => {
+                on_video(v, cfg, &input, &mut pics, link, latest, woken);
+            }
+            // The source's capabilities: whether it takes keyboard and mouse.
+            Some(InputEvent::Metadata { xml, .. }) if xml.contains("ndi_capabilities") => {
+                on_capabilities(&xml, &input, link);
+            }
+            // A latency probe's answer (R.25 stage 2): its round trip.
+            Some(InputEvent::Metadata { xml, .. })
+                if let Some(id) = idn_open_protocol::remote::probe_of(&xml) =>
+            {
+                if let Some(t) = link.probes.lock_ok().remove(&id) {
+                    link.probe_ms
+                        .lock_ok()
+                        .push(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            Some(InputEvent::State(st)) => on_state(st, link),
+            Some(InputEvent::Audio(a)) => {
+                on_audio(a, &lane, link, &mut sound_last, &mut sound_said);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Until when the screens show the machine's name for a request, and whether one is on

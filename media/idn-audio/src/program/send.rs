@@ -83,6 +83,90 @@ fn capture_retries() -> idn_common::backoff::Backoff {
 }
 
 fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
+    let Options {
+        mut cfg,
+        name,
+        port,
+        server,
+        mdns,
+        seconds,
+        labels,
+        block_ms,
+        low_latency,
+        led,
+        blink_ms,
+        secure,
+    } = options(&mut args);
+    // A speaker records what programs play into it; one program's sound is `send --app`.
+    // (Both at once made two devices, the process aimed at the second.)
+    if speaker && cfg.app.is_some() {
+        args.fail("speaker: no --app (one program's sound: idn audio send --app PROGRAM)");
+    }
+    // Where the sound comes from, for the matrix (idn-routing.md §A.16): a program's or a
+    // sound card's.
+    let origin_kind = if speaker || cfg.app.is_some() {
+        "program"
+    } else {
+        "sound_card"
+    };
+    // One program's sound: named after the program unless --name says otherwise.
+    let name_given = name;
+    let name = source_name(name_given.as_deref(), cfg.app.as_deref(), speaker)
+        .unwrap_or_else(|| args.fail("--name is required"));
+    // The virtual device made below (Linux), as programs show it: the one this process's
+    // sound was aimed at when the program started (`super::aim`, asking the same).
+    #[cfg(target_os = "linux")]
+    let made = virtual_device(speaker, name_given.as_deref(), cfg.app.as_deref());
+    // A speaker programs play into (Linux): made now, recorded through ALSA.
+    #[cfg(target_os = "linux")]
+    let (_speaker, _remove) = make_speaker(&args, &mut cfg, speaker, made.as_deref(), &name);
+    // One program's sound on Linux: its streams tapped into a capture sink of ours,
+    // recorded like the speaker (spec/extensions/idn-node.md §N.14.6). No sound server:
+    // status 5, so the bridges' supervisor doesn't start it again and again.
+    #[cfg(target_os = "linux")]
+    let (_tap, _tap_sink, _tap_remove) = tap_app(&mut cfg, speaker, made.as_deref());
+    // Low latency (R.14 stage 2): 2 ms blocks, unless --block-ms says otherwise.
+    cfg.block_ms = block_ms.unwrap_or(if low_latency { 2 } else { cfg.block_ms });
+    let host = idn_open_protocol::discovery::hostname().to_uppercase();
+    let secure_cfg = secure.config_with(
+        &args,
+        server.as_deref(),
+        &format!("{host} ({name})"),
+        idn_open_protocol::trust::DeviceRole::Output,
+    );
+    let (_publisher, out) = publish(&args, mdns, server, secure_cfg, port, labels, &name);
+    let said = |capture: &Capture| say_capture(capture, &out, origin_kind, &host, &name);
+    // The program's state last, so it is the line a supervisor shows (the capture's line
+    // came after "waiting for …" and hid it).
+    let say_tap = || {
+        #[cfg(target_os = "linux")]
+        if let Some(t) = &_tap {
+            println!("{}", t.status());
+        }
+    };
+    let (capture, _identifier) =
+        capture_and_send(&cfg, &out, &said, &say_tap, seconds, led, blink_ms);
+    finish(capture, out);
+}
+
+/// What `send` and `speaker` were given (defaults where not).
+struct Options {
+    cfg: CaptureConfig,
+    name: Option<String>,
+    port: u16,
+    server: Option<String>,
+    mdns: Option<bool>,
+    seconds: u64,
+    labels: Vec<String>,
+    block_ms: Option<u32>,
+    low_latency: bool,
+    led: Option<String>,
+    blink_ms: u64,
+    secure: idn_open_protocol::cli::SecureArgs,
+}
+
+/// The options of `send` and `speaker`, read from `args`.
+fn options(args: &mut idn_open_protocol::cli::Args) -> Options {
     let mut cfg = CaptureConfig::default();
     let (mut name, mut port, mut server, mut mdns, mut seconds) =
         (None::<String>, 0u16, None::<String>, None::<bool>, 0u64);
@@ -91,7 +175,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     let (mut led, mut blink_ms) = (None::<String>, crate::identify::BLINK_MS);
     let mut secure = idn_open_protocol::cli::SecureArgs::default();
     while let Some(a) = args.next() {
-        if secure.take(&a, &mut args) {
+        if secure.take(&a, args) {
             continue;
         }
         match a.as_str() {
@@ -127,29 +211,36 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
             s => args.fail(&format!("unexpected argument: {s}")),
         }
     }
-    // A speaker records what programs play into it; one program's sound is `send --app`.
-    // (Both at once made two devices, the process aimed at the second.)
-    if speaker && cfg.app.is_some() {
-        args.fail("speaker: no --app (one program's sound: idn audio send --app PROGRAM)");
+    Options {
+        cfg,
+        name,
+        port,
+        server,
+        mdns,
+        seconds,
+        labels,
+        block_ms,
+        low_latency,
+        led,
+        blink_ms,
+        secure,
     }
-    // Where the sound comes from, for the matrix (idn-routing.md §A.16): a program's or a
-    // sound card's.
-    let origin_kind = if speaker || cfg.app.is_some() {
-        "program"
-    } else {
-        "sound_card"
-    };
-    // One program's sound: named after the program unless --name says otherwise.
-    let name_given = name;
-    let name = source_name(name_given.as_deref(), cfg.app.as_deref(), speaker)
-        .unwrap_or_else(|| args.fail("--name is required"));
-    // The virtual device made below (Linux), as programs show it: the one this process's
-    // sound was aimed at when the program started (`super::aim`, asking the same).
-    #[cfg(target_os = "linux")]
-    let made = virtual_device(speaker, name_given.as_deref(), cfg.app.as_deref());
-    // A speaker programs play into (Linux): made now, recorded through ALSA.
-    #[cfg(target_os = "linux")]
-    let (_speaker, _remove) = if let (true, Some(own)) = (speaker, made.as_deref()) {
+}
+
+/// A speaker's virtual device made and set as the capture's (with its removal on a
+/// stop), when this is a speaker.
+#[cfg(target_os = "linux")]
+fn make_speaker(
+    args: &idn_open_protocol::cli::Args,
+    cfg: &mut CaptureConfig,
+    speaker: bool,
+    made: Option<&str>,
+    name: &str,
+) -> (
+    Option<Arc<crate::virtual_dev::VirtualDevice>>,
+    Option<idn_open_protocol::shutdown::Registration>,
+) {
+    if let (true, Some(own)) = (speaker, made) {
         use crate::virtual_dev::{VirtualDevice, VirtualKind};
         let d = Arc::new(
             VirtualDevice::create(VirtualKind::Speaker, own, cfg.channels.unwrap_or(2))
@@ -164,14 +255,22 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         (Some(d), Some(r))
     } else {
         (None, None)
-    };
-    // One program's sound on Linux: its streams tapped into a capture sink of ours,
-    // recorded like the speaker (spec/extensions/idn-node.md §N.14.6). No sound server:
-    // status 5, so the bridges' supervisor doesn't start it again and again.
-    #[cfg(target_os = "linux")]
-    let (_tap, _tap_sink, _tap_remove) = if let (Some(app), false, Some(own)) =
-        (cfg.app.take(), speaker, made.as_deref())
-    {
+    }
+}
+
+/// One program's sound tapped into a capture sink made for it, set as the capture's
+/// (with the sink's removal on a stop), when this is `--app`.
+#[cfg(target_os = "linux")]
+fn tap_app(
+    cfg: &mut CaptureConfig,
+    speaker: bool,
+    made: Option<&str>,
+) -> (
+    Option<crate::app_linux::AppTap>,
+    Option<Arc<crate::virtual_dev::VirtualDevice>>,
+    Option<idn_open_protocol::shutdown::Registration>,
+) {
+    if let (Some(app), false, Some(own)) = (cfg.app.take(), speaker, made) {
         use crate::virtual_dev::{VirtualDevice, VirtualKind};
         let unable = |e: String| -> ! {
             eprintln!("idn-audio: one program's sound: {e}");
@@ -191,16 +290,19 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         (Some(tap), Some(d), Some(r))
     } else {
         (None, None, None)
-    };
-    // Low latency (R.14 stage 2): 2 ms blocks, unless --block-ms says otherwise.
-    cfg.block_ms = block_ms.unwrap_or(if low_latency { 2 } else { cfg.block_ms });
-    let host = idn_open_protocol::discovery::hostname().to_uppercase();
-    let secure_cfg = secure.config_with(
-        &args,
-        server.as_deref(),
-        &format!("{host} ({name})"),
-        idn_open_protocol::trust::DeviceRole::Output,
-    );
+    }
+}
+
+/// The publisher and the IDN source `name` on it.
+fn publish(
+    args: &idn_open_protocol::cli::Args,
+    mdns: Option<bool>,
+    server: Option<String>,
+    secure_cfg: Option<idn_open_protocol::secure::SecureConfig>,
+    port: u16,
+    labels: Vec<String>,
+    name: &str,
+) -> (Publisher, Arc<Output>) {
     // A failure from here: the stop hooks first, so a speaker or capture sink made above
     // is taken out of the sound server, not left there.
     let fail = |m: String| -> ! {
@@ -222,14 +324,68 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
                 audio_labels: labels,
                 // Its receivers' requests are shown (below): `identify/1` announced.
                 identify: true,
-                ..OutputConfig::new(&name)
+                ..OutputConfig::new(name)
             },
         )
         .unwrap_or_else(|e| fail(format!("output: {e}"))),
     );
+    (p, out)
+}
+
+/// The source's origin set from the capture, and the capture's line said.
+fn say_capture(capture: &Capture, out: &Output, origin_kind: &str, host: &str, name: &str) {
+    let st = capture.stats();
+    // The device and its channels behind each of the source's (§A.16; beyond the
+    // device's, silent: none).
+    out.set_audio_origin(&idn_open_protocol::node::routing::AudioOrigin {
+        kind: origin_kind.into(),
+        device: st.device.clone(),
+        channels: (1..=st.channels)
+            .map(|k| {
+                if k <= st.device_channels {
+                    format!("In {k}")
+                } else {
+                    String::new()
+                }
+            })
+            .collect(),
+    });
+    println!(
+        "capturing {:?} ({} ch {} Hz) -> \"{host} ({name})\" {} ch {} Hz on port {}{}",
+        st.device,
+        st.device_channels,
+        st.device_rate,
+        st.channels,
+        st.sample_rate,
+        out.port(),
+        match st.channels.cmp(&st.device_channels) {
+            std::cmp::Ordering::Greater => format!(
+                "; channels {}-{} are silent (the device has {})",
+                st.device_channels + 1,
+                st.channels,
+                st.device_channels
+            ),
+            std::cmp::Ordering::Less => format!("; the device's first {} channels", st.channels),
+            std::cmp::Ordering::Equal => String::new(),
+        }
+    );
+}
+
+/// The capture sent as `out` until `seconds` are up (for ever at 0): made again while
+/// it can't be, a line every 10 s, identify requests acted on. Returns the capture and
+/// the identifier, held to the end.
+fn capture_and_send(
+    cfg: &CaptureConfig,
+    out: &Arc<Output>,
+    said: &impl Fn(&Capture),
+    say_tap: &impl Fn(),
+    seconds: u64,
+    led: Option<String>,
+    blink_ms: u64,
+) -> (Option<Capture>, crate::identify::Identifier) {
     let make = || {
         let o = out.clone();
-        Capture::start(&cfg, move |block, timecode, age| {
+        Capture::start(cfg, move |block, timecode, age| {
             // Stamped when its first sample was taken, by the count of samples: a
             // receiver on the site's clock plays it by this time (idn-clock.md §C.4).
             let _ = o.send_audio(
@@ -263,53 +419,10 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
             std::process::exit(1)
         }
     };
-    let said = |capture: &Capture| {
-        let st = capture.stats();
-        // The device and its channels behind each of the source's (§A.16; beyond the
-        // device's, silent: none).
-        out.set_audio_origin(&idn_open_protocol::node::routing::AudioOrigin {
-            kind: origin_kind.into(),
-            device: st.device.clone(),
-            channels: (1..=st.channels)
-                .map(|k| {
-                    if k <= st.device_channels {
-                        format!("In {k}")
-                    } else {
-                        String::new()
-                    }
-                })
-                .collect(),
-        });
-        println!(
-            "capturing {:?} ({} ch {} Hz) -> \"{host} ({name})\" {} ch {} Hz on port {}{}",
-            st.device,
-            st.device_channels,
-            st.device_rate,
-            st.channels,
-            st.sample_rate,
-            out.port(),
-            match st.channels.cmp(&st.device_channels) {
-                std::cmp::Ordering::Greater => format!(
-                    "; channels {}-{} are silent (the device has {})",
-                    st.device_channels + 1,
-                    st.channels,
-                    st.device_channels
-                ),
-                std::cmp::Ordering::Less =>
-                    format!("; the device's first {} channels", st.channels),
-                std::cmp::Ordering::Equal => String::new(),
-            }
-        );
-    };
     if let Some(c) = &capture {
         said(c);
     }
-    // The program's state last, so it is the line a supervisor shows (the capture's line
-    // came after "waiting for …" and hid it).
-    #[cfg(target_os = "linux")]
-    if let Some(t) = &_tap {
-        println!("{}", t.status());
-    }
+    say_tap();
     // Ctrl+C: the outputs' stop notices go out, then the process exits.
     idn_open_protocol::shutdown::install();
     let (start, mut next) = (Instant::now(), Instant::now() + Duration::from_secs(10));
@@ -342,22 +455,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         if let Some(capture) = &capture
             && (Instant::now() >= next || done)
         {
-            let st = capture.stats();
-            // (A standing problem at the end: a device faster than its rate, paced here.)
-            println!(
-                "{:4.0} s: {} frames in, {} blocks out, receivers {}, correction {:+.1} ppm, lead {:+.1} ms, errors {}, resyncs {}{}",
-                start.elapsed().as_secs_f64(),
-                st.frames_in,
-                st.blocks_out,
-                out.receivers(),
-                st.correction_ppm,
-                st.lead_ms,
-                st.errors,
-                st.resyncs,
-                st.problem
-                    .as_deref()
-                    .map_or(String::new(), |p| format!("; problem: {p}"))
-            );
+            say_status(capture, out, start);
             next += Duration::from_secs(10);
         }
         if done {
@@ -372,7 +470,29 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         }
     }
     identifier.stop();
-    finish(capture, out);
+    (capture, identifier)
+}
+
+/// The capture's line every 10 s: frames in, blocks out, receivers and its clock's
+/// correction.
+#[inline]
+fn say_status(capture: &Capture, out: &Output, start: Instant) {
+    let st = capture.stats();
+    // (A standing problem at the end: a device faster than its rate, paced here.)
+    println!(
+        "{:4.0} s: {} frames in, {} blocks out, receivers {}, correction {:+.1} ppm, lead {:+.1} ms, errors {}, resyncs {}{}",
+        start.elapsed().as_secs_f64(),
+        st.frames_in,
+        st.blocks_out,
+        out.receivers(),
+        st.correction_ppm,
+        st.lead_ms,
+        st.errors,
+        st.resyncs,
+        st.problem
+            .as_deref()
+            .map_or(String::new(), |p| format!("; problem: {p}"))
+    );
 }
 
 #[cfg(test)]

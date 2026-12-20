@@ -36,7 +36,7 @@ impl SiteManager {
     /// A refusal for the per-address limit, logged at most once a minute per address.
     fn say_refused(&self, refused: &per_address::Refused) {
         if refused.log {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: links from {} refused: {} open from there already (IDN_LINK_PER_ADDRESS; said once a minute)",
                 refused.from, self.0.cfg.links_per_address
             ));
@@ -72,9 +72,7 @@ impl SiteManager {
         };
         match idn_link::transport::accept_ws(ws, self.tls(), remote.clone()).await {
             Ok(l) => self.link_counted(l).await,
-            Err(e) => idn_open_protocol::log::log(&format!(
-                "site manager: WebSocket link from {remote}: {e}"
-            )),
+            Err(e) => self.log(&format!("site manager: WebSocket link from {remote}: {e}")),
         }
     }
 
@@ -86,10 +84,7 @@ impl SiteManager {
         }
         if link.alpn == idn_link::tls::ALPN_JOIN {
             if let Err(e) = self.join(&link).await {
-                idn_open_protocol::log::log(&format!(
-                    "site manager: join from {}: {e}",
-                    link.remote
-                ));
+                self.log(&format!("site manager: join from {}: {e}", link.remote));
             }
             // The machine hangs up once it has the answer; closing first would throw the
             // answer away unsent.
@@ -114,53 +109,11 @@ impl SiteManager {
 
     pub(super) async fn machine_link(&self, link: Link, fp: String) {
         // Hello first: the settings answered.
-        let hello = async {
-            let (s, mut r) = link.accept().await?;
-            let it = wire::read_item(&mut r).await?;
-            Ok::<_, io::Error>((s, it))
-        };
-        let (mut s, it) = match tokio::time::timeout(Duration::from_secs(10), hello).await {
-            Ok(Ok(x)) => x,
-            _ => {
-                link.close("no hello");
-                return;
-            }
-        };
-        let h: serde_json::Value = serde_json::from_slice(&it.payload).unwrap_or_default();
-        if it.op != wire::OP_HELLO {
-            let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"no hello").await;
-            link.close("no hello");
+        let Some((mut s, h)) = read_hello(&link).await else {
             return;
-        }
-        // Admitted, and its record read or made at this first link (a commit and its
-        // audit line), off the runtime's workers.
-        let (fp2, h2) = (fp.clone(), h.clone());
-        let admitted = sidecar::blocking(self, move |sm| {
-            Ok(match sm.admit_machine(&fp2) {
-                Err(why) => Err(Some(why)),
-                Ok(()) => sm
-                    .machine(&fp2)
-                    .or_else(|| sm.record_at_link(&fp2, &h2))
-                    .ok_or(None),
-            })
-        })
-        .await
-        .unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("site manager: a link's admission: {e}"));
-            Err(Some("the Site Manager is stopping; try again"))
-        });
-        let mut m = match admitted {
-            Ok(m) => m,
-            Err(Some(why)) => {
-                let _ = wire::write_answer(&mut s, wire::ST_REFUSED, why.as_bytes()).await;
-                link.close("not admitted");
-                return;
-            }
-            Err(None) => {
-                let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"unknown machine").await;
-                link.close("unknown");
-                return;
-            }
+        };
+        let Some(m) = self.admit_link(&mut s, &link, &fp, &h).await else {
+            return;
         };
         let cfg = self.config_for(&m);
         if wire::write_answer(
@@ -173,6 +126,80 @@ impl SiteManager {
         {
             return;
         }
+        let Some(m) = self.link_record(&link, &fp, &h, m).await else {
+            return;
+        };
+        let on_ws = link.transport == "websocket";
+        let online = self.online_at_hello(&link, &h, &m.name, on_ws);
+        // A machine connected twice (a reconnect racing the old link): the newer wins.
+        static LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let me_id = LINKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(replaced) = self.go_online(&link, &fp, online, me_id) else {
+            return;
+        };
+        // Counted until this task ends: a stop waits for its `Offline` to be journalled.
+        let _running = super::LinkRunning::new(&self.0.life.links_running);
+        if let Some((old, _, _)) = replaced {
+            old.close("replaced by a newer link");
+        }
+        self.emit(Event::Online(fp.clone()));
+        self.start_link_tasks(&fp, &link, on_ws, me_id);
+        let why = self.read_link_streams(&link, &fp, on_ws).await;
+        self.link_ended(&link, fp, me_id, &m.name, why).await;
+    }
+
+    /// The machine admitted at its link and its record read or made: `None` once it is
+    /// refused (answered on `s`, the link closed).
+    async fn admit_link(
+        &self,
+        s: &mut transport::Send,
+        link: &Link,
+        fp: &str,
+        h: &serde_json::Value,
+    ) -> Option<Machine> {
+        // Admitted, and its record read or made at this first link (a commit and its
+        // audit line), off the runtime's workers.
+        let (fp2, h2) = (fp.to_owned(), h.clone());
+        let admitted = sidecar::blocking(self, move |sm| {
+            Ok(match sm.admit_machine(&fp2) {
+                Err(why) => Err(Some(why)),
+                Ok(()) => sm
+                    .machine(&fp2)
+                    .or_else(|| sm.record_at_link(&fp2, &h2))
+                    .ok_or(None),
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            self.log(&format!("site manager: a link's admission: {e}"));
+            Err(Some("the Site Manager is stopping; try again"))
+        });
+        let m = match admitted {
+            Ok(m) => m,
+            Err(Some(why)) => {
+                let _ = wire::write_answer(s, wire::ST_REFUSED, why.as_bytes()).await;
+                link.close("not admitted");
+                return None;
+            }
+            Err(None) => {
+                let _ = wire::write_answer(s, wire::ST_REFUSED, b"unknown machine").await;
+                link.close("unknown");
+                return None;
+            }
+        };
+        Some(m)
+    }
+
+    /// The machine's record brought up to date from its hello (its version, carrier,
+    /// name, last seen) and a change of its version's compatibility told: `None` once
+    /// the link is closed (an unknown or revoked machine).
+    async fn link_record(
+        &self,
+        link: &Link,
+        fp: &str,
+        h: &serde_json::Value,
+        mut m: Machine,
+    ) -> Option<Machine> {
         // The version it had, to tell whether its compatibility changed (sidecar §SC.3.5).
         let was_version = m.version.clone();
         let version = h
@@ -180,14 +207,14 @@ impl SiteManager {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_owned();
-        let carrier = super::updates::carrier_of(&h);
+        let carrier = super::updates::carrier_of(h);
         let seen = wire::now_ms();
         // The machine's own name (its Node's set name, else the computer's) is its name
         // everywhere, as on the LAN; a token's name stays the enrolment's label
         // (`enrolled_as`). Its topic stays as made.
-        let own_name = super::enrol::hello_name(&h);
+        let own_name = super::enrol::hello_name(h);
         // (A commit: off the runtime's workers.)
-        let fp2 = fp.clone();
+        let fp2 = fp.to_owned();
         let updated = sidecar::blocking(self, move |sm| {
             sm.update_machine(&fp2, |r| {
                 r.version = version;
@@ -203,15 +230,13 @@ impl SiteManager {
             Ok(Some(fresh)) => m = fresh,
             Ok(None) => {
                 link.close("unknown");
-                return;
+                return None;
             }
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: {}'s record: {e}", m.name))
-            }
+            Err(e) => self.log(&format!("site manager: {}'s record: {e}", m.name)),
         }
         if m.revoked {
             link.close("revoked");
-            return;
+            return None;
         }
         // A version this Site Manager doesn't work with is shown (API, journal, log), not
         // refused: the machine's update comes over this same link. (A sidecar's journal
@@ -222,14 +247,26 @@ impl SiteManager {
             Ok(())
         })
         .await;
+        Some(m)
+    }
+
+    /// How the machine is online, from its link and its hello (a clock far off from the
+    /// Site Manager's logged).
+    fn online_at_hello(
+        &self,
+        link: &Link,
+        h: &serde_json::Value,
+        name: &str,
+        on_ws: bool,
+    ) -> Online {
         let clock_offset_ms = h
             .get("time_ms")
             .and_then(|t| t.as_i64())
             .map_or(0, |t| wire::now_ms() - t);
         if clock_offset_ms.abs() > 2000 {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: {}'s clock is {:.1} s {} the Site Manager's",
-                m.name,
+                name,
                 clock_offset_ms.abs() as f64 / 1000.0,
                 if clock_offset_ms > 0 {
                     "behind"
@@ -243,8 +280,7 @@ impl SiteManager {
                 .and_then(|v| v.as_str())
                 .map(|v| v.chars().take(300).collect::<String>())
         };
-        let on_ws = link.transport == "websocket";
-        let online = Online {
+        Online {
             transport: link.transport.to_owned(),
             address: link.remote.clone(),
             since_ms: wire::now_ms(),
@@ -254,43 +290,56 @@ impl SiteManager {
             quic_error: said("quic_error").filter(|_| on_ws),
             rtt_ms: None,
             bandwidth: Default::default(),
-        };
-        // A machine connected twice (a reconnect racing the old link): the newer wins.
-        static LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let me_id = LINKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let replaced = {
-            let mut on = self.0.online.lock_ok();
-            // Checked again under the lock: a revoke (or the stop) between the admission
-            // above and here would otherwise leave a revoked machine linked, its link
-            // missed by the revoke's own closing.
-            if let Err(why) = self.still_admitted(&fp) {
-                drop(on);
-                link.close(why);
-                return;
-            }
-            on.insert(fp.clone(), (link.clone(), online, me_id))
-        };
-        // Counted until this task ends: a stop waits for its `Offline` to be journalled.
-        let _running = super::LinkRunning::new(&self.0.life.links_running);
-        if let Some((old, _, _)) = replaced {
-            old.close("replaced by a newer link");
         }
-        self.emit(Event::Online(fp.clone()));
-        tokio::spawn(self.clone().deliver_down(fp.clone(), link.clone()));
+    }
+
+    /// The link put in the online list (the newer link of a machine wins): the link it
+    /// replaced, or `None` once it is closed for a machine no longer admitted.
+    fn go_online(
+        &self,
+        link: &Link,
+        fp: &str,
+        online: Online,
+        me_id: u64,
+    ) -> Option<Option<(Link, Online, u64)>> {
+        let mut on = self.0.online.lock_ok();
+        // Checked again under the lock: a revoke (or the stop) between the admission
+        // above and here would otherwise leave a revoked machine linked, its link
+        // missed by the revoke's own closing.
+        if let Err(why) = self.still_admitted(fp) {
+            drop(on);
+            link.close(why);
+            return None;
+        }
+        Some(on.insert(fp.to_owned(), (link.clone(), online, me_id)))
+    }
+
+    /// The tasks that follow a link while it lasts: what waits to go down, its files,
+    /// the offer of QUIC on the WebSocket, its measurements.
+    fn start_link_tasks(&self, fp: &str, link: &Link, on_ws: bool, me_id: u64) {
+        tokio::spawn(self.clone().deliver_down(fp.to_owned(), link.clone()));
         // Its files offered and not yet fetched, fetched while it is online (idn-link.md §L.9.2).
-        tokio::spawn(self.clone().follow_files(fp.clone(), link.clone()));
+        tokio::spawn(self.clone().follow_files(fp.to_owned(), link.clone()));
         if on_ws {
             tokio::spawn(self.clone().offer_quic(link.clone()));
         }
         // Its round trip, traffic and loss sampled while it lasts (idn-link.md §L.4.9).
-        tokio::spawn(self.clone().measure_link(fp.clone(), link.clone(), me_id));
+        tokio::spawn(
+            self.clone()
+                .measure_link(fp.to_owned(), link.clone(), me_id),
+        );
+    }
+
+    /// The link's streams accepted until it ends, each served on a task of its own: why
+    /// it ended.
+    async fn read_link_streams(&self, link: &Link, fp: &str, on_ws: bool) -> String {
         // On the WebSocket, a link that has said nothing for longer than the machine's
         // pings allow is dead (a machine cut off: TCP would hold it for many minutes).
         // QUIC finds that itself (its idle timeout, `IDN_LINK_IDLE_S`).
         let silent = on_ws.then(|| ws_silence(&self.link_timings()));
         // Streams being read at once on this link: each may buffer a batch.
         let reading = Arc::new(tokio::sync::Semaphore::new(MAX_READING_STREAMS));
-        let why = loop {
+        loop {
             let next = async {
                 match silent {
                     Some(limit) => tokio::time::timeout(limit, link.accept())
@@ -301,88 +350,20 @@ impl SiteManager {
                     None => link.accept().await,
                 }
             };
-            let (mut s, mut r) = match next.await {
+            let (s, r) = match next.await {
                 Ok(x) => x,
                 Err(e) => break e.to_string(),
             };
             let me = self.clone();
-            let fp = fp.clone();
+            let fp = fp.to_owned();
             let reading = reading.clone();
-            tokio::spawn(async move {
-                // Held while the stream's items are read (and a batch stored), not while a
-                // request waits for its answer or a screen is relayed.
-                let Ok(permit) = reading.acquire_owned().await else {
-                    return;
-                };
-                let Ok(Ok(first)) =
-                    tokio::time::timeout(Duration::from_secs(60), wire::read_item(&mut r)).await
-                else {
-                    return;
-                };
-                // A screen stream (idn-site-manager.md §SM.10.3): its first item names the session; the rest
-                // of the stream is pictures, relayed to the browsers watching.
-                if first.op == wire::OP_SCREEN {
-                    drop(permit);
-                    let session = String::from_utf8_lossy(&first.payload).into_owned();
-                    me.relay_screen(&fp, session, r).await;
-                    return;
-                }
-                // A live stream to a site service (idn-link.md §L.9.3): bytes both ways.
-                if first.op == wire::OP_STREAM {
-                    drop(permit);
-                    me.machine_stream(&fp, first, s, r).await;
-                    return;
-                }
-                // A fetch of a file offered to the machine (idn-link.md §L.9.2).
-                if first.op == wire::OP_FETCH {
-                    drop(permit);
-                    me.serve_file(&fp, s, r, &first).await;
-                    return;
-                }
-                if !storable(first.op) {
-                    drop(permit);
-                    let (st, p) = me.handle_item(&fp, first).await;
-                    let _ = wire::write_answer(&mut s, st, &p).await;
-                    return;
-                }
-                // A batch: the rest of the stream, stored in order, a status for each.
-                let mut bytes = item_bytes(&first);
-                let mut items = vec![first];
-                let rest = tokio::time::timeout(Duration::from_secs(120), async {
-                    loop {
-                        match wire::read_item(&mut r).await {
-                            Ok(it) if storable(it.op) && items.len() < MAX_BATCH_ITEMS => {
-                                bytes += item_bytes(&it);
-                                if bytes > MAX_BATCH_BYTES {
-                                    return Err(BatchEnd::TooLarge);
-                                }
-                                items.push(it)
-                            }
-                            // (A batch holds items to store only.)
-                            Ok(_) => return Err(BatchEnd::Failed),
-                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                            Err(_) => return Err(BatchEnd::Failed),
-                        }
-                    }
-                })
-                .await;
-                match rest {
-                    Ok(Ok(())) => {}
-                    // Answered as a whole with an error: the machine sends it again later.
-                    // (The Node's own batches stay far below the cap.)
-                    Ok(Err(BatchEnd::TooLarge)) => {
-                        drop(items);
-                        let _ =
-                            wire::write_answer(&mut s, wire::ST_ERROR, b"batch too large").await;
-                        return;
-                    }
-                    _ => return,
-                }
-                let statuses = me.handle_batch(&fp, items).await;
-                drop(permit);
-                let _ = wire::write_answer(&mut s, wire::ST_OK, &statuses).await;
-            });
-        };
+            tokio::spawn(link_stream(me, fp, reading, s, r));
+        }
+    }
+
+    /// A link's end: taken off the online list unless a newer link took over, closed,
+    /// and the machine's last-seen time kept and its `Offline` sent.
+    async fn link_ended(&self, link: &Link, fp: String, me_id: u64, name: &str, why: String) {
         let mine = {
             let mut on = self.0.online.lock_ok();
             let mine = on.get(&fp).is_some_and(|(_, _, id)| *id == me_id);
@@ -396,9 +377,9 @@ impl SiteManager {
         }
         // (A link that timed out or went silent is closed here too, so its tasks end.)
         link.close("ended");
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: {}'s link ended ({}, {}): {why}; offline",
-            m.name, link.transport, link.remote
+            name, link.transport, link.remote
         ));
         let fp2 = fp.clone();
         let _ = sidecar::blocking(self, move |sm| {
@@ -424,6 +405,115 @@ impl SiteManager {
             wire::OP_LINK => self.link_request(fp, &it).await,
             _ => (wire::ST_UNKNOWN, Vec::new()),
         }
+    }
+}
+
+/// A link's hello read (within 10 s): the stream to answer it on and what it said;
+/// `None` once the link is closed for want of one.
+async fn read_hello(link: &Link) -> Option<(transport::Send, serde_json::Value)> {
+    let hello = async {
+        let (s, mut r) = link.accept().await?;
+        let it = wire::read_item(&mut r).await?;
+        Ok::<_, io::Error>((s, it))
+    };
+    let (mut s, it) = match tokio::time::timeout(Duration::from_secs(10), hello).await {
+        Ok(Ok(x)) => x,
+        _ => {
+            link.close("no hello");
+            return None;
+        }
+    };
+    let h: serde_json::Value = serde_json::from_slice(&it.payload).unwrap_or_default();
+    if it.op != wire::OP_HELLO {
+        let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"no hello").await;
+        link.close("no hello");
+        return None;
+    }
+    Some((s, h))
+}
+
+/// One stream of a machine's link served: a screen relayed, a live stream, a file's
+/// fetch, a request answered, or a batch stored.
+#[allow(clippy::manual_async_fn)] // the block the stream's task always ran, built here.
+fn link_stream(
+    me: SiteManager,
+    fp: String,
+    reading: Arc<tokio::sync::Semaphore>,
+    mut s: transport::Send,
+    mut r: transport::Recv,
+) -> impl std::future::Future<Output = ()> {
+    async move {
+        // Held while the stream's items are read (and a batch stored), not while a
+        // request waits for its answer or a screen is relayed.
+        let Ok(permit) = reading.acquire_owned().await else {
+            return;
+        };
+        let Ok(Ok(first)) =
+            tokio::time::timeout(Duration::from_secs(60), wire::read_item(&mut r)).await
+        else {
+            return;
+        };
+        // A screen stream (idn-site-manager.md §SM.10.3): its first item names the session; the rest
+        // of the stream is pictures, relayed to the browsers watching.
+        if first.op == wire::OP_SCREEN {
+            drop(permit);
+            let session = String::from_utf8_lossy(&first.payload).into_owned();
+            me.relay_screen(&fp, session, r).await;
+            return;
+        }
+        // A live stream to a site service (idn-link.md §L.9.3): bytes both ways.
+        if first.op == wire::OP_STREAM {
+            drop(permit);
+            me.machine_stream(&fp, first, s, r).await;
+            return;
+        }
+        // A fetch of a file offered to the machine (idn-link.md §L.9.2).
+        if first.op == wire::OP_FETCH {
+            drop(permit);
+            me.serve_file(&fp, s, r, &first).await;
+            return;
+        }
+        if !storable(first.op) {
+            drop(permit);
+            let (st, p) = me.handle_item(&fp, first).await;
+            let _ = wire::write_answer(&mut s, st, &p).await;
+            return;
+        }
+        // A batch: the rest of the stream, stored in order, a status for each.
+        let mut bytes = item_bytes(&first);
+        let mut items = vec![first];
+        let rest = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                match wire::read_item(&mut r).await {
+                    Ok(it) if storable(it.op) && items.len() < MAX_BATCH_ITEMS => {
+                        bytes += item_bytes(&it);
+                        if bytes > MAX_BATCH_BYTES {
+                            return Err(BatchEnd::TooLarge);
+                        }
+                        items.push(it)
+                    }
+                    // (A batch holds items to store only.)
+                    Ok(_) => return Err(BatchEnd::Failed),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(_) => return Err(BatchEnd::Failed),
+                }
+            }
+        })
+        .await;
+        match rest {
+            Ok(Ok(())) => {}
+            // Answered as a whole with an error: the machine sends it again later.
+            // (The Node's own batches stay far below the cap.)
+            Ok(Err(BatchEnd::TooLarge)) => {
+                drop(items);
+                let _ = wire::write_answer(&mut s, wire::ST_ERROR, b"batch too large").await;
+                return;
+            }
+            _ => return,
+        }
+        let statuses = me.handle_batch(&fp, items).await;
+        drop(permit);
+        let _ = wire::write_answer(&mut s, wire::ST_OK, &statuses).await;
     }
 }
 

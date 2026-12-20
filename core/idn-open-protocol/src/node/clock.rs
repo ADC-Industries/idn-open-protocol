@@ -295,7 +295,14 @@ mod tests {
             ..back.clone()
         };
         assert!((slow.rate_ppm().unwrap() + 4.5).abs() < 1e-6);
-        assert_eq!(ClockInfo { mapping: None, ..back.clone() }.rate_ppm(), None);
+        assert_eq!(
+            ClockInfo {
+                mapping: None,
+                ..back.clone()
+            }
+            .rate_ppm(),
+            None
+        );
         heard(&e);
         let t = site_now().unwrap();
         assert!((t - s.mapping.site(mono_ns())).abs() < 1_000_000);

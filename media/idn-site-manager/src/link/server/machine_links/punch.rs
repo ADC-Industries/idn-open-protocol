@@ -63,10 +63,11 @@ impl SiteManager {
                 (wire::ST_OK, serde_json::to_vec(&a).unwrap_or_default())
             }
             idn_link::punch::RESULT => {
+                // Room for a reason per address offered (up to nine) and hole punching's.
                 let why = body
                     .get("why")
                     .and_then(|w| w.as_str())
-                    .map(|w| w.chars().take(300).collect::<String>());
+                    .map(|w| w.chars().take(1000).collect::<String>());
                 let ok = body.get("ok").and_then(|o| o.as_bool()).unwrap_or(false);
                 if let Some((_, on, _)) = self.0.online.lock_ok().get_mut(fp) {
                     on.quic_error = if ok { None } else { why };

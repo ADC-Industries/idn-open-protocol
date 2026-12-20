@@ -64,7 +64,7 @@ pub(super) async fn stream(
             };
             let sm = app.sm.clone();
             if let Err(e) = stream_socket(app, socket, q, replaced).await {
-                idn_open_protocol::log::log(&format!("site manager: event stream: {e}"));
+                sm.log(&format!("site manager: event stream: {e}"));
             }
             sm.stream_ended();
         })

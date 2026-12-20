@@ -58,12 +58,6 @@ pub const GONE_KEPT_MAX: usize = 10_000;
 /// How long a deleted item stays in the trash, unless the library says otherwise
 /// ([`Index::set_trash_days`], 1–365).
 pub const TRASH_DAYS: u64 = 30;
-/// The sync's size limit, unless the library says otherwise (MB, 1 MB = 1 MiB;
-/// [`Index::set_sync_max_mb`]): a file bigger than this isn't copied to other campuses
-/// on its own ([`crate::sync`]).
-pub const SYNC_MAX_MB: u64 = 1024;
-/// The largest size limit the sync takes (1 TB); 0 is none.
-pub const SYNC_MAX_MB_MOST: u64 = 1 << 20;
 
 /// One item as the index keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -89,7 +83,7 @@ pub struct Entry {
     /// or `other` (by its file's ending when it came in, unless given).
     pub kind: String,
     /// The item this one goes with (a video's subtitles), if any: it follows that item
-    /// (sets, pins, backup, delete and restore), with its `role` there (`subtitle`).
+    /// (sets, backup, delete and restore), with its `role` there (`subtitle`).
     pub attached_to: Option<String>,
     pub role: String,
     /// Programs' own data on it, by holder: JSON text, at most [`MAX_DATA`] bytes each.
@@ -102,10 +96,6 @@ pub struct Entry {
     /// When it was last used (fetched or played from the library), Unix seconds; 0 not
     /// known.
     pub used: u64,
-    /// Its file isn't here (yet): an item another campus shares whose bytes haven't
-    /// arrived, or one let go of to make room (on-demand). Its size and SHA-256 are the
-    /// file's as it is elsewhere; a look at the folder leaves it be.
-    pub away: bool,
 }
 
 /// A font's names as its file gives them.
@@ -153,8 +143,7 @@ pub struct Set {
     /// When the layout last changed (Unix ms; 0 never): the newest of `placed`, `ordered`
     /// and the folders' `changed`.
     pub layout_at: u64,
-    /// Who made that change: `{"holder"?, "user"?}` at this site, `{"campus"}` from
-    /// another.
+    /// Who made that change: `{"holder"?, "user"?}`.
     pub layout_by: Option<Value>,
     /// When each entry, folder and media item was last put in the list it is in (Unix
     /// ms), by id ([`Set::placed_at`]); one not known: `layout_at` ([`Set::settle`]).
@@ -183,16 +172,7 @@ pub struct SetEntry {
     pub data: Option<Value>,
     /// Goes up with every change to it.
     pub rev: u64,
-    /// The entry this one was changed beside at the same time (two campuses): both kept
-    /// until either changes or goes.
-    pub conflict_of: Option<String>,
-    /// Of such a second: the campus (its sync id) whose change made it, when known.
-    pub conflict_by: Option<String>,
-    /// When a choice between it and the entry kept beside it last settled it (Unix ms; 0
-    /// never): of two choices, the newer holds.
-    pub chosen_at: u64,
-    /// When it was last made or changed (Unix ms, by the clock of the campus that did it;
-    /// 0 not known). Merges and choices keep it as it was.
+    /// When it was last made or changed (Unix ms; 0 not known). Merges keep it as it was.
     pub changed: u64,
 }
 
@@ -388,8 +368,6 @@ pub struct Index {
     pub(crate) trash_days: u64,
     /// The preview copies' settings (kept in the file only when not the defaults).
     pub(crate) previews: crate::proxy::Previews,
-    /// The sync's size limit in MB (`None`: [`SYNC_MAX_MB`]; 0: none).
-    pub(crate) sync_max_mb: Option<u64>,
     /// Items whose files a look found gone, with when (Unix seconds), oldest first: one
     /// whose file comes back is that item again ([`GONE_KEPT_S`]).
     pub(crate) gone: VecDeque<(Entry, u64)>,
@@ -422,15 +400,10 @@ pub struct Index {
     pub(crate) written: std::cell::RefCell<journal::Written>,
     /// What this server knows of the shares whose index is kept on them ([`shared`]).
     pub(crate) shares: std::cell::RefCell<BTreeMap<String, shared::ShareState>>,
-    /// Holders' marks at other campuses on synced items, as `HOLDER@CAMPUS` → ids
-    /// ([`crate::sync`]; not kept in the file).
-    pub(crate) far_marks: BTreeMap<String, BTreeSet<String>>,
-    /// Per item, set or entry, the campuses that no longer have it while it stays here
-    /// (`[{"campus", "name", "at"}]`; the sync's, not kept in the index).
-    pub(crate) far_gone: BTreeMap<String, Value>,
-    /// The sync's campuses (this one too), by id, with their names (`null` until said;
-    /// the sync's, not kept in the index).
-    pub(crate) campus_names: BTreeMap<String, Value>,
+    /// Items the files record as not held here (written by older versions: their bytes
+    /// were elsewhere), left out as the files were read; gone from them at the next write
+    /// (not kept in the file).
+    pub(crate) not_held: BTreeSet<String>,
     /// The sets' events (`set_changed`), the last [`SET_EVENTS_KEPT`], for catching up
     /// ([`Index::set_changes`]; not kept in the file).
     pub(crate) set_events: VecDeque<Change>,
@@ -464,7 +437,7 @@ pub(crate) fn new_id() -> String {
 }
 
 /// Whether `id` is one of the library's ids (16 hex digits, [`new_id`]). Every id read from
-/// a file, a share or another campus is held to it: ids name files in the trash.
+/// a file or a share is held to it: ids name files in the trash.
 pub(crate) fn is_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -477,7 +450,7 @@ pub(crate) fn is_sha(sha: &str) -> bool {
 /// Whether `path` is a library path that stays inside its folder (`a/b.mp4`, or
 /// `@NAME/a/b.mp4` in an indexed folder): no empty, `.` or `..` part, no backslash, no NUL,
 /// not absolute, and on Windows no drive (`C:`; elsewhere a plain name). Every path read
-/// from a file, a share or another campus is held to it.
+/// from a file or a share is held to it.
 pub(crate) fn is_safe_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', '\0'])
@@ -505,7 +478,7 @@ pub fn kind_for(path: &str) -> String {
 }
 
 /// The library's top-level folder of exports (a desk's mixes, stems and tracks written as
-/// files): what is in it stays on this campus, as a recording does ([`Entry::local_only`]).
+/// files): what is in it is listed as local only, as a recording is ([`Entry::local_only`]).
 pub const EXPORTS: &str = "Exports";
 
 /// Whether library path `path` is inside the library's [`EXPORTS`] folder (its name in

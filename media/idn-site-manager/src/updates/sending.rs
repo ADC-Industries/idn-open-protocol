@@ -195,7 +195,7 @@ impl Updates {
                     Tried::Taken(()) => {
                         let kept = way.unwrap_or("lan");
                         // The newest offer only, the one way: anything held for it the
-                        // other way withdrawn (lab N36: sent on the LAN, nothing held for
+                        // other way withdrawn (sent on the LAN, nothing held for
                         // the link).
                         self.withdraw_others(fp, kept, by);
                         // (An earlier offer's lost answer no longer waited for.)

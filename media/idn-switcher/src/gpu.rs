@@ -177,7 +177,7 @@ type GpuJob = (Arc<wgpu::Buffer>, [idn_open_protocol::gpu::PlaneJob; 3]);
 /// A frame submitted and not yet read out: which readback buffer, its size.
 struct Pending {
     index: usize,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     size: (usize, usize),
     /// Its program was copied into `share[index]` too (a GPU of its own memory, §E.27).
     shared: bool,
@@ -329,10 +329,7 @@ pub fn read_small(
     w: usize,
     h: usize,
 ) -> Option<Frame> {
-    let half = small
-        .planes
-        .get(1)
-        .is_some_and(|c| (c.height as usize) < h);
+    let half = small.planes.get(1).is_some_and(|c| (c.height as usize) < h);
     let mut p = small.read_planes(hand).ok()?.into_iter();
     let s = if half { Sampling::S420 } else { Sampling::S422 };
     let f = Frame::from_planes(w, h, s, p.next()?, p.next()?, p.next()?);
@@ -833,7 +830,7 @@ impl Gpu {
         {
             hp.pending.pop_front();
             let rb = &hp.readback[p.index];
-            rb.wait(&self.device, Some(p.submission.clone()))?;
+            rb.wait(&self.device, p.submission.clone())?;
             let t_read = std::time::Instant::now();
             let (w, h) = p.size;
             // Y, then interleaved Cb and Cr: every row, or every other (P016).
@@ -868,7 +865,7 @@ impl Gpu {
             // On the GPU only: done there, its sizes here and no samples.
             self.device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(p.submission.clone()),
+                    submission_index: p.submission.clone(),
                     timeout: Some(std::time::Duration::from_secs(2)),
                 })
                 .map_err(|e| format!("GPU: {e}"))?;
@@ -883,7 +880,7 @@ impl Gpu {
         }
         self.release_read();
         let rb = &self.readback[p.index];
-        rb.wait(&self.device, Some(p.submission.clone()))?;
+        rb.wait(&self.device, p.submission.clone())?;
         let t2 = std::time::Instant::now();
         let (w, h) = p.size;
         if p.ring {

@@ -9,7 +9,8 @@ pub(super) struct Gbm {
     pub(super) _lib: libloading::Library,
     pub(super) create_device: unsafe extern "C" fn(c_int) -> Ptr,
     pub(super) device_destroy: unsafe extern "C" fn(Ptr),
-    pub(super) bo_create_with_modifiers: unsafe extern "C" fn(Ptr, u32, u32, u32, *const u64, u32) -> Ptr,
+    pub(super) bo_create_with_modifiers:
+        unsafe extern "C" fn(Ptr, u32, u32, u32, *const u64, u32) -> Ptr,
     pub(super) bo_create_with_modifiers2:
         Option<unsafe extern "C" fn(Ptr, u32, u32, u32, *const u64, u32, u32) -> Ptr>,
     pub(super) bo_get_fd: unsafe extern "C" fn(Ptr) -> c_int,

@@ -1,4 +1,4 @@
-//! A set's entries, folders and layout: made, changed, deleted, moved, chosen, given back.
+//! A set's entries, folders and layout: made, changed, deleted, moved, given back.
 
 use super::*;
 
@@ -47,7 +47,6 @@ impl Index {
             data,
             rev: 1,
             changed: idn_common::epoch::millis(),
-            ..Default::default()
         };
         x.entries.insert(id.clone(), e);
         let l = x.layout.entry(folder.clone()).or_default();
@@ -65,8 +64,7 @@ impl Index {
 
     /// `set_entry_change {set, holder?, id, rev?, overwrite?, name?, kind?, item?, data?}`
     /// → the entry (`item` or `data` `null`: taken away). Refused as changed elsewhere,
-    /// with the entry as it is now, when it changed since `rev` (unless `overwrite`). A
-    /// change ends a pairing of two entries changed at once, on both.
+    /// with the entry as it is now, when it changed since `rev` (unless `overwrite`).
     pub(super) fn set_entry_change(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
         self.set_entry_change_with(who, v, false)
     }
@@ -107,12 +105,6 @@ impl Index {
         if has(v, "data") {
             n.data = entry_data_of(v)?;
         }
-        n.conflict_of = None;
-        n.conflict_by = None;
-        let paired = s
-            .entries
-            .values()
-            .any(|o| o.conflict_of.as_deref() == Some(id.as_str()));
         // A move: into folder `folder` ("" the top), at place `at` there (as the caller
         // sees it), else at its end. (The list it is in, and the one it goes to as it
         // will be.)
@@ -128,7 +120,7 @@ impl Index {
         } else {
             None
         };
-        let changed_entry = n != *e || paired || content;
+        let changed_entry = n != *e || content;
         if !changed_entry && moved.is_none() {
             return Ok(self.entry_in(s, e));
         }
@@ -139,7 +131,6 @@ impl Index {
         if changed_entry {
             x.entries.insert(id.clone(), n);
             changed.push(id.clone());
-            changed.extend(end_conflicts(x, &BTreeSet::from([id.clone()])));
             touch.entries(&changed);
         }
         let told = moved.map(|(from, to, l)| {
@@ -223,10 +214,9 @@ impl Index {
                 touch.list(k);
             }
         }
-        let changed = end_conflicts(x, &ids.iter().cloned().collect());
-        touch.entries(ids.iter().chain(&changed));
+        touch.entries(&ids);
         let rev = self.set_raise(&sid);
-        self.set_tell_entries(&sid, rev, &[], &ids, &changed);
+        self.set_tell_entries(&sid, rev, &[], &ids, &[]);
         Ok(json!({ "deleted": ids }))
     }
 
@@ -369,7 +359,6 @@ impl Index {
         }
         let gone: HashSet<&str> = gone_items.iter().map(String::as_str).collect();
         x.items.retain(|i| !gone.contains(i.as_str()));
-        let changed = end_conflicts(&mut x, &gone_entries.iter().cloned().collect());
         x.items_follow_layout();
         x.settle();
         // (What moved up a level put there now.)
@@ -382,8 +371,8 @@ impl Index {
         self.sets.mark_settled(&sid);
         let rev = self.set_raise(&sid);
         self.set_tell_layout(&sid, rev, told);
-        if !gone_entries.is_empty() || !changed.is_empty() {
-            self.set_tell_entries(&sid, rev, &[], &gone_entries, &changed);
+        if !gone_entries.is_empty() {
+            self.set_tell_entries(&sid, rev, &[], &gone_entries, &[]);
         }
         if !removed.is_empty() {
             self.set_tell(&sid, rev, "items", json!({"added": [], "removed": removed}));
@@ -517,82 +506,6 @@ impl Index {
         Ok(answer)
     }
 
-    /// `set_entry_choose {set, holder?, id, take}` → the entry. Of two entries kept twice
-    /// (the first, and the second whose `conflict_of` names it; `id` either), `take`
-    /// `"first"` keeps the first's content, `"second"` the second's (`"theirs"` and
-    /// `"mine"` the same two): as the sync keeps them, the same at every campus, the second
-    /// holds the change of the campus its `conflict_by` names. What is chosen ends under
-    /// the first's id, without `conflict_of`, with `chosen_at` now;
-    /// the second is gone from the set; the content not chosen is kept as a version
-    /// (`replaced`, `"what": "entry"`, of the first; [`entry_put_back`](Self::entry_put_back)
-    /// gives it back). Told as `entries` with `changed`, `removed` and `chosen`.
-    pub(crate) fn set_entry_choose(&mut self, who: &Caller, v: &Value) -> Result<Value, String> {
-        const NOT_A_PAIR: &str = "not one of two entries kept twice";
-        let sid = v["set"].as_str().unwrap_or("").to_owned();
-        let s = self.set_to_edit(who, v, &sid)?;
-        let first_taken = match v["take"].as_str().unwrap_or("") {
-            "first" | "theirs" => true,
-            "second" | "mine" => false,
-            _ => return Err("take: first or second".into()),
-        };
-        let id = v["id"].as_str().unwrap_or("");
-        let e = s
-            .entries
-            .get(id)
-            .ok_or_else(|| format!("no such entry in the set ({id})"))?;
-        let (first, second) = match &e.conflict_of {
-            Some(f) => (s.entries.get(f).ok_or(NOT_A_PAIR)?, e),
-            None => {
-                let mut beside = s
-                    .entries
-                    .values()
-                    .filter(|o| o.conflict_of.as_deref() == Some(id));
-                let second = beside.next().ok_or(NOT_A_PAIR)?;
-                if beside.next().is_some() {
-                    return Err(
-                        "more than one entry is kept beside it: name the one to choose".into(),
-                    );
-                }
-                (e, second)
-            }
-        };
-        let (kept, dropped) = if first_taken {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        let chosen = SetEntry {
-            id: first.id.clone(),
-            kind: kept.kind.clone(),
-            name: kept.name.clone(),
-            item: kept.item.clone(),
-            data: kept.data.clone(),
-            rev: first.rev.max(second.rev) + 1,
-            conflict_of: None,
-            conflict_by: None,
-            chosen_at: idn_common::epoch::millis().max(first.chosen_at + 1),
-            // (When the content kept was made: a choice is no change of it.)
-            changed: kept.changed,
-        };
-        let mut was = dropped.to_json();
-        was["set"] = json!(sid);
-        let (first, second) = (first.id.clone(), second.id.clone());
-        self.keep_replaced("entry", &first, was, &who.label());
-        let x = self.sets.get_mut(&sid).ok_or(NO_SUCH_SET)?;
-        x.entries.remove(&second);
-        x.entries.insert(first.clone(), chosen);
-        let mut changed = vec![first.clone()];
-        changed.extend(end_conflicts(
-            x,
-            &BTreeSet::from([first.clone(), second.clone()]),
-        ));
-        x.settle();
-        let rev = self.set_raise(&sid);
-        self.set_tell_entries_chosen(&sid, rev, &[], &[second], &changed, Some(first.as_str()));
-        let s = &self.sets[&sid];
-        Ok(self.entry_in(s, &s.entries[&first]))
-    }
-
     /// Entry `r.of` of set `r.was["set"]` given back what version `r` (its [`SetEntry`]
     /// JSON as kept, with `"set"`) had: its kind, name, item and data. Refused as any
     /// change to it would be (`holder`: the set's owner; `seen`: the entry's `rev` as last
@@ -625,8 +538,6 @@ impl Index {
             item: was.item,
             data: was.data,
             rev: e.rev + 1,
-            conflict_of: None,
-            conflict_by: None,
             changed: idn_common::epoch::millis(),
             ..e.clone()
         };
@@ -636,8 +547,7 @@ impl Index {
         self.keep_replaced("entry", &id, now, by);
         let (x, touch) = self.sets.edit(&sid).ok_or(NO_SUCH_SET)?;
         x.entries.insert(id.clone(), n);
-        let mut changed = vec![id.clone()];
-        changed.extend(end_conflicts(x, &BTreeSet::from([id.clone()])));
+        let changed = [id.clone()];
         touch.entries(&changed);
         let rev = self.set_raise(&sid);
         self.set_tell_entries(&sid, rev, &[], &[], &changed);

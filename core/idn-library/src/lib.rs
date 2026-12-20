@@ -33,7 +33,6 @@ pub mod replace;
 pub mod server;
 pub mod sets;
 pub mod stream;
-pub mod sync;
 
 pub use index::{FontNames, Replaced, Rights, Set, SetEntry, SetFolder};
 pub use merge::Rev;

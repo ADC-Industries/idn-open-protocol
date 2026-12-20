@@ -16,4 +16,4 @@ idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_System_Threading"] }

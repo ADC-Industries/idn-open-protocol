@@ -392,7 +392,9 @@ pub(super) unsafe extern "C" fn on_process(data: *mut c_void) {
                     };
                     // To our thread (dropped when it is still busy with one).
                     if let Some(v) = copy
-                        && s.tx.try_send((Incoming::Raw((fmt, w, h, stride, v)), taken)).is_ok()
+                        && s.tx
+                            .try_send((Incoming::Raw((fmt, w, h, stride, v)), taken))
+                            .is_ok()
                     {
                         s.pictures.fetch_add(1, Ordering::Relaxed);
                     }

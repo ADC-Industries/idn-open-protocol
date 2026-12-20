@@ -41,6 +41,9 @@ pub use revoke::{
 /// Named API keys a site holds at once (not revoked, not past their life).
 pub const MAX_API_KEYS: usize = 500;
 
+/// The longest name of a named API key, in characters.
+pub const MAX_KEY_NAME: usize = 60;
+
 /// When a listed key ends (keys made before `expires` was kept: 10 years from `created`).
 pub(crate) fn key_expires(k: &Value) -> u64 {
     k["expires"].as_u64().unwrap_or_else(|| {

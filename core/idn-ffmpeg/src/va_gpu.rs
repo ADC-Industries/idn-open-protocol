@@ -10,8 +10,8 @@
 //! YUYV, as Intel's decoders give HEVC 4:2:2); 10-bit ones, or a driver that can't import
 //! the planes, are downloaded as before.
 
-use crate::ffi;
 use crate::dmabuf::{PlaneAt, Shape, import};
+use crate::ffi;
 use crate::gpu_convert::{Converter, err};
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
@@ -47,13 +47,9 @@ impl Drop for VaToGpu {
 }
 
 impl VaToGpu {
-    /// On `hand`'s device, which must import DMA-BUF (`VULKAN_EXTERNAL_MEMORY_DMA_BUF`).
+    /// On `hand`'s device, which must import DMA-BUF.
     pub fn new(hand: &GpuHandIn) -> io::Result<VaToGpu> {
-        if !hand
-            .device
-            .features()
-            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-        {
+        if !idn_open_protocol::gpu::imports_dmabuf(&hand.device) {
             return Err(err("this device doesn't import DMA-BUF"));
         }
         let conv = Converter::new(hand);

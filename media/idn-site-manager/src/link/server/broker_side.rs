@@ -223,7 +223,7 @@ impl SiteManager {
                 }
                 Err(e) => {
                     // (As a panic here in the task itself would: delivery ends.)
-                    idn_open_protocol::log::log(&format!("site manager: inbox delivery: {e}"));
+                    self.log(&format!("site manager: inbox delivery: {e}"));
                     return;
                 }
             }
@@ -329,9 +329,7 @@ impl SiteManager {
                     let me = self.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Err(e) = me.refuse(&id, &body, &format!("mqtt ({machine})")) {
-                            idn_open_protocol::log::log(&format!(
-                                "site manager: a refusal of {id}: {e}"
-                            ));
+                            me.log(&format!("site manager: a refusal of {id}: {e}"));
                         }
                     })
                     .await;
@@ -366,7 +364,10 @@ impl SiteManager {
                 idn_open_protocol::log::Throttle::new(Duration::from_secs(60)),
             );
             SAID.lock_ok().log(
-                &format!("site manager: down to {machine}: {e} (dropped)"),
+                &named_line(
+                    self.0.cfg.log_name.as_deref(),
+                    &format!("site manager: down to {machine}: {e} (dropped)"),
+                ),
                 "down messages dropped",
             );
             return;
@@ -374,7 +375,7 @@ impl SiteManager {
         msg.topic = topic;
         let it = Item::new(wire::OP_MESSAGE, KIND_MQTT, idn_mqtt::bridge_encode(&msg));
         if let Err(e) = self.send_down(&m.fingerprint, &it) {
-            idn_open_protocol::log::log(&format!("site manager: down to {machine}: {e}"));
+            self.log(&format!("site manager: down to {machine}: {e}"));
         }
     }
 
@@ -465,22 +466,20 @@ impl SiteManager {
             .into_iter()
             .partition(|h| commands || h.response_topic.is_none());
         if !held.is_empty() {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: {} command(s) held from before, sent again",
                 held.len()
             ));
         }
         if !dropped.is_empty() {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: {} command(s) held from MQTT let go: MQTT commands are off \
                  (IDN_MQTT_COMMANDS)",
                 dropped.len()
             ));
             for h in dropped {
                 if let Err(e) = self.release_command(&h.id()) {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: a held command not let go: {e}"
-                    ));
+                    self.log(&format!("site manager: a held command not let go: {e}"));
                 }
             }
         }

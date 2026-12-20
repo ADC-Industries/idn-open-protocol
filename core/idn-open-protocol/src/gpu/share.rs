@@ -403,7 +403,7 @@ pub(super) mod win {
         // SAFETY: a buffer resource of this device, of `bytes` bytes; wgpu owns it from here
         // (buffers go back to the common state at the end of each submission).
         unsafe {
-            let hal = wgpu::hal::dx12::Device::buffer_from_raw(res, bytes);
+            let hal = wgpu::hal::dx12::Device::buffer_from_raw(res, bytes, None);
             device.create_buffer_from_hal::<Dx12>(hal, &slot_descriptor(bytes))
         }
     }

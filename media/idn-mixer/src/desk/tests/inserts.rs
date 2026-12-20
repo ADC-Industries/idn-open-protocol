@@ -352,15 +352,24 @@ fn room_for_the_chains_blocks_is_made_with_the_chains() {
         (MAIN_CHAIN, 0),
     ]);
     let _ = d.set_plugins(Some(Arc::new(Fake::default())), chains);
-    assert!(d.outgoing.len() >= 3, "{}", d.outgoing.len());
-    assert!(d.outgoing.iter().all(|c| c.data.capacity() >= 2 * BLOCK));
-    assert!(d.expect.capacity() >= 3);
-    let (outgoing, expect) = (d.outgoing.as_ptr(), d.expect.as_ptr());
-    let data: Vec<_> = d.outgoing.iter().map(|c| c.data.as_ptr()).collect();
+    assert!(
+        d.inserts.outgoing.len() >= 3,
+        "{}",
+        d.inserts.outgoing.len()
+    );
+    assert!(
+        d.inserts
+            .outgoing
+            .iter()
+            .all(|c| c.data.capacity() >= 2 * BLOCK)
+    );
+    assert!(d.inserts.expect.capacity() >= 3);
+    let (outgoing, expect) = (d.inserts.outgoing.as_ptr(), d.inserts.expect.as_ptr());
+    let data: Vec<_> = d.inserts.outgoing.iter().map(|c| c.data.as_ptr()).collect();
     let _ = run(&mut d, 3, |b| vec![sine(440.0, 0.5, b * BLOCK); 4]);
-    assert_eq!(d.outgoing.as_ptr(), outgoing);
-    assert_eq!(d.expect.as_ptr(), expect);
-    let now: Vec<_> = d.outgoing.iter().map(|c| c.data.as_ptr()).collect();
+    assert_eq!(d.inserts.outgoing.as_ptr(), outgoing);
+    assert_eq!(d.inserts.expect.as_ptr(), expect);
+    let now: Vec<_> = d.inserts.outgoing.iter().map(|c| c.data.as_ptr()).collect();
     assert_eq!(now, data);
 }
 

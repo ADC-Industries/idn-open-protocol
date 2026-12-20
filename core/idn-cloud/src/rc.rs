@@ -520,6 +520,53 @@ pub fn refused(why: &str) -> bool {
     SAID.iter().any(|s| why.contains(s))
 }
 
+/// The hashes copies may be checked with, the first a remote has taken.
+const HASHES: [&str; 3] = ["md5", "sha1", "sha256"];
+
+/// A hash's name as rclone's calls take it (`SHA-1` → `sha1`).
+fn hash_name(k: &str) -> String {
+    k.chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// The hash to check copies with in a remote, from rclone's `operations/fsinfo` answer:
+/// the first of [`HASHES`] it has, unless its hashes are slow to make (a share's or a
+/// folder's: read whole each time; rclone's own check of each copy covers those).
+pub(crate) fn pick_hash(info: &Value) -> Option<String> {
+    if info["Features"]["SlowHash"] == true {
+        return None;
+    }
+    let have: Vec<String> = info["Hashes"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(hash_name)
+        .collect();
+    HASHES
+        .into_iter()
+        .find(|k| have.iter().any(|h| h.as_str() == *k))
+        .map(str::to_owned)
+}
+
+/// A finished job's end, from rclone's `job/status` answer: its output, or its error (of
+/// kind [`io::ErrorKind::NotFound`] when what it was given isn't there).
+pub(crate) fn job_result(method: &str, s: &Value) -> io::Result<Value> {
+    if s["success"] == true {
+        return Ok(s["output"].clone());
+    }
+    let why = &hidden(s["error"].as_str().unwrap_or("failed"));
+    let kind = if !refused(why)
+        && (why.contains("object not found") || why.contains("directory not found"))
+    {
+        io::ErrorKind::NotFound
+    } else {
+        io::ErrorKind::Other
+    };
+    Err(io::Error::new(kind, format!("rclone {method}: {why}")))
+}
+
 /// Whether rclone's line `text` says it listens on `127.0.0.1:port` (`Serving remote
 /// control on http://127.0.0.1:PORT/`): written once it holds the port.
 fn serving_line(text: &str, port: u16) -> bool {
@@ -659,5 +706,39 @@ mod tests {
         // As `core/bwlimit` takes them: none is "off".
         assert_eq!(rate(""), "off");
         assert_eq!(rate("2.5M"), "2.5M");
+    }
+
+    #[test]
+    fn the_hash_copies_are_checked_with() {
+        let s3 = json!({"Name": "s3", "Hashes": ["md5"], "Features": {"SlowHash": false}});
+        assert_eq!(pick_hash(&s3).as_deref(), Some("md5"));
+        let drive = json!({"Hashes": ["sha256", "sha1", "md5"], "Features": {}});
+        assert_eq!(pick_hash(&drive).as_deref(), Some("md5"));
+        let local = json!({"Hashes": ["md5", "sha1"], "Features": {"SlowHash": true}});
+        assert_eq!(pick_hash(&local), None);
+        assert_eq!(pick_hash(&json!({"Hashes": ["quickxor"]})), None);
+        assert_eq!(pick_hash(&json!({})), None);
+    }
+
+    #[test]
+    fn jobs_ended() {
+        let ok = json!({"finished": true, "success": true, "error": "",
+            "output": {"hash": "abc", "hashType": "md5"}});
+        assert_eq!(
+            job_result("operations/hashsumfile", &ok).unwrap()["hash"],
+            "abc"
+        );
+        let gone = json!({"finished": true, "success": false, "error": "object not found"});
+        assert_eq!(
+            job_result("operations/copyfile", &gone).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let failed = json!({"finished": true, "success": false, "error": "quota exceeded"});
+        assert_eq!(
+            job_result("operations/copyfile", &failed)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Other
+        );
     }
 }

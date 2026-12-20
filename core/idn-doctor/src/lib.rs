@@ -430,8 +430,9 @@ pub struct OffSiteFact {
     pub learned: Option<String>,
     /// The IPv4 address STUN saw beside an IPv6 one.
     pub learned_v4: Option<String>,
-    /// The `host:port` the administrator forwarded on the router.
-    pub forwarded: Option<String>,
+    /// The public `host:port` addresses the administrator set (forwarded on the router, a
+    /// VPN's), in the order machines try them.
+    pub forwarded: Vec<String>,
     /// The address the router maps to the door.
     pub mapped: Option<String>,
     /// How the router mapped it (`upnp`, `nat-pmp`, `pcp`).

@@ -1,8 +1,8 @@
 //! A multicast flow's group checked and held before it sends (§2.6): another group when
 //! someone holds it.
 
-use idn_common::sync::LockOk as _;
 use idn_aoip_device::server::Server;
+use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -53,7 +53,9 @@ pub fn claim(
     start_tx: &dyn Fn(usize),
 ) {
     let i = usize::from(n) - 1;
-    let Some(mut group) = server.device.lock_ok()
+    let Some(mut group) = server
+        .device
+        .lock_ok()
         .tx_flows
         .flows
         .get(i)
@@ -73,7 +75,9 @@ pub fn claim(
         let next = idn_aoip_device::flows::pick_group(seed);
         println!("multicast flow {n}: {group} is held by another device; {next} instead");
         group = next;
-        if let Some(f) = server.device.lock_ok()
+        if let Some(f) = server
+            .device
+            .lock_ok()
             .tx_flows
             .flows
             .get_mut(i)
@@ -93,7 +97,9 @@ pub fn claim(
         );
         println!("multicast flow {n}: {group} taken meanwhile; {next} instead");
         group = next;
-        if let Some(f) = server.device.lock_ok()
+        if let Some(f) = server
+            .device
+            .lock_ok()
             .tx_flows
             .flows
             .get_mut(i)
@@ -104,7 +110,9 @@ pub fn claim(
         server.reserve(group);
     }
     held.insert(n, group);
-    if let Some(f) = server.device.lock_ok()
+    if let Some(f) = server
+        .device
+        .lock_ok()
         .tx_flows
         .flows
         .get_mut(i)

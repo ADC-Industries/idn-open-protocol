@@ -588,62 +588,6 @@ fn a_font_held_without_names_gets_them() {
     drop(s);
 }
 
-/// A font fetched by sync gets its names from its file once it arrives, though the
-/// campus it came from sent none (it never read them).
-#[test]
-fn a_font_fetched_by_sync_gets_its_names_from_its_file() {
-    let base = idn_common::testing::TempDir::new("lib-fonts-sync");
-    let (la, lb, place, files) = (
-        base.join("north"),
-        base.join("south"),
-        base.join("place"),
-        base.join("files"),
-    );
-    for d in [&la, &lb, &place, &files] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let file = files.join("Probe.ttf");
-    std::fs::write(&file, test_font(&[(1, "Probe Sans"), (2, "Bold")], 700)).unwrap();
-    let folder = place.to_str().unwrap();
-    let a = LibraryServer::open(&la, "North").unwrap();
-    let b = LibraryServer::open(&lb, "South").unwrap();
-    // (The disk's free room not looked at for the file fetched.)
-    b.sync.set_keep_free(0);
-    let f = a.import(&file, "", true).unwrap().id;
-    a.index.lock_ok().items.get_mut(&f).unwrap().font = None;
-    let top = a
-        .local(&json!({"op": "set_make", "name": "Titles"}))
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    a.local(&json!({"op": "set_items", "id": top, "how": "set", "ids": [f]}))
-        .unwrap();
-    a.sync_options(None, None, Some(folder), None).unwrap();
-    b.sync_options(None, None, Some(folder), None).unwrap();
-    a.sync_set(&top, "publish").unwrap();
-    b.sync_set(&top, "take").unwrap();
-    let round = |s: &LibraryServer| {
-        s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
-        s.sync.files_step(&s.index, &|ix| s.saved(ix)).unwrap();
-        s.sync.step(&s.index, &|ix| s.saved(ix)).unwrap();
-    };
-    round(&a);
-    round(&b);
-    let it = b.item(&f).unwrap();
-    assert!(!it.away, "the font never arrived");
-    assert_eq!(
-        it.font,
-        Some(FontNames {
-            family: "Probe Sans".into(),
-            style: "Bold".into(),
-            weight: 700,
-        })
-    );
-    drop(a);
-    drop(b);
-}
-
 /// A main item put back from the trash brings back only the attachments that went in
 /// with it: not one deleted on its own before (by another, or by the same a minute
 /// earlier). Those come back on their own, attached again.

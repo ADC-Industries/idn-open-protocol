@@ -134,30 +134,6 @@ impl Index {
         Ok(())
     }
 
-    /// The sync's size limit in MB (1 MB = 1 MiB; 0: none): a file bigger than this isn't
-    /// copied to other campuses on its own, only when asked for there ([`crate::sync`]).
-    pub fn sync_max_mb(&self) -> u64 {
-        self.sync_max_mb.unwrap_or(SYNC_MAX_MB)
-    }
-
-    /// Sets the sync's size limit (0: none, else 1 to [`SYNC_MAX_MB_MOST`] MB). Copies
-    /// already made stay; a higher one lets the next pass copy what it now allows.
-    pub fn set_sync_max_mb(&mut self, mb: u64) -> Result<(), String> {
-        if mb > SYNC_MAX_MB_MOST {
-            return Err(format!(
-                "sync_max_mb: 0 (no limit) or 1 to {SYNC_MAX_MB_MOST}"
-            ));
-        }
-        self.sync_max_mb = Some(mb);
-        Ok(())
-    }
-
-    /// Whether a file of `size` bytes is over the sync's size limit.
-    pub fn too_big_to_sync(&self, size: u64) -> bool {
-        let mb = self.sync_max_mb();
-        mb != 0 && size > mb.saturating_mul(1 << 20)
-    }
-
     /// The preview copies' settings ([`crate::proxy`]).
     pub fn previews(&self) -> crate::proxy::Previews {
         self.previews
@@ -327,12 +303,7 @@ impl Index {
     /// The bytes the library's items and trash take (items' bytes kept as versions count
     /// as trash).
     pub fn bytes(&self) -> u64 {
-        // (Not the items whose file isn't on this machine: on-demand, they take no room.)
-        self.items
-            .values()
-            .filter(|e| !e.away)
-            .map(|e| e.size)
-            .sum::<u64>()
+        self.items.values().map(|e| e.size).sum::<u64>()
             + self.trash.values().map(|t| t.entry.size).sum::<u64>()
             + self
                 .replaced

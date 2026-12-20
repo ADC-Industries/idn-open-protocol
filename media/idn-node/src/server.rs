@@ -325,7 +325,7 @@ pub struct NodeCore {
     /// Relayed pairings asked by programs here (§N.42.3): ticket → the program that asked
     /// (its file, its account, and its connection: only it is answered). The newest 64
     /// kept.
-    key_tickets: Mutex<BTreeMap<u64, (String, Option<idn_open_protocol::diag::Owner>, u64)>>,
+    key_tickets: Mutex<BTreeMap<u64, KeyTicket>>,
     /// Goes up with every change made to whether a service runs, by service (a restart's
     /// "on again" is skipped when that service was switched meanwhile).
     service_changes: Mutex<BTreeMap<String, u64>>,
@@ -404,6 +404,9 @@ pub struct NodeCore {
     link_state: Mutex<Option<crate::link::sites::LinkState>>,
     /// Reads the link client's whole status (the status's `link`), once the link started.
     link_status: Mutex<Option<crate::link::sites::LinkStatus>>,
+    /// Reads the SQL module's queries and their states (the status's `<sql>`), once the
+    /// link's modules started.
+    sql_states: Mutex<Option<crate::link::service::SqlStates>>,
     /// Joins a site by token through the link, once the link started.
     token_join: Mutex<Option<crate::link::sites::TokenJoin>>,
     /// Takes the settings the Site Manager pushes over the trust connection
@@ -478,6 +481,9 @@ impl std::fmt::Debug for NodeCore {
 fn state_name(s: &TrustState) -> &'static str {
     s.name()
 }
+
+/// A relayed pairing's asker: its file, its account and its connection.
+type KeyTicket = (String, Option<idn_open_protocol::diag::Owner>, u64);
 
 #[cfg(test)]
 mod tests;

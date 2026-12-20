@@ -35,7 +35,7 @@ impl Authority {
             self.go_online(&tls, &info)?
         };
         let Some((w, conn_id, crl)) = registered else {
-            // Inside TLS, so the notice is authentic; flushed before closing (lab X-t4).
+            // Inside TLS, so the notice is authentic; flushed before closing.
             let _ = proto::send(&mut tls, "<idn_revoked/>");
             let _ = tls.shutdown(std::net::Shutdown::Write);
             let mut b = [0u8; 64];

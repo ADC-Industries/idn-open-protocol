@@ -62,9 +62,38 @@ pub fn valid_public(s: &str) -> bool {
     let s = s.trim();
     let (host, port) = idn_common::net::split_host(s);
     !host.is_empty()
-        && !host.contains(['/', ' ', '@'])
+        && !host.contains(['/', ' ', '@', ','])
         && port.is_some_and(|p| p != 0)
         && s.len() <= 255
+}
+
+/// The most public addresses a QUIC port is offered at ([`public_list`]).
+pub const PUBLIC_MAX: usize = 8;
+
+/// Public `host:port` addresses as given, in order: each trimmed and checked
+/// ([`valid_public`]), blank ones left out, a repeat dropped (the first kept), at most
+/// [`PUBLIC_MAX`]. The error names the entry refused.
+pub fn public_list<S: AsRef<str>>(given: &[S]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in given {
+        let a = g.as_ref().trim();
+        if a.is_empty() {
+            continue;
+        }
+        if !valid_public(a) {
+            return Err(format!("{a:?} is not a host:port"));
+        }
+        if !out.iter().any(|o| o == a) {
+            out.push(a.to_owned());
+        }
+    }
+    if out.len() > PUBLIC_MAX {
+        return Err(format!(
+            "at most {PUBLIC_MAX} addresses ({} given)",
+            out.len()
+        ));
+    }
+    Ok(out)
 }
 
 /// An address a peer asked this side to punch towards (or a STUN server to ask from the
@@ -84,9 +113,7 @@ pub fn punch_target(asked: &str, local: SocketAddr) -> Option<SocketAddr> {
     }
     match (local.is_ipv6(), a.ip()) {
         (false, IpAddr::V4(_)) | (true, IpAddr::V6(_)) => Some(a),
-        (true, IpAddr::V4(v4)) => {
-            Some(SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), a.port()))
-        }
+        (true, IpAddr::V4(v4)) => Some(SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), a.port())),
         (false, IpAddr::V6(v6)) => v6
             .to_ipv4_mapped()
             .map(|v4| SocketAddr::new(IpAddr::V4(v4), a.port())),
@@ -232,7 +259,10 @@ impl SharedUdp {
             .map(|ms| start + Duration::from_millis(*ms))
             .collect();
         let r = loop {
-            if resend.front().is_some_and(|at| *at <= tokio::time::Instant::now()) {
+            if resend
+                .front()
+                .is_some_and(|at| *at <= tokio::time::Instant::now())
+            {
                 resend.pop_front();
                 self.send_raw(&req, server);
                 continue;
@@ -250,8 +280,7 @@ impl SharedUdp {
                 }
             }
         };
-        stun::parse_response(&r?, &tx)
-            .map_err(|e| io::Error::other(format!("STUN {server}: {e}")))
+        stun::parse_response(&r?, &tx).map_err(|e| io::Error::other(format!("STUN {server}: {e}")))
     }
 
     /// Sends punching packets to `to` from the socket, every `o.every` (no more often than
@@ -288,7 +317,11 @@ impl SharedUdp {
         for i in 0..n {
             let m = meta[i];
             let len = m.len.min(bufs[i].len());
-            let seg = if m.stride > 0 && m.stride < len { m.stride } else { len };
+            let seg = if m.stride > 0 && m.stride < len {
+                m.stride
+            } else {
+                len
+            };
             let first = &bufs[i][..seg];
             if let Some(tx) = stun::txid_of(first) {
                 let waited = asked
@@ -436,9 +469,40 @@ mod tests {
         assert!(valid_public("plant.example.com:29206"));
         assert!(valid_public("203.0.113.5:29206"));
         assert!(valid_public("[2001:db8::5]:29206"));
-        for bad in ["plant.example.com", "203.0.113.5:0", ":29206", "a b:1", "x/y:1", ""] {
+        for bad in [
+            "plant.example.com",
+            "203.0.113.5:0",
+            ":29206",
+            "a b:1",
+            "x/y:1",
+            "a,b:1",
+            "",
+        ] {
             assert!(!valid_public(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn public_lists_keep_order_drop_repeats_and_name_a_bad_entry() {
+        assert_eq!(
+            public_list(&[" 10.8.0.1:29206", "", "203.0.113.5:29206", "10.8.0.1:29206"]),
+            Ok(vec![
+                "10.8.0.1:29206".to_owned(),
+                "203.0.113.5:29206".to_owned()
+            ])
+        );
+        assert_eq!(public_list::<&str>(&[]), Ok(Vec::new()));
+        let e = public_list(&["10.8.0.1:29206", "plant.example.com"]).unwrap_err();
+        assert!(e.contains("\"plant.example.com\""), "{e}");
+        let eight: Vec<String> = (1..=8).map(|i| format!("10.0.0.{i}:29206")).collect();
+        assert_eq!(public_list(&eight).map(|l| l.len()), Ok(8));
+        let mut nine = eight.clone();
+        nine.push("10.0.0.9:29206".into());
+        assert!(public_list(&nine).unwrap_err().contains("at most 8"));
+        // A repeat doesn't count towards the limit.
+        let mut again = eight;
+        again.push("10.0.0.1:29206".into());
+        assert_eq!(public_list(&again).map(|l| l.len()), Ok(8));
     }
 
     #[test]
@@ -454,7 +518,13 @@ mod tests {
             Some("[::ffff:198.51.100.7]:4000".parse().unwrap())
         );
         assert_eq!(punch_target("[2001:db8::1]:4000", v4), None);
-        for bad in ["0.0.0.0:4000", "198.51.100.7:0", "224.0.0.1:4000", "nonsense", ""] {
+        for bad in [
+            "0.0.0.0:4000",
+            "198.51.100.7:0",
+            "224.0.0.1:4000",
+            "nonsense",
+            "",
+        ] {
             assert_eq!(punch_target(bad, v4), None, "{bad}");
         }
         // Not loopback or link-local; private ranges are fine.
@@ -462,7 +532,12 @@ mod tests {
             assert_eq!(punch_target(bad, v4), None, "{bad}");
             assert_eq!(punch_target(bad, v6), None, "{bad}");
         }
-        for bad in ["[::1]:4000", "[fe80::1]:4000", "[::ffff:127.0.0.1]:4000", "[ff02::1]:4000"] {
+        for bad in [
+            "[::1]:4000",
+            "[fe80::1]:4000",
+            "[::ffff:127.0.0.1]:4000",
+            "[ff02::1]:4000",
+        ] {
             assert_eq!(punch_target(bad, v6), None, "{bad}");
         }
         assert_eq!(
@@ -498,7 +573,9 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 64];
             loop {
-                let Ok((n, from)) = server.recv_from(&mut buf).await else { return };
+                let Ok((n, from)) = server.recv_from(&mut buf).await else {
+                    return;
+                };
                 if let Some(tx) = stun::txid_of(&buf[..n]) {
                     let _ = server.send_to(&stun::success(&tx, from), from).await;
                 }

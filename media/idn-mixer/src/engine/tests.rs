@@ -1029,6 +1029,40 @@ fn the_state_adds_up_the_desks_delays() {
     assert!((total - sum).abs() < 0.02, "{l}");
 }
 
+/// The desk's clock in the state (§M.39): `samples_run` grows as it runs, in whole blocks;
+/// `behind` carries the desk's `behind_ms` (0.5 to 50 ms, 5 by default), which a change
+/// sets at once and a wrong value leaves as it was.
+#[test]
+fn the_state_says_the_desks_clock_and_how_it_fell_behind() {
+    let c = small("Behind test");
+    let block = c.state()["block"].as_u64().unwrap();
+    let first = c.state()["samples_run"].as_u64().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let later = loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let n = c.state()["samples_run"].as_u64().unwrap();
+        if n > first || Instant::now() > end {
+            break n;
+        }
+    };
+    assert!(later > first, "the clock ran no frames");
+    assert_eq!(later % block, 0);
+    let b = c.state()["behind"].clone();
+    assert_eq!(b["threshold_ms"].as_f64(), Some(5.0), "{b}");
+    assert!(b["count"].as_u64().is_some() && b["total_ms"].as_f64().is_some());
+    assert!(b["now"].as_bool().is_some(), "{b}");
+    c.desk(&json!({"behind_ms": 2.5})).unwrap();
+    assert_eq!(c.state()["behind"]["threshold_ms"].as_f64(), Some(2.5));
+    for bad in [json!(0.1), json!(51), json!("5")] {
+        let e = c.desk(&json!({"behind_ms": bad})).unwrap_err();
+        assert!(e.starts_with("behind_ms:"), "{e}");
+    }
+    assert_eq!(c.settings().behind_ms, 2.5);
+    // Null: unchanged, as the typed `desk` takes it.
+    c.desk(&json!({"behind_ms": null})).unwrap();
+    assert_eq!(c.settings().behind_ms, 2.5);
+}
+
 /// A recall's fade is set in its own change's turn: one waiting for its turn has set none
 /// yet, for another change to take (one recall got the other's fade).
 #[test]

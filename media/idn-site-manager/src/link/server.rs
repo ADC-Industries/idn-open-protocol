@@ -174,6 +174,7 @@ pub use config::{
 };
 pub use records::{Asked, Event, Machine, Online, Reach, TokenRecord};
 pub use state::HOLD_DAYS;
+pub(crate) use state::log_as;
 use state::*;
 
 pub use bandwidth::{Bandwidth, LinkNeed, LinkNeedChange, LinkTest, TestRefused};
@@ -328,7 +329,7 @@ impl SiteManager {
     /// the sync every 30 seconds tries again. Never inside a write transaction.
     pub(crate) fn files_changed(&self) {
         if let Err(e) = self.0.store.files_sync(&self.0.cfg.data_dir) {
-            idn_open_protocol::log::log(&format!("site manager: store: files: {e}"));
+            self.log(&format!("site manager: store: files: {e}"));
         }
     }
 
@@ -505,6 +506,18 @@ fn storable(op: u8) -> bool {
 mod tests {
     use super::*;
 
+    /// A Site Manager with a name puts it before each of its log lines; one without
+    /// leaves them as they are.
+    #[test]
+    fn log_lines_name_their_site_manager() {
+        assert_eq!(
+            named_line(Some("acme"), "site manager: join refused"),
+            "[acme] site manager: join refused"
+        );
+        assert_eq!(named_line(Some(" "), "site manager: x"), "site manager: x");
+        assert_eq!(named_line(None, "site manager: x"), "site manager: x");
+    }
+
     /// The link's settings live in the site's store: the
     /// `settings.json` a Site Manager from before kept is moved in once and removed, a
     /// change lands in the store, the next start reads it back; a damaged file is set
@@ -551,6 +564,71 @@ mod tests {
         assert!(!other.join(SETTINGS_ROW).exists(), "set aside");
     }
 
+    /// The public QUIC addresses are kept as a list; one kept as a single text (before
+    /// the setting took several) reads as a list of it, `""` as none, and is written back
+    /// as a list.
+    #[test]
+    fn a_public_quic_address_kept_alone_reads_as_a_list() {
+        let read = |j: &str| {
+            serde_json::from_str::<SavedSettings>(j)
+                .unwrap()
+                .quic_public
+        };
+        let one = vec!["203.0.113.5:29206".to_owned()];
+        let two = vec!["10.8.0.1:29206".to_owned(), "203.0.113.5:29206".to_owned()];
+        assert_eq!(
+            read(r#"{"quic_public": "203.0.113.5:29206"}"#),
+            Some(one.clone())
+        );
+        assert_eq!(read(r#"{"quic_public": ""}"#), Some(Vec::new()));
+        assert_eq!(read(r#"{"quic_public": null}"#), None);
+        assert_eq!(read("{}"), None);
+        assert_eq!(
+            read(r#"{"quic_public": ["10.8.0.1:29206", "203.0.113.5:29206"]}"#),
+            Some(two.clone())
+        );
+        // Through the store, as a start reads it.
+        let dir = idn_common::testing::TempDir::new("idn-sm-quic-public-kept");
+        let store = Store::open_redb(&dir.join("site.redb")).unwrap();
+        crate::site_state::save(
+            &store,
+            SETTINGS_ROW,
+            &serde_json::json!({"hold_days": 7, "quic_public": "203.0.113.5:29206"}),
+        )
+        .unwrap();
+        let mut s = load_settings(&store, &dir).unwrap();
+        assert_eq!(s.quic_public, Some(one));
+        s.quic_public = Some(two.clone());
+        crate::site_state::save(&store, SETTINGS_ROW, &s).unwrap();
+        let v: serde_json::Value = crate::site_state::load(&store, &dir, SETTINGS_ROW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            v["quic_public"],
+            serde_json::json!(two),
+            "written as a list"
+        );
+    }
+
+    /// `IDN_QUIC_PUBLIC`: comma separated, in order, repeats dropped; a bad entry is named.
+    #[test]
+    fn the_public_quic_addresses_read_from_a_comma_separated_list() {
+        assert_eq!(
+            quic_public_list("10.8.0.1:29206, 203.0.113.5:29206,10.8.0.1:29206,"),
+            Ok(vec![
+                "10.8.0.1:29206".to_owned(),
+                "203.0.113.5:29206".to_owned()
+            ])
+        );
+        let e = quic_public_list("10.8.0.1:29206,hub.example.com").unwrap_err();
+        assert!(e.contains("hub.example.com"), "{e}");
+        let nine = (1..=9)
+            .map(|i| format!("10.0.0.{i}:29206"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(quic_public_list(&nine).unwrap_err().contains("at most 8"));
+    }
+
     /// The releases offered over the link live in the site's store, one row a machine:
     /// the `update-offers.json` a Site Manager from before kept is moved in once and
     /// removed, and the next start reads them back.
@@ -570,7 +648,7 @@ mod tests {
         let open = || Store::open_redb(&dir.join("site.redb")).unwrap();
         {
             let store = open();
-            let offers = updates::load_offers(&store, &dir).unwrap();
+            let offers = updates::load_offers(&store, &dir, None).unwrap();
             assert_eq!(offers.len(), 2);
             assert!(
                 !dir.join("update-offers.json").exists(),
@@ -582,7 +660,7 @@ mod tests {
                 .unwrap();
         }
         let store = open();
-        let offers = updates::load_offers(&store, &dir).unwrap();
+        let offers = updates::load_offers(&store, &dir, None).unwrap();
         assert_eq!(
             offers.keys().collect::<Vec<_>>(),
             ["aa"],

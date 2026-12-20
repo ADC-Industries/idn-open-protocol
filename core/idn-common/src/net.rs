@@ -25,7 +25,7 @@ pub struct Link {
     /// A Wi-Fi card.
     pub wireless: bool,
     /// Its hardware (MAC) address, when the system says (a network-audio device reports
-    /// it to controllers: lab lt18 showed 00:00:00:00:00:00).
+    /// it to controllers; an empty one showed as 00:00:00:00:00:00).
     pub mac: Option<[u8; 6]>,
 }
 
@@ -580,7 +580,9 @@ mod tests {
     #[test]
     fn an_aborted_queued_connection_is_not_a_lasting_accept_error() {
         use std::io::{Error, ErrorKind as K};
-        assert!(super::accept_retries_at_once(&Error::from(K::ConnectionAborted)));
+        assert!(super::accept_retries_at_once(&Error::from(
+            K::ConnectionAborted
+        )));
         assert!(super::accept_retries_at_once(&Error::from(K::WouldBlock)));
         assert!(!super::accept_retries_at_once(&Error::from(K::Other)));
     }

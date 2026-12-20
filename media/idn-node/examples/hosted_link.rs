@@ -20,7 +20,7 @@ use std::io::BufRead as _;
 use std::time::Duration;
 
 fn main() {
-    // (An option isn't a state folder: `--help` made one named so, lab N33.)
+    // (An option isn't a state folder: `--help` made one named so.)
     let state = match std::env::args().nth(1) {
         Some(s) if !s.starts_with('-') => s,
         given => {
@@ -70,7 +70,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let link = node.link().expect("the hosted preset runs the link").clone();
+    let link = node
+        .link()
+        .expect("the hosted preset runs the link")
+        .clone();
     println!("hosted Node up, no local API; type `status`");
     // The Site Manager's commands, answered with their own payload.
     let commands = link.clone();
@@ -127,7 +130,9 @@ fn main() {
                 .map(|(ok, p)| format!("ok={ok} {}", String::from_utf8_lossy(&p))),
             ("quit", _, _) => break,
             ("", _, _) => continue,
-            _ => Ok("status | enrol TOKEN | leave | send TYPE TEXT | request TYPE TEXT | quit".into()),
+            _ => Ok(
+                "status | enrol TOKEN | leave | send TYPE TEXT | request TYPE TEXT | quit".into(),
+            ),
         };
         match out {
             Ok(s) => println!("{s}"),

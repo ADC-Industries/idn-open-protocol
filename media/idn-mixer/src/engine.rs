@@ -39,7 +39,7 @@ mod problems;
 pub mod scoped;
 mod state;
 pub use controls::controls;
-pub use state::{DeskState, InputOrigin, InputSource};
+pub use state::{BehindState, DeskState, InputOrigin, InputSource};
 
 /// The site's transmitters' origins: `HOST (name)` → (machine, origin) (§M.28.3).
 type SiteOrigins =
@@ -230,6 +230,9 @@ struct Shared {
     /// How late blocks started, the worst over the last 10 s (µs): the one just ended and
     /// the one running, in atomics (the clock thread takes no lock for it).
     start_late: WorstLate,
+    /// The desk's clock as frames run since it started, and how often and how far it fell
+    /// behind real time (the state's `samples_run` and `behind`), in atomics.
+    behind: Behind,
     /// The clock's thread runs real-time (the system allowing it, and the desk keeping up).
     realtime: AtomicBool,
     /// The clock's blocks (marked each one) and its restarts after a panic: the status's
@@ -487,6 +490,8 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.edit_cut_fade_ms = desk.edit_cut_fade_ms;
     // How long the OSC port remembers a sender (§M.38).
     s.osc_client_keep_s = desk.osc_client_keep_s;
+    // How late a block may start before the desk counts itself behind.
+    s.behind_ms = desk.behind_ms;
     // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
     s.endpoints = desk.endpoints.clone();
     // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).

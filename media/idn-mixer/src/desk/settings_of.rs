@@ -25,6 +25,13 @@ pub const OSC_CLIENT_KEEP_S: u64 = 300;
 pub const OSC_CLIENT_KEEP_MIN: u64 = 10;
 /// The longest [`Settings::osc_client_keep_s`], seconds (a day).
 pub const OSC_CLIENT_KEEP_MAX: u64 = 86_400;
+/// How late a block may start before the desk counts itself behind by default
+/// ([`Settings::behind_ms`]), milliseconds.
+pub const BEHIND_MS: f32 = 5.0;
+/// The smallest [`Settings::behind_ms`], milliseconds.
+pub const BEHIND_MS_MIN: f32 = 0.5;
+/// The largest [`Settings::behind_ms`], milliseconds (where the clock skips ahead).
+pub const BEHIND_MS_MAX: f32 = 50.0;
 /// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
 /// characters.
 pub const MAX_CLOCK_DEVICE: usize = 256;
@@ -304,6 +311,7 @@ impl Settings {
             edit_history_max: crate::record::edit::history::STEPS_DEFAULT,
             edit_cut_fade_ms: crate::record::edit::play::CUT_FADE_MS,
             osc_client_keep_s: OSC_CLIENT_KEEP_S,
+            behind_ms: BEHIND_MS,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -498,6 +506,11 @@ impl Settings {
         self.osc_client_keep_s = self
             .osc_client_keep_s
             .clamp(OSC_CLIENT_KEEP_MIN, OSC_CLIENT_KEEP_MAX);
+        self.behind_ms = if self.behind_ms.is_finite() {
+            self.behind_ms.clamp(BEHIND_MS_MIN, BEHIND_MS_MAX)
+        } else {
+            BEHIND_MS
+        };
         for d in &mut self.dca {
             d.fader = fader(d.fader);
             colour(&mut d.color);

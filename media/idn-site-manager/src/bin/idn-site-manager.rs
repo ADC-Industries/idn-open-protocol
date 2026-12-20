@@ -27,7 +27,8 @@
 //! - `IDN_MQTT`: the broker's TCP address (e.g. `0.0.0.0:1883`): turns the site's broker
 //!   on there (off until turned on, else on the API's MQTT settings). MQTT over the
 //!   WebSocket at `/mqtt` always.
-//! - `IDN_QUIC_PUBLIC`, `IDN_STUN`, `IDN_PORTMAP`, `IDN_PORTMAP_GATEWAY`: how machines on
+//! - `IDN_QUIC_PUBLIC` (public `host:port` addresses, comma separated, in the order
+//!   machines try them), `IDN_STUN`, `IDN_PORTMAP`, `IDN_PORTMAP_GATEWAY`: how machines on
 //!   the WebSocket reach QUIC (idn-link.md).
 //!
 //! Link-only modes, without the discovery server or the LAN's trust connections:
@@ -101,6 +102,10 @@ use idn_site_manager::link::on_off;
 use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
 use std::net::SocketAddr;
 use std::process::ExitCode;
+
+#[path = "idn-site-manager/commands.rs"]
+mod commands;
+use commands::*;
 
 /// The program's name, in its lines, its JSON log lines and its Windows service.
 const NAME: &str = "idn-site-manager";
@@ -349,236 +354,20 @@ fn main() -> ExitCode {
         // A folder command's path and flags, or its usage: never a Site Manager started
         // in its place.
         [cmd, rest @ ..] if cmd == "backup" || cmd == "restore" => {
-            let (usage, allowed) = if cmd == "backup" {
-                ("backup FILE", NO_FLAGS)
-            } else {
-                (
-                    "restore FILE [--replace] [--keep-api-keys] [--keep-login-tokens]",
-                    RESTORE_FLAGS,
-                )
-            };
-            let Some((file, flags)) = path_and_flags(rest, allowed) else {
-                eprintln!("{NAME}: {usage}");
-                return ExitCode::FAILURE;
-            };
-            let replace = flags.contains(&"--replace");
-            let keep_keys = flags.contains(&"--keep-api-keys");
-            let keep_logins = flags.contains(&"--keep-login-tokens");
-            return match backup_or_restore(cmd == "backup", file, replace, keep_keys, keep_logins) {
-                Ok(m) => {
-                    println!("{m}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    fatal(&e.to_string());
-                    ExitCode::FAILURE
-                }
-            };
+            return backup_or_restore_command(cmd, rest);
         }
         // The site password (the administrator's), once (an installer's step): from
         // IDN_SITE_PASSWORD, else the first line typed.
         // A flag not understood, or one without its value: the usage, never a Site Manager
         // started in its place.
-        [cmd, rest @ ..] if cmd == "admin-password" => {
-            let Some((keep, remove, revoke)) = admin_password_flags(rest) else {
-                eprintln!(
-                    "{NAME}: admin-password [--keep-tokens | --remove-tokens | \
-                     --revoke-tokens ID,ID…]"
-                );
-                return ExitCode::FAILURE;
-            };
-            if revoke.as_ref().is_some_and(Vec::is_empty) {
-                eprintln!("{NAME}: --revoke-tokens ID,ID… (the ids `tokens --user admin` lists)");
-                return ExitCode::FAILURE;
-            }
-            if keep && remove {
-                eprintln!("{NAME}: --keep-tokens or --remove-tokens, not both");
-                return ExitCode::FAILURE;
-            }
-            if remove && revoke.is_some() {
-                eprintln!(
-                    "{NAME}: --revoke-tokens or --remove-tokens, not both (--remove-tokens \
-                     withdraws them all)"
-                );
-                return ExitCode::FAILURE;
-            }
-            let pw = idn_site_manager::env_site_password()
-                .or_else(|| {
-                    let mut l = String::new();
-                    std::io::stdin().read_line(&mut l).ok()?;
-                    Some(l.trim_end_matches(['\r', '\n']).to_owned())
-                })
-                .unwrap_or_default();
-            let data = data_dir();
-            // The administrator's tokens: kept unless asked otherwise;
-            // the ones named or chosen revoked, each checked before anything is written.
-            let choice = if remove {
-                Ok(TokensChoice::Remove)
-            } else if let Some(ids) = &revoke {
-                idn_site_manager::chosen_tokens(&data, ids, Some(idn_site_manager::users::ADMIN))
-                    .map(TokensChoice::Revoke)
-            } else if keep {
-                Ok(TokensChoice::Keep)
-            } else {
-                tokens_choice_asked(&data)
-            };
-            let choice = match choice {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("{NAME}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let r = std::fs::create_dir_all(&data).and_then(|_| match &choice {
-                TokensChoice::Keep => idn_site_manager::set_password_choosing(&data, &pw, true),
-                TokensChoice::Remove => idn_site_manager::set_password_choosing(&data, &pw, false),
-                TokensChoice::Revoke(picks) => {
-                    idn_site_manager::set_password_revoking(&data, &pw, picks)
-                }
-            });
-            return match r {
-                Ok(()) => {
-                    println!(
-                        "the administrator password is set; the administrator's tokens are {}",
-                        match &choice {
-                            TokensChoice::Keep => "kept".to_owned(),
-                            TokensChoice::Remove => {
-                                "withdrawn (by the running Site Manager within 5 seconds, else \
-                                 at its next start)"
-                                    .to_owned()
-                            }
-                            TokensChoice::Revoke(picks) => format!(
-                                "kept but {} revoked {} ({})",
-                                picks.len(),
-                                revoked_when(),
-                                picks
-                                    .iter()
-                                    .map(|t| t.jti.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                        }
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("{NAME}: {e}");
-                    ExitCode::FAILURE
-                }
-            };
-        }
+        [cmd, rest @ ..] if cmd == "admin-password" => return admin_password_command(rest),
         // The live login tokens (§SM.3.5), of every user or of one; the Site Manager
         // stopped, or its state in Postgres.
-        [cmd, rest @ ..] if cmd == "tokens" => {
-            let user = match rest {
-                [] => None,
-                [flag, name] if flag == "--user" => Some(name.as_str()),
-                [flag] if flag.starts_with("--user=") => Some(flag.trim_start_matches("--user=")),
-                _ => {
-                    eprintln!("{NAME}: tokens [--user NAME]");
-                    return ExitCode::FAILURE;
-                }
-            };
-            return match idn_site_manager::live_tokens_stopped(&data_dir(), user) {
-                Ok(live) if live.is_empty() => {
-                    println!(
-                        "no live login tokens{}",
-                        user.map(|u| format!(" of {u}")).unwrap_or_default()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Ok(live) => {
-                    for l in idn_site_manager::token_lines(&live, false) {
-                        println!("{l}");
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    fatal(&e.to_string());
-                    ExitCode::FAILURE
-                }
-            };
-        }
+        [cmd, rest @ ..] if cmd == "tokens" => return tokens_command(rest),
         // Login tokens revoked one by one (§SM.3.5): marked now, revoked at the next start
         // (the Site Manager stopped), or in Postgres by a running one too.
-        [cmd, ids @ ..] if cmd == "revoke-token" => {
-            let ids = token_ids(ids);
-            if ids.is_empty() {
-                eprintln!("{NAME}: revoke-token ID [ID…] (the ids `tokens` lists)");
-                return ExitCode::FAILURE;
-            }
-            return match idn_site_manager::revoke_tokens_stopped(&data_dir(), &ids, None) {
-                Ok(picks) => {
-                    for l in idn_site_manager::token_lines(&picks, false) {
-                        println!("{l}");
-                    }
-                    println!(
-                        "{} login token(s) marked: revoked {}, before anything is served \
-                         (every machine refuses them from then on)",
-                        picks.len(),
-                        revoked_when()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    fatal(&e.to_string());
-                    ExitCode::FAILURE
-                }
-            };
-        }
-        [cmd, rest @ ..] if cmd == "restore-snapshot" => {
-            let Some((dir, flags)) = path_and_flags(rest, RESTORE_FLAGS) else {
-                eprintln!(
-                    "{NAME}: restore-snapshot DIR [--replace] [--keep-api-keys] \
-                     [--keep-login-tokens]"
-                );
-                return ExitCode::FAILURE;
-            };
-            let replace = flags.contains(&"--replace");
-            let keep_keys = flags.contains(&"--keep-api-keys");
-            let keep_logins = flags.contains(&"--keep-login-tokens");
-            let data = data_dir();
-            return match folder_commands_only_on_redb("restore-snapshot").and_then(|()| {
-                let keep_keys = idn_site_manager::keep_api_keys_asked(keep_keys);
-                let keep_logins = idn_site_manager::keep_login_tokens_asked(keep_logins);
-                let n = idn_site_manager::link::server::sidecar::restore_snapshot(
-                    std::path::Path::new(dir),
-                    &data,
-                    replace,
-                )?;
-                let off = if keep_keys {
-                    0
-                } else {
-                    idn_site_manager::switch_off_api_keys(&data)?
-                };
-                if !keep_logins {
-                    idn_site_manager::mark_logins_off(&data)?;
-                }
-                // Restored by root into a service's folder: the files (the marks too)
-                // belong to the folder's owner, so the service can open them, as `restore`
-                // gives them.
-                #[cfg(unix)]
-                same_owner_as_dir(&data)?;
-                Ok((n, off, !keep_logins))
-            }) {
-                Ok((n, off, logins_off)) => {
-                    println!("restored {n} files of {dir} into {}", data.display());
-                    if logins_off {
-                        println!(
-                            "its login tokens are switched off at the next start (people sign in again)"
-                        );
-                    }
-                    if off > 0 {
-                        println!("its {off} API keys switched off (make new ones)");
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    fatal(&e.to_string());
-                    ExitCode::FAILURE
-                }
-            };
-        }
+        [cmd, ids @ ..] if cmd == "revoke-token" => return revoke_token_command(ids),
+        [cmd, rest @ ..] if cmd == "restore-snapshot" => return restore_snapshot_command(rest),
         // As a Windows service (registered by the carrying application's installer).
         #[cfg(windows)]
         [cmd, ..] if cmd == "service" => {
@@ -688,6 +477,7 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     let sidecar_options = SidecarOptions {
         revocations_first: on_off("IDN_REVOCATIONS_FIRST", true),
         voice: config.voice.value,
+        voice_https: None,
     };
     let voice = sidecar_options.voice;
     let sm = SiteManager::start(
@@ -968,9 +758,10 @@ mod tenants {
         /// by host: IDN's TLS names no site, so each tenant needs its own port.
         #[serde(default)]
         quic: Option<SocketAddr>,
-        /// Where machines on the WebSocket may reach that port (`host:port` as forwarded).
+        /// Where machines on the WebSocket may reach that port: `host:port` addresses (as
+        /// forwarded, a VPN's), in the order they try them, at most 8.
         #[serde(default)]
-        quic_public: Option<String>,
+        quic_public: Vec<String>,
         /// The tunnels or proxies whose forwarded-address headers are believed (none
         /// given: `IDN_TRUST_PROXY`'s).
         #[serde(default)]
@@ -1057,14 +848,9 @@ mod tenants {
             }
             _ => kept_api_key(&e.data)?,
         };
-        let quic_public = match e.quic_public.as_deref().map(str::trim) {
-            Some(p) if !idn_nat::punch::valid_public(p) => {
-                return Err(idn_common::err::invalid_input(format!(
-                    "quic_public: {p}: a host:port"
-                )));
-            }
-            p => p.map(str::to_owned),
-        };
+        let quic_public = idn_nat::punch::public_list(&e.quic_public).map_err(|why| {
+            idn_common::err::invalid_input(format!("tenant {}: quic_public: {why}", e.host))
+        })?;
         if e.public_urls.is_empty() {
             say(&format!(
                 "tenant {}: no public_urls: its tokens won't tell machines where to connect",
@@ -1081,6 +867,7 @@ mod tenants {
             sidecar: Some(SidecarOptions {
                 revocations_first: e.revocations_first,
                 voice: false,
+                voice_https: None,
             }),
             // Never the process's DDNS updater: a tenant's names are its own business.
             ddns: None,

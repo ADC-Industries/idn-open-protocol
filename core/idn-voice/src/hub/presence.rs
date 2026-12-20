@@ -115,7 +115,7 @@ impl Hub {
     /// where it isn't offered.
     fn link_block(st: &State) -> Value {
         let mut l = st.settings.link();
-        l["quic"] = match &st.link_offer {
+        l["quic"] = match st.link_offer_now() {
             Some(o) if st.settings.link => json!(o),
             _ => Value::Null,
         };

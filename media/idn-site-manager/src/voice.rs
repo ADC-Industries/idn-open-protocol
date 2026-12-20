@@ -3,7 +3,8 @@
 //! HTTP port when the link component serves one (through a tunnel too), and over HTTPS on
 //! a port of its own (`IDN_VOICE_HTTPS`, 29203) with a certificate of its own, for
 //! handsets on the site's network (§V.13.2); over IDN's link (QUIC) on the site's door,
-//! for handsets that change networks (§V.14); a loopback port of plain HTTP for IEM
+//! for handsets that change networks (§V.14), with the same certificate, HTTPS port or
+//! none; a loopback port of plain HTTP for IEM
 //! feeds. No web page (no UIs): the API only. Its users are the site's (§SM.3.1), its audit and MQTT the site's. Its
 //! users also sign in with the site's access tokens for [`crate::tokens::VOICE_APP`]
 //! (§SM.3.5), and the API tells phones where it is (`GET /api/v1/voice`, [`info`]).
@@ -51,9 +52,16 @@ pub(crate) struct Parts {
     /// The Site Manager API's port, when it serves one: Voice's HTTPS takes the next one
     /// unless `IDN_VOICE_HTTPS` says otherwise (29203 beside the default 29202).
     pub api_port: Option<u16>,
-    /// The site's door (idn-nat.md §NAT.6), where Voice's link is served (§V.14); `None`:
-    /// no QUIC for handsets (they use the WebSocket).
+    /// Voice's HTTPS address given by the caller instead: `Some(None)` none, `Some(Some(a))`
+    /// that one; `None`: as above.
+    pub https: Option<Option<std::net::SocketAddr>>,
+    /// The site's door (idn-nat.md §NAT.6), where Voice's link is served (§V.14), with
+    /// or without the HTTPS port; `None`: no QUIC for handsets (they use the WebSocket).
     pub door: Option<Arc<idn_nat::door::Door>>,
+    /// Where the door is reached from outside now (`host:port` as forwarded: the public
+    /// QUIC addresses and the router's mapping, as machines are offered them); among the
+    /// link's addresses handsets are told. `None`: none.
+    pub door_addrs: Option<PublicUrls>,
     /// The site's public addresses now, as machines are given them (the link
     /// component's: `IDN_PUBLIC_URLS` or the API's, and its tunnel's); handsets are told
     /// Voice's at each ([`voice_urls`]). `None`: no link component, none.
@@ -121,6 +129,11 @@ impl Host for SiteHost {
             .as_ref()
             .map(|f| voice_urls(&f().join(",")))
             .unwrap_or_default()
+    }
+
+    /// Where the site's door is reached from outside now, as machines are offered it.
+    fn link_addrs(&self) -> Vec<String> {
+        self.0.door_addrs.as_ref().map(|f| f()).unwrap_or_default()
     }
 
     fn session_user(&self, h: &HeaderMap) -> Option<User> {
@@ -290,8 +303,9 @@ pub(crate) fn info(
     let Some((f, hub)) = found.and_then(|f| Some((f, f.hub.upgrade()?))) else {
         return json!({"enabled": false});
     };
-    let host = request_host(host)
-        .unwrap_or_else(|| idn_open_protocol::discovery::hostname().to_lowercase());
+    let named = request_host(host);
+    let machine = || idn_open_protocol::discovery::hostname().to_lowercase();
+    let host = named.clone().unwrap_or_else(machine);
     let mut out = json!({"enabled": true});
     let mut urls: Vec<String> = Vec::new();
     if let Some(r) = reached.filter(|r| safe_origin(r)) {
@@ -313,13 +327,18 @@ pub(crate) fn info(
     }
     out["urls"] = json!(urls);
     if let Some(offer) = hub.link_offer() {
-        // The host the phone reached the Site Manager by first, then the configured ones.
-        let mut addrs = vec![with_port(&host, offer.port)];
-        for a in offer.addrs {
-            if !addrs.contains(&a) {
-                addrs.push(a);
-            }
-        }
+        // The host the phone reached the Site Manager by first, then the offer's (the
+        // configured hosts', the door's outside addresses): each host as the door is
+        // reached from outside where that names it, else at the door's port. No host
+        // named (asked in process): the machine's name last.
+        let first = named.as_deref().map(|h| with_port(h, offer.port));
+        let last = named.is_none().then(|| with_port(&host, offer.port));
+        let hosts = first
+            .iter()
+            .chain(&offer.addrs)
+            .chain(&last)
+            .map(String::as_str);
+        let addrs = idn_voice::link::addrs_outside(offer.port, hosts, &hub.link_outside());
         out["link"] = json!({"port": offer.port, "addrs": addrs,
             "cert_sha256": offer.cert_sha256});
     }
@@ -415,8 +434,10 @@ pub(crate) fn start(parts: Parts) -> Option<Running> {
 /// Voice's runtime's worker threads (its latency was tuned on two of its own).
 const VOICE_WORKERS: usize = 2;
 
-fn start_inner(parts: Parts) -> std::io::Result<Running> {
-    let parts_door = parts.door.clone();
+fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
+    // (Taken: held by the link alone, never by Voice's host, so a stopped Voice keeps no
+    // door open.)
+    let parts_door = parts.door.take();
     let rt = idn_common::runtime::build("idn-voice", Some(VOICE_WORKERS))?;
     let mut cfg = VoiceConfig::new(parts.dir.join("voice"));
     std::fs::create_dir_all(&cfg.dir)?;
@@ -427,26 +448,35 @@ fn start_inner(parts: Parts) -> std::io::Result<Running> {
     // (Handsets (§V.13) are told the site's public addresses too, as Voice's, asked of
     // the Site Manager each time: `SiteHost::public_urls`.)
     // HTTPS of its own for handsets on the site's network (a credential never crosses it
-    // in the clear): a self-signed certificate made once in Voice's folder (so the site's
-    // backup carries it), its SHA-256 what handsets pin.
-    let https = crate::config::voice_https(parts.api_port)?;
-    let tls = match https {
-        Some(_) => match idn_web::self_signed(&cfg.dir, "IDN Site Manager (Voice)") {
-            Ok((tls, fp)) => {
-                if let Some(fp) = idn_voice::model::fingerprint_text(&fp) {
-                    cfg.cert_sha256 = Some(fp);
-                }
-                Some(tls)
-            }
+    // in the clear), and the link on the site's door: one self-signed certificate made
+    // once in Voice's folder (so the site's backup carries it and its pin outlives
+    // restarts), its SHA-256 what handsets pin. Made when either is served: the link
+    // needs no HTTPS port (handsets learn its pin from Voice's answers wherever they
+    // reach them, `link_cert_sha256`, `link.cert_sha256`).
+    let https = match parts.https {
+        Some(given) => given,
+        None => crate::config::voice_https(parts.api_port)?,
+    };
+    let (tls, pin) = if https.is_some() || parts_door.is_some() {
+        match idn_web::self_signed(&cfg.dir, "IDN Site Manager (Voice)") {
+            Ok((tls, fp)) => (Some(tls), idn_voice::model::fingerprint_text(&fp)),
             Err(e) => {
                 idn_open_protocol::log::log(&format!(
-                    "site manager: Voice HTTPS off (its certificate: {e})"
+                    "site manager: Voice's HTTPS and link off (its certificate: {e})"
                 ));
-                None
+                (None, None)
             }
-        },
-        None => None,
+        }
+    } else {
+        (None, None)
     };
+    // The HTTPS port's pin, told to handsets for it (never where it isn't served: theirs
+    // is then another's certificate, a tunnel's or the host program's).
+    if https.is_some()
+        && let Some(p) = &pin
+    {
+        cfg.cert_sha256 = Some(p.clone());
+    }
     // Voice's tables beside the Site Manager's.
     let redb = cfg.dir.join("voice.redb");
     let kv = match &parts.backend {
@@ -465,7 +495,6 @@ fn start_inner(parts: Parts) -> std::io::Result<Running> {
     };
     v.serve_local(local, rt.handle())?;
     let mut port = None;
-    let mut link = None;
     let tls_certs = tls.as_ref().map(|t| t.cert_resolver.clone());
     if let (Some(addr), Some(tls)) = (https, tls) {
         match bind_tcp(addr).and_then(|l| {
@@ -479,11 +508,6 @@ fn start_inner(parts: Parts) -> std::io::Result<Running> {
                     v.cfg.cert_sha256.as_deref().unwrap_or("?")
                 ));
                 port = Some(p);
-                // The link on the site's door, with the HTTPS certificate: one pin
-                // (`IDN_VOICE_HTTPS=off` turns both off).
-                if let (Some(door), Some(fp)) = (&parts_door, v.cfg.cert_sha256.clone()) {
-                    link = serve_link(&v, door, tls_certs.clone(), &fp, rt.handle());
-                }
             }
             Err(e) => idn_open_protocol::log::log(&format!(
                 "site manager: Voice HTTPS off ({addr}: {e}); handsets need the HTTP port's \
@@ -491,6 +515,12 @@ fn start_inner(parts: Parts) -> std::io::Result<Running> {
             )),
         }
     }
+    // The link on the site's door, with the same certificate (one pin), whether or not
+    // the HTTPS port is served.
+    let link = match (&parts_door, &pin) {
+        (Some(door), Some(fp)) => serve_link(&v, door, tls_certs, fp, rt.handle()),
+        _ => None,
+    };
     Ok(Running {
         _kept: Some(kept),
         voice: Some(v),
@@ -525,8 +555,9 @@ fn bind_tcp(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener
     }
 }
 
-/// Voice over IDN's link (§V.14) on the site's door, presenting `certs` (Voice's HTTPS
-/// certificate, SHA-256 `fp`); `None` if it can't (logged: handsets then use the WebSocket).
+/// Voice over IDN's link (§V.14) on the site's door, presenting `certs` (Voice's
+/// certificate, its HTTPS port's too, SHA-256 `fp`); `None` if it can't (logged: handsets
+/// then use the WebSocket).
 fn serve_link(
     v: &Voice,
     door: &Arc<idn_nat::door::Door>,

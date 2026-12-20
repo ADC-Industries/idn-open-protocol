@@ -312,9 +312,26 @@ struct State {
     /// The number of the last offer made: a listener clears the offer only if it is still
     /// its own (two listeners on one Voice: dropping either cleared the other's).
     link_offer_id: u64,
+    /// Where the host's door is reached from outside, as last asked ([`Host::link_addrs`]):
+    /// in the offer's addresses as it is told ([`State::link_offer_now`]).
+    link_outside: Vec<String>,
 }
 
 impl State {
+    /// The offer as told: its addresses with the door's outside ones in place of a
+    /// configured host's at the door's port, the rest of them after.
+    fn link_offer_now(&self) -> Option<crate::link::LinkOffer> {
+        let mut o = self.link_offer.clone()?;
+        if !self.link_outside.is_empty() {
+            o.addrs = crate::link::addrs_outside(
+                o.port,
+                o.addrs.iter().map(String::as_str),
+                &self.link_outside,
+            );
+        }
+        Some(o)
+    }
+
     /// The calls session `sid` is in.
     fn calls_of(&self, sid: Sid) -> Vec<u64> {
         self.calls
@@ -558,10 +575,18 @@ impl Hub {
 
     /// Where Voice's QUIC is now; the offer's number, for [`Hub::clear_link_offer`].
     pub(crate) fn set_link_offer(&self, offer: Option<crate::link::LinkOffer>) -> u64 {
+        // (Asked of the host before the lock is taken.)
+        let outside = offer.as_ref().map(|_| self.host.link_addrs());
         let mut st = self.st.lock_ok();
         st.link_offer_id += 1;
-        let changed = st.link_offer != offer;
+        let mut changed = st.link_offer != offer;
         st.link_offer = offer;
+        if let Some(o) = outside
+            && st.link_outside != o
+        {
+            st.link_outside = o;
+            changed = true;
+        }
         if changed {
             self.link_changed.send_modify(|n| *n += 1);
         }
@@ -591,6 +616,29 @@ impl Hub {
     /// Where Voice's QUIC is, while its listener runs and the site's `link` is on.
     pub fn link_offer(&self) -> Option<crate::link::LinkOffer> {
         let st = self.st.lock_ok();
-        st.link_offer.clone().filter(|_| st.settings.link)
+        st.link_offer_now().filter(|_| st.settings.link)
+    }
+
+    /// Where the host's door is reached from outside, as last asked ([`Host::link_addrs`],
+    /// each second while QUIC is offered): for [`crate::link::addrs_outside`].
+    pub fn link_outside(&self) -> Vec<String> {
+        self.st.lock_ok().link_outside.clone()
+    }
+
+    /// Asks the host where its door is reached from outside now ([`Host::link_addrs`]);
+    /// changed while QUIC is offered, the sessions on the WebSocket are told.
+    pub(crate) fn follow_link_addrs(&self) {
+        if self.st.lock_ok().link_offer.is_none() {
+            return;
+        }
+        let now = self.host.link_addrs();
+        let mut st = self.st.lock_ok();
+        if st.link_outside == now {
+            return;
+        }
+        st.link_outside = now;
+        if st.link_offer.is_some() {
+            self.link_changed.send_modify(|n| *n += 1);
+        }
     }
 }

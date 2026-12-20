@@ -467,7 +467,7 @@ impl FilterGpu {
             }
             self.device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission.clone()),
+                    submission_index: submission.clone(),
                     timeout: Some(WAIT),
                 })
                 .map_err(|e| format!("GPU: {e}"))?;

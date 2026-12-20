@@ -180,12 +180,8 @@ impl LibraryServer {
         };
         let size = std::fs::metadata(&path)?.len();
         // Its version as the index has it, else worked out now (a new big file not yet
-        // hashed in the background, or one whose new bytes from another campus haven't
-        // come yet: the file here is still the one before, and is sent as that).
-        let pending = id
-            .strip_prefix(crate::FILE_PREFIX)
-            .is_some_and(|i| self.sync.bytes_pending(i));
-        let version = match self.version_of(id).filter(|_| !pending) {
+        // hashed in the background).
+        let version = match self.version_of(id) {
             Some(v) => v,
             None => crate::index::sha256_of(&path, 0)?,
         };

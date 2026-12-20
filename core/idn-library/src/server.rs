@@ -21,20 +21,19 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 mod items;
+mod parts;
 mod previews;
 mod requests;
-mod sync_calls;
 mod uploads;
 
 pub(crate) use items::entry_item;
 pub use items::read_catalog;
 use items::*;
+use parts::*;
 use previews::*;
-pub(crate) use requests::event_json;
-#[cfg(test)]
-use requests::*;
 pub use requests::{ADMIN_ENGINE, Caller, NO_LINKS};
-use sync_calls::*;
+pub(crate) use requests::{event_json, refuse_unknown_fields};
+#[cfg(test)]
 use uploads::*;
 
 /// File ids of uploads on the channel: `upload:` and the upload's token.
@@ -62,10 +61,6 @@ pub fn room_for(free: Option<u64>, more: u64) -> Result<(), String> {
 }
 /// The longest a `changes` request waits for one.
 pub const CHANGES_WAIT: Duration = Duration::from_secs(25);
-/// How long a `sync_now` request waits for its passes when it doesn't say…
-pub const SYNC_NOW_WAIT: Duration = Duration::from_secs(30);
-/// …and the longest it may ask for.
-pub const SYNC_NOW_MOST: Duration = Duration::from_secs(600);
 /// The incoming folder inside [`META_DIR`]: uploads as they arrive.
 pub(crate) const INCOMING_DIR: &str = "incoming";
 /// Background changes (hashes, facts) are written at most this often: a big library's
@@ -109,58 +104,23 @@ pub struct LibraryServer {
     pub(crate) index: Mutex<Index>,
     /// Told when the index changes (`changes` waiters).
     pub(crate) changed: Condvar,
-    uploads: Mutex<BTreeMap<String, Upload>>,
-    /// The edit lists of recordings open on other machines: by recording's id and list's
-    /// name, the machine (its key's fingerprint, its name) and when it last said so.
-    holds: Mutex<Holds>,
-    /// One file put into a recording at a time.
-    put_turn: Mutex<()>,
-    pub(crate) stop: Arc<AtomicBool>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    pub(crate) prober: Mutex<Option<Prober>>,
-    /// Facts the prober gave, by id: (size, mtime, facts), kept in `facts.json`.
-    pub(crate) facts: Mutex<BTreeMap<String, (u64, u64, Value)>>,
-    /// IDN Data's facts ([`super::read_meta`]) as last read, with their file's stamp then
-    /// (`None`: no file): read again only once the file changed (read
-    /// and parsed whole for every catalog and every item asked for).
-    meta: Mutex<Option<KeptMeta>>,
-    /// The index or the facts changed in the background and aren't written yet; and
-    /// when they last were.
-    index_dirty: AtomicBool,
-    facts_dirty: AtomicBool,
-    saved_at: Mutex<Instant>,
+    /// Uploads, recordings' edit lists held, files put into recordings.
+    inbound: Inbound,
+    /// The prober, its facts, the meta file's facts.
+    pub(crate) known: Known,
+    /// The background thread, its stop, and its unwritten changes.
+    pub(crate) work: Work,
     /// Its folder as held in [`OPEN_DIRS`] (let go at the end of its `Drop`).
     held: PathBuf,
     /// Checks the site token a change to the folders or settings carries
     /// ([`set_admin_check`](Self::set_admin_check)); `None`: no such change over the site.
     admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
-    /// Sync of chosen sets with other campuses ([`crate::sync`]).
-    pub(crate) sync: crate::sync::SetSync,
-    /// Passes of the sync asked for at once ([`sync_now`](Self::sync_now)), shared with
-    /// its two loops.
-    sync_wake: Arc<SyncWake>,
-    /// Preview copies made here ([`make_previews`](Self::make_previews)): the videos to
-    /// look at (from the first time it is turned on), whether it is on, the plan to be
-    /// made again (the settings changed), why it waits (a program missing), and its
-    /// thread.
-    copies: OnceLock<Arc<Copies>>,
-    previews_on: AtomicBool,
-    previews_replan: AtomicBool,
-    previews_waiting: Mutex<Option<String>>,
-    previews_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Thumbnails made here ([`make_thumbnails`](Self::make_thumbnails)): whether it is
-    /// on, whether it has been in this run (`idn.library.thumb` answered here), the
-    /// programs to be looked for again now, why it waits (a program missing), and a
-    /// stand-in for ffmpeg (tests).
-    thumbs_on: AtomicBool,
-    thumbs_served: AtomicBool,
-    thumbs_recheck: AtomicBool,
-    thumbs_waiting: Mutex<Option<String>>,
-    thumb_maker: Mutex<Option<make::ThumbMaker>>,
-    /// Play links served here ([`serve_links`](Self::serve_links)), and their server's
-    /// thread.
-    links: Mutex<Option<Arc<crate::links::Links>>>,
-    links_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Preview copies made here.
+    previews: PreviewCopies,
+    /// Thumbnails made here.
+    thumbs: Thumbs,
+    /// Play links served here.
+    play: PlayLinks,
 }
 
 /// The folders a library is open on in this program: one at a time (an
@@ -195,6 +155,39 @@ fn open_dirs_wait(
 
 /// The facts' file in the library's [`META_DIR`].
 const FACTS_FILE: &str = "facts.json";
+
+/// What older versions kept in the library's [`META_DIR`] to share sets with libraries at
+/// other sites: no longer read, removed at the open ([`remove_old_sync`]).
+const OLD_SYNC: [&str; 2] = ["sync.json", "sync-incoming"];
+
+/// [`OLD_SYNC`] removed from the library at `dir`, said once in the log when there was
+/// any.
+fn remove_old_sync(dir: &Path) {
+    let meta = dir.join(META_DIR);
+    let mut removed = Vec::new();
+    for name in OLD_SYNC {
+        let path = meta.join(name);
+        let gone = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(e) => Err(e),
+        };
+        match gone {
+            Ok(()) => removed.push(format!("{META_DIR}/{name}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "library: {}: not removed: {e}",
+                path.display()
+            )),
+        }
+    }
+    if !removed.is_empty() {
+        idn_open_protocol::log::log(&format!(
+            "library: removed {} (sync between sites, no longer part of the library)",
+            removed.join(" and ")
+        ));
+    }
+}
 
 /// A file's length, modified time and (Unix) inode: whether it is still the one read.
 type Stamp = (u64, Option<std::time::SystemTime>, u64);
@@ -242,15 +235,19 @@ fn load_facts(dir: &Path) -> BTreeMap<String, (u64, u64, Value)> {
 
 impl Drop for LibraryServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(c) = self.copies.get() {
+        self.work.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.previews.copies.get() {
             c.wake();
         }
         // (Dropped on the worker itself, when it held the last reference: not waited for,
         // which would never end; it returns at its next look at `stop`. The same for the
         // preview copies' thread, whose copy under way is stopped, and the links' server,
         // whose port is free once it ends.)
-        for w in [&self.worker, &self.previews_worker, &self.links_worker] {
+        for w in [
+            &self.work.worker,
+            &self.previews.previews_worker,
+            &self.play.links_worker,
+        ] {
             if let Some(w) = w.lock_ok().take()
                 && w.thread().id() != std::thread::current().id()
             {
@@ -261,7 +258,7 @@ impl Drop for LibraryServer {
         // into the index's file.
         {
             let ix = self.index.lock_ok();
-            let waiting = self.index_dirty.load(Ordering::Relaxed) || ix.journal_lines() > 0;
+            let waiting = self.work.index_dirty.load(Ordering::Relaxed) || ix.journal_lines() > 0;
             if waiting && let Err(e) = ix.save_whole() {
                 idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
             }
@@ -341,9 +338,19 @@ impl LibraryServer {
         let mut holding = Holding(Some(held.clone()));
         // Uploads left by an earlier run: their tokens ended with it.
         let _ = std::fs::remove_dir_all(dir.join(META_DIR).join(INCOMING_DIR));
+        remove_old_sync(dir);
         // (An index that can't be read stops the library, rather than every item getting
         // a new id.)
         let mut ix = Index::load(dir)?;
+        // Items older versions recorded as not held here (their files elsewhere): left
+        // out as the index was read, and gone from its files now.
+        let not_held = ix.not_held_count();
+        if not_held > 0 {
+            idn_open_protocol::log::log(&format!(
+                "library: {not_held} items whose files were never here dropped from the index"
+            ));
+            ix.save_whole()?;
+        }
         if ix.rescan() {
             ix.save()?;
         }
@@ -352,60 +359,53 @@ impl LibraryServer {
             name: Mutex::new(name.to_owned()),
             index: Mutex::new(ix),
             changed: Condvar::new(),
-            uploads: Mutex::new(BTreeMap::new()),
-            holds: Mutex::new(BTreeMap::new()),
-            put_turn: Mutex::new(()),
-            stop: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
-            prober: Mutex::new(None),
-            // (One that can't be read is set aside and said, not saved over.)
-            facts: Mutex::new(load_facts(dir)),
-            meta: Mutex::new(None),
-            index_dirty: AtomicBool::new(false),
-            facts_dirty: AtomicBool::new(false),
-            saved_at: Mutex::new(Instant::now()),
+            inbound: Inbound {
+                uploads: Mutex::new(BTreeMap::new()),
+                holds: Mutex::new(BTreeMap::new()),
+                put_turn: Mutex::new(()),
+            },
+            known: Known {
+                prober: Mutex::new(None),
+                // (One that can't be read is set aside and said, not saved over.)
+                facts: Mutex::new(load_facts(dir)),
+                meta: Mutex::new(None),
+            },
+            work: Work {
+                stop: Arc::new(AtomicBool::new(false)),
+                worker: Mutex::new(None),
+                index_dirty: AtomicBool::new(false),
+                facts_dirty: AtomicBool::new(false),
+                saved_at: Mutex::new(Instant::now()),
+            },
             held,
             admins: Mutex::new(None),
-            sync: crate::sync::SetSync::open(dir, name),
-            sync_wake: Arc::default(),
-            copies: OnceLock::new(),
-            previews_on: AtomicBool::new(false),
-            previews_replan: AtomicBool::new(false),
-            previews_waiting: Mutex::new(None),
-            previews_worker: Mutex::new(None),
-            thumbs_on: AtomicBool::new(false),
-            thumbs_served: AtomicBool::new(false),
-            thumbs_recheck: AtomicBool::new(false),
-            thumbs_waiting: Mutex::new(None),
-            thumb_maker: Mutex::new(None),
-            links: Mutex::new(None),
-            links_worker: Mutex::new(None),
+            previews: PreviewCopies {
+                copies: OnceLock::new(),
+                previews_on: AtomicBool::new(false),
+                previews_replan: AtomicBool::new(false),
+                previews_waiting: Mutex::new(None),
+                previews_worker: Mutex::new(None),
+            },
+            thumbs: Thumbs {
+                thumbs_on: AtomicBool::new(false),
+                thumbs_served: AtomicBool::new(false),
+                thumbs_recheck: AtomicBool::new(false),
+                thumbs_waiting: Mutex::new(None),
+                thumb_maker: Mutex::new(None),
+            },
+            play: PlayLinks {
+                links: Mutex::new(None),
+                links_worker: Mutex::new(None),
+            },
         });
-        s.sync.set_keep_free(KEEP_FREE);
         // (Held by the instance from now on: its `Drop` lets go.)
         holding.0 = None;
         let weak = Arc::downgrade(&s);
-        let stop = s.stop.clone();
+        let stop = s.work.stop.clone();
         let w = std::thread::Builder::new()
             .name("idn-library".into())
             .spawn(move || background(weak, stop))?;
-        *s.worker.lock_ok() = Some(w);
-        // Sync: the index's changes on one thread, the files' bytes on another.
-        for files in [false, true] {
-            let weak = Arc::downgrade(&s);
-            let stop = s.stop.clone();
-            let wake = s.sync_wake.clone();
-            std::thread::Builder::new()
-                .name(
-                    if files {
-                        "idn-library-files"
-                    } else {
-                        "idn-library-sync"
-                    }
-                    .into(),
-                )
-                .spawn(move || sync_loop(weak, stop, files, &wake))?;
-        }
+        *s.work.worker.lock_ok() = Some(w);
         Ok(s)
     }
 
@@ -417,9 +417,8 @@ impl LibraryServer {
     /// it has until dropped, so drop those first.
     pub fn close(self: Arc<Self>) -> io::Result<()> {
         let held = self.held.clone();
-        self.stop.store(true, Ordering::Relaxed);
-        self.sync.stop();
-        if let Some(c) = self.copies.get() {
+        self.work.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.previews.copies.get() {
             c.wake();
         }
         drop(self);
@@ -464,7 +463,7 @@ impl LibraryServer {
     /// sound tracks): each item probed once in the background (again when it changes),
     /// listed in the catalog where IDN Data hasn't said them.
     pub fn set_prober(&self, prober: Prober) {
-        *self.prober.lock_ok() = Some(prober);
+        *self.known.prober.lock_ok() = Some(prober);
     }
 
     /// The machine's name, as the catalog says it.
@@ -473,8 +472,8 @@ impl LibraryServer {
     }
 
     pub(crate) fn saved(&self, ix: &Index) {
-        self.index_dirty.store(false, Ordering::Relaxed);
-        *self.saved_at.lock_ok() = Instant::now();
+        self.work.index_dirty.store(false, Ordering::Relaxed);
+        *self.work.saved_at.lock_ok() = Instant::now();
         if let Err(e) = ix.save() {
             idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
         }
@@ -484,8 +483,8 @@ impl LibraryServer {
     /// A background change (a hash): told to waiters at once, written at most every
     /// [`SAVE_EVERY`] (and when the work is done, and at the end).
     pub(crate) fn touched(&self, ix: &Index) {
-        self.index_dirty.store(true, Ordering::Relaxed);
-        if self.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
+        self.work.index_dirty.store(true, Ordering::Relaxed);
+        if self.work.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
             self.saved(ix);
         } else {
             self.changed.notify_all();
@@ -494,10 +493,11 @@ impl LibraryServer {
 
     /// The prober's facts written, if changed since.
     fn save_facts(&self) {
-        if !self.facts_dirty.swap(false, Ordering::Relaxed) {
+        if !self.work.facts_dirty.swap(false, Ordering::Relaxed) {
             return;
         }
         let v: serde_json::Map<String, Value> = self
+            .known
             .facts
             .lock_ok()
             .iter()
@@ -550,7 +550,7 @@ impl LibraryServer {
     /// [`crate::recording::HOLD_FOR`]), or this one (a desk here has its lock).
     fn held_elsewhere(&self, from: &Peer, id: &str, name: &str, dir: &Path) -> Option<String> {
         let key = (id.to_owned(), name.to_owned());
-        match self.holds.lock_ok().get(&key) {
+        match self.inbound.holds.lock_ok().get(&key) {
             Some((who, by, at)) if at.elapsed() < crate::recording::HOLD_FOR => {
                 return (*who != from.fingerprint).then(|| by.clone());
             }
@@ -583,7 +583,7 @@ impl LibraryServer {
             .take(64)
             .collect();
         let here = rec::locked(&dir);
-        let mut holds = self.holds.lock_ok();
+        let mut holds = self.inbound.holds.lock_ok();
         // Those run out, and this machine's it names no more: let go.
         let gone: Vec<(String, String)> = holds
             .iter()
@@ -666,7 +666,7 @@ impl LibraryServer {
         // One made from another copy than the one here now is not written over it
         // (`"was"`: the copy it was made from, `null`: none). Checked and written in one
         // turn.
-        let _turn = self.put_turn.lock_ok();
+        let _turn = self.inbound.put_turn.lock_ok();
         if let Some(was) = v.get("was") {
             let was = was["bytes"].as_u64().zip(was["mtime_ms"].as_u64());
             if crate::recording::stamp(&dir, file) != was {
@@ -820,7 +820,7 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             .index
             .lock_ok()
             .items()
-            .find(|e| e.kind == "font" && e.font.is_none() && !e.away && !no_names.contains(&e.id))
+            .find(|e| e.kind == "font" && e.font.is_none() && !no_names.contains(&e.id))
             .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime));
         if let Some((id, path, size, mtime)) = nameless {
             let file = s.index.lock_ok().full(&path).unwrap_or_default();
@@ -845,17 +845,16 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         // One file probed at a time (a host that reads facts), outside the locks. One whose
         // `ffprobe` ran out of time (a slow share, a disk spinning up) waits, longer each
         // time, rather than being kept without details.
-        let prober = s.prober.lock_ok().clone();
+        let prober = s.known.prober.lock_ok().clone();
         if let Some(p) = prober {
             let todo = {
-                let facts = s.facts.lock_ok();
+                let facts = s.known.facts.lock_ok();
                 s.index
                     .lock_ok()
                     .items()
                     .find(|e| {
                         // (Only media is probed.)
                         matches!(e.kind.as_str(), "video" | "picture" | "sound")
-                            && !e.away
                             && facts
                                 .get(&e.id)
                                 .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))
@@ -877,16 +876,16 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                 probe_waits.probed(&id);
                 let f = got.unwrap_or(Value::Null);
                 {
-                    let mut facts = s.facts.lock_ok();
+                    let mut facts = s.known.facts.lock_ok();
                     // A preview copy and a thumbnail of the file as it was: gone (under
                     // the same hold as a copy made here is put in place).
                     if let Some((_, _, o)) = facts.insert(id.clone(), (size, mtime, f)) {
                         forget_made_here(&s.dir, &id, &o);
                     }
                 }
-                s.facts_dirty.store(true, Ordering::Relaxed);
+                s.work.facts_dirty.store(true, Ordering::Relaxed);
                 // (Written with the index, at most every SAVE_EVERY.)
-                if s.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
+                if s.work.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
                     s.save_facts();
                 }
                 let mut ix = s.index.lock_ok();
@@ -899,21 +898,21 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         // One thumbnail made at a time once the files are probed (a host that makes them,
         // [`LibraryServer::make_thumbnails`]), outside the locks; the programs looked for
         // again every RESCAN_EVERY.
-        if s.thumbs_on.load(Ordering::Relaxed) {
-            if s.thumbs_recheck.swap(false, Ordering::Relaxed)
+        if s.thumbs.thumbs_on.load(Ordering::Relaxed) {
+            if s.thumbs.thumbs_recheck.swap(false, Ordering::Relaxed)
                 || thumbs_looked.is_none_or(|t| t.elapsed() >= RESCAN_EVERY)
             {
                 thumbs_looked = Some(Instant::now());
                 let _ = s.thumbs_ready();
             }
-            let next = if s.thumbs_waiting.lock_ok().is_none() {
+            let next = if s.thumbs.thumbs_waiting.lock_ok().is_none() {
                 s.next_thumb()
             } else {
                 None
             };
             if let Some(j) = next {
                 let to = super::thumb_file(&s.dir, &j.id);
-                let maker = s.thumb_maker.lock_ok().clone();
+                let maker = s.thumbs.thumb_maker.lock_ok().clone();
                 drop(s);
                 let made = match maker {
                     Some(m) => m(j.path.as_path(), j.kind, j.duration, to.as_path(), &stop),
@@ -930,13 +929,13 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
         // Files probed: the preview copies made here planned again now, not at their next
         // look.
         if std::mem::take(&mut probed)
-            && let Some(c) = s.copies.get()
+            && let Some(c) = s.previews.copies.get()
         {
-            s.previews_replan.store(true, Ordering::Relaxed);
+            s.previews.previews_replan.store(true, Ordering::Relaxed);
             c.wake();
         }
         // Nothing to do: what the background changed written now.
-        if s.index_dirty.load(Ordering::Relaxed) {
+        if s.work.index_dirty.load(Ordering::Relaxed) {
             s.saved(&s.index.lock_ok());
         }
         s.save_facts();

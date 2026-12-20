@@ -453,7 +453,10 @@ impl Hub {
             // left), the others going on.
             let k = t.recordings.iter().position(|r| r.channel == Some(channel));
             if let Some(k) = k
-                && let Some(file) = t.rec.as_mut().and_then(|r| r.finish_one(t.recordings[k].id))
+                && let Some(file) = t
+                    .rec
+                    .as_mut()
+                    .and_then(|r| r.finish_one(t.recordings[k].id))
             {
                 let mut tr = t.recordings.remove(k);
                 if t.rec.as_ref().is_some_and(|r| r.ids().is_empty()) {

@@ -1,7 +1,7 @@
 //! How many transfers the other programs of this machine have under way ([`Machine`]), so
 //! that a plan's speed is shared by all of them ([`crate::Speed`]): a Site Manager's
-//! backup, a Node's backup and library sync, a check of the copies, each in a program of
-//! its own, together stay within the limit.
+//! backup, a Node's backup, a check of the copies, each in a program of its own, together
+//! stay within the limit.
 //!
 //! The programs meet on a loopback TCP port ([`idn_common::ports::CLOUD_SPEED`]): the
 //! first to need it listens, the others connect to it. Each says how many transfers it

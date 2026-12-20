@@ -258,10 +258,13 @@ impl SiteManager {
                             Duration::from_secs(60),
                         ));
                     SAID.lock_ok().log(
-                        &format!(
-                            "site manager: down to {}: reading its queue: {e} (tried again in {} s)",
-                            &fp[..fp.len().min(8)],
-                            self.0.cfg.downlink_retry.as_secs()
+                        &named_line(
+                            self.0.cfg.log_name.as_deref(),
+                            &format!(
+                                "site manager: down to {}: reading its queue: {e} (tried again in {} s)",
+                                &fp[..fp.len().min(8)],
+                                self.0.cfg.downlink_retry.as_secs()
+                            ),
                         ),
                         "queue read errors",
                     );
@@ -300,7 +303,10 @@ impl SiteManager {
                             Duration::from_secs(1),
                         ));
                     SAID.lock_ok().log(
-                        &format!("site manager: down {id} ({}) to {name}: taken", it.kind),
+                        &named_line(
+                            self.0.cfg.log_name.as_deref(),
+                            &format!("site manager: down {id} ({}) to {name}: taken", it.kind),
+                        ),
                         "sent down",
                     );
                     let (me, key) = (self.clone(), key.clone());
@@ -314,7 +320,7 @@ impl SiteManager {
                     if tries < most {
                         // Kept, and sent again after the retry interval while this link
                         // lasts, else at the next one. The rest wait behind it, in order.
-                        idn_open_protocol::log::log(&format!(
+                        self.log(&format!(
                             "site manager: down {id} ({}) to {name}: {why} (try {tries} of \
                              {most}; kept, sent again in {} s or at its next link)",
                             it.kind,
@@ -340,7 +346,7 @@ impl SiteManager {
             match dead {
                 Ok(n) => {
                     self.0.down_tries.lock_ok().remove(&key);
-                    idn_open_protocol::log::log(&format!(
+                    self.log(&format!(
                         "site manager: down {id} ({}) to {name}: {why}: a dead letter{}",
                         it.kind,
                         n.map(|n| format!(" ({n})")).unwrap_or_default()
@@ -348,7 +354,7 @@ impl SiteManager {
                 }
                 // (Not moved: kept, and tried again after the retry interval.)
                 Err(e) => {
-                    idn_open_protocol::log::log(&format!(
+                    self.log(&format!(
                         "site manager: down {id} ({}) to {name}: {why}: not made a dead \
                          letter: {e} (kept)",
                         it.kind

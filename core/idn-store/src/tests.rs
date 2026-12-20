@@ -905,13 +905,16 @@ fn postgres_seals_the_state_folders_files_under_a_key() {
     back(&s, "kv-pg-seal-b");
     drop(s);
 
-    // No key, or another: the start refuses, and nothing is changed.
-    for wrong in [cfg.clone(), cfg.clone().files_key(k2, None)] {
+    // No key, or another: the start refuses, saying which, and nothing is changed.
+    for (wrong, said) in [
+        (cfg.clone(), "a key is needed"),
+        (cfg.clone().files_key(k2, None), "another key"),
+    ] {
         let s = Store::open_postgres(&wrong).unwrap();
         let e = s
             .files_start(TempDir::new("kv-pg-seal-x").path())
             .unwrap_err();
-        assert!(e.to_string().contains("another key"), "{e}");
+        assert!(e.to_string().contains(said), "{e}");
         assert!(sealed(&file_rows(&s)));
         drop(s);
     }
@@ -1021,6 +1024,69 @@ fn postgres_seals_the_state_folders_files_under_a_key() {
     let s = Store::open_postgres(&cfg).unwrap();
     back(&s, "kv-pg-seal-e");
     drop_schema(&s);
+}
+
+/// An error the server answers with comes with its own words, not the client's "db
+/// error".
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_errors_carry_the_servers_words() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let Kept::Pg(p) = &*s.0 else {
+        panic!("postgres expected")
+    };
+    let e = p
+        .on_writer(|c| c.batch_execute("SELECT * FROM no_such_table"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no_such_table"), "{e}");
+    assert!(e.contains("42P01"), "{e}");
+    assert!(!e.contains("db error"), "{e}");
+    drop_schema(&s);
+}
+
+/// The restore mark set from outside the program: refused while it runs on the schema,
+/// seen at its next start once set.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_restore_mark_set_by_the_host() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    assert!(!s.restored().unwrap());
+    // Running on the schema: refused.
+    let e = Store::mark_restored(&Backend::Postgres(cfg.clone())).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::AddrInUse, "{e}");
+    drop(s);
+    Store::mark_restored(&Backend::Postgres(cfg.clone())).unwrap();
+    // Twice is the same as once.
+    Store::mark_restored(&Backend::Postgres(cfg.clone())).unwrap();
+    let s = Store::open_postgres(&cfg).unwrap();
+    assert!(s.restored().unwrap());
+    s.clear_restored().unwrap();
+    assert!(!s.restored().unwrap());
+    drop_schema(&s);
+}
+
+/// A schema without the store's tables is never marked (nothing is made for it).
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_restore_mark_needs_the_tables() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let e = Store::mark_restored(&Backend::Postgres(cfg.clone())).unwrap_err();
+    assert!(e.to_string().contains("no store tables"), "{e}");
+}
+
+#[test]
+fn redb_has_no_restore_mark_to_set() {
+    let e = Store::mark_restored(&Backend::Redb(PathBuf::from("x.redb"))).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
 }
 
 #[cfg(feature = "postgres")]

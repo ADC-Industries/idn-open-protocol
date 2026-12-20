@@ -209,8 +209,7 @@ impl Channel {
         }
         let (ep, weak, fp) = (self.endpoint.clone(), self.me.clone(), fp.to_owned());
         crate::quic::runtime().spawn(async move {
-            let Ok(conn) = connect_quic(&ep, entry.address, &entry.name, QUIC_FIRST).await
-            else {
+            let Ok(conn) = connect_quic(&ep, entry.address, &entry.name, QUIC_FIRST).await else {
                 return;
             };
             let Some(ch) = weak.upgrade() else {
@@ -243,9 +242,8 @@ impl Channel {
     /// `port`.
     fn has_quic(&self, fp: &str, port: u16) -> bool {
         self.conns.lock_ok().get(fp).is_some_and(|l| {
-            l.iter().any(|c| {
-                c.port == port && matches!(c.conn, Wire::Quic(_)) && c.conn.is_open()
-            })
+            l.iter()
+                .any(|c| c.port == port && matches!(c.conn, Wire::Quic(_)) && c.conn.is_open())
         })
     }
 
@@ -411,7 +409,7 @@ const MOVING: u64 = 16 << 10;
 /// its answer already): whether the peer's channel still answers there (a request of a
 /// type of its own it doesn't know, answered at once without its application). If not,
 /// and no data is moving on it (a transfer on a busy link), `conn` is closed, so calls
-/// don't wait on it until the idle timeout (30 s) notices (lab F8).
+/// don't wait on it until the idle timeout (30 s) notices.
 pub(super) fn check_alive(conn: Wire) {
     crate::quic::runtime().spawn(async move {
         let before = conn.rx_bytes();
@@ -452,7 +450,7 @@ async fn request_async(conn: &Wire, req: &[u8], timeout: Duration) -> io::Result
 
 /// The one of two connections to the same endpoint not kept (E.12.3). Over QUIC closed;
 /// over TCP retired: no new streams from here, closed once the streams on it are done, so
-/// a request already sent on it is answered (lab N35).
+/// a request already sent on it is answered.
 fn drop_duplicate(w: Wire) {
     match w {
         Wire::Tcp(_) => retire(w),
@@ -461,7 +459,7 @@ fn drop_duplicate(w: Wire) {
 }
 
 /// A request that didn't go out whole (its connection closed first): safe to send again
-/// over another connection (lab N35). Counts as [`is_closed`].
+/// over another connection. Counts as [`is_closed`].
 fn not_sent(e: io::Error) -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, Gone(e.to_string()))
 }

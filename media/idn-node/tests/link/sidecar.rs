@@ -42,6 +42,7 @@ impl Hub {
                 sidecar: Some(SidecarOptions {
                     revocations_first,
                     voice: false,
+                    voice_https: None,
                 }),
                 snapshot_dirs: vec![snapshots.to_owned()],
                 ..Config::default()

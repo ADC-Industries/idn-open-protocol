@@ -362,3 +362,97 @@ fn a_clock_device_replaced_or_unchosen_is_over() {
     assert_eq!(e[0].3["device"], "STAGE (Desk B)");
     assert!(w.problems().is_empty());
 }
+
+/// The desk falling behind real time: one `behind` event when it starts (with `now`
+/// true), none while it goes on, one when it ends (`now` false) after it has stayed
+/// within the threshold for `BEHIND_SETTLE`; nothing for what came before the first round;
+/// never a problem.
+#[test]
+fn falling_behind_is_told_when_it_starts_and_when_it_stops() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut w = Watcher::default();
+    let mut l = Look::default();
+    l.behind.count = 2;
+    l.behind.threshold_ms = 5.0;
+    assert!(w.round(&l, at(0)).is_empty(), "before the first round");
+    assert!(w.round(&l, at(1000)).is_empty(), "no new one");
+    // Starts.
+    l.behind.count = 3;
+    l.behind.now = true;
+    l.behind.last_ms = 7.5;
+    l.behind.worst_ms = 12.0;
+    l.behind_round_worst_ms = 7.5;
+    l.samples_run = 48_000;
+    let e = w.round(&l, at(2000));
+    assert_eq!((names(&e), e[0].1), (vec!["behind"], "warning"));
+    assert_eq!(
+        (
+            e[0].3["now"].as_bool(),
+            e[0].3["count"].as_u64(),
+            e[0].3["last_ms"].as_f64(),
+            e[0].3["worst_ms"].as_f64(),
+            e[0].3["samples_run"].as_u64()
+        ),
+        (Some(true), Some(3), Some(7.5), Some(12.0), Some(48_000))
+    );
+    // Goes on (more times behind, then a round on time at last): nothing told.
+    l.behind.count = 5;
+    l.behind_round_worst_ms = 9.0;
+    assert!(w.round(&l, at(3000)).is_empty());
+    l.behind.now = false;
+    l.behind_round_worst_ms = 0.0;
+    assert!(w.round(&l, at(4000)).is_empty(), "settling");
+    assert!(w.round(&l, at(4900)).is_empty(), "settling");
+    // Stopped: within the threshold for the settle time.
+    let e = w.round(&l, at(5000));
+    assert_eq!((names(&e), e[0].1), (vec!["behind"], "ok"));
+    let f = &e[0].3;
+    assert_eq!(
+        (f["now"].as_bool(), f["count"].as_u64(), f["times"].as_u64()),
+        (Some(false), Some(5), Some(3))
+    );
+    assert_eq!(
+        (f["lasted_ms"].as_f64(), f["episode_worst_ms"].as_f64()),
+        (Some(2000.0), Some(9.0))
+    );
+    assert_eq!(f["total_ms"].as_f64(), Some(0.0));
+    assert!(w.round(&l, at(6000)).is_empty(), "told once");
+    assert!(w.problems().is_empty());
+    // Behind again: a new one, told as it starts.
+    l.behind.count = 6;
+    l.behind.now = true;
+    let e = w.round(&l, at(7000));
+    assert_eq!(e[0].3["now"].as_bool(), Some(true));
+}
+
+/// A return within the threshold shorter than the settle time ends nothing: no stop
+/// followed by a start; the time behind that was told goes on.
+#[test]
+fn a_brief_return_within_the_settle_time_tells_nothing() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut w = Watcher::default();
+    let mut l = Look::default();
+    assert!(w.round(&l, at(0)).is_empty());
+    l.behind.count = 1;
+    l.behind.now = true;
+    assert_eq!(names(&w.round(&l, at(1000))), ["behind"]);
+    // On time for half a settle time, then behind again.
+    l.behind.now = false;
+    assert!(w.round(&l, at(1500)).is_empty());
+    l.behind.count = 2;
+    l.behind.now = true;
+    assert!(w.round(&l, at(2000)).is_empty());
+    // A time behind that came and went between two rounds counts as behind too.
+    l.behind.now = false;
+    assert!(w.round(&l, at(2500)).is_empty());
+    l.behind.count = 3;
+    assert!(w.round(&l, at(3300)).is_empty());
+    // Settling restarts from the round that found it on time.
+    assert!(w.round(&l, at(4000)).is_empty());
+    assert!(w.round(&l, at(4400)).is_empty());
+    let e = w.round(&l, at(5000));
+    assert_eq!(e[0].3["now"].as_bool(), Some(false));
+    assert_eq!(e[0].3["times"].as_u64(), Some(3));
+}

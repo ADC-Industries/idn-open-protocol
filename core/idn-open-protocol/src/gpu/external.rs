@@ -4,18 +4,39 @@
 
 use super::*;
 
+/// Whether `device` imports DMA-BUF as textures: a Vulkan device on Linux whose driver
+/// has the three extensions the import takes (wgpu turns them on wherever they are).
+pub fn imports_dmabuf(device: &wgpu::Device) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use wgpu::hal::api::Vulkan;
+        // SAFETY: only the list of enabled extensions is read.
+        unsafe { device.as_hal::<Vulkan>() }.is_some_and(|h| {
+            let on = h.enabled_device_extensions();
+            [
+                ash::khr::external_memory_fd::NAME,
+                ash::ext::external_memory_dma_buf::NAME,
+                ash::ext::image_drm_format_modifier::NAME,
+            ]
+            .iter()
+            .all(|x| on.contains(x))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = device;
+        false
+    }
+}
+
 /// The DRM format modifiers `hand`'s Vulkan device imports single-plane DMA-BUF images of
 /// `format` with, to read them in a shader (Linux; `Bgra8Unorm` or `Rgba8Unorm`): none
-/// where it imports none (another backend, no `VULKAN_EXTERNAL_MEMORY_DMA_BUF`).
+/// where it imports none (another backend, a driver without the extensions).
 #[cfg(target_os = "linux")]
 pub fn dmabuf_modifiers(hand: &GpuHandIn, format: wgpu::TextureFormat) -> Vec<u64> {
     use ash::vk;
     use wgpu::hal::api::Vulkan;
-    if !hand
-        .device
-        .features()
-        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-    {
+    if !imports_dmabuf(&hand.device) {
         return Vec::new();
     }
     let vk_format = match format {
@@ -39,8 +60,8 @@ pub fn dmabuf_modifiers(hand: &GpuHandIn, format: wgpu::TextureFormat) -> Vec<u6
             return Vec::new();
         }
         let mut each = vec![vk::DrmFormatModifierPropertiesEXT::default(); n];
-        let mut list =
-            vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut each);
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut each);
         let mut props = vk::FormatProperties2::default().push_next(&mut list);
         instance.get_physical_device_format_properties2(pd, vk_format, &mut props);
         let n = list.drm_format_modifier_count as usize;
@@ -81,7 +102,10 @@ pub fn exportable_buffer(
     // buffer made from it frees both when it goes (the callback), and nothing else holds
     // them.
     unsafe {
-        let hal = hand.device.as_hal::<Vulkan>().ok_or_else(|| e("not a Vulkan device"))?;
+        let hal = hand
+            .device
+            .as_hal::<Vulkan>()
+            .ok_or_else(|| e("not a Vulkan device"))?;
         let dev = hal.raw_device().clone();
         let instance = hal.shared_instance().raw_instance();
         let pd = hal.raw_physical_device();
@@ -96,7 +120,9 @@ pub fn exportable_buffer(
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .push_next(&mut ext);
-        let buf = dev.create_buffer(&info, None).map_err(|r| e(&r.to_string()))?;
+        let buf = dev
+            .create_buffer(&info, None)
+            .map_err(|r| e(&r.to_string()))?;
         let req = dev.get_buffer_memory_requirements(buf);
         let props = instance.get_physical_device_memory_properties(pd);
         let Some(kind) = (0..props.memory_type_count).find(|&i| {

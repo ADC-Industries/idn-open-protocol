@@ -35,6 +35,145 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.40-Beta75] — 2026-12-20 (pre-release)
+
+### Changed
+- Two public STUN servers are asked by default (`stun.cloudflare.com:3478`, then
+  `stun.l.google.com:19302`), so one being unreachable doesn't stop the public address
+  being learned.
+- Dependencies: wgpu 31 and ashpd 0.14 (with zbus 6). A device opened by an IDN program
+  asks for no DMA-BUF feature any more: wgpu turns the import on wherever the driver has
+  it, and `idn_open_protocol::gpu::imports_dmabuf(&device)` says whether it is. An
+  application that hands its own wgpu device in must be on wgpu 31 too.
+- Dependencies: jni 0.22 in the two Android libraries. Their Kotlin APIs are unchanged.
+- Dependencies: windows-sys 0.101 and wasapi 0.28. The `windows` crate stays at 0.62,
+  the version wgpu 31 and wasapi 0.28 are built on: its Direct3D types must be theirs.
+- More of a named Site Manager's log lines start with its name (`[name] …`): the inbox's
+  delivery, dead letters, what is sent down to machines, update offers, remote access
+  (the DDNS updater and the tunnel included), the audit, settings sent to machines, site
+  media, the library's streams, port mapping, hole punching, files, streams and
+  snapshots.
+- Site Manager: the public QUIC address is a list of up to 8 `host:port` addresses (a
+  forwarded port, a VPN address …), offered to machines in order and tried one after
+  another: `quic_public` in `Config`, `RemoteAccess`, `/api/remote-access`, the tenants
+  file and `idn-doctor`'s facts, `public` in `/api/reach`, `quicPublic: string[]` in the
+  Node.js binding, `IDN_QUIC_PUBLIC` comma separated. A setting saved as one address still
+  loads, as a list of one. `SiteManager::quic_addresses()` gives what machines are told.
+- Voice's QUIC on the Site Manager's door no longer needs Voice's HTTPS port: it is served
+  with the same certificate (made once in Voice's folder) whenever the door is open, with
+  `IDN_VOICE_HTTPS=off` too (the site's `link` setting turns it off). The link's
+  addresses told to handsets (`link`, the QR link's `link=`, `hello`'s `link.quic`) carry
+  the door's outside addresses as machines are told them, a configured host named there
+  told at its forwarded port; `idn_voice::Host::link_addrs` gives them to Voice.
+
+### Added
+- Site Manager: a public QUIC address entry `*:port` follows the address STUN learns,
+  for a port forwarded by hand on an address that changes; machines are told when it
+  changes.
+- Node.js binding: an endpoint's `voice` option runs IDN Voice for its site at `/voice` on
+  the link's loopback port (no HTTPS port of its own), its QUIC (`idn-voice/1`) on the
+  endpoint's `quic` port when set (`voiceInfo().link`: the port, the addresses handsets
+  dial, the certificate to pin), its API in process (`request('GET', '/voice/api/…')`),
+  `voiceInfo()`, `handleRequest(req, res)` to forward `/voice/…`, and
+  `setProgramsDir(dir)` for `idn-codec`.
+- Node: the `status` any connected program reads (no token, no approval) carries the link's
+  outbox on `<site_link>` (`queued`, `queued_bytes`, `dropped`, `limit_bytes`) and the SQL
+  module's queries in `<sql>` (`<query name state last_run_ms last_ok_ms rows/>`; no
+  error text, SQL or connection), read with `node::status::{SiteLink, SqlQuery}`.
+- Node, SQL module: the command `sql.run` runs one read and answers with its rows, column
+  names and types; nothing is sent as messages and no cursor moves. `{"query": name}`
+  tries a query of the settings (a cursor query from where its cursor stands);
+  `{"connection", "sql", "params"}` runs SQL the command brings, only on a connection
+  whose settings say `allow_run = true` (connections come only from the machine's own
+  files, so a pushed file can't turn it on). Same guards as every query (one SELECT or
+  WITH, rolled back, lock timeout, the connection's identity); `max_rows` (100, at most
+  1,000), `timeout_s` (30, at most 120), an answer of 1 MiB at most (`cut` says when rows
+  were left out), and at most `run_per_minute` (6) a minute on a connection. Each run is
+  told to the Site Manager as an `audit.sql` item with the SQL, without the rows.
+- `scripts/build-node-windows.sh [OUT]`: builds `idn-node.exe` alone for Windows x64
+  (release, no features, cross-built with MinGW) for an installer that carries only the
+  Node as a service, and prints its SHA-256 (docs/WINDOWS-COMPONENTS.md, section 16).
+- docs/ANDROID-OUTBOX.md: what an Android device's outbox keeps while offline, what the
+  display library does with it and what an app sees of it (`state().site.link`), its
+  limits, and what isn't there yet.
+- Android display library: an app queues its own items in the device's outbox,
+  `IdnDisplay.queueMessage`, `queueValues` (`IdnValue`) and `queueFile`, each returning
+  the item's id, and sets the outbox's limit with `IdnConfig.outboxMaxMb` (16 to 1024 MB;
+  64 by default). In Rust: `Display::queue_message`, `queue_values`, `queue_file`.
+- Node.js binding: `markRestored(store)` marks an endpoint's store in Postgres restored
+  after its database was put back from a backup, instead of the hand-written SQL; refused
+  while an endpoint runs on that schema. In Rust: `idn_store::Store::mark_restored`.
+- Node.js binding: a `compat_changed` event on the stream when a machine's version
+  compatibility (`machines()`'s `compat.status`) changes at its link, with the status
+  before and after (`from`, `to`). Told once per change, never at a link whose status is
+  the same.
+- Node.js binding: `trustProxy` per endpoint, the proxies in front of the application
+  whose forwarded-address headers its link believes (unless set, `IDN_TRUST_PROXY` as
+  before), and `name`, which the endpoint's log lines start with (`[name] …`; unless set,
+  its schema in Postgres, else its state folder's name). `info()` gives `name`.
+  `link::server::Config::log_name` names a Site Manager's log lines in Rust.
+- `health()` (`GET /api/health`) gives the inbox's depth: `inbox_oldest_age_ms` (the oldest
+  item's age) and `inbox_by_machine` (items waiting, their bytes and the oldest's age for
+  each machine with any).
+- The desk reports its clock: the state's `samples_run` (the sample frames its clock has
+  run since it started, at its rate) and `behind {now, count, worst_ms, last_ms, total_ms,
+  threshold_ms}`, how often and how far it fell behind real time (a block whose
+  processing starts more than the new desk setting `behind_ms`, 5 ms by default, after
+  the followed clock reached its first frame; blocks behind one after another count
+  once). The event `behind` says it when it starts and when it stops (after 1 s within the threshold), nothing between. Typed:
+  `idn_mixer::engine::BehindState` in `DeskState`, `Command::Desk { behind_ms, .. }`.
+- `api_key_rename {id, name}` (`SiteCommand::ApiKeyRename`): renames a named API key in
+  the Site Manager's list (trimmed, 1 to 60 characters, as at its making). Refused for a
+  key not listed, revoked or ended; the key goes on working.
+
+### Removed
+- Media library: sync between sites, with all of its parts. Gone: the requests
+  `idn.library.sync`, `sync_place`, `sync_now`, `sync_left`, `sync_let_go`, `fetch`,
+  `pins` and `choose`, and `set_entry_choose`; the `local` ops of the same names; the
+  client's sync calls (`Library::sync_status`, `sync_set`, `sync_options`, `sync_place`,
+  `sync_now`, `sync_let_go`, `pins`, `pinned`, `fetch_here`, `choose`,
+  `set_entry_choose`, `set_sync_max_mb`) and `LibraryServer`'s (`sync_*`,
+  `set_sync_place`, `syncs_anything`, `item_state`, `pins`, `fetch_here`, `choose`);
+  the module `idn_library::sync` (`Place`, `FolderPlace`, `SetSync`); the size limit
+  `sync_max_mb` (`idn.library.settings`, `space`) and IDN Data's `lib_sync_max_mb`;
+  `everywhere` on deletes and on `set_items`, the `deleted_elsewhere` event, `gone_at`,
+  and the `{"what": "synced"}` and `chosen` set events; a set entry's `conflict_of`,
+  `conflict_by` and `chosen_at`, and the `conflicts` of entries events; `by:
+  {"campus", "name"}` in a layout's `replaced`; an item's `state` (`not_local`), `away`
+  and `too_big` (`Item::away`, `Item::too_big`). The refusals that kept synced sets in
+  their tree on a move go with it. `idn_cloud::{SyncPlace, SyncKeeper, Place, Entry}` and
+  the modules `idn_cloud::place` and `idn_cloud::sync_place`; the cloud backup's `has`
+  answer no longer says `sync`, and the plan goes only to a machine with files to copy.
+  Cloud backup, its check, sets, merges, recordings, exports, the shared index and a
+  show box's `Cache` (with its own pins) stay as they were; so does `local_only`.
+  On disk: at its first start the library deletes `.library/sync.json` and
+  `.library/sync-incoming/` (one log line), and drops from its index the items whose
+  files were never on its machine (one log line with the count). An index written
+  before still loads: the fields that went are read past, and an entry kept twice stays
+  as two plain entries. The `sync` folder in the cloud remote is left as it is, and the
+  backup check passes over it. A Site Manager's site backups leave out an old
+  `sync-rclone` folder.
+
+### Fixed
+- Node.js binding: `handleUpgrade` joins the client to the engine only once the engine
+  has switched protocols; a refused upgrade's answer is passed on and the connection
+  ended. (A refused upgrade left the connection joined, so later requests on it reached
+  the engine's loopback port past the application's server.)
+- Node.js binding: `machines()` right after `setTags()` showed the old tags for up to a
+  second; it shows the new ones at once (also after a revoke or a machine's new record).
+- A Postgres store's errors carry the server's own words (its message, detail, hint and
+  SQLSTATE) instead of "db error", e.g. a role that may not create the schema at
+  `migrate`; a failed connection says why. Never the connection URL.
+- A start on a store whose files are sealed, with no key given, says a key is needed
+  rather than "sealed under another key" (kept for a wrong key).
+- The usage of `idn-node update carrier` shows `--state DIR`. (As with `run` and the
+  other setup commands, `IDN_STATE_DIR` names the state folder only with `--user`;
+  without `--user` or `--state` the command speaks to the service's Node.)
+- A library request that carries a field it doesn't know is refused, naming the field
+  (`merge: unknown field "ids"`), instead of being answered as if the field were absent.
+  Checked for `duplicates`, `merge`, `restore`, `replaced` and `replaced_restore`.
+- The Node's log file no longer shows the time twice on every line after the first.
+
 ## [v0.4.39-Beta74] — 2026-12-19 (pre-release)
 
 ### Added

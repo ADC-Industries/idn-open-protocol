@@ -99,6 +99,7 @@ impl NodeCore {
             own_site_manager: Mutex::default(),
             link_state: Mutex::default(),
             link_status: Mutex::default(),
+            sql_states: Mutex::default(),
             token_join: Mutex::default(),
             pushed_settings: Mutex::default(),
             status_json: Mutex::default(),
@@ -579,7 +580,7 @@ impl NodeCore {
         // runs (§N.43.3).
         self.pause_auto_switch();
         // The site's cloud backup plan goes too: its sign-in is the site's, and the copy
-        // and the library's sync through it stop.
+        // through it stops.
         crate::cloud::forget_plan(&self.dir);
         self.log("site: left the site (its certificates and settings forgotten)");
         Ok(())

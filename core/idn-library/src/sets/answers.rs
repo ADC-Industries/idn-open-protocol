@@ -128,7 +128,7 @@ impl Index {
     /// Set `s` as answered: its items as they are now; its entries and folders in layout
     /// order, each entry's item through its aliases (`"missing": true` when that item is
     /// in the trash or gone) and the folder it is in; its layout with its media items as
-    /// they are now. (Not the times of each thing and list: the sync's.)
+    /// they are now. (Not the times of each thing and list.)
     pub(crate) fn set_json(&self, s: &Set) -> Value {
         let mut v = s.to_json();
         if let Some(o) = v.as_object_mut() {
@@ -150,20 +150,12 @@ impl Index {
                 .collect::<Vec<_>>()
         );
         v["layout"] = self.layout_now(s);
-        if let Some(g) = self.far_gone.get(&s.id) {
-            v["gone_at"] = g.clone();
-        }
         v
     }
 
-    /// Folder `f` as answered: with the campuses that no longer have it, when it stays
-    /// here after a delete elsewhere (`"gone_at"`).
+    /// Folder `f` as answered.
     pub(crate) fn folder_json(&self, f: &SetFolder) -> Value {
-        let mut v = f.to_json();
-        if let Some(g) = self.far_gone.get(&f.id) {
-            v["gone_at"] = g.clone();
-        }
-        v
+        f.to_json()
     }
 
     /// Set `s` as answered without what it holds (`items`, `entries`, `folders`,
@@ -175,9 +167,6 @@ impl Index {
             "layout_at": s.layout_at});
         if let Some(b) = &s.layout_by {
             v["layout_by"] = b.clone();
-        }
-        if let Some(g) = self.far_gone.get(&s.id) {
-            v["gone_at"] = g.clone();
         }
         v
     }
@@ -196,13 +185,6 @@ impl Index {
         v
     }
 
-    /// Campus `c` (its sync id) as answered: `{"campus", "name"}`, `name` `null` until
-    /// it has said it.
-    pub(crate) fn campus_json(&self, c: &str) -> Value {
-        let name = self.campus_names.get(c).cloned().unwrap_or(Value::Null);
-        json!({"campus": c, "name": name})
-    }
-
     /// Entry `e` of set `s` as answered ([`entry_json`](Self::entry_json)), with the
     /// folder it is in (`"folder"`, "" the top).
     pub(crate) fn entry_in(&self, s: &Set, e: &SetEntry) -> Value {
@@ -217,21 +199,12 @@ impl Index {
     }
 
     /// Entry `e` as answered: its item through its aliases, `"missing": true` when that
-    /// item isn't in the library now (in the trash, or gone); the second of two kept
-    /// twice with `"conflict_by": {"campus", "name", "at"}` when that is known (`at`: when
-    /// that campus made its change, the second's `changed`); `"changed"` null when not
+    /// item isn't in the library now (in the trash, or gone); `"changed"` null when not
     /// known.
     pub(crate) fn entry_json(&self, e: &SetEntry) -> Value {
         let mut v = e.to_json();
         if e.changed == 0 {
             v["changed"] = Value::Null;
-        }
-        if let Some(g) = self.far_gone.get(&e.id) {
-            v["gone_at"] = g.clone();
-        }
-        if let Some(c) = &e.conflict_by {
-            v["conflict_by"] = self.campus_json(c);
-            v["conflict_by"]["at"] = v["changed"].clone();
         }
         if let Some(i) = &e.item {
             let now = self.resolve(i);
@@ -430,9 +403,7 @@ impl Index {
 
     /// Tells set `id`'s entries changed (at revision `rev`) on the feed: `{"what":
     /// "entries", "rev", "added", "removed", "changed"}` (`added` and `changed` as `[{"id",
-    /// "rev"}]`), and `"conflicts"`: those added or changed that are the second of two
-    /// entries changed at once (`[{"id", "conflict_of", "conflict_by"?}]`), when there are
-    /// any. In parts of at most [`MAX_SET_EVENT_IDS`] ids
+    /// "rev"}]`). In parts of at most [`MAX_SET_EVENT_IDS`] ids
     /// ([`set_tell_parts`](Self::set_tell_parts)).
     pub(crate) fn set_tell_entries(
         &mut self,
@@ -441,20 +412,6 @@ impl Index {
         added: &[String],
         removed: &[String],
         changed: &[String],
-    ) {
-        self.set_tell_entries_chosen(id, rev, added, removed, changed, None);
-    }
-
-    /// [`set_tell_entries`](Self::set_tell_entries), and `"chosen"`: the entry a choice
-    /// between two kept twice settled ([`set_entry_choose`](Self::set_entry_choose)).
-    pub(crate) fn set_tell_entries_chosen(
-        &mut self,
-        id: &str,
-        rev: u64,
-        added: &[String],
-        removed: &[String],
-        changed: &[String],
-        chosen: Option<&str>,
     ) {
         let s = self.sets.get(id);
         let with_rev = |ids: &[String]| -> Vec<Value> {
@@ -470,34 +427,7 @@ impl Index {
             ("removed", removed.iter().map(|r| json!(r)).collect()),
             ("changed", with_rev(changed)),
         ];
-        let mut parts = in_parts(fields);
-        for p in &mut parts {
-            let conflicts: Vec<Value> = ["added", "changed"]
-                .iter()
-                .flat_map(|k| p[*k].as_array().into_iter().flatten())
-                .filter_map(|x| {
-                    let e = x["id"].as_str()?;
-                    let n = s?.entries.get(e)?;
-                    let c = n.conflict_of.as_ref()?;
-                    let mut v = json!({"id": e, "conflict_of": c});
-                    if let Some(by) = &n.conflict_by {
-                        v["conflict_by"] = self.campus_json(by);
-                        v["conflict_by"]["at"] = if n.changed == 0 {
-                            Value::Null
-                        } else {
-                            json!(n.changed)
-                        };
-                    }
-                    Some(v)
-                })
-                .collect();
-            if !conflicts.is_empty() {
-                p.insert("conflicts".into(), json!(conflicts));
-            }
-        }
-        if let (Some(c), Some(last)) = (chosen, parts.last_mut()) {
-            last.insert("chosen".into(), json!(c));
-        }
+        let parts = in_parts(fields);
         self.set_tell_parts(id, rev, "entries", parts);
     }
 

@@ -1,6 +1,6 @@
-//! A plan's speed shared by the rclones that send and fetch for it on one machine
-//! ([`Speed`]): the backup's copy and the library's sync, which together stay within it,
-//! those of the machine's other programs counted too ([`crate::machine`]).
+//! A plan's speed shared by the rclones that send for it on one machine ([`Speed`]): those
+//! of this program, which together stay within it, and those of the machine's other
+//! programs ([`crate::machine`]).
 
 use crate::Rclone;
 use crate::machine::{Counted, Machine};
@@ -8,9 +8,9 @@ use idn_common::sync::LockOk as _;
 use std::sync::{Arc, Mutex, Weak};
 
 /// A plan's speed limit (as rclone writes it: `5M`; empty: none) shared by the rclones
-/// that use it on one machine (the backup's copy, the library's sync), so that together
-/// they stay within it: while more than one is busy (a copy, a file sent or fetched)
-/// each takes an even part of it ([`part`]), one alone the whole. A change, of the limit
+/// that use it on one machine (a backup's copy, one ending as the next starts), so that
+/// together they stay within it: while more than one is busy each takes an even part of
+/// it ([`part`]), one alone the whole. A change, of the limit
 /// or of which is busy, is given to each running rclone at once ([`Rclone::set_limit`]):
 /// it holds for transfers under way. The rclones busy in the machine's other programs
 /// (another program's backup, a check of the copies) take their parts too
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn two_busy_share_the_limit_one_alone_takes_it() {
-        // The backup's copy alone (the sync's rclone idle, or none): the whole.
+        // One busy alone (the other idle, or none): the whole.
         assert_eq!(parts("8M", &[true, false], 0), ["8M", "8M"]);
         assert_eq!(parts("8M", &[true], 0), ["8M"]);
         assert_eq!(parts("8M", &[false, false], 0), ["8M", "8M"]);

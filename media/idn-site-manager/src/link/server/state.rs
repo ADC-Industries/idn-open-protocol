@@ -41,7 +41,7 @@ pub(super) struct Shared {
     pub(super) tunnel: Arc<Mutex<Option<crate::link::tunnel::Status>>>,
     pub(super) tunnel_url: Mutex<Option<String>>,
     /// The runtime it started on: what it spawns from a caller's own thread (the panel's
-    /// rollout, lab F10) goes there.
+    /// rollout) goes there.
     pub(super) rt: tokio::runtime::Handle,
     /// When each named key was last told used.
     pub(super) keys_noted: crate::tokens::KeyUse,
@@ -59,9 +59,13 @@ pub(super) struct Shared {
     /// Held while a machine's settings are delivered, by fingerprint: one delivery a
     /// machine at a time, so an older one never arrives after a newer.
     pub(super) settings_one: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// [`SiteManager::link_sides`] as last built, and when: the machine list asks for it
-    /// several times a second while a panel waits for changes.
-    pub(super) sides: Mutex<Option<(std::time::Instant, crate::machines::LinkSides)>>,
+    /// [`SiteManager::link_sides`] as last built, when, and at which of
+    /// [`Shared::records_gen`]: the machine list asks for it several times a second while
+    /// a panel waits for changes.
+    pub(super) sides: Mutex<Option<(std::time::Instant, u64, crate::machines::LinkSides)>>,
+    /// Bumped as the machines' records (or their LAN tags) are changed: a copy of
+    /// [`Shared::sides`] built before is never given out again.
+    pub(super) records_gen: std::sync::atomic::AtomicU64,
     pub(super) events: broadcast::Sender<Event>,
     pub(super) broker: Broker,
     /// The site's one event log (`crate::journal`).
@@ -154,6 +158,27 @@ pub(super) struct Shared {
     pub(super) streams: streams::State,
 }
 
+impl SiteManager {
+    /// One line in the log, after this Site Manager's name when it has one
+    /// ([`Config::log_name`]).
+    pub fn log(&self, msg: &str) {
+        log_as(self.0.cfg.log_name.as_deref(), msg);
+    }
+}
+
+/// `msg` in the log after `name` when there is one ([`Config::log_name`]).
+pub(crate) fn log_as(name: Option<&str>, msg: &str) {
+    idn_open_protocol::log::log(&named_line(name, msg));
+}
+
+/// A log line `msg` after `name` (`[name] msg`); as it is without one.
+pub(crate) fn named_line(name: Option<&str>, msg: &str) -> String {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("[{n}] {msg}"),
+        None => msg.to_owned(),
+    }
+}
+
 /// What every Site Manager keeps for its life, whatever its mode (they were the sidecar's
 /// state).
 pub(super) struct Life {
@@ -214,10 +239,15 @@ pub const HOLD_DAYS: u32 = 7;
 pub(super) struct SavedSettings {
     #[serde(default = "default_hold")]
     pub(super) hold_days: u32,
-    /// The forwarded QUIC `host:port` (idn-link.md §L.4.4); `Some("")`: none, whatever the start
-    /// settings say; `None`: as they say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) quic_public: Option<String>,
+    /// The public QUIC `host:port` addresses, in order (idn-link.md §L.4.4); `Some([])`:
+    /// none, whatever the start settings say; `None`: as they say. Saved as a list; one
+    /// saved as a single text reads as a list of it (`""`: none).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "quic_public_saved"
+    )]
+    pub(super) quic_public: Option<Vec<String>>,
     /// STUN servers (empty: no hole punching); `None`: as the start settings say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stun: Option<Vec<String>>,
@@ -237,6 +267,24 @@ pub(super) struct SavedSettings {
 
 pub(super) fn default_hold() -> u32 {
     HOLD_DAYS
+}
+
+/// [`SavedSettings::quic_public`] as saved: a list, or a single text saved before the
+/// setting took several (`""`: none); `null`: as the start settings say.
+fn quic_public_saved<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        List(Vec<String>),
+        One(String),
+    }
+    Ok(Option::<Saved>::deserialize(d)?.map(|s| match s {
+        Saved::List(l) => l,
+        Saved::One(p) if p.trim().is_empty() => Vec::new(),
+        Saved::One(p) => vec![p.trim().to_owned()],
+    }))
 }
 
 impl Default for SavedSettings {

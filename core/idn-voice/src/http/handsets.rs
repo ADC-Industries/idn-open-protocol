@@ -125,10 +125,11 @@ fn code_answer(
     if let Some(fp) = fp_param(v) {
         link += &format!("&fp={fp}");
     }
-    // Voice over IDN's link (§V.14): its addresses and its certificate's SHA-256.
+    // Voice over IDN's link (§V.14): its addresses (as `credential_answer`'s) and its
+    // certificate's SHA-256.
     if let Some(o) = v.hub.link_offer() {
         let first = std::iter::once(base.as_str()).chain(known.iter().map(String::as_str));
-        let addrs = crate::link::addrs(o.port, first).join(",");
+        let addrs = crate::link::addrs_outside(o.port, first, &v.hub.link_outside()).join(",");
         link += &format!("&link={addrs}&link_fp={}", o.cert_sha256.replace(':', ""));
     }
     Json(json!({
@@ -155,11 +156,16 @@ fn credential_answer(
         v,
         wanted_url(want).or_else(|| reached_as(v, headers, https)),
     );
-    // Voice over IDN's link (§V.14): each address's host at its UDP port, the one it came
-    // by first; none where it isn't offered.
+    // Voice over IDN's link (§V.14): each address's host at its UDP port (or as the door is
+    // reached from outside there), the one it came by first, then the door's other outside
+    // addresses; none where it isn't offered.
     let offer = v.hub.link_offer();
     let link = offer.as_ref().map_or(Vec::new(), |o| {
-        crate::link::addrs(o.port, urls.iter().map(String::as_str))
+        crate::link::addrs_outside(
+            o.port,
+            urls.iter().map(String::as_str),
+            &v.hub.link_outside(),
+        )
     });
     Json(json!({
         "handset": {"id": h.id, "name": h.name},

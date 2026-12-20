@@ -181,6 +181,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | desk | `card_lost` | part (`input`, `output`, `network`), device, error, errors (`over`) |
 | desk | `clock_device_missing` | device: the transmitter chosen as the clock isn't followed (not received, or stopped) for 6 s (`over`) |
 | desk | `overloaded` | part `dsp`, block_ms, period_ms, dsp_load_pct, late_blocks, slow_blocks (`over`) |
+| desk | `behind` | now, count, last_ms, worst_ms, total_ms, threshold_ms, samples_run (`now` false: times, lasted_ms, episode_worst_ms): the desk started (`now` true) or stopped (`now` false, after 1 s within the threshold) being behind, blocks started more than `behind_ms` late; on a change only; no `over` |
 | desk | `iem_phone_dropped` | mix, peer, client, user, reason (`timeout`, `token`), error (why the token no longer holds; null for `timeout`) |
 | desk | `feedback` | bus, strip, name, hz, level_db, notch_db (null in `detect` mode); `over` (a ring gone, or cleared): bus, strip, name, hz |
 | desk | `osc_client` | what (`joined`, `left`, `subscribed`, `unsubscribed`) and the sender as `osc_clients` lists it (`info`; §4) |
@@ -263,7 +264,8 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
   checks has its `last_used` noted, at most once a minute, as the Nodes report keys
   used elsewhere. A host makes and revokes keys through its handle too:
   `run_from("admin", &caller, &SiteCommand::ApiKey { name, aud, scope })`, answered once
-  with `{id, key, …}`, and `SiteCommand::ApiKeyRevoke { id }`);
+  with `{id, key, …}`, `SiteCommand::ApiKeyRename { id, name }` and
+  `SiteCommand::ApiKeyRevoke { id }`);
   `machine`: a machine's fingerprint, none or `*` for any of the site's; `ttl_s` up to
   43200 (12 hours, the default).
   - By role: a viewer gets `read`; an operator anything but `control` of the Node or of
@@ -570,6 +572,31 @@ controller connected?":
 - **Event** `osc_client {what, …the client as listed}`: `joined`, `left` (forgotten),
   `subscribed`, `unsubscribed` (asked, or not renewed).
 
+The desk's clock and its falling behind (spec §M.39), for an application that places
+things in desk time:
+- **State** `samples_run`: the sample frames the desk's clock has run since the desk
+  started, at its `rate` (blocks processed, and those passed on silent while an export has
+  the desk; not the blocks skipped after a stall, which `late_blocks` counts).
+- **State** `behind {now, count, worst_ms, last_ms, total_ms, threshold_ms}`
+  (`idn_mixer::engine::BehindState`), since the desk started. A block is behind when its
+  processing starts more than `threshold_ms` after it was due: the moment the clock the
+  desk follows (its card, site time, a transmitter or its own timer) reached the block's
+  first frame, that clock's start plus the frames before it at the desk's rate. Blocks
+  skipped after a stall are behind, by how late the first of them was; the block just as
+  site time stepped, and those an export runs, aren't counted. `count`: times the desk
+  fell behind (blocks behind one after another count once; a block on time ends it);
+  `worst_ms`: the latest any block behind started; `last_ms`: the latest in the newest
+  time (0 before the first); `total_ms`: the blocks behind and those skipped, as time;
+  `now`: the last block was behind.
+- **Setting** `desk {"behind_ms": 5}`: `threshold_ms`, 0.5–50 ms, 5 by default; kept with
+  the desk, not in snapshots.
+- **Event** `behind`, on a change only. Start (warning): `{now: true, count, last_ms,
+  worst_ms, total_ms, threshold_ms, samples_run}`. Stop (ok), once the desk has stayed
+  within the threshold for 1 s: `{now: false, count, times, lasted_ms, episode_worst_ms,
+  worst_ms, total_ms, threshold_ms, samples_run}` (`times`, `lasted_ms`,
+  `episode_worst_ms`: the episode's). A shorter return is part of the episode: no stop
+  and start. Not a problem: no `over`, nothing in `problems`.
+
 Channel patches: `hpf_on` / `lpf_on` switch a filter at its last frequency (`hpf_last`,
 `lpf_last`; first 80 Hz / 12 kHz). A linked pair's second channel keeps its name, inputs
 and `safe`; the rest of its patch goes to the pair's first (the DSP plays the pair with
@@ -787,8 +814,8 @@ is made, in a hidden folder beside it (`Exports/.NAME.part`, which the library's
 passes over), given its name once done, so the library never takes in half a file; a
 failed or cancelled export leaves nothing there (a hidden folder a killed desk left is
 taken away by the next export of that name, once nothing in it changed for a minute).
-The library's look takes the files in as items of their kind (`sound`), which stay on
-this campus (below). The end (`render_done`, the state's `last`, and `export.json`) says
+The library's look takes the files in as items of their kind (`sound`), listed as local
+only (below). The end (`render_done`, the state's `last`, and `export.json`) says
 `store`, and stored in the library also `library`: `{"folder": "Exports/NAME", "items":
 [{"what", "file", "path"}]}` (library paths, the sound files only; the item ids are the
 library's: find them by path in its catalog once its look has taken them in); `folder` is
@@ -1286,8 +1313,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     `set_kind` take a `Rev` like `set_info_rev`. An overwrite keeps what it replaced:
     `Library::replaced(of)` lists those versions and `replaced_restore(id)` gives one
     back. Each item says when it was last fetched or played (`Item::used`; also in
-    `duplicates`) and whether its file is on the library's machine (`"state": "local"`
-    or `"not_local"`).
+    `duplicates`).
   - Entries and folders in a set (idn-extensions.md §E.12.11.6), for a program that
     keeps presentations, playlists and the like in the library: an entry is `{"id",
     "kind", "name", "item"?, "data"?, "rev"}` (`kind` your word, 1–32 of `a-z 0-9 -`;
@@ -1302,10 +1328,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     for 1 000 ids 11 ms (163 kB answered), for the whole set 115 ms (6.9 MB); the set's
     full answer 250 ms (8.1 MB); the brief list of sets 2 ms; one entry made or changed
     about 1 ms, saved (only what changed of the set is written; the index is 4.5 MB on
-    disk); the Node holds about 130 MB more for such a set. Between
-    campuses the set first sent takes about 1 s at each end and 6.5 MB in the place,
-    and a later change to it sends only what changed (a few hundred bytes for one
-    entry). Times grow with the set, roughly in step with its size.
+    disk); the Node holds about 130 MB more for such a set. Times grow with the set,
+    roughly in step with its size.
     `Library::set_entry_make(set, kind, name, {"item", "data", "folder", "at"})`,
     `set_entry_change(set, id, {"rev", "overwrite", "name", "kind", "item", "data",
     "folder", "at"})` (`null` takes `item` or `data` away; `folder` moves it there, at
@@ -1317,10 +1341,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     up a level, in its place), `set_layout(set, {"move": [ids], "to", "at"?})` or
     `set_layout(set, {"folder", "order": [ids]})` (no `rev`: the last one holds; send the
     `layout_at` you saw and a list's order given since comes back as `"replaced": {"at",
-    "by", "folder"}`, so you can tell the person (`by` is `{"holder"?, "user"?}` at this
-    campus, empty when the caller named neither, `{"campus", "name"}` from another: its
-    id and its name, `null` until it has said it); a move alone
-    replaces nothing) and
+    "by", "folder"}`, so you can tell the person (`by` is `{"holder"?, "user"?}`, empty
+    when the caller named neither); a move alone replaces nothing) and
     `set_entries(set, kinds, folder)`; requests
     `idn.library.set_entry_make`, `set_entry_change`, `set_entry_delete`,
     `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout` and
@@ -1343,32 +1365,14 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     `set_brief(id)` with a `SetCounts`). Each thing in a set keeps when it was put in its
     list, each list when its order was given, each folder when it changed
     (`Set::placed_at`, `ordered_at`, `folder_changed_at`); `layout_at` is the newest of
-    them. Two entries kept twice (`conflict_of`) are settled by
-    `idn.library.set_entry_choose {"set", "id",
-    "take": "first" | "second"}` (`Library::set_entry_choose`; `id` either of the two, the
-    first when only one is beside it): the content taken stays under the first's id, the
-    second goes, the other content is kept as a version (`replaced`, `"what": "entry"`;
-    `replaced_restore` gives it back). `"theirs"` is taken as `"first"` and `"mine"` as
-    `"second"`. The pair is the same at every campus: the first holds the change of the
-    campus with the lower id, and the second answers `"conflict_by": {"campus", "name",
-    "at"}`, the campus whose change it holds (`name` `null` until that campus has said
-    it; `at` when that campus made its change, the second's own `changed`, `null` for an
-    entry kept before times were; left out for a pair made before this was kept). Every
-    entry answers `"changed"`: when it was last made or changed (Unix ms, by the clock of
-    the campus where that was done; `null` when not known), set by `set_entry_make`,
-    `set_entry_change` (also with a file) and putting a version back, never by a merge
-    or a choice (the content chosen keeps its time). The same change made at two
-    campuses is one change, not a pair, and keeps the later of the two times. Feed:
+    them. Every entry answers `"changed"`: when it was last made or changed (Unix ms;
+    `null` when not known), set by `set_entry_make`, `set_entry_change` (also with a
+    file) and putting a version back, never by a merge. Feed:
     every `set_changed` carries `"set"`, `"rev"` and `"seq"`; `{"what": "entries",
-    "added": [{"id", "rev"}], "removed": [ids], "changed": [{"id", "rev"}],
-    "conflicts"?: [{"id", "conflict_of", "conflict_by"?}],
-    "chosen"?}` and
+    "added": [{"id", "rev"}], "removed": [ids], "changed": [{"id", "rev"}]}` and
     `{"what": "layout", "moved"?, "ordered"?, "folders"?: {"added", "changed",
     "removed"}, "replaced"?}`; more than 1 000 ids come as several events, all but the
-    last with `"more": true`. A set another campus changed (sync) tells the same
-    `entries` and `layout` events for what changed of it here (each when something of
-    it changed, with the set's new `rev`), then `{"what": "synced"}`; a set new here
-    tells `{"what": "made"}` alone (fetch it whole). `idn.library.set_changes {"since", "set"?}` answers the
+    last with `"more": true`. `idn.library.set_changes {"since", "set"?}` answers the
     sets' events after `since` (`{"events", "seq"}`), or `{"reset": true, "seq"}` when
     some are no longer kept (the last 20 000, not kept through a restart): read the sets
     again then (`Library::set_changes(since, set)`).
@@ -1404,84 +1408,13 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     more, progress)` and `set_entry_change_with_file(set, id, path, folder, change,
     progress)`. `set_entry_delete {"ids", "with_items": true}`
     (`Library::set_entry_delete_with_items`) also puts into the trash each of their items
-    no entry or set holds then (`"trashed": [ids]`, `"kept": [{"id", "why"}]?`); with
-    `"everywhere": true` the entries and the items trashed are deleted for every campus.
+    no entry or set holds then (`"trashed": [ids]`, `"kept": [{"id", "why"}]?`).
   - The index is kept as `.library/index.cbor` plus a journal `.library/index.log`
     (CBOR); an index from an earlier release is brought over at the next save, the old
     one kept as `index.json.old`. `idn-node library dump FOLDER` prints it as readable
     JSON.
-  - Shared index, sync and on-demand (idn-extensions.md §E.12.11.4): an indexed share's
-    index can be kept on the share for every server indexing it (`roots {share,
-    shared_index: true}`). Chosen top-level sets sync with other campuses through a
-    shared place (`idn.library.sync`, `sync_place`; from a program `Library::sync_set(set,
-    mode)`, `sync_options(name, index_in_hours, folder, on_demand)` and `sync_place()`
-    with an administrator's token; an item changed on both sides waits for
-    `Library::choose(id, theirs)`); `Library::sync_status`, `pins(holder, how, ids,
-    sets, kinds)`, `pinned(holder)` and `fetch_here(ids)` for an on-demand library (which lets go of files no one
-    pins, least recently used first, when its disk needs room). Where the site has cloud
-    backup set up, a Node's library and the library the Site Manager's host serves sync
-    through the same remote (`<folder>/sync`, in its hours and at its cap) by themselves:
-    a library takes the remote as its place only once it syncs a set or is asked
-    `sync_place` (within a minute; the backup copying the library gives no place);
-    a program hosting a library itself gives a place with
-    `LibraryServer::set_sync_place(Some(place))` (`idn_cloud::SyncPlace`);
-    the `Place` trait and `FolderPlace` are public in `idn_library::sync`.
-  - Letting go of local copies on request (an on-demand library): `idn.library.sync_let_go
-    {"ids"?, "set"?}` → `{"files", "bytes", "kept"}` (`Library::sync_let_go(ids, set)`;
-    `LibraryServer::sync_let_go(ids, set)`; `{"op": "sync_let_go", "ids"?, "set"?}`)
-    deletes the files of those items on this machine; each stays listed (`"state":
-    "not_local"`) and comes again when pinned or fetched. `set` is a synced set or a set
-    under one; neither given: every item of every synced set. Kept whatever is asked: an
-    item pinned or asked for, one held in use, one the shared place hasn't got (it could
-    not come back), one whose bytes are on their way in, one on a share the library may
-    not write to. Unlike the room the library makes by itself, an item used lately goes
-    too. `files` and `bytes` are what was let go of; `kept` is how many of the items asked
-    about still have their file here. Refused with "the library keeps a full copy" when
-    the library is not on demand, and to a viewer.
-  - When things last happened, in `sync {}` per set: `last_pass`, when this campus last
-    finished a pass of the set without an error (`null` until the first one since the
-    library started); per campus in `campuses`: `last_news`, when something new from
-    that campus was last read here (changes, or what it says of itself), kept through a
-    restart; and `last_seen`, when that campus was last at the shared place. All Unix ms.
-    `last_pass` and `last_news` are this campus's clock; `last_seen` is the other
-    campus's own clock, which it writes to the place (`SET/c/CAMPUS/seen`) at most every
-    15 minutes per synced set, and which is read here at most every 15 minutes (`null`
-    until read). A campus whose `last_news` is old but `last_seen` recent is there and
-    has nothing new; one whose `last_seen` is old has not reached the place.
-  - Pins by kind of entry (an on-demand library): `idn.library.pins` also takes
-    `"kinds": {SET: [kinds]}` beside `ids` and `sets`, with the same `how`: the holder
-    keeps the files of every entry of those kinds in that set and in the sets under it
-    (each entry's item and the items attached to it), and nothing else of the set: not
-    its media items, not its entries of other kinds. An entry of that kind added later
-    is kept too. `set` replaces the holder's kinds with those given, `add` adds them,
-    `remove` takes away those named (an empty list for a set takes away all of that
-    set's kinds). A set pinned whole in `sets` still keeps everything. Each kind in a set
-    counts as one pin against the limits (10 000 pins a holder, 64 holders). A kind is
-    1–32 of `a-z 0-9 -`, as an entry's. `{"holder", "how": "list"}` reads a holder's
-    pins: `{"count", "ids", "sets", "kinds": {SET: [kinds]}}` (open to a viewer). Pins
-    stay on this machine (kept through a restart); nothing about them travels to other
-    campuses. `Library::pins(holder, how, ids, sets, kinds)` and `pinned(holder)`;
-    `LibraryServer::pins(holder, how, ids, sets, kinds)` and `pinned(holder)`; `{"op":
-    "pins", "holder", "how", "ids"?, "sets"?, "kinds"?}`.
-  - A pass now, and what waits to be sent: `idn.library.sync_now {"wait_s"?}` wakes the
-    sync and answers the sync's state (as `sync {}`) once one index pass and one files
-    pass that started after the ask have finished; refused to a viewer (an operator
-    may), with an error when a pass failed, when there is no place yet, or when they
-    haven't finished within `wait_s` (default 30, at most 600; the passes go on). It
-    never runs a pass beside the library's own: it wakes the same loops.
-    `Library::sync_now(wait)`, `LibraryServer::sync_now(wait)`, `{"op": "sync_now",
-    "wait_s"?}`. `sync {}` says per set `passes` (passes of the set finished without an
-    error since the library started), `to_send` (a change made here may not be sent
-    yet) and `pending` (about how many: the library's changes since the set's last pass,
-    a change outside the set counting too, and the sync's own waiting; 0 is nothing to
-    send). A pass that took in another campus's changes leaves `to_send` true until the
-    next pass, since what the merge made may have to go back. No feed event says a pass
-    finished: read `passes`, or use `sync_now`.
-  - Waiting for two campuses to settle (a test, or before a service): ask
-    `sync_now` at campus A, then at campus B, then at A again, and so on, until a whole
-    round (A then B) has answered `"to_send": false` and `"fetching": 0` for the set at
-    both, two rounds running. One round is not enough: B's pass in it may have sent
-    something A has not read yet.
+  - Shared index (idn-extensions.md §E.12.11.4): an indexed share's index can be kept on
+    the share for every server indexing it (`roots {share, shared_index: true}`).
   - Moving a set: `idn.library.set_change {"id", "parent"?, "at"?}`
     (`Library::set_change(id, {"parent", "at"})`). `parent` is the set to move it under, `null` or
     `""` the top level; `at` its place among that parent's sets (0 first; none: last);
@@ -1489,126 +1422,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     and the sets under it (feed `set_changed {"what": "moved", "parent"}` for it and
     `order` for each parent that changed). Moved to the top level it keeps the rights it
     had; moved under a set it follows that set's. Refused: under itself or a set under
-    it, deeper than 16 levels. With sync, two more refusals, both made before anything
-    changes: a top-level set synced with other campuses can't go under another set
-    (`"NAME" is synced with other campuses as a top-level set; it can't be moved under
-    another set (stop its sync first)`), and a set inside a synced set's tree can't
-    leave that tree, to the top level or into a set outside it (`"NAME" is part of the
-    synced set "TOP"; it can only be moved inside it`). Inside the tree a set moves
-    freely and the move travels; a set from outside may be moved into a synced tree and
-    travels from then on, with the sets under it and their items. Two campuses moving
-    the same set at once, each under another parent: the merge gives it one parent, the
-    same at both, and every campus then lists it under that parent only (the other
-    parent's list loses it, told as `order`).
-  - Deletes that stay local (idn-extensions.md §E.12.11.7): `idn.library.sync {"set",
-    "mode"?, "deletes": "local"|"travel"}` (`local` for a set newly synced; a set synced
-    before keeps `travel` until changed; `sync {}` answers `"deletes"` per set). With
-    `local` at a campus, an item, a set under the synced one or a set entry deleted at
-    another campus stays here as it is, and one deleted here is deleted nowhere else;
-    either campus having `local` is enough. A folder deleted in a set stays at the other
-    campuses too, with what it holds; here what it held is a level up, and so is what
-    the others put into it later; the folder is not seen here again until it is taken
-    again. Taking a media item out of a set and moves still travel. **For every
-    campus:** `"everywhere": true` on `delete`, `set_delete`, `set_entry_delete` or
-    `set_folder_delete` (also through `LibraryServer::local`, `{"op": "delete",
-    "everywhere": true}`) makes that one delete travel whatever `deletes` says here; on
-    a thing in no synced set it is taken and does nothing. What
-    it does where it arrives is that campus's choice per synced set, `sync {"set",
-    "everywhere": "accept"|"refuse"}` (`accept` unless set; `sync {}` answers it):
-    accepted, the thing is deleted there too (an item into that campus's trash; one
-    changed or used there stays, and so does an entry whose item is held in use there,
-    with the folders it is in); refused, it stays. Where it stays it answers
-    `gone_at`. Put back from the trash at a campus that accepted, it is back at that
-    campus only. Event `deleted_elsewhere {"id", "by": {"campus", "name"}}` (for
-    entries and folders `{"id": SET, "ids": [...], "by"}`) where a delete from another
-    campus deleted something here. What this campus deleted does not come
-    back with a later change from elsewhere; it is taken again by restoring it from the
-    trash or with `sync {"set", "rejoin": [ids]}` (as the others have it now), and
-    listed by `idn.library.sync_left {"set"}` → `{"left": [{"id", "what":
-    "item"|"set"|"entry"|"folder"|"set_item", "name", "at", "by", "everywhere":
-    false}], "deleted": [...]}` (`at`: when it was deleted, when known; `by`: who
-    deleted it, the caller as the library names it: `MACHINE (user)` over the network, the user or role alone for a request made on the library's own machine; `null` when not known).
-    `deleted` lists what sync deleted here, another campus's delete taken in (an item
-    into the trash, a set, an entry or a folder): `{"id", "what":
-    "item"|"set"|"entry"|"folder", "name", "at", "by", "campus", "everywhere"}`, oldest
-    first, the last 500 per synced set, kept through a restart (`at`: when that campus
-    deleted it, as it said, else when it came here; `campus`: that campus's id;
-    `everywhere`: it was deleted there for every campus, else deletes travel here; from a
-    program `LibraryServer::sync_deleted(set)`). Taking a media item
-    out of a set counts as a delete too (`set_items` with `"how": "remove"`, or a `set`
-    that leaves it out): with `local` it is out of the set at this campus only, the
-    others keep it in theirs where it stands, and the item itself stays shared (its
-    changes go and come as before). `sync_left` lists it as `{"id": "SET/ITEM", "what":
-    "set_item", "set", "item", "name", "at", "by", "everywhere"}`; (`sync_left` lists a
-    thing from the sync pass after its delete, within seconds or at once after
-    `sync_now`; `at` and `by` are the delete's own) it ends when the item is added to the
-    set again here, with `rejoin` of that `id` (in the set again where the others have
-    it now), or when another campus takes it out for every campus. `"everywhere":
-    true` on the `set_items` call takes it out of the set at every campus (the item
-    itself is kept everywhere). Where it stays, the item, set, entry
-    or folder answers `"gone_at": [{"campus", "name", "at", "by", "everywhere",
-    "kept"}]` (feed: an item's `changed {"gone_at"}`): the campus that no longer has it,
-    since when, who deleted it there (`null` when not said), whether it was deleted
-    there for every campus, and why it is kept here: `"let_go"` (deletes stay local at
-    that campus, so the delete never came), `"local"` (deletes stay local here),
-    `"refused"` (a delete for every campus, refused here), `"changed_here"` (changed
-    here since), `"used_here"` (held in use here, or an entry whose item is), `"put_back"`
-    (deleted here too, then put back from the trash here), `null` (kept before the
-    reason was). Nothing else changes; an item here only as an entry whose bytes
-    are not in the place and which every other campus has let go answers `"state":
-    "not_local", "unavailable": true`, never `failed`. `sync {}` gains per set
-    `"left"`, `"gone_elsewhere"`, `"unavailable"` (counts) and `"out"`. From a program:
-    `LibraryServer::sync_set_with(set, mode, local)`, `sync_rejoin(set, ids)`,
-    `sync_left(set)`.
-  - A set under a synced set left out at a campus: `sync {"set": CHILD, "mode":
-    "off"|"with"}` (`LibraryServer::sync_child(set, with)`). `off`: this campus sends
-    nothing of it or of the sets under it and takes nothing of them; where the others
-    already have it, it stays theirs as it was, and one never shared is not seen there.
-    `with` again: what both sides changed meanwhile is merged.
-  - Between campuses, where a thing is in a set merges by the thing: an entry, folder
-    or media item is in the folder it was put in last, at whichever campus; each list's
-    order is the one given last (a `set_changed {"what": "layout", "replaced": {"at",
-    "by": {"campus", "name"}, "folder"}}` tells the campus whose order of that list was
-    dropped); a folder taken away at one campus stays away unless the other changed it
-    or put something in it since; a choice for an entry kept twice
-    (`set_entry_choose`, or deleting the second of the two) travels, the newer of two
-    holding, also where deletes stay at their campus and when it is made before the
-    pair has reached the other campus: the second of two is no campus's own, so
-    deleting it settles the pair everywhere and `sync_left` does not list it. An item
-    merged into another (`merge`) is merged at the other campuses too: the item merged
-    away goes into their trash and its id answers as the kept item's, also when the kept
-    item was new to the synced set. New bytes for an item
-    (`replace`) travel as a change to it, each campus keeping the bytes it had as a
-    version.
-  - A host serving its own library drives its sync without the site: on
-    `LibraryServer`, `sync_status()` (the JSON `idn.library.sync` answers),
-    `sync_set(set, mode)` and `sync_options(name, index_in_hours, folder, on_demand)`
-    (the sync then), `sync_in_place()` (`{"sets": [{"set", "name", "campuses": [{"id",
-    "name", "here"?}]}], "place"}`: every campus that wrote to the set in the place, by
-    name, `null` until it has said its name, this campus `"here": true`), `pins(holder, how, ids, sets, kinds)` (the count), `sync_now(wait)`, `fetch_here(ids)` (how many
-    are on their way), `choose(id, theirs)` (the item) and `item_state(id)`
-    (`{"state": "fetching"|"failed"|"needs_choice", "why"?}` or none). The same through
-    `LibraryServer::local(json)` with the requests' fields: `{"op": "sync"}`,
-    `{"op": "sync", "set", "mode"}`, `{"op": "sync", "name"?, "index_in_hours"?,
-    "folder"?, "on_demand"?}`, `{"op": "sync_place"}`, `{"op": "pins", "holder", "how",
-    "ids"?, "sets"?, "kinds"?}` → `{"count"}`, `{"op": "sync_now", "wait_s"?}`, `{"op": "fetch", "ids"}` → `{"fetching"}`,
-    `{"op": "sync_let_go", "ids"?, "set"?}` → `{"files", "bytes", "kept"}`, `{"op":
-    "choose", "id", "take": "theirs"|"mine"}` (a choice made at one campus settles the
-    item at the others; made at two at once, each otherwise, the choice of the campus
-    with the lower id holds at both, and where it replaces this campus's the feed says
-    `chosen {"theirs": true, "by": {"campus", "name"}}`), for whom `"as": {"role", "user"}` names (an
-    administrator unless it says): a viewer is refused pins, fetches, letting go and
-    choices, and only an administrator syncs a set or changes the options.
-  - Sync size limit: `Library::set_sync_max_mb(mb)` (administrators;
-    `idn.library.settings {"sync_max_mb"}`; MB, 1 MB = 1 MiB; default 1024, `0` no
-    limit, at most 1 048 576), shown in `space()` as `sync_max_mb`. A file over it still
-    travels as an entry: other campuses list it `not_local` with `"too_big": true`
-    (`Item::too_big`), and only its bytes stay put. Each campus applies its own limit to
-    what it fetches by itself; a pin or `fetch_here(ids)` fetches a `too_big` item
-    anyway (the campus that has it puts it in the shared place when asked, which takes
-    a sync pass or two). A campus puts a file over its own limit in the shared place
-    only when another campus asks for it. Lowering the limit deletes no copy already
-    made; raising it copies what it now allows at the next pass.
+    it, deeper than 16 levels.
   - Recordings (idn-extensions.md §E.12.11.5): a folder directly in the library's
     `Recordings/` that holds a `session.json` (a desk's multitrack) is one item of kind
     `recording`, its path the folder's, its size the folder's total; the files in it are
@@ -1617,19 +1431,15 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     `start_site_ns`, `growing`, `desk`); its `duration` is its `seconds`. The markers
     themselves come with `Library::recording(id)` (its `recording.markers`), not with
     every listing. From another
-    machine of the campus: `Library::recording(id)` (facts and files),
+    machine of the site: `Library::recording(id)` (facts and files),
     `recording_files(id)` (each file's path in it and bytes), `recording_link(id, file)`
     (a link with byte ranges, as `link`'s) and `recording_fetch(id, file, to, progress)`
     (file id `lib:ID/FILE`). A path out of the folder (`..`, absolute, a link leading
-    out) is refused. A recording is never synced between campuses (no entry, no bytes,
-    whatever the size limit or its sets) and can't be merged. Nor is any file in the
-    library's top-level `Exports/` (`idn_library::index::EXPORTS`, its name in any
-    case; a desk's exports published there): both are listed `"local_only": true`
+    out) is refused. A recording can't be merged. A recording and any file in the
+    library's top-level `Exports/` (`idn_library::index::EXPORTS`, its name in any case;
+    a desk's exports published there) are listed `"local_only": true`
     (`Item::local_only`, else false), known from their place, so a look at the folder
-    and a reopen keep it; moved out of `Exports/` a file may travel again. A synced set
-    named `Exports` comes in at another campus as `Exports (synced)`, and an item that
-    may travel is not merged into one that stays (`duplicates` suggests keeping the
-    other). Both are in the cloud backup like any other file. It goes into the trash
+    and a reopen keep it. Both are in the cloud backup like any other file. It goes into the trash
     and back as a whole folder; it stays in `Recordings/` (a move elsewhere is refused);
     nothing is moved or uploaded into its folder. While the desk writes it
     (`idn_library::recording::mark_growing(dir)` / `clear_growing(dir)`, the file
@@ -1934,7 +1744,9 @@ What a UI needs worked out, served (the page's logic once):
   (a new user: viewer). `mqtt {on?, listen?}`: either left out stays as it is.
 
 **Added 2026-11-18.** `POST api_key {name, aud: {engine, machine?}, scope}` (admin) →
-`{id, key}` (the key shown once; lives up to 10 years), `POST api_key_revoke {id}`, `GET
+`{id, key}` (the key shown once; lives up to 10 years), `POST api_key_revoke {id}`, `POST
+api_key_rename {id, name}` (admin: the name the list shows, 1 to 60 characters, trimmed;
+refused for a key not listed, revoked or ended; the key goes on working), `GET
 api_keys` (the link's own key, `IDN_API_KEY` or `api.key`, listed first when there is
 one: `{id: "link", name: "IDN_API_KEY", kind: "link", scope: "admin", revocable: false}`;
 its callers are audited as `key:link`). `POST restart {fingerprint, service}` (admin), `POST identify {fingerprint,
@@ -2171,8 +1983,13 @@ like) and no keep-alive of IDN's own. Chat is `POST /api/machines/{fp}/chat {tex
 
 Every IDN program is a Node client: `Node::connect(app)` (the machine's) or
 `connect_to(endpoint, app)` (a hosted one), then `status()`, `request(Element)`
-(settings, routes, pairing, `panel_token`, `data_panel`, …). The Node's HTTP API
-(`http://127.0.0.1:29200/api/v1/`) answers `status`, settings changes and `events`; the
+(settings, routes, pairing, `panel_token`, `data_panel`, …). `status()` needs no token
+or approval, so a user's own tray program can show the link and the SQL module from it:
+`<site_link>` carries the outbox's `queued`, `queued_bytes`, `dropped` and
+`limit_bytes`, and `<sql>` one `<query name state last_run_ms last_ok_ms rows/>` per
+query (no error text, SQL or connection; those are on the local API's `GET /status`);
+`node::status::{SiteLink, SqlQuery}` read them (WINDOWS-COMPONENTS.md, section 4).
+The Node's HTTP API (`http://127.0.0.1:29200/api/v1/`) answers `status`, settings changes and `events`; the
 IDN Node has no pages (since 2026-12-03): the application that carries it shows them.
 `panel_token` gives a session's one-time token (Logins, §2). Its `status.problems` and the push channel's typed events: "Events and problems"
 (§2). A routable receiver says what it is with `AudioReceiver::register_as(…, kind)`; an
@@ -2206,7 +2023,7 @@ Leaving the site, or cancelling a join still waiting (idn-node.md §N.42):
   only), `idn-node leave`, or `NodeCore::leave_site` (a host).
 - The site's certificates on the machine are forgotten, its address cleared and site
   search turned off; the status's `state` is `none`. The site's cloud backup plan is
-  deleted, and the machine's copy and library sync through the site's remote stop. Refused on the machine running the
+  deleted, and the machine's copy through the site's remote stops. Refused on the machine running the
   site's Site Manager. The site lists the machine until its admin removes it.
 - The status's `site_devices`: the site's device count from its directory (in a site;
   null until known).
@@ -2219,11 +2036,10 @@ remote, folder, from_hour, to_hour, limit, keep_days, site, library, recordings}
 `cloud_drive_finish {url}` (the address the browser ends on, pasted back); the status's
 `cloud` (never a sign-in). The site's backups, each machine's media library and its
 recordings are copied each night inside the hours set, through the rclone shipped
-beside the programs. `limit` is shared on each machine between its copy and its
-library's sync through the remote (while both send or fetch, each takes half); a change
-of it holds for transfers under way, without starting either again. A machine is sent the plan, and the sign-in with it, only when its
-answer says it holds something to copy (files in its media library, recordings) or a
-library that syncs a set (the status's `cloud.machines[fp].answer.has`); one holding
+beside the programs. `limit` is shared on each machine by the copies sending there; a
+change of it holds for transfers under way, without starting a copy again. A machine is sent the plan, and the sign-in with it, only when its
+answer says it holds something to copy (files in its media library, recordings; the
+status's `cloud.machines[fp].answer.has`); one holding
 nothing is sent none and drops one it had. Each machine's copies go to `<folder>/<job>/<machine name
 (fingerprint)>/current`, removed files to `…/removed/<date>/<time>`; the library's copy
 carries its index as `.library/index-readable.json`. A program hosting the Site Manager
@@ -2436,8 +2252,12 @@ if let Some(endpoint) = host::running_node() {
   the Dante-compatible endpoint, OMT) are IDN's programs it starts from `programs_dir`
   when its settings turn them on; ship them with the product for those. Routers run in
   the Node itself. Not there when embedded: the HTTP API (unless turned on),
-  the display service (unless its program is shipped), the session agent (a desktop
-  session's: `idn-session`, or `idn_node_support::session::Agent` in the product's own tray app).
+  the display service (unless its program is shipped), the session agent unless the
+  product runs the Node as the machine's service on Windows (`Config::service = true`:
+  the hosted Node then starts `idn-session` in every logged-on session, through the
+  product's helper program when it set one, as the `idn-node` service does; otherwise a
+  desktop session's `idn-session`, or `idn_node_support::session::Agent` in the
+  product's own tray app).
 - **One a process:** its log, crash reports and programs folder are process-wide.
 - **Licences:** IDN's crates are MIT OR Apache-2.0 (the OBS plugin crate `idn-obs`, not in
   the Node or the release, GPL-2.0-or-later); NOTICE lists the copies (statime, quinn-proto, rubato). FFmpeg
@@ -2480,8 +2300,7 @@ membership of the test's own. Several sites run side by side in one process.
   item's preview copy (`video/mp4`) with byte ranges: `206` with `Content-Range`, at most
   8 MiB an answer, `416` for a range past its end, `404` when it has none;
   `lib_previews {on?, height?, kbps?}` → `{ok, previews}` changes the copies' settings;
-  `lib_sync_max_mb {mb?}` → `{ok, sync_max_mb}` the library's sync size limit (MB, `0`
-  no limit; none given: as it is); `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
+  `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
   refused while a program holds it in use unless `confirm` types back its file's name
   or id (`overridden` names the holders); `lib_move {id, folder, confirm?}` keeps the id
   and answers `{id, path}`; `lib_item` answers the item. Changes need the Node (without

@@ -971,6 +971,10 @@ pub struct Settings {
     /// [`OSC_CLIENT_KEEP_MIN`] to [`OSC_CLIENT_KEEP_MAX`] s, 300 by default), unless it
     /// subscribes. Kept with the desk, not taken from snapshots.
     pub osc_client_keep_s: u64,
+    /// How late a block may start, ms, before the desk counts itself behind real time
+    /// ([`BEHIND_MS_MIN`] to [`BEHIND_MS_MAX`], 5 by default): the state's `behind` and
+    /// the event of the same name. Kept with the desk, not taken from snapshots.
+    pub behind_ms: f32,
 }
 
 /// A named output endpoint: some desk outputs published as their own

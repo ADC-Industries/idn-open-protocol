@@ -386,7 +386,7 @@ fn commands_reach_the_program_and_revocation_cuts_the_machine_off() {
 }
 
 /// A Node that stops closes its link: the Site Manager lists it offline at once, not
-/// when the link times out (lab F6: about 32 s).
+/// when the link times out (about 32 s).
 fn offline_at_once_after_a_stop(quic: bool, ws: bool, name: &str) {
     let d = dir(name);
     let hub = Hub::start(&d.join("hub"), free_tcp(), free_udp(), quic, ws);
@@ -500,7 +500,7 @@ fn a_websocket_link_moves_to_quic_at_the_address_offered_and_back() {
     let (http, udp, dead) = (free_tcp(), free_udp(), free_udp());
     let hub = Hub::start_with(&d.join("hub"), http, udp, true, true, |c| {
         c.public_urls.retain(|u| u.starts_with("ws://"));
-        c.quic_public = Some(format!("127.0.0.1:{dead}"));
+        c.quic_public = vec![format!("127.0.0.1:{dead}")];
         c.link.quic_timeout_s = 1;
     });
     let n = node(&d);
@@ -520,7 +520,7 @@ fn a_websocket_link_moves_to_quic_at_the_address_offered_and_back() {
     });
     // The real address: moved at once, while items are on their way.
     hub.sm
-        .set_quic_public(Some(format!("127.0.0.1:{udp}").as_str()))
+        .set_quic_public(&[format!("127.0.0.1:{udp}")])
         .unwrap();
     for i in 100..300 {
         n.send("a.move", format!("{i}").into_bytes()).unwrap();
@@ -681,7 +681,7 @@ fn remote_access_is_one_setting_and_the_reach_names_each_service() {
     assert_eq!(r.services.site_media, Reached::No);
     assert!(!r.site_media.on);
     let mut ra = RemoteAccess {
-        quic_public: Some("127.0.0.1:29206".into()),
+        quic_public: vec!["10.8.0.1:29206".into(), "127.0.0.1:29206".into()],
         stun: Vec::new(),
         portmap: false,
         tunnel: Some(TunnelAccess {
@@ -695,10 +695,21 @@ fn remote_access_is_one_setting_and_the_reach_names_each_service() {
     let mut bad = ra.clone();
     bad.site_media.sound = Some("loud".into());
     assert!(hub.sm.set_remote_access(bad).is_err());
-    assert_eq!(hub.sm.remote_access().quic_public, None);
+    assert!(hub.sm.remote_access().quic_public.is_empty());
     hub.sm.set_remote_access(ra.clone()).unwrap();
     let got = hub.sm.remote_access();
-    assert_eq!(got.quic_public.as_deref(), Some("127.0.0.1:29206"));
+    assert_eq!(got.quic_public, ["10.8.0.1:29206", "127.0.0.1:29206"]);
+    assert_eq!(
+        hub.sm.quic_addresses(),
+        ["10.8.0.1:29206", "127.0.0.1:29206"],
+        "what machines are told, in order"
+    );
+    // An entry that isn't a host:port refuses the whole setting, and is named.
+    let mut bad = ra.clone();
+    bad.quic_public.push("hub.example.com".into());
+    let e = hub.sm.set_remote_access(bad).unwrap_err();
+    assert!(e.to_string().contains("hub.example.com"), "{e}");
+    assert_eq!(hub.sm.remote_access().quic_public.len(), 2);
     let t = got.tunnel.clone().unwrap();
     assert!(t.token_set && t.token.is_none(), "{t:?}");
     assert!(!serde_json::to_string(&got).unwrap().contains("t0ken"));

@@ -16,20 +16,20 @@ impl Desk {
         let secs = self.block as f32 / self.rate();
         for i in 0..n {
             // (At rest in its bank: its gains kept for when it wakes.)
-            if !active[i] && self.resting[i]
-                || !active[i] && !chain_tier && self.strips[i].gains.iter().all(|g| *g == 0.0)
+            if !active[i] && self.rest.resting[i]
+                || !active[i] && !chain_tier && self.chans.strips[i].gains.iter().all(|g| *g == 0.0)
             {
-                self.direct[i].fill(0.0);
-                self.meters.channel_out[i] = Meter::default();
+                self.chans.direct[i].fill(0.0);
+                self.metering.meters.channel_out[i] = Meter::default();
                 continue;
             }
             let l = s.lead_of(i);
             let c = &s.channels[l];
             let pair = c.link && i % 2 == 0 && i + 1 < n || l != i;
-            let st = &mut self.strips[i];
+            let st = &mut self.chans.strips[i];
             // (The short ramp for a strip a change moved during a recall's fade.)
             let ramp = if st.taken { quick } else { ramp };
-            let x = &self.pre[i];
+            let x = &self.chans.pre[i];
             // Its DCA groups: their faders added to its own, any one's mute muting it.
             let groups = || {
                 s.dca
@@ -159,11 +159,11 @@ impl Desk {
                 if w == 0.0 && *prev == 0.0 {
                     continue;
                 }
-                let bus = &mut self.buses[gain_target(j)];
+                let bus = &mut self.bus.buses[gain_target(j)];
                 let x: &[f32] = match from[j] {
-                    1 => &self.tap_in[i],
-                    2 => &self.tap_pre_eq[i],
-                    3 => &self.tap_post_eq[i],
+                    1 => &self.chans.tap_in[i],
+                    2 => &self.chans.tap_pre_eq[i],
+                    3 => &self.chans.tap_post_eq[i],
                     _ => x,
                 };
                 if w == *prev {
@@ -188,10 +188,10 @@ impl Desk {
             }
             // The post-fader tap (direct outs, the meter) ramped as the sends are.
             {
-                let st = &mut self.strips[i];
+                let st = &mut self.chans.strips[i];
                 let g0 = st.post_gain.unwrap_or(fader);
                 let step = (fader - g0) / (self.block as f32 * ramp);
-                for (k, (p, &v)) in self.post.iter_mut().zip(x.iter()).enumerate() {
+                for (k, (p, &v)) in self.chans.post.iter_mut().zip(x.iter()).enumerate() {
                     *p = v * (g0 + step * (k + 1) as f32);
                 }
                 st.post_gain = Some(if ramp > 1.0 {
@@ -200,15 +200,15 @@ impl Desk {
                     fader
                 });
             }
-            self.meters.channel_out[i].take(&self.post, secs);
-            self.direct[i].copy_from_slice(&self.post);
+            self.metering.meters.channel_out[i].take(&self.chans.post, secs);
+            self.chans.direct[i].copy_from_slice(&self.chans.post);
             // Soloed: on the headphones, before its fader (PFL) or after it and its pan
             // (AFL).
             // (Only a channel on the desk: one parked or hidden while soloed is still
             // mixed here, as silence, and put that on the headphones for good: lab
             // 477(c).)
             if c.solo && active[i] {
-                self.solo_heard = true;
+                self.bus.solo_heard = true;
                 let (sl, sr) = if s.solo_afl {
                     (fader * pl, fader * pr)
                 } else if pair {
@@ -217,8 +217,8 @@ impl Desk {
                     pan_law(s.channels[i].pan)
                 };
                 for (k, &v) in x.iter().enumerate() {
-                    self.solo[0][k] += v * sl;
-                    self.solo[1][k] += v * sr;
+                    self.bus.solo[0][k] += v * sl;
+                    self.bus.solo[1][k] += v * sr;
                 }
             }
         }

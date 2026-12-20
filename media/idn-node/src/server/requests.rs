@@ -248,8 +248,7 @@ impl NodeCore {
 
     /// The media folder's index, for a program on this machine (IDN Data, §N.26):
     /// `<library json="{op, …}"/>` → `<ok json="…"/>` (`LibraryServer::local`: rescan,
-    /// set, move, delete, import, the preview copies' settings, and the sync's own:
-    /// sync, sync_place, sync_now, sync_let_go, pins, fetch, choose).
+    /// set, move, delete, import, the preview copies' settings).
     fn req_library(&self, rq: &Req<'_>) -> Element {
         let v: serde_json::Value = match serde_json::from_str(rq.m.attr("json").unwrap_or("")) {
             Ok(v) => v,

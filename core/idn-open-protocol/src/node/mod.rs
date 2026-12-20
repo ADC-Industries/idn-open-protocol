@@ -40,6 +40,7 @@ pub mod rate;
 pub mod report;
 pub mod routing;
 pub mod sites;
+pub mod status;
 pub mod video;
 
 /// The IPC major version this library speaks (§N.4.1).

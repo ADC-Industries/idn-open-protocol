@@ -31,6 +31,9 @@ pub struct Job {
     /// Run before each query (SQL Server's lock timeout and isolation).
     pub each: Vec<String>,
     pub max_rows: usize,
+    /// Past `max_rows`: the rows so far, marked cut ([`Table::cut`]), instead of a failure.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 /// A result: the columns as the query names them, and the rows.
@@ -40,6 +43,12 @@ pub struct Table {
     pub rows: Vec<Vec<Json>>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Each column's type, as the driver says it (`integer`, `varchar`, `timestamp` …).
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// There were more rows than asked for (a job with `cut`).
+    #[serde(default)]
+    pub cut: bool,
 }
 
 /// Why a query didn't give a result.

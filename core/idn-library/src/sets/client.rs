@@ -253,24 +253,6 @@ impl Library {
         Ok((to_set(v)?, counts))
     }
 
-    /// Settles two entries of set `set` kept twice (`id` either of them): `take`
-    /// `"first"` keeps the first's content, `"second"` the second's (the change of the
-    /// campus its `conflict_by` names; `"theirs"` and `"mine"` the same two). The entry as
-    /// chosen, under the first's id; the other is kept as a version
-    /// ([`replaced`](Self::replaced)). `holder`: the set's owner, when it has one.
-    pub fn set_entry_choose(
-        &self,
-        set: &str,
-        id: &str,
-        take: &str,
-        holder: Option<&str>,
-    ) -> io::Result<SetEntry> {
-        to_entry(self.ask_sets(
-            kinds::SET_ENTRY_CHOOSE,
-            json!({"set": set, "id": id, "take": take, "holder": holder}),
-        )?)
-    }
-
     /// The sets' events after place `since` (of set `set` only, when given) and the place
     /// now; `true` when some after `since` are no longer kept (none given then: read the
     /// sets again).

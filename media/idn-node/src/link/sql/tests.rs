@@ -53,6 +53,7 @@ fn table(cols: &[&str], rows: Vec<Vec<Json>>) -> Table {
         columns: cols.iter().map(|c| c.to_string()).collect(),
         rows,
         warnings: vec![],
+        ..Default::default()
     }
 }
 
@@ -611,6 +612,7 @@ fn a_hung_worker_is_ended() {
         init: vec![],
         each: vec![],
         max_rows: 10,
+        cut: false,
     };
     let t0 = std::time::Instant::now();
     let r = w.call(&job, Duration::from_millis(500));
@@ -848,4 +850,146 @@ fn queries_whose_names_differ_only_in_other_characters_keep_their_own_cursors() 
     run.jobs.lock_ok().clear();
     e.run_once(&c.query[1], &mut HashMap::new());
     assert_eq!(run.jobs.lock_ok()[0].1.params[2], json!(0));
+}
+
+/// A connection that allows a command's own reads, 3 a minute, and a cursor query.
+fn run_cfg() -> SqlConfig {
+    cfg(&format!(
+        r#"{CONN}allow_run = true
+        run_per_minute = 3
+        [[sql.connection]]
+        name = "closed"
+        connect = "Driver=x"
+        [[sql.query]]
+        name = "loads"
+        connection = "batch"
+        kind = "cursor"
+        type = "scada.loads"
+        cursor = ["id"]
+        start = [7]
+        params = ["id"]
+        sql = "SELECT id FROM loads WHERE id > ?"
+        "#
+    ))
+}
+
+#[test]
+fn a_read_brought_by_a_command_runs_only_where_allowed() {
+    let d = tmp("run-allowed");
+    let run = fake(|j| {
+        let mut t = table(&["n"], vec![vec![json!(1)], vec![json!(2)]]);
+        t.types = vec!["integer".into()];
+        t.cut = j.max_rows == 2;
+        Ok(t)
+    });
+    let out = Arc::new(List::default());
+    let e = engine(run_cfg(), run.clone(), out.clone(), d.path());
+    // Not on a connection that doesn't say so, never a write, the `?`s counted.
+    let no = |b: Json| e.run_now(&b).unwrap_err();
+    assert!(no(json!({"connection": "closed", "sql": "SELECT 1"})).contains("allow_run"));
+    assert!(no(json!({"connection": "nope", "sql": "SELECT 1"})).contains("no connection"));
+    assert!(
+        e.run_now(&json!({"connection": "batch", "sql": "DELETE FROM t"}))
+            .is_err()
+    );
+    assert!(
+        no(json!({"connection": "batch", "sql": "SELECT ? AS n", "params": []})).contains("`?`")
+    );
+    assert!(
+        no(json!({"connection": "batch", "sql": "SELECT 1", "query": "loads"})).contains("both")
+    );
+    assert!(
+        run.jobs.lock_ok().is_empty(),
+        "none of those reached the database"
+    );
+    let v = e
+        .run_now(&json!({
+            "connection": "batch", "sql": "SELECT ? AS n", "params": [5],
+            "max_rows": 2, "timeout_s": 100_000
+        }))
+        .unwrap();
+    assert_eq!(v["columns"], json!([{"name": "n", "type": "integer"}]));
+    assert_eq!(v["rows"], json!([[1], [2]]));
+    assert_eq!(v["row_count"], 2);
+    assert_eq!(v["cut"], true);
+    assert_eq!(v["connection"], "batch");
+    let jobs = run.jobs.lock_ok();
+    let (lane, j) = &jobs[0];
+    assert!(matches!(lane, Lane::Request));
+    assert!(j.cut && j.max_rows == 2 && j.timeout_s == 120, "{j:?}");
+    assert_eq!(j.params, vec![json!(5)]);
+    // As every query on SQL Server: its lock timeout set first.
+    assert!(j.each.iter().any(|s| s.starts_with("SET LOCK_TIMEOUT")));
+    // Nothing sent, no state touched.
+    assert!(out.sent.lock_ok().is_empty() && out.values.lock_ok().is_empty());
+}
+
+#[test]
+fn a_query_tried_sends_nothing_and_moves_no_cursor() {
+    let d = tmp("run-dry");
+    let run = fake(|_| Ok(table(&["id"], vec![vec![json!(8)], vec![json!(9)]])));
+    let out = Arc::new(List::default());
+    let e = engine(run_cfg(), run.clone(), out.clone(), d.path());
+    let before = e.states();
+    let v = e.run_now(&json!({"query": "loads"})).unwrap();
+    assert_eq!(v["query"], "loads");
+    assert_eq!(v["cursor"], json!([7]), "from where its cursor stands");
+    assert_eq!(v["rows"], json!([[8], [9]]));
+    assert_eq!(v["cut"], false);
+    assert_eq!(run.jobs.lock_ok()[0].1.params, vec![json!(7)]);
+    assert!(out.sent.lock_ok().is_empty(), "nothing sent");
+    assert!(
+        !d.path().join(cursor_file("loads")).exists(),
+        "no cursor kept"
+    );
+    assert_eq!(
+        format!("{:?}", e.states().get("loads")),
+        format!("{:?}", before.get("loads")),
+        "its state is as it was"
+    );
+    assert!(e.run_now(&json!({"query": "nope"})).is_err());
+}
+
+#[test]
+fn reads_brought_by_commands_are_counted_a_minute() {
+    let d = tmp("run-rate");
+    let run = fake(|_| Ok(table(&["n"], vec![])));
+    let e = engine(run_cfg(), run.clone(), Arc::new(List::default()), d.path());
+    let ask = || e.run_now(&json!({"connection": "batch", "sql": "SELECT 1"}));
+    for _ in 0..3 {
+        ask().unwrap();
+    }
+    let why = ask().unwrap_err();
+    assert!(why.contains("3 a minute"), "{why}");
+    // A dry run counts on its connection too.
+    assert!(e.run_now(&json!({"query": "loads"})).is_err());
+    assert_eq!(run.jobs.lock_ok().len(), 3);
+    // The count is the folder's and the connection's: an engine made again goes on with it.
+    let again = engine(run_cfg(), run.clone(), Arc::new(List::default()), d.path());
+    assert!(
+        again
+            .run_now(&json!({"connection": "batch", "sql": "SELECT 1"}))
+            .is_err()
+    );
+    // A minute later a turn is free.
+    let later = std::time::Instant::now() + Duration::from_secs(61);
+    assert!(engine::run_turn(d.path(), "batch", 3, later));
+}
+
+#[test]
+fn an_answer_over_its_size_is_cut() {
+    let d = tmp("run-size");
+    let big = "x".repeat(300_000);
+    let run = fake(move |_| {
+        Ok(table(
+            &["t"],
+            (0..5).map(|_| vec![json!(big.clone())]).collect(),
+        ))
+    });
+    let e = engine(run_cfg(), run, Arc::new(List::default()), d.path());
+    let v = e
+        .run_now(&json!({"connection": "batch", "sql": "SELECT t FROM big"}))
+        .unwrap();
+    assert_eq!(v["row_count"], 3, "a mebibyte of rows at most");
+    assert_eq!(v["cut"], true);
 }

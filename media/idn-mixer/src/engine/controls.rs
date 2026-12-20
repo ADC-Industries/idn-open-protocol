@@ -318,6 +318,16 @@ pub fn controls() -> Value {
         "s",
         "lin",
     );
+    // How late a block may start before the desk counts itself behind (the state's
+    // `behind`).
+    v["desk"]["behind_ms"] = ctl(
+        f64::from(crate::desk::BEHIND_MS_MIN),
+        f64::from(crate::desk::BEHIND_MS_MAX),
+        0.5,
+        f64::from(crate::desk::BEHIND_MS),
+        "ms",
+        "lin",
+    );
     // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
     v["bus"]["feedback"] = json!({"options": options(&[(json!("off"), "Off"), (json!("detect"), "Detect"), (json!("notch"), "Detect and notch")]),
         "default": "off", "about": "the aux buses are on detect on a new desk"});

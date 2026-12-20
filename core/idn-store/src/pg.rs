@@ -295,13 +295,41 @@ fn schema_chars_ok(s: &str) -> bool {
         && !s.starts_with("pg_")
 }
 
+/// The store's error for one of the database's: the server's own words when it answered
+/// with an error (its message, detail, hint and SQLSTATE code), else the client's, with
+/// the system's reason for a failed connection. Never the connection string: neither
+/// part holds it.
 fn pg_err(e: postgres::Error) -> io::Error {
     let kind = if e.is_closed() {
         io::ErrorKind::ConnectionAborted
     } else {
         io::ErrorKind::Other
     };
-    io::Error::new(kind, format!("database: {e}"))
+    let text = match e.as_db_error() {
+        Some(db) => server_said(db.message(), db.code().code(), db.detail(), db.hint()),
+        None => {
+            let io_cause =
+                std::error::Error::source(&e).and_then(|s| s.downcast_ref::<io::Error>());
+            match io_cause {
+                Some(cause) => format!("database: {e}: {cause}"),
+                None => format!("database: {e}"),
+            }
+        }
+    };
+    io::Error::new(kind, text)
+}
+
+/// An error the server answered with, in one line.
+fn server_said(message: &str, code: &str, detail: Option<&str>, hint: Option<&str>) -> String {
+    let mut s = format!("database: {message}");
+    if let Some(d) = detail.filter(|d| !d.trim().is_empty()) {
+        s.push_str(&format!("; {}", d.trim()));
+    }
+    if let Some(h) = hint.filter(|h| !h.trim().is_empty()) {
+        s.push_str(&format!("; hint: {}", h.trim()));
+    }
+    s.push_str(&format!(" (SQLSTATE {code})"));
+    s
 }
 
 fn lost() -> io::Error {
@@ -612,7 +640,8 @@ impl Worker {
             )),
             Ok(false) => {}
             Err(e) => idn_common::log::log(&format!(
-                "store: couldn't end the lost session (process {pid}): {e}"
+                "store: couldn't end the lost session (process {pid}): {}",
+                pg_err(e)
             )),
         }
     }
@@ -1295,6 +1324,18 @@ impl Pg {
         })
     }
 
+    /// Sets the restore mark (kept as it is when already set).
+    pub(super) fn mark_restored(&self) -> io::Result<()> {
+        self.on_writer(|c| {
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ('restored', '1') \
+                 ON CONFLICT (key) DO NOTHING",
+                &[],
+            )
+            .map(drop)
+        })
+    }
+
     pub(super) fn clear_restored(&self) -> io::Result<()> {
         self.on_writer(|c| {
             c.execute("DELETE FROM meta WHERE key = 'restored'", &[])
@@ -1381,6 +1422,39 @@ mod tests {
         assert_eq!(c.get_keepalives_idle(), Duration::from_secs(5));
         assert_eq!(c.get_keepalives_retries(), Some(9));
         assert_eq!(c.get_tcp_user_timeout(), Some(&Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn the_servers_words_are_passed_on() {
+        let s = server_said(
+            "permission denied for database idn",
+            "42501",
+            None,
+            Some("Grant CREATE on it."),
+        );
+        assert_eq!(
+            s,
+            "database: permission denied for database idn; hint: Grant CREATE on it. \
+             (SQLSTATE 42501)"
+        );
+        let s = server_said("relation \"kv\" does not exist", "42P01", Some(" "), None);
+        assert_eq!(
+            s,
+            "database: relation \"kv\" does not exist (SQLSTATE 42P01)"
+        );
+    }
+
+    #[test]
+    fn a_failed_connection_says_why_without_the_url() {
+        // Nothing listens on port 1: the system's reason comes with the client's words.
+        let mut c: postgres::Config = "postgres://u:secret@127.0.0.1:1/x".parse().unwrap();
+        c.connect_timeout(Duration::from_secs(2));
+        let Err(e) = c.connect(NoTls) else {
+            panic!("connected to port 1");
+        };
+        let e = pg_err(e).to_string();
+        assert!(e.starts_with("database: "), "{e}");
+        assert!(!e.contains("secret") && !e.contains("://"), "{e}");
     }
 
     #[test]

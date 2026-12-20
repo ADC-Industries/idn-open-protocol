@@ -852,7 +852,7 @@ impl Advertiser {
                                                         .collect()
                                                 })
                                                 .unwrap_or_default();
-                                            // Declared but not yet known: "" (as NDI 6.3, lab X-m1).
+                                            // Declared but not yet known: "" (as NDI 6.3).
                                             let all = props.lock_ok().clone();
                                             let snapshot: Vec<(&str, String)> = want
                                                 .iter()

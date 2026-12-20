@@ -142,7 +142,7 @@ impl SiteManager {
             })
         })();
         if let Err(e) = r {
-            idn_open_protocol::log::log(&format!("site manager: retries: {e}"));
+            self.log(&format!("site manager: retries: {e}"));
         }
     }
 

@@ -57,6 +57,9 @@ data class IdnConfig(
      *  or `1080p60`. The screen's `decode_limit` setting, when the site sets one, wins.
      *  [IdnDisplay.resetDecodeLimit] forgets the steps taken. */
     val decodeLimit: String = "auto",
+    /** The outbox's limit on the device, in MB: 16 to 1024; null: 64. Beyond it the
+     *  oldest values go first, then the oldest messages (docs/ANDROID-OUTBOX.md). */
+    val outboxMaxMb: Int? = null,
 ) {
     // (The keys are the native library's `Config` fields: a Rust test reads them here.)
     internal fun toJson(): String {
@@ -72,10 +75,30 @@ data class IdnConfig(
         lanPort?.let { j.put("lan_port", it) }
         localPort?.let { j.put("local_port", it) }
         j.put("decode_limit", decodeLimit)
+        outboxMaxMb?.let { j.put("outbox_max_mb", it) }
         // The system build: an update forgets the steps the decoders took.
         j.put("fingerprint", Build.FINGERPRINT ?: "")
         return j.toString()
     }
+}
+
+/** A named value for the site (idn-link.md §L.6.2), queued with [IdnDisplay.queueValues]. */
+data class IdnValue(
+    /** The value's name (`lobby/visitors`); names under `health/` and `node/` are the
+     *  device's own. */
+    val name: String,
+    /** A Number, String, Boolean, JSONObject or JSONArray. */
+    val value: Any,
+    /** When it was read, milliseconds since 1970; 0: now. */
+    val timeMs: Long = 0,
+    /** `good`, `uncertain`, `bad` or `stale`. */
+    val quality: String = "good",
+) {
+    internal fun toJson(): JSONObject = JSONObject()
+        .put("name", name)
+        .put("value", value)
+        .put("time_ms", timeMs)
+        .put("quality", quality)
 }
 
 /**
@@ -101,8 +124,9 @@ data class IdnConfig(
  *   received (`file`, `file_error`).
  *
  * Threads: any thread may call it. [joinWithCode], [joinWithToken], [askToJoin], [leave]
- * and [close] talk to the network or wait for it (seconds at worst): call them off the
- * main thread.
+ * and [close] talk to the network or wait for it (seconds at worst), and [queueMessage],
+ * [queueValues] and [queueFile] wait for the disk (a file while it is copied): call them
+ * off the main thread.
  */
 class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoCloseable {
 
@@ -220,6 +244,49 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
     fun state(): JSONObject = JSONObject(withH { nativeState(it) } ?: "{}")
 
     /**
+     * Queues a message of the app's for the Site Manager in the device's outbox
+     * (docs/ANDROID-OUTBOX.md): `type` lower-case letters, digits, `.`, `-`, `_`, at most
+     * 128 (not under `idn.` or `audit.`), `payload` at most 16 MiB. Its id (32 hex
+     * digits) once it is on disk; throws [IllegalStateException] with why not.
+     */
+    fun queueMessage(type: String, payload: ByteArray): String {
+        if (payload.size > MAX_PAYLOAD) {
+            throw IllegalStateException("IDN outbox: payload over 16 MiB")
+        }
+        return withH { nativeQueueMessage(it, type, payload) } ?: throw IllegalStateException("IDN outbox: not queued")
+    }
+
+    /** [queueMessage] with a text payload (JSON, say), as UTF-8. */
+    fun queueMessage(type: String, payload: String): String =
+        queueMessage(type, payload.toByteArray(Charsets.UTF_8))
+
+    /** [queueMessage] with a JSON payload. */
+    fun queueMessage(type: String, payload: JSONObject): String =
+        queueMessage(type, payload.toString())
+
+    /** Queues values for the Site Manager in the outbox, as one item: its id (32 hex
+     *  digits); throws [IllegalStateException] with why not. */
+    fun queueValues(values: List<IdnValue>): String {
+        val j = JSONArray()
+        try {
+            values.forEach { j.put(it.toJson()) }
+        } catch (e: org.json.JSONException) {
+            throw IllegalStateException("IDN outbox: ${e.message}")
+        }
+        return withH { nativeQueueValues(it, j.toString()) } ?: throw IllegalStateException("IDN outbox: not queued")
+    }
+
+    /**
+     * Queues the file at `path` (a full path the app can read, a `File`'s absolutePath)
+     * for the Site Manager, named `name`. It is copied into `stateDir` first, so it may
+     * change or go afterwards; small files go inside their item, larger ones (up to
+     * 16 GiB) are fetched by the Site Manager from the device. Its id (32 hex digits);
+     * throws [IllegalStateException] with why not. Blocks while it is copied.
+     */
+    fun queueFile(name: String, path: String): String =
+        withH { nativeQueueFile(it, name, path) } ?: throw IllegalStateException("IDN outbox: not queued")
+
+    /**
      * Answers a `thumbnail_wanted` event: what the attached SurfaceView shows, `width`
      * pixels wide, as a JPEG (PixelCopy).
      */
@@ -283,6 +350,10 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
             System.loadLibrary("idn_android")
         }
 
+        /** A message's payload at most (the link's): refused here, before it is copied
+         *  across. */
+        private const val MAX_PAYLOAD = 16 shl 20
+
         /** The native library's version. */
         @JvmStatic
         fun version(): String = nativeVersion() ?: ""
@@ -333,6 +404,9 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
         @JvmStatic private external fun nativeJoin(h: Long, how: String, value: String)
         @JvmStatic private external fun nativeLeave(h: Long)
         @JvmStatic private external fun nativeState(h: Long): String?
+        @JvmStatic private external fun nativeQueueMessage(h: Long, type: String, payload: ByteArray): String?
+        @JvmStatic private external fun nativeQueueValues(h: Long, values: String): String?
+        @JvmStatic private external fun nativeQueueFile(h: Long, name: String, path: String): String?
         @JvmStatic private external fun nativeThumbnail(h: Long, id: Long, width: Int, jpeg: ByteArray?, error: String?)
     }
 }

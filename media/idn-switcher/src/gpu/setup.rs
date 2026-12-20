@@ -45,12 +45,10 @@ impl Gpu {
                 .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
             && !idn_common::switches::on("IDN_SWITCHER_GPU_COPIES");
         // f64 shaders where there are: pictures reconstructed as the CPU would.
-        // (And importing DMA-BUF, or NV12 textures on Direct3D 12, where offered: pictures
-        // the GPU decoded, kept there, §E.27.)
-        let mut features = adapter.features()
-            & (wgpu::Features::SHADER_F64
-                | wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF
-                | wgpu::Features::TEXTURE_FORMAT_NV12);
+        // (And NV12 textures on Direct3D 12, where offered: pictures the GPU decoded, kept
+        // there, §E.27. DMA-BUF import needs no asking: it is on wherever the driver has it.)
+        let mut features =
+            adapter.features() & (wgpu::Features::SHADER_F64 | wgpu::Features::TEXTURE_FORMAT_NV12);
         if unified {
             features |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
         }

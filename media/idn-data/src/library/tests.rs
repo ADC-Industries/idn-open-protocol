@@ -32,10 +32,6 @@ fn titles_tags_folders_moves_uploads_and_deletes() {
         Arc::new(move |v: &Value| s.local(v))
     };
     let l = Library::new(dir.to_path_buf(), dl.clone(), Some(keeper));
-    // The sync's size limit: as it is, changed, refused out of bounds.
-    assert_eq!(l.sync_max_mb(&json!({})).unwrap()["sync_max_mb"], 1024);
-    assert_eq!(l.sync_max_mb(&json!({"mb": 0})).unwrap()["sync_max_mb"], 0);
-    assert!(l.sync_max_mb(&json!({"mb": "big"})).is_err());
     // An upload in two pieces.
     assert_eq!(
         l.upload("Sunday", "Welcome.mp4", 0, b"abc", false).unwrap(),

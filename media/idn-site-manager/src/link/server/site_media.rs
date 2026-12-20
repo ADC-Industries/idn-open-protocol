@@ -182,7 +182,7 @@ impl SiteManager {
         }
         .await;
         if let Err(e) = r {
-            idn_open_protocol::log::log(&format!("site manager: site media of {}: {e}", inc.name));
+            self.log(&format!("site manager: site media of {}: {e}", inc.name));
         }
     }
 
@@ -207,7 +207,7 @@ impl SiteManager {
             _ => None,
         };
         let Some(hello) = hello else {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: a trust stream from {} that wasn't a trust connection, refused",
                 inc.name
             ));
@@ -232,10 +232,7 @@ impl SiteManager {
         }
         .await;
         if let Err(e) = r {
-            idn_open_protocol::log::log(&format!(
-                "site manager: trust relay from {}: {e}",
-                inc.name
-            ));
+            self.log(&format!("site manager: trust relay from {}: {e}", inc.name));
         }
     }
 

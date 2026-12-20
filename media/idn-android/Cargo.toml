@@ -30,7 +30,7 @@ data-encoding = "2"
 # The monotonic clock in nanoseconds (MediaCodec's and AAudio's).
 libc = "0.2.191"
 # The Kotlin API's native side (MIT OR Apache-2.0).
-jni = "0.21.1"
+jni = "0.22.5"
 
 # Android's own: MediaCodec to a Surface, AAudio, the native window (MIT OR Apache-2.0).
 [target.'cfg(target_os = "android")'.dependencies]

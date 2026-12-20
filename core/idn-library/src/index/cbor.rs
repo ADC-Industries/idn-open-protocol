@@ -83,7 +83,7 @@ const KEYS: &[&str] = &[
     "what",
     "of",
     "was",
-    // Items whose file isn't here.
+    // Items whose file isn't here (only read now, in records older versions wrote).
     "away",
     // Entries and folders in sets.
     "entries",
@@ -91,13 +91,14 @@ const KEYS: &[&str] = &[
     "layout",
     "layout_at",
     "layout_by",
+    // (Only read now, in records older versions wrote.)
     "conflict_of",
     "user",
-    // When each thing in a set was put where it is, each list ordered, a folder changed,
-    // a choice made.
+    // When each thing in a set was put where it is, each list ordered, a folder changed.
     "placed",
     "ordered",
     "changed",
+    // (Only read now, in records older versions wrote.)
     "chosen_at",
     // The parts of a set that changed, written on their own.
     "set_parts",

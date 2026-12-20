@@ -334,11 +334,11 @@ impl Reader {
                             crate::secure::remember_peer(sc, c, &name);
                         } else if sc.sticky_refuses(&name) {
                             // Held like every refusal (§E.8.5), so that a receiver that
-                            // retries at once doesn't storm (lab X-t7).
+                            // retries at once doesn't storm.
                             log_refusal(&format!(
                                 "receiver {name}: encrypted before, refusing plain text (names are not identities: is this another device with the same name?)"
                             ));
-                            // Not a receiver any more while held (lab X-t7): uncounted.
+                            // Not a receiver any more while held: uncounted.
                             *client.writer.lock_ok() = None;
                             std::thread::sleep(crate::secure::REFUSAL_HOLD);
                             let _ = w.lock_ok().shutdown(std::net::Shutdown::Both);

@@ -41,9 +41,7 @@ fn p010_comes_out_rounded() {
     // 10 bits in the low bits, rounded the same way; a plane too short is an error.
     let (w, h) = (6usize, 4usize);
     let v = |n: usize, s: u16| -> Vec<u8> {
-        (0..n)
-            .flat_map(|i| (s + i as u16).to_le_bytes())
-            .collect()
+        (0..n).flat_map(|i| (s + i as u16).to_le_bytes()).collect()
     };
     let (y, cb, cr) = (v(w * h, 64), v(3 * 2, 500), v(3 * 2, 1021));
     let pic = |cr: &[u8]| -> io::Result<Decoded> {
@@ -168,7 +166,10 @@ fn i420_at_once_matches_nv12() {
             data: (0..pw * ph).map(|_| rnd()).collect(),
         };
         let planes = vec![plane(w, h), plane(cw, ch), plane(cw, ch)];
-        let (nv12, i420) = (ffi::Frame::nv12(w, h).unwrap(), ffi::Frame::i420(w, h).unwrap());
+        let (nv12, i420) = (
+            ffi::Frame::nv12(w, h).unwrap(),
+            ffi::Frame::i420(w, h).unwrap(),
+        );
         to_nv12(&planes, &nv12);
         to_i420(&planes, &i420);
         let (ow, oh) = (w.div_ceil(2), h.div_ceil(2));
@@ -188,7 +189,12 @@ fn i420_at_once_matches_nv12() {
                     let uv = std::slice::from_raw_parts(nuv.add(r * nuvs), 2 * ow);
                     let want: Vec<u8> = uv.iter().skip(k).step_by(2).copied().collect();
                     let got = std::slice::from_raw_parts(ip.add(r * ips), ow);
-                    assert_eq!(got, &want[..], "{w}x{h} chroma {cw}x{ch}: plane {} row {r}", 1 + k);
+                    assert_eq!(
+                        got,
+                        &want[..],
+                        "{w}x{h} chroma {cw}x{ch}: plane {} row {r}",
+                        1 + k
+                    );
                 }
             }
         }
@@ -206,8 +212,20 @@ fn pictures_that_dont_fit_are_refused() {
         data: vec![128; n],
     };
     let size = (64, 36);
-    assert!(check_planes(&[p(64, 36, 64 * 36), p(32, 36, 32 * 36), p(32, 36, 32 * 36)], size).is_ok());
-    assert!(check_planes(&[p(64, 36, 64 * 36), p(32, 18, 32 * 18), p(32, 18, 32 * 18)], size).is_ok());
+    assert!(
+        check_planes(
+            &[p(64, 36, 64 * 36), p(32, 36, 32 * 36), p(32, 36, 32 * 36)],
+            size
+        )
+        .is_ok()
+    );
+    assert!(
+        check_planes(
+            &[p(64, 36, 64 * 36), p(32, 18, 32 * 18), p(32, 18, 32 * 18)],
+            size
+        )
+        .is_ok()
+    );
     for bad in [
         [p(64, 36, 64 * 36), p(32, 0, 0), p(32, 0, 0)],
         [p(64, 36, 64 * 36), p(0, 36, 0), p(0, 36, 0)],
@@ -225,10 +243,22 @@ fn pictures_that_dont_fit_are_refused() {
         data: vec![1 << 15; w * h],
     };
     // 4:2:2 and 4:2:0, odd sizes too; a taller chroma plane taken at the picture's rows.
-    assert_eq!(check_planes16(&[q(64, 36), q(32, 36), q(32, 36)], size).unwrap(), 36);
-    assert_eq!(check_planes16(&[q(64, 36), q(32, 18), q(32, 18)], size).unwrap(), 18);
-    assert_eq!(check_planes16(&[q(63, 35), q(32, 18), q(32, 18)], (63, 35)).unwrap(), 18);
-    assert_eq!(check_planes16(&[q(64, 36), q(32, 40), q(32, 40)], size).unwrap(), 36);
+    assert_eq!(
+        check_planes16(&[q(64, 36), q(32, 36), q(32, 36)], size).unwrap(),
+        36
+    );
+    assert_eq!(
+        check_planes16(&[q(64, 36), q(32, 18), q(32, 18)], size).unwrap(),
+        18
+    );
+    assert_eq!(
+        check_planes16(&[q(63, 35), q(32, 18), q(32, 18)], (63, 35)).unwrap(),
+        18
+    );
+    assert_eq!(
+        check_planes16(&[q(64, 36), q(32, 40), q(32, 40)], size).unwrap(),
+        36
+    );
     // Wider (enough data, but read at the encoder's width: sheared), narrower chroma,
     // 4:2:0 rows of another count, too few planes.
     assert!(check_planes16(&[q(80, 36), q(40, 36), q(40, 36)], size).is_err());

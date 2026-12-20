@@ -55,7 +55,7 @@ impl SiteManager {
                     Err(e) => {
                         let e = e.to_string();
                         if said.as_ref() != Some(&e) {
-                            idn_open_protocol::log::log(&format!(
+                            self.log(&format!(
                                 "site manager: port mapping: {e} (machines use the other ways)"
                             ));
                             said = Some(e.clone());
@@ -131,7 +131,7 @@ impl SiteManager {
             changed
         };
         if changed {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: the router forwards {external} to QUIC ({})",
                 via.name()
             ));
@@ -200,7 +200,7 @@ impl SiteManager {
                     m.external
                 ),
             };
-            idn_open_protocol::log::log(&format!("site manager: port mapping: {said}"));
+            self.log(&format!("site manager: port mapping: {said}"));
         }
         self.withdraw_mapped();
     }

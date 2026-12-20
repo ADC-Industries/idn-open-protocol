@@ -22,7 +22,7 @@ schemars = "1"
 # the program; the engine itself needs neither.
 idn-ffmpeg = { path = "../../core/idn-ffmpeg", optional = true }
 # The GPU compositor (§S.9 stage 3): Vulkan, DX12 or Metal through wgpu (MIT OR Apache-2.0).
-wgpu = { version = "30.0.1", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 # The coefficient words handed to the GPU as bytes without a copy (already in wgpu's tree).
 bytemuck = { version = "1.25", optional = true }
 # SpeedHQ reconstruction on the GPU (shared with the OBS plugin).

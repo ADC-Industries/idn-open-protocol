@@ -794,8 +794,9 @@ pub(super) fn replay(ix: &mut Index, old: bool) -> io::Result<()> {
         w.lines = lines;
         w.bytes = b.len() as u64;
     }
-    // (Folded into the snapshot at the next write.)
-    w.known = !w.unreadable && lines == 0 && ix.file().is_file();
+    // (Folded into the snapshot at the next write; items left out as not held here gone
+    // from the files with it.)
+    w.known = !w.unreadable && lines == 0 && ix.file().is_file() && ix.not_held.is_empty();
     *ix.written.borrow_mut() = w;
     Ok(())
 }
@@ -867,10 +868,11 @@ fn take_parts(s: &mut Set, v: &Value) {
 fn take_op(ix: &mut Index, op: &str, x: &Value, parted: &mut BTreeSet<String>) -> bool {
     let s = |x: &Value| x.as_str().map(str::to_owned);
     match op {
-        "item" => match Entry::from_json(x) {
-            Some(e) => ix.put(e),
-            None => return false,
-        },
+        "item" => {
+            if !ix.take_item(x) {
+                return false;
+            }
+        }
         "item_gone" => {
             let Some(id) = s(x) else { return false };
             ix.take(&id);

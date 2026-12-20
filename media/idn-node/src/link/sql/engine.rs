@@ -205,9 +205,27 @@ impl Engine {
 
     /// The job for a query: its connection string, parameters and the per-query settings.
     fn job(&self, q: &Query, params: Vec<Json>) -> Result<Job, Fail> {
+        self.job_on(
+            &q.connection,
+            &q.sql,
+            q.read_uncommitted,
+            q.timeout_s(),
+            params,
+        )
+    }
+
+    /// The job for `sql` on a connection: its connection string and what it sets first.
+    fn job_on(
+        &self,
+        connection: &str,
+        sql: &str,
+        read_uncommitted: bool,
+        timeout_s: u64,
+        params: Vec<Json>,
+    ) -> Result<Job, Fail> {
         let c = self
-            .connection(&q.connection)
-            .ok_or_else(|| Fail::Refused(format!("no connection \"{}\"", q.connection)))?;
+            .connection(connection)
+            .ok_or_else(|| Fail::Refused(format!("no connection \"{connection}\"")))?;
         let conn = connection_string(c, &self.secrets).map_err(Fail::Refused)?;
         let init = c.init.clone();
         let mut each = Vec::new();
@@ -217,7 +235,7 @@ impl Engine {
                 c.lock_timeout_ms.unwrap_or(2000).min(600_000)
             ));
             each.push(
-                if q.read_uncommitted {
+                if read_uncommitted {
                     "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"
                 } else {
                     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
@@ -228,12 +246,13 @@ impl Engine {
         Ok(Job {
             id: 0,
             conn,
-            sql: q.sql.clone(),
+            sql: sql.to_owned(),
             params,
-            timeout_s: q.timeout_s(),
+            timeout_s,
             init,
             each,
             max_rows: MAX_ROWS,
+            cut: false,
         })
     }
 
@@ -593,4 +612,212 @@ impl Engine {
         head["sent_as_messages"] = Json::from(n);
         Ok(head)
     }
+
+    /// A read run once for its answer only (`sql.run`): nothing is sent as messages, no
+    /// cursor moves, no query's state changes. Either the caller's own SQL
+    /// (`{"connection", "sql", "params"?: […]}`), only on a connection whose settings
+    /// allow it (`allow_run`), or a dry run of a query of the settings
+    /// (`{"query", "params"?: {…}}`: a cursor query reads from where its cursor stands).
+    /// `max_rows` (100; 1,000 at most) and `timeout_s` (30; 120 at most) bound it; rows
+    /// past the limits are left out and the answer says `cut`. Guarded as every query is:
+    /// one SELECT or WITH, rolled back, the connection's lock timeout, its own identity.
+    /// At most the connection's `run_per_minute` a minute.
+    pub fn run_now(&self, body: &Json) -> Result<Json, String> {
+        let max_rows = body
+            .get("max_rows")
+            .and_then(Json::as_u64)
+            .unwrap_or(RUN_ROWS)
+            .clamp(1, RUN_ROWS_MOST) as usize;
+        let timeout_s = body
+            .get("timeout_s")
+            .and_then(Json::as_u64)
+            .unwrap_or(30)
+            .clamp(1, RUN_TIMEOUT_MOST);
+        let scalar = |name: &str, v: &Json| {
+            if v.is_array() || v.is_object() {
+                Err(format!("parameter {name} must be a single value"))
+            } else {
+                Ok(v.clone())
+            }
+        };
+        let mut said = serde_json::Map::new();
+        let (connection, mut job) = if let Some(name) = body.get("query").and_then(Json::as_str) {
+            if body.get("sql").is_some() {
+                return Err("either `query` or `sql`, not both".into());
+            }
+            let q = self
+                .cfg
+                .query
+                .iter()
+                .find(|q| q.name == name)
+                .ok_or_else(|| format!("no query \"{name}\""))?;
+            if let Some(why) = self.bad.get(name) {
+                return Err(why.clone());
+            }
+            let params = if q.kind == Kind::Cursor {
+                // Where its cursor stands; read, never written.
+                let cur = load_cursor(&self.dir.join(cursor_file(&q.name)), q)?;
+                said.insert("cursor".into(), Json::Array(cur.clone()));
+                q.params
+                    .iter()
+                    .map(|p| {
+                        let i = q.cursor.iter().position(|c| c == p).unwrap_or(0);
+                        cur.get(i).cloned().unwrap_or(Json::Null)
+                    })
+                    .collect()
+            } else {
+                let given = body.get("params").cloned().unwrap_or(Json::Null);
+                let mut params = Vec::new();
+                for p in &q.params {
+                    let v = given
+                        .get(p)
+                        .ok_or_else(|| format!("missing parameter \"{p}\""))?;
+                    params.push(scalar(&format!("\"{p}\""), v)?);
+                }
+                params
+            };
+            said.insert("query".into(), Json::String(q.name.clone()));
+            let job = self.job(q, params).map_err(|f| f.to_string())?;
+            (q.connection.clone(), job)
+        } else {
+            let name = body
+                .get("connection")
+                .and_then(Json::as_str)
+                .ok_or("`connection` names the connection (or `query` a query to try)")?;
+            let c = self
+                .connection(name)
+                .ok_or_else(|| format!("no connection \"{name}\""))?;
+            if !c.allow_run {
+                return Err(format!(
+                    "connection \"{name}\" doesn't allow it (allow_run, in the machine's own file)"
+                ));
+            }
+            let sql = body
+                .get("sql")
+                .and_then(Json::as_str)
+                .ok_or("`sql` is the statement")?;
+            if sql.len() > RUN_SQL_MOST {
+                return Err(format!("the SQL is over {} KiB", RUN_SQL_MOST / 1024));
+            }
+            read_only(sql)?;
+            let mut params = Vec::new();
+            for (i, v) in body
+                .get("params")
+                .and_then(Json::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                params.push(scalar(&(i + 1).to_string(), v)?);
+            }
+            let marks = placeholders(sql);
+            if marks != params.len() {
+                return Err(format!(
+                    "the SQL has {marks} `?` but {} parameter(s) are given",
+                    params.len()
+                ));
+            }
+            let job = self
+                .job_on(name, sql, false, timeout_s, params)
+                .map_err(|f| f.to_string())?;
+            (name.to_owned(), job)
+        };
+        let per_minute = self
+            .connection(&connection)
+            .and_then(|c| c.run_per_minute)
+            .unwrap_or(RUN_PER_MINUTE)
+            .clamp(1, 60) as usize;
+        if !run_turn(
+            &self.dir,
+            &connection,
+            per_minute,
+            std::time::Instant::now(),
+        ) {
+            return Err(format!(
+                "at most {per_minute} a minute on connection \"{connection}\" (run_per_minute)"
+            ));
+        }
+        job.max_rows = max_rows;
+        job.cut = true;
+        job.timeout_s = timeout_s;
+        let t0 = std::time::Instant::now();
+        let mut t = self
+            .run
+            .run(&connection, Lane::Request, &job)
+            .map_err(|f| format!("{}: {f}", f.state()))?;
+        let ms = t0.elapsed().as_millis() as u64;
+        // Within the answer's size: rows from the end left out.
+        let mut cut = t.cut;
+        let mut bytes: usize = 0;
+        let mut keep = 0;
+        for r in &t.rows {
+            bytes += serde_json::to_vec(r).map_or(0, |v| v.len() + 1);
+            if bytes > RUN_BYTES_MOST {
+                cut = true;
+                break;
+            }
+            keep += 1;
+        }
+        t.rows.truncate(keep);
+        let columns: Vec<Json> = t
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| serde_json::json!({ "name": c, "type": t.types.get(i) }))
+            .collect();
+        said.insert("connection".into(), Json::String(connection));
+        said.insert("columns".into(), Json::Array(columns));
+        said.insert("row_count".into(), Json::from(t.rows.len()));
+        said.insert(
+            "rows".into(),
+            Json::Array(t.rows.into_iter().map(Json::Array).collect()),
+        );
+        said.insert("cut".into(), Json::Bool(cut));
+        said.insert("ms".into(), Json::from(ms));
+        said.insert(
+            "warnings".into(),
+            Json::Array(t.warnings.into_iter().map(Json::String).collect()),
+        );
+        Ok(Json::Object(said))
+    }
+}
+
+/// `sql.run`: rows answered when none are asked for, and the most.
+const RUN_ROWS: u64 = 100;
+const RUN_ROWS_MOST: u64 = 1000;
+/// The longest it may take, seconds.
+const RUN_TIMEOUT_MOST: u64 = 120;
+/// The longest statement it takes, and the most its rows may weigh in the answer.
+const RUN_SQL_MOST: usize = 64 * 1024;
+const RUN_BYTES_MOST: usize = MIB;
+/// How many a minute on a connection that doesn't say (`run_per_minute`).
+const RUN_PER_MINUTE: u32 = 6;
+
+/// Whether one more `sql.run` may start on `connection` at `now`: fewer than `per_minute`
+/// started in the minute before. Counted per state folder and connection for the whole
+/// process, so reloading the settings doesn't start the count again.
+pub(super) fn run_turn(
+    dir: &Path,
+    connection: &str,
+    per_minute: usize,
+    now: std::time::Instant,
+) -> bool {
+    type Turns = BTreeMap<(PathBuf, String), std::collections::VecDeque<std::time::Instant>>;
+    static TURNS: Mutex<Turns> = Mutex::new(BTreeMap::new());
+    let mut all = TURNS.lock_ok();
+    let turns = all
+        .entry((dir.to_owned(), connection.to_owned()))
+        .or_default();
+    while turns
+        .front()
+        .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+    {
+        turns.pop_front();
+    }
+    if turns.len() >= per_minute {
+        return false;
+    }
+    turns.push_back(now);
+    true
 }

@@ -77,11 +77,7 @@ impl Drop for VaWriter {
 impl VaWriter {
     /// On `hand`'s device, which must import DMA-BUF.
     pub(crate) fn new(hand: &GpuHandIn) -> io::Result<VaWriter> {
-        if !hand
-            .device
-            .features()
-            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-        {
+        if !idn_open_protocol::gpu::imports_dmabuf(&hand.device) {
             return Err(err("this device doesn't import DMA-BUF"));
         }
         let d = &hand.device;

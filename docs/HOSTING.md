@@ -59,8 +59,9 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
   machines, STUN, port mapping, the broker's TCP port, commands over MQTT, DDNS, the
   tunnel. Its `data_dir`, `authority`, `store` and `users` are always the Site Manager's,
   whatever you put there. `Default` gives no listeners and the default timings.
-  `link_from_env()` fills it from `IDN_QUIC_PUBLIC`, `IDN_STUN`, `IDN_PORTMAP`, the
-  tunnel's `IDN_TUNNEL…` and the rest (its doc comment lists them).
+  `link_from_env()` fills it from `IDN_QUIC_PUBLIC` (public `host:port` addresses, comma
+  separated), `IDN_STUN`, `IDN_PORTMAP`, the tunnel's `IDN_TUNNEL…` and the rest (its doc
+  comment lists them).
 
 `server.cloudflared: Option<PathBuf>` is where `cloudflared` is installed. A host that
 installs it gives its path here instead of setting an environment variable (see "Remote
@@ -198,7 +199,10 @@ least 8 characters, 512 MB at most (§SM.8).
 - After putting a database backup back, mark each restored schema before the start, so
   the Site Manager renews what a restore must renew (a new stream id, unused tokens
   voided): `INSERT INTO meta (key, value) VALUES ('restored', '1') ON CONFLICT (key) DO NOTHING;`
-  run in that schema.
+  run in that schema. Or with a call instead of SQL: `idn_store::Store::mark_restored(&backend)`
+  from Rust, `markRestored(store)` from the Node.js binding (the endpoint's own `store`
+  option). Both take the schema's lock, so they are refused while a Site Manager or endpoint
+  runs on it (stop it first), and make nothing in a schema without the store's tables.
 - Both are refused when the state is in Postgres (`IDN_STORE`). Back up the database
   instead and mark it restored (idn-store.md §ST.10.3).
 
@@ -264,6 +268,18 @@ A restore staged by `stage_restore` doesn't need it: the start notices it.
 `portmap`, `ddns`, `tunnel`, `site_media`), tokens left out. `set_remote_access(ra)`
 changes it as a whole. `reach()` says how the site is reached now. A setting saved through
 the API wins over the start settings.
+
+`quic_public` is a list of up to 8 `host:port` addresses (a forwarded port, a VPN
+address …). Machines on the WebSocket try them one after another, in this order, each for
+`quic_timeout_s` (5 s by default), then the router's mapping and hole punching: put the
+address most machines reach first. An entry that isn't a `host:port` refuses the whole
+setting, naming it; repeats are dropped. A setting saved by an older build as one address
+still loads, as a list of one.
+
+An entry `*:port` stands for this Site Manager's own public address as STUN learns it,
+with that port: for a port forwarded by hand on an address that changes. Machines are
+told the new address when it changes (looked at every `stun_every_s`, 300 s by default);
+the entry is left out until an address is learned, and needs a STUN server set.
 
 The tunnel runs `cloudflared`, which is installed separately. The program is found in this
 order:
@@ -531,7 +547,8 @@ run in your process: IDN Voice's channels as sources (`voice-out`, phone talkbac
 desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; cloud backup
 runs rclone (`IDN_RCLONE`). `idn-codec` is looked for in IDN's programs folder only (not
 the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
-Node's `Config::programs_dir` sets it), else the folder of your process's executable.
+Node's `Config::programs_dir` sets it; the Node.js binding's `setProgramsDir(dir)`), else
+the folder of your process's executable.
 Voice looks once, when it starts: set the folder before `host::start`. Build `idn-codec`
 as the component guides say (`cargo build --release -p idn-ffmpeg --bins --features gpu,sound`)
 and ship it with FFmpeg's shared libraries where it loads them: `lib/` beside `bin/` on

@@ -107,7 +107,10 @@ impl Backend {
             // SVT-AV1: the fastest preset, low delay (no pictures reordered) at a constant
             // bit rate, its real-time mode (130 pictures/s of 1080p on 16 threads).
             Backend::SvtAv1 => {
-                return vec![("preset", "12"), ("svtav1-params", "pred-struct=1:rc=2:rtc=1")];
+                return vec![
+                    ("preset", "12"),
+                    ("svtav1-params", "pred-struct=1:rc=2:rtc=1"),
+                ];
             }
             Backend::X264 => vec![("preset", "veryfast"), ("tune", "zerolatency")],
             // Above 1080p, two pictures in flight: the upload of one overlaps the encode
@@ -161,4 +164,3 @@ impl Backend {
         o
     }
 }
-

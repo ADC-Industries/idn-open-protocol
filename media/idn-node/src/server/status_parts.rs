@@ -72,6 +72,8 @@ pub(crate) struct StatusParts {
     /// The link client's whole status (`link::client::Status` as JSON), null while the
     /// link isn't running: a join that waits told from it ([`JoinWait`]).
     pub(crate) link_status: serde_json::Value,
+    /// The SQL module's queries and their states (§N.47.6.4); empty while it doesn't run.
+    pub(crate) sql: BTreeMap<String, crate::link::sql::QueryState>,
     /// The connected programs.
     pub(crate) clients: Vec<ClientNow>,
     /// `<audio_tx>` and `<audio_rx>` with their routes (idn-routing.md §A.4).
@@ -111,6 +113,62 @@ impl JoinWait {
                 .with_attr("error", e),
         }
     }
+}
+
+/// The link's outbox (§N.44), as the link client's status tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutboxNow {
+    /// Items waiting to be sent, and their size in bytes.
+    pub(crate) queued: u64,
+    pub(crate) queued_bytes: u64,
+    /// Items dropped over the limit.
+    pub(crate) dropped: u64,
+    /// The outbox's limit, in bytes.
+    pub(crate) limit_bytes: u64,
+}
+
+impl OutboxNow {
+    /// From the link client's status (`queued`, `queued_bytes`, `dropped`, `limit_bytes`);
+    /// `None` while it has none.
+    pub(crate) fn from_link(v: &serde_json::Value) -> Option<OutboxNow> {
+        let n = |k: &str| v[k].as_u64();
+        Some(OutboxNow {
+            queued: n("queued")?,
+            queued_bytes: n("queued_bytes")?,
+            dropped: n("dropped")?,
+            limit_bytes: n("limit_bytes")?,
+        })
+    }
+
+    /// Its attributes on `<site_link>`: `queued queued_bytes dropped limit_bytes`.
+    fn attrs(&self, e: Element) -> Element {
+        e.with_attr("queued", &self.queued.to_string())
+            .with_attr("queued_bytes", &self.queued_bytes.to_string())
+            .with_attr("dropped", &self.dropped.to_string())
+            .with_attr("limit_bytes", &self.limit_bytes.to_string())
+    }
+}
+
+/// `<sql><query name state last_run_ms last_ok_ms rows/>…</sql>`, one per query (§N.47.6.4);
+/// `None` without queries. A query's error text is left out: a driver's message can quote
+/// the statement, values from the rows or the connection's attributes. The full text is on
+/// the token-protected local API's `GET /status`.
+fn sql_element(states: &BTreeMap<String, crate::link::sql::QueryState>) -> Option<Element> {
+    if states.is_empty() {
+        return None;
+    }
+    let mut e = Element::new("sql");
+    for (name, st) in states {
+        e = e.with_child(
+            Element::new("query")
+                .with_attr("name", name)
+                .with_attr("state", &st.state)
+                .with_attr("last_run_ms", &st.last_run_ms.to_string())
+                .with_attr("last_ok_ms", &st.last_ok_ms.to_string())
+                .with_attr("rows", &st.rows.to_string()),
+        );
+    }
+    Some(e)
 }
 
 /// The site membership's state as the status, the identity and the report say it
@@ -228,6 +286,7 @@ impl NodeCore {
             sites: self.sites_now(),
             link: self.link_now(),
             link_status: self.link_status(),
+            sql: self.sql_now(),
             clients: self
                 .clients()
                 .into_iter()
@@ -540,25 +599,32 @@ impl StatusParts {
         // The remembered sites (§N.43).
         e = e.with_child(self.sites.element());
         // The link to the active site (§N.43.1, §N.44), while it runs for one:
-        // `<site_link slot state="connected|connecting" transport error/>`.
+        // `<site_link slot state="connected|connecting" transport error queued
+        // queued_bytes dropped limit_bytes/>`, the outbox's numbers as the link has them.
         if let Some(l) = &self.link {
-            e = e.with_child(
-                Element::new("site_link")
-                    .with_attr("slot", &l.slot)
-                    .with_attr(
-                        "state",
-                        if l.connected {
-                            "connected"
-                        } else {
-                            "connecting"
-                        },
-                    )
-                    .with_attr("transport", l.transport.unwrap_or(""))
-                    .with_attr("error", l.error.as_deref().unwrap_or("")),
-            );
+            let mut sl = Element::new("site_link")
+                .with_attr("slot", &l.slot)
+                .with_attr(
+                    "state",
+                    if l.connected {
+                        "connected"
+                    } else {
+                        "connecting"
+                    },
+                )
+                .with_attr("transport", l.transport.unwrap_or(""))
+                .with_attr("error", l.error.as_deref().unwrap_or(""));
+            if let Some(o) = OutboxNow::from_link(&self.link_status) {
+                sl = o.attrs(sl);
+            }
+            e = e.with_child(sl);
         }
         if let Some(j) = JoinWait::from_link(&self.link_status) {
             e = e.with_child(j.element());
+        }
+        // The SQL module's queries (§N.47.6.4), while it runs any.
+        if let Some(q) = sql_element(&self.sql) {
+            e = e.with_child(q);
         }
         e = self.trust.status_attrs(e);
         if let Some(v) = self.options_version {
@@ -763,7 +829,36 @@ impl StatusParts {
                 transport: Some("quic"),
                 error: None,
             }),
-            link_status: serde_json::json!({"connected": true, "waiting": "Annex"}),
+            link_status: serde_json::json!({
+                "connected": true,
+                "waiting": "Annex",
+                "queued": 3,
+                "queued_bytes": 2048,
+                "dropped": 1,
+                "limit_bytes": 1_048_576,
+            }),
+            sql: BTreeMap::from([
+                (
+                    "orders".to_owned(),
+                    crate::link::sql::QueryState {
+                        state: "ok".into(),
+                        error: None,
+                        last_run_ms: 1_700_000_002_000,
+                        last_ok_ms: 1_700_000_002_000,
+                        rows: 12,
+                    },
+                ),
+                (
+                    "stock".to_owned(),
+                    crate::link::sql::QueryState {
+                        state: "error".into(),
+                        error: Some("Incorrect syntax near 'FROM items WHERE code = 7'".into()),
+                        last_run_ms: 1_700_000_003_000,
+                        last_ok_ms: 1_700_000_001_000,
+                        rows: 4,
+                    },
+                ),
+            ]),
             clients: vec![ClientNow {
                 client: Client {
                     app: "Player".into(),
@@ -899,8 +994,13 @@ mod tests {
                 r#"<site slot="site-1" id="0011223344556677" name="St Mark" server="10.0.0.5:29202" "#,
                 r#"last_address="10.0.0.5" active="true" found="true" locked="true" revoked="false" "#,
                 r#"joined="true" last_active="1700000001" via="both" link="connected"/></sites>"#,
-                r#"<site_link slot="site-1" state="connected" transport="quic" error=""/>"#,
+                r#"<site_link slot="site-1" state="connected" transport="quic" error="" "#,
+                r#"queued="3" queued_bytes="2048" dropped="1" limit_bytes="1048576"/>"#,
                 r#"<join_wait state="waiting" site="Annex"/>"#,
+                r#"<sql><query name="orders" state="ok" last_run_ms="1700000002000" "#,
+                r#"last_ok_ms="1700000002000" rows="12"/>"#,
+                r#"<query name="stock" state="error" last_run_ms="1700000003000" "#,
+                r#"last_ok_ms="1700000001000" rows="4"/></sql>"#,
                 r#"<client app="Player" pid="4321" user="av" exe="/usr/bin/player" approval="allowed" "#,
                 r#"since="1000"><reg handle="h1" kind="output" name="Stage" port="29400" "#,
                 r#"channels="2"/></client>"#,
@@ -952,5 +1052,67 @@ mod tests {
                 "join_mode"
             ]
         );
+    }
+
+    /// The outbox's numbers on `<site_link>`, as the link's status has them; none while
+    /// it has none.
+    #[test]
+    fn the_outbox_numbers_on_the_site_link() {
+        let mut p = StatusParts::sample();
+        let sl = p.element().child("site_link").cloned().unwrap();
+        assert_eq!(
+            ["queued", "queued_bytes", "dropped", "limit_bytes"].map(|k| sl.attr(k)),
+            [Some("3"), Some("2048"), Some("1"), Some("1048576")]
+        );
+        p.link_status = serde_json::Value::Null;
+        let sl = p.element().child("site_link").cloned().unwrap();
+        assert_eq!(sl.attr("state"), Some("connected"));
+        assert_eq!(sl.attr("queued"), None);
+        assert_eq!(sl.attr("limit_bytes"), None);
+    }
+
+    /// `<sql>` lists every query with its state and numbers; no error text (a driver's
+    /// message can quote the statement or row values), no statement, no connection.
+    #[test]
+    fn the_sql_queries_without_their_text() {
+        let p = StatusParts::sample();
+        let e = p.element();
+        let q: Vec<(String, String)> = e
+            .child("sql")
+            .unwrap()
+            .children_named("query")
+            .map(|q| {
+                (
+                    q.attr("name").unwrap().to_owned(),
+                    q.attr("state").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            q,
+            [
+                ("orders".to_owned(), "ok".to_owned()),
+                ("stock".to_owned(), "error".to_owned())
+            ]
+        );
+        for q in e.child("sql").unwrap().children_named("query") {
+            let names: Vec<&str> = q.attrs.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(
+                names,
+                ["name", "state", "last_run_ms", "last_ok_ms", "rows"]
+            );
+        }
+        let xml = e.to_xml();
+        assert!(!xml.contains("FROM"), "{xml}");
+        assert!(!xml.contains("Incorrect syntax"), "{xml}");
+    }
+
+    /// No `<sql>` while the module runs no query.
+    #[test]
+    fn no_sql_without_queries() {
+        let mut p = StatusParts::sample();
+        p.sql.clear();
+        assert!(p.element().child("sql").is_none());
+        assert!(!p.element().to_xml().contains("<sql"));
     }
 }

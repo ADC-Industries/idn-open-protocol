@@ -113,7 +113,7 @@ impl SiteManager {
             serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap_or_default(),
         );
         if let Err(e) = self.send_down(fp, &taken) {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "files: {id}: telling the machine its copy may go: {e}"
             ));
         }
@@ -199,7 +199,7 @@ impl SiteManager {
         // Its room reserved until the offer is kept (from then on it counts as promised).
         let hold = (o.size <= st.max).then(|| st.budget.hold(o.size)).flatten();
         if hold.is_none() {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: {m}'s file {} ({} bytes) refused: {}",
                 o.name,
                 o.size,
@@ -269,7 +269,7 @@ impl SiteManager {
         let name = self.machine(&p.fp).map(|m| m.name).unwrap_or_default();
         match r {
             Ok(None) => {}
-            Ok(Some(size)) => idn_open_protocol::log::log(&format!(
+            Ok(Some(size)) => self.log(&format!(
                 "site manager: {name}'s file {} ({size} bytes) received",
                 p.offer.name
             )),
@@ -277,7 +277,7 @@ impl SiteManager {
             // here. Not on a failure here (the disk, the folder's permissions), though of
             // the same kind: dropped, the machine deleted the only copy.
             Err(e) if lf::is_final_answer(&e) => {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: {name}'s file {} not fetched: {e}; dropped",
                     p.offer.name
                 ));
@@ -288,9 +288,12 @@ impl SiteManager {
                     idn_open_protocol::log::Throttle::new(Duration::from_secs(60)),
                 );
                 SAID.lock_ok().log(
-                    &format!(
-                        "site manager: {name}'s file {} not fetched yet: {e} (tried again)",
-                        p.offer.name
+                    &named_line(
+                        self.0.cfg.log_name.as_deref(),
+                        &format!(
+                            "site manager: {name}'s file {} not fetched yet: {e} (tried again)",
+                            p.offer.name
+                        ),
                     ),
                     "file fetch failures",
                 );
@@ -358,11 +361,11 @@ impl SiteManager {
                     let own = size.saturating_sub(part_len(&folder, &id2));
                     (cap + own).saturating_sub(index.committed())
                 });
-                // Where it goes on from (lab N29); started again from 0 if the file changed.
+                // Where it goes on from; started again from 0 if the file changed.
                 let held = std::fs::metadata(&part).map_or(0, |m| m.len());
                 if held > 0 {
                     let name = self.machine(&p.fp).map(|m| m.name).unwrap_or_default();
-                    idn_open_protocol::log::log(&format!(
+                    self.log(&format!(
                         "site manager: {name}'s file {}: resuming at byte {held} of {}",
                         p.offer.name, p.offer.size
                     ));
@@ -455,10 +458,10 @@ impl SiteManager {
         match lf::serve(send, recv, it, lookup, pace.as_deref()).await {
             Ok(true) => {
                 let name = self.machine(fp).map(|m| m.name).unwrap_or_default();
-                idn_open_protocol::log::log(&format!("site manager: {name} took a file whole"));
+                self.log(&format!("site manager: {name} took a file whole"));
             }
             Ok(false) => {}
-            Err(e) => idn_open_protocol::log::log(&format!(
+            Err(e) => self.log(&format!(
                 "site manager: a file fetch by {}: {e}",
                 &fp[..fp.len().min(8)]
             )),

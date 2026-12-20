@@ -60,3 +60,5 @@ libc = "0.2.191"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
+# Voice's link dialled on the door (voice/tests.rs), as a handset does.
+quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }

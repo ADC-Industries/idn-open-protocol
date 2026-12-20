@@ -26,18 +26,18 @@ impl Desk {
         // block, which a ducker went on hearing.)
         for c in s.channels.iter().filter(|_| take_keys) {
             for k in [c.gate.key, c.comp.key] {
-                if let Some(src) = self.at.get(k.wrapping_sub(1))
+                if let Some(src) = self.lineup.at.get(k.wrapping_sub(1))
                     && (c.gate.on && k == c.gate.key || c.comp.on && k == c.comp.key)
                 {
                     if active[k - 1] {
-                        self.keys[k - 1].copy_from_slice(src);
+                        self.chans.keys[k - 1].copy_from_slice(src);
                     } else {
-                        self.keys[k - 1].fill(0.0);
+                        self.chans.keys[k - 1].fill(0.0);
                     }
                 }
             }
         }
-        let keys = &self.keys;
+        let keys = &self.chans.keys;
         // A stage's key sample: its key channel's (0: `own`), through its filters.
         let key_of = |key: usize, own: f32, k: usize| -> f32 {
             match keys.get(key.wrapping_sub(1)) {
@@ -51,13 +51,13 @@ impl Desk {
             }
             if s.channels[i].link && i % 2 == 0 && i + 1 < n && doing[i + 1] {
                 let c = &s.channels[i];
-                let (sa, sb) = self.strips.split_at_mut(i + 1);
+                let (sa, sb) = self.chans.strips.split_at_mut(i + 1);
                 let (st0, st1) = (&mut sa[i], &mut sb[0]);
-                let (xa, xb) = self.at.split_at_mut(i + 1);
+                let (xa, xb) = self.lineup.at.split_at_mut(i + 1);
                 let (x0, x1) = (&mut xa[i], &mut xb[0]);
-                let (pa, pb) = self.tap_pre_eq.split_at_mut(i + 1);
+                let (pa, pb) = self.chans.tap_pre_eq.split_at_mut(i + 1);
                 let (pre0, pre1) = (&mut pa[i], &mut pb[0]);
-                let (qa, qb) = self.tap_post_eq.split_at_mut(i + 1);
+                let (qa, qb) = self.chans.tap_post_eq.split_at_mut(i + 1);
                 let (post0, post1) = (&mut qa[i], &mut qb[0]);
                 let makeup = db(c.comp.makeup);
                 let comp_mix = (c.comp.mix / 100.0).clamp(0.0, 1.0);
@@ -196,10 +196,10 @@ impl Desk {
                     x1[k] = y1;
                 }
                 for (side, x) in [(i, &*x0), (i + 1, &*x1)] {
-                    if self.analyze == Some(side) {
+                    if self.metering.analyze == Some(side) {
                         for &v in x.iter() {
-                            self.scope[self.scope_at] = v;
-                            self.scope_at = (self.scope_at + 1) % SCOPE;
+                            self.metering.scope[self.metering.scope_at] = v;
+                            self.metering.scope_at = (self.metering.scope_at + 1) % SCOPE;
                         }
                     }
                 }
@@ -221,15 +221,19 @@ impl Desk {
                 // The second side's own gate, compressor and limiter don't run: the pair's
                 // reduction is the first's.
                 let shared = (st0.gate.reduction, st0.comp.reduction, st0.lim.reduction);
-                self.meters.channel_gr[i] = (shared.0, shared.1, shared.2, st0.deess.reduction());
-                self.meters.channel_gr[i + 1] =
+                self.metering.meters.channel_gr[i] =
+                    (shared.0, shared.1, shared.2, st0.deess.reduction());
+                self.metering.meters.channel_gr[i + 1] =
                     (shared.0, shared.1, shared.2, st1.deess.reduction());
                 continue;
             }
             let c = &s.channels[s.lead_of(i)];
-            let st = &mut self.strips[i];
-            let x = &mut self.at[i];
-            let (tap_pre, tap_post) = (&mut self.tap_pre_eq[i], &mut self.tap_post_eq[i]);
+            let st = &mut self.chans.strips[i];
+            let x = &mut self.lineup.at[i];
+            let (tap_pre, tap_post) = (
+                &mut self.chans.tap_pre_eq[i],
+                &mut self.chans.tap_post_eq[i],
+            );
             let makeup = db(c.comp.makeup);
             let comp_mix = (c.comp.mix / 100.0).clamp(0.0, 1.0);
             let (plain_gate, plain_comp) = (c.gate.plain(), c.comp.plain());
@@ -327,10 +331,10 @@ impl Desk {
                 *v = y;
             }
             // The analyzer's channel: its processed sound kept for the spectrum.
-            if self.analyze == Some(i) {
+            if self.metering.analyze == Some(i) {
                 for &v in x.iter() {
-                    self.scope[self.scope_at] = v;
-                    self.scope_at = (self.scope_at + 1) % SCOPE;
+                    self.metering.scope[self.metering.scope_at] = v;
+                    self.metering.scope_at = (self.metering.scope_at + 1) % SCOPE;
                 }
             }
             // A stage switched off reduces nothing, and starts afresh when on again (its
@@ -347,7 +351,7 @@ impl Desk {
             if !c.deesser.on {
                 st.deess = DeEss::default();
             }
-            self.meters.channel_gr[i] = (
+            self.metering.meters.channel_gr[i] = (
                 st.gate.reduction,
                 st.comp.reduction,
                 st.lim.reduction,

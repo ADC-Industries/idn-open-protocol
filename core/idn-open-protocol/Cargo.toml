@@ -53,7 +53,7 @@ x509-parser = { version = "0.18", features = ["verify"] }
 # Pictures on the GPU between programs on one machine (`gpu`, §E.27): the application's
 # wgpu device (MIT OR Apache-2.0), and Vulkan's external memory through ash (MIT OR
 # Apache-2.0), the version wgpu-hal uses.
-wgpu = { version = "30.0.1", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 bytemuck = { version = "1.25", optional = true }
 ash = { version = "0.38", optional = true }
 
@@ -63,7 +63,7 @@ ash = { version = "0.38", optional = true }
 windows = { version = "0.62.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 # `node`: the session in front, a Node not run as the service;
 # `shutdown::install`: console control events, and a hidden window for log-off and shutdown.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization"] }
 
 # Tests and examples that need a web server or a token check (the crate above this one).
 [dev-dependencies]

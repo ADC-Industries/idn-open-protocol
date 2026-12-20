@@ -37,6 +37,7 @@ fn start_sm(rt: &tokio::runtime::Runtime, data: &Path, url: String) -> SiteManag
         sidecar: Some(SidecarOptions {
             revocations_first: false,
             voice: false,
+            voice_https: None,
         }),
         ..Config::default()
     }))

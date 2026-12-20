@@ -3,14 +3,13 @@
 //! by being in a set; an item may be in any number. Requests: `sets`, `set_make`,
 //! `set_change`, `set_items`, `set_delete`, and for what a set holds beside media items
 //! `set_entries`, `set_entry_make`, `set_entry_change`, `set_entry_delete`,
-//! `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout`,
-//! `set_entry_choose` ([`crate::kinds`]); changes on the feed as `set_changed`, and the
-//! sets' events alone, to catch up, from `set_changes`.
+//! `set_folder_make`, `set_folder_change`, `set_folder_delete`, `set_layout`
+//! ([`crate::kinds`]); changes on the feed as `set_changed`, and the sets' events alone,
+//! to catch up, from `set_changes`.
 //!
 //! Where a thing is, and each list's order, carry their own times ([`Set::placed`],
 //! [`Set::ordered`], [`SetFolder::changed`]): every call that puts a thing in a list
-//! stamps it, every call that gives a list's order stamps that list, so two changes
-//! elsewhere merge thing by thing ([`crate::sync`]).
+//! stamps it, every call that gives a list's order stamps that list.
 //!
 //! Entries and folders (idn-extensions.md §E.12.11.6): a set also holds a program's own
 //! entries ([`SetEntry`]: a presentation, a playlist; its content an item of the library)
@@ -32,7 +31,7 @@
 //! Every change raises the set's `rev` and is told on the feed as `set_changed` with
 //! `{"what", "rev", …}`: `what` one of `made`, `renamed`, `moved`, `items`, `order`,
 //! `rights`, `holder`, `restored`, `deleted`, `entries` (`added` and `changed` as
-//! `[{"id", "rev"}]`, `removed`, and `conflicts` and `chosen` when some are), `layout`
+//! `[{"id", "rev"}]`, `removed`), `layout`
 //! (`moved`, `ordered`, `folders`, and `replaced` when it replaced a list's order made
 //! since its maker saw it). Each names its `set`; one names at most
 //! [`MAX_SET_EVENT_IDS`] ids, a bigger change told as several (all but the last with
@@ -62,7 +61,6 @@ mod client;
 mod edits;
 mod entries;
 
-use client::*;
 pub use client::{Brief, EntryOf, SetCounts};
 
 /// A set's name: at most this many characters (after trimming).
@@ -99,28 +97,15 @@ pub(crate) fn request(
             | kinds::SET_FOLDER_CHANGE
             | kinds::SET_FOLDER_DELETE
             | kinds::SET_LAYOUT
-            | kinds::SET_ENTRY_CHOOSE
             | kinds::SET_CHANGES
     ) {
         return None;
     }
     let mut ix = lib.index.lock_ok();
-    // (A move the sync doesn't allow, refused before anything changes: a synced top-level
-    // set under another set, a set of a synced tree out of it.)
-    if kind == kinds::SET_CHANGE
-        && has(v, "parent")
-        && let Ok(to) = parent_of(v)
-        && let Some(id) = v["id"].as_str()
-        && ix.may_see_set(who, id)
-        && let Err(e) = lib.sync.may_move(&ix, id, to.as_deref())
-    {
-        return Some(Err(e));
-    }
     let r = match kind {
         kinds::SETS => return Some(ix.sets_answer(who, v)),
         kinds::SET_ENTRIES => return Some(ix.set_entries_answer(who, v)),
         kinds::SET_CHANGES => return Some(ix.set_changes_answer(who, v)),
-        kinds::SET_ENTRY_CHOOSE => ix.set_entry_choose(who, v),
         kinds::SET_MAKE => ix.set_make(who, v),
         kinds::SET_ENTRY_MAKE => ix.set_entry_make(who, v),
         kinds::SET_ENTRY_CHANGE => {
@@ -139,57 +124,16 @@ pub(crate) fn request(
             // (An overwrite keeps the set as it was: a version, let go of again when
             // nothing changed.)
             let kept = ix.keep_set_overwritten(v, &who.label());
-            // (Media items taken out of a synced set: who did it, and whether for every
-            // campus, `"everywhere": true`, told to the sync with the index still held,
-            // so no pass sees them without it.)
-            let set = v["id"].as_str().unwrap_or("");
-            let items = |ix: &Index| -> Vec<String> {
-                let s = ix.sets.get(set);
-                let ids = s.into_iter().flat_map(|s| s.items.iter());
-                ids.map(|i| ix.resolve(i).to_owned()).collect()
-            };
-            let takes = matches!(v["how"].as_str(), Some("remove" | "set"));
-            let had = if kind == kinds::SET_ITEMS && takes {
-                items(&ix)
-            } else {
-                Vec::new()
-            };
             let r = if kind == kinds::SET_CHANGE {
                 ix.set_change(who, v)
             } else {
                 ix.set_items(who, v)
             };
-            if r.is_ok() && !had.is_empty() {
-                let now = items(&ix);
-                let out: Vec<String> = had
-                    .iter()
-                    .filter(|i| !now.contains(i))
-                    .map(|i| crate::sync::out_key(set, i))
-                    .collect();
-                lib.sync
-                    .deleted_by(&out, &who.label(), v["everywhere"] == true);
-            }
             ix.settle_kept(kept);
             r
         }
         _ => ix.set_delete(who, v),
     };
-    // A set, entries or a folder deleted: who did it, and whether for every campus
-    // (`"everywhere": true`: sent as a delete that travels, whatever this campus's own
-    // do), told to the sync with the index still held, so no pass sees the delete
-    // without it.
-    if let Ok(done) = &r
-        && matches!(
-            kind,
-            kinds::SET_DELETE | kinds::SET_ENTRY_DELETE | kinds::SET_FOLDER_DELETE
-        )
-    {
-        lib.sync.deleted_by(
-            &answer_ids(done, "deleted"),
-            &who.label(),
-            v["everywhere"] == true,
-        );
-    }
     if r.is_ok() {
         lib.saved(&ix);
     }
@@ -564,79 +508,6 @@ impl From<index::Stamped> for LayoutTold {
             ..Default::default()
         }
     }
-}
-
-impl LayoutTold {
-    /// Whether it tells nothing.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.moved.is_empty()
-            && self.ordered.is_empty()
-            && self.folders_added.is_empty()
-            && self.folders_changed.is_empty()
-            && self.folders_removed.is_empty()
-            && self.replaced.is_none()
-    }
-}
-
-/// What set `was` becoming `now` tells of its layout, as the changes made here tell it:
-/// the things put in another list, the lists whose order (of the things in them before
-/// and now) changed, as [`Set::stamp_since`] finds them, and the folders made, changed
-/// (name or data) and deleted. Nothing is stamped (a set taken in from another campus
-/// brings its own times).
-pub(crate) fn layout_between(was: &Set, now: &Set) -> LayoutTold {
-    let list_was: HashMap<&str, &str> = was
-        .layout
-        .iter()
-        .flat_map(|(k, l)| l.iter().map(move |i| (i.as_str(), k.as_str())))
-        .collect();
-    let mut told = LayoutTold::default();
-    for (k, l) in &now.layout {
-        for id in l {
-            if list_was.get(id.as_str()).is_some_and(|w| *w != k.as_str()) {
-                told.moved.push(id.clone());
-            }
-        }
-        if let Some(w) = was.layout.get(k) {
-            let in_now: HashSet<&str> = l.iter().map(String::as_str).collect();
-            let in_was: HashSet<&str> = w.iter().map(String::as_str).collect();
-            let a = w.iter().filter(|i| in_now.contains(i.as_str()));
-            let b = l.iter().filter(|i| in_was.contains(i.as_str()));
-            if a.ne(b) {
-                told.ordered.push(k.clone());
-            }
-        }
-    }
-    for (f, n) in &now.folders {
-        match was.folders.get(f) {
-            None => told.folders_added.push(f.clone()),
-            Some(w) if w.name != n.name || w.data != n.data => {
-                told.folders_changed.push(f.clone());
-            }
-            Some(_) => {}
-        }
-    }
-    told.folders_removed = was
-        .folders
-        .keys()
-        .filter(|f| !now.folders.contains_key(*f))
-        .cloned()
-        .collect();
-    told
-}
-
-/// Entries of set `s` whose `conflict_of` is one of `ids`: their pairing ended (a
-/// change, their `rev` raised). Their ids.
-fn end_conflicts(s: &mut Set, ids: &BTreeSet<String>) -> Vec<String> {
-    let mut ended = Vec::new();
-    for e in s.entries.values_mut() {
-        if e.conflict_of.as_ref().is_some_and(|c| ids.contains(c)) {
-            e.conflict_of = None;
-            e.conflict_by = None;
-            e.rev += 1;
-            ended.push(e.id.clone());
-        }
-    }
-    ended
 }
 
 #[cfg(test)]

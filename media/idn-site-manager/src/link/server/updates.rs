@@ -37,16 +37,18 @@ pub(super) struct Offer {
 /// not read (said). Its old rule kept: a file that can't be read counts as no offers
 /// (it was read as none, and written over at the next offer); it is set aside
 /// (`update-offers.json.bad-…`) and said rather than written over unseen. A row that
-/// doesn't read is left out (as a damaged entry was: not offered).
+/// doesn't read is left out (as a damaged entry was: not offered). Its lines in the log
+/// after `name` ([`Config::log_name`]).
 pub(super) fn load_offers(
     store: &Store,
     dir: &std::path::Path,
+    name: Option<&str>,
 ) -> io::Result<BTreeMap<String, Offer>> {
     store.write(|w| w.create_table(UPDATE_OFFERS))?;
     let path = dir.join(OFFERS_FILE);
     match idn_common::fsutil::load_json::<BTreeMap<String, Offer>>(&path) {
         Ok(None) => {}
-        Err(e) => idn_open_protocol::log::log(&format!("site manager: the update offers: {e}")),
+        Err(e) => log_as(name, &format!("site manager: the update offers: {e}")),
         Ok(Some(file)) => {
             let moved = store.write(|w| {
                 if !w.is_empty(UPDATE_OFFERS)? {
@@ -60,14 +62,18 @@ pub(super) fn load_offers(
             })?;
             if moved {
                 let _ = std::fs::remove_file(&path);
-                idn_open_protocol::log::log(&format!(
-                    "site manager: {OFFERS_FILE} moved into the site's store"
-                ));
+                log_as(
+                    name,
+                    &format!("site manager: {OFFERS_FILE} moved into the site's store"),
+                );
             } else {
-                idn_open_protocol::log::log(&format!(
-                    "site manager: {} is not read: the site's store keeps the offers now",
-                    path.display()
-                ));
+                log_as(
+                    name,
+                    &format!(
+                        "site manager: {} is not read: the site's store keeps the offers now",
+                        path.display()
+                    ),
+                );
             }
         }
     }
@@ -136,7 +142,7 @@ impl SiteManager {
         if self.machine(fp).is_some_and(|m| m.carrier != carrier)
             && let Err(e) = self.update_machine(fp, |m| m.carrier = carrier)
         {
-            idn_open_protocol::log::log(&format!("site manager: a machine's carrier: {e}"));
+            self.log(&format!("site manager: a machine's carrier: {e}"));
         }
     }
 
@@ -227,7 +233,7 @@ impl SiteManager {
             Ok(())
         });
         if let Err(e) = kept {
-            idn_open_protocol::log::log(&format!("site manager: the update offers: {e}"));
+            self.log(&format!("site manager: the update offers: {e}"));
             return Err(e);
         }
         for k in &expired {
@@ -266,7 +272,7 @@ impl SiteManager {
             }
             // (Not held: said in the log and to the caller, not dropped without a word.)
             Err(e) => {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: an update command for {} couldn't be held: {e}",
                     m.name
                 ));

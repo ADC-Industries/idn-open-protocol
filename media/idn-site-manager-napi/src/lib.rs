@@ -13,7 +13,7 @@ use napi_derive::napi;
 mod endpoint;
 mod stream;
 
-pub use endpoint::{EndpointOptions, NativeEndpoint};
+pub use endpoint::{EndpointOptions, NativeEndpoint, StoreOptions};
 pub use stream::NativeStream;
 
 /// The engine's log lines as JSON lines on stdout, as the sidecar writes them (`{"level",
@@ -74,6 +74,42 @@ pub async fn restore_snapshot(from: String, data_dir: String, replace: bool) -> 
     .await
     .map_err(js_err)?;
     r.map(|n| n as i64).map_err(js_err)
+}
+
+/// Marks an endpoint's store in Postgres restored, after its database was put back from a
+/// backup and before the endpoint's next start (idn-store.md §ST.7): at that start the
+/// stream gets a new id and every unused enrolment token is voided, as after a snapshot's
+/// restore. `store` is the endpoint's own `store` option (its URL and schema; nothing is
+/// made, whatever `migrate` says). Refused while an endpoint runs on that schema, in this
+/// process or another (close it first). Marking twice is marking once.
+#[napi]
+pub async fn mark_restored(store: endpoint::StoreOptions) -> napi::Result<()> {
+    let pg = endpoint::pg_config(&store)?;
+    let schema = pg.schema().to_owned();
+    let r = tokio::task::spawn_blocking(move || {
+        idn_store::Store::mark_restored(&idn_store::Backend::Postgres(pg))
+    })
+    .await
+    .map_err(js_err)?;
+    r.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AddrInUse => js_err(format_args!(
+            "the schema {schema:?} is in use by a running endpoint: close it first"
+        )),
+        _ => js_err(e),
+    })
+}
+
+/// IDN's programs folder for the whole process, where Voice looks for `idn-codec` (its
+/// channels as sources, its IEM feeds) when an endpoint's Voice starts; unless set, the
+/// folder of the process's executable (Node.js's). Once: `false` when it was set already.
+#[napi]
+pub fn set_programs_dir(dir: String) -> napi::Result<bool> {
+    if dir.trim().is_empty() {
+        return Err(js_err("the programs folder is needed"));
+    }
+    Ok(idn_common::paths::set_programs_dir(
+        std::path::PathBuf::from(dir.trim()),
+    ))
 }
 
 /// This addon's version: the engine's too (one version for the whole workspace).

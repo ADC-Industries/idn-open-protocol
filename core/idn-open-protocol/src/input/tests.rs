@@ -204,7 +204,11 @@ fn a_queue_kept_for_a_file_drops_no_sound() {
             _ => {}
         }
     }
-    assert_eq!(sound, (0..10).collect::<Vec<i64>>(), "every block of sound, in order");
+    assert_eq!(
+        sound,
+        (0..10).collect::<Vec<i64>>(),
+        "every block of sound, in order"
+    );
     assert_eq!(pictures, [8, 9], "the newest pictures, up to the cap");
     assert_eq!(frames, 3);
     let st = kept.stats.lock_ok();
@@ -496,7 +500,10 @@ fn a_link_probe_never_moves_the_routing_sources_session() {
     w.last_addr = Some(router);
     w.on_upgrade(router, Ok(link));
     assert_eq!(w.active, 1);
-    assert!(w.retiring.is_none(), "the routing connection is not retired");
+    assert!(
+        w.retiring.is_none(),
+        "the routing connection is not retired"
+    );
     assert!(w.link.is_none());
     // A routed target's session may still move (here its attempt timed out, and counts).
     let target = SocketAddr::from(([127, 0, 0, 1], 9));
@@ -619,7 +626,8 @@ fn reordered_pictures_find_their_own_headers() {
     };
     // Decoded as I0 P3 B1 B2 P6 ...
     for pts in [0, 3, 1, 2, 6] {
-        w.codec_meta.push_back((pts, header(pts), "quic", Instant::now()));
+        w.codec_meta
+            .push_back((pts, header(pts), "quic", Instant::now()));
     }
     let plane = |n: usize| Plane {
         width: n,
@@ -688,12 +696,21 @@ fn only_the_senders_quic_connection_ends_the_session_when_idle() {
     w.active = 1;
     let idle = |a| Incoming::Quic(QEvent::Closed(a, "idle timeout".into()));
     let stranger = SocketAddr::from(([10, 0, 0, 2], 5000));
-    assert!(w.handle(Incoming::Quic(QEvent::Connected(stranger))).is_none());
+    assert!(
+        w.handle(Incoming::Quic(QEvent::Connected(stranger)))
+            .is_none()
+    );
     assert_eq!(w.quic_peer, None);
-    assert!(w.handle(idle(stranger)).is_none(), "a stranger's idle connection");
+    assert!(
+        w.handle(idle(stranger)).is_none(),
+        "a stranger's idle connection"
+    );
     assert_eq!(w.conns.len(), 1);
     let sender = SocketAddr::from(([10, 0, 0, 1], 6000));
-    assert!(w.handle(Incoming::Quic(QEvent::Connected(sender))).is_none());
+    assert!(
+        w.handle(Incoming::Quic(QEvent::Connected(sender)))
+            .is_none()
+    );
     assert_eq!(w.quic_peer, Some(sender));
     assert!(w.handle(idle(sender)).is_some(), "the sender's went silent");
     assert!(w.conns.is_empty());

@@ -98,7 +98,7 @@ impl SiteManager {
         let mut s = snap::write_new_dir(&dir, name, "the snapshot", |partial| {
             self.snapshot_into(&data, partial)
         })?;
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: snapshot written to {}",
             target.display()
         ));

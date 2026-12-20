@@ -18,6 +18,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod tick;
+use tick::*;
+
 /// The test pattern's place among the stills (no file has this name).
 const TEST_PATTERN: &str = "\u{0}test-pattern";
 /// How often a slideshow's folder with no pictures is listed again.
@@ -597,23 +600,7 @@ impl App {
         let Some(ch) = &mut self.cmd else { return };
         let now = Instant::now();
         // The feed's pictures: back (connected, a picture since they went), or gone.
-        let (attempts, retry_reason, capped) = {
-            let newest = ch.followed();
-            let seen = newest.map(|r| r.link.seen.lock_ok().clone());
-            let st = newest.and_then(|r| r.input_stats());
-            let attempts = st.as_ref().map_or(0, |s| s.retries as u64);
-            let capped = match &seen {
-                Some(s) => ch.track.update(
-                    s.connected,
-                    s.last_picture,
-                    attempts,
-                    &ch.settings.fallback,
-                    now,
-                ),
-                None => false,
-            };
-            (attempts, seen.map(|s| s.reason).unwrap_or_default(), capped)
-        };
+        let (attempts, retry_reason, capped) = feed_seen(ch, now);
         // The reconnect cap: no more attempts (nor the feed before it, still shown while
         // this one connected: the fallback goes up).
         if capped {
@@ -621,238 +608,21 @@ impl App {
                 rx.stop();
             }
         }
-        let seen = ch.track.seen(!ch.feed.is_empty(), has_picture, now);
-        let (state, mut showing) = fallback::decide(&ch.settings.fallback, &seen);
-        // No feed, and the fallback asked for then (`idle`): the logo or the slideshow.
-        if ch.feed.is_empty() && ch.settings.idle == crate::proto::Idle::Fallback {
-            showing = match ch.settings.fallback.show {
-                crate::proto::Show::Logo => Showing::Logo,
-                crate::proto::Show::Slideshow => Showing::Slideshow,
-                _ => Showing::Black,
-            };
-        }
-        if (state, showing) != ch.state {
-            ch.state = (state, showing);
-            ch.state_since = now;
-        }
-        // A new feed that never came: the one shown stops too once the fallback is up.
-        if state == State::Fallback
-            && let Some(n) = ch.next.take()
-            && let Some(old) = ch.shown.replace(n)
-        {
-            old.stop();
-        }
-        if state == State::Fallback || matches!(showing, Showing::Logo | Showing::Slideshow) {
-            ch.fallback_since.get_or_insert(now);
-        } else {
-            ch.fallback_since = None;
-        }
+        let (state, showing) = decide_showing(ch, has_picture, now);
         // What the renderer draws.
-        let f = &ch.settings.fallback;
-        let still = match showing {
-            Showing::Logo => Some(PathBuf::from(&f.logo)).filter(|p| !p.as_os_str().is_empty()),
-            Showing::Slideshow => {
-                // An empty folder listed again every [`EMPTY_SLIDES_EVERY`] (pictures put
-                // in it are seen then), not at every tick.
-                if ch.slides.is_empty()
-                    && ch
-                        .slides_at
-                        .is_none_or(|t| now.duration_since(t) >= EMPTY_SLIDES_EVERY)
-                {
-                    ch.slides = crate::still::slides(std::path::Path::new(&f.slideshow));
-                    ch.slides_at = Some(now);
-                }
-                let at = ch
-                    .fallback_since
-                    .map_or(Duration::ZERO, |t| now.duration_since(t));
-                fallback::slide(ch.slides.len(), f.slide_s, at).map(|k| ch.slides[k].clone())
-            }
-            _ => None,
-        };
-        let mut mode = match showing {
-            Showing::Feed | Showing::Last => Mode::Feed,
-            Showing::Black | Showing::TestPattern => Mode::Black,
-            Showing::Logo | Showing::Slideshow => Mode::Still,
-        };
-        // The test pattern over everything (the feed still received, its picture back
-        // once the pattern is off).
-        let still = if ch.test {
-            mode = Mode::Still;
-            showing = Showing::TestPattern;
-            Some(PathBuf::from(TEST_PATTERN))
-        } else {
-            still
-        };
-        let mut changed = false;
-        if let Some(r) = &mut self.renderer {
-            if still != ch.still {
-                ch.still = still.clone();
-                let size = r.size();
-                let pattern;
-                let pic = match still.as_deref() {
-                    None => None,
-                    Some(p) => {
-                        let got = if p == std::path::Path::new(TEST_PATTERN) {
-                            pattern = crate::still::test_pattern(size.0, size.1);
-                            Ok(&pattern)
-                        } else {
-                            // Read once, then kept (a slideshow going round again, the
-                            // logo coming back).
-                            ch.stills.get(p)
-                        };
-                        match got {
-                            Ok(p) => Some(p),
-                            Err(e) => {
-                                eprintln!("idn-display: {e}");
-                                None
-                            }
-                        }
-                    }
-                };
-                ch.still_ok = pic.is_some();
-                r.set_still(pic);
-                changed = true;
-            }
-            // A logo that can't be read: black.
-            let mode = if mode == Mode::Still && !ch.still_ok {
-                Mode::Black
-            } else {
-                mode
-            };
-            if r.mode != mode {
-                r.mode = mode;
-                changed = true;
-            }
-            if ch.identify_until.is_some_and(|t| now >= t) {
-                ch.identify_until = None;
-                r.set_overlay(None);
-                changed = true;
-            }
-        }
+        let (still, mode, showing) = to_draw(ch, showing, now);
+        let changed = set_renderer(ch, &mut self.renderer, still, mode, now);
         // The status: at once when it changes, else each second with the figures.
-        let newest = ch.followed();
-        let st = newest.and_then(|r| r.input_stats());
-        let seen = newest
-            .map(|r| r.link.seen.lock_ok().clone())
-            .unwrap_or_default();
-        let pictures = newest
-            .filter(|r| r.with.2.is_some())
-            .map(|r| crate::proto::PictureStats {
-                by_time: r.by_time,
-                refresh_ms: self
-                    .paced
-                    .as_ref()
-                    .and_then(|c| c.period(now))
-                    .map_or(0.0, |p| (p.as_secs_f64() * 1e6).round() / 1e3),
-                early: r.timing.early,
-                on_time: r.timing.on_time,
-                late: r.timing.late,
-                skipped: r.latest.skipped(),
-                mean_ms: (r.timing.mean_ms() * 10.0).round() / 10.0,
-                worst_ms: (r.timing.worst_ms * 10.0).round() / 10.0,
-            });
-        let dt = now.duration_since(ch.rate_at.0).as_secs_f64();
-        if dt >= 1.0 {
-            let bytes = st.as_ref().map_or(0, |s| s.video_bytes + s.audio_bytes);
-            ch.rates = (
-                bytes.saturating_sub(ch.rate_at.1) as f64 * 8.0 / 1000.0 / dt,
-                seen.pictures.saturating_sub(ch.rate_at.2) as f64 / dt,
-            );
-            ch.rate_at = (now, bytes, seen.pictures);
-        }
-        let reason = match state {
-            State::Fallback if ch.track.gave_up => format!(
-                "gave up after {} attempts{}",
-                ch.settings.fallback.reconnect_cap,
-                if retry_reason.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({retry_reason})")
-                }
-            ),
-            State::Lost | State::Connecting | State::Fallback => retry_reason,
-            _ => String::new(),
-        };
-        // A logo or slide that can't be read is black on the screen: said so.
-        let showing = match showing {
-            Showing::Logo | Showing::Slideshow if !ch.still_ok => Showing::Black,
-            s => s,
-        };
-        let status = Status {
-            state,
-            showing,
-            reason,
-            routed_to: seen.routed_to.clone(),
-            attempts: if ch.track.out_since.is_some() {
-                attempts
-            } else {
-                0
-            },
-            gave_up: ch.track.gave_up,
-            for_s: (now.duration_since(ch.state_since).as_secs_f64() * 10.0).round() / 10.0,
-            stats: crate::proto::Stats {
-                decode_limit: None,
-                bitrate_kbps: (ch.rates.0 * 10.0).round() / 10.0,
-                received: seen.pictures,
-                shown: ch.shown_count,
-                dropped: st.as_ref().map_or(0, |s| s.video_dropped as u64),
-                late: st.as_ref().map_or(0, |s| s.late as u64),
-                fps: (ch.rates.1 * 10.0).round() / 10.0,
-                decode: if seen.pictures == 0 {
-                    String::new()
-                } else if seen.on_gpu {
-                    "gpu".into()
-                } else {
-                    "cpu".into()
-                },
-                source_size: seen.size.map(|(w, h)| [w, h]),
-                screen_size: self
-                    .renderer
-                    .as_ref()
-                    .map_or([0, 0], |r| [r.size().0, r.size().1]),
-                frame_rate: seen.frame_rate.map(|f| (f * 1000.0).round() / 1000.0),
-                transport: seen.via.to_owned(),
-                encrypted: st.as_ref().is_some_and(|s| s.encrypted),
-                site_trust: st.as_ref().is_some_and(|s| s.site_trust),
-                reconnects: st.as_ref().map_or(0, |s| s.reconnects as u64),
-                decode_errors: st.as_ref().map_or(0, |s| s.video_errors as u64),
-                sync: st
-                    .as_ref()
-                    .and_then(|s| s.sync.as_ref())
-                    .map(|y| crate::proto::SyncStats {
-                        group: y.group.clone(),
-                        mode: y.mode.to_owned(),
-                        delay_ms: y.delay_ms,
-                        late: y.late as u64,
-                    }),
-                sound: seen.sound.as_ref().map(|l| crate::proto::SoundStats {
-                    by_time: l.by_time,
-                    latency_ms: l.target_ms,
-                    late_ms: (l.late_ms * 10.0).round() / 10.0,
-                    lock: l.lock_state().json(),
-                    cost: l.cost.json(),
-                }),
-                // A wall's pictures: by time or as they come, and how they met their
-                // moments (§D.8.7).
-                pictures,
-            },
-        };
-        // Said again when what matters changes (not the figures), or each second.
-        let key = format!(
-            "{:?}{:?}{}{}{}{:?}{:?}",
-            status.state,
-            status.showing,
-            status.reason,
-            status.attempts,
-            status.gave_up,
-            status.routed_to,
-            status.stats.source_size
+        let status = status_now(
+            ch,
+            (state, showing),
+            attempts,
+            retry_reason,
+            &self.paced,
+            &self.renderer,
+            now,
         );
-        if key != ch.said || now.duration_since(ch.said_at) >= Duration::from_secs(1) {
-            ch.said = key;
-            ch.said_at = now;
-            say(&FromChild::Status { status });
-        }
+        say_status(ch, status, now);
         if changed {
             self.redraw();
         }

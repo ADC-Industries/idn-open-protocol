@@ -229,13 +229,11 @@ impl Index {
     /// new file's, its `rev` goes up, and the feed says `changed {"what": "file"}`. The
     /// bytes it had are kept (by `by`) as a version for the trash's days, in the trash under
     /// the version's id ([`Replaced::file`]): the version's id. `None`: the same bytes as it
-    /// has (nothing changes, `new` is removed), or none of its bytes here to keep (an item
-    /// whose file isn't here: the new bytes come in, no version).
+    /// has (nothing changes, `new` is removed), or none of its bytes here to keep (its
+    /// file not there: the new bytes come in, no version).
     ///
-    /// For a change made elsewhere too (another campus's new bytes): call it with the
-    /// item's SHA-256 still the one of the bytes here, so that they are kept. Not for a
-    /// recording, nor in an indexed folder whose write switch is off. Nothing is written;
-    /// on an error nothing changed.
+    /// Not for a recording, nor in an indexed folder whose write switch is off. Nothing is
+    /// written; on an error nothing changed.
     pub fn replace_file(
         &mut self,
         id: &str,
@@ -250,7 +248,7 @@ impl Index {
         if !index::is_sha(&sha) {
             return Err("not a SHA-256".into());
         }
-        if !e.away && e.sha256.as_deref() == Some(sha.as_str()) {
+        if e.sha256.as_deref() == Some(sha.as_str()) {
             let _ = std::fs::remove_file(new);
             return Ok(None);
         }
@@ -259,7 +257,7 @@ impl Index {
             .ok_or("its folder is no longer indexed")?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         // The bytes it has, kept aside first (none when its file isn't here).
-        let keep = !e.away && to.is_file();
+        let keep = to.is_file();
         let version = keep.then(|| {
             let mut was = e.to_json();
             was["file"] = json!(true);
@@ -295,7 +293,7 @@ impl Index {
             }
         };
         let mut n = e;
-        (n.size, n.mtime, n.sha256, n.away) = (m.len(), index::mtime_of(&m), Some(sha), false);
+        (n.size, n.mtime, n.sha256) = (m.len(), index::mtime_of(&m), Some(sha));
         if n.kind == "font" {
             n.font = crate::filekinds::names_if_font(&n.kind, &to);
         }
@@ -394,7 +392,7 @@ impl LibraryServer {
                 let from = from.ok_or(NO_PUSH)?;
                 let (id, name) = {
                     let meta = self.meta();
-                    let facts = self.facts.lock_ok();
+                    let facts = self.known.facts.lock_ok();
                     let ix = self.index.lock_ok();
                     let e = ix.get(id).ok_or("no such item")?;
                     ix.may_replace(e)?;
@@ -430,7 +428,7 @@ impl LibraryServer {
         by: &str,
     ) -> Result<Value, String> {
         let meta = self.meta();
-        let facts = self.facts.lock_ok();
+        let facts = self.known.facts.lock_ok();
         let mut ix = self.index.lock_ok();
         // (What came before written on its own: the record holds this change alone.)
         if let Err(e) = ix.save() {
@@ -711,16 +709,6 @@ impl LibraryServer {
                 Err(e) => kept.push(json!({"id": i, "why": e})),
             }
         }
-        // (Who deleted the entries and items, and whether for every campus: told to the
-        // sync with the index still held.)
-        let gone: Vec<String> = answer["deleted"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_owned))
-            .chain(trashed.iter().cloned())
-            .collect();
-        self.sync.deleted_by(&gone, &by, v["everywhere"] == true);
         answer["trashed"] = json!(trashed);
         if !kept.is_empty() {
             answer["kept"] = json!(kept);

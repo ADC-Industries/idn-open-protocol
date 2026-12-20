@@ -66,7 +66,7 @@ impl LibraryServer {
         // (its program gave up on it and started the upload anew): that upload, going on
         // after what arrived (its room counted). A push still under way is not taken.
         {
-            let mut ups = self.uploads.lock_ok();
+            let mut ups = self.inbound.uploads.lock_ok();
             if let Some((token, u)) = ups.iter_mut().find(|(_, u)| {
                 let stalled =
                     u.state == "receiving" && u.stirred.lock_ok().elapsed() >= UPLOAD_STALLED;
@@ -84,7 +84,7 @@ impl LibraryServer {
         }
         self.fits(size)?;
         let token = idn_common::hex::hex(&idn_open_protocol::random::secure_random::<12>());
-        let mut ups = self.uploads.lock_ok();
+        let mut ups = self.inbound.uploads.lock_ok();
         if ups.len() >= 256 {
             return Err("too many uploads at once".into());
         }
@@ -117,7 +117,7 @@ impl LibraryServer {
     /// after [`UPLOAD_IDLE`] without a byte, any other a day old. One whose bytes keep
     /// coming stays, however long it takes.
     pub(crate) fn end_old_uploads(&self, now: Instant) {
-        self.uploads.lock_ok().retain(|token, u| {
+        self.inbound.uploads.lock_ok().retain(|token, u| {
             let keep = if matches!(u.state, "waiting" | "receiving" | "cut") {
                 let done = u.done.load(Ordering::Relaxed);
                 if done != u.seen {
@@ -135,7 +135,7 @@ impl LibraryServer {
     }
 
     pub(super) fn upload_state(&self, token: &str) -> Result<Value, String> {
-        let ups = self.uploads.lock_ok();
+        let ups = self.inbound.uploads.lock_ok();
         let u = ups.get(token).ok_or("no such upload")?;
         let mut v = json!({"state": u.state, "done": u.done.load(Ordering::Relaxed),
             "total": u.size, "item": u.item, "existing": u.existing, "error": u.error});
@@ -169,6 +169,7 @@ impl LibraryServer {
         sha: &str,
     ) -> Result<(String, bool, Option<Value>), String> {
         let u = self
+            .inbound
             .uploads
             .lock_ok()
             .get(token)
@@ -203,7 +204,7 @@ impl LibraryServer {
     /// An upload's file offered by `from` (`upload:<token>`): where it is received.
     pub fn on_push(&self, from: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {
         let token = offer.id.strip_prefix(UPLOAD_PREFIX)?;
-        let mut ups = self.uploads.lock_ok();
+        let mut ups = self.inbound.uploads.lock_ok();
         let u = ups.get_mut(token)?;
         if u.from != from.fingerprint || u.size != offer.size || u.state == "done" {
             return None;
@@ -238,7 +239,7 @@ impl LibraryServer {
         };
         // A push that failed while a newer one goes on, or once the file is in: the
         // newer one says how the upload went.
-        if let Some(u) = self.uploads.lock_ok().get_mut(token) {
+        if let Some(u) = self.inbound.uploads.lock_ok().get_mut(token) {
             u.pushes = u.pushes.saturating_sub(1);
             if let Err(e) = &result
                 && (u.pushes > 0 || u.state == "done" || is_superseded(e))
@@ -252,7 +253,7 @@ impl LibraryServer {
                 self.upload_arrived(token, &offer.version)
                     .map_err(|e| (false, e))
             });
-        match self.uploads.lock_ok().get_mut(token) {
+        match self.inbound.uploads.lock_ok().get_mut(token) {
             Some(u) => match outcome {
                 Ok((id, existing, entry)) => {
                     (u.state, u.item, u.existing, u.entry) = ("done", Some(id), existing, entry)

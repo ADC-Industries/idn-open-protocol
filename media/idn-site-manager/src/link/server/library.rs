@@ -22,11 +22,13 @@ impl SiteManager {
         crate::cloud::library_served(self.data_dir(), library);
         let library = Arc::downgrade(library);
         let rt = self.0.rt.clone();
+        let log_name = self.0.cfg.log_name.clone();
         self.serve_streams(SERVICE, Class::Normal, move |inc| {
             let Some(library) = library.upgrade() else {
                 return;
             };
             let rt2 = rt.clone();
+            let log_name = log_name.clone();
             // (A thread that may wait: a file takes as long as it takes.)
             rt.spawn_blocking(move || {
                 let from = Peer {
@@ -38,10 +40,10 @@ impl SiteManager {
                 if let Err(e) = library.serve_stream(&from, &mut s)
                     && e.kind() != io::ErrorKind::UnexpectedEof
                 {
-                    idn_open_protocol::log::log(&format!(
-                        "library: a stream from {} ended: {e}",
-                        from.name
-                    ));
+                    log_as(
+                        log_name.as_deref(),
+                        &format!("library: a stream from {} ended: {e}", from.name),
+                    );
                 }
                 s.0.close();
             });

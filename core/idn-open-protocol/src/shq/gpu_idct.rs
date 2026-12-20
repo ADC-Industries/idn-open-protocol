@@ -282,7 +282,15 @@ impl Recon {
             Precision::F64 => "f64",
             Precision::F32 => "f32",
         };
-        let source = include_str!("gpu_idct.wgsl").replace("SCALAR", scalar);
+        // (f64 is an extension of the shader language: asked for by name.)
+        let enable = match precision {
+            Precision::F64 => "enable wgpu_f64;\n",
+            Precision::F32 => "",
+        };
+        let source = format!(
+            "{enable}{}",
+            include_str!("gpu_idct.wgsl").replace("SCALAR", scalar)
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("idct"),
             source: wgpu::ShaderSource::Wgsl(source.into()),

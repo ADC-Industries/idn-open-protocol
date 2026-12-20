@@ -313,10 +313,10 @@ impl SiteManager {
             .map(|m| m.name)
             .unwrap_or_else(|| fp.to_owned());
         match why {
-            None => idn_open_protocol::log::log(&format!(
+            None => self.log(&format!(
                 "site manager: stream {service} opened ({way}, {name})"
             )),
-            Some(w) => idn_open_protocol::log::log(&format!(
+            Some(w) => self.log(&format!(
                 "site manager: stream {service} refused ({way}, {name}): {w}"
             )),
         }

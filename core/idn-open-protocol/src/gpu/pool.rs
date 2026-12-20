@@ -178,9 +178,6 @@ pub fn open_device(label: &str, software: bool) -> Option<GpuHandIn> {
         &a,
         &wgpu::DeviceDescriptor {
             label: Some(label),
-            // Other programs' pictures imported where the GPU can (DMA-BUF on Linux: a
-            // Wayland desktop's screen share, VA-API's surfaces).
-            required_features: a.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
             ..Default::default()
         },
     )
@@ -225,7 +222,8 @@ impl Buffers {
                 *asked = now;
             }
         }
-        self.list.retain(|(_, asked)| now - *asked < SIZE_KEPT_CALLS);
+        self.list
+            .retain(|(_, asked)| now - *asked < SIZE_KEPT_CALLS);
         if let Some((b, _)) = self
             .list
             .iter()

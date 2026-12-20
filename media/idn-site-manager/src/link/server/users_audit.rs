@@ -169,7 +169,7 @@ impl SiteManager {
             }
             Ok(())
         }) {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: the audit's writer didn't start: {e} (each line committed \
                  where it is written)"
             ));
@@ -193,7 +193,7 @@ impl SiteManager {
             Err(NotTaken::ClosedOrFull) => return false,
         };
         if let Err(e) = table_write(&self.0.store, &bytes) {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: audit: {e} (the line kept in the folder's file)"
             ));
             return false;
@@ -280,6 +280,8 @@ struct AuditQueue {
     changed: std::sync::Condvar,
     /// The folder's audit file, for the lines the table didn't take.
     file: PathBuf,
+    /// The Site Manager's name in its log lines ([`Config::log_name`]).
+    log_name: Option<String>,
 }
 
 /// What the writer holds and how far it is.
@@ -298,13 +300,15 @@ struct AuditState {
 }
 
 impl AuditWriter {
-    /// A writer whose failed lines go to `file`; it takes lines once
-    /// [`start`](Self::start)ed. Dropped (the Site Manager gone), it is closed.
-    pub(super) fn new(file: PathBuf) -> AuditWriter {
+    /// A writer whose failed lines go to `file`, said in the log after `log_name`; it
+    /// takes lines once [`start`](Self::start)ed. Dropped (the Site Manager gone), it is
+    /// closed.
+    pub(super) fn new(file: PathBuf, log_name: Option<String>) -> AuditWriter {
         AuditWriter(Arc::new(AuditQueue {
             state: Mutex::new(AuditState::default()),
             changed: std::sync::Condvar::new(),
             file,
+            log_name,
         }))
     }
 
@@ -417,9 +421,10 @@ impl AuditQueue {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&batch)))
                     .unwrap_or_else(|_| Err(io::Error::other("the audit's commit panicked")));
             if let Err(e) = committed {
-                idn_open_protocol::log::log(&format!(
-                    "site manager: audit: {e} (the line kept in the folder's file)"
-                ));
+                log_as(
+                    self.log_name.as_deref(),
+                    &format!("site manager: audit: {e} (the line kept in the folder's file)"),
+                );
                 keep_in_file(&self.file, &batch);
             }
             self.state.lock_ok().done += batch.len() as u64;
@@ -650,7 +655,7 @@ mod tests {
         let dir = idn_common::testing::TempDir::new("idn-sm-audit-writer");
         let db = Store::open_redb(&dir.join("site.redb")).unwrap();
         let file = dir.join(crate::users::AUDIT_FILE);
-        let w = AuditWriter::new(file.clone());
+        let w = AuditWriter::new(file.clone(), None);
         // Not started: not taken (the caller writes it itself).
         assert!(w.push(serde_json::json!({"i": 0})).is_err());
         let fail = Arc::new(AtomicBool::new(false));

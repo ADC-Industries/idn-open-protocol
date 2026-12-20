@@ -5,6 +5,7 @@
 // process, no socket), so the rules, checks, audit and errors are the sidecar's.
 
 const fs = require('node:fs');
+const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 
@@ -96,6 +97,39 @@ function query(params) {
   return q ? `?${q}` : '';
 }
 
+/** Headers that belong to one hop, never forwarded. */
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+/** X-Forwarded-For as received, with the peer this server saw added. */
+function forwardedFor(req) {
+  const got = req.headers['x-forwarded-for'];
+  const before = Array.isArray(got) ? got.join(', ') : got || '';
+  const peer = req.socket && req.socket.remoteAddress;
+  return [before, peer].filter(Boolean).join(', ');
+}
+
+/** X-Forwarded-Proto as received; `https` when it came over this server's own TLS. */
+/** The longest answer head read from the engine for an upgrade. */
+const MAX_ANSWER_HEAD = 64 * 1024;
+/** How long a refused upgrade's answer may go quiet before the connection ends. */
+const REFUSED_BODY_MS = 250;
+
+function forwardedProto(req) {
+  if (req.socket && req.socket.encrypted) return 'https';
+  const got = req.headers['x-forwarded-proto'];
+  return Array.isArray(got) ? got[0] : got;
+}
+
 /** One endpoint: a site of its own (CA, machines, inbox) in this process. */
 class Endpoint {
   #native;
@@ -118,7 +152,7 @@ class Endpoint {
     return this.#info;
   }
 
-  /** linkAddress / linkHost / linkPort, caFingerprint, dataDir, running, version. */
+  /** linkAddress / linkHost / linkPort, caFingerprint, dataDir, name, running, voice, version. */
   info() {
     return this.#native.info();
   }
@@ -293,7 +327,10 @@ class Endpoint {
 
   // ---- the site
 
-  /** ok, version, sidecar, stopping, revocations_*, machines, online, inbox_waiting, stream_connected. */
+  /**
+   * ok, version, sidecar, stopping, revocations_*, machines, online, inbox_waiting,
+   * inbox_oldest_age_ms, inbox_by_machine, stream_connected.
+   */
   health() {
     return this.request('GET', '/api/health');
   }
@@ -308,12 +345,25 @@ class Endpoint {
     return this.request('GET', `/api/audit${query({ after, n })}`);
   }
 
+  // ---- IDN Voice (option `voice`; idn-site-manager.md §SM.12)
+
+  /**
+   * Where phones find Voice: { enabled, urls, latency, talkback }, and `link` (its QUIC on
+   * the `quic` port) with `quic` set; { enabled: false } when it doesn't run.
+   */
+  voiceInfo() {
+    return this.request('GET', '/api/voice');
+  }
+
   // ---- the machines' link from the application's own HTTP server
 
   /**
-   * Hands a WebSocket upgrade for `/idn/link` to this endpoint: the request's head is
-   * written to the engine's loopback port as it came (with X-Forwarded-For carrying the
-   * client), then both sockets are joined. For Node's `server.on('upgrade', …)`.
+   * Hands a WebSocket upgrade for `/idn/link` (or, with `voice`, `/voice/ws`) to this
+   * endpoint: the request's head is written to the engine's loopback port as it came
+   * (with X-Forwarded-For carrying the client, and X-Forwarded-Proto `https` when it came
+   * over this server's own TLS), and both sockets are joined once the engine has
+   * switched protocols. Any other answer is passed on and the connection ended. For
+   * Node's `server.on('upgrade', …)`.
    */
   handleUpgrade(req, socket, head) {
     const { host, port } = this.linkAddress;
@@ -349,18 +399,102 @@ class Endpoint {
           forwarded = forwarded ? `${forwarded}, ${value}` : value;
           continue;
         }
+        if (/^x-forwarded-proto$/i.test(name)) continue;
         if (/[\r\n]/.test(name) || /[\r\n]/.test(value)) continue;
         headText += `${name}: ${value}\r\n`;
       }
       const peer = req.socket && req.socket.remoteAddress;
       const xff = [forwarded, peer].filter(Boolean).join(', ');
       if (xff) headText += `X-Forwarded-For: ${xff}\r\n`;
+      const proto = forwardedProto(req);
+      if (proto && !/[\r\n]/.test(proto)) headText += `X-Forwarded-Proto: ${proto}\r\n`;
       headText += '\r\n';
       upstream.write(headText);
-      if (head && head.length) upstream.write(head);
-      socket.pipe(upstream);
-      upstream.pipe(socket);
+      // Joined only once the engine has switched protocols (101). Any other answer is
+      // passed on and the connection ended: nothing the client sends after a refused
+      // upgrade may reach the engine past this server.
+      let got = Buffer.alloc(0);
+      const onAnswer = (chunk) => {
+        got = got.length ? Buffer.concat([got, chunk]) : chunk;
+        const at = got.indexOf('\r\n\r\n');
+        if (at < 0) {
+          if (got.length > MAX_ANSWER_HEAD) end();
+          return;
+        }
+        upstream.off('data', onAnswer);
+        if (/^HTTP\/1\.[01] 101[ \r]/.test(got.subarray(0, 16).toString('latin1'))) {
+          socket.write(got);
+          if (head && head.length) upstream.write(head);
+          socket.pipe(upstream);
+          upstream.pipe(socket);
+          return;
+        }
+        const answerHead = got
+          .subarray(0, at)
+          .toString('latin1')
+          .split('\r\n')
+          .filter((l) => !/^(connection|keep-alive):/i.test(l));
+        answerHead.push('Connection: close');
+        socket.write(`${answerHead.join('\r\n')}\r\n\r\n`);
+        socket.write(got.subarray(at + 4));
+        // The rest of the answer's body, then the end: the engine keeps its side open,
+        // so it is ended here once the body stops coming.
+        let quiet = setTimeout(() => endGently(upstream), REFUSED_BODY_MS);
+        upstream.on('data', (more) => {
+          socket.write(more);
+          quiet.refresh();
+        });
+        quiet.unref();
+      };
+      upstream.on('data', onAnswer);
     });
+  }
+
+  /**
+   * Hands a plain HTTP request for `/voice/…` (Voice's API, with `voice`) to this
+   * endpoint's loopback port and its answer back, headers as handleUpgrade() sends them.
+   * For Node's `server.on('request', …)` or a framework's raw `req` / `res`.
+   */
+  handleRequest(req, res) {
+    const { host, port } = this.linkAddress;
+    if (!port) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'the endpoint is not running' }));
+      return;
+    }
+    const headers = {};
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (HOP_BY_HOP.has(name) || name === 'x-forwarded-for' || name === 'x-forwarded-proto') continue;
+      headers[name] = value;
+    }
+    const xff = forwardedFor(req);
+    if (xff) headers['x-forwarded-for'] = xff;
+    const proto = forwardedProto(req);
+    if (proto) headers['x-forwarded-proto'] = proto;
+    // (A router mounted at /voice may strip it from `url`, keeping the whole path in
+    // `originalUrl`.)
+    const target = req.originalUrl || req.url;
+    const upstream = http.request({ host, port, method: req.method, path: target, headers }, (answer) => {
+      const back = {};
+      for (const [name, value] of Object.entries(answer.headers)) {
+        if (!HOP_BY_HOP.has(name)) back[name] = value;
+      }
+      res.writeHead(answer.statusCode, back);
+      answer.pipe(res);
+    });
+    upstream.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'the endpoint did not answer' }));
+      } else {
+        res.destroy();
+      }
+    });
+    // The client gone before the answer ended: the request upstream is cut too.
+    res.on('close', () => {
+      if (!res.writableFinished) upstream.destroy();
+    });
+    req.pipe(upstream);
   }
 
   /** Stops cleanly within 10 s (the sidecar's SIGTERM): resolves to { closed }. */
@@ -374,17 +508,36 @@ function restoreSnapshot(from, dataDir, { replace = false } = {}) {
   return native.restoreSnapshot(from, dataDir, replace);
 }
 
+/**
+ * Marks an endpoint's store in Postgres restored, after its database was put back from a
+ * backup and before the endpoint starts again (`store`: the endpoint's own store option).
+ * Rejects while an endpoint runs on that schema.
+ */
+function markRestored(store) {
+  return native.markRestored(store);
+}
+
 /** Where the engine's log lines go, for the whole process: 'json' (stdout), 'plain' (stderr), 'off'. */
 function setLogMode(mode) {
   native.setLogMode(mode);
+}
+
+/**
+ * IDN's programs folder for the whole process (where Voice finds `idn-codec`), before the
+ * first endpoint with `voice` starts. Once: false when it was set already.
+ */
+function setProgramsDir(dir) {
+  return native.setProgramsDir(dir);
 }
 
 module.exports = {
   Endpoint,
   EventStream,
   IdnError,
+  markRestored,
   restoreSnapshot,
   setLogMode,
+  setProgramsDir,
   version: native.version(),
   platformTag,
 };

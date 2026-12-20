@@ -607,7 +607,7 @@ struct Worker {
     /// Site enrolment seen; a new enrolment re-opens a session not yet using it.
     site_seen_enrolled: bool,
     /// When the current session started, and how many sessions in a row ended within a
-    /// second (a refusal): those back off instead of retrying at once (lab X-t4/X-t7).
+    /// second (a refusal): those back off instead of retrying at once.
     session_started: Instant,
     /// Whether the current session delivered any video or audio.
     session_media: bool,

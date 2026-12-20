@@ -162,6 +162,12 @@ fn seal_as_asked(p: &Pg) -> io::Result<()> {
     under.dedup();
     let given = |check: &str| [key, old].into_iter().flatten().find(|k| k.check == check);
     if under.iter().any(|u| !u.is_empty() && given(u).is_none()) {
+        if key.is_none() && old.is_none() {
+            return Err(idn_common::err::invalid_input(
+                "store: the state folder's files in the database are sealed: a key is \
+                 needed (the key they were sealed under)",
+            ));
+        }
         return Err(idn_common::err::invalid_input(
             "store: the state folder's files in the database are sealed under another \
              key: give that key (as the key, or as the old key beside a new one)",

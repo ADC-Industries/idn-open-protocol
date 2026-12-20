@@ -17,4 +17,4 @@ socket2 = { version = "0.6.5", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 # WSAPoll (the receiving thread's wait) and WSAIoctl (no "connection reset" reads).
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+windows-sys = { version = "0.101", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }

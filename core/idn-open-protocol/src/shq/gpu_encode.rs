@@ -553,10 +553,10 @@ pub struct GpuShqEncoder {
 // SAFETY: wgpu's types are Send and Sync (checked in crate::gpu).
 unsafe impl Send for GpuShqEncoder {}
 
-fn wait(hand: &GpuHandIn, sub: wgpu::SubmissionIndex) -> Option<()> {
+fn wait(hand: &GpuHandIn, sub: Option<wgpu::SubmissionIndex>) -> Option<()> {
     hand.device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(sub),
+            submission_index: sub,
             timeout: Some(std::time::Duration::from_secs(2)),
         })
         .ok()

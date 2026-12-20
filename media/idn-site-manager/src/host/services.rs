@@ -193,7 +193,9 @@ pub(super) fn start_voice(
         audit,
         trust: Arc::new(idn_web::TrustedProxies::from_env()),
         api_port: api.map(|p| p.port),
+        https: None,
         door: link.and_then(|l| l.sm.door()),
+        door_addrs: link.map(|l| crate::link::http::voice::door_addrs(&l.sm)),
         public_urls: link.map(|l| {
             let w = l.sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())

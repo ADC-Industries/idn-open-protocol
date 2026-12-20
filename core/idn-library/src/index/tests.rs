@@ -56,11 +56,11 @@ fn readable_index_refuses_a_folder_without_one() {
     assert_eq!(v["items"].as_array().map(|a| a.len()), Some(1));
 }
 
-/// A file in the library's exports stays on this campus, as a recording does: known
-/// from its place, through a look and a reopen; elsewhere (a folder only named so
-/// lower down, or `Exports` as a file's name) a file may travel.
+/// A file in the library's exports is local only, as a recording is: known from its
+/// place, through a look and a reopen; elsewhere (a folder only named so lower down, or
+/// `Exports` as a file's name) a file isn't.
 #[test]
-fn exports_stay_on_this_campus() {
+fn exports_are_local_only() {
     assert!(in_exports("Exports/Sunday/main.wav") && in_exports("exports/x.wav"));
     for not in [
         "Exports",
@@ -450,16 +450,6 @@ fn marks_protect_and_the_trash_restores() {
     ix.save().unwrap();
     let p = Index::open(&d).previews();
     assert_eq!((p.on, p.height, p.kbps), (true, 720, 2500));
-    // The sync's size limit: 1 GB unless set, 0 none, refused past the most; kept.
-    assert_eq!(ix.sync_max_mb(), SYNC_MAX_MB);
-    assert!(ix.too_big_to_sync((SYNC_MAX_MB << 20) + 1));
-    assert!(!ix.too_big_to_sync(SYNC_MAX_MB << 20));
-    assert!(ix.set_sync_max_mb(SYNC_MAX_MB_MOST + 1).is_err());
-    ix.set_sync_max_mb(0).unwrap();
-    assert!(!ix.too_big_to_sync(u64::MAX));
-    ix.set_sync_max_mb(5).unwrap();
-    ix.save().unwrap();
-    assert_eq!(Index::open(&d).sync_max_mb(), 5);
     // The library's folder out of reach (a drive not mounted yet): its items kept.
     let away = d.with_extension("away");
     std::fs::rename(&d, &away).unwrap();

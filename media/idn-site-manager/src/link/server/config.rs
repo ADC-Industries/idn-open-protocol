@@ -22,10 +22,11 @@ pub struct Config {
     /// `to/…`, idn-site-manager.md §SM.6); off unless set. Off, the broker still carries everything published:
     /// what an application wants done it asks for over the HTTP API.
     pub mqtt_commands: bool,
-    /// Where machines on the WebSocket may reach the QUIC port, `host:port` as the
-    /// administrator forwarded it on the router; offered to them as is over the link
-    /// (idn-link.md §L.4.4). The site's saved setting, once set, takes its place.
-    pub quic_public: Option<String>,
+    /// Where machines on the WebSocket may reach the QUIC port: `host:port` addresses (as
+    /// the administrator forwarded it on the router, a VPN's), offered to them in this
+    /// order over the link and tried in turn (idn-link.md §L.4.4); at most 8, each checked
+    /// at the start. The site's saved setting, once set, takes their place.
+    pub quic_public: Vec<String>,
     /// STUN servers (`host:port`) asked for the QUIC socket's public address, for hole
     /// punching (idn-link.md §L.4.4); empty: no hole punching. The site's saved setting, once set,
     /// takes their place.
@@ -165,6 +166,10 @@ pub struct Config {
     /// last sample, kbit/s (`IDN_LINK_TEST_BUSY_KBPS`, default
     /// [`bandwidth::TEST_BUSY_KBPS_DEFAULT`]; 0: never refused for it).
     pub link_test_busy_kbps: u64,
+    /// The name its log lines start with (`[name] …`), so that the lines of several Site
+    /// Managers in one process (an application's endpoints) can be told apart; `None`:
+    /// none.
+    pub log_name: Option<String>,
 }
 
 /// Days an enrolment token is kept after it ran out by default.
@@ -193,8 +198,8 @@ impl Default for Config {
             public_urls: Vec::new(),
             mqtt: None,
             mqtt_commands: false,
-            quic_public: None,
-            stun: vec![idn_nat::stun::DEFAULT_SERVER.to_owned()],
+            quic_public: Vec::new(),
+            stun: idn_nat::stun::DEFAULT_SERVERS.map(str::to_owned).to_vec(),
             link: LinkTimings::default(),
             ddns: None,
             tunnel: None,
@@ -236,13 +241,14 @@ impl Default for Config {
             link_test_bytes: bandwidth::TEST_MB_DEFAULT << 20,
             link_test_time: Duration::from_millis(bandwidth::TEST_MS_DEFAULT),
             link_test_busy_kbps: bandwidth::TEST_BUSY_KBPS_DEFAULT,
+            log_name: None,
         }
     }
 }
 
 impl Config {
-    /// The link's settings from the environment: `IDN_QUIC_PUBLIC` (the forwarded
-    /// `host:port`), `IDN_STUN` (STUN servers, comma separated; `off`: none),
+    /// The link's settings from the environment: `IDN_QUIC_PUBLIC` (the public
+    /// `host:port` addresses, comma separated, in the order machines try them), `IDN_STUN` (STUN servers, comma separated; `off`: none),
     /// `IDN_DOWNLINK_RETRY_S` (seconds before a message nothing took goes down again),
     /// `IDN_DOWNLINK_TRIES` (tries of an item sent down before it is a dead letter),
     /// `IDN_TOKENS_KEPT_DAYS` (days a token is kept after it ran out),
@@ -409,12 +415,11 @@ impl Config {
                 .collect();
         }
         if let Some(p) = idn_common::switches::value("IDN_QUIC_PUBLIC") {
-            if !idn_nat::punch::valid_public(&p) {
-                return Err(idn_common::err::invalid_input(format!(
-                    "IDN_QUIC_PUBLIC: {p}: a host:port"
-                )));
-            }
-            self.quic_public = Some(p.trim().to_owned());
+            self.quic_public = quic_public_list(&p).map_err(|e| {
+                idn_common::err::invalid_input(format!(
+                    "IDN_QUIC_PUBLIC: {e} (host:port addresses, comma separated)"
+                ))
+            })?;
         }
         if let Some(v) = idn_common::switches::value("IDN_STUN") {
             self.stun = if idn_common::switches::says_off(&v) {
@@ -458,6 +463,12 @@ impl Config {
         }
         Ok(self)
     }
+}
+
+/// Public QUIC `host:port` addresses from a comma-separated text, in order, checked
+/// ([`idn_nat::punch::public_list`]); the error names the entry refused.
+pub(super) fn quic_public_list(v: &str) -> Result<Vec<String>, String> {
+    idn_nat::punch::public_list(&v.split(',').collect::<Vec<_>>())
 }
 
 /// STUN servers from a comma-separated text.

@@ -124,6 +124,7 @@ pub(crate) fn import(
                         },
                         memory_flags: wgpu::hal::MemoryFlags::empty(),
                         view_formats: Vec::new(),
+                        texture_binding_view_dimension: None,
                     },
                     p.modifier,
                     p.pitch,
@@ -148,12 +149,15 @@ pub(crate) fn import(
                         wgpu::TextureUsages::TEXTURE_BINDING
                     },
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 if target {
                     wgpu::TextureUses::UNINITIALIZED
                 } else {
                     wgpu::TextureUses::RESOURCE
                 },
+                // (A picture is in it, or it is drawn whole before it is read: no clear.)
+                true,
             ))
         }
     }

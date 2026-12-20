@@ -284,6 +284,21 @@ impl NodeCore {
         f.and_then(|f| f()).unwrap_or_default()
     }
 
+    /// How to read the SQL module's queries and their states, for the status's `<sql>`
+    /// (§N.47.6.4): set once the link's modules started.
+    pub(crate) fn set_sql_states(&self, f: crate::link::service::SqlStates) {
+        *self.sql_states.lock_ok() = Some(f);
+    }
+
+    /// The SQL module's queries and their states now; empty while the module doesn't run.
+    pub(crate) fn sql_now(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::link::sql::QueryState> {
+        // (Read outside the lock: the modules take their own.)
+        let f = self.sql_states.lock_ok().clone();
+        f.map(|f| f()).unwrap_or_default()
+    }
+
     /// Joins the site an `IDNJ1-…` token names, through the link (the one join, §N.46:
     /// a join code goes to [`NodeCore::join_code`]).
     pub(crate) fn join_token(&self, token: &str) -> Result<(), String> {

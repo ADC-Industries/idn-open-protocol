@@ -201,25 +201,43 @@ with that secret and from that process. Don't grant anything more on the state f
 
 ## 4. The per-user helper, `idn-session`
 
-One helper per interactive session, `idn-session.exe` beside `idn-node.exe` (or your
-program with `idn-session` as the helper's name, section 3). **The service starts it**: in the active console session, again after a log-on, a log-off or a
-fast user switch, and on whichever desktop has the input. It has no window and no icon.
-Two roles, one program:
+`idn-session.exe` beside `idn-node.exe` (or your program with `idn-session` as the
+helper's name, section 3). **The service starts it**, in two roles. It has no window and
+no icon.
 
-- **the session agent**, as the logged-in user: this session's services (sound bridges,
-  screen and webcam captures, the switcher and the desk when set to run here), the lists
-  the API asks for (programs' sound, displays, encoders), and notices (waiting for
-  approval with the pairing code, a computer asking to link) as a message box;
-- **the desktop worker** (`idn-session --desktop`), with the service's LocalSystem token
-  on the login screen and the secure desktop (Ctrl+Alt+Del, administrator prompts):
-  screen capture, input, the question before a session, its notice bar and chat for
-  remote support. It proves itself to the Node with the one-time secret the service puts
-  in its environment (`IDN_WORKER_SECRET`); a second worker is refused while one is
-  connected.
+- **the session agent**: one in every session someone is logged on in, as that session's
+  user, on the session's default desktop; started for a new log-on within seconds, again
+  when it ends, and ended at log-off. Only an agent whose session is in use (at the
+  console or over Remote Desktop; not one switched away from) runs the session's services
+  (sound bridges, screen and webcam captures, the switcher and the desk when set to run
+  here); every agent answers the lists the API asks for (programs' sound, displays,
+  encoders) and shows notices (waiting for approval with the pairing code, a computer
+  asking to link) as a message box;
+- **the desktop worker** (`idn-session --desktop`): one, in the active console session,
+  on whichever desktop has the input, started again after a log-on, a log-off or a fast
+  user switch; the user's token on their desktop, a SYSTEM token (winlogon's) on the
+  login screen and the secure desktop (Ctrl+Alt+Del, administrator prompts): screen
+  capture, input, the question before a session, its notice bar and chat for remote
+  support. It proves itself to the Node with the one-time secret the service puts in its
+  environment (`IDN_WORKER_SECRET`); a second worker is refused while one is connected.
 
 **No `Run` key**: the installer doesn't start it at log-on, and should delete any
 `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` value an older setup left for it.
 When the service stops, it ends the helper.
+
+**What a user's own program can read.** The local API's token is in the state folder,
+which users can't read (section 3); a tray or status program running as a user who isn't
+an administrator is a plain client of the Node instead
+(`idn_open_protocol::node::Node::connect`, then `status()`; no approval needed to read).
+The `<status>` element it gets carries, besides the settings, the membership and the
+services: `<site_link slot state transport error queued queued_bytes dropped
+limit_bytes/>` while the link runs for the active site (the outbox's items waiting, their
+bytes, items dropped over the limit, the limit in bytes), and `<sql>` with one `<query
+name state last_run_ms last_ok_ms rows/>` per query while the SQL module runs any
+(`state`: `starting`, `ok`, `unavailable`, `timeout`, `error`, `waiting`, `refused`). A
+query's error text, its SQL, parameters, connection and rows are not in it; they stay on
+the local API's `GET /status`. `idn_open_protocol::node::status::{SiteLink, SqlQuery}`
+read both from the element.
 
 The one exception is a machine with no service (its operator may not install one): there
 the carrying application starts `idn-session.exe` at each log-on itself, and the helper
@@ -693,6 +711,14 @@ the main one: the main build's copies of those three do not load FFmpeg 8.1. `id
 `idn-node.exe` and the rest run without FFmpeg. The Node is built without the `capture`
 feature on purpose: only the per-user helper links FFmpeg (the service in session 0 can't
 capture).
+
+**The Node alone.** An installer that carries only the Node, as the service, needs only
+`idn-node.exe`: `scripts/build-node-windows.sh [OUT]` builds it as above (release, no
+features, `--locked`) in a target folder of its own (`target/node-windows`), copies it to
+`OUT` (default `./out/node-windows`) with a `SHA256SUMS` and prints its SHA-256. It needs
+Rust with the `x86_64-pc-windows-gnu` target and MinGW-w64; not the kit, FFmpeg or the
+Vulkan headers. Set `IDN_BUILD` to your build's tag. Register the service as in sections 3
+and 6.
 
 **Helpers in your own executable.** Your program depends on the crates of the helpers it
 carries (docs/HOSTING.md, section 6, lists their calls) and links what they link.

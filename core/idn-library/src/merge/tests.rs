@@ -54,6 +54,35 @@ fn ids(v: &Value) -> Vec<String> {
 /// the trash, the feed with no `removed`); kept through a reopen; restored only as
 /// one chooses, as an unmerge (its places back) and as a new item.
 #[test]
+fn a_request_with_a_field_it_does_not_know_is_refused() {
+    let base = idn_common::testing::TempDir::new("lib-merge-unknown-field");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
+    // (Wrong names for `keep` and `drop`.)
+    let e = s
+        .local(&json!({"op": "merge", "keeper": "a", "ids": ["b"]}))
+        .unwrap_err();
+    assert!(e.starts_with("merge: unknown field"), "{e}");
+    assert!(e.contains("\"ids\""), "{e}");
+    for (kind, v) in [
+        (kinds::DUPLICATES, json!({"prefer": "x"})),
+        (kinds::RESTORE, json!({"id": "a", "how": "new"})),
+        (kinds::REPLACED, json!({"id": "a"})),
+        (kinds::REPLACED_RESTORE, json!({"id": "a", "of": "b"})),
+    ] {
+        let e = ask(&s, &admin(), kind, v).unwrap_err();
+        assert!(e.contains("unknown field"), "{kind}: {e}");
+    }
+    // The fields every request may carry, and its own, are not refused.
+    let ok = s
+        .local(&json!({"op": "duplicates", "as": {"role": "viewer"}, "token": "t", "kinds": []}))
+        .unwrap();
+    assert!(ok["groups"].as_array().unwrap().is_empty());
+    drop(s);
+}
+
+#[test]
 fn copies_are_found_merged_and_restored() {
     let base = idn_common::testing::TempDir::new("lib-merge-copies");
     let dir = base.join("library");
@@ -287,43 +316,6 @@ fn copies_are_found_merged_and_restored() {
     assert_eq!(s.item(&new).unwrap().id, new);
     assert_eq!(s.item(&b).unwrap().id, a);
     assert!(s.index.lock_ok().trash.is_empty());
-    drop(s);
-}
-
-/// A copy that may travel is never merged into one in the library's exports (which
-/// stays on this campus: the other campuses would lose it), and is the one suggested
-/// to keep; the other way round, it merges.
-#[test]
-fn nothing_that_may_travel_is_merged_into_an_export() {
-    let base = idn_common::testing::TempDir::new("lib-merge-exports");
-    let dir = base.join("library");
-    std::fs::create_dir_all(dir.join("Exports/Sunday")).unwrap();
-    std::fs::write(dir.join("Exports/Sunday/main.wav"), b"the same bytes").unwrap();
-    std::fs::write(dir.join("main.wav"), b"the same bytes").unwrap();
-    let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
-    hash_all(&s);
-    let e = s.id_of("Exports/Sunday/main.wav").unwrap();
-    let m = s.id_of("main.wav").unwrap();
-    let d = ask(&s, &admin(), kinds::DUPLICATES, json!({})).unwrap();
-    assert_eq!(d["groups"][0]["suggest"], json!(m));
-    let r = ask(
-        &s,
-        &admin(),
-        kinds::MERGE,
-        json!({"keep": e, "drop": [m], "by": "Ann"}),
-    )
-    .unwrap();
-    assert!(ids(&r["merged"]).is_empty());
-    let why = r["refused"][0]["why"].as_str().unwrap();
-    assert!(why.contains("stays on this campus"), "{why}");
-    let r = ask(
-        &s,
-        &admin(),
-        kinds::MERGE,
-        json!({"keep": m, "drop": [e], "by": "Ann"}),
-    )
-    .unwrap();
-    assert_eq!(ids(&r["merged"]), [e]);
     drop(s);
 }
 

@@ -454,8 +454,8 @@ impl Supervisor {
             old.stop.store(true, Ordering::Relaxed);
         }
         self.remote.set_enabled(false);
-        // The cloud backup's copy and the library's sync, with their rclones: they live
-        // in the process, not in the modules, and would outlive the Node.
+        // The cloud backup's copy, with its rclone, and the look at the site's membership:
+        // they live in the process, not in the modules, and would outlive the Node.
         crate::cloud::stop(&self.state);
     }
 
@@ -747,6 +747,38 @@ impl Supervisor {
             let r = tokio::task::spawn_blocking(move || e.request(&id, &body))
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
+        // A read brought by the command, or a query tried (idn-node.md §N.47.6.3): answered
+        // with its rows; what was asked and how it went is audited, the rows are not.
+        if c.kind == "sql.run" {
+            let r = match self.sql() {
+                Some(e) => {
+                    let b = body.clone();
+                    tokio::task::spawn_blocking(move || e.run_now(&b))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                }
+                None => Err("the SQL module is off or has no queries on this machine".into()),
+            };
+            let audit = serde_json::json!({
+                "command": c.kind,
+                "id": c.id,
+                "request": body,
+                "ok": r.is_ok(),
+                "rows": r.as_ref().ok().map(|v| v["row_count"].clone()),
+                "cut": r.as_ref().ok().map(|v| v["cut"].clone()),
+                "error": r.as_ref().err(),
+            });
+            let node = self.node.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                node.send("audit.sql", serde_json::to_vec(&audit).unwrap_or_default())
+            })
+            .await;
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
                 Err(e) => c.answer(false, e.into_bytes()),

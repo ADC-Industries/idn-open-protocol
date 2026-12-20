@@ -19,6 +19,8 @@
 //! # extra = "Encrypt=no"           # added to the connection string
 //! # connect = "…"                  # the whole connection string instead of the parts
 //! # lock_timeout_ms = 2000         # SQL Server: never wait behind the program's writes
+//! # allow_run = true               # a command may bring its own read (`sql.run`)
+//! # run_per_minute = 6             # … at most this many a minute
 //!
 //! [[sql.query]]
 //! name = "silos"
@@ -48,6 +50,10 @@
 //! connection's identity ([`worker`]), so a hung driver or a stuck query is ended by
 //! ending the process, never by waiting on the Node. Queries are read-only: one SELECT or
 //! WITH statement ([`read_only`]), run inside a transaction that is always rolled back.
+//!
+//! `sql.run` ([`Engine::run_now`]) runs one read for its answer only: a query of the
+//! settings tried without sending anything or moving its cursor, or, on a connection that
+//! says `allow_run`, SQL the command brings.
 
 use idn_common::sync::LockOk as _;
 mod cursor;

@@ -159,7 +159,7 @@ fn blocked_udp_falls_back_to_encrypted_inline_media() {
         st.via
     );
     assert_eq!(src.out.receiver_reports()[0].1.transport, "inline");
-    // The 2 s QUIC attempt is not "skipped frames" (lab X-q3), and no backlog burst.
+    // The 2 s QUIC attempt is not "skipped frames", and no backlog burst.
     let sr = st.sender_report.expect("sender stats");
     assert_eq!(sr.v_skipped, 0, "{sr:?}");
 }

@@ -152,6 +152,7 @@ pub(super) fn shared(
     publisher: &Publisher,
 ) -> Arc<Shared> {
     let iem_meter_hz = desk.settings().iem_meter_hz;
+    let behind_ms = desk.settings().behind_ms;
     let rate = desk.rate_hz();
     Arc::new(Shared {
         rate,
@@ -168,6 +169,7 @@ pub(super) fn shared(
         stop: AtomicBool::new(false),
         late: AtomicU64::new(0),
         start_late: WorstLate::default(),
+        behind: Behind::new(behind_ms),
         realtime: AtomicBool::new(false),
         clock_beat: idn_common::heartbeat::Heartbeat::new(),
         block_us: AtomicU64::new(0),

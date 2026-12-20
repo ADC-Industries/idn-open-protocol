@@ -29,7 +29,7 @@ serde_json = "1"
 # One program's sound (WASAPI process loopback), which cpal doesn't offer. The version cpal
 # and wgpu already bring.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.62.2", features = [
     "Win32_Foundation", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com",
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
@@ -37,10 +37,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 # Its `implement` macro (the activation's completion handler) names windows-core.
-windows-core = "0.62"
+windows-core = "0.62.2"
 # Windows' low-latency shared mode (IAudioClient3), which cpal doesn't offer. MIT; on the
 # same windows version.
-wasapi = "0.27"
+wasapi = "0.28"
 
 [features]
 # ASIO sound cards on Windows and Linux (`IDN_AUDIO_HOST=asio`), on by default: IDN's own

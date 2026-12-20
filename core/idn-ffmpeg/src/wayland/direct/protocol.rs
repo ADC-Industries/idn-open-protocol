@@ -71,7 +71,9 @@ impl Dispatch<WlOutput, usize> for St {
         };
         match e {
             wl_output::Event::Name { name } => o.name = name,
-            wl_output::Event::Geometry { x, y, transform, .. } => {
+            wl_output::Event::Geometry {
+                x, y, transform, ..
+            } => {
                 o.pos = (x, y);
                 o.transform = match transform {
                     WEnum::Value(t) => u32::from(t),

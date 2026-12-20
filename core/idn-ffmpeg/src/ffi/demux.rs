@@ -269,7 +269,8 @@ impl Demuxer {
         let opening = match (&interrupt, open_timeout) {
             (Some(i), Some(t)) => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
-                i.deadline_ms.store(at, std::sync::atomic::Ordering::Relaxed);
+                i.deadline_ms
+                    .store(at, std::sync::atomic::Ordering::Relaxed);
                 Some(i.clone())
             }
             _ => None,
@@ -305,7 +306,8 @@ impl Demuxer {
         let probing = match (&d.interrupt, probe_timeout) {
             (Some(i), Some(t)) => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
-                i.deadline_ms.store(at, std::sync::atomic::Ordering::Relaxed);
+                i.deadline_ms
+                    .store(at, std::sync::atomic::Ordering::Relaxed);
                 Some((i.clone(), t))
             }
             _ => None,
@@ -319,7 +321,10 @@ impl Demuxer {
             if late {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("nothing came for {} s while reading its streams", t.as_secs()),
+                    format!(
+                        "nothing came for {} s while reading its streams",
+                        t.as_secs()
+                    ),
                 ));
             }
         }
@@ -394,7 +399,8 @@ impl Demuxer {
         let armed = match (&self.interrupt, self.read_timeout) {
             (Some(i), Some(t)) => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
-                i.deadline_ms.store(at, std::sync::atomic::Ordering::Relaxed);
+                i.deadline_ms
+                    .store(at, std::sync::atomic::Ordering::Relaxed);
                 Some(i)
             }
             _ => None,

@@ -1025,7 +1025,10 @@ mod tests {
             (arrived - 3_000_000, Some(PtsClock::Wall))
         );
         // Counted from the device's start, or none: when it came.
-        assert_eq!(capture_moment(Some(4_000_000_000), arrived, wall), (arrived, None));
+        assert_eq!(
+            capture_moment(Some(4_000_000_000), arrived, wall),
+            (arrived, None)
+        );
         assert_eq!(capture_moment(None, arrived, wall), (arrived, None));
         // A second old on its clock: not believed.
         assert_eq!(

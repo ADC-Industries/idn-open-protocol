@@ -7,8 +7,8 @@ use super::*;
 pub struct Reach {
     /// QUIC is on here at all.
     pub quic: bool,
-    /// The administrator's forwarded `host:port`.
-    pub public: Option<String>,
+    /// The administrator's public `host:port` addresses, in the order machines try them.
+    pub public: Vec<String>,
     /// The STUN servers asked (none: no hole punching).
     pub stun: Vec<String>,
     /// The QUIC socket's public address as STUN saw it last, and when.

@@ -67,9 +67,7 @@ impl Index {
         let gone_ids: Vec<String> = self
             .items
             .values()
-            .filter(|e| {
-                !e.away && !found.contains_key(&e.path) && !(recheck && here(self, &e.path))
-            })
+            .filter(|e| !found.contains_key(&e.path) && !(recheck && here(self, &e.path)))
             .map(|e| e.id.clone())
             .collect();
         let mut gone: HashMap<(u64, u64), Vec<Entry>> = HashMap::new();
@@ -95,23 +93,6 @@ impl Index {
                 changed = true;
             }
             if let Some(e) = id.and_then(|id| self.items.get_mut(&id)) {
-                // (Its file come: here now.)
-                if e.away {
-                    e.away = false;
-                    let id = e.id.clone();
-                    self.note("changed", &id);
-                    changed = true;
-                    let Some(e) = self.items.get_mut(&id) else {
-                        continue;
-                    };
-                    if (e.size, e.mtime) != (size, mtime) {
-                        (e.size, e.mtime) = (size, mtime);
-                        if let Some(sha) = e.sha256.take() {
-                            unlink(&mut self.shas, &sha, &id);
-                        }
-                    }
-                    continue;
-                }
                 if (e.size, e.mtime) != (size, mtime) {
                     (e.size, e.mtime) = (size, mtime);
                     let id = e.id.clone();
@@ -232,7 +213,7 @@ impl Index {
     pub fn unhashed(&self) -> Vec<(String, String)> {
         self.items
             .values()
-            .filter(|e| e.sha256.is_none() && !e.away && e.kind != crate::recording::KIND)
+            .filter(|e| e.sha256.is_none() && e.kind != crate::recording::KIND)
             .map(|e| (e.id.clone(), e.path.clone()))
             .collect()
     }
@@ -376,7 +357,6 @@ impl Index {
         let id = self.resolve(id);
         self.marks
             .iter()
-            .chain(&self.far_marks)
             .filter(|(_, s)| s.contains(id))
             .map(|(h, _)| h.clone())
             .collect()

@@ -125,50 +125,10 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
     // Each setting's values as text, from what its type writes its element with:
     // a switch or a plain text as it is held, a name by its type's own
     // `name`, anything else by the type's accessor; "" where unset.
-    let (video, audio, sitelink, listen) = (&s.video, &s.audio, &s.sitelink, &s.listen);
-    let (captions, netaudio) = (&s.captions, &s.netaudio);
-    // The listening page's address as phones reach it.
-    let listen_url = {
-        let ip = &x.listen_host;
-        let port = listen.port_text().unwrap_or_default();
-        match port.as_str() {
-            "" => format!("http://{ip}:{}/", idn_common::ports::LISTEN),
-            "80" => format!("http://{ip}/"),
-            p => format!("http://{ip}:{p}/"),
-        }
-    };
     let (trial_server, trial_name) = p.trial.clone().unwrap_or_default();
     // Linked computers (§N.32): on unless in a site, the links, a request waiting here,
     // this computer's own request.
-    let pairs = {
-        let p = &p.pairs;
-        json!({
-            "on": p.attr("on") == Some("true"),
-            "in_site": p.attr("in_site") == Some("true"),
-            "list": p.children_named("pair").map(|l| json!({
-                "fp": l.attr("fp"),
-                "name": l.attr("name"),
-                "since": l.attr("since").and_then(|v| v.parse::<u64>().ok()),
-                "once": l.attr("once") == Some("true"),
-            })).collect::<Vec<_>>(),
-            "incoming": p.child("incoming").map(|w| json!({
-                "by": w.attr("by"),
-                "code": w.attr("code"),
-                "left_s": w.attr("left_s").and_then(|v| v.parse::<u64>().ok()),
-            })),
-            "outgoing": p.child("outgoing").map(|w| json!({
-                "to": w.attr("to"),
-                "code": w.attr("code"),
-                "state": w.attr("state"),
-                "reason": w.attr("reason"),
-            })),
-            "last": p.child("last").map(|l| json!({
-                "at": l.attr("at").and_then(|v| v.parse::<u64>().ok()),
-                "ok": l.attr("ok") == Some("true"),
-                "text": l.attr("text"),
-            })),
-        })
-    };
+    let pairs = pairs_json(&p.pairs);
     // The routing matrix's data, read by its module from the `audio_tx` and `audio_rx`.
     let matrix = {
         let mut m = Element::new("status");
@@ -208,155 +168,44 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
         lan_port: s.lan_port,
         auto_site: s.auto_site,
         // (Not "audio": that is the routing matrix's.)
-        bridges: ps::Bridges {
-            mic: audio.mic,
-            mic_name: or_empty(&audio.mic_name),
-            mic_device: or_empty(&audio.mic_device),
-            apps: audio.apps_text(),
-            speaker: audio.speaker,
-            speaker_name: or_empty(&audio.speaker_name),
-            x32: audio.x32,
-            x32_name: or_empty(&audio.x32_name),
-        },
+        bridges: bridges_of(s),
         capture: ps::Capture {
             screens: s.capture.screens_text(),
             webcams: s.capture.webcams_text(),
         },
         link: x.link,
-        sitelink: ps::SiteLink {
-            mode: sitelink.mode.name().unwrap_or("").to_owned(),
-            // Not settings (the site link has neither; never in its element): kept empty
-            // for the panel's JSON as it was.
-            address: String::new(),
-            port: String::new(),
-            limit: sitelink.limit_text().unwrap_or_default(),
-            groups: or_empty(&sitelink.groups),
-            sound: or_empty(&sitelink.sound),
-        },
-        listen: ps::Listen {
-            channels: listen.channels_text(),
-            port: listen.port_text().unwrap_or_default(),
-            title: or_empty(&listen.title),
-            kbps: listen.kbps_text().unwrap_or_default(),
-            url: listen_url,
-        },
+        sitelink: site_link_of(s),
+        listen: listen_of(s, &x.listen_host),
         data: ps::DataService {
             on: s.data.on,
             library: s.data.library,
             port: s.data.port_text().unwrap_or_default(),
         },
-        captions: ps::CaptionsService {
-            on: captions.on,
-            source: captions.source.clone(),
-            model: or_empty(&captions.model),
-            words: captions.words.clone(),
-            name: or_empty(&captions.name),
-            lang: or_empty(&captions.lang),
-            gpu: or_empty(&captions.gpu),
-        },
-        netaudio: ps::NetAudio {
-            on: netaudio.on,
-            device: or_empty(&netaudio.device),
-            channels: netaudio.channels_text(),
-            latency: netaudio.latency_text(),
-            receivers_latency: netaudio.receivers_latency_text(),
-            interface: netaudio.interface_text(),
-            desk: netaudio.desk,
-            desk_name: or_empty(&netaudio.desk_name),
-            desk_block: netaudio.desk_block_text(),
-            desk_outputs: netaudio.desk_outputs_text(),
-            read_only: netaudio.read_only,
-        },
+        captions: captions_of(s),
+        netaudio: net_audio_of(s),
         apps: ps::Apps {
             switcher: s.apps.switcher,
             mixer: s.apps.mixer,
             display: s.apps.display,
         },
         routers: s.routers.text(),
-        router_states: p
-            .routers
-            .iter()
-            .map(|r| match &r.state {
-                crate::server::RouterNowState::Running { full_name, port } => ps::RouterState {
-                    name: r.name.clone(),
-                    state: "running".to_owned(),
-                    full_name: Some(full_name.clone()),
-                    port: Some(*port),
-                    error: None,
-                    retry_at: None,
-                },
-                crate::server::RouterNowState::Failed { error, retry_at } => ps::RouterState {
-                    name: r.name.clone(),
-                    state: "failed".to_owned(),
-                    full_name: None,
-                    port: None,
-                    error: Some(error.clone()),
-                    retry_at: Some(*retry_at),
-                },
-            })
-            .collect(),
+        router_states: router_states(p),
         omt: ps::Omt {
             sends: s.omt.sends_text(),
             recvs: s.omt.recvs_text(),
         },
-        media: json!({
-            "dir": p.media.dir,
-            "transfers": p.media.transfers.iter().map(|x| json!({
-                "way": x.way, "peer": x.peer, "file": x.file,
-                "size": x.size,
-                "done": x.done,
-                "state": x.state,
-            })).collect::<Vec<_>>(),
-        }),
+        media: media_json(p),
         aes67: ps::Aes67 {
             sends: s.aes67.sends_text(),
             recvs: s.aes67.recvs_text(),
             found: x.aes67_found,
         },
-        services: p
-            .services
-            .iter()
-            .map(|v| ps::ServiceState {
-                id: v.id.clone(),
-                kind: v.kind.to_owned(),
-                title: v.title.clone(),
-                runs: v.runs.name().to_owned(),
-                on: v.on,
-                auto: v.auto,
-                state: v.state.to_owned(),
-                restarts: v.restarts,
-                for_s: v.for_s,
-                line: v.line.clone().unwrap_or_default(),
-                by: v.by.clone().unwrap_or_default(),
-            })
-            .collect(),
+        services: services_of(p),
         os: std::env::consts::OS.to_owned(),
         problems: x.problems,
-        video: ps::VideoSettings {
-            threads: video.threads_text().unwrap_or_default(),
-            parallel_decode: video.parallel_decode_text().unwrap_or("").to_owned(),
-            encoding: video.encoding.map_or("", |x| x.name()).to_owned(),
-            decoding: video.decoding.map_or("", |x| x.name()).to_owned(),
-            ndi: video.ndi.map_or("", |x| x.name()).to_owned(),
-            precision: video.precision.map_or("", |x| x.setting_name()).to_owned(),
-            processor: video.processor.map_or("", |x| x.name()).to_owned(),
-            format: video.format.map_or("", |x| x.name()).to_owned(),
-        },
+        video: video_settings(s),
         // The site clock as its element says (made by the clock, idn-clock.md §C.3).
-        clock: Some({
-            let c = &p.clock;
-            ps::ClockState {
-                state: text(c, "state"),
-                locked: c.attr("locked") == Some("true"),
-                gm: text(c, "gm"),
-                offset_ns: c.attr("offset_ns").and_then(|v| v.parse::<f64>().ok()),
-                delay_ns: c.attr("delay_ns").and_then(|v| v.parse::<f64>().ok()),
-                rate_ppm: rate_ppm(c),
-                domain: text(c, "domain"),
-                ports: text(c, "ports"),
-                error: text(c, "error"),
-            }
-        }),
+        clock: Some(clock_state(&p.clock)),
         audio_rate: ps::AudioRate {
             setting: s.audio_rate,
             hz: p.rate.0,
@@ -379,53 +228,13 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
             .collect(),
         remembered_sites: p.sites.remembered.clone(),
         sites_auto_switch: p.sites.auto_switch,
-        sites_holds: p
-            .sites
-            .holds
-            .iter()
-            .map(|(app, why)| {
-                if why.is_empty() {
-                    app.clone()
-                } else {
-                    format!("{app}: {why}")
-                }
-            })
-            .collect(),
+        sites_holds: sites_holds(p),
         audio: matrix,
         uptime_s: p.uptime_s,
-        programs: p
-            .clients
-            .iter()
-            .map(|c| ps::Program {
-                app: Some(c.client.app.clone()),
-                pid: Some(c.client.pid.to_string()),
-                user: Some(c.client.user.clone()),
-                exe: Some(c.client.exe.clone()),
-                approval: Some(c.approval.to_owned()),
-                since: Some(c.since),
-                registrations: c
-                    .client
-                    .regs
-                    .values()
-                    .map(|r| ps::Registration {
-                        kind: Some(r.kind.clone()),
-                        name: Some(r.name.clone()),
-                        port: r.port,
-                    })
-                    .collect(),
-            })
-            .collect(),
+        programs: programs_of(p),
         // Per-program approval (§N.8.1): on or off, and the rules.
         approve_programs: s.approve_programs,
-        program_rules: s
-            .programs
-            .iter()
-            .map(|r| ps::ProgramRule {
-                path: Some(r.path.clone()),
-                allow: r.allow,
-                app: Some(r.app.clone()),
-            })
-            .collect(),
+        program_rules: program_rules(s),
         link_requests: s.link_requests,
         network: x.network,
         pairs,
@@ -434,20 +243,7 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
         keep_awake: s.keep_awake,
         // The site's name: the active remembered site's, else where the joined server is
         // among the sites found, else the site being asked to join.
-        site_name: p
-            .sites
-            .remembered
-            .iter()
-            .find(|x| x.active && x.joined)
-            .map(|x| x.name.clone())
-            .or_else(|| {
-                let server = s.server.as_deref().unwrap_or("");
-                p.sites_found
-                    .iter()
-                    .find(|x| x.server() == server)
-                    .map(|x| x.name.clone())
-                    .or_else(|| Some(trial_name.clone()).filter(|n| !n.is_empty()))
-            }),
+        site_name: site_name(p, &trial_name),
         // A site found on the network, asked to join and not kept yet (kept once it
         // approves this machine).
         trial_server,
@@ -457,43 +253,323 @@ fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
         vsound: x.vsound,
         vscreens: x.vscreens,
         // The encoders that work in the session (the session agent's list, as it sent it).
-        encoders: {
-            let d = &p.encoders;
-            json!({
-                "at": at_of(d),
-                "list": d.children_named("encoder").map(|x| json!({
-                    "processor": x.attr("processor"), "codec": x.attr("codec"), "by": x.attr("by"),
-                })).collect::<Vec<_>>(),
-            })
-        },
+        encoders: encoders_json(&p.encoders),
         // This session's displays by their identity (the session agent's list), for the screens.
-        displays: {
-            let d = &p.displays;
-            json!({
-                "at": at_of(d),
-                "list": d.children_named("display").map(|x| {
-                    let n = |k: &str| x.attr(k).and_then(|v| v.parse::<u32>().ok());
-                    json!({
-                        "id": x.attr("id"), "name": x.attr("name"), "width": n("width"),
-                        "height": n("height"), "hz": n("hz").filter(|h| *h > 0),
-                        "primary": x.attr("primary") == Some("true"), "position": n("position"),
-                        "connector": x.attr("connector"),
-                    })
-                }).collect::<Vec<_>>(),
-            })
-        },
+        displays: displays_json(&p.displays),
         // The programs with sound open in the session (the session agent's list), for "Add".
-        audio_apps: {
-            let a = &p.audio_apps;
-            json!({
-                "at": a.at,
-                "wanted": a.wanted,
-                "list": a.list.iter().map(|(exe, name, playing)| json!({
-                    "exe": exe, "name": name, "playing": playing,
-                })).collect::<Vec<_>>(),
-            })
-        },
+        audio_apps: audio_apps_json(p),
     }
+}
+
+/// The links to other computers as their element says (§N.32).
+fn pairs_json(p: &Element) -> Value {
+    json!({
+        "on": p.attr("on") == Some("true"),
+        "in_site": p.attr("in_site") == Some("true"),
+        "list": p.children_named("pair").map(|l| json!({
+            "fp": l.attr("fp"),
+            "name": l.attr("name"),
+            "since": l.attr("since").and_then(|v| v.parse::<u64>().ok()),
+            "once": l.attr("once") == Some("true"),
+        })).collect::<Vec<_>>(),
+        "incoming": p.child("incoming").map(|w| json!({
+            "by": w.attr("by"),
+            "code": w.attr("code"),
+            "left_s": w.attr("left_s").and_then(|v| v.parse::<u64>().ok()),
+        })),
+        "outgoing": p.child("outgoing").map(|w| json!({
+            "to": w.attr("to"),
+            "code": w.attr("code"),
+            "state": w.attr("state"),
+            "reason": w.attr("reason"),
+        })),
+        "last": p.child("last").map(|l| json!({
+            "at": l.attr("at").and_then(|v| v.parse::<u64>().ok()),
+            "ok": l.attr("ok") == Some("true"),
+            "text": l.attr("text"),
+        })),
+    })
+}
+
+/// The sound bridges' settings.
+fn bridges_of(s: &crate::server::Settings) -> ps::Bridges {
+    let audio = &s.audio;
+    ps::Bridges {
+        mic: audio.mic,
+        mic_name: or_empty(&audio.mic_name),
+        mic_device: or_empty(&audio.mic_device),
+        apps: audio.apps_text(),
+        speaker: audio.speaker,
+        speaker_name: or_empty(&audio.speaker_name),
+        x32: audio.x32,
+        x32_name: or_empty(&audio.x32_name),
+    }
+}
+
+/// The site link's settings.
+fn site_link_of(s: &crate::server::Settings) -> ps::SiteLink {
+    let sitelink = &s.sitelink;
+    ps::SiteLink {
+        mode: sitelink.mode.name().unwrap_or("").to_owned(),
+        // Not settings (the site link has neither; never in its element): kept empty
+        // for the panel's JSON as it was.
+        address: String::new(),
+        port: String::new(),
+        limit: sitelink.limit_text().unwrap_or_default(),
+        groups: or_empty(&sitelink.groups),
+        sound: or_empty(&sitelink.sound),
+    }
+}
+
+/// The listening page's settings and its address as phones reach it (at `listen_host`).
+fn listen_of(s: &crate::server::Settings, listen_host: &str) -> ps::Listen {
+    let listen = &s.listen;
+    // The listening page's address as phones reach it.
+    let listen_url = {
+        let ip = listen_host;
+        let port = listen.port_text().unwrap_or_default();
+        match port.as_str() {
+            "" => format!("http://{ip}:{}/", idn_common::ports::LISTEN),
+            "80" => format!("http://{ip}/"),
+            p => format!("http://{ip}:{p}/"),
+        }
+    };
+    ps::Listen {
+        channels: listen.channels_text(),
+        port: listen.port_text().unwrap_or_default(),
+        title: or_empty(&listen.title),
+        kbps: listen.kbps_text().unwrap_or_default(),
+        url: listen_url,
+    }
+}
+
+/// The captions service's settings.
+fn captions_of(s: &crate::server::Settings) -> ps::CaptionsService {
+    let captions = &s.captions;
+    ps::CaptionsService {
+        on: captions.on,
+        source: captions.source.clone(),
+        model: or_empty(&captions.model),
+        words: captions.words.clone(),
+        name: or_empty(&captions.name),
+        lang: or_empty(&captions.lang),
+        gpu: or_empty(&captions.gpu),
+    }
+}
+
+/// The network audio device's settings.
+fn net_audio_of(s: &crate::server::Settings) -> ps::NetAudio {
+    let netaudio = &s.netaudio;
+    ps::NetAudio {
+        on: netaudio.on,
+        device: or_empty(&netaudio.device),
+        channels: netaudio.channels_text(),
+        latency: netaudio.latency_text(),
+        receivers_latency: netaudio.receivers_latency_text(),
+        interface: netaudio.interface_text(),
+        desk: netaudio.desk,
+        desk_name: or_empty(&netaudio.desk_name),
+        desk_block: netaudio.desk_block_text(),
+        desk_outputs: netaudio.desk_outputs_text(),
+        read_only: netaudio.read_only,
+    }
+}
+
+/// Each router's state now: running (its name and port) or failed (why, and when it is
+/// tried again).
+fn router_states(p: &StatusParts) -> Vec<ps::RouterState> {
+    p.routers
+        .iter()
+        .map(|r| match &r.state {
+            crate::server::RouterNowState::Running { full_name, port } => ps::RouterState {
+                name: r.name.clone(),
+                state: "running".to_owned(),
+                full_name: Some(full_name.clone()),
+                port: Some(*port),
+                error: None,
+                retry_at: None,
+            },
+            crate::server::RouterNowState::Failed { error, retry_at } => ps::RouterState {
+                name: r.name.clone(),
+                state: "failed".to_owned(),
+                full_name: None,
+                port: None,
+                error: Some(error.clone()),
+                retry_at: Some(*retry_at),
+            },
+        })
+        .collect()
+}
+
+/// The media folder and its transfers.
+fn media_json(p: &StatusParts) -> Value {
+    json!({
+        "dir": p.media.dir,
+        "transfers": p.media.transfers.iter().map(|x| json!({
+            "way": x.way, "peer": x.peer, "file": x.file,
+            "size": x.size,
+            "done": x.done,
+            "state": x.state,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The services' states.
+fn services_of(p: &StatusParts) -> Vec<ps::ServiceState> {
+    p.services
+        .iter()
+        .map(|v| ps::ServiceState {
+            id: v.id.clone(),
+            kind: v.kind.to_owned(),
+            title: v.title.clone(),
+            runs: v.runs.name().to_owned(),
+            on: v.on,
+            auto: v.auto,
+            state: v.state.to_owned(),
+            restarts: v.restarts,
+            for_s: v.for_s,
+            line: v.line.clone().unwrap_or_default(),
+            by: v.by.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The video settings.
+fn video_settings(s: &crate::server::Settings) -> ps::VideoSettings {
+    let video = &s.video;
+    ps::VideoSettings {
+        threads: video.threads_text().unwrap_or_default(),
+        parallel_decode: video.parallel_decode_text().unwrap_or("").to_owned(),
+        encoding: video.encoding.map_or("", |x| x.name()).to_owned(),
+        decoding: video.decoding.map_or("", |x| x.name()).to_owned(),
+        ndi: video.ndi.map_or("", |x| x.name()).to_owned(),
+        precision: video.precision.map_or("", |x| x.setting_name()).to_owned(),
+        processor: video.processor.map_or("", |x| x.name()).to_owned(),
+        format: video.format.map_or("", |x| x.name()).to_owned(),
+    }
+}
+
+/// The site clock from its `<clock>` element `c`.
+fn clock_state(c: &Element) -> ps::ClockState {
+    ps::ClockState {
+        state: text(c, "state"),
+        locked: c.attr("locked") == Some("true"),
+        gm: text(c, "gm"),
+        offset_ns: c.attr("offset_ns").and_then(|v| v.parse::<f64>().ok()),
+        delay_ns: c.attr("delay_ns").and_then(|v| v.parse::<f64>().ok()),
+        rate_ppm: rate_ppm(c),
+        domain: text(c, "domain"),
+        ports: text(c, "ports"),
+        error: text(c, "error"),
+    }
+}
+
+/// What holds this machine in its site: each program, with why.
+fn sites_holds(p: &StatusParts) -> Vec<String> {
+    p.sites
+        .holds
+        .iter()
+        .map(|(app, why)| {
+            if why.is_empty() {
+                app.clone()
+            } else {
+                format!("{app}: {why}")
+            }
+        })
+        .collect()
+}
+
+/// The programs connected to the Node, with their registrations.
+fn programs_of(p: &StatusParts) -> Vec<ps::Program> {
+    p.clients
+        .iter()
+        .map(|c| ps::Program {
+            app: Some(c.client.app.clone()),
+            pid: Some(c.client.pid.to_string()),
+            user: Some(c.client.user.clone()),
+            exe: Some(c.client.exe.clone()),
+            approval: Some(c.approval.to_owned()),
+            since: Some(c.since),
+            registrations: c
+                .client
+                .regs
+                .values()
+                .map(|r| ps::Registration {
+                    kind: Some(r.kind.clone()),
+                    name: Some(r.name.clone()),
+                    port: r.port,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// The per-program approval rules.
+fn program_rules(s: &crate::server::Settings) -> Vec<ps::ProgramRule> {
+    s.programs
+        .iter()
+        .map(|r| ps::ProgramRule {
+            path: Some(r.path.clone()),
+            allow: r.allow,
+            app: Some(r.app.clone()),
+        })
+        .collect()
+}
+
+/// The site's name, `trial_name` the site being asked to join.
+fn site_name(p: &StatusParts, trial_name: &str) -> Option<String> {
+    let s = &p.settings;
+    p.sites
+        .remembered
+        .iter()
+        .find(|x| x.active && x.joined)
+        .map(|x| x.name.clone())
+        .or_else(|| {
+            let server = s.server.as_deref().unwrap_or("");
+            p.sites_found
+                .iter()
+                .find(|x| x.server() == server)
+                .map(|x| x.name.clone())
+                .or_else(|| Some(trial_name.to_owned()).filter(|n| !n.is_empty()))
+        })
+}
+
+/// The session agent's encoders that work, from its element `d`.
+fn encoders_json(d: &Element) -> Value {
+    json!({
+        "at": at_of(d),
+        "list": d.children_named("encoder").map(|x| json!({
+            "processor": x.attr("processor"), "codec": x.attr("codec"), "by": x.attr("by"),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The session's displays, from the session agent's element `d`.
+fn displays_json(d: &Element) -> Value {
+    json!({
+        "at": at_of(d),
+        "list": d.children_named("display").map(|x| {
+            let n = |k: &str| x.attr(k).and_then(|v| v.parse::<u32>().ok());
+            json!({
+                "id": x.attr("id"), "name": x.attr("name"), "width": n("width"),
+                "height": n("height"), "hz": n("hz").filter(|h| *h > 0),
+                "primary": x.attr("primary") == Some("true"), "position": n("position"),
+                "connector": x.attr("connector"),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// The programs with sound open in the session.
+fn audio_apps_json(p: &StatusParts) -> Value {
+    let a = &p.audio_apps;
+    json!({
+        "at": a.at,
+        "wanted": a.wanted,
+        "list": a.list.iter().map(|(exe, name, playing)| json!({
+            "exe": exe, "name": name, "playing": playing,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 #[cfg(test)]

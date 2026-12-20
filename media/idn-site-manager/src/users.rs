@@ -373,6 +373,7 @@ pub const POST_PATHS: &[&str] = &[
     "link_need",
     "api_key",
     "api_key_revoke",
+    "api_key_rename",
     "node",
     "apply",
     "apply_template",

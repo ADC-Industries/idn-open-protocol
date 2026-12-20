@@ -269,6 +269,7 @@ fn texture(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 
@@ -325,7 +326,7 @@ impl Renderer {
             .formats
             .iter()
             .copied()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .or_else(|| caps.formats.first().copied())
             .ok_or("the surface takes no format")?;
         // For games (`--game`, R.25 stage 2): each picture on the screen at once, a tear
@@ -843,6 +844,7 @@ impl Renderer {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let tv = tex.create_view(&Default::default());
         let pipes = self.thumb_pipes.as_ref().expect("made above");

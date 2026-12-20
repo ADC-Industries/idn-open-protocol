@@ -66,7 +66,7 @@ libc = "0.2"
 windows-service = "0.8"
 # The SQL module's ODBC (odbc32, always there).
 odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80"] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes",
     # The service and its helpers (the session agent's start after an update, power).
     "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading",

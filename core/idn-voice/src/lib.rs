@@ -78,8 +78,12 @@ pub trait Host: Send + Sync + 'static {
     fn session_user(&self, headers: &axum::http::HeaderMap) -> Option<User>;
     /// A site user's name and password checked, from `from` (counted as a login): the
     /// user, or why not.
-    fn login(&self, name: &str, password: &str, from: std::net::IpAddr)
-        -> Result<User, LoginRefused>;
+    fn login(
+        &self,
+        name: &str,
+        password: &str,
+        from: std::net::IpAddr,
+    ) -> Result<User, LoginRefused>;
     /// The site's users (Auth lists, the people to call).
     fn users(&self) -> Vec<User>;
     /// Into the Site Manager's audit.
@@ -120,6 +124,14 @@ pub trait Host: Send + Sync + 'static {
     /// [`VoiceConfig::urls`] (the Site Manager's public addresses and its tunnel's, as
     /// `https://HOST/voice`): asked each time handsets are told. None by default.
     fn public_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Where the door Voice's link is served on is reached from outside now (`host:port`,
+    /// the port as forwarded, which may not be the door's own: the Site Manager's public
+    /// QUIC addresses and the router's mapping, as machines are told them): among the
+    /// link's addresses handsets are told (§V.14), in place of a configured host's at the
+    /// door's port. Asked each second and when handsets are told. None by default.
+    fn link_addrs(&self) -> Vec<String> {
         Vec::new()
     }
 }
@@ -359,6 +371,10 @@ impl Voice {
                     std::thread::sleep(Duration::from_millis(250));
                     let Some(h) = weak.upgrade() else { return };
                     h.tick();
+                    // Each second: where the host's door is reached from outside.
+                    if n.is_multiple_of(4) {
+                        h.follow_link_addrs();
+                    }
                     // Each hour, from the first minute: what is past its retention.
                     if n % 14_400 == 240 {
                         prune(&h);
@@ -420,10 +436,7 @@ impl Voice {
         listener.set_nonblocking(true)?;
         let base = self.cfg.base.clone();
         let app = axum::Router::new().nest_service(&base, self.router());
-        let slots = idn_web::limits::ConnSlots::new(
-            HTTPS_CONNECTIONS,
-            HTTPS_PER_ADDRESS,
-        );
+        let slots = idn_web::limits::ConnSlots::new(HTTPS_CONNECTIONS, HTTPS_PER_ADDRESS);
         rt.spawn(async move {
             let Ok(l) = tokio::net::TcpListener::from_std(listener) else {
                 return;
@@ -445,7 +458,8 @@ impl Voice {
                 let (acceptor, app) = (acceptor.clone(), app.clone());
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let Ok(Ok(tls)) = tokio::time::timeout(HTTPS_HANDSHAKE, acceptor.accept(tcp)).await
+                    let Ok(Ok(tls)) =
+                        tokio::time::timeout(HTTPS_HANDSHAKE, acceptor.accept(tcp)).await
                     else {
                         return;
                     };
@@ -517,17 +531,26 @@ mod tests {
         w.read_exact(&mut got).await.unwrap();
         assert!(seen.last() > wrote);
         // Nothing more: the wait ends (bounded generously, whatever the host's load).
-        tokio::time::timeout(Duration::from_secs(30), seen.quiet(Duration::from_millis(50)))
-            .await
-            .expect("idle noticed");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            seen.quiet(Duration::from_millis(50)),
+        )
+        .await
+        .expect("idle noticed");
     }
 
     /// A password set again (a new hash) has another stamp; the same hash the same one.
     #[test]
     fn password_stamps_follow_the_stored_hash() {
         let a = password_stamp(b"$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA");
-        assert_eq!(a, password_stamp(b"$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA"));
-        assert_ne!(a, password_stamp(b"$argon2id$v=19$m=19456,t=2,p=1$b3RoZXI$aGFzaA"));
+        assert_eq!(
+            a,
+            password_stamp(b"$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA")
+        );
+        assert_ne!(
+            a,
+            password_stamp(b"$argon2id$v=19$m=19456,t=2,p=1$b3RoZXI$aGFzaA")
+        );
     }
 
     #[test]

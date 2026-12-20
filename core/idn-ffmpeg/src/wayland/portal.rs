@@ -78,17 +78,17 @@ pub fn remote_desktop_available() -> bool {
 async fn probe_remote_desktop() -> bool {
     {
         use ashpd::zbus;
-        let Ok(c) = zbus::connection::Builder::session().map(|b| b.internal_executor(true)) else {
+        let Ok(c) = zbus::connection::Builder::session().build().await else {
             return false;
         };
-        let Ok(c) = c.build().await else { return false };
         let Ok(p) = zbus::fdo::IntrospectableProxy::builder(&c)
             .destination("org.freedesktop.portal.Desktop")
-            .and_then(|b| b.path("/org/freedesktop/portal/desktop"))
+            .path("/org/freedesktop/portal/desktop")
+            .build()
+            .await
         else {
             return false;
         };
-        let Ok(p) = p.build().await else { return false };
         p.introspect()
             .await
             .is_ok_and(|x| x.contains("org.freedesktop.portal.RemoteDesktop"))
@@ -137,19 +137,17 @@ pub fn ask(restore: Option<&str>, pointer: bool) -> io::Result<Grant> {
                         let proxy = Screencast::new().await.map_err(e)?;
                         let session = proxy.create_session(Default::default()).await.map_err(e)?;
                         let modes = proxy.available_cursor_modes().await.map_err(e)?;
-                        let cursor = if pointer && modes.contains(CursorMode::Embedded) {
-                            CursorMode::Embedded
+                        let cursor = if pointer && modes.contains(CursorMode::EMBEDDED) {
+                            CursorMode::EMBEDDED
                         } else {
-                            CursorMode::Hidden
+                            CursorMode::HIDDEN
                         };
                         proxy
                             .select_sources(
                                 &session,
                                 SelectSourcesOptions::default()
                                     .set_cursor_mode(cursor)
-                                    .set_sources(ashpd::enumflags2::BitFlags::from(
-                                        SourceType::Monitor,
-                                    ))
+                                    .set_sources(SourceType::MONITOR)
                                     .set_multiple(false)
                                     .set_persist_mode(PersistMode::ExplicitlyRevoked)
                                     .set_restore_token(restore.as_deref()),
@@ -299,23 +297,23 @@ pub fn ask_with_control(restore: Option<&str>, pointer: bool) -> io::Result<(Gra
                     rd.select_devices(
                         &session,
                         SelectDevicesOptions::default()
-                            .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+                            .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
                             .set_persist_mode(PersistMode::ExplicitlyRevoked)
                             .set_restore_token(restore.as_deref()),
                     )
                     .await
                     .map_err(e)?;
                     let modes = cast.available_cursor_modes().await.map_err(e)?;
-                    let cursor = if pointer && modes.contains(CursorMode::Embedded) {
-                        CursorMode::Embedded
+                    let cursor = if pointer && modes.contains(CursorMode::EMBEDDED) {
+                        CursorMode::EMBEDDED
                     } else {
-                        CursorMode::Hidden
+                        CursorMode::HIDDEN
                     };
                     cast.select_sources(
                         &session,
                         SelectSourcesOptions::default()
                             .set_cursor_mode(cursor)
-                            .set_sources(ashpd::enumflags2::BitFlags::from(SourceType::Monitor))
+                            .set_sources(SourceType::MONITOR)
                             .set_multiple(false),
                     )
                     .await

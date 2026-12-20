@@ -2,15 +2,16 @@
 //! restoring them, to show they are whole and readable.
 //!
 //! Each copy is a folder `FOLDER/JOB/MACHINE/current` ([`crate::backup`]); every one under
-//! the plan's folder is checked (the library sync's `FOLDER/sync` left out), or only those
-//! of one job or one machine ([`Only`]):
+//! the plan's folder is checked (`FOLDER/sync`, which older versions wrote, left out), or
+//! only those of one job or one machine ([`Only`]):
 //!
 //! - its files are listed;
 //! - a copy carrying a library's index ([`READABLE_INDEX`], written just before each
 //!   library copy) has the index fetched into a temporary file and read: every item it
-//!   lists that the copy holds (not one of another indexed folder, `@NAME/…`, nor one whose
-//!   file isn't on that machine, `away`) must be there, of its size, and of its SHA-256
-//!   where the index knows it. An index that can't be fetched or read fails the copy;
+//!   lists that the copy holds (not one of another indexed folder, `@NAME/…`, nor one an
+//!   older version's index marks as not on that machine) must be there, of its size, and
+//!   of its SHA-256 where the index knows it. An index that can't be fetched or read fails
+//!   the copy;
 //! - every file is read back whole by rclone (its hash worked out from its bytes): one
 //!   that can't be read is `unreadable`. Without an index, the hash read is the one the
 //!   remote keeps for its files where it keeps one cheaply, and compared with it.
@@ -21,7 +22,6 @@
 //! of a second, and the job running is told to stop.
 
 use crate::backup::{READABLE_INDEX, wait_unless_stopped};
-use crate::sync_place::SYNC_FOLDER;
 use crate::{Rclone, Remote};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +36,8 @@ const LOOK_MOST: Duration = Duration::from_millis(500);
 pub const NAMED_MOST: usize = 50;
 /// The name the index is fetched under in the temporary folder.
 const INDEX_HERE: &str = "index-readable.json";
+/// The folder beside the copies that older versions kept other files in: never a copy.
+const OLD_SYNC_FOLDER: &str = "sync";
 
 /// What the check calls rclone with (its remote-control API): [`Rclone`], or a stand-in.
 pub trait Calls {
@@ -245,7 +247,7 @@ pub fn verify_with(
             let stored = r
                 .call("operations/fsinfo", &json!({ "fs": remote.fs(folder) }))
                 .ok()
-                .and_then(|i| crate::place::pick_hash(&i));
+                .and_then(|i| crate::rc::pick_hash(&i));
             for (n, c) in copies.iter().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     report.stopped = true;
@@ -300,7 +302,7 @@ fn run_job(
                 "core/stats-delete",
                 &json!({ "group": format!("job/{id}") }),
             );
-            return crate::place::job_result(method, &s).map_err(Halt::Failed);
+            return crate::rc::job_result(method, &s).map_err(Halt::Failed);
         }
     }
 }
@@ -342,7 +344,7 @@ fn dirs(
 }
 
 /// The copies under `folder` (`JOB/MACHINE` folders holding a `current`), as `only`
-/// narrows them; the library sync's folder left out.
+/// narrows them; [`OLD_SYNC_FOLDER`] left out.
 fn find_copies(
     r: &dyn Calls,
     remote: &Remote,
@@ -352,7 +354,7 @@ fn find_copies(
 ) -> Result<Vec<Found>, Halt> {
     let mut out = Vec::new();
     for job in dirs(r, remote, folder, stop)? {
-        if job == SYNC_FOLDER || (!only.job.is_empty() && job != only.job) {
+        if job == OLD_SYNC_FOLDER || (!only.job.is_empty() && job != only.job) {
             continue;
         }
         for machine in dirs(r, remote, &join(&[folder, job.as_str()]), stop)? {
@@ -539,9 +541,9 @@ fn read_index(
     index_items(&got?).map_err(Halt::Failed)
 }
 
-/// The items a library's readable index (`{"items": [{"path", "size", "sha256", "away"?},
-/// …], …}`) says its copy holds: not those of another indexed folder (`@NAME/…`), nor
-/// those whose file isn't on the machine (`away`).
+/// The items a library's readable index (`{"items": [{"path", "size", "sha256"}, …], …}`)
+/// says its copy holds: not those of another indexed folder (`@NAME/…`), nor those an
+/// older version's index marks as not held on its machine (`"away": true`).
 fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| idn_common::err::invalid_data(format!("not JSON: {e}")))?;

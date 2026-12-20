@@ -70,7 +70,7 @@ impl NodeFiles {
     pub fn new(state: &Path, cfg: Option<&FilesConfig>) -> NodeFiles {
         let root = state.join("files");
         let cfg = cfg.cloned().unwrap_or_default();
-        // Bytes per second: a number meant as MB/s stalls every transfer (lab N34).
+        // Bytes per second: a number meant as MB/s stalls every transfer.
         if let Some(r) = cfg.max_rate.filter(|r| *r > 0 && *r < RATE_FLOOR) {
             idn_open_protocol::log::log(&format!(
                 "files: [files] max_rate = {r} is bytes per second ({:.3} MB/s): transfers \

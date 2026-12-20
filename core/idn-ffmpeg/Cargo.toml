@@ -37,7 +37,7 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 # routes by the request's address (whep.rs).
 ring = { version = "0.17", optional = true }
 # Pictures the GPU decoded kept there (`gpu`, §E.27): the application's wgpu device.
-wgpu = { version = "30.0.1", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 
 # Wayland screens (R.19): the desktop's screen-share portal over D-Bus (MIT); PipeWire
 # itself is loaded at run time.
@@ -47,13 +47,13 @@ wgpu = { version = "30.0.1", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 # (remote_desktop: keyboard and mouse onto a shared Wayland screen, R.25.)
-ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screencast", "remote_desktop"], optional = true }
+ashpd = { version = "0.14.3", default-features = false, features = ["tokio", "screencast", "remote_desktop"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"], optional = true }
 libc = "0.2"
 
 # Thread priority for the converter threads (media/convert.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
 # Direct3D 12 decoding on the application's device (`gpu`, §E.27): wgpu's own version.
 # (Also this computer's displays by their identity, src/screens.rs: DXGI, GDI, DisplayConfig.)
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_Graphics_Gdi", "Win32_Devices_Display"] }

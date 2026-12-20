@@ -63,7 +63,7 @@ impl SiteManager {
         };
         let events_reset = events_after.is_some_and(|n| n != after);
         if events_reset {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: event stream: the application's cursor ({} of stream {}) isn't \
                  this journal's (stream {id}, newest {last}): sent from the start",
                 events_after.unwrap_or(0),
@@ -157,12 +157,7 @@ impl EventPump {
             _ = self.journal.changed() => {}
             () = self.handle.freed.notified() => {}
         }
-        loop {
-            match self.stored.try_recv() {
-                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
-                Err(_) => break,
-            }
-        }
+        while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = self.stored.try_recv() {}
     }
 }
 

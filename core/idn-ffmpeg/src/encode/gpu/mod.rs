@@ -86,11 +86,11 @@ pub(super) fn param_bytes(words: &[u32]) -> Vec<u8> {
 /// Waits (2 s at most) for the GPU to finish `sub`.
 pub(super) fn wait(
     hand: &idn_open_protocol::gpu::GpuHandIn,
-    sub: wgpu::SubmissionIndex,
+    sub: Option<wgpu::SubmissionIndex>,
 ) -> io::Result<()> {
     hand.device
         .poll(wgpu::PollType::Wait {
-            submission_index: Some(sub),
+            submission_index: sub,
             timeout: Some(std::time::Duration::from_secs(2)),
         })
         .map_err(crate::gpu_convert::err)?;

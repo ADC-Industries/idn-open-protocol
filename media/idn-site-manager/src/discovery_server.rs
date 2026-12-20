@@ -151,6 +151,127 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // (The program's own format, when it set one first, stays.)
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     let mut args = idn_open_protocol::cli::Args::new(USAGE);
+    let Options {
+        port,
+        mut trust_dir,
+        passphrase,
+        restore,
+        keep_api_keys,
+        keep_login_tokens,
+        setup,
+        node_run,
+        link,
+        cli,
+        panel_port,
+        panel,
+        announce,
+        password_file,
+    } = options(&mut args);
+    // The program on its own is always a Site Manager: its service's folder unless named.
+    if standalone && trust_dir.is_none() {
+        let d = crate::link::default_data_dir();
+        crate::link::private_volume(&d)?;
+        trust_dir = Some(d.to_string_lossy().into_owned());
+    }
+    let passphrase = passphrase
+        .filter(|p| !p.is_empty())
+        .or_else(crate::config::passphrase);
+    if passphrase.is_some() && trust_dir.is_none() {
+        args.fail("--passphrase needs --trust-dir");
+    }
+    // A backup (idn-site-manager.md §SM.8): restored from the command line, or staged by the
+    // panel at the last run, before the authority opens its keys.
+    let restored = restore_first(
+        &args,
+        &trust_dir,
+        &restore,
+        keep_api_keys,
+        keep_login_tokens,
+    )?;
+    if setup && trust_dir.is_none() {
+        args.fail("--setup needs --trust-dir or --site-manager");
+    }
+    let Some(d) = trust_dir else {
+        // A discovery server alone (no site).
+        return discovery_alone(port);
+    };
+    let dir = std::path::PathBuf::from(&d);
+    // Set up and stop (the carrier's install step, before the IDN Node runs it): the keys are made; the
+    // site password from the environment, never a command line.
+    // As at a start: a staged backup put in place, and after a restore this machine's
+    // certificate from the restored keys.
+    if setup {
+        return set_up(&dir, &d, passphrase, restored);
+    }
+    // The site password: from a file, then (a container or a service) from the environment
+    // at each start, which wins (the file's left the environment's out).
+    // The example's placeholder (an old compose file) isn't a password (
+    // the published one let anyone on the network in). Both set by the start, the one way
+    // (§SM.3.5): a changed password withdraws the administrator's tokens; the file's was
+    // written here before, and withdrew none.
+    let from_file = password_from_file(&password_file)?;
+    let env = if node_run {
+        None
+    } else {
+        crate::env_site_password()
+    };
+    let password = start_password(env, from_file);
+    let config = crate::config::SmConfig::load(&dir, &cli, false)?;
+    let link = if link {
+        println!("{}", config.describe());
+        Some(config.link_component()?)
+    } else {
+        None
+    };
+    let site = crate::host::start(
+        crate::host::Config {
+            passphrase,
+            discovery_port: port,
+            api_port: panel.then_some(panel_port),
+            announce,
+            // A new site run by the IDN Node (idn-site-manager.md §SM.2.2).
+            open_new_site: node_run.then_some(Duration::from_secs(1800)),
+            password,
+            restored,
+            ..config.host_config(link)
+        },
+        |line| println!("{line}"),
+    )?;
+    let a = site.authority().clone();
+    // Operator commands on stdin. Without a console (stdin closed), it keeps serving
+    // until SIGTERM or Ctrl-C, then stops: the link's machines told, its store closed
+    // (§SM.2.5).
+    let rx = inputs(true);
+    console(&a, &site, &dir, &rx);
+    // (The authority's handle let go first: it holds the site's database, which the stop
+    // waits to see closed.)
+    drop(a);
+    println!("stopping");
+    site.stop();
+    println!("stopped");
+    Ok(())
+}
+
+/// The command line's options, as [`run`] reads them.
+struct Options {
+    port: u16,
+    trust_dir: Option<String>,
+    passphrase: Option<String>,
+    restore: Option<String>,
+    keep_api_keys: bool,
+    keep_login_tokens: bool,
+    setup: bool,
+    node_run: bool,
+    link: bool,
+    cli: crate::config::CommandLine,
+    panel_port: u16,
+    panel: bool,
+    announce: bool,
+    password_file: Option<String>,
+}
+
+/// The options read from the command line (a wrong one stops the program, with the usage).
+fn options(args: &mut idn_open_protocol::cli::Args) -> Options {
     let mut port = idn_open_protocol::discovery::ds::DEFAULT_PORT;
     let (mut trust_dir, mut passphrase) = (None::<String>, None::<String>);
     let mut restore = None::<String>;
@@ -159,8 +280,6 @@ fn run(standalone: bool) -> std::io::Result<()> {
     let mut setup = false;
     // Run by the IDN Node (`--site-manager`).
     let mut node_run = false;
-    // A backup put in place at this start (the console's or the panel's).
-    let mut restored = false;
     // The link component (§SM.2.5), wherever there is a site.
     let mut link = true;
     // The command line's layer of the settings (crate::config).
@@ -201,23 +320,38 @@ fn run(standalone: bool) -> std::io::Result<()> {
             s => args.fail(&format!("unexpected argument: {s}")),
         }
     }
-    // The program on its own is always a Site Manager: its service's folder unless named.
-    if standalone && trust_dir.is_none() {
-        let d = crate::link::default_data_dir();
-        crate::link::private_volume(&d)?;
-        trust_dir = Some(d.to_string_lossy().into_owned());
+    Options {
+        port,
+        trust_dir,
+        passphrase,
+        restore,
+        keep_api_keys,
+        keep_login_tokens,
+        setup,
+        node_run,
+        link,
+        cli,
+        panel_port,
+        panel,
+        announce,
+        password_file,
     }
-    let passphrase = passphrase
-        .filter(|p| !p.is_empty())
-        .or_else(crate::config::passphrase);
-    if passphrase.is_some() && trust_dir.is_none() {
-        args.fail("--passphrase needs --trust-dir");
-    }
-    // A backup (idn-site-manager.md §SM.8): restored from the command line, or staged by the
-    // panel at the last run, before the authority opens its keys.
-    if let Some(d) = &trust_dir {
+}
+
+/// The backup named with `--restore`, then the one the panel staged, put in the site's
+/// folder: whether one was.
+fn restore_first(
+    args: &idn_open_protocol::cli::Args,
+    trust_dir: &Option<String>,
+    restore: &Option<String>,
+    keep_api_keys: bool,
+    keep_login_tokens: bool,
+) -> std::io::Result<bool> {
+    // A backup put in place at this start (the console's or the panel's).
+    let mut restored = false;
+    if let Some(d) = trust_dir {
         let dir = std::path::Path::new(d);
-        if let Some(f) = &restore {
+        if let Some(f) = restore {
             let data = std::fs::read(f)?;
             let pass = idn_common::switches::secret_or_ask(
                 "IDN_BACKUP_PASSPHRASE",
@@ -258,63 +392,63 @@ fn run(standalone: bool) -> std::io::Result<()> {
     } else if restore.is_some() {
         args.fail("--restore needs --trust-dir");
     }
-    if setup && trust_dir.is_none() {
-        args.fail("--setup needs --trust-dir or --site-manager");
+    Ok(restored)
+}
+
+/// A discovery server alone (no site), until a stop.
+fn discovery_alone(port: u16) -> std::io::Result<()> {
+    let server = idn_open_protocol::discovery::DiscoveryServer::start(port)?;
+    println!("discovery server listening on port {}", server.port());
+    let rx = inputs(false);
+    while next_line(&rx).is_some() {}
+    drop(server);
+    println!("discovery server stopped");
+    Ok(())
+}
+
+/// `--setup`: the site's keys made in `dir` (and the site password from the environment),
+/// then the program stops.
+fn set_up(
+    dir: &std::path::Path,
+    d: &str,
+    passphrase: Option<String>,
+    restored: bool,
+) -> std::io::Result<()> {
+    // On Postgres the site CA is the database's: set up here, without the store putting
+    // the folder back first, a new CA would be made and later overwrite the real one.
+    if idn_store::Backend::env_is_postgres() {
+        return Err(idn_common::err::invalid_input(
+            "--setup: the state is in Postgres (IDN_STORE): start the Site Manager \
+             instead (it makes the site CA in the database at its first start)",
+        ));
     }
-    let Some(d) = trust_dir else {
-        // A discovery server alone (no site).
-        let server = idn_open_protocol::discovery::DiscoveryServer::start(port)?;
-        println!("discovery server listening on port {}", server.port());
-        let rx = inputs(false);
-        while next_line(&rx).is_some() {}
-        drop(server);
-        println!("discovery server stopped");
-        return Ok(());
-    };
-    let dir = std::path::PathBuf::from(&d);
-    // Set up and stop (the carrier's install step, before the IDN Node runs it): the keys are made; the
-    // site password from the environment, never a command line.
-    // As at a start: a staged backup put in place, and after a restore this machine's
-    // certificate from the restored keys.
-    if setup {
-        // On Postgres the site CA is the database's: set up here, without the store putting
-        // the folder back first, a new CA would be made and later overwrite the real one.
-        if idn_store::Backend::env_is_postgres() {
-            return Err(idn_common::err::invalid_input(
-                "--setup: the state is in Postgres (IDN_STORE): start the Site Manager \
-                 instead (it makes the site CA in the database at its first start)",
-            ));
-        }
-        // The site's options in its one settings store (§SM.5.4), as at a start: a staged
-        // backup put in place first (it holds the store's file).
-        std::fs::create_dir_all(&dir)?;
-        let mut restored = restored;
-        if crate::site_lists::apply_staged(&dir)? {
-            println!("restored the backup the panel staged");
-            restored = true;
-        }
-        let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
-        let settings = crate::site_settings::SiteSettings::open(&store)?;
-        let a =
-            crate::host::open_authority(&dir, passphrase, restored, None, &settings, &|line| {
-                println!("{line}")
-            })?;
-        // The one way (§SM.3.5): a changed password withdraws the administrator's tokens
-        // (a restored site's included), the same one nothing.
-        if let Some(p) = crate::env_site_password() {
-            crate::users::set_site_password(&a, &dir, &store, &p)?;
-            println!("site password set");
-        }
-        println!("site set up in {d}");
-        return Ok(());
+    // The site's options in its one settings store (§SM.5.4), as at a start: a staged
+    // backup put in place first (it holds the store's file).
+    std::fs::create_dir_all(dir)?;
+    let mut restored = restored;
+    if crate::site_lists::apply_staged(dir)? {
+        println!("restored the backup the panel staged");
+        restored = true;
     }
-    // The site password: from a file, then (a container or a service) from the environment
-    // at each start, which wins (the file's left the environment's out).
-    // The example's placeholder (an old compose file) isn't a password (
-    // the published one let anyone on the network in). Both set by the start, the one way
-    // (§SM.3.5): a changed password withdraws the administrator's tokens; the file's was
-    // written here before, and withdrew none.
-    let from_file = match &password_file {
+    let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
+    let settings = crate::site_settings::SiteSettings::open(&store)?;
+    let a = crate::host::open_authority(dir, passphrase, restored, None, &settings, &|line| {
+        println!("{line}")
+    })?;
+    // The one way (§SM.3.5): a changed password withdraws the administrator's tokens
+    // (a restored site's included), the same one nothing.
+    if let Some(p) = crate::env_site_password() {
+        crate::users::set_site_password(&a, dir, &store, &p)?;
+        println!("site password set");
+    }
+    println!("site set up in {d}");
+    Ok(())
+}
+
+/// The site password from `--panel-password-file`, when named (one too short stops the
+/// start).
+fn password_from_file(password_file: &Option<String>) -> std::io::Result<Option<String>> {
+    Ok(match password_file {
         Some(f) => {
             let p = std::fs::read_to_string(f)?;
             let p = p.lines().next().unwrap_or("").trim().to_owned();
@@ -329,212 +463,218 @@ fn run(standalone: bool) -> std::io::Result<()> {
             Some(p)
         }
         None => None,
-    };
-    let env = if node_run {
-        None
-    } else {
-        crate::env_site_password()
-    };
-    let password = start_password(env, from_file);
-    let config = crate::config::SmConfig::load(&dir, &cli, false)?;
-    let link = if link {
-        println!("{}", config.describe());
-        Some(config.link_component()?)
-    } else {
-        None
-    };
-    let site = crate::host::start(
-        crate::host::Config {
-            passphrase,
-            discovery_port: port,
-            api_port: panel.then_some(panel_port),
-            announce,
-            // A new site run by the IDN Node (idn-site-manager.md §SM.2.2).
-            open_new_site: node_run.then_some(Duration::from_secs(1800)),
-            password,
-            restored,
-            ..config.host_config(link)
-        },
-        |line| println!("{line}"),
-    )?;
-    let a = site.authority().clone();
-    // Operator commands on stdin. Without a console (stdin closed), it keeps serving
-    // until SIGTERM or Ctrl-C, then stops: the link's machines told, its store closed
-    // (§SM.2.5).
-    let rx = inputs(true);
+    })
+}
+
+/// The operator's commands typed on the console, one per line, until a stop.
+fn console(
+    a: &idn_authority::Authority,
+    site: &crate::host::Handle,
+    dir: &std::path::Path,
+    rx: &mpsc::Receiver<Input>,
+) {
     // A stop that came while a command waited for its next line.
     let mut stopping = false;
-    while !stopping && let Some(line) = next_line(&rx) {
+    while !stopping && let Some(line) = next_line(rx) {
         let w: Vec<&str> = line.split_whitespace().collect();
-        let r: std::io::Result<()> = match w.as_slice() {
-            [] => Ok(()),
-            ["pairing"] => {
-                a.open_pairing(Duration::from_secs(120));
-                println!("pairing window open for 120 s");
-                Ok(())
-            }
-            ["pairing", s] => match s.parse::<u64>() {
-                Ok(n) => {
-                    a.open_pairing(Duration::from_secs(n));
-                    println!("pairing window open for {n} s");
-                    Ok(())
-                }
-                Err(_) => Err(std::io::Error::other("pairing SECONDS")),
-            },
-            ["close"] => {
-                a.close_pairing();
-                println!("pairing window closed");
-                Ok(())
-            }
-            ["pending"] => {
-                for r in a.pending() {
-                    println!(
-                        "  {}  {:?} ({}) code {} fingerprint {}",
-                        r.id,
-                        r.name,
-                        r.kind,
-                        idn_open_protocol::trust::show_code(&r.code),
-                        r.fingerprint
-                    );
-                }
-                Ok(())
-            }
-            ["devices"] => {
-                for d in a.devices() {
-                    println!(
-                        "  {}  {:?} ({}){}{}",
-                        d.fingerprint,
-                        d.name,
-                        d.kind,
-                        if d.revoked { " REVOKED" } else { "" },
-                        if d.online { " online" } else { "" }
-                    );
-                }
-                Ok(())
-            }
-            // The changes the API makes, made through it as the built-in administrator:
-            // checked, audited and sent to the store's copy of the folder as theirs, the
-            // same rules (a revoke lists the machine for good; one that left the site
-            // included).
-            ["approve", id] => id
-                .parse()
-                .map_err(|_| std::io::Error::other("approve ID"))
-                .and_then(|id| as_admin(&site, &SiteCommand::Approve { id, name: None })),
-            ["deny", id] => id
-                .parse()
-                .map_err(|_| std::io::Error::other("deny ID"))
-                .and_then(|id| as_admin(&site, &SiteCommand::Deny { id })),
-            ["revoke", fp] => as_admin(
-                &site,
-                &SiteCommand::Revoke {
-                    fingerprint: (*fp).to_owned(),
-                },
-            ),
-            ["clear", fp] => as_admin(
-                &site,
-                &SiteCommand::Clear {
-                    fingerprint: (*fp).to_owned(),
-                },
-            ),
-            // Site-wide options (§E.20): set KEY VALUE [device FP | output NAME | input NAME],
-            // kept in the site's one settings store (§SM.5.4).
-            ["options"] => site.settings().options().map(|o| {
-                println!("  version {}", o.version);
-                for (scope, k, v) in o.entries() {
-                    let where_ = match scope {
-                        OptionScope::Site => "site".to_owned(),
-                        OptionScope::Device(fp) => format!("device {fp}"),
-                        OptionScope::Output(n) => format!("output {n:?}"),
-                        OptionScope::Input(n) => format!("input {n:?}"),
-                    };
-                    println!("  {where_}: {k} = {v}");
-                }
-            }),
-            // Everything the site sets for its machines, by scope (§SM.5.4): the options,
-            // the module files (by name) and the templates (by name).
-            ["settings"] => site.settings().entries().map(|all| {
-                for e in all {
-                    let shown = match e.kind {
-                        crate::site_settings::Kind::Option => format!("{} = {}", e.name, e.value),
-                        _ => e.name.clone(),
-                    };
-                    println!("  {} {}: {shown}", e.kind.name(), e.scope.text());
-                }
-            }),
-            // "Require encryption" blocks every NDI device: repeated with `confirm` to apply.
-            ["set", "secure.require", "true", rest @ ..] if rest.last() != Some(&"confirm") => {
-                println!(
-                    "Requiring encryption blocks ALL NDI devices (NDI cameras, monitors, NDI Tools and other NDI\n\
-                     software) on the machines it covers; only IDN devices that can encrypt stay connected.\n\
-                     To apply it, type the same command with \"confirm\" at the end."
-                );
-                Ok(())
-            }
-            ["set", key, value, rest @ ..] => {
-                let rest = rest.strip_suffix(&["confirm"]).unwrap_or(rest);
-                option_scope(rest).and_then(|sc| {
-                    a.set_option(&sc, key, value)
-                        .map(|v| println!("version {v}"))
-                })
-            }
-            ["unset", key, rest @ ..] => option_scope(rest)
-                .and_then(|sc| a.unset_option(&sc, key).map(|v| println!("version {v}"))),
-            ["panel-password", rest @ ..] if !rest.is_empty() => as_admin(
-                &site,
-                &SiteCommand::Password {
-                    password: rest.join(" "),
-                },
-            )
-            .map(|()| println!("site password set; log in with it")),
-            // A backup of the site (idn-site-manager.md §SM.8): its passphrase from
-            // IDN_BACKUP_PASSPHRASE as a restore takes it (rather than asking for it
-            // anyway), else on the next line.
-            ["backup", file] => {
-                // (Not `switches::secret_or_ask`: the console's thread holds standard
-                // input's lock for its whole run; a second reader would wait on it for ever.)
-                let l = match idn_common::switches::value("IDN_BACKUP_PASSPHRASE") {
-                    Some(p) => Some(p),
-                    None => {
-                        println!("the backup's passphrase (at least 8 characters):");
-                        // From the console's own reader (it holds what was typed ahead).
-                        next_line(&rx)
-                    }
-                };
-                let Some(l) = l else {
-                    stopping = true;
-                    continue;
-                };
-                Ok(()).and_then(|()| {
-                    let b = crate::backups::make(
-                        &dir,
-                        crate::BACKUP_SKIP,
-                        l.trim_end_matches(['\r', '\n']),
-                    )?;
-                    std::fs::write(file, &b)?;
-                    println!(
-                        "backup written to {file} ({} KB); keep it and its passphrase safe",
-                        b.len() / 1024 + 1
-                    );
-                    Ok(())
-                })
-            }
-            ["help"] => {
-                println!("{USAGE}");
-                Ok(())
-            }
-            _ => Err(std::io::Error::other("unknown command (try help)")),
+        let Some(r) = command(w.as_slice(), a, site, dir, rx) else {
+            stopping = true;
+            continue;
         };
         if let Err(e) = r {
             println!("error: {e}");
         }
     }
-    // (The authority's handle let go first: it holds the site's database, which the stop
-    // waits to see closed.)
-    drop(a);
-    println!("stopping");
-    site.stop();
-    println!("stopped");
-    Ok(())
+}
+
+/// One console command, its words `w`: what it did, or `None` when a stop came while it
+/// waited for its next line.
+fn command(
+    w: &[&str],
+    a: &idn_authority::Authority,
+    site: &crate::host::Handle,
+    dir: &std::path::Path,
+    rx: &mpsc::Receiver<Input>,
+) -> Option<std::io::Result<()>> {
+    Some(match w {
+        [] => Ok(()),
+        ["pairing"] => {
+            a.open_pairing(Duration::from_secs(120));
+            println!("pairing window open for 120 s");
+            Ok(())
+        }
+        ["pairing", s] => match s.parse::<u64>() {
+            Ok(n) => {
+                a.open_pairing(Duration::from_secs(n));
+                println!("pairing window open for {n} s");
+                Ok(())
+            }
+            Err(_) => Err(std::io::Error::other("pairing SECONDS")),
+        },
+        ["close"] => {
+            a.close_pairing();
+            println!("pairing window closed");
+            Ok(())
+        }
+        ["pending"] => {
+            print_pending(a);
+            Ok(())
+        }
+        ["devices"] => {
+            print_devices(a);
+            Ok(())
+        }
+        // The changes the API makes, made through it as the built-in administrator:
+        // checked, audited and sent to the store's copy of the folder as theirs, the
+        // same rules (a revoke lists the machine for good; one that left the site
+        // included).
+        ["approve", id] => id
+            .parse()
+            .map_err(|_| std::io::Error::other("approve ID"))
+            .and_then(|id| as_admin(site, &SiteCommand::Approve { id, name: None })),
+        ["deny", id] => id
+            .parse()
+            .map_err(|_| std::io::Error::other("deny ID"))
+            .and_then(|id| as_admin(site, &SiteCommand::Deny { id })),
+        ["revoke", fp] => as_admin(
+            site,
+            &SiteCommand::Revoke {
+                fingerprint: (*fp).to_owned(),
+            },
+        ),
+        ["clear", fp] => as_admin(
+            site,
+            &SiteCommand::Clear {
+                fingerprint: (*fp).to_owned(),
+            },
+        ),
+        // Site-wide options (§E.20): set KEY VALUE [device FP | output NAME | input NAME],
+        // kept in the site's one settings store (§SM.5.4).
+        ["options"] => print_options(site),
+        // Everything the site sets for its machines, by scope (§SM.5.4): the options,
+        // the module files (by name) and the templates (by name).
+        ["settings"] => print_settings(site),
+        // "Require encryption" blocks every NDI device: repeated with `confirm` to apply.
+        ["set", "secure.require", "true", rest @ ..] if rest.last() != Some(&"confirm") => {
+            println!(
+                "Requiring encryption blocks ALL NDI devices (NDI cameras, monitors, NDI Tools and other NDI\n\
+                 software) on the machines it covers; only IDN devices that can encrypt stay connected.\n\
+                 To apply it, type the same command with \"confirm\" at the end."
+            );
+            Ok(())
+        }
+        ["set", key, value, rest @ ..] => {
+            let rest = rest.strip_suffix(&["confirm"]).unwrap_or(rest);
+            option_scope(rest).and_then(|sc| {
+                a.set_option(&sc, key, value)
+                    .map(|v| println!("version {v}"))
+            })
+        }
+        ["unset", key, rest @ ..] => option_scope(rest)
+            .and_then(|sc| a.unset_option(&sc, key).map(|v| println!("version {v}"))),
+        ["panel-password", rest @ ..] if !rest.is_empty() => as_admin(
+            site,
+            &SiteCommand::Password {
+                password: rest.join(" "),
+            },
+        )
+        .map(|()| println!("site password set; log in with it")),
+        // A backup of the site (idn-site-manager.md §SM.8): its passphrase from
+        // IDN_BACKUP_PASSPHRASE as a restore takes it (rather than asking for it
+        // anyway), else on the next line.
+        ["backup", file] => return backup(file, dir, rx),
+        ["help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => Err(std::io::Error::other("unknown command (try help)")),
+    })
+}
+
+/// `pending`: the join requests with their codes.
+fn print_pending(a: &idn_authority::Authority) {
+    for r in a.pending() {
+        println!(
+            "  {}  {:?} ({}) code {} fingerprint {}",
+            r.id,
+            r.name,
+            r.kind,
+            idn_open_protocol::trust::show_code(&r.code),
+            r.fingerprint
+        );
+    }
+}
+
+/// `devices`: the enrolled devices.
+fn print_devices(a: &idn_authority::Authority) {
+    for d in a.devices() {
+        println!(
+            "  {}  {:?} ({}){}{}",
+            d.fingerprint,
+            d.name,
+            d.kind,
+            if d.revoked { " REVOKED" } else { "" },
+            if d.online { " online" } else { "" }
+        );
+    }
+}
+
+/// `options`: the site's options, by scope.
+fn print_options(site: &crate::host::Handle) -> std::io::Result<()> {
+    site.settings().options().map(|o| {
+        println!("  version {}", o.version);
+        for (scope, k, v) in o.entries() {
+            let where_ = match scope {
+                OptionScope::Site => "site".to_owned(),
+                OptionScope::Device(fp) => format!("device {fp}"),
+                OptionScope::Output(n) => format!("output {n:?}"),
+                OptionScope::Input(n) => format!("input {n:?}"),
+            };
+            println!("  {where_}: {k} = {v}");
+        }
+    })
+}
+
+/// `settings`: everything the site sets, by scope.
+fn print_settings(site: &crate::host::Handle) -> std::io::Result<()> {
+    site.settings().entries().map(|all| {
+        for e in all {
+            let shown = match e.kind {
+                crate::site_settings::Kind::Option => format!("{} = {}", e.name, e.value),
+                _ => e.name.clone(),
+            };
+            println!("  {} {}: {shown}", e.kind.name(), e.scope.text());
+        }
+    })
+}
+
+/// `backup FILE`: a backup of the site written to `file`; `None` when a stop came while it
+/// waited for the passphrase.
+fn backup(
+    file: &str,
+    dir: &std::path::Path,
+    rx: &mpsc::Receiver<Input>,
+) -> Option<std::io::Result<()>> {
+    // (Not `switches::secret_or_ask`: the console's thread holds standard
+    // input's lock for its whole run; a second reader would wait on it for ever.)
+    let l = match idn_common::switches::value("IDN_BACKUP_PASSPHRASE") {
+        Some(p) => Some(p),
+        None => {
+            println!("the backup's passphrase (at least 8 characters):");
+            // From the console's own reader (it holds what was typed ahead).
+            next_line(rx)
+        }
+    };
+    let l = l?;
+    Some(Ok(()).and_then(|()| {
+        let b = crate::backups::make(dir, crate::BACKUP_SKIP, l.trim_end_matches(['\r', '\n']))?;
+        std::fs::write(file, &b)?;
+        println!(
+            "backup written to {file} ({} KB); keep it and its passphrase safe",
+            b.len() / 1024 + 1
+        );
+        Ok(())
+    }))
 }
 
 /// A console command run as the built-in administrator through the API's one path

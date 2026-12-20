@@ -22,7 +22,8 @@ struct SiteStatus {
 #[serde(default)]
 struct Reach {
     quic: bool,
-    public: Option<String>,
+    /// The public `host:port` addresses set, in the order machines try them.
+    public: Vec<String>,
     stun: Vec<String>,
     learned: Option<String>,
     learned_ms: i64,
@@ -182,7 +183,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
     }
 
     /// The door through the public address: a QUIC handshake started from this machine
-    /// at the mapped, forwarded and STUN-seen addresses in turn, until one answers.
+    /// at the mapped, set and STUN-seen addresses in turn, until one answers.
     fn door_check(&self, r: &Reach, fact: &mut OffSiteFact) -> Check {
         let g = Group::OffSite;
         let title = "Door from outside";
@@ -230,7 +231,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
         let port = r
             .mapped
             .as_deref()
-            .or(r.public.as_deref())
+            .or(r.public.first().map(String::as_str))
             .and_then(|a| a.rsplit_once(':'))
             .map_or(
                 idn_common::ports::SITE_MANAGER_QUIC.to_string(),
@@ -263,11 +264,11 @@ fn public_check(r: &Reach) -> Check {
     if let Some(a) = &r.learned_v4 {
         seen.push(format!("{a} ({})", ago(now, r.learned_v4_ms)));
     }
-    let forwarded = r
-        .public
-        .as_ref()
-        .map(|p| format!("; the administrator forwarded {p}"))
-        .unwrap_or_default();
+    let forwarded = if r.public.is_empty() {
+        String::new()
+    } else {
+        format!("; the administrator set {}", r.public.join(", "))
+    };
     match (seen.is_empty(), &r.stun_error) {
         (false, None) => Check::new(
             g,
@@ -291,7 +292,7 @@ fn public_check(r: &Reach) -> Check {
             g,
             id,
             title,
-            if r.public.is_some() {
+            if !r.public.is_empty() {
                 Status::Warning
             } else {
                 Status::Failed
@@ -299,7 +300,7 @@ fn public_check(r: &Reach) -> Check {
             format!("STUN didn't say the public address ({e}){forwarded}"),
         )
         .fix(STUN_FIX),
-        (true, None) if r.stun.is_empty() && r.public.is_none() => Check::new(
+        (true, None) if r.stun.is_empty() && r.public.is_empty() => Check::new(
             g,
             id,
             title,
@@ -307,7 +308,7 @@ fn public_check(r: &Reach) -> Check {
             "no STUN servers and no forwarded address: the Site Manager doesn't know its public address, so machines off site can't punch through to it",
         )
         .fix("Set STUN servers (the defaults are fine) or the forwarded address in the Site Manager's settings."),
-        (true, None) if r.public.is_some() => Check::new(
+        (true, None) if !r.public.is_empty() => Check::new(
             g,
             id,
             title,
@@ -358,9 +359,15 @@ fn port_check(r: &Reach) -> Check {
             None => c,
         };
     }
-    if let Some(p) = &r.public {
+    if !r.public.is_empty() {
         // (Whether it really forwards: the door check below.)
-        return Check::new(g, id, title, Status::Ok, format!("forwarded by hand: {p}"));
+        return Check::new(
+            g,
+            id,
+            title,
+            Status::Ok,
+            format!("set by hand: {}", r.public.join(", ")),
+        );
     }
     if r.portmap {
         let why = r.portmap_error.as_deref().unwrap_or("no answer yet");
@@ -537,12 +544,15 @@ fn service_checks(r: &Reach) -> Vec<Check> {
 }
 
 /// The addresses to try the door at, in order, each once: the router's mapping, the
-/// forwarded one, the public ones STUN saw.
+/// ones set (in their order), the public ones STUN saw.
 fn door_addresses(r: &Reach) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for a in [&r.mapped, &r.public, &r.learned_v4, &r.learned]
-        .into_iter()
-        .flatten()
+    for a in r
+        .mapped
+        .iter()
+        .chain(&r.public)
+        .chain(&r.learned_v4)
+        .chain(&r.learned)
     {
         if !out.contains(a) {
             out.push(a.clone());
@@ -714,6 +724,22 @@ mod tests {
         assert_eq!(port_check(&m.reach).status, Status::Warning);
         // No STUN and nothing forwarded.
         assert_eq!(public_check(&site(json!({})).reach).status, Status::Warning);
+    }
+
+    /// Several public addresses set: shown, and tried after the mapping in their order.
+    #[test]
+    fn several_public_addresses_are_shown_and_tried_in_order() {
+        let s = site(json!({"reach": {
+            "quic": true, "public": ["10.8.0.1:29206", "203.0.113.5:29206"],
+            "mapped": "203.0.113.5:29206"}}));
+        let r = &s.reach;
+        assert_eq!(door_addresses(r), ["203.0.113.5:29206", "10.8.0.1:29206"]);
+        let p = public_check(r);
+        assert!(
+            p.explanation.contains("10.8.0.1:29206, 203.0.113.5:29206"),
+            "{}",
+            p.explanation
+        );
     }
 
     /// The probe: something answering QUIC counts (here a QUIC server with another ALPN,

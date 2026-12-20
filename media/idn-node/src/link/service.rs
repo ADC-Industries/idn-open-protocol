@@ -26,6 +26,7 @@ use crate::link::client::{LinkClient, LinkConfig};
 use crate::link::modules::Supervisor;
 use crate::link::sites::SiteStore;
 use idn_common::sync::LockOk as _;
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -157,7 +158,28 @@ impl Running {
             .as_ref()
             .map(|s| s.supervisor.clone())
     }
+
+    /// Reads the SQL module's queries and their states (idn-node.md §N.47.6.4) for the
+    /// Node's status: reached through the slot, so the Node's core keeps no module alive;
+    /// empty while the modules aren't running.
+    pub fn sql_reader(&self) -> SqlStates {
+        let weak = Arc::downgrade(&self.0);
+        Arc::new(move || {
+            let Some(slot) = weak.upgrade() else {
+                return BTreeMap::new();
+            };
+            let sup = slot
+                .lock_ok()
+                .started
+                .as_ref()
+                .map(|s| s.supervisor.clone());
+            sup.map(|s| s.sql_states()).unwrap_or_default()
+        })
+    }
 }
+
+/// Reads the SQL module's queries and their states ([`Running::sql_reader`]).
+pub type SqlStates = Arc<dyn Fn() -> BTreeMap<String, crate::link::sql::QueryState> + Send + Sync>;
 
 impl Drop for Running {
     fn drop(&mut self) {

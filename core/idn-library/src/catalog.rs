@@ -97,14 +97,8 @@ pub struct Item {
     /// When it was last fetched or played from the library, Unix seconds (kept to the
     /// hour); 0 not known.
     pub used: u64,
-    /// Its file isn't on the library's machine (yet): an item another campus shares whose
-    /// bytes haven't come. Said as `"state": "not_local"` (else `"local"`).
-    pub away: bool,
-    /// Not here and over this library's sync size limit (`sync_max_mb`): its file is
-    /// fetched only when pinned or asked for, never on its own.
-    pub too_big: bool,
-    /// It stays on this campus, never synced whatever set it is in: a recording, or a
-    /// file in the library's `Exports/` ([`index::EXPORTS`]).
+    /// A recording, or a file in the library's `Exports/` ([`index::EXPORTS`]): known
+    /// from its place.
     pub local_only: bool,
     /// Seconds (video and sound), when known.
     pub duration: Option<f64>,
@@ -143,8 +137,6 @@ impl Item {
             "id": self.id, "path": self.path, "sha256": self.sha256,
             "title": self.title, "kind": self.kind, "folder": self.folder,
             "size": self.size, "modified": self.modified, "used": self.used,
-            "state": if self.away { "not_local" } else { "local" },
-            "too_big": self.too_big,
             "local_only": self.local_only,
             "duration": self.duration,
             "width": self.width, "height": self.height, "codec": self.codec,
@@ -219,8 +211,6 @@ impl Item {
             size: v["size"].as_u64().unwrap_or(0),
             modified: v["modified"].as_u64().unwrap_or(0),
             used: v["used"].as_u64().unwrap_or(0),
-            away: v["state"] == "not_local",
-            too_big: v["too_big"] == true,
             local_only: v["local_only"] == true,
             duration: v["duration"].as_f64(),
             width: v["width"].as_u64().map(|x| x as u32),
@@ -333,13 +323,6 @@ impl Catalog {
             put(&mut out, "size", &it.size, false);
             put(&mut out, "modified", &it.modified, false);
             put(&mut out, "used", &it.used, false);
-            put(
-                &mut out,
-                "state",
-                if it.away { "not_local" } else { "local" },
-                false,
-            );
-            put(&mut out, "too_big", &it.too_big, false);
             put(&mut out, "local_only", &it.local_only, false);
             put(&mut out, "duration", &it.duration, false);
             put(&mut out, "width", &it.width, false);

@@ -181,9 +181,8 @@ impl Library {
     }
 
     /// The library's size, its disk's free and total bytes, the trash's days, the preview
-    /// copies' settings, the sync's size limit: `{"library_bytes", "free_bytes",
-    /// "total_bytes", "items", "trash", "trash_days", "keep_free", "previews": {"on",
-    /// "height", "kbps"}, "sync_max_mb", "sync"}`.
+    /// copies' settings: `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
+    /// "trash_days", "keep_free", "previews": {"on", "height", "kbps"}}`.
     pub fn space(&self) -> io::Result<Value> {
         self.ask_json(kinds::SPACE, b"{}")
     }
@@ -257,20 +256,10 @@ impl Library {
         self.ask_admin(kinds::SETTINGS, json!({ "previews": p }))
     }
 
-    /// The sync's size limit in MB (1 MB = 1 MiB; default 1024; 0: none, else up to
-    /// 1 048 576): a file bigger than this isn't copied to or from other campuses on its
-    /// own, only when pinned or asked for ([`fetch_here`](Self::fetch_here)) there. Copies
-    /// already made stay; a higher limit copies what it now allows at the next pass.
-    /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
-    pub fn set_sync_max_mb(&self, mb: u64) -> io::Result<()> {
-        self.ask_admin(kinds::SETTINGS, json!({ "sync_max_mb": mb }))
-    }
-
     /// The site token this library's changes to its folders and settings carry
     /// ([`add_root`](Self::add_root), [`remove_root`](Self::remove_root),
-    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews),
-    /// [`set_sync_max_mb`](Self::set_sync_max_mb)): one for the IDN Node engine (`node`)
-    /// with `control`, which the Site Manager gives a signed-in administrator (`POST
+    /// [`set_trash_days`](Self::set_trash_days), [`set_previews`](Self::set_previews)): one
+    /// for the IDN Node engine (`node`) with `control`, which the Site Manager gives a signed-in administrator (`POST
     /// /api/v1/token`). `None` takes it away. Everything else needs none.
     pub fn set_admin_token(&self, token: Option<&str>) {
         *self.admin_token.lock_ok() = token.map(str::to_owned);

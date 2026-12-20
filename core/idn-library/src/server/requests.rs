@@ -6,11 +6,6 @@ use super::*;
 /// IDN Node's, which a Site Manager gives with `control` to its administrators only.
 pub const ADMIN_ENGINE: &str = "node";
 
-/// Why a program on the library's machine acting for an operator or a viewer
-/// ([`Caller::local`]) is refused a set synced or the sync's options changed.
-pub(super) const LOCAL_ADMIN_ONLY: &str =
-    "only an administrator syncs a set or changes the sync's options";
-
 /// Who a request comes from: for sets' owners and rights.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Caller {
@@ -59,6 +54,30 @@ impl Caller {
     }
 }
 
+/// The fields every request may carry besides its own: the op's name, who a program on
+/// the library's machine acts for, and the site token.
+const COMMON_FIELDS: &[&str] = &["op", "as", "token"];
+
+/// Refuses request `v` of `kind` when it carries a field the request doesn't know
+/// (`known`, besides [`COMMON_FIELDS`]), naming it: a misspelt field would otherwise be
+/// taken as absent and the request answered as if it were fine. A `v` that is not an
+/// object (an empty payload) has none.
+pub(crate) fn refuse_unknown_fields(kind: &str, v: &Value, known: &[&str]) -> Result<(), String> {
+    let Some(o) = v.as_object() else {
+        return Ok(());
+    };
+    match o
+        .keys()
+        .find(|k| !known.contains(&k.as_str()) && !COMMON_FIELDS.contains(&k.as_str()))
+    {
+        Some(k) => Err(format!(
+            "{}: unknown field {k:?}",
+            kind.strip_prefix("idn.library.").unwrap_or(kind)
+        )),
+        None => Ok(()),
+    }
+}
+
 impl LibraryServer {
     /// A request from a program on the library's machine (IDN Data, through the IDN
     /// Node's `library` request, idn-node.md §N.26), `{"op", …}`:
@@ -72,19 +91,6 @@ impl LibraryServer {
     ///   "path"}`;
     /// - `previews` `{on?, height?, kbps?}`: the preview copies' settings changed (none
     ///   given: as they are) → `{"on", "height", "kbps", "made_here"?, "error"?}`;
-    /// - `sync_max_mb` `{mb?}`: the sync's size limit changed (none given: as it is) →
-    ///   `{"sync_max_mb"}`;
-    /// - the sync of chosen sets with other campuses, the fields of its requests:
-    ///   `sync` `{}` → the sync's state ([`sync_status`](Self::sync_status)); `sync`
-    ///   `{set, mode?}` (`both` when none, `publish`, `take` or `off`) and `sync` `{name?,
-    ///   index_in_hours?, folder?, on_demand?}` change it (an administrator only) → its
-    ///   state then; `sync_place` `{}` → `{"sets": [{"set", "name", "campuses": [{"id",
-    ///   "name", "here"?}]}], "place"}`; `pins` `{holder, how, ids?, sets?, kinds?}` →
-    ///   `{"count"}` (`how: "list"` → `{"count", "ids", "sets", "kinds"}`); `fetch` `{ids}`
-    ///   → `{"fetching"}`; `sync_let_go` `{ids?, set?}` → `{"files", "bytes", "kept"}`;
-    ///   `choose` `{id, take: "theirs"|"mine"}` → the item; `sync_now` `{wait_s?}` → the
-    ///   sync's state after a pass ([`sync_now`](Self::sync_now)) (those five refused to a
-    ///   viewer, but a pins list);
     /// - any other library request by its name without `idn.library.` (`sets`, `merge`,
     ///   `fonts`…), with its fields.
     ///
@@ -117,9 +123,7 @@ impl LibraryServer {
             "delete" => {
                 let (id, by) = (s("id"), s("by"));
                 let seen = crate::merge::Rev::of(v);
-                // (`everywhere`: for every campus, as over the site.)
-                let ev = v["everywhere"] == true;
-                self.delete_for(id, by, v["confirm"].as_str(), seen, ev)
+                self.delete_rev(id, by, v["confirm"].as_str(), seen)
                     .map(|held| {
                         if !held.is_empty() {
                             idn_open_protocol::log::log(&format!(
@@ -132,12 +136,6 @@ impl LibraryServer {
                     })
             }
             "previews" => self.set_previews(v),
-            "sync_max_mb" => {
-                if let Some(mb) = sync_max_of(&v["mb"])? {
-                    self.set_sync_max_mb(mb)?;
-                }
-                Ok(json!({"sync_max_mb": self.index.lock_ok().sync_max_mb()}))
-            }
             "import" => {
                 // (Only a file in the uploads folder: the keeper may run as another user,
                 // and would otherwise move any file it can read into the library.)
@@ -158,19 +156,11 @@ impl LibraryServer {
             other => {
                 let who = Caller::local(v);
                 let kind = format!("idn.library.{other}");
-                let admin = || {
-                    if who.admin() {
-                        Ok(())
-                    } else {
-                        Err(LOCAL_ADMIN_ONLY.to_owned())
-                    }
-                };
-                self.sync_kinds(&who, &admin, &kind, v)
-                    .or_else(|| crate::replace::request(self, None, &who, &kind, v))
+                crate::replace::request(self, None, &who, &kind, v)
                     .or_else(|| self.extended(&who, &kind, v))
                     .unwrap_or_else(|| {
                         Err(format!(
-                            "op {other:?}: rescan, set, move, delete, import, previews, sync_max_mb, sync, sync_place, sync_now, pins, fetch, choose, sync_let_go or a library request's name (sets, merge…)"
+                            "op {other:?}: rescan, set, move, delete, import, previews or a library request's name (sets, merge…)"
                         ))
                     })
             }
@@ -210,10 +200,8 @@ impl LibraryServer {
         kind: &str,
         v: &Value,
     ) -> Option<Result<Value, String>> {
-        // (A set, entries or a folder deleted, for every campus or not: told to the sync
-        // inside, with the index held.)
-        let sets = crate::sets::request(self, who, kind, v);
-        sets.or_else(|| crate::merge::request(self, who, kind, v))
+        crate::sets::request(self, who, kind, v)
+            .or_else(|| crate::merge::request(self, who, kind, v))
             .or_else(|| crate::filekinds::request(self, who, kind, v))
     }
 
@@ -233,8 +221,7 @@ impl LibraryServer {
             || v["remove"].is_string()
             || v["share"].is_string()
             || !v["trash_days"].is_null()
-            || !v["previews"].is_null()
-            || !v["sync_max_mb"].is_null())
+            || !v["previews"].is_null())
         {
             return Ok(());
         }
@@ -298,7 +285,8 @@ impl LibraryServer {
                     Some(p) => self.id_at(p),
                     None => Some(v["id"].as_str().map_or_else(text, str::to_owned)),
                 };
-                id.and_then(|id| self.item_json(&id))
+                id.and_then(|id| self.item(&id))
+                    .map(|i| i.to_json())
                     .ok_or_else(|| "no such item".to_owned())
             }
             kinds::RECORDING => self.recording(v["id"].as_str().unwrap_or("")),
@@ -339,9 +327,7 @@ impl LibraryServer {
                 let id = v["id"].as_str().unwrap_or("");
                 let who = format!("{} ({})", from.name, v["by"].as_str().unwrap_or("?"));
                 let seen = crate::merge::Rev::of(&v);
-                // (For every campus: sent as a delete that travels.)
-                let ev = v["everywhere"] == true;
-                self.delete_for(id, &who, v["confirm"].as_str(), seen, ev)
+                self.delete_rev(id, &who, v["confirm"].as_str(), seen)
                     .map(|held| {
                         if !held.is_empty() {
                             idn_open_protocol::log::log(&format!(
@@ -373,9 +359,10 @@ impl LibraryServer {
                 .map(|e| json!({"id": e.id, "path": e.path})),
             kinds::TRASH => Ok(self.trash()),
             // (`as`: how a copy merged into another comes back, `new` or `unmerge`.)
-            kinds::RESTORE => self
-                .restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
-                .map(|e| json!({"id": e.id, "path": e.path})),
+            kinds::RESTORE => refuse_unknown_fields(kind, &v, &["id"]).and_then(|()| {
+                self.restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
+                    .map(|e| json!({"id": e.id, "path": e.path}))
+            }),
             // (`how: "list"`: read only, the ids too.)
             kinds::MARKS if v["how"] == "list" => {
                 let ids = self.marked(v["holder"].as_str().unwrap_or("").trim());
@@ -405,19 +392,6 @@ impl LibraryServer {
                 };
                 r.map(|()| self.roots())
             }),
-            // The sync: a set synced or the options changed by the site's administrators
-            // only, by the site token the request carries.
-            kinds::SYNC
-            | kinds::SYNC_PLACE
-            | kinds::SYNC_LEFT
-            | kinds::PINS
-            | kinds::FETCH
-            | kinds::SYNC_LET_GO
-            | kinds::SYNC_NOW
-            | kinds::CHOOSE => {
-                let who = self.caller(from, &v);
-                self.sync_kinds(&who, &|| self.admin_token(&v), kind, &v)?
-            }
             kinds::SETTINGS => self
                 .admin_for(&v)
                 // (All checked before any is changed: the trash's days by being set first.)
@@ -425,12 +399,9 @@ impl LibraryServer {
                     let now = self.index.lock_ok().previews();
                     now.with(&v["previews"]).map(drop)
                 })
-                .and_then(|()| sync_max_of(&v["sync_max_mb"]))
-                .and_then(|mb| {
-                    if let Some(d) = v["trash_days"].as_u64() {
-                        self.set_trash_days(d)?;
-                    }
-                    mb.map_or(Ok(()), |mb| self.set_sync_max_mb(mb))
+                .and_then(|()| match v["trash_days"].as_u64() {
+                    Some(d) => self.set_trash_days(d),
+                    None => Ok(()),
                 })
                 .and_then(|()| match &v["previews"] {
                     Value::Null => Ok(()),
@@ -440,12 +411,14 @@ impl LibraryServer {
             // A preview copy made here ([`make_previews`](Self::make_previews)), or served
             // by links here ([`serve_links`](Self::serve_links)): its state and size, and
             // a link while links are served. (Otherwise the IDN Node's: a link of its own.)
-            kinds::PROXY if self.copies.get().is_some() || self.links.lock_ok().is_some() => {
+            kinds::PROXY
+                if self.previews.copies.get().is_some() || self.play.links.lock_ok().is_some() =>
+            {
                 self.preview_answer(&v["id"].as_str().map_or_else(text, str::to_owned))
             }
             // A thumbnail made here ([`make_thumbnails`](Self::make_thumbnails)), as the
             // IDN Node answers it: the JPEG. (Otherwise the IDN Node's.)
-            kinds::THUMB if self.thumbs_served.load(Ordering::Relaxed) => {
+            kinds::THUMB if self.thumbs.thumbs_served.load(Ordering::Relaxed) => {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
                 return Some(match self.thumb_answer(&id) {
                     Ok(b) => Reply::Ok(b),
@@ -454,7 +427,7 @@ impl LibraryServer {
             }
             // Play links served here ([`serve_links`](Self::serve_links)), as the IDN Node
             // gives them. (Otherwise the IDN Node's.)
-            kinds::LINK if self.links.lock_ok().is_some() => {
+            kinds::LINK if self.play.links.lock_ok().is_some() => {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
                 match (self.rel_path(&id), self.path_of(&id)) {
                     (Some(rel), Some(path)) => {
@@ -465,7 +438,7 @@ impl LibraryServer {
                     _ => Err("no such item".into()),
                 }
             }
-            kinds::RECORDING_LINK if self.links.lock_ok().is_some() => {
+            kinds::RECORDING_LINK if self.play.links.lock_ok().is_some() => {
                 let (id, file) = (
                     v["id"].as_str().unwrap_or(""),
                     v["file"].as_str().unwrap_or(""),
@@ -488,32 +461,6 @@ impl LibraryServer {
             Ok(v) => Reply::Ok(v.to_string().into_bytes()),
             Err(e) => Reply::Error(e),
         })
-    }
-
-    /// Item `id` as answered: its sync state too (`fetching`, `failed` with `why`,
-    /// `needs_choice`), when it has one.
-    pub(super) fn item_json(&self, id: &str) -> Option<Value> {
-        let i = self.item(id)?;
-        let mut j = i.to_json();
-        if let Some(st) = self.sync.item_state(&i.id) {
-            j["state"] = st["state"].clone();
-            if !st["why"].is_null() {
-                j["why"] = st["why"].clone();
-            }
-        }
-        // Deleted at other campuses while it stays here: said; its bytes, not here and
-        // no longer to be had from any of them, said so too.
-        if let Some(g) = self.sync.gone_at(&i.id) {
-            if j["state"] == "not_local"
-                && j["sha256"]
-                    .as_str()
-                    .is_some_and(|sha| self.sync.unavailable(&i.id, sha))
-            {
-                j["unavailable"] = json!(true);
-            }
-            j["gone_at"] = g;
-        }
-        Some(j)
     }
 
     /// The file behind a channel file id (`lib:<id>`), if it is an item now: a fetch of it,

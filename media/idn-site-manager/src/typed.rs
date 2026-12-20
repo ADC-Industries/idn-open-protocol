@@ -247,6 +247,10 @@ pub enum SiteCommand {
     },
     /// Revokes a named API key: it stops on every machine at once.
     ApiKeyRevoke { id: String },
+    /// Renames a named API key (the name its list shows): `name` as at its making, trimmed,
+    /// 1 to 60 characters. Refused for a key not listed, revoked or ended. The key itself
+    /// is unchanged and goes on working.
+    ApiKeyRename { id: String, name: String },
     /// The scheduled site backups (idn-node.md §N.42): the fields given. `passphrase` (at
     /// least 8 characters) is needed before `on`; `folder` a full path (empty: `backups`
     /// in the Site Manager's folder).
@@ -509,6 +513,13 @@ mod tests {
                     to: vec!["cd".into()],
                 },
                 json!({"name": "Booth", "to": ["cd"]}),
+            ),
+            (
+                SiteCommand::ApiKeyRename {
+                    id: "0a1b2c3d4e5f".into(),
+                    name: "Stage tablet".into(),
+                },
+                json!({"id": "0a1b2c3d4e5f", "name": "Stage tablet"}),
             ),
             (
                 SiteCommand::Token {

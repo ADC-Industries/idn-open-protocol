@@ -1,7 +1,7 @@
 //! Shrinking a picture on the GPU by whole factors, as the CPU's area scaling does.
 
-use idn_common::sync::LockOk as _;
 use super::*;
+use idn_common::sync::LockOk as _;
 
 // Shrinking a picture on the GPU by whole factors: each sample the rounded mean of its
 // block, as the CPU's area scaling gives it (`scale::area`), for a receiver that asks for a
@@ -429,7 +429,7 @@ impl Repack {
         dst: &wgpu::Buffer,
         from: &[PlaneAt],
         to: &[PlaneAt],
-    ) -> io::Result<wgpu::SubmissionIndex> {
+    ) -> io::Result<Option<wgpu::SubmissionIndex>> {
         if from.len() != to.len() {
             return Err(io::Error::other("gpu/1: planes"));
         }

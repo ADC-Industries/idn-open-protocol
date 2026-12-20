@@ -25,7 +25,7 @@ idn-plugin-kit = { path = "../idn-plugin-kit" }
 idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] }
 idn-web = { path = "../../core/idn-web" }
 # The GPU source's device and its textures shared with OBS (MIT OR Apache-2.0).
-wgpu = "30.0.1"
+wgpu = "31.0.1"
 # The outputs' settings and their local JSON API.
 serde_json = "1"
 
@@ -36,7 +36,7 @@ libc = "0.2"
 ash = "0.38"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 # Direct3D 12 textures shared with OBS's Direct3D 11 (the version wgpu uses).
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 

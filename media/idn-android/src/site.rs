@@ -8,7 +8,8 @@
 //! the Site Manager lists it with the other machines; over the link it sends health
 //! values and takes files (copied into the media cache by name, where the display's logo
 //! and slideshow are looked for). Commands over the link are none of its business yet:
-//! each is answered "unknown".
+//! each is answered "unknown". The app queues its own messages, values and files in the
+//! same outbox (idn-link.md §L.6).
 
 use crate::events::SiteEvent;
 use crate::health;
@@ -29,8 +30,12 @@ use std::time::{Duration, Instant};
 
 /// The one site slot (the link's standalone store's).
 const SLOT: &str = "site-1";
-/// The outbox's limit on a device's flash, in MB.
-const OUTBOX_MB: u64 = 64;
+/// The outbox's limit on a device's flash, in MB, unless the app sets one.
+pub const OUTBOX_MB: u64 = 64;
+/// The app's outbox limit at least (as a desktop Node's), and at most (a desktop Node's
+/// default), in MB.
+pub const OUTBOX_MIN_MB: u64 = 16;
+pub const OUTBOX_MAX_MB: u64 = 1024;
 /// How long a site is looked for on the LAN.
 const FIND_FOR: Duration = Duration::from_secs(3);
 /// How often a site joined by token is looked for on the LAN (its trust connection).
@@ -77,12 +82,14 @@ pub struct Site {
 }
 
 impl Site {
-    /// Starts the link (it waits until the device has a site) and the agent's thread.
+    /// Starts the link (it waits until the device has a site) and the agent's thread;
+    /// `outbox_mb`: the outbox's limit.
     pub fn start(
         state: &Path,
         name: &str,
         cache: Option<PathBuf>,
         discovery: Option<String>,
+        outbox_mb: u64,
         display: Box<dyn Fn() -> Option<Element> + Send + Sync>,
     ) -> io::Result<Arc<Site>> {
         std::fs::create_dir_all(state)?;
@@ -97,7 +104,7 @@ impl Site {
             sites: Some(store.clone() as Arc<dyn SiteStore>),
             settings: Some(Settings {
                 outbox: Some(OutboxConfig {
-                    max_mb: Some(OUTBOX_MB),
+                    max_mb: Some(outbox_mb),
                 }),
                 ..Default::default()
             }),
@@ -175,6 +182,45 @@ impl Site {
     /// The device's machine link (off-site viewing opens `site.media` on it).
     pub fn link(&self) -> &LinkClient {
         &self.link
+    }
+
+    /// Queues the app's message for the Site Manager (idn-link.md §L.6.1): its id (hex)
+    /// once it is in the outbox. Types under `idn.` are the protocol's, under `audit.`
+    /// the device's own records, as on a Node (§N.46).
+    pub fn queue_message(&self, kind: &str, payload: Vec<u8>) -> io::Result<String> {
+        if kind.starts_with("idn.") || kind.starts_with("audit.") {
+            return Err(idn_common::err::invalid_input(format!(
+                "{kind}: types under idn. are the protocol's, under audit. the device's own"
+            )));
+        }
+        self.link.send(kind, payload)
+    }
+
+    /// Queues the app's values (idn-link.md §L.6.2, [`app_values`]): their id (hex) once
+    /// they are in the outbox.
+    pub fn queue_values(&self, values: &[Value]) -> io::Result<String> {
+        self.link.send_values(values)
+    }
+
+    /// Queues the file at `path` named `name` (idn-link.md §L.9.2): copied first (it may
+    /// change or go afterwards), inside its item when small, else offered for the Site
+    /// Manager to fetch. Its id (hex) once queued. Blocks while it is copied.
+    pub fn queue_file(&self, name: &str, path: &Path) -> io::Result<String> {
+        if !path.is_absolute() {
+            return Err(idn_common::err::invalid_input(format!(
+                "{}: a full path is needed",
+                path.display()
+            )));
+        }
+        let meta = std::fs::metadata(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        if !meta.is_file() {
+            return Err(idn_common::err::invalid_input(format!(
+                "{}: not a file",
+                path.display()
+            )));
+        }
+        self.link.files().offer_path(&self.link, path, name)
     }
 
     fn slot(&self) -> PathBuf {
@@ -677,6 +723,35 @@ struct RunState {
     taken: std::collections::HashSet<String>,
 }
 
+/// The app's values from JSON, `[{"name", "value", "time_ms", "quality"}]` (a Node's
+/// `POST /values`, §N.46): `time_ms` 0 or left out is now, `quality` `good` unless given.
+/// Names under `health/` and `node/` are the device's own; none at all is refused.
+pub fn app_values(json: &str) -> io::Result<Vec<Value>> {
+    let v: Vec<Value> = serde_json::from_str(json)
+        .map_err(|e| idn_common::err::invalid_input(format!("values: {e}")))?;
+    if v.is_empty() {
+        return Err(idn_common::err::invalid_input("values: none given"));
+    }
+    for x in &v {
+        if x.name.trim().is_empty() {
+            return Err(idn_common::err::invalid_input("values: a name is empty"));
+        }
+        if x.name.starts_with("health/") || x.name.starts_with("node/") {
+            return Err(idn_common::err::invalid_input(format!(
+                "{}: names under health/ and node/ are the device's own",
+                x.name
+            )));
+        }
+        if !matches!(x.quality.as_str(), "good" | "uncertain" | "bad" | "stale") {
+            return Err(idn_common::err::invalid_input(format!(
+                "{}: quality is good, uncertain, bad or stale",
+                x.name
+            )));
+        }
+    }
+    Ok(v)
+}
+
 /// The agent's thread: a turn every 250 ms while the site is there and not stopped.
 fn run(site: std::sync::Weak<Site>) {
     let mut st = RunState {
@@ -743,6 +818,7 @@ mod tests {
             "Lobby left",
             Some(dir.join("media")),
             Some("127.0.0.1:1".into()),
+            OUTBOX_MIN_MB,
             Box::new(|| None),
         )
         .unwrap()
@@ -784,6 +860,61 @@ mod tests {
         assert_eq!(s.node_set(&m).attr("ok"), Some("false"));
         s.stop();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The app's items wait in the outbox with no site (for the next one), each with its
+    /// id; what the link or the device refuses never gets there.
+    #[test]
+    fn the_apps_items_are_queued_in_the_outbox() {
+        let d = std::env::temp_dir().join(format!("idn-site-queue-{}", std::process::id()));
+        let s = site(&d);
+        let queued = || s.state()["link"]["queued"].as_u64().unwrap();
+        assert_eq!(s.state()["link"]["limit_bytes"], OUTBOX_MIN_MB << 20);
+        let id = s
+            .queue_message("lobby.visitor", br#"{"count": 3}"#.to_vec())
+            .unwrap();
+        assert_eq!(id.len(), 32, "{id}");
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        let v = app_values(r#"[{"name": "lobby/visitors", "value": 3}]"#).unwrap();
+        assert_ne!(s.queue_values(&v).unwrap(), id);
+        let f = d.join("note.txt");
+        std::fs::write(&f, b"seen").unwrap();
+        s.queue_file("note.txt", &f).unwrap();
+        assert_eq!(queued(), 3);
+        // (Refused: the type's rule, the protocol's and the device's own types, the
+        // payload's limit, a path that isn't a whole one or isn't a file.)
+        for kind in ["Lobby", "", "idn.file", "audit.sql"] {
+            assert!(s.queue_message(kind, Vec::new()).is_err(), "{kind}");
+        }
+        let big = vec![0; idn_link::wire::MAX_PAYLOAD + 1];
+        assert!(s.queue_message("lobby.big", big).is_err());
+        assert!(s.queue_file("x", Path::new("note.txt")).is_err());
+        assert!(s.queue_file("x", &d.join("none.txt")).is_err());
+        assert!(s.queue_file("x", &d).is_err());
+        assert_eq!(queued(), 3);
+        s.stop();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_apps_values_are_named_and_checked() {
+        let v = app_values(
+            r#"[{"name": "a/b", "value": 1.5}, {"name": "c", "value": "on", "time_ms": 7, "quality": "stale"}]"#,
+        )
+        .unwrap();
+        assert_eq!((v[0].time_ms, v[0].quality.as_str()), (0, "good"));
+        assert_eq!((v[1].time_ms, v[1].quality.as_str()), (7, "stale"));
+        for bad in [
+            "[]",
+            "{}",
+            r#"[{"value": 1}]"#,
+            r#"[{"name": " ", "value": 1}]"#,
+            r#"[{"name": "health/cpu/percent", "value": 1}]"#,
+            r#"[{"name": "node/update", "value": 1}]"#,
+            r#"[{"name": "a", "value": 1, "quality": "fine"}]"#,
+        ] {
+            assert!(app_values(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

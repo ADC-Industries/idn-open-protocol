@@ -305,8 +305,6 @@ impl Media {
                     if let Some(c) = self.admins.lock_ok().clone() {
                         x.set_admin_check(c);
                     }
-                    // (Its sync goes through the site's cloud remote when there is one.)
-                    crate::cloud::library_opened(&x);
                     *s = Some(x)
                 }
                 Err(e) => {

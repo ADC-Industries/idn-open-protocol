@@ -86,7 +86,7 @@ pub(crate) struct Entry {
     error: Option<String>,
     /// Its transmit channels as mDNS announces them (`<channel>@<device>._netaudio-chan`,
     /// with the TXT's `id` when it came along), when they were last heard: what is listed
-    /// for a device that refuses the channel-list reads (lab lt18: Dante Via does, and
+    /// for a device that refuses the channel-list reads (Dante Via does, and
     /// announces its channels all the same).
     /// (Its ID, when heard, and whether it was the factory name: TXT `default`.)
     announced_tx: BTreeMap<String, (Option<u16>, Instant, bool)>,

@@ -216,85 +216,95 @@ mod jni_api {
     use super::{Phone, Talk, VERSION};
     use idn_iem::ffi::code;
     use idn_iem::receiver::{Error, Transport};
-    use jni::JNIEnv;
-    use jni::objects::{JByteArray, JClass, JFloatArray, JObject, JString, JValue};
+    use jni::objects::{JByteArray, JClass, JFloatArray, JString, JValue};
     use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
+    use jni::{Env, EnvUnowned};
     use std::time::Duration;
 
-    const EXCEPTION: &str = "org/idn/iem/IdnIemException";
+    const EXCEPTION: &jni::strings::JNIStr = jni::jni_str!("org/idn/iem/IdnIemException");
 
-    fn throw(env: &mut JNIEnv, code: i32, kind: &str, msg: &str) {
-        let made = (|| -> jni::errors::Result<JObject> {
+    fn throw(env: &mut Env, code: i32, kind: &str, msg: &str) {
+        let made = (|| -> jni::errors::Result<jni::objects::JThrowable> {
             let kind = env.new_string(kind)?;
             let msg = env.new_string(msg)?;
-            env.new_object(
+            let e = env.new_object(
                 EXCEPTION,
-                "(ILjava/lang/String;Ljava/lang/String;)V",
+                jni::jni_sig!("(ILjava/lang/String;Ljava/lang/String;)V"),
                 &[
                     JValue::Int(code),
                     JValue::Object(&kind),
                     JValue::Object(&msg),
                 ],
-            )
+            )?;
+            env.cast_local::<jni::objects::JThrowable>(e)
         })();
         match made {
             Ok(e) => {
-                let _ = env.throw(jni::objects::JThrowable::from(e));
+                let _ = env.throw(e);
             }
             Err(_) => {
-                let _ = env.throw_new("java/lang/IllegalStateException", msg);
+                let _ = env.throw_new(
+                    jni::jni_str!("java/lang/IllegalStateException"),
+                    jni::strings::JNIString::new(msg),
+                );
             }
         }
     }
 
-    fn fail(env: &mut JNIEnv, e: &Error) {
+    fn fail(env: &mut Env, e: &Error) {
         throw(env, code(e), e.kind(), &e.to_string());
     }
 
     /// `f` with a panic caught: thrown to the app, and `default` returned.
-    fn guard<'l, T>(env: &mut JNIEnv<'l>, default: T, f: impl FnOnce(&mut JNIEnv<'l>) -> T) -> T {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
-            Ok(t) => t,
-            Err(p) => {
-                let why = p
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                throw(
-                    env,
-                    idn_iem::ffi::IDN_IEM_PANIC,
-                    "panic",
-                    &format!("IDN IEM: an internal error ({why})"),
-                );
-                default
+    fn guard<'l, T>(env: &mut EnvUnowned<'l>, default: T, f: impl FnOnce(&mut Env<'l>) -> T) -> T {
+        let done = env.with_env_no_catch(|env| -> jni::errors::Result<Option<T>> {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
+                Ok(t) => Ok(Some(t)),
+                Err(p) => {
+                    let why = p
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    throw(
+                        env,
+                        idn_iem::ffi::IDN_IEM_PANIC,
+                        "panic",
+                        &format!("IDN IEM: an internal error ({why})"),
+                    );
+                    Ok(None)
+                }
             }
+        });
+        match done.into_outcome() {
+            jni::Outcome::Ok(Some(t)) => t,
+            _ => default,
         }
     }
 
     /// A call's result: `Ok` as it is; an error thrown and `default` returned.
-    fn done<T>(env: &mut JNIEnv, r: Result<T, Error>, default: T) -> T {
+    fn done<T>(env: &mut Env, r: Result<T, Error>, default: T) -> T {
         r.unwrap_or_else(|e| {
             fail(env, &e);
             default
         })
     }
 
-    fn string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    fn string(env: &mut Env, s: &JString) -> Option<String> {
         if s.is_null() {
             return None;
         }
-        env.get_string(s).ok().map(String::from)
+        s.try_to_string(env).ok()
     }
 
-    fn out(env: &mut JNIEnv, s: Option<String>) -> jstring {
+    fn out(env: &mut Env, s: Option<String>) -> jstring {
         match s.and_then(|s| env.new_string(s).ok()) {
             Some(j) => j.into_raw(),
             None => std::ptr::null_mut(),
         }
     }
 
-    fn closed(env: &mut JNIEnv) {
+    fn closed(env: &mut Env) {
         fail(env, &Error::Closed);
     }
 
@@ -315,10 +325,10 @@ mod jni_api {
 
     /// `f` on the phone behind `h`; a closed one thrown.
     fn with_phone<'l, T: Copy>(
-        env: &mut JNIEnv<'l>,
+        env: &mut EnvUnowned<'l>,
         h: jlong,
         default: T,
-        f: impl FnOnce(&mut JNIEnv<'l>, &Phone) -> T,
+        f: impl FnOnce(&mut Env<'l>, &Phone) -> T,
     ) -> T {
         guard(env, default, |env| {
             // SAFETY: the handle's contract (above).
@@ -333,10 +343,10 @@ mod jni_api {
     }
 
     fn with_talk<'l, T: Copy>(
-        env: &mut JNIEnv<'l>,
+        env: &mut EnvUnowned<'l>,
         h: jlong,
         default: T,
-        f: impl FnOnce(&mut JNIEnv<'l>, &Talk) -> T,
+        f: impl FnOnce(&mut Env<'l>, &Talk) -> T,
     ) -> T {
         guard(env, default, |env| {
             // SAFETY: the handle's contract (above).
@@ -352,7 +362,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeVersion<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
     ) -> jstring {
         guard(&mut env, std::ptr::null_mut(), |env| {
@@ -362,7 +372,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeConnect<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         config: JString<'l>,
         ca: JByteArray<'l>,
@@ -391,7 +401,7 @@ mod jni_api {
     /// sure no other call on it is under way or comes after).
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeFree<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -406,7 +416,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativePlay<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -415,7 +425,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeStopPlaying<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -426,18 +436,18 @@ mod jni_api {
     /// its own audio output; the frames written.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeRender<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         buf: JFloatArray<'l>,
         frames: jint,
     ) -> jint {
         with_phone(&mut env, h, 0, |env, p| {
-            let len = env.get_array_length(&buf).unwrap_or(0).max(0) as usize;
+            let len = buf.len(env).unwrap_or(0);
             let n = (frames.max(0) as usize).min(len / 2);
             let mut v = vec![0f32; n * 2];
             p.receiver().render(&mut v);
-            match env.set_float_array_region(&buf, 0, &v) {
+            match buf.set_region(env, 0, &v) {
                 Ok(()) => n as jint,
                 Err(_) => 0,
             }
@@ -448,7 +458,7 @@ mod jni_api {
         ($name:ident, $get:expr) => {
             #[unsafe(no_mangle)]
             pub extern "system" fn $name<'l>(
-                mut env: JNIEnv<'l>,
+                mut env: EnvUnowned<'l>,
                 _class: JClass<'l>,
                 h: jlong,
             ) -> jstring {
@@ -490,7 +500,7 @@ mod jni_api {
         ($name:ident, $t:ty, $set:ident, $conv:expr) => {
             #[unsafe(no_mangle)]
             pub extern "system" fn $name<'l>(
-                mut env: JNIEnv<'l>,
+                mut env: EnvUnowned<'l>,
                 _class: JClass<'l>,
                 h: jlong,
                 ch: jint,
@@ -518,24 +528,24 @@ mod jni_api {
         Java_org_idn_iem_IdnIem_nativeSetMute,
         jboolean,
         set_mute,
-        |v| v != 0
+        |v| v
     );
     channel_setter!(
         Java_org_idn_iem_IdnIem_nativeSetSolo,
         jboolean,
         set_solo,
-        |v| v != 0
+        |v| v
     );
     channel_setter!(
         Java_org_idn_iem_IdnIem_nativeSetInMix,
         jboolean,
         set_in_mix,
-        |v| v != 0
+        |v| v
     );
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeSetMaster<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         db: jfloat,
@@ -547,7 +557,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeSetMix<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         id: JString<'l>,
@@ -560,17 +570,17 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeSetMeters<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         on: jboolean,
     ) {
-        with_phone(&mut env, h, (), |_, p| p.receiver().set_meters(on != 0))
+        with_phone(&mut env, h, (), |_, p| p.receiver().set_meters(on))
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeSetToken<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         token: JString<'l>,
@@ -584,7 +594,7 @@ mod jni_api {
     /// 0 auto, 1 unicast, 2 multicast.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeSetTransport<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         transport: jint,
@@ -603,7 +613,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeSetOutputLatencyMs<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         ms: jfloat,
@@ -615,7 +625,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIem_nativeNextEvent<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         timeout_ms: jint,
@@ -630,7 +640,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIemTalkback_nativeConnect<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         config: JString<'l>,
     ) -> jlong {
@@ -651,7 +661,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIemTalkback_nativeFree<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -667,7 +677,11 @@ mod jni_api {
     macro_rules! talk_call {
         ($name:ident, $call:expr) => {
             #[unsafe(no_mangle)]
-            pub extern "system" fn $name<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, h: jlong) {
+            pub extern "system" fn $name<'l>(
+                mut env: EnvUnowned<'l>,
+                _class: JClass<'l>,
+                h: jlong,
+            ) {
                 with_talk(&mut env, h, (), |env, t| {
                     let r: Result<(), Error> = ($call)(t);
                     done(env, r, ())
@@ -701,7 +715,7 @@ mod jni_api {
     /// `rate`): sent while talking.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIemTalkback_nativeFeed<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         pcm: JFloatArray<'l>,
@@ -718,10 +732,10 @@ mod jni_api {
                 fail(env, &Error::Config("rate and channels: positive".into()));
                 return;
             }
-            let len = env.get_array_length(&pcm).unwrap_or(0).max(0) as usize;
+            let len = pcm.len(env).unwrap_or(0);
             let n = (frames.max(0) as usize * usize::from(ch)).min(len);
             let mut v = vec![0f32; n];
-            if env.get_float_array_region(&pcm, 0, &mut v).is_err() {
+            if pcm.get_region(env, 0, &mut v).is_err() {
                 return;
             }
             done(env, t.talkback().talk_feed(&v, rate, ch), ())
@@ -730,7 +744,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIemTalkback_nativeStatus<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) -> jstring {
@@ -741,7 +755,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_iem_IdnIemTalkback_nativeNextEvent<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         timeout_ms: jint,

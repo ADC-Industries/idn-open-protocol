@@ -18,6 +18,6 @@ idn-ffmpeg = { path = "../../core/idn-ffmpeg", features = ["gpu"] }
 # SpeedHQ's inverse DCT on the GPU, the samples read back for the host.
 idn-shq-gpu = { path = "../../core/idn-shq-gpu" }
 # The plugin's one GPU device (MIT OR Apache-2.0).
-wgpu = "30.0.1"
+wgpu = "31.0.1"
 # The outputs' settings model.
 serde_json = "1"

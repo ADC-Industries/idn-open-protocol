@@ -79,6 +79,10 @@ pub struct Config {
     /// took.
     #[serde(default)]
     pub fingerprint: String,
+    /// The outbox's limit in MB, [`site::OUTBOX_MIN_MB`] to [`site::OUTBOX_MAX_MB`];
+    /// left out: [`site::OUTBOX_MB`].
+    #[serde(default)]
+    pub outbox_max_mb: Option<i64>,
 }
 
 fn lan_port() -> u16 {
@@ -101,6 +105,19 @@ impl Config {
                 })
                 .collect(),
             None => probe_codecs(),
+        }
+    }
+
+    /// The outbox's limit in MB: the app's, within its bounds, else the default.
+    fn outbox_mb(&self) -> io::Result<u64> {
+        let (min, max) = (site::OUTBOX_MIN_MB, site::OUTBOX_MAX_MB);
+        match self.outbox_max_mb {
+            None => Ok(site::OUTBOX_MB),
+            Some(mb) if (min as i64..=max as i64).contains(&mb) => Ok(mb as u64),
+            Some(mb) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("outbox_max_mb: {min} to {max} (MB), not {mb}"),
+            )),
         }
     }
 
@@ -256,6 +273,7 @@ impl Display {
                 "decode_limit: auto, none, or a limit (2160p30, 1080p60)",
             ));
         };
+        let outbox_mb = config.outbox_mb()?;
         std::fs::create_dir_all(&config.state_dir)?;
         let cache = config
             .cache_dir
@@ -306,6 +324,7 @@ impl Display {
             config.name.trim(),
             Some(cache.clone()),
             config.discovery_server.clone(),
+            outbox_mb,
             Box::new(move || {
                 let s = h.status.lock_ok().clone()?;
                 Some(
@@ -528,6 +547,23 @@ impl Display {
     pub fn site_state(&self) -> serde_json::Value {
         self.site.state()
     }
+
+    /// Queues the app's message of type `kind` in the device's outbox: its id (hex) once
+    /// it is on disk. Sent when the device is in a site and its link is up.
+    pub fn queue_message(&self, kind: &str, payload: Vec<u8>) -> io::Result<String> {
+        self.site.queue_message(kind, payload)
+    }
+
+    /// Queues the app's values, JSON as [`site::app_values`] takes them: their id (hex).
+    pub fn queue_values(&self, json: &str) -> io::Result<String> {
+        self.site.queue_values(&site::app_values(json)?)
+    }
+
+    /// Queues the file at `path` (a full path), named `name`: its id (hex). Blocks while
+    /// it is copied.
+    pub fn queue_file(&self, name: &str, path: &str) -> io::Result<String> {
+        self.site.queue_file(name, std::path::Path::new(path))
+    }
 }
 
 impl Drop for Display {
@@ -601,41 +637,50 @@ mod jni_api {
     //! runs in [`guard`]: a panic can't cross into the JVM (it would end the whole app).
 
     use super::{Config, Display, VERSION};
-    use jni::JNIEnv;
     use jni::objects::{JByteArray, JClass, JObject, JString};
     use jni::sys::{jboolean, jint, jlong, jstring};
+    use jni::{Env, EnvUnowned};
     use std::time::Duration;
 
-    fn throw(env: &mut JNIEnv, msg: &str) {
-        let _ = env.throw_new("java/lang/IllegalStateException", msg);
+    fn throw(env: &mut Env, msg: &str) {
+        let _ = env.throw_new(
+            jni::jni_str!("java/lang/IllegalStateException"),
+            jni::strings::JNIString::new(msg),
+        );
     }
 
     /// `f` with a panic caught: logged, thrown to the app as an `IllegalStateException`,
     /// and `default` returned, so one failed call doesn't end the signage app mid-service.
-    fn guard<'l, T>(env: &mut JNIEnv<'l>, default: T, f: impl FnOnce(&mut JNIEnv<'l>) -> T) -> T {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
-            Ok(t) => t,
-            Err(p) => {
-                let why = p
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| p.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                idn_open_protocol::log::log(&format!("idn-android: a call failed: {why}"));
-                throw(env, &format!("IDN display: an internal error ({why})"));
-                default
+    fn guard<'l, T>(env: &mut EnvUnowned<'l>, default: T, f: impl FnOnce(&mut Env<'l>) -> T) -> T {
+        let done = env.with_env_no_catch(|env| -> jni::errors::Result<Option<T>> {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
+                Ok(t) => Ok(Some(t)),
+                Err(p) => {
+                    let why = p
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    idn_open_protocol::log::log(&format!("idn-android: a call failed: {why}"));
+                    throw(env, &format!("IDN display: an internal error ({why})"));
+                    Ok(None)
+                }
             }
+        });
+        match done.into_outcome() {
+            jni::Outcome::Ok(Some(t)) => t,
+            _ => default,
         }
     }
 
-    fn string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    fn string(env: &mut Env, s: &JString) -> Option<String> {
         if s.is_null() {
             return None;
         }
-        env.get_string(s).ok().map(String::from)
+        s.try_to_string(env).ok()
     }
 
-    fn out(env: &mut JNIEnv, s: Option<String>) -> jstring {
+    fn out(env: &mut Env, s: Option<String>) -> jstring {
         match s.and_then(|s| env.new_string(s).ok()) {
             Some(j) => j.into_raw(),
             None => std::ptr::null_mut(),
@@ -656,7 +701,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeVersion<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
     ) -> jstring {
         guard(&mut env, std::ptr::null_mut(), |env| {
@@ -666,21 +711,21 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeProbe<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         source: JString<'l>,
     ) -> jboolean {
-        guard(&mut env, 0, |env| {
+        guard(&mut env, false, |env| {
             let Some(source) = string(env, &source) else {
-                return 0;
+                return false;
             };
-            super::probe(&source).is_ok() as jboolean
+            super::probe(&source).is_ok()
         })
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeStart<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         config: JString<'l>,
     ) -> jlong {
@@ -704,7 +749,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeStop<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -721,7 +766,7 @@ mod jni_api {
     /// with why not).
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeCommand<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         name: JString<'l>,
@@ -749,7 +794,7 @@ mod jni_api {
     /// `join(how, value)`: `code`, `token` or `approval`.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeJoin<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         how: JString<'l>,
@@ -770,7 +815,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeLeave<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -788,7 +833,7 @@ mod jni_api {
     /// `state()`: `{site, service, status}` as JSON.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeState<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) -> jstring {
@@ -806,9 +851,88 @@ mod jni_api {
         })
     }
 
+    /// `queueMessage(type, payload)`: the item's id (throws with why not).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeQueueMessage<'l>(
+        mut env: EnvUnowned<'l>,
+        _class: JClass<'l>,
+        h: jlong,
+        kind: JString<'l>,
+        payload: JByteArray<'l>,
+    ) -> jstring {
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return std::ptr::null_mut();
+            };
+            let kind = string(env, &kind).unwrap_or_default();
+            let bytes = if payload.is_null() {
+                Ok(Vec::new())
+            } else {
+                env.convert_byte_array(&payload)
+            };
+            let r = match bytes {
+                Ok(b) => d.queue_message(&kind, b),
+                Err(e) => Err(std::io::Error::other(e.to_string())),
+            };
+            queued(env, r)
+        })
+    }
+
+    /// `queueValues(values)`: the values as JSON; the item's id (throws with why not).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeQueueValues<'l>(
+        mut env: EnvUnowned<'l>,
+        _class: JClass<'l>,
+        h: jlong,
+        values: JString<'l>,
+    ) -> jstring {
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return std::ptr::null_mut();
+            };
+            let json = string(env, &values).unwrap_or_default();
+            let r = d.queue_values(&json);
+            queued(env, r)
+        })
+    }
+
+    /// `queueFile(name, path)`: the item's id (throws with why not).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeQueueFile<'l>(
+        mut env: EnvUnowned<'l>,
+        _class: JClass<'l>,
+        h: jlong,
+        name: JString<'l>,
+        path: JString<'l>,
+    ) -> jstring {
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return std::ptr::null_mut();
+            };
+            let name = string(env, &name).unwrap_or_default();
+            let path = string(env, &path).unwrap_or_default();
+            let r = d.queue_file(&name, &path);
+            queued(env, r)
+        })
+    }
+
+    /// A queued item's id for the app, or why not thrown.
+    fn queued(env: &mut Env, r: std::io::Result<String>) -> jstring {
+        match r {
+            Ok(id) => out(env, Some(id)),
+            Err(e) => {
+                throw(env, &format!("IDN outbox: {e}"));
+                std::ptr::null_mut()
+            }
+        }
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeNextEvent<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         timeout_ms: jint,
@@ -825,7 +949,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeThumbnail<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         id: jlong,
@@ -850,7 +974,7 @@ mod jni_api {
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeSetSurface<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         surface: JObject<'l>,
@@ -870,8 +994,8 @@ mod jni_api {
                     // SAFETY: a live android.view.Surface from the app, on this thread's env.
                     unsafe {
                         ndk::native_window::NativeWindow::from_surface(
-                            env.get_raw(),
-                            surface.as_raw(),
+                            env.get_raw().cast(),
+                            surface.as_raw().cast(),
                         )
                     }
                 };
@@ -889,7 +1013,7 @@ mod jni_api {
     /// `resetDecodeLimit()`: the steps down the decoder took forgotten.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeResetDecodeLimit<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
@@ -904,7 +1028,7 @@ mod jni_api {
     /// `screenSize(width, height)`: the display's mode changed.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeScreenSize<'l>(
-        mut env: JNIEnv<'l>,
+        mut env: EnvUnowned<'l>,
         _class: JClass<'l>,
         h: jlong,
         width: jint,
@@ -986,13 +1110,58 @@ mod tests {
         kotlin.sort_unstable();
         rust.sort_unstable();
         assert_eq!(kotlin, rust, "IdnConfig.toJson's keys vs Config's fields");
-        // The Kotlin side leaves the port out unless the app gives one: the default is
-        // this side's.
+        // The Kotlin side leaves the port and the outbox's limit out unless the app gives
+        // them: the defaults are this side's.
         assert!(body.contains("lanPort?.let"), "lan_port only when given");
+        assert!(
+            body.contains("outboxMaxMb?.let"),
+            "outbox_max_mb only when given"
+        );
         assert_eq!(
             config(std::path::Path::new("/tmp/x")).lan_port,
             idn_common::ports::DISPLAY_LAN
         );
+    }
+
+    #[test]
+    fn the_outbox_limit_is_the_apps_within_its_bounds() {
+        let mut c = config(std::path::Path::new("/tmp/x"));
+        assert_eq!(c.outbox_max_mb, None);
+        assert_eq!(c.outbox_mb().unwrap(), site::OUTBOX_MB);
+        c = serde_json::from_value(serde_json::json!({
+            "name": "Lobby left", "state_dir": "/tmp/x", "width": 1920, "height": 1080,
+            "outbox_max_mb": 256
+        }))
+        .unwrap();
+        assert_eq!(c.outbox_mb().unwrap(), 256);
+        for (mb, ok) in [
+            (16, true),
+            (1024, true),
+            (15, false),
+            (1025, false),
+            (0, false),
+            (-1, false),
+        ] {
+            c.outbox_max_mb = Some(mb);
+            assert_eq!(c.outbox_mb().is_ok(), ok, "{mb}");
+        }
+        let dir = std::env::temp_dir().join(format!("idn-android-outbox-{}", std::process::id()));
+        let mut c = config(&dir);
+        c.lan_port = 0;
+        c.outbox_max_mb = Some(8);
+        assert!(Display::start(c).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Kotlin side refuses a payload over the link's limit before it is copied across.
+    #[test]
+    fn the_kotlin_payload_limit_is_the_links() {
+        let kt = include_str!("../android/src/org/idn/android/IdnDisplay.kt");
+        assert!(
+            kt.contains("MAX_PAYLOAD = 16 shl 20"),
+            "IdnDisplay.MAX_PAYLOAD"
+        );
+        assert_eq!(idn_link::wire::MAX_PAYLOAD, 16 << 20);
     }
 
     #[test]
@@ -1056,6 +1225,15 @@ mod tests {
         assert_eq!(st["screens"][0]["name"], "HDMI", "{st}");
         assert_eq!(d.site_state()["trust"]["state"], "none");
         assert!(d.join("magic", "").is_err());
+        // The app's own items: queued with no site, each with its id.
+        assert_eq!(
+            d.queue_message("lobby.visitor", b"{}".to_vec())
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(d.queue_values("[]").is_err());
+        assert!(d.queue_file("note.txt", "note.txt").is_err());
         drop(d);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -213,7 +213,7 @@ impl NodeCore {
                         "site clock: one time domain again"
                     });
                 }
-                // Lock won and lost, and a new leader, said in the log (lab lt18: the lock
+                // Lock won and lost, and a new leader, said in the log (the lock
                 // went for 50 s with a Dante Via leader and the log said nothing).
                 static LAST: std::sync::Mutex<Option<(bool, [u8; 8])>> =
                     std::sync::Mutex::new(None);

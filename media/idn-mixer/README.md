@@ -79,6 +79,15 @@ device isn't received or stops, the automatic choice stands in and the problem
 ppm}`: what it follows now, the choice, the named device, and the followed card's or
 device's rate against its label.
 
+**The desk's clock in samples, and falling behind (spec §M.39).** The state's
+`samples_run` is the sample frames the clock has run since the desk started, at its rate:
+desk time for an application to place things by. `behind {count, worst_ms, last_ms,
+total_ms, threshold_ms}` says how often and how far the desk fell behind real time: a
+block is behind when its processing starts more than the desk's `behind_ms` (`desk
+{"behind_ms": 5}`, 0.5 to 50 ms, kept with the desk) after the moment the followed clock
+reached its first frame; blocks behind one after another count once. The event `behind`
+says it, once a second at most.
+
 **Who listens.** The state's `listeners` lists, for the desk's own output (`desk`) and each
 output endpoint (by id), every receiver connected as `{name, kind, transport}`; `kind` is
 what the receiver reports (`program`, `sound_card`, `asio_driver`, `network_device`,
@@ -433,6 +442,7 @@ one):
 | `loudness_reset` | `{}` (the integrated loudness starts again) |
 | `osc_clients` | `{}`: who is on the OSC port (answers `{"port", "clients", "refused"}`, see OSC above; works while locked) (§M.38) |
 | `desk` (OSC) | `{"osc_client_keep_s": 300}` (how long a sender is remembered after its last message, 10 to 86400 s; kept with the desk) (§M.38) |
+| `desk` (clock) | `{"behind_ms": 5}` (how late a block may start before the desk counts itself behind, 0.5 to 50 ms; kept with the desk) (§M.39) |
 | `bus`, `group`, `matrix`, `fx` (feedback) | `{"bus": 2, "feedback": "off" \| "detect" \| "notch"}` (§M.31) |
 | `desk` (feedback) | `{"feedback": {"min_level_db": -50, "above_neighbours_db": 15, "above_average_db": 10, "harmonics_db": 25, "rise_db": 3, "persist_ms": 250, "release_ms": 1000, "notch_db": 9, "notch_max_db": 18, "notch_q": 30, "notch_hold_s": 0, "notches": 6}}` |
 | `feedback_clear` | `{}` (every bus) or a bus as `insert` names it (`{"bus": 2}`, `{"matrix": 1}`): its notches lifted, its rings ended |

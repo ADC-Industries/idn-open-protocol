@@ -118,9 +118,7 @@ impl Dest {
     pub(super) fn encoder_trouble(&self, why: Option<&str>) {
         let mut st = self.status.lock_ok();
         match (&st.state, why) {
-            (State::Connecting, Some(w)) | (State::Retrying(_), Some(w))
-                if st.reconnects == 0 =>
-            {
+            (State::Connecting, Some(w)) | (State::Retrying(_), Some(w)) if st.reconnects == 0 => {
                 st.state = State::Retrying(format!("no encoder: {w}"));
             }
             (State::Retrying(m), None) if m.starts_with("no encoder: ") => {
@@ -205,7 +203,10 @@ impl Dest {
         if self.stop.load(Ordering::Relaxed) {
             self.set(State::Done);
         } else {
-            log(&format!("gateway {}: the encoding ended", self.target.describe()));
+            log(&format!(
+                "gateway {}: the encoding ended",
+                self.target.describe()
+            ));
             self.set(State::Failed("the encoding ended".into()));
         }
     }

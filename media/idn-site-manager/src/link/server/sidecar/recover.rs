@@ -81,10 +81,11 @@ impl SiteManager {
             Ok(Recovered::There(other)) => return Some(*other),
             Ok(Recovered::Revoked) => return None,
             Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: recovering {fp}: {e}"));
+                self.log(&format!("site manager: recovering {fp}: {e}"));
                 return None;
             }
         }
+        self.records_changed();
         let detail = serde_json::json!({ "fingerprint": m.fingerprint, "name": m.name,
             "tags": m.tags, "version": m.version });
         self.audit("machine", &m.topic, "machine.recovered", detail.clone());
@@ -93,7 +94,7 @@ impl SiteManager {
         ev["machine"] = m.topic.clone().into();
         self.journal(ev);
         self.publish_status(fp);
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: {} recovered (its certificate is the site's; its record was gone, \
              as after a restore)",
             m.name

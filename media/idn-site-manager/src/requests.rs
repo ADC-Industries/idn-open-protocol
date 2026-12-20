@@ -105,60 +105,18 @@ impl State {
         if r.method == "GET"
             && let Some(rest) = r.path.strip_prefix("/release/")
         {
-            // `/release/PRODUCT/VERSION/PLATFORM`.
-            let mut parts = rest.splitn(3, '/');
-            let (product, version, platform) = (
-                parts.next().unwrap_or(""),
-                parts.next().unwrap_or(""),
-                parts.next().unwrap_or(""),
-            );
-            let num = |k: &str| r.param(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            return match self.updates.piece(
-                product,
-                version,
-                platform,
-                num("offset"),
-                num("len") as usize,
-                r.param("token").unwrap_or(""),
-            ) {
-                Ok(b) => Response::ok("application/octet-stream", b),
-                Err(status) => Response::json_err(status, "no"),
-            };
+            return self.get_release_piece(&r, rest);
         }
         // The site's metrics for a collector (N5): with the token, not a login.
         if r.method == "GET" && r.path == "/metrics" {
-            let given = web::bearer(&r).unwrap_or("");
-            let want = std::fs::read_to_string(self.dir.join(METRICS_TOKEN)).unwrap_or_default();
-            let got = idn_open_protocol::hash::sha256_hex(given.as_bytes());
-            // Compared whole, not stopping at the first difference; none set opens nothing.
-            let same = idn_open_protocol::trust::proto::same_secret(
-                got.as_bytes(),
-                want.trim().as_bytes(),
-            );
-            return if given.is_empty() || !same {
-                Response::json_err("401 Unauthorized", "a metrics token is needed")
-            } else {
-                Response::ok(
-                    "text/plain; version=0.0.4; charset=utf-8",
-                    self.watch.metrics(&self.authority),
-                )
-            };
+            return self.get_metrics(&r);
         }
         match (r.method.as_str(), r.path.as_str()) {
             // The typed commands' JSON schema (POST /api/v1/<path> bodies).
             ("GET", "/api/v1/schema") => Response::json(crate::typed::schema().to_string()),
             // No UI of its own (the UI is the client's): what this is, for a person
             // or a program that opens the address.
-            ("GET", "/") => Response::json(
-                serde_json::json!({
-                    "service": "IDN Site Manager",
-                    "api": "/api/v1/",
-                    "events": "/api/v1/events",
-                    "password_set": self.password().is_some(),
-                    "logged_in": logged_in,
-                })
-                .to_string(),
-            ),
+            ("GET", "/") => self.get_about(logged_in),
             // The site CA certificate (PEM), what clients pin for the machines' network
             // ports (extensions §E.10.11). Public: compare its fingerprint with
             // `site.ca` in the status.
@@ -166,50 +124,7 @@ impl State {
                 "application/x-pem-file",
                 self.authority.ca_pem().into_bytes(),
             ),
-            ("POST", "/api/v1/login") => {
-                if let Some(why) = r.change_refused(idn_web::guard::SITE.header) {
-                    return Response::json_err("403 Forbidden", &why);
-                }
-                let pw = field(&r.body, "password").unwrap_or_default();
-                let name = field(&r.body, "user").unwrap_or_default();
-                let peer = r.peer.to_string();
-                let who = serde_json::json!({ "user": name.trim() });
-                // The check and the count in one step (overlapping tries all
-                // slipped under the limit when counted after the slow password check).
-                // Per address and per name (an address that logged in as the name lately:
-                // its own limit only), as Voice's logins and the MQTT broker's count.
-                // (Argon2: a few at once, so logins sent
-                // together can't take the memory.)
-                let found = self.logins.check_as(r.peer, &name, || {
-                    web::PasswordChecks::shared()
-                        .run_blocking(|| self.users.verify(&name, &pw, self.password().as_deref()))
-                });
-                match found {
-                    Err(web::LoginRefused::TooMany) => {
-                        Response::json_err("429 Too Many Requests", "too many tries; wait a minute")
-                    }
-                    Ok((name, role)) => {
-                        let sid = self.sessions.create_for(&name);
-                        self.log(&format!(
-                            "panel: {name} ({}) logged in from {peer}",
-                            role.as_str()
-                        ));
-                        self.users.audit(&name, &peer, "login", &who, None);
-                        ok().with(
-                            "Set-Cookie",
-                            &self
-                                .sessions
-                                .cookie(idn_web::guard::SITE.session(), &sid, true),
-                        )
-                    }
-                    Err(web::LoginRefused::Wrong) => {
-                        self.log(&format!("panel: wrong password from {peer}"));
-                        self.users
-                            .audit("", &peer, "login", &who, Some("wrong name or password"));
-                        Response::json_err("403 Forbidden", "wrong name or password")
-                    }
-                }
-            }
+            ("POST", "/api/v1/login") => self.post_login(&r),
             // Where phones find Voice (§SM.12): its addresses as this request reached the
             // Site Manager, its latency mode and talkback channels. Any signed-in user, or
             // a valid token for Voice itself (`app:voice`: a phone refreshing it).
@@ -263,42 +178,12 @@ impl State {
             )
             .with("Cache-Control", "no-store"),
             // Typed events (§N.41): the newest first (`?n=`, 100 by default, 500 at most).
-            ("GET", "/api/v1/events/recent") => {
-                let n = r
-                    .param("n")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(100usize)
-                    .min(500);
-                let mut list = self.watch.events.newest(n);
-                // A request's payload only to an operator (§SM.3.2).
-                if !role.is_some_and(|r| r >= users::Role::Operator) {
-                    list.iter_mut().for_each(crate::journal::without_payload);
-                }
-                Response::json(serde_json::Value::Array(list).to_string())
-                    .with("Cache-Control", "no-store")
-            }
+            ("GET", "/api/v1/events/recent") => self.get_recent_events(&r, role),
             // A machine's settings form (idn-site-manager.md §SM.5.1): the groups and keys, and a machine's values.
             ("GET", "/api/v1/settings_schema") => {
                 Response::json(crate::settings::schema().to_string())
             }
-            ("GET", "/api/v1/machine_settings") => {
-                // Its report on the trust connection, else asked over the link.
-                let fp = r.param("fingerprint").unwrap_or_default();
-                match self
-                    .authority
-                    .node_report_now(fp, crate::settings::REPORT_OVER_LINK_WAIT)
-                {
-                    Ok(n) => Response::json(
-                        serde_json::Value::Object(crate::settings::values_of(&n.report))
-                            .to_string(),
-                    )
-                    .with("Cache-Control", "no-store"),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
-                        Response::json_err("404 Not Found", &e.to_string())
-                    }
-                    Err(e) => Response::json_err("502 Bad Gateway", &e.to_string()),
-                }
-            }
+            ("GET", "/api/v1/machine_settings") => self.get_machine_settings(&r),
             // The network's Dante-compatible devices as each machine's idn-aoip read them
             // (roadmap R.32 stage 1a, idn-aoip-controller.md K.1): read only.
             ("GET", "/api/v1/network-devices") => {
@@ -307,22 +192,10 @@ impl State {
             }
             // One device's settings as it says them now, its choices and the ops offered
             // for it (R.32 stage 2, idn-aoip-controller.md K.14): asked of a machine's Node.
-            ("GET", "/api/v1/network-devices/settings") => {
-                let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
-                match netaudio::settings_read(&self.authority, &p("device"), &p("machine")) {
-                    Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
-                }
-            }
+            ("GET", "/api/v1/network-devices/settings") => self.get_network_device_settings(&r),
             // The audit (idn-site-manager.md §SM.3.3): everyone logged in reads it
             // (`?after=&n=`, as `GET /api/audit`: crate::site_api::audit).
-            ("GET", "/api/v1/audit") => {
-                let after = r.param("after").and_then(|v| v.parse().ok()).unwrap_or(0);
-                let n = r.param("n").and_then(|v| v.parse().ok());
-                let lines = crate::site_api::audit(&self.users, after, n);
-                Response::json(serde_json::Value::Array(lines).to_string())
-                    .with("Cache-Control", "no-store")
-            }
+            ("GET", "/api/v1/audit") => self.get_audit(&r),
             ("GET", "/api/v1/users") if role < Some(users::Role::Admin) => {
                 Response::json_err("403 Forbidden", "administrators only")
             }
@@ -332,38 +205,7 @@ impl State {
             },
             // Crash reports and logs (idn-node.md §N.16).
             ("GET", "/api/v1/reports") => Response::json(self.reports().to_string()),
-            ("GET", "/api/v1/report") | ("GET", "/api/v1/logfile") => {
-                let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
-                let (text, name) = if r.path == "/api/v1/report" {
-                    (
-                        self.authority.crash_report(&p("fingerprint"), &p("name")),
-                        p("name"),
-                    )
-                } else {
-                    (
-                        self.authority
-                            .log_file(&p("fingerprint"), &p("snapshot"), &p("file")),
-                        format!("{}-{}", p("snapshot"), p("file")),
-                    )
-                };
-                match text {
-                    Ok(t) => {
-                        let resp = Response::ok("text/plain; charset=utf-8", t);
-                        if r.param("download").is_some() {
-                            resp.with(
-                                "Content-Disposition",
-                                &format!(
-                                    "attachment; filename=\"{}\"",
-                                    name.replace(['"', '\\'], "_")
-                                ),
-                            )
-                        } else {
-                            resp
-                        }
-                    }
-                    Err(e) => Response::json_err("404 Not Found", &e.to_string()),
-                }
-            }
+            ("GET", "/api/v1/report") | ("GET", "/api/v1/logfile") => self.get_report_file(&r),
             ("POST", _) if r.change_refused(idn_web::guard::SITE.header).is_some() => {
                 Response::json_err(
                     "403 Forbidden",
@@ -372,83 +214,12 @@ impl State {
                 )
             }
             // A backup of the site (idn-site-manager.md §SM.8): the file itself.
-            ("POST", "/api/v1/backup") => {
-                let pass = field(&r.body, "passphrase").unwrap_or_default();
-                match crate::backups::make(&self.dir, BACKUP_SKIP, &pass) {
-                    Ok(b) => {
-                        self.log(&format!("panel: backup downloaded from {}", r.peer));
-                        let t = idn_open_protocol::localtime::now();
-                        let name = format!(
-                            "site-backup-{}-{:04}{:02}{:02}.idnsite",
-                            idn_open_protocol::discovery::hostname().to_lowercase(),
-                            t.year,
-                            t.month,
-                            t.day
-                        );
-                        Response::ok("application/octet-stream", b).with(
-                            "Content-Disposition",
-                            &format!("attachment; filename=\"{name}\""),
-                        )
-                    }
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
-                }
-            }
+            ("POST", "/api/v1/backup") => self.post_backup(&r),
             // A restore (idn-site-manager.md §SM.8): into a Site Manager with no machines yet; it takes effect
             // at the next start.
             // The machine this Site Manager runs on doesn't count: it is given a
             // certificate from the restored keys at the start.
-            ("POST", "/api/v1/restore") => {
-                if let Err(e) = crate::backups::only_on_redb(&self.dir, "restore") {
-                    return Response::json_err("400 Bad Request", &e.to_string());
-                }
-                if crate::backups::machines_joined(&self.authority, &self.dir) {
-                    return Response::json_err("409 Conflict", crate::backups::MACHINES_JOINED);
-                }
-                // The body read once, its base64 borrowed from it rather than copied (up to
-                // ~700 MB): `field` would parse it whole for each field, then copy it.
-                #[derive(serde::Deserialize, Default)]
-                struct Restore<'a> {
-                    #[serde(default)]
-                    passphrase: serde_json::Value,
-                    #[serde(default, borrow)]
-                    data: std::borrow::Cow<'a, str>,
-                    /// The backup's API keys stay as they were (else they are switched
-                    /// off when the restore is put in place, §SM.8).
-                    #[serde(default)]
-                    keep_api_keys: bool,
-                    /// The backup's login tokens stay as they were (else every person's
-                    /// are switched off when the restore is put in place, §SM.8).
-                    #[serde(default)]
-                    keep_login_tokens: bool,
-                }
-                let body: Restore = serde_json::from_slice(&r.body).unwrap_or_default();
-                let pass = match &body.passphrase {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    _ => String::new(),
-                };
-                let r2 = idn_common::text::unbase64_r(body.data.trim())
-                    .map_err(|_| std::io::Error::other("the file didn't arrive whole"))
-                    .and_then(|b| {
-                        crate::backups::stage(
-                            &self.dir,
-                            &b,
-                            &pass,
-                            body.keep_api_keys,
-                            body.keep_login_tokens,
-                        )
-                    });
-                match r2 {
-                    Ok(m) => {
-                        self.log(&format!(
-                            "panel: a backup of {} staged; restart the Site Manager to finish",
-                            m.created
-                        ));
-                        Response::json(serde_json::json!({"ok": true, "created": m.created, "files": m.files.len()}).to_string())
-                    }
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
-                }
-            }
+            ("POST", "/api/v1/restore") => self.post_restore(&r),
             // Settings to machines, and templates (idn-site-manager.md §SM.5.1).
             // Releases and updates (idn-site-manager.md §SM.9).
             ("POST", "/api/v1/release/piece") => {
@@ -476,6 +247,274 @@ impl State {
                 ok()
             }
             _ => Response::json_err("404 Not Found", "not found"),
+        }
+    }
+
+    /// `GET /release/PRODUCT/VERSION/PLATFORM` (`rest`): a piece of an update's package.
+    fn get_release_piece(&self, r: &Request, rest: &str) -> Response {
+        // `/release/PRODUCT/VERSION/PLATFORM`.
+        let mut parts = rest.splitn(3, '/');
+        let (product, version, platform) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        let num = |k: &str| r.param(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        match self.updates.piece(
+            product,
+            version,
+            platform,
+            num("offset"),
+            num("len") as usize,
+            r.param("token").unwrap_or(""),
+        ) {
+            Ok(b) => Response::ok("application/octet-stream", b),
+            Err(status) => Response::json_err(status, "no"),
+        }
+    }
+
+    /// `GET /metrics`: the site's metrics, for the metrics token only.
+    fn get_metrics(&self, r: &Request) -> Response {
+        let given = web::bearer(r).unwrap_or("");
+        let want = std::fs::read_to_string(self.dir.join(METRICS_TOKEN)).unwrap_or_default();
+        let got = idn_open_protocol::hash::sha256_hex(given.as_bytes());
+        // Compared whole, not stopping at the first difference; none set opens nothing.
+        let same =
+            idn_open_protocol::trust::proto::same_secret(got.as_bytes(), want.trim().as_bytes());
+        if given.is_empty() || !same {
+            Response::json_err("401 Unauthorized", "a metrics token is needed")
+        } else {
+            Response::ok(
+                "text/plain; version=0.0.4; charset=utf-8",
+                self.watch.metrics(&self.authority),
+            )
+        }
+    }
+
+    /// `GET /`: what this is.
+    fn get_about(&self, logged_in: bool) -> Response {
+        Response::json(
+            serde_json::json!({
+                "service": "IDN Site Manager",
+                "api": "/api/v1/",
+                "events": "/api/v1/events",
+                "password_set": self.password().is_some(),
+                "logged_in": logged_in,
+            })
+            .to_string(),
+        )
+    }
+
+    /// `POST /api/v1/login`: a session for a right name and password.
+    fn post_login(&self, r: &Request) -> Response {
+        if let Some(why) = r.change_refused(idn_web::guard::SITE.header) {
+            return Response::json_err("403 Forbidden", &why);
+        }
+        let pw = field(&r.body, "password").unwrap_or_default();
+        let name = field(&r.body, "user").unwrap_or_default();
+        let peer = r.peer.to_string();
+        let who = serde_json::json!({ "user": name.trim() });
+        // The check and the count in one step (overlapping tries all
+        // slipped under the limit when counted after the slow password check).
+        // Per address and per name (an address that logged in as the name lately:
+        // its own limit only), as Voice's logins and the MQTT broker's count.
+        // (Argon2: a few at once, so logins sent
+        // together can't take the memory.)
+        let found = self.logins.check_as(r.peer, &name, || {
+            web::PasswordChecks::shared()
+                .run_blocking(|| self.users.verify(&name, &pw, self.password().as_deref()))
+        });
+        match found {
+            Err(web::LoginRefused::TooMany) => {
+                Response::json_err("429 Too Many Requests", "too many tries; wait a minute")
+            }
+            Ok((name, role)) => {
+                let sid = self.sessions.create_for(&name);
+                self.log(&format!(
+                    "panel: {name} ({}) logged in from {peer}",
+                    role.as_str()
+                ));
+                self.users.audit(&name, &peer, "login", &who, None);
+                ok().with(
+                    "Set-Cookie",
+                    &self
+                        .sessions
+                        .cookie(idn_web::guard::SITE.session(), &sid, true),
+                )
+            }
+            Err(web::LoginRefused::Wrong) => {
+                self.log(&format!("panel: wrong password from {peer}"));
+                self.users
+                    .audit("", &peer, "login", &who, Some("wrong name or password"));
+                Response::json_err("403 Forbidden", "wrong name or password")
+            }
+        }
+    }
+
+    /// `GET /api/v1/events/recent`: the newest typed events.
+    fn get_recent_events(&self, r: &Request, role: Option<users::Role>) -> Response {
+        let n = r
+            .param("n")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100usize)
+            .min(500);
+        let mut list = self.watch.events.newest(n);
+        // A request's payload only to an operator (§SM.3.2).
+        if !role.is_some_and(|r| r >= users::Role::Operator) {
+            list.iter_mut().for_each(crate::journal::without_payload);
+        }
+        Response::json(serde_json::Value::Array(list).to_string()).with("Cache-Control", "no-store")
+    }
+
+    /// `GET /api/v1/machine_settings`: a machine's values.
+    fn get_machine_settings(&self, r: &Request) -> Response {
+        // Its report on the trust connection, else asked over the link.
+        let fp = r.param("fingerprint").unwrap_or_default();
+        match self
+            .authority
+            .node_report_now(fp, crate::settings::REPORT_OVER_LINK_WAIT)
+        {
+            Ok(n) => Response::json(
+                serde_json::Value::Object(crate::settings::values_of(&n.report)).to_string(),
+            )
+            .with("Cache-Control", "no-store"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+                Response::json_err("404 Not Found", &e.to_string())
+            }
+            Err(e) => Response::json_err("502 Bad Gateway", &e.to_string()),
+        }
+    }
+
+    /// `GET /api/v1/network-devices/settings`: one network device's settings.
+    fn get_network_device_settings(&self, r: &Request) -> Response {
+        let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
+        match netaudio::settings_read(&self.authority, &p("device"), &p("machine")) {
+            Ok(v) => Response::json(v.to_string()).with("Cache-Control", "no-store"),
+            Err(e) => Response::json_err("400 Bad Request", &e),
+        }
+    }
+
+    /// `GET /api/v1/audit`: the audit's lines.
+    fn get_audit(&self, r: &Request) -> Response {
+        let after = r.param("after").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let n = r.param("n").and_then(|v| v.parse().ok());
+        let lines = crate::site_api::audit(&self.users, after, n);
+        Response::json(serde_json::Value::Array(lines).to_string())
+            .with("Cache-Control", "no-store")
+    }
+
+    /// `GET /api/v1/report` and `GET /api/v1/logfile`: a crash report or a log file, as
+    /// text (`?download`: as a file).
+    fn get_report_file(&self, r: &Request) -> Response {
+        let p = |k: &str| r.param(k).unwrap_or_default().to_owned();
+        let (text, name) = if r.path == "/api/v1/report" {
+            (
+                self.authority.crash_report(&p("fingerprint"), &p("name")),
+                p("name"),
+            )
+        } else {
+            (
+                self.authority
+                    .log_file(&p("fingerprint"), &p("snapshot"), &p("file")),
+                format!("{}-{}", p("snapshot"), p("file")),
+            )
+        };
+        match text {
+            Ok(t) => {
+                let resp = Response::ok("text/plain; charset=utf-8", t);
+                if r.param("download").is_some() {
+                    resp.with(
+                        "Content-Disposition",
+                        &format!(
+                            "attachment; filename=\"{}\"",
+                            name.replace(['"', '\\'], "_")
+                        ),
+                    )
+                } else {
+                    resp
+                }
+            }
+            Err(e) => Response::json_err("404 Not Found", &e.to_string()),
+        }
+    }
+
+    /// `POST /api/v1/backup`: a backup of the site, as a file.
+    fn post_backup(&self, r: &Request) -> Response {
+        let pass = field(&r.body, "passphrase").unwrap_or_default();
+        match crate::backups::make(&self.dir, BACKUP_SKIP, &pass) {
+            Ok(b) => {
+                self.log(&format!("panel: backup downloaded from {}", r.peer));
+                let t = idn_open_protocol::localtime::now();
+                let name = format!(
+                    "site-backup-{}-{:04}{:02}{:02}.idnsite",
+                    idn_open_protocol::discovery::hostname().to_lowercase(),
+                    t.year,
+                    t.month,
+                    t.day
+                );
+                Response::ok("application/octet-stream", b).with(
+                    "Content-Disposition",
+                    &format!("attachment; filename=\"{name}\""),
+                )
+            }
+            Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+        }
+    }
+
+    /// `POST /api/v1/restore`: a backup staged, put in place at the next start.
+    fn post_restore(&self, r: &Request) -> Response {
+        if let Err(e) = crate::backups::only_on_redb(&self.dir, "restore") {
+            return Response::json_err("400 Bad Request", &e.to_string());
+        }
+        if crate::backups::machines_joined(&self.authority, &self.dir) {
+            return Response::json_err("409 Conflict", crate::backups::MACHINES_JOINED);
+        }
+        // The body read once, its base64 borrowed from it rather than copied (up to
+        // ~700 MB): `field` would parse it whole for each field, then copy it.
+        #[derive(serde::Deserialize, Default)]
+        struct Restore<'a> {
+            #[serde(default)]
+            passphrase: serde_json::Value,
+            #[serde(default, borrow)]
+            data: std::borrow::Cow<'a, str>,
+            /// The backup's API keys stay as they were (else they are switched
+            /// off when the restore is put in place, §SM.8).
+            #[serde(default)]
+            keep_api_keys: bool,
+            /// The backup's login tokens stay as they were (else every person's
+            /// are switched off when the restore is put in place, §SM.8).
+            #[serde(default)]
+            keep_login_tokens: bool,
+        }
+        let body: Restore = serde_json::from_slice(&r.body).unwrap_or_default();
+        let pass = match &body.passphrase {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        let r2 = idn_common::text::unbase64_r(body.data.trim())
+            .map_err(|_| std::io::Error::other("the file didn't arrive whole"))
+            .and_then(|b| {
+                crate::backups::stage(
+                    &self.dir,
+                    &b,
+                    &pass,
+                    body.keep_api_keys,
+                    body.keep_login_tokens,
+                )
+            });
+        match r2 {
+            Ok(m) => {
+                self.log(&format!(
+                    "panel: a backup of {} staged; restart the Site Manager to finish",
+                    m.created
+                ));
+                Response::json(
+                    serde_json::json!({"ok": true, "created": m.created, "files": m.files.len()})
+                        .to_string(),
+                )
+            }
+            Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
         }
     }
 }

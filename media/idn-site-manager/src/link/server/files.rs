@@ -171,17 +171,21 @@ impl State {
         let mut rate = cfg.file_rate.filter(|r| *r > 0);
         // (`IDN_FILE_RATE` below the floor is refused; a program's own setting is raised.)
         if let Some(r) = rate.filter(|r| *r < lf::RATE_FLOOR) {
-            idn_open_protocol::log::log(&format!(
-                "site manager: file_rate {r} bytes per second is below {}; {} used",
-                lf::RATE_FLOOR,
-                lf::RATE_FLOOR
-            ));
+            log_as(
+                cfg.log_name.as_deref(),
+                &format!(
+                    "site manager: file_rate {r} bytes per second is below {}; {} used",
+                    lf::RATE_FLOOR,
+                    lf::RATE_FLOOR
+                ),
+            );
             rate = Some(lf::RATE_FLOOR);
         }
         let s = IndexSettings::of(cfg);
         // (`IDN_FILE_INDEX_WATCH=on` is refused there; a program's own setting is said.)
         if s.watch == Some(true) && !fw::AVAILABLE {
-            idn_open_protocol::log::log(
+            log_as(
+                cfg.log_name.as_deref(),
                 "site manager: file_index_watch is on, but this system has no folder watch \
                  here (Linux only so far): the file store's folder time and full walk used",
             );

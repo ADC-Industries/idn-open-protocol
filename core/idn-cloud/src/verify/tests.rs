@@ -158,7 +158,7 @@ fn sha(data: &[u8]) -> String {
 }
 
 /// A library's copy (with its index) and the site's (without one) under `IDN`, and
-/// the library sync's folder beside them.
+/// the `sync` folder older versions wrote beside them.
 fn two_copies(root: &Path) -> String {
     let lib = "IDN/library/Stage PC (3fa9c1)/current";
     put(root, &format!("{lib}/intro.mp4"), b"video bytes");
@@ -167,7 +167,8 @@ fn two_copies(root: &Path) -> String {
         {"id": "0000000000000001", "path": "intro.mp4", "size": 11,
             "sha256": sha(b"video bytes")},
         {"id": "0000000000000002", "path": "songs/a.wav", "size": 5, "sha256": null},
-        // Of another indexed folder, and one not on this machine: not in the copy.
+        // Of another indexed folder, and one an older index marks as not on this
+        // machine: not in the copy.
         {"id": "0000000000000003", "path": "@share/b.mp4", "size": 3, "sha256": null},
         {"id": "0000000000000004", "path": "far.mp4", "size": 3, "away": true}
     ]});
@@ -224,7 +225,7 @@ fn a_whole_copy_passes_against_its_index() {
         &mut |n, of, f| seen.push((n, of, f.to_owned())),
     );
     assert!(rep.ok(), "{}", rep.to_json());
-    // The library's and the site's; not the sync's, nor a folder with no `current`.
+    // The library's and the site's; not `sync`, nor a folder with no `current`.
     assert_eq!(rep.copies.len(), 2);
     assert_eq!(seen.len(), 2);
     let lib = rep.copies.iter().find(|c| c.job == "library").unwrap();

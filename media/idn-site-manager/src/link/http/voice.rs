@@ -25,6 +25,17 @@ pub(crate) fn hooks(
     (caller, audit)
 }
 
+/// Where `sm`'s door is reached from outside now, as machines on the WebSocket are told
+/// (its public QUIC addresses, then the router's mapping), holding it weakly.
+pub(crate) fn door_addrs(sm: &SiteManager) -> crate::voice::PublicUrls {
+    let w = sm.downgrade();
+    Arc::new(move || {
+        w.upgrade()
+            .map(|sm| sm.quic_addresses())
+            .unwrap_or_default()
+    })
+}
+
 /// Starts Voice and gives its routes; `None` if it can't start (logged).
 pub(super) fn start(app: &App) -> Option<axum::Router> {
     let sm = &app.sm;
@@ -41,7 +52,9 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         audit,
         trust: app.trust.clone(),
         api_port: None,
+        https: sm.sidecar().and_then(|s| s.voice_https),
         door: sm.door(),
+        door_addrs: Some(door_addrs(sm)),
         public_urls: Some({
             let w = sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())

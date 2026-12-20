@@ -40,7 +40,7 @@ fn a_site_manager_hosted_in_this_process() {
         site.run("nobody", &SiteCommand::Close {}).is_err(),
         "no such user: refused"
     );
-    cloud_backup_hosted(&site, &dir.to_path_buf());
+    cloud_backup_hosted(&site, &dir);
     // The matrix's cells, copies and templates answered (no machines here).
     let cell = SiteCommand::RouteCell {
         receiver_id: "idn/ab/Desk".into(),
@@ -925,9 +925,41 @@ fn events_health_and_callers(site: &Handle) {
         site.run_from("admin", &hostapp, &SiteCommand::ApiKeyRevoke { id })
             .expect("each revoked");
     }
-    site.run_from("admin", &hostapp, &SiteCommand::ApiKeyRevoke { id: key_id })
-        .expect("revoked");
+    // Renamed: the list shows the new name, trimmed, and the key still works; a blank or
+    // too long name and a key not listed are refused, the name left as it was.
+    let rename = |id: &str, name: &str| {
+        site.run_from(
+            "admin",
+            &hostapp,
+            &SiteCommand::ApiKeyRename {
+                id: id.into(),
+                name: name.into(),
+            },
+        )
+    };
+    rename(&key_id, "  Booth Left  ").expect("renamed");
+    let name_of = || {
+        site.api_keys()
+            .into_iter()
+            .find(|k| k.id == key_id)
+            .map(|k| k.name)
+    };
+    assert_eq!(name_of().as_deref(), Some("Booth Left"));
+    assert!(site.verify_token(&key, "hostapp").is_ok(), "still good");
+    assert!(rename(&key_id, "   ").is_err());
+    assert!(rename(&key_id, &"x".repeat(61)).is_err());
+    assert!(rename("000000000000", "Booth Right").is_err());
+    assert_eq!(name_of().as_deref(), Some("Booth Left"));
+    site.run_from(
+        "admin",
+        &hostapp,
+        &SiteCommand::ApiKeyRevoke { id: key_id.clone() },
+    )
+    .expect("revoked");
     assert!(site.verify_token(&key, "hostapp").is_err(), "a revoked key");
+    // A revoked key keeps its name.
+    let e = rename(&key_id, "Booth Right").unwrap_err();
+    assert!(e.contains("revoked"), "{e}");
     // (A not-before a second later than its issue: tokens are stamped in seconds.)
     std::thread::sleep(Duration::from_millis(1100));
     site.withdraw_tokens("hostapp:ann").unwrap();

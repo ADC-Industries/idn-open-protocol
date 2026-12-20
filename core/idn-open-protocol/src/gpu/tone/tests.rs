@@ -192,6 +192,7 @@ fn tone_map_bench() {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     for (w, h) in [(1920usize, 1080usize), (3840, 2160)] {
@@ -223,7 +224,7 @@ fn tone_map_bench() {
                 tex.size(),
             );
             let sub = g.queue.submit([]);
-            wait(&g.device, Some(sub)).expect("done");
+            wait(&g.device, sub).expect("done");
         };
         let mut gpu_once = || {
             let out = t
@@ -243,7 +244,7 @@ fn tone_map_bench() {
                 tex.size(),
             );
             let sub = g.queue.submit([enc.finish()]);
-            wait(&g.device, Some(sub)).expect("done");
+            wait(&g.device, sub).expect("done");
         };
         cpu_once(&mut rgba);
         gpu_once();

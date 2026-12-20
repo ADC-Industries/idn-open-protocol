@@ -48,6 +48,8 @@ internet port, `IDN_QUIC`; idn-nat.md §NAT.6), beside the machines' link. Throu
 tunnel there is no UDP: there the WebSocket is the way. A Site Manager without its link
 (`--no-link`) has no door: no QUIC for Voice, handsets on the WebSocket. A handset is told its addresses at enrolment (§3: `urls`,
 the one it enrolled through first; `link`, the QUIC ones) and in `hello` (`link.quic`).
+Each QUIC address is a whole `HOST:PORT`: dial it at its own port, which may not be the
+door's (`link.quic.port`) where the door is forwarded from another port.
 
 Errors over HTTP are `{"ok": false, "error": "why"}` (`Content-Type: application/json`,
 the format of every IDN program's API) with 400 (a bad request), 401 (sign in, or a
@@ -166,8 +168,11 @@ handset a new one (the old one stops working at once).
   both. `link_cert_sha256` (the QR code's `link_fp`) is that certificate's SHA-256, the
   same as `cert_sha256`; check it the same way on every QUIC connection. `hello`'s
   `link.quic.cert_sha256` repeats it (over the pinned connection), so an app enrolled
-  before QUIC was offered learns it there. Voice's HTTPS turned off
-  (`IDN_VOICE_HTTPS=off`) turns its QUIC off too.
+  before QUIC was offered learns it there. Without Voice's HTTPS port
+  (`IDN_VOICE_HTTPS=off`, or a Site Manager embedded in a program, which has none) QUIC
+  is still served with that certificate: `cert_sha256` is then absent and
+  `link_cert_sha256` (or `link.cert_sha256` in the Site Manager's answer about Voice)
+  is the only pin, for QUIC alone.
 - **When it changes**: today the certificate is made once (valid to 2046) and never
   renewed; it changes only if the Site Manager's files are lost (a site backup carries
   them). A changed certificate means enrolling again (a new code, or a new credential

@@ -39,6 +39,8 @@ const REVOKED_UNREAD: &str = "the Site Manager can't read its revoked list; try 
 const SETTLE_WITHIN: Duration = Duration::from_millis(1500);
 /// The most a stop waits to give back the router's forward (beside the settling).
 const STOP_UNMAP_WITHIN: Duration = Duration::from_secs(1);
+/// How long a stop waits for Voice to end.
+const STOP_VOICE_WITHIN: Duration = Duration::from_secs(2);
 /// The most a stop waits for the closed links' `Offline` events and the journal's queue
 /// to be written (they were dropped), and how often it looks.
 const JOURNAL_DRAIN_WITHIN: Duration = Duration::from_secs(1);
@@ -53,6 +55,10 @@ pub struct SidecarOptions {
     /// Whether IDN Voice is served too (`/voice` and its ports; off: the API, `/healthz`
     /// and `/idn/link` only).
     pub voice: bool,
+    /// Voice's own HTTPS port (with `voice`): `None` as the process says
+    /// (`IDN_VOICE_HTTPS`, 29203 by default); `Some(None)`: none (Voice's link is still on
+    /// the door when QUIC is on); `Some(Some(a))`: that address.
+    pub voice_https: Option<Option<std::net::SocketAddr>>,
 }
 
 impl Default for SidecarOptions {
@@ -60,6 +66,7 @@ impl Default for SidecarOptions {
         SidecarOptions {
             revocations_first: true,
             voice: false,
+            voice_https: None,
         }
     }
 }
@@ -108,7 +115,7 @@ impl SiteManager {
             self.keep_task(tokio::spawn(self.clone().journal_events(rx)));
         }
         if self.sidecar().is_some() {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: running as an application's endpoint; machine links {}",
                 if self.revocations_first() {
                     "wait for the application's revocations"
@@ -238,6 +245,18 @@ impl SiteManager {
             links.len()
         };
         let ((), closed) = tokio::join!(self.release_port_mapping(STOP_UNMAP_WITHIN), settle);
+        // Voice stopped with the rest, so its store is let go before this returns: ended
+        // on a thread of its own (its runtime can't end on one of this runtime's).
+        let voice = self.0.voice.lock_ok().take();
+        if let Some(v) = voice {
+            self.set_voice_found(None);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                drop(v);
+                let _ = tx.send(());
+            });
+            let _ = tokio::time::timeout(STOP_VOICE_WITHIN, rx).await;
+        }
         // The closed links' `Offline` and every event still queued written to the journal
         // before its task ends: the application's stream resumes from it.
         self.journal_drained(JOURNAL_DRAIN_WITHIN).await;
@@ -253,7 +272,7 @@ impl SiteManager {
         // its host's, let go by the host): a stop cut short lets it go as the Site
         // Manager itself is dropped.
         drop(self.0.store_kept.lock_ok().take());
-        idn_open_protocol::log::log(&format!(
+        self.log(&format!(
             "site manager: stopping; {closed} machine links closed"
         ));
     }
@@ -267,7 +286,7 @@ impl SiteManager {
             || life.journal_queued.load(Ordering::Relaxed) > 0
         {
             if tokio::time::Instant::now() >= until {
-                idn_open_protocol::log::log(
+                self.log(
                     "site manager: stopping; the journal's last events not all written in time",
                 );
                 return;
@@ -301,7 +320,11 @@ impl SiteManager {
         );
         let machines: Vec<_> = list.iter().filter(|m| !m.revoked).collect();
         let online = machines.iter().filter(|m| m.online).count();
-        let waiting = self.inbox_waiting().ok();
+        let depth = self.inbox_depth(wire::now_ms());
+        if let Err(e) = &depth {
+            self.log(&format!("site manager: health: the inbox: {e}"));
+        }
+        let depth = depth.ok();
         let health = Health {
             ok: !self.stopping(),
             version: env!("CARGO_PKG_VERSION"),
@@ -311,7 +334,9 @@ impl SiteManager {
             revocations_applied: self.revocations_applied(),
             machines: machines.len(),
             online,
-            inbox_waiting: waiting,
+            inbox_waiting: depth.as_ref().map(|d| d.waiting),
+            inbox_oldest_age_ms: depth.as_ref().and_then(|d| d.oldest_age_ms),
+            inbox_by_machine: depth.map(|d| d.machines).unwrap_or_default(),
             stream_connected: self
                 .0
                 .sidecar
@@ -323,10 +348,90 @@ impl SiteManager {
         serde_json::to_value(health).unwrap_or_default()
     }
 
-    /// Items in the inbox not yet acknowledged.
-    fn inbox_waiting(&self) -> io::Result<u64> {
-        self.0.store.read(|r| r.len(INBOX))
+    /// The inbox's depth at `now_ms`, in one read: items not yet acknowledged, the age of
+    /// the oldest, and the same for each machine with items waiting (the oldest first).
+    pub(crate) fn inbox_depth(&self, now_ms: i64) -> io::Result<InboxDepth> {
+        let age = |rec: &[u8]| {
+            rec.get(64..72)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(|b| now_ms.saturating_sub(i64::from_le_bytes(b)).max(0))
+        };
+        let mut d = self.0.store.read(|r| {
+            let waiting = r.len(INBOX)?;
+            let oldest_age_ms = r.first(INBOX)?.and_then(|(_, rec)| age(rec.as_slice()));
+            // Each machine's count, kept with the inbox (`inbox_items/<fp>`).
+            let mut counted: Vec<(String, u64)> = Vec::new();
+            r.scan(COUNTS, "inbox_items/".."inbox_items0", false, |k, n| {
+                if let Some(fp) = k.strip_prefix("inbox_items/")
+                    && n > 0
+                {
+                    counted.push((fp.to_owned(), n));
+                }
+                Ok(true)
+            })?;
+            let mut machines = Vec::with_capacity(counted.len());
+            for (fp, n) in counted {
+                let bytes = r
+                    .get(COUNTS, format!("inbox_bytes/{fp}").as_str())?
+                    .unwrap_or(0);
+                let (lo, hi) = (inbox_by_key(&fp, 0), inbox_by_key(&fp, u64::MAX));
+                let first = r.range(INBOX_BY, lo.as_slice()..=hi.as_slice(), 1)?;
+                let oldest = match first.first() {
+                    Some((k, _)) => match k
+                        .get(k.len().saturating_sub(8)..)
+                        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    {
+                        Some(seq) => r
+                            .get(INBOX, &u64::from_be_bytes(seq))?
+                            .and_then(|rec| age(rec.as_slice())),
+                        None => None,
+                    },
+                    None => None,
+                };
+                let name = r
+                    .get(MACHINES, fp.as_str())?
+                    .and_then(|b| serde_json::from_slice::<Machine>(&b).ok())
+                    .map(|m| m.name);
+                machines.push(InboxMachine {
+                    fingerprint: fp,
+                    name,
+                    waiting: n,
+                    bytes,
+                    oldest_age_ms: oldest,
+                });
+            }
+            Ok(InboxDepth {
+                waiting,
+                oldest_age_ms,
+                machines,
+            })
+        })?;
+        d.machines
+            .sort_by_key(|m| std::cmp::Reverse(m.oldest_age_ms));
+        Ok(d)
     }
+}
+
+/// The inbox's depth ([`SiteManager::inbox_depth`]).
+pub(crate) struct InboxDepth {
+    pub waiting: u64,
+    /// The oldest item's age (ms); `None`: none waiting.
+    pub oldest_age_ms: Option<i64>,
+    pub machines: Vec<InboxMachine>,
+}
+
+/// One machine's items waiting in the inbox, as `GET /api/health` lists them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct InboxMachine {
+    pub fingerprint: String,
+    /// Its name on the link; `None` without a record.
+    pub name: Option<String>,
+    /// Items not yet acknowledged.
+    pub waiting: u64,
+    /// Their size in the inbox, in bytes.
+    pub bytes: u64,
+    /// The age of its oldest (ms).
+    pub oldest_age_ms: Option<i64>,
 }
 
 /// A fingerprint as machines are keyed: 64 hex digits, lower case.
@@ -423,6 +528,105 @@ mod tests {
         sm.shutdown().await;
     }
 
+    /// The health's inbox depth: items waiting and the oldest's age, for the whole inbox
+    /// and for each machine, the machine whose oldest is oldest first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_tells_the_inbox_depth_by_machine() {
+        let d = idn_common::testing::TempDir::new("idn-sm-inbox-depth");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            quic: None,
+            mqtt: None,
+            stun: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let empty = sm.inbox_depth(10_000).unwrap();
+        assert_eq!((empty.waiting, empty.oldest_age_ms), (0, None));
+        assert!(empty.machines.is_empty());
+        let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+        // (seq, machine, arrived at ms)
+        let items = [(1u64, &a, 4_000i64), (2, &b, 1_000), (3, &a, 6_000)];
+        sm.0.store
+            .write(|w| {
+                for (seq, fp, at) in items {
+                    let mut rec = fp.as_bytes().to_vec();
+                    rec.extend_from_slice(&at.to_le_bytes());
+                    rec.extend_from_slice(b"item");
+                    w.insert(INBOX, &seq, rec.as_slice())?;
+                    inbox_by_put(w, seq, &rec)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let depth = sm.inbox_depth(10_000).unwrap();
+        assert_eq!(depth.waiting, 3);
+        // Item 1 is first in the inbox; item 2 arrived earlier but came in second.
+        assert_eq!(depth.oldest_age_ms, Some(6_000));
+        let by: Vec<(&str, u64, Option<i64>)> = depth
+            .machines
+            .iter()
+            .map(|m| (m.fingerprint.as_str(), m.waiting, m.oldest_age_ms))
+            .collect();
+        assert_eq!(
+            by,
+            vec![(b.as_str(), 1, Some(9_000)), (a.as_str(), 2, Some(6_000))]
+        );
+        assert!(
+            depth
+                .machines
+                .iter()
+                .all(|m| m.bytes > 0 && m.name.is_none())
+        );
+        let h = sm.health();
+        assert_eq!(h["inbox_waiting"], 3);
+        assert!(h["inbox_oldest_age_ms"].as_i64().is_some());
+        assert_eq!(h["inbox_by_machine"].as_array().map(Vec::len), Some(2));
+        sm.shutdown().await;
+    }
+
+    /// New tags show in the machine list at once: the list's copy of the records, kept a
+    /// second, isn't given out once a record changed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_tags_show_in_the_machine_list_at_once() {
+        let d = idn_common::testing::TempDir::new("idn-sm-tags-at-once");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            quic: None,
+            mqtt: None,
+            stun: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fp = "ab".repeat(32);
+        let m = Machine {
+            fingerprint: fp.clone(),
+            name: "tagged".into(),
+            topic: "tagged".into(),
+            tags: [("plant".to_owned(), "PD".to_owned())].into(),
+            enrolled_ms: 1,
+            last_seen_ms: 1,
+            version: String::new(),
+            carrier: String::new(),
+            revoked: false,
+            left: false,
+            online: None,
+        };
+        let bytes = serde_json::to_vec(&m).unwrap();
+        sm.0.store
+            .write(|w| w.insert(MACHINES, fp.as_str(), bytes.as_slice()))
+            .unwrap();
+        let tags = |sm: &SiteManager| sm.link_sides()[&fp].record["tags"].clone();
+        assert_eq!(tags(&sm), serde_json::json!({ "plant": "PD" }));
+        sm.set_tags(&fp, [("plant".to_owned(), "KC".to_owned())].into())
+            .await
+            .unwrap();
+        assert_eq!(tags(&sm), serde_json::json!({ "plant": "KC" }));
+        sm.shutdown().await;
+    }
+
     /// A link-only Site Manager switches off every person's login tokens at its start after
     /// a restore that didn't keep them (`restore`, `restore-snapshot`), as the full one
     /// does, and the mark goes (a sidecar or tenant never did, and
@@ -507,5 +711,10 @@ pub(crate) struct Health {
     pub machines: usize,
     pub online: usize,
     pub inbox_waiting: Option<u64>,
+    /// The age of the oldest item waiting (ms); `None`: none waiting, or the inbox
+    /// couldn't be read.
+    pub inbox_oldest_age_ms: Option<i64>,
+    /// Each machine with items waiting, the one whose oldest is oldest first.
+    pub inbox_by_machine: Vec<InboxMachine>,
     pub stream_connected: bool,
 }

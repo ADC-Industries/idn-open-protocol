@@ -340,7 +340,7 @@ impl Updates {
         let get = |w: &RwLock<Option<Arc<dyn UpdateWay>>>| {
             w.read().unwrap_or_else(|e| e.into_inner()).clone()
         };
-        // The LAN first: a machine reporting there is sent it there (lab F11).
+        // The LAN first: a machine reporting there is sent it there.
         [get(&self.lan), get(&self.link)]
             .into_iter()
             .flatten()

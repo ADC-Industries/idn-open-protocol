@@ -28,7 +28,7 @@ impl SiteManager {
             .revocations_applied
             .swap(true, std::sync::atomic::Ordering::Relaxed);
         if first || added > 0 {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: revocations applied: {added} new, {already} already revoked{}",
                 if first && self.revocations_first() {
                     "; machine links taken from now on"
@@ -153,6 +153,7 @@ impl SiteManager {
                 }
                 Ok(())
             })?;
+            self.records_changed();
         }
         // The CA's own list (and so its revocation list): only for a machine it knows with
         // a certificate not yet revoked; every fingerprint given is looked at, which also

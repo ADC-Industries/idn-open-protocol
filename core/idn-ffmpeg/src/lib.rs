@@ -29,17 +29,17 @@
 #[cfg(feature = "capture")]
 pub mod capture;
 mod coded;
-pub mod doctor;
 #[cfg(all(feature = "gpu", windows))]
 mod d3d12_gpu;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 mod dmabuf;
+pub mod doctor;
 mod failures;
 mod ffi;
 pub mod gateway;
-mod h264;
 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
 mod gpu_convert;
+mod h264;
 pub mod ingest;
 mod live;
 pub mod media;
@@ -318,16 +318,11 @@ mod gpu_encode_tests {
         d.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(d);
         let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
-        let features = adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
-        if features.is_empty() {
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+        if !idn_open_protocol::gpu::imports_dmabuf(&device) {
             eprintln!("no DMA-BUF import");
             return;
         }
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: features,
-            ..Default::default()
-        }))
-        .unwrap();
         let hand = GpuHandIn { device, queue };
         // A 4:2:2 test pattern.
         let (w, h) = (1920u32, 1080u32);

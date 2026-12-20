@@ -203,11 +203,11 @@ dependencies = [
 
 [[package]]
 name = "ashpd"
-version = "0.13.13"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb8421aaa9644a5faf26735f258b669b15f063313ef8f8e2bdb28912a1a6f111"
+checksum = "b60a01f4fbcba6a522ec4d285893bd0ce36f5987a8b3bf636e6aeb2d2acdf8ac"
 dependencies = [
- "enumflags2",
+ "bitflags 2.13.2",
  "futures-util",
  "getrandom 0.4.4",
  "serde",
@@ -253,29 +253,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "async-broadcast"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
-name = "async-recursion"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -457,11 +434,11 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
-version = "0.10.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
+checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.10.2",
 ]
 
 [[package]]
@@ -472,6 +449,12 @@ checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "bit-vec"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
 
 [[package]]
 name = "bitflags"
@@ -1445,27 +1428,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
-name = "enumflags2"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
-dependencies = [
- "enumflags2_derive",
- "serde",
-]
-
-[[package]]
-name = "enumflags2_derive"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1478,27 +1440,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "event-listener"
-version = "5.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
-dependencies = [
- "parking",
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener",
- "pin-project-lite",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1780,19 +1722,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
-name = "futures-lite"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
-dependencies = [
- "fastrand",
- "futures-core",
- "futures-io",
- "parking",
- "pin-project-lite",
-]
-
-[[package]]
 name = "futures-macro"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1948,9 +1877,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "glow"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5"
+checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
 dependencies = [
  "js-sys",
  "slotmap",
@@ -2187,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "idn-android"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "data-encoding",
  "idn-common",
@@ -2196,7 +2125,7 @@ dependencies = [
  "idn-link",
  "idn-open-protocol",
  "idn-web",
- "jni 0.21.1",
+ "jni 0.22.5",
  "libc",
  "ndk",
  "serde",
@@ -2206,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "idn-aoip"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-aoip-device",
  "idn-common",
@@ -2218,39 +2147,39 @@ dependencies = [
 
 [[package]]
 name = "idn-aoip-device"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
  "libc",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-asio"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-asio-abi",
  "idn-common",
  "idn-open-protocol",
  "libc",
  "serde_json",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-asio-abi"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-audio"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cpal",
  "idn-asio-abi",
@@ -2266,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "idn-audio-plugins"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
@@ -2278,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "idn-authority"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2291,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "idn-camera-source"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-vcam",
@@ -2301,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "idn-captions"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2311,19 +2240,19 @@ dependencies = [
  "sha2 0.11.3",
  "whisper-rs",
  "whisper-rs-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-cec"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "idn-cli"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-aoip",
  "idn-asio-abi",
@@ -2349,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "idn-cloud"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-library",
@@ -2361,19 +2290,19 @@ dependencies = [
 
 [[package]]
 name = "idn-common"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
  "tokio",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zune-jpeg",
 ]
 
 [[package]]
 name = "idn-data"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-feeds",
@@ -2386,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "idn-display"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "drm",
  "idn-audio",
@@ -2412,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "idn-display-proto"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-open-protocol",
  "schemars",
@@ -2422,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "idn-display-service"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-cec",
  "idn-common",
@@ -2436,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "idn-doctor"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2448,12 +2377,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-dsp"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-open-protocol",
  "nnnoiseless",
@@ -2461,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "idn-feeds"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-open-protocol",
  "idn-web",
@@ -2470,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "idn-ffmpeg"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "ashpd",
  "ffmpeg-sys-next",
@@ -2492,12 +2421,12 @@ dependencies = [
  "wayland-protocols",
  "wgpu",
  "windows",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-iem"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cpal",
  "idn-authority",
@@ -2518,29 +2447,29 @@ dependencies = [
 
 [[package]]
 name = "idn-iem-android"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-iem",
- "jni 0.21.1",
+ "jni 0.22.5",
  "ndk",
  "serde_json",
 ]
 
 [[package]]
 name = "idn-input"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
  "libc",
  "serde",
  "serde_json",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-library"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "crc32fast",
  "idn-common",
@@ -2554,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "idn-link"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "axum",
  "bytes",
@@ -2583,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "idn-mixer"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "fundsp",
  "idn-audio",
@@ -2605,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "idn-mqtt"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "bytes",
  "idn-common",
@@ -2620,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "idn-nat"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2634,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "idn-node"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "axum",
  "bytes",
@@ -2674,21 +2603,21 @@ dependencies = [
  "toml",
  "tungstenite 0.30.0",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-node-support"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-obs"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "ash",
  "bindgen 0.73.2",
@@ -2701,19 +2630,19 @@ dependencies = [
  "serde_json",
  "wgpu",
  "windows",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-obs-loader"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "idn-omt"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "cc",
  "idn-common",
@@ -2723,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "idn-open-protocol"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "argon2",
  "ash",
@@ -2756,14 +2685,14 @@ dependencies = [
  "tokio-util",
  "wgpu",
  "windows",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "x509-parser",
  "yamux",
 ]
 
 [[package]]
 name = "idn-pin"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "rcgen",
  "ring",
@@ -2773,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "idn-plugin-host"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -2785,13 +2714,13 @@ dependencies = [
  "serde",
  "serde_json",
  "vst3",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "x11rb 0.14.0",
 ]
 
 [[package]]
 name = "idn-plugin-kit"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-ffmpeg",
@@ -2803,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "idn-release"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "card-backend-pcsc",
  "idn-common",
@@ -2816,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "idn-release-file"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "argon2",
  "idn-common",
@@ -2827,7 +2756,7 @@ dependencies = [
 
 [[package]]
 name = "idn-shq-gpu"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "bytemuck",
  "idn-common",
@@ -2837,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "idn-site-manager"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "axum",
  "futures",
@@ -2853,6 +2782,7 @@ dependencies = [
  "idn-voice",
  "idn-web",
  "libc",
+ "quinn",
  "rumqttc",
  "rustls",
  "schemars",
@@ -2866,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "idn-site-manager-napi"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "axum",
  "idn-common",
@@ -2887,7 +2817,7 @@ dependencies = [
 
 [[package]]
 name = "idn-store"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2904,7 +2834,7 @@ dependencies = [
 
 [[package]]
 name = "idn-switcher"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -2926,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "idn-test-site"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-authority",
  "idn-common",
@@ -2940,14 +2870,14 @@ dependencies = [
 
 [[package]]
 name = "idn-vcam"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "idn-open-protocol",
 ]
 
 [[package]]
 name = "idn-voice"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "axum",
  "bytes",
@@ -2974,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "idn-voice-audio"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "opusic-c",
  "tokio",
@@ -2982,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "idn-voice-client"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "axum",
  "futures-util",
@@ -3004,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "idn-web"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "argon2",
  "axum",
@@ -3365,6 +3295,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "macro_rules_attribute"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
+dependencies = [
+ "macro_rules_attribute-proc_macro",
+ "pastey",
+]
+
+[[package]]
+name = "macro_rules_attribute-proc_macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3481,9 +3427,9 @@ dependencies = [
 
 [[package]]
 name = "naga"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd0dd362bf26c0ffdd143df6da66a25d287e196eff482f117771010b207ad163"
+checksum = "17ba9a16a6cd50901d4f029de1ad351bd014bcc23d883c66f1911b0f27b7f508"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3507,14 +3453,14 @@ dependencies = [
 
 [[package]]
 name = "naga-types"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14474170feb673cfb18b3565111a9869797cc1d290fb9ec969c53f5e1e231c6d"
+checksum = "2428c828d90a9e4a88a0ad1a1e963136a5ae7e852c3bd9c120d6e0cdafa80cc3"
 dependencies = [
+ "bytemuck",
  "hashbrown 0.17.2",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4239,12 +4185,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parking"
-version = "2.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4276,6 +4216,12 @@ dependencies = [
  "getrandom 0.4.4",
  "phc",
 ]
+
+[[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pcsc"
@@ -4682,7 +4628,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5116,7 +5062,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5832,7 +5778,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5967,7 +5913,6 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -6377,9 +6322,9 @@ dependencies = [
 
 [[package]]
 name = "wasapi"
-version = "0.27.0"
+version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58b35dbcb6fae6fbaba9f6f52a22686bb405978ee112ed6eb33d98bd63c97583"
+checksum = "32e4ed60842571ae526fc0acb9b6fdba517eb22d32611ab1f5b7bec128e12425"
 dependencies = [
  "log",
  "num-integer",
@@ -6616,22 +6561,21 @@ dependencies = [
 
 [[package]]
 name = "wgpu"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146fc3d654250e6207921a66c87534c621bc886c70df83dcf466c1d66813810e"
+checksum = "317ad7329421c30fe5a69a906f730dc07af8a20df6341d9289fcff9af7a9b4cf"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
+ "concurrent-queue",
  "document-features",
  "hashbrown 0.17.2",
  "js-sys",
  "log",
  "naga",
- "parking_lot",
- "portable-atomic",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -6641,18 +6585,19 @@ dependencies = [
  "web-sys",
  "wgpu-core",
  "wgpu-hal",
+ "wgpu-sync",
  "wgpu-types",
 ]
 
 [[package]]
 name = "wgpu-core"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad661da2ee99f208c30090b585284b2ab5b8bf2358ddf2d2215592808ec62f1a"
+checksum = "6db6d9be1e22e62742c9471baaa551f6a24accc60ae49deb1c57e43555072827"
 dependencies = [
  "arrayvec",
  "bit-set",
- "bit-vec",
+ "bit-vec 0.10.2",
  "bitflags 2.13.2",
  "bytemuck",
  "cfg_aliases",
@@ -6662,54 +6607,64 @@ dependencies = [
  "log",
  "naga",
  "naga-types",
- "once_cell",
- "parking_lot",
- "portable-atomic",
+ "num-traits",
  "profiling",
  "raw-window-handle",
  "rustc-hash 1.1.0",
+ "scopeguard",
  "smallvec",
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
- "wgpu-core-deps-windows-linux-android",
+ "wgpu-core-deps-linux-android-bsd",
+ "wgpu-core-deps-windows",
  "wgpu-hal",
  "wgpu-naga-bridge",
+ "wgpu-sync",
  "wgpu-types",
 ]
 
 [[package]]
 name = "wgpu-core-deps-apple"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d3f2f24aee039ffe9ef527300daf6b7428c58edeefdaa1700f4fa0fd754df16"
+checksum = "a7e39e024e1959e515a4f8d25a9b5210e0dc241d9fba1db8d1dd627dfa3f5b58"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-emscripten"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55ccf093bd215ae9dc4f96df293e675513ac1f2569f8293a2911cc34ca3505d1"
+checksum = "dbc2a9ba7de68873a70ed524f73df471bd8feab47c60993cd265a397972f8dee"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
-name = "wgpu-core-deps-windows-linux-android"
-version = "30.0.2"
+name = "wgpu-core-deps-linux-android-bsd"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1331b08fa2362c5d454eccc4448e6e4f01eccfea569a00e310adbfc4415f2bdc"
+checksum = "6678f1b473c26671bcf09fe0e751e56e99a474292e5db391d4fbd459840c520b"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-windows"
+version = "31.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e74fbf1552b6da5fde02f849a941b88f3758e739f1a4d28eef9a5bce03b7a0c9"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-hal"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff"
+checksum = "97ba5a341557bbb85a670e1f710ea500d069013d4add5b23eea7548a3755e2db"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6739,16 +6694,13 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "once_cell",
  "ordered-float",
- "parking_lot",
- "portable-atomic",
- "portable-atomic-util",
  "profiling",
  "range-alloc",
  "raw-window-handle",
  "raw-window-metal",
  "renderdoc-sys",
+ "scopeguard",
  "smallvec",
  "static_assertions",
  "thiserror 2.0.21",
@@ -6756,6 +6708,7 @@ dependencies = [
  "wayland-sys",
  "web-sys",
  "wgpu-naga-bridge",
+ "wgpu-sync",
  "wgpu-types",
  "windows",
  "windows-core",
@@ -6764,24 +6717,39 @@ dependencies = [
 
 [[package]]
 name = "wgpu-naga-bridge"
-version = "30.0.2"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44a62ead68aad7cd40ac9e2cd2b8ec64f32dfbad2765f429b9fb74b8b735869f"
+checksum = "c4f06350741a4f03d1e075819766f5424b5fd5dafa7b3d150db2d1bda3901229"
 dependencies = [
  "naga",
  "wgpu-types",
 ]
 
 [[package]]
-name = "wgpu-types"
-version = "30.0.2"
+name = "wgpu-sync"
+version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9f6ee0bd50f5ab79fb8c25e3f33afb27126f034af4ba5909c7a0967058659e6"
+checksum = "3d69b34b28350a5c6690d7023ebf72be32c9d1abed381045a0b6bdc067f20ba8"
+dependencies = [
+ "cfg-if",
+ "lock_api",
+ "once_cell",
+ "parking_lot",
+ "portable-atomic",
+ "portable-atomic-util",
+]
+
+[[package]]
+name = "wgpu-types"
+version = "31.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0862eb6089dfbf04cf0a669346e700bd80299dba6c523c648b0d3fa57b155878"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
  "log",
+ "macro_rules_attribute",
  "naga-types",
  "raw-window-handle",
  "static_assertions",
@@ -6859,7 +6827,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7389,7 +7357,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.9.1",
  "time",
 ]
 
@@ -7424,58 +7392,54 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "6.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
 dependencies = [
- "async-broadcast",
- "async-recursion",
  "async-trait",
- "enumflags2",
- "event-listener",
+ "bitflags 2.13.2",
+ "endi",
  "futures-core",
- "futures-lite",
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.6",
  "serde",
  "serde_repr",
  "tokio",
- "tracing",
  "uds_windows",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winnow",
  "zbus_macros",
- "zbus_names",
- "zvariant",
+ "zbus_utils",
+ "zcheapstr",
+ "zocket",
+ "zruntime",
 ]
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "6.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "1dfa059ddc1df07102fa4990cce0fa04b784ed11da0633e4ef77b0fdf088b9e8"
 dependencies = [
- "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
- "zbus_names",
- "zvariant",
- "zvariant_utils",
+ "zbus_utils",
 ]
 
 [[package]]
-name = "zbus_names"
-version = "4.3.5"
+name = "zbus_utils"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812a12be4ead7a59e18ea8f047d08add0066b73bc62fc1467066a2472ae088dd"
+checksum = "7b180774785a9d3ae6695dbf0d0baac91eb4facef62f7be0007d3e3965d86fc6"
 dependencies = [
+ "proc-macro2",
+ "quote",
  "serde",
+ "syn 3.0.10",
  "winnow",
- "zvariant",
 ]
 
 [[package]]
@@ -7553,6 +7517,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
+name = "zocket"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1011bb7a399425406a26c6f596feccb54832e0aa26faec7281561a5c514cc1"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zruntime"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
+dependencies = [
+ "futures-core",
+ "futures-io",
+]
+
+[[package]]
 name = "zune-core"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7565,45 +7549,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
-]
-
-[[package]]
-name = "zvariant"
-version = "5.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
-dependencies = [
- "endi",
- "enumflags2",
- "serde",
- "winnow",
- "zcheapstr",
- "zvariant_derive",
- "zvariant_utils",
-]
-
-[[package]]
-name = "zvariant_derive"
-version = "5.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
- "zvariant_utils",
-]
-
-[[package]]
-name = "zvariant_utils"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde",
- "syn 3.0.10",
- "winnow",
 ]

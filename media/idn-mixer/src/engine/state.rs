@@ -6,66 +6,9 @@ impl Console {
     /// The state (§M.5) as JSON: the settings, snapshots, outputs, load.
     pub fn state(&self) -> Value {
         let sh = &self.shared;
-        // Each transmitter's lane into the desk (made apart: the state's json! is at the
-        // macro's recursion limit), and each in-process feed's (`Console::feed`): with
-        // `lock`, whether it is locked to its source in words, for the page.
-        // With `cost`, what the lane spends taking its sound in and handing it on.
-        let lane_json = |st: idn_open_protocol::audio::LaneStats| {
-            let mut v = json!({"underruns": st.underruns, "dropped_ms": st.dropped_ms, "fill_ms": st.fill_ms,
-                   "margin_ms": st.margin_ms, "by_time": st.by_time, "late_ms": st.late_ms,
-                   "correction_ppm": st.correction_ppm, "through": st.through,
-                   "through_fixed_ms": st.through_fixed_ms, "calm_drift_ppm": st.calm_drift_ppm,
-                   "through_ended": st.through_ended, "jumps": st.jumps, "last_jump_ms": st.last_jump_ms,
-                   "adaptive": st.adaptive, "target_ms": st.target_ms, "jitter_ms": st.jitter_ms,
-                   "source_block_ms": st.source_block_ms, "lock": st.lock_state().json()});
-            // (Set apart: this json! is long already.)
-            v["cost"] = st.cost.json();
-            v
-        };
-        let mut lanes: Vec<Value> = sh
-            .lanes
-            .lock_ok()
-            .iter()
-            .map(|(tx, l)| {
-                let mut v = lane_json(l.stats());
-                v["tx"] = json!(tx);
-                v
-            })
-            .collect();
-        lanes.extend(sh.feeds.lock_ok().iter().map(|(name, l)| {
-            let mut v = lane_json(l.0.stats());
-            v["feed"] = json!(name);
-            v
-        }));
+        let lanes = lanes_json(sh);
         let s = self.settings();
-        // The delays the desk knows (§M.28.2), ms: its network lanes' (the longest, else
-        // the configured latency), a block, its plugins, its noise suppression, its
-        // longest output delay.
-        let ms_of = |samples: f64| (samples * 100_000.0 / f64::from(sh.rate)).round() / 100.0;
-        let input_ms = sh
-            .lanes
-            .lock_ok()
-            .values()
-            .map(|l| f64::from(l.stats().target_ms))
-            .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
-            .unwrap_or(f64::from(sh.cfg.latency_ms));
-        let block_ms = ms_of(sh.desk.lock_ok().block() as f64);
-        let plugin_ms = ms_of(f64::from(sh.desk.lock_ok().plugin_latency()));
-        let denoise_ms = if s.channels.iter().any(|c| c.denoise) {
-            ms_of(idn_dsp::denoise::latency(sh.rate) as f64)
-        } else {
-            0.0
-        };
-        let out_delay_ms = f64::from(s.output_delay.iter().copied().fold(0.0f32, f32::max));
-        let latency = json!({
-            "input_ms": input_ms,
-            "block_ms": block_ms,
-            "plugins_ms": plugin_ms,
-            "denoise_ms": denoise_ms,
-            "output_delay_ms": out_delay_ms,
-            "total_ms": ((input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms) * 100.0).round() / 100.0,
-            "measured": *sh.round_trip_last.lock_ok(),
-        });
+        let latency = latency_json(sh, &s);
         let switchers = sh.switchers.lock_ok().clone();
         let here = sh.switchers_here.lock_ok().clone();
         let (plugin_latency, active, io) = {
@@ -74,56 +17,15 @@ impl Console {
             (d.plugin_latency(), active, d.io())
         };
         // The snapshot last saved or recalled, and whether the desk has changed since.
-        let snapshot = sh.snapshot.lock_ok().clone().map(|name| {
-            let changed = sh.snapshots.lock_ok().get(&name).is_none_or(|saved| {
-                let mut saved = without_states(saved);
-                keep_parking(&mut saved, &s);
-                saved != without_states(&s)
-            });
-            json!({ "name": name, "changed": changed })
-        });
-        // Plugins' saved states are for snapshots, not the panel: left out.
-        let mut settings = serde_json::to_value(&s).unwrap_or_default();
-        let strip_states = |list: &mut Value| {
-            for i in list.as_array_mut().into_iter().flatten() {
-                i.as_object_mut().map(|o| o.remove("state"));
-            }
-        };
-        for c in settings["channels"].as_array_mut().into_iter().flatten() {
-            strip_states(&mut c["inserts"]);
-        }
-        strip_states(&mut settings["main"]["inserts"]);
-        strip_states(&mut settings["monitor"]["inserts"]);
-        // (The FX buses' too: their plugins' states went out with every long poll.)
-        for list in ["aux", "groups", "matrix", "fx"] {
-            for b in settings[list].as_array_mut().into_iter().flatten() {
-                strip_states(&mut b["inserts"]);
-            }
-        }
+        let snapshot = snapshot_json(sh, &s);
+        let settings = settings_json(&s);
         // Recording and soundcheck (§M.13): with each channel kept live by its input.
         let record = sh
             .recorder
             .lock_ok()
             .as_ref()
             .map(crate::record::Recorder::status);
-        let soundcheck = sh.soundcheck.lock_ok().as_ref().map(|sc| {
-            let live = sh.live.lock_ok();
-            let mut v = sc.status();
-            v["live"] = json!(
-                s.channels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        c.source
-                            .unwrap_or(i + 1)
-                            .checked_sub(1)
-                            .and_then(|k| live.get(k).copied())
-                            .unwrap_or(false)
-                    })
-                    .collect::<Vec<_>>()
-            );
-            v
-        });
+        let soundcheck = soundcheck_json(sh, &s);
         let afv = {
             let a = sh.afv.lock_ok().clone();
             json!({"connected": a.connected, "program": a.program, "on_air": a.on_air, "inputs": a.inputs})
@@ -146,13 +48,7 @@ impl Console {
         );
         let clock_source = *sh.clock_source.lock_ok();
         let start_late = sh.start_late.worst() as f64 / 1000.0;
-        let snapshots_iem: Vec<String> = sh
-            .snapshots
-            .lock_ok()
-            .iter()
-            .filter(|(_, x)| x.includes_iem)
-            .map(|(k, _)| k.clone())
-            .collect();
+        let snapshots_iem = snapshots_with_iem(sh);
         let snapshots = ordered_snapshots(sh);
         let channels_next = self.channels_next();
         let iem = self.iem_state(&s);
@@ -184,29 +80,10 @@ impl Console {
             input_sources: sh.input_sources.lock_ok().clone(),
             on_b,
             presets,
-            plugins: json!({
-                "running": sh.plugins.running(),
-                "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(sh.rate),
-                "errors": sh.plugins.errors(),
-                "restarts": plugin_restarts,
-                // What the host was in when it last crashed.
-                "last_crash": sh.plugins.last_crash(),
-            }),
+            plugins: plugins_json(sh, plugin_latency, plugin_restarts),
             snapshots,
             afv,
-            switcher_inputs: json!({
-                "on": switchers.on,
-                "outputs": switchers.outputs.iter().map(|(name, k)| json!({
-                    "name": name,
-                    "short": crate::switchers::short_name(name),
-                    "inputs": k.inputs.map(|p| [p[0] + 1, p[1] + 1]),
-                    "here": here.contains(name),
-                    "takes_feed": k.takes_feed,
-                    "feed": switchers.feeds.get(name),
-                    "feed_outputs": switchers.feeds.get(name)
-                        .and_then(|b| feed_outputs(&s, b)).map(|[l, r]| [l + 1, r + 1]),
-                })).collect::<Vec<_>>(),
-            }),
+            switcher_inputs: switcher_inputs_json(&switchers, &here, &s),
             record: json!(record),
             soundcheck: json!(soundcheck),
             offline: sh.cfg.offline,
@@ -241,6 +118,8 @@ impl Console {
                 "ppm": clock_source.1,
             }),
             start_late_ms_worst_10s: start_late,
+            samples_run: sh.behind.samples_run(),
+            behind: sh.behind.state(sh.rate),
             lanes: json!(lanes),
             starters: super::commands::starters_list(),
             channels_next,
@@ -366,6 +245,175 @@ impl Console {
     pub fn events_as(self: &Arc<Self>, ws: idn_web::WebSocket, who: idn_web::Who) {
         idn_web::engine::events_as(self, ws, who);
     }
+}
+
+/// Each transmitter's lane into the desk and each in-process feed's, as the state gives
+/// them.
+fn lanes_json(sh: &Shared) -> Vec<Value> {
+    // Each transmitter's lane into the desk (made apart: the state's json! is at the
+    // macro's recursion limit), and each in-process feed's (`Console::feed`): with
+    // `lock`, whether it is locked to its source in words, for the page.
+    // With `cost`, what the lane spends taking its sound in and handing it on.
+    let lane_json = |st: idn_open_protocol::audio::LaneStats| {
+        let mut v = json!({"underruns": st.underruns, "dropped_ms": st.dropped_ms, "fill_ms": st.fill_ms,
+               "margin_ms": st.margin_ms, "by_time": st.by_time, "late_ms": st.late_ms,
+               "correction_ppm": st.correction_ppm, "through": st.through,
+               "through_fixed_ms": st.through_fixed_ms, "calm_drift_ppm": st.calm_drift_ppm,
+               "through_ended": st.through_ended, "jumps": st.jumps, "last_jump_ms": st.last_jump_ms,
+               "adaptive": st.adaptive, "target_ms": st.target_ms, "jitter_ms": st.jitter_ms,
+               "source_block_ms": st.source_block_ms, "lock": st.lock_state().json()});
+        // (Set apart: this json! is long already.)
+        v["cost"] = st.cost.json();
+        v
+    };
+    let mut lanes: Vec<Value> = sh
+        .lanes
+        .lock_ok()
+        .iter()
+        .map(|(tx, l)| {
+            let mut v = lane_json(l.stats());
+            v["tx"] = json!(tx);
+            v
+        })
+        .collect();
+    lanes.extend(sh.feeds.lock_ok().iter().map(|(name, l)| {
+        let mut v = lane_json(l.0.stats());
+        v["feed"] = json!(name);
+        v
+    }));
+    lanes
+}
+
+/// The delays the desk knows, ms, as the state gives them.
+fn latency_json(sh: &Shared, s: &Settings) -> Value {
+    // The delays the desk knows (§M.28.2), ms: its network lanes' (the longest, else
+    // the configured latency), a block, its plugins, its noise suppression, its
+    // longest output delay.
+    let ms_of = |samples: f64| (samples * 100_000.0 / f64::from(sh.rate)).round() / 100.0;
+    let input_ms = sh
+        .lanes
+        .lock_ok()
+        .values()
+        .map(|l| f64::from(l.stats().target_ms))
+        .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
+        .unwrap_or(f64::from(sh.cfg.latency_ms));
+    let block_ms = ms_of(sh.desk.lock_ok().block() as f64);
+    let plugin_ms = ms_of(f64::from(sh.desk.lock_ok().plugin_latency()));
+    let denoise_ms = if s.channels.iter().any(|c| c.denoise) {
+        ms_of(idn_dsp::denoise::latency(sh.rate) as f64)
+    } else {
+        0.0
+    };
+    let out_delay_ms = f64::from(s.output_delay.iter().copied().fold(0.0f32, f32::max));
+    json!({
+        "input_ms": input_ms,
+        "block_ms": block_ms,
+        "plugins_ms": plugin_ms,
+        "denoise_ms": denoise_ms,
+        "output_delay_ms": out_delay_ms,
+        "total_ms": ((input_ms + block_ms + plugin_ms + denoise_ms + out_delay_ms) * 100.0).round() / 100.0,
+        "measured": *sh.round_trip_last.lock_ok(),
+    })
+}
+
+/// The snapshot last saved or recalled, with whether the desk has changed since.
+fn snapshot_json(sh: &Shared, s: &Settings) -> Option<Value> {
+    sh.snapshot.lock_ok().clone().map(|name| {
+        let changed = sh.snapshots.lock_ok().get(&name).is_none_or(|saved| {
+            let mut saved = without_states(saved);
+            keep_parking(&mut saved, s);
+            saved != without_states(s)
+        });
+        json!({ "name": name, "changed": changed })
+    })
+}
+
+/// The settings as the state gives them: without the plugins' saved states.
+fn settings_json(s: &Settings) -> Value {
+    // Plugins' saved states are for snapshots, not the panel: left out.
+    let mut settings = serde_json::to_value(s).unwrap_or_default();
+    let strip_states = |list: &mut Value| {
+        for i in list.as_array_mut().into_iter().flatten() {
+            i.as_object_mut().map(|o| o.remove("state"));
+        }
+    };
+    for c in settings["channels"].as_array_mut().into_iter().flatten() {
+        strip_states(&mut c["inserts"]);
+    }
+    strip_states(&mut settings["main"]["inserts"]);
+    strip_states(&mut settings["monitor"]["inserts"]);
+    // (The FX buses' too: their plugins' states went out with every long poll.)
+    for list in ["aux", "groups", "matrix", "fx"] {
+        for b in settings[list].as_array_mut().into_iter().flatten() {
+            strip_states(&mut b["inserts"]);
+        }
+    }
+    settings
+}
+
+/// The virtual soundcheck's status, with each channel kept live by its input.
+fn soundcheck_json(sh: &Shared, s: &Settings) -> Option<Value> {
+    sh.soundcheck.lock_ok().as_ref().map(|sc| {
+        let live = sh.live.lock_ok();
+        let mut v = sc.status();
+        v["live"] = json!(
+            s.channels
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    c.source
+                        .unwrap_or(i + 1)
+                        .checked_sub(1)
+                        .and_then(|k| live.get(k).copied())
+                        .unwrap_or(false)
+                })
+                .collect::<Vec<_>>()
+        );
+        v
+    })
+}
+
+/// The snapshots that hold the IEM mixes too.
+fn snapshots_with_iem(sh: &Shared) -> Vec<String> {
+    sh.snapshots
+        .lock_ok()
+        .iter()
+        .filter(|(_, x)| x.includes_iem)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// The plugins' host: running, its latency, errors and restarts.
+fn plugins_json(sh: &Shared, plugin_latency: u32, plugin_restarts: u64) -> Value {
+    json!({
+        "running": sh.plugins.running(),
+        "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(sh.rate),
+        "errors": sh.plugins.errors(),
+        "restarts": plugin_restarts,
+        // What the host was in when it last crashed.
+        "last_crash": sh.plugins.last_crash(),
+    })
+}
+
+/// The switchers' outputs as desk inputs, and the ones on this machine.
+fn switcher_inputs_json(
+    switchers: &crate::switchers::Saved,
+    here: &std::collections::BTreeSet<String>,
+    s: &Settings,
+) -> Value {
+    json!({
+        "on": switchers.on,
+        "outputs": switchers.outputs.iter().map(|(name, k)| json!({
+            "name": name,
+            "short": crate::switchers::short_name(name),
+            "inputs": k.inputs.map(|p| [p[0] + 1, p[1] + 1]),
+            "here": here.contains(name),
+            "takes_feed": k.takes_feed,
+            "feed": switchers.feeds.get(name),
+            "feed_outputs": switchers.feeds.get(name)
+                .and_then(|b| feed_outputs(s, b)).map(|[l, r]| [l + 1, r + 1]),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The snapshots' names in their order (§M.28): those in the order set first, the rest
@@ -533,6 +581,12 @@ pub struct DeskState {
     pub clock: Value,
     /// The latest a block started after its time, the worst over 10 s.
     pub start_late_ms_worst_10s: f64,
+    /// The desk's clock: the sample frames it has run since the desk started, at `rate`
+    /// (blocks processed, and those passed on silent while an export has the desk; not
+    /// those skipped after a stall, `late_blocks`). Place things in desk time by it.
+    pub samples_run: u64,
+    /// How often and how far the desk fell behind real time since it started (§M.39).
+    pub behind: BehindState,
     /// Its input lanes' figures: each routed transmitter's (`tx`) and each in-process
     /// feed's (`feed`), with `lock` (`{state, detail, why_stopped}`): whether the lane is
     /// locked to its source, in words to show beside it.
@@ -566,6 +620,35 @@ pub struct DeskState {
     /// Worked out from the rest (`describe`): what a client would otherwise compute.
     #[serde(flatten)]
     pub derived: Derived,
+}
+
+/// How the desk fell behind real time since it started (the state's `behind`, §M.39).
+///
+/// A block is behind when its processing starts more than `threshold_ms` (the desk's
+/// `behind_ms`) after it was due: the moment the clock the desk follows reached its first
+/// frame (that clock's start plus the frames before it at the desk's rate). Blocks skipped
+/// after a stall are behind by how late the first of them was. Not counted: the block, or
+/// the blocks skipped, just as site time stepped, and those an export runs while it has
+/// the desk.
+#[derive(
+    Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct BehindState {
+    /// The desk's last block was behind.
+    pub now: bool,
+    /// Times the desk fell behind: blocks behind one after another count once; a block on
+    /// time ends it.
+    pub count: u64,
+    /// The latest any block behind started, ms.
+    pub worst_ms: f64,
+    /// The latest a block started in the newest time behind (the one going on, if it
+    /// still is), ms; 0 before the first.
+    pub last_ms: f64,
+    /// The desk's time spent behind: the blocks behind and those skipped, as time at its
+    /// rate, ms.
+    pub total_ms: f64,
+    /// The desk's `behind_ms` now.
+    pub threshold_ms: f64,
 }
 
 /// The state's values worked out from the rest (`engine/describe.rs`).

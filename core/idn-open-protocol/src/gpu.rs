@@ -30,22 +30,22 @@ mod ring;
 mod scale;
 mod share;
 mod tone;
+/// The Vulkan bindings wgpu uses (for adapters that reach Vulkan directly: FFmpeg's
+/// Vulkan device, external memory).
+pub use ash;
 pub use copy::*;
-pub use picture::*;
-pub use ring::*;
-pub use scale::*;
-pub use share::*;
-pub use tone::GpuToneMap;
+#[cfg(target_os = "linux")]
+pub use external::{dmabuf_modifiers, exportable_buffer, imports_dmabuf};
 pub use host::{import_host, request_device};
+pub use picture::*;
 pub use pool::{
     AdapterOpts, Buffers, ErrorSlot, Software, Staging, adapter, adapter_name, block_on,
     catch_errors, instance, instance_descriptor, open_device, open_on, with_idn_defaults,
 };
-#[cfg(target_os = "linux")]
-pub use external::{dmabuf_modifiers, exportable_buffer};
-/// The Vulkan bindings wgpu uses (for adapters that reach Vulkan directly: FFmpeg's
-/// Vulkan device, external memory).
-pub use ash;
+pub use ring::*;
+pub use scale::*;
+pub use share::*;
+pub use tone::GpuToneMap;
 
 /// Slots of the GPU ring: the picture being copied out, the next, and room.
 pub const GPU_SLOTS: usize = 3;

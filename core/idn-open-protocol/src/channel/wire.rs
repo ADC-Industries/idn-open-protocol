@@ -73,7 +73,7 @@ pub(super) struct Life {
     /// The session ended (its streams with it).
     ended: AtomicBool,
     /// Ends whatever its streams wait for once the session ended: a stream of a yamux
-    /// session no longer driven (closed here) would otherwise wait for ever (lab F9).
+    /// session no longer driven (closed here) would otherwise wait for ever.
     dead: tokio_util::sync::CancellationToken,
     /// Bytes its streams have read (whether the connection is moving data).
     rx: AtomicU64,
@@ -93,7 +93,11 @@ impl Life {
 /// A stream's sending half.
 pub(super) enum Tx {
     Quic(quinn::SendStream),
-    Tcp(tokio::io::WriteHalf<MuxStream>, Arc<Life>, crate::mux::ClassHandle),
+    Tcp(
+        tokio::io::WriteHalf<MuxStream>,
+        Arc<Life>,
+        crate::mux::ClassHandle,
+    ),
 }
 
 /// A stream's receiving half.
@@ -106,7 +110,10 @@ impl Tx {
     pub(super) async fn write_all(&mut self, b: &[u8]) -> io::Result<()> {
         match self {
             Tx::Quic(s) => Ok(s.write_all(b).await?),
-            Tx::Tcp(s, life, _) => life.guard(async { s.write_all(b).await.map_err(gone) }).await,
+            Tx::Tcp(s, life, _) => {
+                life.guard(async { s.write_all(b).await.map_err(gone) })
+                    .await
+            }
         }
     }
 
@@ -410,8 +417,8 @@ pub(super) async fn connect_tcp(
     let work = async move {
         let tcp = tokio::net::TcpStream::connect(addr).await?;
         tune(&tcp);
-        let name = rustls::pki_types::ServerName::try_from(server_name(mine))
-            .map_err(io::Error::other)?;
+        let name =
+            rustls::pki_types::ServerName::try_from(server_name(mine)).map_err(io::Error::other)?;
         let tls = tokio_rustls::TlsConnector::from(tls)
             .connect(name, tcp)
             .await?;

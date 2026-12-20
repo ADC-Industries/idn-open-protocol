@@ -69,9 +69,7 @@ impl Index {
         };
         ix.take_meta(&v);
         for e in v["items"].as_array().into_iter().flatten() {
-            if let Some(e) = Entry::from_json(e) {
-                ix.put(e);
-            }
+            ix.take_item(e);
         }
         for t in v["trash"].as_array().into_iter().flatten() {
             if let Some(t) = Trashed::from_json(t) {
@@ -126,9 +124,6 @@ impl Index {
         if self.previews != crate::proxy::Previews::default() {
             v["previews"] = self.previews.to_json();
         }
-        if let Some(mb) = self.sync_max_mb {
-            v["sync_max_mb"] = json!(mb);
-        }
         v
     }
 
@@ -139,9 +134,6 @@ impl Index {
         self.previews = crate::proxy::Previews::default()
             .with(&v["previews"])
             .unwrap_or_default();
-        self.sync_max_mb = v["sync_max_mb"]
-            .as_u64()
-            .filter(|mb| *mb <= SYNC_MAX_MB_MOST);
         self.roots = v["roots"]
             .as_object()
             .into_iter()
@@ -316,6 +308,29 @@ impl Index {
     /// The sets, by id.
     pub fn sets(&self) -> &BTreeMap<String, Set> {
         &self.sets
+    }
+
+    /// Item record `v` as read from the files taken in: put among the items, or, one whose
+    /// file isn't held here ([`not_held`]), left out (one with its id taken out) and noted
+    /// in [`Index::not_held`]. Whether it was an item.
+    pub(super) fn take_item(&mut self, v: &Value) -> bool {
+        let Some(e) = Entry::from_json(v) else {
+            return false;
+        };
+        if not_held(v) {
+            self.take(&e.id);
+            self.not_held.insert(e.id);
+        } else {
+            self.not_held.remove(&e.id);
+            self.put(e);
+        }
+        true
+    }
+
+    /// How many items the files record as not held here (written by older versions),
+    /// left out as they were read: gone from the files at the next write.
+    pub fn not_held_count(&self) -> usize {
+        self.not_held.len()
     }
 
     /// Puts `e` among the items (in place of one with its id) and in the lookups.

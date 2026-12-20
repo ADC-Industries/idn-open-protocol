@@ -119,7 +119,7 @@ fn off_site_reads_the_site_manager_s_status() {
     assert!(c.fix.is_some());
     // (QUIC off: no probe.)
     opts.site = Some(SiteSource::Status(serde_json::json!({
-        "reach": {"quic": false, "public": "site.example:29206",
+        "reach": {"quic": false, "public": ["site.example:29206", "10.8.0.1:29206"],
                   "services": {"voice": "yes"}},
         "ddns": null, "tunnel": null
     })));
@@ -135,7 +135,7 @@ fn off_site_reads_the_site_manager_s_status() {
         Status::Ok
     );
     let f = r.facts.off_site.unwrap();
-    assert_eq!(f.forwarded.as_deref(), Some("site.example:29206"));
+    assert_eq!(f.forwarded, ["site.example:29206", "10.8.0.1:29206"]);
     assert_eq!(f.door_answers, None);
     // Not the Site Manager's status at all.
     opts.site = Some(SiteSource::Status(serde_json::json!({"reach": 5})));

@@ -1,4 +1,4 @@
-//! The engine's 2 ms clock and how late its blocks start.
+//! The engine's 2 ms clock, how late its blocks start, and how often it falls behind.
 
 use super::*;
 
@@ -30,6 +30,120 @@ impl WorstLate {
         self.ended
             .load(Ordering::Relaxed)
             .max(self.running.load(Ordering::Relaxed))
+    }
+}
+
+/// The desk's clock as frames run, and how it fell behind real time, since the desk
+/// started (the state's `samples_run` and `behind`), in atomics: the clock thread writes
+/// them, the status and the failure watch read them, with no lock between them.
+///
+/// A block is *behind* when its processing starts more than the desk's `behind_ms` after
+/// the moment it was due: the moment the clock the desk follows (its card, site time, a
+/// transmitter, or its own timer) reached the block's first frame, which is that clock's
+/// start plus the frames of the blocks before it at the desk's rate. Blocks skipped after
+/// a stall (50 ms or more late) are behind, by how late the first of them was. Not
+/// counted: the block, or the blocks skipped, just as site time stepped (set forward or
+/// back), and the blocks an export runs while it has the desk. Blocks behind one after
+/// another are one time the desk fell behind; a block on time ends it.
+pub(in crate::engine) struct Behind {
+    /// Frames of the blocks the clock ran: processed, or passed on silent while an export
+    /// has the desk. Not the skipped ones.
+    samples_run: AtomicU64,
+    /// Times the desk fell behind.
+    count: AtomicU64,
+    /// The latest start of a block behind, µs: of all, and of the newest time behind
+    /// (growing while it lasts).
+    worst_us: AtomicU64,
+    last_us: AtomicU64,
+    /// Frames of the blocks behind and of those skipped: the desk's time spent behind.
+    frames: AtomicU64,
+    /// The latest block start behind since the failure watch last took it, µs.
+    round_worst_us: AtomicU64,
+    /// The last block was behind.
+    now: AtomicBool,
+    /// The desk's `behind_ms`, µs, as each edit swaps the settings in.
+    threshold_us: AtomicU64,
+}
+
+impl Behind {
+    /// None run yet, the threshold the desk's `behind_ms`.
+    pub(in crate::engine) fn new(threshold_ms: f32) -> Behind {
+        let b = Behind {
+            samples_run: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+            worst_us: AtomicU64::new(0),
+            last_us: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            round_worst_us: AtomicU64::new(0),
+            now: AtomicBool::new(false),
+            threshold_us: AtomicU64::new(0),
+        };
+        b.set_threshold_ms(threshold_ms);
+        b
+    }
+
+    /// The desk's `behind_ms` changed.
+    pub(in crate::engine) fn set_threshold_ms(&self, ms: f32) {
+        let us = (f64::from(ms) * 1000.0).round().max(0.0) as u64;
+        self.threshold_us.store(us, Ordering::Relaxed);
+    }
+
+    /// `frames` more run.
+    pub(in crate::engine) fn ran(&self, frames: u64) {
+        self.samples_run.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// Blocks of `frames` in all that started `late_us` after they were due (one block,
+    /// or those skipped together); `in_run`: the clock thread's own mark of blocks behind
+    /// one after another. Whether they were behind.
+    pub(in crate::engine) fn note(&self, late_us: u64, frames: u64, in_run: &mut bool) -> bool {
+        if late_us <= self.threshold_us.load(Ordering::Relaxed) {
+            *in_run = false;
+            self.now.store(false, Ordering::Relaxed);
+            return false;
+        }
+        if *in_run {
+            self.last_us.fetch_max(late_us, Ordering::Relaxed);
+        } else {
+            *in_run = true;
+            // (Its lateness before the count: a reader that sees the new count sees it.)
+            self.last_us.store(late_us, Ordering::Relaxed);
+            self.count.fetch_add(1, Ordering::Release);
+        }
+        self.worst_us.fetch_max(late_us, Ordering::Relaxed);
+        self.round_worst_us.fetch_max(late_us, Ordering::Relaxed);
+        self.frames.fetch_add(frames, Ordering::Relaxed);
+        self.now.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Frames the clock ran since the desk started.
+    pub(in crate::engine) fn samples_run(&self) -> u64 {
+        self.samples_run.load(Ordering::Relaxed)
+    }
+
+    /// Times the desk fell behind since it started.
+    pub(in crate::engine) fn count(&self) -> u64 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// The latest block start behind since this was last called, ms (0: none).
+    pub(in crate::engine) fn take_round_worst_ms(&self) -> f64 {
+        self.round_worst_us.swap(0, Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    /// As the state gives it, the frames as time at `rate` Hz.
+    pub(in crate::engine) fn state(&self, rate: u32) -> crate::engine::BehindState {
+        let ms = |us: &AtomicU64| us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let count = self.count();
+        crate::engine::BehindState {
+            now: self.now.load(Ordering::Relaxed),
+            count,
+            worst_ms: ms(&self.worst_us),
+            last_ms: ms(&self.last_us),
+            total_ms: self.frames.load(Ordering::Relaxed) as f64 * 1000.0 / f64::from(rate.max(1)),
+            threshold_ms: ms(&self.threshold_us),
+        }
     }
 }
 
@@ -146,6 +260,8 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // Blocks in a row that started a period or more late, and how many make 100 ms.
     let mut behind = 0u32;
     let behind_limit = (0.1 * hz as f32) as u32 / bs as u32;
+    // Blocks started past the desk's `behind_ms` one after another (`Behind`).
+    let mut behind_run = false;
     while !sh.stop.load(Ordering::Relaxed) {
         // In 64 bits: `period * k as u32` wrapped after 2³² blocks (99 days), and the
         // clock then skipped ahead for ever, the desk silent.
@@ -225,6 +341,8 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             let skip = ((now - due).as_nanos() / period.as_nanos()) as u64;
             if !stepped {
                 sh.late.fetch_add(skip, Ordering::Relaxed);
+                let late = (now - due).as_micros() as u64;
+                sh.behind.note(late, skip * bs as u64, &mut behind_run);
             }
             k += skip;
             continue;
@@ -239,6 +357,7 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 let stamp = idn_open_protocol::api::timestamp_at(due_mono);
                 let _ = to_out.try_send((silent, stamp));
             }
+            sh.behind.ran(bs as u64);
             k += 1;
             continue;
         }
@@ -265,6 +384,10 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 late_since = t0;
             }
             sh.start_late.note(late, new_window);
+            // Behind real time (the same lateness, against the desk's `behind_ms`).
+            if !stepped {
+                sh.behind.note(late, bs as u64, &mut behind_run);
+            }
         }
         // Summed straight into the channels' buffers (not interleaved to be split).
         // (Taken at the block's due moment, as the lanes by time count it; and sent
@@ -362,6 +485,7 @@ pub(in crate::engine) fn run(sh: &Arc<Shared>, input: &Mixer) {
             sh.slow_blocks.fetch_add(1, Ordering::Relaxed);
         }
         behind = if took > period { behind + 1 } else { 0 };
+        sh.behind.ran(bs as u64);
         k += 1;
     }
     // The output thread ends once its channel closes, with the blocks in hand sent.

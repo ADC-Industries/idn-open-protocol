@@ -546,11 +546,7 @@ impl VideoDecoder for FfDecoder {
         let kept = self.gpu.is_some();
         #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
         let kept = false;
-        decoding_of(
-            self.dec.hardware,
-            self.hw.as_deref().map(|h| h.name),
-            kept,
-        )
+        decoding_of(self.dec.hardware, self.hw.as_deref().map(|h| h.name), kept)
     }
 }
 
@@ -714,10 +710,16 @@ mod decoding_tests {
         assert_eq!(decoding_of(false, None, false), "cpu");
         // Software after the GPU's decoder refused a stream: still software.
         assert_eq!(decoding_of(false, Some("VA-API"), false), "cpu");
-        assert_eq!(decoding_of(true, Some("VA-API"), false), "vaapi (downloaded)");
+        assert_eq!(
+            decoding_of(true, Some("VA-API"), false),
+            "vaapi (downloaded)"
+        );
         assert_eq!(decoding_of(true, Some("VA-API"), true), "vaapi");
         assert_eq!(decoding_of(true, Some("D3D12VA"), true), "d3d12va");
-        assert_eq!(decoding_of(true, Some("NVDEC"), false), "nvdec (downloaded)");
+        assert_eq!(
+            decoding_of(true, Some("NVDEC"), false),
+            "nvdec (downloaded)"
+        );
         assert_eq!(decoding_of(true, None, false), "gpu (downloaded)");
     }
 }

@@ -3,9 +3,9 @@
 use super::*;
 
 impl Entry {
-    /// Whether it stays on this campus: a recording, or a file in the library's exports
-    /// ([`in_exports`]). Never synced, whatever set it is in. Known from its place and
-    /// kind alone, so a look at the folder and a reopen keep it.
+    /// Whether it is listed as local only: a recording, or a file in the library's
+    /// exports ([`in_exports`]). Known from its place and kind alone, so a look at the
+    /// folder and a reopen keep it.
     pub fn local_only(&self) -> bool {
         self.kind == crate::recording::KIND || in_exports(&self.path)
     }
@@ -52,14 +52,12 @@ impl Entry {
         if self.used > 0 {
             v["used"] = json!(self.used);
         }
-        if self.away {
-            v["away"] = json!(true);
-        }
         v
     }
 
     /// As kept (`None`: not one: an id, path, SHA-256 or attachment that isn't one, read
-    /// from a file anyone with the share may have written).
+    /// from a file anyone with the share may have written). Fields it doesn't know (ones
+    /// older versions wrote) are left out.
     pub(crate) fn from_json(v: &Value) -> Option<Entry> {
         let path = v["path"].as_str().filter(|p| is_safe_path(p))?.to_owned();
         let sha256 = match &v["sha256"] {
@@ -96,10 +94,16 @@ impl Entry {
                 weight: f["weight"].as_u64().unwrap_or(400).min(1000) as u16,
             }),
             used: v["used"].as_u64().unwrap_or(0),
-            away: v["away"] == true,
             path,
         })
     }
+}
+
+/// Whether item record `v` says its file isn't held here (`"away"`, as older versions
+/// wrote an item whose bytes were elsewhere): such an item is not taken in
+/// ([`Index::take_item`]).
+pub(super) fn not_held(v: &Value) -> bool {
+    v["away"] == true
 }
 
 impl Trashed {
@@ -146,7 +150,7 @@ pub(super) fn id_field(v: &Value, k: &str) -> Option<String> {
 
 impl SetEntry {
     /// As the library keeps it: `{"id", "kind", "name", "item"?, "data"?, "rev",
-    /// "conflict_of"?, "conflict_by"? (the campus's id), "chosen_at"?, "changed"?}`.
+    /// "changed"?}`.
     pub fn to_json(&self) -> Value {
         let mut v = json!({"id": self.id, "kind": self.kind, "name": self.name, "rev": self.rev});
         if let Some(i) = &self.item {
@@ -155,23 +159,14 @@ impl SetEntry {
         if let Some(d) = &self.data {
             v["data"] = d.clone();
         }
-        if let Some(c) = &self.conflict_of {
-            v["conflict_of"] = json!(c);
-        }
-        if let Some(c) = &self.conflict_by {
-            v["conflict_by"] = json!(c);
-        }
-        if self.chosen_at != 0 {
-            v["chosen_at"] = json!(self.chosen_at);
-        }
         if self.changed != 0 {
             v["changed"] = json!(self.changed);
         }
         v
     }
 
-    /// As kept or answered (`None`: no id). An `item` or `conflict_of` that isn't an id
-    /// is left out; `conflict_by` is the campus's id, or `{"campus"}` as answered.
+    /// As kept or answered (`None`: no id). An `item` that isn't an id is left out, and so
+    /// are fields it doesn't know (ones older versions wrote).
     pub fn from_json(v: &Value) -> Option<SetEntry> {
         Some(SetEntry {
             id: id_field(v, "id")?,
@@ -180,10 +175,6 @@ impl SetEntry {
             item: id_field(v, "item"),
             data: v.get("data").filter(|d| !d.is_null()).cloned(),
             rev: v["rev"].as_u64().unwrap_or(0),
-            conflict_of: id_field(v, "conflict_of"),
-            conflict_by: id_field(v, "conflict_by")
-                .or_else(|| id_field(&v["conflict_by"], "campus")),
-            chosen_at: v["chosen_at"].as_u64().unwrap_or(0),
             changed: v["changed"].as_u64().unwrap_or(0),
         })
     }
@@ -315,8 +306,8 @@ impl Set {
         Some(s)
     }
 
-    /// Puts right what always holds, after any change to the set (made here, read from a
-    /// file, or brought by the sync):
+    /// Puts right what always holds, after any change to the set (made here, or read from
+    /// a file):
     /// - every entry, folder and media item of the set is in exactly one layout list (the
     ///   first place it is met, walking from the top); ids the set doesn't have are
     ///   dropped; the list of a folder no longer there is added to the end of the top;

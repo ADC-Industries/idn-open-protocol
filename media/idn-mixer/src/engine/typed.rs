@@ -689,6 +689,9 @@ pub enum Command {
         /// How long the OSC port remembers a sender after its last message, 10 to 86400 s (300 by default), unless it subscribes; kept with the desk, not in snapshots.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         osc_client_keep_s: Option<u64>,
+        /// How late a block may start before the desk counts itself behind real time, 0.5 to 50 ms (5 by default): the state's `behind` and the `behind` event; kept with the desk, not in snapshots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        behind_ms: Option<f32>,
     },
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {

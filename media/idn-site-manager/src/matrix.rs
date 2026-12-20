@@ -130,6 +130,59 @@ fn from_parts(audio: Value, net: &Value) -> Value {
     // Each device once, though every machine running a device reads the whole network; the
     // reading that names it "this" (its own) wins, so an IDN device stays out of the rows
     // whoever read it.
+    let (devs, read_by) = devices_once(machines);
+    let mut txs: Vec<Value> = arr(&audio["transmitters"]).to_vec();
+    for t in &mut txs {
+        t["id"] = t["name"].clone();
+        t["kind"] = "idn".into();
+    }
+    let mut rxs: Vec<Value> = arr(&audio["receivers"]).to_vec();
+    for r in &mut rxs {
+        r["id"] = format!("idn/{}/{}", s(r, "fingerprint"), s(r, "name")).into();
+        r["kind"] = "idn".into();
+    }
+    // Each device's outputs' labels.
+    let tx_names = device_outputs(&devs, &mut txs);
+    // Subscriptions to a channel no read list has (a device not read, or a name its list
+    // doesn't have: renamed, or by its other name): a read-only column of their own, by
+    // those names (bug runs).
+    let mut unmatched: Vec<Value> = Vec::new();
+    // The pools (R.32 stage 1c, K.12): each machine's network audio device, its IDN source
+    // and what its channels carry.
+    let pools = pools_of(machines, &rxs);
+    // An IDN receiver's route from a pool input: drawn in the device's own column (where
+    // that column can't take it, left in the source's, where it can be cleared).
+    pool_inputs_in_device_columns(&mut rxs, &pools, &tx_names);
+    // The devices' inputs as rows (not a machine's own IDN device: its receive side is IDN's
+    // "(AoIP)" source already).
+    device_input_rows(&devs, &pools, &tx_names, &mut unmatched, &mut rxs);
+    txs.extend(unmatched);
+    // Routes to a transmitter not listed (gone, or named by address) get a column too.
+    unlisted_transmitters(&rxs, &mut txs);
+    for rx in &mut rxs {
+        for r in rx["routes"].as_array_mut().into_iter().flatten() {
+            let w = words(s(r, "state"));
+            r["words"] = w.into();
+        }
+    }
+    // A pool's IDN source carries network devices' channels (§A.16): its origin, channel
+    // by channel ("DEVICE/CHANNEL"; pool input k is its channel k − 1).
+    pool_origins(&pools, &mut txs);
+    // Who receives each transmitter (§A.16): per receiver, its channels from it and how.
+    received_by(&mut txs, &rxs);
+    let devices = devices_list(&devs, &read_by, read_only);
+    json!({
+        "read_only": read_only,
+        "read_only_on": read_only_on,
+        "transmitters": txs,
+        "receivers": rxs,
+        "devices": devices,
+    })
+}
+
+/// Each device once from the machines' readings (its own machine's reading first), and
+/// which machines read each.
+fn devices_once(machines: &[Value]) -> (Vec<Value>, BTreeMap<String, Vec<String>>) {
     let mut by_name: BTreeMap<String, Value> = BTreeMap::new();
     let mut read_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut ours: BTreeSet<String> = BTreeSet::new();
@@ -161,19 +214,13 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             d
         })
         .collect();
-    let mut txs: Vec<Value> = arr(&audio["transmitters"]).to_vec();
-    for t in &mut txs {
-        t["id"] = t["name"].clone();
-        t["kind"] = "idn".into();
-    }
-    let mut rxs: Vec<Value> = arr(&audio["receivers"]).to_vec();
-    for r in &mut rxs {
-        r["id"] = format!("idn/{}/{}", s(r, "fingerprint"), s(r, "name")).into();
-        r["kind"] = "idn".into();
-    }
-    // Each device's outputs' labels.
+    (devs, read_by)
+}
+
+/// The devices' outputs as transmitter columns: each device's output labels, by its name.
+fn device_outputs(devs: &[Value], txs: &mut Vec<Value>) -> BTreeMap<String, Vec<String>> {
     let mut tx_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for d in &devs {
+    for d in devs {
         let labels: Vec<String> = arr(&d["tx"]).iter().map(label).collect();
         tx_names.insert(s(d, "name").into(), labels.clone());
         if !labels.is_empty() {
@@ -187,38 +234,46 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             }));
         }
     }
-    // Subscriptions to a channel no read list has (a device not read, or a name its list
-    // doesn't have: renamed, or by its other name): a read-only column of their own, by
-    // those names (bug runs).
-    let mut unmatched: Vec<Value> = Vec::new();
-    let mut unmatched_col = |dev: &str, ch: &str| -> (String, usize) {
-        let read = tx_names.contains_key(dev);
-        let name = format!("{dev}{NET}{}", if read { " ?" } else { "" });
-        let i = match unmatched.iter().position(|u| u["name"] == name.as_str()) {
-            Some(i) => i,
-            None => {
-                unmatched.push(json!({
-                    "id": name, "name": name, "kind": "unmatched", "channels": 0, "labels": [],
-                    "machine": if read { "channels not in its list" } else { "not read" },
-                    "known": true, "netaudio": true, "unread": true,
-                }));
-                unmatched.len() - 1
-            }
-        };
-        let u = &mut unmatched[i];
-        let labels = u["labels"].as_array_mut().expect("labels");
-        let at = match labels.iter().position(|l| l == ch) {
-            Some(at) => at,
-            None => {
-                labels.push(ch.into());
-                labels.len() - 1
-            }
-        };
-        u["channels"] = (u["labels"].as_array().map_or(0, Vec::len)).into();
-        (name, at)
+    tx_names
+}
+
+/// The read-only column for channel `ch` of device `dev` that no read list has (made in
+/// `unmatched` when new): its name and the channel's place in it.
+fn unmatched_col(
+    unmatched: &mut Vec<Value>,
+    tx_names: &BTreeMap<String, Vec<String>>,
+    dev: &str,
+    ch: &str,
+) -> (String, usize) {
+    let read = tx_names.contains_key(dev);
+    let name = format!("{dev}{NET}{}", if read { " ?" } else { "" });
+    let i = match unmatched.iter().position(|u| u["name"] == name.as_str()) {
+        Some(i) => i,
+        None => {
+            unmatched.push(json!({
+                "id": name, "name": name, "kind": "unmatched", "channels": 0, "labels": [],
+                "machine": if read { "channels not in its list" } else { "not read" },
+                "known": true, "netaudio": true, "unread": true,
+            }));
+            unmatched.len() - 1
+        }
     };
-    // The pools (R.32 stage 1c, K.12): each machine's network audio device, its IDN source
-    // and what its channels carry.
+    let u = &mut unmatched[i];
+    let labels = u["labels"].as_array_mut().expect("labels");
+    let at = match labels.iter().position(|l| l == ch) {
+        Some(at) => at,
+        None => {
+            labels.push(ch.into());
+            labels.len() - 1
+        }
+    };
+    u["channels"] = (u["labels"].as_array().map_or(0, Vec::len)).into();
+    (name, at)
+}
+
+/// Each machine's pool: its own device, its IDN source and the inputs and outputs still
+/// routed as the pool's.
+fn pools_of(machines: &[Value], rxs: &[Value]) -> Vec<Pool> {
     let mut pools: Vec<Pool> = Vec::new();
     for m in machines {
         let p = &m["pool"];
@@ -277,9 +332,17 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             outs,
         });
     }
-    // An IDN receiver's route from a pool input: drawn in the device's own column (where
-    // that column can't take it, left in the source's, where it can be cleared).
-    for rx in &mut rxs {
+    pools
+}
+
+/// The IDN receivers' routes from a pool input moved to the device's own column, where it
+/// can take them.
+fn pool_inputs_in_device_columns(
+    rxs: &mut [Value],
+    pools: &[Pool],
+    tx_names: &BTreeMap<String, Vec<String>>,
+) {
+    for rx in rxs {
         let Some(routes) = rx["routes"].as_array_mut() else {
             continue;
         };
@@ -302,9 +365,18 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             }
         }
     }
-    // The devices' inputs as rows (not a machine's own IDN device: its receive side is IDN's
-    // "(AoIP)" source already).
-    for d in &devs {
+}
+
+/// A receiver row for each device with inputs (not a machine's own), its subscriptions as
+/// routes; a channel no read list has gets an `unmatched` column.
+fn device_input_rows(
+    devs: &[Value],
+    pools: &[Pool],
+    tx_names: &BTreeMap<String, Vec<String>>,
+    unmatched: &mut Vec<Value>,
+    rxs: &mut Vec<Value>,
+) {
+    for d in devs {
         if s(d, "this") == "true" || arr(&d["rx"]).is_empty() {
             continue;
         }
@@ -338,7 +410,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
                     "" => "?",
                     x => x,
                 };
-                unmatched_col(from, ch_name)
+                unmatched_col(unmatched, tx_names, from, ch_name)
             };
             routes.push(json!({"ch": ch, "tx": tx, "tx_ch": tx_ch, "state": state}));
         }
@@ -351,9 +423,12 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             "device": device_of(d), "devname": name,
         }));
     }
-    txs.extend(unmatched);
-    // Routes to a transmitter not listed (gone, or named by address) get a column too.
-    for rx in &rxs {
+}
+
+/// A column for each transmitter a route names that isn't listed, and enough channels in
+/// an unknown one for its routes.
+fn unlisted_transmitters(rxs: &[Value], txs: &mut Vec<Value>) {
+    for rx in rxs {
         for r in arr(&rx["routes"]) {
             let tx = s(r, "tx");
             if tx.is_empty() {
@@ -373,15 +448,11 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             }
         }
     }
-    for rx in &mut rxs {
-        for r in rx["routes"].as_array_mut().into_iter().flatten() {
-            let w = words(s(r, "state"));
-            r["words"] = w.into();
-        }
-    }
-    // A pool's IDN source carries network devices' channels (§A.16): its origin, channel
-    // by channel ("DEVICE/CHANNEL"; pool input k is its channel k − 1).
-    for p in &pools {
+}
+
+/// Each pool's IDN source given its `origin`: the device channels its inputs carry.
+fn pool_origins(pools: &[Pool], txs: &mut [Value]) {
+    for p in pools {
         let Some(t) = txs.iter_mut().find(|t| s(t, "name") == p.source) else {
             continue;
         };
@@ -400,10 +471,15 @@ fn from_parts(audio: Value, net: &Value) -> Value {
         }
         t["origin"] = json!({"kind": "network_device", "device": "", "channels": chans});
     }
-    // Who receives each transmitter (§A.16): per receiver, its channels from it and how.
-    received_by(&mut txs, &rxs);
-    let devices: Vec<Value> = devs
-        .iter()
+}
+
+/// The matrix's `devices`: each device, what may be changed on it and who read it.
+fn devices_list(
+    devs: &[Value],
+    read_by: &BTreeMap<String, Vec<String>>,
+    read_only: bool,
+) -> Vec<Value> {
+    devs.iter()
         .map(|d| {
             let name = s(d, "name");
             let own = s(d, "this") == "true";
@@ -418,14 +494,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
                 "read_by": read_by.get(name).cloned().unwrap_or_default(),
             })
         })
-        .collect();
-    json!({
-        "read_only": read_only,
-        "read_only_on": read_only_on,
-        "transmitters": txs,
-        "receivers": rxs,
-        "devices": devices,
-    })
+        .collect()
 }
 
 /// Each transmitter's `received_by` (idn-routing.md §A.16): one entry per receiver with a

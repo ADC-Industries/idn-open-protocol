@@ -1198,3 +1198,40 @@ fn a_relayed_pairings_ticket_is_only_the_asking_accounts() {
     );
     assert!(!core.asked_by(5, 9_001), "no such ticket");
 }
+
+/// The status's `<sql>` comes from the link's modules once they run: none before, and
+/// none while they run no query.
+#[test]
+fn the_status_lists_the_sql_queries_once_the_modules_run() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-sql-status");
+    let core = NodeCore::start(dir.path()).unwrap();
+    assert!(core.status().child("sql").is_none());
+    let queries = Arc::new(Mutex::new(
+        BTreeMap::<String, crate::link::sql::QueryState>::new(),
+    ));
+    let q = queries.clone();
+    core.set_sql_states(Arc::new(move || q.lock_ok().clone()));
+    assert!(core.status().child("sql").is_none());
+    queries.lock_ok().insert(
+        "orders".to_owned(),
+        crate::link::sql::QueryState {
+            state: "unavailable".into(),
+            error: Some("login failed for user 'reader'".into()),
+            last_run_ms: 5,
+            last_ok_ms: 0,
+            rows: 0,
+        },
+    );
+    let status = core.status();
+    let q = status
+        .child("sql")
+        .and_then(|s| s.child("query"))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (q.attr("name"), q.attr("state"), q.attr("error")),
+        (Some("orders"), Some("unavailable"), None)
+    );
+    assert!(!status.to_xml().contains("reader"));
+}

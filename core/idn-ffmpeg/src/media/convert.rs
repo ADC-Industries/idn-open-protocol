@@ -668,7 +668,11 @@ impl VideoOut {
         let full_range = f.full_range();
         // Quarter turns counter-clockwise (the display matrix's; any other angle as it is).
         let rotation = self.src.rotation % 360;
-        let quarters = if rotation.is_multiple_of(90) { rotation / 90 } else { 0 };
+        let quarters = if rotation.is_multiple_of(90) {
+            rotation / 90
+        } else {
+            0
+        };
         let mut planes = if deint || quarters != 0 {
             // At its own size first: the fields' lines apart, then turned, then scaled.
             let pic = Picture {

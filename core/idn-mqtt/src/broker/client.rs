@@ -41,68 +41,14 @@ impl Broker {
         let Packet::Connect(c, will, login) = first else {
             return Err(err("the first packet wasn't CONNECT"));
         };
-        let ok = open
-            || match &login {
-                Some(l) => self.login(&l.username, &l.password, remote).await,
-                None => false,
-            };
-        if !ok {
-            let _ = write_packet(
-                &mut wr,
-                v4,
-                &Packet::ConnAck(ConnAck {
-                    session_present: false,
-                    code: ConnectReturnCode::BadUserNamePassword,
-                    properties: None,
-                }),
-            )
-            .await;
-            return Err(err("refused: bad user name or password"));
-        }
+        self.log_in(&mut wr, v4, open, &login, remote).await?;
         let mut client_id = c.client_id.clone();
         let assigned = client_id.is_empty();
-        // 3.1.1: no id and a session to keep is refused (MQTT-3.1.3-8): the client is never
-        // told the id made for it, and each reconnect left another session behind.
-        if assigned && v4 && !c.clean_start {
-            let _ = write_packet(
-                &mut wr,
-                v4,
-                &Packet::ConnAck(ConnAck {
-                    session_present: false,
-                    code: ConnectReturnCode::ClientIdentifierNotValid,
-                    properties: None,
-                }),
-            )
-            .await;
-            return Err(err("refused: no client id for a persistent session"));
-        }
-        // A NUL in the id would let its stored queue's key range ([`queue_key`]: id, 0,
-        // sequence) take in another client's; MQTT strings may not hold one anyway.
-        if !client_id_ok(&client_id) {
-            let _ = write_packet(
-                &mut wr,
-                v4,
-                &Packet::ConnAck(ConnAck {
-                    session_present: false,
-                    code: ConnectReturnCode::ClientIdentifierNotValid,
-                    properties: None,
-                }),
-            )
-            .await;
-            return Err(err("refused: a NUL in the client id"));
-        }
+        check_client_id(&mut wr, v4, &client_id, assigned, c.clean_start).await?;
         if assigned {
             client_id = format!("auto-{}", idn_open_protocol::random::token_hex(8));
         }
-        let props = c.properties.clone().unwrap_or_default();
-        let asked_expiry = props.session_expiry_interval.unwrap_or(0);
-        let expiry_s = asked_expiry.min(MAX_SESSION_EXPIRY);
-        let recv_max = props
-            .receive_maximum
-            .unwrap_or(u16::MAX)
-            .clamp(1, IN_FLIGHT);
-        // The largest packet the client takes (MQTT 5; 0 isn't a size, so taken as unset).
-        let max_packet = props.max_packet_size.filter(|&n| n > 0);
+        let (asked_expiry, expiry_s, recv_max, max_packet) = limits(&c);
         let keep_alive = c.keep_alive;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -111,56 +57,17 @@ impl Broker {
             .next_conn
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let user = login.as_ref().map(|l| l.username.clone()).filter(|_| !open);
-        let taken = 'take: {
-            let mut st = self.0.state.lock_ok();
-            // Another login's session (live or kept): refused, not taken over. A session
-            // made without a login (the loopback endpoint) is the open clients' alone: a
-            // login taking it would become its owner and lock the local client out. Checked
-            // under the same lock as the take-over, so two connects with the same client id
-            // can't both find it unowned.
-            let owner = st.sessions.get(&client_id).map(|s| s.user.clone());
-            if !may_take(owner.as_ref(), user.as_ref()) {
-                break 'take None;
-            }
-            if let Some(old) = st.live.insert(
-                client_id.clone(),
-                Live {
-                    tx: tx.clone(),
-                    conn,
-                    queued: queued.clone(),
-                },
-            ) {
-                let _ = old.tx.send(Out::Kick);
-            }
-            let present = !c.clean_start && st.sessions.contains_key(&client_id);
-            if !present {
-                st.sessions.insert(client_id.clone(), SessionRec::default());
-            }
-            let s = st.sessions.get_mut(&client_id).unwrap();
-            // A kept session taken up again with no expiry: what was kept for it is
-            // delivered on this connection, and forgotten when it ends (it was dropped at
-            // once, undelivered).
-            let keep_while_on = present && s.expiry_s > 0 && expiry_s == 0;
-            if !keep_while_on {
-                s.expiry_s = expiry_s;
-            }
-            s.gone_ms = None;
-            if s.user.is_none() {
-                s.user = user.clone();
-            }
-            Some((present, keep_while_on))
-        };
+        let taken = self.take_session(
+            &client_id,
+            c.clean_start,
+            conn,
+            &tx,
+            &queued,
+            &user,
+            expiry_s,
+        );
         let Some((session_present, keep_while_on)) = taken else {
-            let _ = write_packet(
-                &mut wr,
-                v4,
-                &Packet::ConnAck(ConnAck {
-                    session_present: false,
-                    code: ConnectReturnCode::NotAuthorized,
-                    properties: None,
-                }),
-            )
-            .await;
+            let _ = write_packet(&mut wr, v4, &refused(ConnectReturnCode::NotAuthorized)).await;
             return Err(err(
                 "refused: that client id's session is another login's (or an open client's)",
             ));
@@ -174,30 +81,13 @@ impl Broker {
             write_packet(
                 &mut wr,
                 v4,
-                &Packet::ConnAck(ConnAck {
+                &accepted(
                     session_present,
-                    code: ConnectReturnCode::Success,
-                    properties: Some(ConnAckProperties {
-                        // (Told when less than asked for, as MQTT 5 has it.)
-                        session_expiry_interval: (expiry_s != asked_expiry).then_some(expiry_s),
-                        receive_max: Some(IN_FLIGHT),
-                        max_qos: Some(1),
-                        retain_available: Some(1),
-                        max_packet_size: Some(MAX_PACKET),
-                        assigned_client_identifier: assigned.then(|| client_id.clone()),
-                        topic_alias_max: Some(0),
-                        reason_string: None,
-                        user_properties: Vec::new(),
-                        wildcard_subscription_available: Some(1),
-                        subscription_identifiers_available: Some(0),
-                        shared_subscription_available: Some(0),
-                        server_keep_alive: None,
-                        response_information: None,
-                        server_reference: None,
-                        authentication_method: None,
-                        authentication_data: None,
-                    }),
-                }),
+                    expiry_s,
+                    asked_expiry,
+                    assigned,
+                    &client_id,
+                ),
             )
             .await?;
             Ok(())
@@ -238,55 +128,14 @@ impl Broker {
                     p = read_packet(&mut rd, &mut buf, v4) => {
                         let p = match p { Ok(p) => p, Err(e) => break Err(e) };
                         last_heard = tokio::time::Instant::now();
-                        let end = match p {
-                            Packet::Publish(p) => self.on_publish(c, &mut wr, p).await,
-                            Packet::Subscribe(s) => self.on_subscribe(c, &mut wr, s).await,
-                            Packet::Unsubscribe(u) => self.on_unsubscribe(c, &mut wr, u).await,
-                            Packet::PubAck(a) => self.on_puback(c, &mut wr, a.pkid).await,
-                            Packet::PingReq(_) => {
-                                write_packet(&mut wr, v4, &Packet::PingResp(PingResp)).await.err().map(Err)
-                            }
-                            Packet::Disconnect(d) => {
-                                // A normal end: no will. Any other reason (0x04 "with will",
-                                // an error) publishes it (it was skipped for every DISCONNECT).
-                                let normal = self.on_disconnect(c, d);
-                                if normal {
-                                    will = None;
-                                }
-                                Some(Ok(normal))
-                            }
-                            _ => {
-                                let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::ProtocolError)).await;
-                                Some(Ok(false))
-                            }
-                        };
+                        let end = self.on_packet(c, &mut wr, p, &mut will).await;
                         if let Some(end) = end {
                             break end;
                         }
                     }
                     out = rx.recv() => {
                         let Some(out) = out else { break Ok(false) };
-                        let end = match out {
-                            Out::Kick => {
-                                let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::SessionTakenOver)).await;
-                                will = None;
-                                Some(Ok(true))
-                            }
-                            Out::Shutdown => {
-                                let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::ServerShuttingDown)).await;
-                                Some(Ok(false))
-                            }
-                            Out::Behind => {
-                                let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::QuotaExceeded)).await;
-                                Some(Ok(false))
-                            }
-                            Out::LoginGone => {
-                                let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::NotAuthorized)).await;
-                                Some(Ok(false))
-                            }
-                            Out::Deliver(m) => deliver(c, &mut wr, m).await,
-                            Out::Queued => self.send_queued(c, &mut wr).await,
-                        };
+                        let end = self.on_out(c, &mut wr, out, &mut will).await;
                         if let Some(end) = end {
                             break end;
                         }
@@ -300,6 +149,173 @@ impl Broker {
         };
         let _ = wr.shutdown().await;
         // Gone: the will (an end without DISCONNECT), the session kept or forgotten.
+        self.publish_will(will, &result, &client_id);
+        if !self.end_session(&client_id, conn, keep_while_on, expiry_s) {
+            // Taken over: the new connection owns the session.
+            return result.map(|_| ());
+        }
+        self.save_session(&client_id, false)?;
+        result.map(|_| ())
+    }
+
+    /// The client's login checked (none needed when `open`): refused when it fails.
+    async fn log_in<W: AsyncWrite + Unpin>(
+        &self,
+        wr: &mut W,
+        v4: bool,
+        open: bool,
+        login: &Option<rumqttc::v5::mqttbytes::v5::Login>,
+        remote: &str,
+    ) -> io::Result<()> {
+        let ok = open
+            || match login {
+                Some(l) => self.login(&l.username, &l.password, remote).await,
+                None => false,
+            };
+        if !ok {
+            let _ = write_packet(wr, v4, &refused(ConnectReturnCode::BadUserNamePassword)).await;
+            return Err(err("refused: bad user name or password"));
+        }
+        Ok(())
+    }
+
+    /// The client's session taken (made, or a kept one taken up again) and its live
+    /// entry set (a connection with the same id kicked): whether a session was present
+    /// and is kept only while it is on. `None`: another login's, refused.
+    #[allow(clippy::too_many_arguments)]
+    fn take_session(
+        &self,
+        client_id: &str,
+        clean_start: bool,
+        conn: u64,
+        tx: &mpsc::UnboundedSender<Out>,
+        queued: &Arc<AtomicUsize>,
+        user: &Option<String>,
+        expiry_s: u32,
+    ) -> Option<(bool, bool)> {
+        let mut st = self.0.state.lock_ok();
+        // Another login's session (live or kept): refused, not taken over. A session
+        // made without a login (the loopback endpoint) is the open clients' alone: a
+        // login taking it would become its owner and lock the local client out. Checked
+        // under the same lock as the take-over, so two connects with the same client id
+        // can't both find it unowned.
+        let owner = st.sessions.get(client_id).map(|s| s.user.clone());
+        if !may_take(owner.as_ref(), user.as_ref()) {
+            return None;
+        }
+        if let Some(old) = st.live.insert(
+            client_id.to_owned(),
+            Live {
+                tx: tx.clone(),
+                conn,
+                queued: queued.clone(),
+            },
+        ) {
+            let _ = old.tx.send(Out::Kick);
+        }
+        let present = !clean_start && st.sessions.contains_key(client_id);
+        if !present {
+            st.sessions
+                .insert(client_id.to_owned(), SessionRec::default());
+        }
+        let s = st.sessions.get_mut(client_id).unwrap();
+        // A kept session taken up again with no expiry: what was kept for it is
+        // delivered on this connection, and forgotten when it ends (it was dropped at
+        // once, undelivered).
+        let keep_while_on = present && s.expiry_s > 0 && expiry_s == 0;
+        if !keep_while_on {
+            s.expiry_s = expiry_s;
+        }
+        s.gone_ms = None;
+        if s.user.is_none() {
+            s.user = user.clone();
+        }
+        Some((present, keep_while_on))
+    }
+
+    /// A packet from the client handled: `Some` to end the connection with it.
+    async fn on_packet<W: AsyncWrite + Unpin>(
+        &self,
+        c: &mut Conn<'_>,
+        wr: &mut W,
+        p: Packet,
+        will: &mut Option<rumqttc::v5::mqttbytes::v5::LastWill>,
+    ) -> End {
+        let v4 = c.v4;
+        match p {
+            Packet::Publish(p) => self.on_publish(c, wr, p).await,
+            Packet::Subscribe(s) => self.on_subscribe(c, wr, s).await,
+            Packet::Unsubscribe(u) => self.on_unsubscribe(c, wr, u).await,
+            Packet::PubAck(a) => self.on_puback(c, wr, a.pkid).await,
+            Packet::PingReq(_) => write_packet(wr, v4, &Packet::PingResp(PingResp))
+                .await
+                .err()
+                .map(Err),
+            Packet::Disconnect(d) => {
+                // A normal end: no will. Any other reason (0x04 "with will",
+                // an error) publishes it (it was skipped for every DISCONNECT).
+                let normal = self.on_disconnect(c, d);
+                if normal {
+                    *will = None;
+                }
+                Some(Ok(normal))
+            }
+            _ => {
+                let _ =
+                    write_packet(wr, v4, &disconnect(DisconnectReasonCode::ProtocolError)).await;
+                Some(Ok(false))
+            }
+        }
+    }
+
+    /// What the broker has for the connection handled: `Some` to end it with it.
+    async fn on_out<W: AsyncWrite + Unpin>(
+        &self,
+        c: &mut Conn<'_>,
+        wr: &mut W,
+        out: Out,
+        will: &mut Option<rumqttc::v5::mqttbytes::v5::LastWill>,
+    ) -> End {
+        let v4 = c.v4;
+        match out {
+            Out::Kick => {
+                let _ =
+                    write_packet(wr, v4, &disconnect(DisconnectReasonCode::SessionTakenOver)).await;
+                *will = None;
+                Some(Ok(true))
+            }
+            Out::Shutdown => {
+                let _ = write_packet(
+                    wr,
+                    v4,
+                    &disconnect(DisconnectReasonCode::ServerShuttingDown),
+                )
+                .await;
+                Some(Ok(false))
+            }
+            Out::Behind => {
+                let _ =
+                    write_packet(wr, v4, &disconnect(DisconnectReasonCode::QuotaExceeded)).await;
+                Some(Ok(false))
+            }
+            Out::LoginGone => {
+                let _ =
+                    write_packet(wr, v4, &disconnect(DisconnectReasonCode::NotAuthorized)).await;
+                Some(Ok(false))
+            }
+            Out::Deliver(m) => deliver(c, wr, m).await,
+            Out::Queued => self.send_queued(c, wr).await,
+        }
+    }
+
+    /// The will of a client gone without DISCONNECT (or the will kept by it) published,
+    /// unless the end was without it.
+    fn publish_will(
+        &self,
+        will: Option<rumqttc::v5::mqttbytes::v5::LastWill>,
+        result: &io::Result<bool>,
+        client_id: &str,
+    ) {
         if let Some(w) = will.filter(|_| !matches!(result, Ok(true))) {
             let topic = String::from_utf8_lossy(&w.topic).into_owned();
             if mb::valid_topic(&topic) && !self.0.role.reserves(&topic) {
@@ -310,30 +326,124 @@ impl Broker {
                 if self.0.role == Role::Local {
                     let _ = self.hook(&m);
                 }
-                let _ = self.route(&m, Some(&client_id), false);
+                let _ = self.route(&m, Some(client_id), false);
             }
         }
-        {
-            let mut st = self.0.state.lock_ok();
-            if st.live.get(&client_id).is_some_and(|l| l.conn == conn) {
-                st.live.remove(&client_id);
-                if keep_while_on && let Some(s) = st.sessions.get_mut(&client_id) {
-                    s.expiry_s = expiry_s;
-                }
-                match st.sessions.get_mut(&client_id) {
-                    Some(s) if s.expiry_s > 0 => s.gone_ms = Some(now_ms()),
-                    _ => {
-                        st.sessions.remove(&client_id);
-                    }
-                }
-            } else {
-                // Taken over: the new connection owns the session.
-                return result.map(|_| ());
-            }
-        }
-        self.save_session(&client_id, false)?;
-        result.map(|_| ())
     }
+
+    /// The connection's live entry and session ended: the session kept (until it
+    /// expires) or forgotten. `false`: taken over, the new connection's now.
+    fn end_session(&self, client_id: &str, conn: u64, keep_while_on: bool, expiry_s: u32) -> bool {
+        let mut st = self.0.state.lock_ok();
+        if st.live.get(client_id).is_some_and(|l| l.conn == conn) {
+            st.live.remove(client_id);
+            if keep_while_on && let Some(s) = st.sessions.get_mut(client_id) {
+                s.expiry_s = expiry_s;
+            }
+            match st.sessions.get_mut(client_id) {
+                Some(s) if s.expiry_s > 0 => s.gone_ms = Some(now_ms()),
+                _ => {
+                    st.sessions.remove(client_id);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The client id checked: refused when none is given for a session to keep, or with a
+/// NUL in it.
+async fn check_client_id<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    v4: bool,
+    client_id: &str,
+    assigned: bool,
+    clean_start: bool,
+) -> io::Result<()> {
+    // 3.1.1: no id and a session to keep is refused (MQTT-3.1.3-8): the client is never
+    // told the id made for it, and each reconnect left another session behind.
+    if assigned && v4 && !clean_start {
+        let _ = write_packet(
+            wr,
+            v4,
+            &refused(ConnectReturnCode::ClientIdentifierNotValid),
+        )
+        .await;
+        return Err(err("refused: no client id for a persistent session"));
+    }
+    // A NUL in the id would let its stored queue's key range ([`queue_key`]: id, 0,
+    // sequence) take in another client's; MQTT strings may not hold one anyway.
+    if !client_id_ok(client_id) {
+        let _ = write_packet(
+            wr,
+            v4,
+            &refused(ConnectReturnCode::ClientIdentifierNotValid),
+        )
+        .await;
+        return Err(err("refused: a NUL in the client id"));
+    }
+    Ok(())
+}
+
+/// What the client's CONNECT asks for, within the broker's limits: the session expiry
+/// asked and given, its window and the largest packet it takes.
+fn limits(c: &rumqttc::v5::mqttbytes::v5::Connect) -> (u32, u32, u16, Option<u32>) {
+    let props = c.properties.clone().unwrap_or_default();
+    let asked_expiry = props.session_expiry_interval.unwrap_or(0);
+    let expiry_s = asked_expiry.min(MAX_SESSION_EXPIRY);
+    let recv_max = props
+        .receive_maximum
+        .unwrap_or(u16::MAX)
+        .clamp(1, IN_FLIGHT);
+    // The largest packet the client takes (MQTT 5; 0 isn't a size, so taken as unset).
+    let max_packet = props.max_packet_size.filter(|&n| n > 0);
+    (asked_expiry, expiry_s, recv_max, max_packet)
+}
+
+/// The CONNACK refusing a connection with `code`.
+fn refused(code: ConnectReturnCode) -> Packet {
+    Packet::ConnAck(ConnAck {
+        session_present: false,
+        code,
+        properties: None,
+    })
+}
+
+/// The CONNACK accepting a connection: its session's expiry where less than asked
+/// (`asked_expiry`), the client id made for it (`assigned`), what this broker takes.
+fn accepted(
+    session_present: bool,
+    expiry_s: u32,
+    asked_expiry: u32,
+    assigned: bool,
+    client_id: &str,
+) -> Packet {
+    Packet::ConnAck(ConnAck {
+        session_present,
+        code: ConnectReturnCode::Success,
+        properties: Some(ConnAckProperties {
+            // (Told when less than asked for, as MQTT 5 has it.)
+            session_expiry_interval: (expiry_s != asked_expiry).then_some(expiry_s),
+            receive_max: Some(IN_FLIGHT),
+            max_qos: Some(1),
+            retain_available: Some(1),
+            max_packet_size: Some(MAX_PACKET),
+            assigned_client_identifier: assigned.then(|| client_id.to_owned()),
+            topic_alias_max: Some(0),
+            reason_string: None,
+            user_properties: Vec::new(),
+            wildcard_subscription_available: Some(1),
+            subscription_identifiers_available: Some(0),
+            shared_subscription_available: Some(0),
+            server_keep_alive: None,
+            response_information: None,
+            server_reference: None,
+            authentication_method: None,
+            authentication_data: None,
+        }),
+    })
 }
 
 /// One connection's delivery state, kept across its packets.

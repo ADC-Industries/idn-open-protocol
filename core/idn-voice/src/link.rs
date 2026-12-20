@@ -81,26 +81,56 @@ impl Drop for VoiceLink {
     }
 }
 
-/// `host:port` for each address's host (`https://H[:P]/…`), at `port`; repeats left out.
+/// `host:port` for each address's host (`https://H[:P]/…`, or `H:P`), at `port`; repeats
+/// left out.
 pub fn addrs<'a>(port: u16, urls: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for u in urls {
+    addrs_outside(port, urls, &[])
+}
+
+/// As [`addrs`], where the door is reached from outside at `outside` (`host:port`, the
+/// port as forwarded, [`crate::Host::link_addrs`]): a host named there is told as it is
+/// there instead of at `port`; the rest of `outside` after, in its order. Repeats left
+/// out.
+pub fn addrs_outside<'a>(
+    port: u16,
+    urls: impl IntoIterator<Item = &'a str>,
+    outside: &[String],
+) -> Vec<String> {
+    fn host_of(u: &str) -> &str {
         let rest = u
             .strip_prefix("https://")
             .or_else(|| u.strip_prefix("http://"))
             .unwrap_or(u);
         let authority = rest.split('/').next().unwrap_or_default();
-        let (host, _) = idn_web::split_host(authority);
+        idn_web::split_host(authority).0
+    }
+    let mut out: Vec<String> = Vec::new();
+    for u in urls {
+        let host = host_of(u);
         if host.is_empty() {
             continue;
         }
-        let a = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        if !out.contains(&a) {
-            out.push(a);
+        let mut named: Vec<String> = outside
+            .iter()
+            .filter(|o| host_of(o).eq_ignore_ascii_case(host))
+            .cloned()
+            .collect();
+        if named.is_empty() {
+            named.push(if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            });
+        }
+        for a in named {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+    }
+    for o in outside {
+        if !out.contains(o) {
+            out.push(o.clone());
         }
     }
     out

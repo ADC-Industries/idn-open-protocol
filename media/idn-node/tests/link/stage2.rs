@@ -755,7 +755,7 @@ fn an_update_reaches_the_machine_and_is_staged() {
     );
     let to = offer("example-player", "2.0.0-Test9", &format!("machine:{fp}")).unwrap();
     assert_eq!(to.machines, ["Update test"]);
-    // One rollout either way (lab N28): machines reporting on the LAN are sent it there
+    // One rollout either way: machines reporting on the LAN are sent it there
     // (here a stand-in for the LAN way), the rest held for the link.
     let lan = Arc::new(FakeLan::new(&[("ffff", "LAN-ffff")], None));
     u.set_lan(lan.clone());
@@ -771,8 +771,8 @@ fn an_update_reaches_the_machine_and_is_staged() {
     let to = offer("example-player", "2.0.0-Test9", "all").unwrap();
     assert_eq!(to.machines, ["LAN-ffff"]);
     assert_eq!(*lan.sent.lock_ok(), ["ffff", "ffff"]);
-    // The linked machine reporting on the LAN too (lab F11: a link record it doesn't
-    // use): named, sent there, under its name on the LAN (lab N36); nothing held for the
+    // The linked machine reporting on the LAN too (a link record it doesn't
+    // use): named, sent there, under its name on the LAN; nothing held for the
     // link.
     lan.machines
         .lock_ok()
@@ -780,13 +780,13 @@ fn an_update_reaches_the_machine_and_is_staged() {
     let to = offer("example-player", "2.0.0-Test9", &format!("machine:{fp}")).unwrap();
     assert_eq!(to.machines, [format!("LAN-{fp}")]);
     assert_eq!(lan.sent.lock_ok().last(), Some(&fp));
-    // A machine of the scope refused on the LAN: in the answer's `refused` (lab N37).
+    // A machine of the scope refused on the LAN: in the answer's `refused`.
     let busy = "the carrier is installing one: wait until it is done";
     u.set_lan(Arc::new(FakeLan::new(&[("abcd", "PC-9")], Some(busy))));
     let o = offer("example-player", "2.0.0-Test9", "all").unwrap();
     assert!(o.machines.is_empty(), "{o:?}");
     assert_eq!(o.refused, [("PC-9".to_owned(), busy.to_owned())]);
-    // Offered from a thread with no runtime (the panel's rollout, lab F10): held for the
+    // Offered from a thread with no runtime (the panel's rollout): held for the
     // link as from the API.
     let (u2, fp2) = (u.clone(), fp.clone());
     let to = std::thread::spawn(move || {
@@ -859,7 +859,7 @@ fn an_update_reaches_the_machine_and_is_staged() {
 /// What the Site Manager kept for a machine while its Node was stopped goes down at once
 /// as the link connects, before the Node's local MQTT endpoint has started: with the
 /// endpoint on in the machine's settings it waits for it (idn-node.md §N.47.5) and
-/// reaches the device; it was answered "nothing takes it" and dropped (lab finding N5).
+/// reaches the device; it was answered "nothing takes it" and dropped.
 #[test]
 fn a_message_sent_down_before_the_local_endpoint_starts_waits_for_it() {
     let d = dir("down-early");

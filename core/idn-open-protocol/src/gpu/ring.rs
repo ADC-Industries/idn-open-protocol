@@ -1,7 +1,7 @@
 //! The output's ring of exported slots, and an input's imported ones.
 
-use idn_common::sync::LockOk as _;
 use super::*;
+use idn_common::sync::LockOk as _;
 
 // The output's ring.
 
@@ -83,7 +83,7 @@ impl GpuRing {
     ) -> io::Result<()> {
         let dst = &self.slots[slot % self.slots.len()].buffer;
         let sub = self.repack.run(&self.hand, src, dst, from, to)?;
-        wait(&self.hand.device, Some(sub))
+        wait(&self.hand.device, sub)
     }
 }
 
@@ -179,7 +179,7 @@ impl GpuSlots {
         let mut enc = self.hand.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(src, 0, &dst, 0, used.next_multiple_of(4));
         let sub = self.hand.queue.submit([enc.finish()]);
-        wait(&self.hand.device, Some(sub))?;
+        wait(&self.hand.device, sub)?;
         Ok(GpuPicture {
             buffer: dst,
             planes,
@@ -229,7 +229,7 @@ impl Uploads {
             .copy
             .get_or_insert_with(|| Repack::new(&self.hand.device));
         let sub = copy.run(&self.hand, host, &buffer, from, &planes).ok()?;
-        wait(&self.hand.device, Some(sub)).ok()?;
+        wait(&self.hand.device, sub).ok()?;
         Some(GpuPicture { buffer, planes })
     }
 

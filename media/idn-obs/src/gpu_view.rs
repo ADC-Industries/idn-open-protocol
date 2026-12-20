@@ -610,6 +610,7 @@ impl GpuView {
                     usage: wgpu::TextureUses::COPY_DST | wgpu::TextureUses::RESOURCE,
                     memory_flags: wgpu::hal::MemoryFlags::empty(),
                     view_formats: Vec::new(),
+                    texture_binding_view_dimension: None,
                 },
                 None,
                 wgpu::hal::vulkan::TextureMemory::Dedicated(mem),
@@ -633,8 +634,11 @@ impl GpuView {
                     format: wgpu::TextureFormat::R8Unorm,
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::TextureUses::UNINITIALIZED,
+                // (Written whole before it is read: no clear first.)
+                true,
             )
         };
         // DRM_FORMAT_R8; a linear layout (modifier 0).
@@ -730,6 +734,7 @@ impl GpuView {
                 size,
                 1,
                 1,
+                None,
             );
             d.create_texture_from_hal::<Dx12>(
                 hal,
@@ -742,8 +747,11 @@ impl GpuView {
                     format: wgpu::TextureFormat::R8Unorm,
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 },
                 wgpu::TextureUses::UNINITIALIZED,
+                // (Written whole before it is read: no clear first.)
+                true,
             )
         };
         // SAFETY: OBS's graphics context entered for the call; the handle is this

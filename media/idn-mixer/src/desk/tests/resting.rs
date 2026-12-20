@@ -12,22 +12,22 @@ fn a_silent_desk_rests_and_wakes_at_once() {
     // A tone, then silence: the tail dies away before the count starts.
     run(&mut d, 50, |b| vec![sine(1000.0, 0.5, b * BLOCK)]);
     run(&mut d, REST_AFTER as usize + 2000, silence);
-    assert!(d.quiet_blocks >= REST_AFTER, "{}", d.quiet_blocks);
+    assert!(d.rest.quiet_blocks >= REST_AFTER, "{}", d.rest.quiet_blocks);
     // At rest: silence out, the count held.
     let out = run(&mut d, 10, silence);
     assert!(out.iter().all(|o| o.iter().all(|&v| v == 0.0)));
     // A sample wakes it in the same block.
     let out = run(&mut d, 1, |b| vec![sine(1000.0, 0.5, b * BLOCK + 7)]);
     assert!(peak(&out[0]) > 0.01, "{}", peak(&out[0]));
-    assert_eq!(d.quiet_blocks, 0);
+    assert_eq!(d.rest.quiet_blocks, 0);
     // A setting changed during a rest wakes it too.
     run(&mut d, REST_AFTER as usize + 2000, silence);
-    assert!(d.quiet_blocks >= REST_AFTER);
+    assert!(d.rest.quiet_blocks >= REST_AFTER);
     let mut s = d.settings().clone();
     s.channels[0].fader = -10.0;
     d.set(s, false);
     run(&mut d, 1, silence);
-    assert_eq!(d.quiet_blocks, 0);
+    assert_eq!(d.rest.quiet_blocks, 0);
 }
 
 /// Banks of four (§M.24): channels 5–8 silent rest while 1–4 play; a sample into one of
@@ -50,11 +50,11 @@ fn a_silent_bank_rests_and_wakes_at_once() {
     };
     run(&mut d, REST_AFTER as usize + 50, tone_on(&[0]));
     assert_eq!(d.resting_banks(), 1, "channels 5-8 rest, 1-4 don't");
-    assert!((4..8).all(|i| d.resting[i]) && (0..4).all(|i| !d.resting[i]));
+    assert!((4..8).all(|i| d.rest.resting[i]) && (0..4).all(|i| !d.rest.resting[i]));
     // Channel 6 speaks: its bank wakes in that block, its sound out at once.
     let before = run(&mut d, 1, tone_on(&[0]));
     let out = run(&mut d, 1, tone_on(&[0, 5]));
-    assert!((4..8).all(|i| !d.resting[i]), "woken");
+    assert!((4..8).all(|i| !d.rest.resting[i]), "woken");
     assert!(
         peak(&out[0]) > peak(&before[0]) * 1.2,
         "channel 6 heard in the waking block: {} vs {}",
@@ -81,14 +81,19 @@ fn a_muted_bank_rests_meters_and_comes_back() {
     let with_mute = run(&mut d, MUTE_REST as usize + 20, all);
     assert_eq!(d.resting_banks(), 1, "channels 5-8 muted rest");
     assert!(
-        d.meters.channel_in[5].peak > 0.1,
+        d.metering.meters.channel_in[5].peak > 0.1,
         "input still metered: {}",
-        d.meters.channel_in[5].peak
+        d.metering.meters.channel_in[5].peak
     );
     let muted_level = peak(&with_mute[0]);
     // Its strip's lists and delay line as they are at rest: kept when it wakes afresh
     // (a new strip made, and the old one freed, on the clock thread).
-    let held = |d: &Desk| (d.strips[5].gains.as_ptr(), d.strips[5].delay.buf.as_ptr());
+    let held = |d: &Desk| {
+        (
+            d.chans.strips[5].gains.as_ptr(),
+            d.chans.strips[5].delay.buf.as_ptr(),
+        )
+    };
     let at_rest = held(&d);
     let mut s = d.settings().clone();
     for c in &mut s.channels[4..8] {
@@ -140,7 +145,7 @@ fn a_muted_gate_key_keeps_its_bank_awake() {
     d.set(s, false);
     let quiet = peak(&run(&mut d, 60, feed(false))[0]);
     let ducked = peak(&run(&mut d, MUTE_REST as usize + 100, feed(true))[0]);
-    assert!(!d.resting[4], "the key's bank stays awake");
+    assert!(!d.rest.resting[4], "the key's bank stays awake");
     let down = to_db(quiet) - to_db(ducked);
     assert!(
         (down - 12.0).abs() < 1.0,
@@ -197,9 +202,9 @@ fn a_channel_muted_at_rest_stays_muted() {
         "a muted channel's sound doesn't wake its bank"
     );
     assert!(
-        d.meters.channel_in[6].peak > 0.1,
+        d.metering.meters.channel_in[6].peak > 0.1,
         "input metered: {}",
-        d.meters.channel_in[6].peak
+        d.metering.meters.channel_in[6].peak
     );
 }
 
@@ -224,7 +229,7 @@ fn lab_445c_muted_channel_into_a_resting_bank() {
         }
     };
     run(&mut d, REST_AFTER as usize + 50, feed(false));
-    assert!(d.resting[5], "channels 5–8 rest");
+    assert!(d.rest.resting[5], "channels 5–8 rest");
     let before = run(&mut d, 20, feed(false));
     let mut s = d.settings().clone();
     s.channels[5].mute = true;

@@ -55,61 +55,11 @@ pub const RESTORE: &str = "idn.library.restore";
 /// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count"}`.
 pub const MARKS: &str = "idn.library.marks";
 /// `{}` → `{"library_bytes", "free_bytes", "total_bytes", "items", "trash",
-/// "trash_days", "keep_free", "previews", "sync_max_mb", "sync": {"on_demand",
-/// "synced", "local", "not_local", "pinned"}}`, and `"thumbnails": {"made_here": true,
+/// "trash_days", "keep_free", "previews"}`, and `"thumbnails": {"made_here": true,
 /// "error"?}` from a library a program serves itself that makes its thumbnails.
 pub const SPACE: &str = "idn.library.space";
-/// `{}` → the sync of chosen sets between campuses (`{"campus", "name",
-/// "index_in_hours", "folder", "place", "sets": [{"set", "mode", "last_pass",
-/// "passes", "to_send", "pending", "campuses": [{"id", "name", "last_seen",
-/// "last_news"}], "fetching", "failed", "needs_choice"}]}`; `passes` the passes of the
-/// set finished since the library started, `to_send` whether a change made here may
-/// not be sent yet, `pending` about how many; times in Unix ms: `last_pass` when this
-/// campus last finished a pass of the set, `last_news` when something new from that
-/// campus was last read here, both by this campus's clock; `last_seen` when that
-/// campus was last at the place, by its own clock, written at most every 15 minutes);
-/// `{"set", "mode":
-/// "both"|"publish"|"take"|"off"}` syncs a top-level set or stops; `{"name"?,
-/// "index_in_hours"?, "folder"?, "on_demand"?}` its options (administrators).
-pub const SYNC: &str = "idn.library.sync";
-/// `{}` → `{"sets": [{"set", "name", "campuses": [{"id", "name", "here"?}]}],
-/// "place"}`: the synced sets in the place, to choose one to take (a campus's `name`
-/// `null` until it has said it; this campus `"here": true`). `place` false: no place
-/// yet (a library that syncs nothing yet is given the site's cloud remote within a
-/// minute of asking: ask again).
-pub const SYNC_PLACE: &str = "idn.library.sync_place";
-/// `{"set"}` → `{"left": [{"id", "what": "item"|"set"|"entry"|"folder"|"set_item",
-/// "name", "at", "by", "everywhere": false}], "deleted": [{"id", "what", "name", "at",
-/// "by", "campus", "everywhere"}]}`: `left`, what this campus deleted in a synced set
-/// while deletes stay local, and the other campuses may still have ([`SYNC`] with
-/// `"rejoin": [ids]` takes them again); `deleted`, what sync deleted here, another
-/// campus's delete taken in (the last 500, oldest first, kept through a restart).
-pub const SYNC_LEFT: &str = "idn.library.sync_left";
-/// `{"id", "take": "theirs"|"mine"}` → the item as it is now: settles an item another
-/// campus changed while this one did too (`needs_choice`).
-pub const CHOOSE: &str = "idn.library.choose";
-/// `{"holder", "how": "set"|"add"|"remove", "ids"?, "sets"?, "kinds"?: {SET:
-/// [kinds]}}` → `{"count"}`: the items and sets `holder` keeps on this library's
-/// machine when it syncs on-demand (fetched ahead; a pinned set's items and the sets
-/// under it; for `kinds`, only the content of the entries of those kinds in the set
-/// and the sets under it). `{"holder", "how": "list"}` → `{"count", "ids", "sets",
-/// "kinds"}`.
-pub const PINS: &str = "idn.library.pins";
-/// `{"wait_s"?}` → the sync's state as [`SYNC`] answers it, once one index pass and
-/// one files pass that started after the ask have finished (not a viewer); an error
-/// when one failed, or none finished within `wait_s` (default 30, at most 600).
-pub const SYNC_NOW: &str = "idn.library.sync_now";
-/// `{"ids"}` → `{"fetching"}`: items here only as entries (`not_local`, `too_big` ones
-/// too) fetched now.
-pub const FETCH: &str = "idn.library.fetch";
-/// `{"ids"?, "set"?}` → `{"files", "bytes", "kept"}`: files of synced items let go of
-/// on this library's machine when it syncs on-demand (still listed, fetched again when
-/// pinned or asked for); `set` a synced set or one under it; neither given, every
-/// synced item. Never a pinned, asked for, held, not-in-the-place or arriving one
-/// (`kept`: those of the scope still here).
-pub const SYNC_LET_GO: &str = "idn.library.sync_let_go";
-/// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}, "sync_max_mb"?}` → the
-/// space and settings.
+/// `{"trash_days"?, "previews"?: {"on"?, "height"?, "kbps"?}}` → the space and
+/// settings.
 pub const SETTINGS: &str = "idn.library.settings";
 /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{"share": NAME, "write"?,
 /// "all_files"?}` / `{}` → `{"roots": {NAME: path}, "shares": {NAME: {"path", "write",
@@ -134,9 +84,7 @@ pub const SET_MAKE: &str = "idn.library.set_make";
 /// "new_holder"?}` → the set.
 pub const SET_CHANGE: &str = "idn.library.set_change";
 /// `{"id", "holder"?, "rev"?, "how": "set"|"add"|"remove"|"move", "ids", "at"?,
-/// "folder"?, "everywhere"?}` → the set (`folder`: where `add` puts new ones; else the
-/// set's top; `everywhere`: an item taken out of a synced set whose deletes stay
-/// local leaves it at every campus, not at this one only).
+/// "folder"?}` → the set (`folder`: where `add` puts new ones; else the set's top).
 pub const SET_ITEMS: &str = "idn.library.set_items";
 /// `{"id", "holder"?, "with_children"?}` → `{"deleted": [ids]}`.
 pub const SET_DELETE: &str = "idn.library.set_delete";
@@ -159,10 +107,6 @@ pub const SET_ENTRY_CHANGE: &str = "idn.library.set_entry_change";
 /// `"with_items": true` also `"trashed"`: the items no entry and no set holds then, put
 /// into the trash (`"kept": [{"id", "why"}]` those refused).
 pub const SET_ENTRY_DELETE: &str = "idn.library.set_entry_delete";
-/// `{"set", "id", "take": "first"|"second"}` → the entry: one of two entries kept
-/// twice (`id` either) chosen, under the first's id; the other kept as a version.
-/// (`"theirs"` is the first, `"mine"` the second.)
-pub const SET_ENTRY_CHOOSE: &str = "idn.library.set_entry_choose";
 /// `{"set", "name", "parent"?, "data"?, "at"?}` → the folder.
 pub const SET_FOLDER_MAKE: &str = "idn.library.set_folder_make";
 /// `{"set", "id", "name"?, "data"?}` → the folder (`data` `null`: taken away).
