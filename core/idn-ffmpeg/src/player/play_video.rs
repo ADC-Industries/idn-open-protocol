@@ -429,7 +429,7 @@ impl Play {
 
     /// The retiring decoder dropped (a loop's seam, a seek) — unless it is the trial's
     /// hardware one while software is measured: flushed and parked for the switch back
-    /// (dropped, the switch back set up a new one, the sound stall of lab 453-B again).
+    /// (dropped, the switch back set up a new one, the sound stall again).
     pub(super) fn park_retiring(&mut self) {
         if let Some((mut old, _)) = self.retiring.take()
             && old.uses_device()

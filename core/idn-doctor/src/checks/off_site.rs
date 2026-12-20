@@ -722,7 +722,7 @@ mod tests {
     fn the_door_probe_hears_a_refusal_as_an_answer() {
         let cert = rcgen::generate_simple_self_signed(vec!["idn".into()]).unwrap();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = idn_pin::crypto_provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()

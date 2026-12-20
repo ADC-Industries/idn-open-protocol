@@ -490,7 +490,7 @@ impl GpuShq {
     /// A blank picture of `f`'s size encoded on the GPU once, apart, the first time that
     /// size comes (the result thrown away): the encoder's buffers for it made and its
     /// shaders run before the first receiver needs them (a 2160p switcher's frame still took
-    /// 62-69 ms at a receiver's join, lab 380). It doesn't count as the GPU encoding yet.
+    /// 62-69 ms at a receiver's join). It doesn't count as the GPU encoding yet.
     pub(super) fn warm_size(self: &Arc<Self>, f: &MediaFrame) {
         if !crate::node::video::shq_on_gpu_allowed()
             || f.planes.len() < 3
@@ -544,7 +544,7 @@ impl GpuShq {
     /// The encoder is made (ahead, or by a first picture) and hasn't missed one lately: a
     /// receiver that can't take this machine's rings is encoded there from its first
     /// picture (counted as wanting samples until the first, it made a 2160p program read
-    /// back as it joined, 26-100 ms of a frame, lab 380).
+    /// back as it joined, 26-100 ms of a frame).
     pub(super) fn made(&self) -> bool {
         // (Not while the machine's processor is the CPU: pictures are read back for it.)
         crate::node::video::shq_on_gpu_allowed()

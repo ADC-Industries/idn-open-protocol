@@ -26,6 +26,31 @@ export interface EndpointOptions {
   workerThreads?: number;
   /** Its threads for disk work at most (default 32). */
   maxBlockingThreads?: number;
+  /** The store in the application's Postgres; the database file in `dataDir` unless set. */
+  store?: StoreOptions;
+}
+
+/** An endpoint's store in Postgres. `dataDir` is still needed (keys and files). */
+export interface StoreOptions {
+  /** `postgres://user:password@host/database?sslmode=verify-full`, or libpq's key=value words. */
+  url: string;
+  /** The endpoint's schema (default `idn`): one per endpoint, never shared. */
+  schema?: string;
+  /** The root CA file (PEM) the server is checked against, when the URL's `sslrootcert` names none. */
+  ca?: string;
+  /** Make the schema and tables at the start when missing or older (default false). */
+  migrate?: boolean;
+  /**
+   * Seals the state folder's files kept in the database (the site CA's private keys among
+   * them) under this key: 32 bytes as 64 hex digits. Rows already there are sealed at the
+   * next start. Without the key they were sealed under, start() rejects.
+   */
+  key?: string;
+  /**
+   * The key they were sealed under before. Beside a new `key`: sealed again under the new
+   * one at the start. Alone: opened and kept unsealed from then on.
+   */
+  keyOld?: string;
 }
 
 export interface EndpointInfo {
@@ -363,6 +388,23 @@ export declare class Endpoint {
   close(): Promise<{ closed: boolean }>;
 }
 
+/**
+ * Puts a snapshot back into a closed endpoint's state folder (sidecar §SC.4.2): `replace`
+ * empties the folder first, else it must be empty. The database gets a new stream id and
+ * every unused enrolment token is voided. Resolves to the number of files copied.
+ *
+ * Rejects, the folder left as it is, while an endpoint on that folder runs, in this
+ * process or another, whatever its store (close() it first).
+ *
+ * For an endpoint whose store is the database file in `dataDir` only. One whose `store` is
+ * in Postgres is restored by restoring the database, then marking it restored before the
+ * next start (in that endpoint's schema:
+ * `INSERT INTO meta (key, value) VALUES ('restored', '1') ON CONFLICT (key) DO NOTHING;`):
+ * a folder whose database was moved into Postgres
+ * (`site.redb.moved` in it) is refused; one whose state was in Postgres from its first
+ * start can't be told from the folder, so don't restore a snapshot into it (its files
+ * come back from the database at the next start).
+ */
 export declare function restoreSnapshot(from: string, dataDir: string, opts?: { replace?: boolean }): Promise<number>;
 export declare function setLogMode(mode: 'json' | 'plain' | 'off'): void;
 export declare const version: string;

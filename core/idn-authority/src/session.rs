@@ -17,7 +17,7 @@ impl Authority {
         let _ = s.set_read_timeout(None);
         // No read timeout (an idle device is fine), so keepalive: a machine that vanished
         // without closing (power, cable, sleep) counts as offline within ~13 s, not never
-        // (lab 395-B: no "offline" for a machine gone).
+        // (no "offline" for a machine gone).
         idn_open_protocol::transport::keepalive(&s, std::time::Duration::from_secs(10));
         let raw = s.try_clone()?;
         let conn = rustls::ServerConnection::new(Arc::new(

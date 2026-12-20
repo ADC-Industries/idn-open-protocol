@@ -324,7 +324,7 @@ fn accept_loop(listener: TcpListener, sh: &Arc<Shared>) {
             let _ = s.set_nodelay(true);
             if let Err(e) = start_conn(s, sh) {
                 // Said here (OMT has no word for a refusal: the receiver sees only its
-                // connection closed; lab 488-B), at most once each 10 s.
+                // connection closed), at most once each 10 s.
                 refused.log(
                     &format!(
                         "OMT {}: a receiver at {} refused: {e}",

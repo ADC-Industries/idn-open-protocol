@@ -54,7 +54,7 @@ axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "
 data-encoding = "2"
 rumqttc = { version = "0.25", default-features = false }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "component"] }
-toml = "0.8"
+toml = "1.2"
 regex = "1"
 tokio-modbus = { version = "0.17", default-features = false, features = ["tcp"] }
 odbc-api = { version = "30", optional = true, default-features = false, features = ["odbc_version_3_80"] }

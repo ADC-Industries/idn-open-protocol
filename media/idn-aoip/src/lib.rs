@@ -437,7 +437,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     // Until stopped or --seconds: the device's events, a line every 10 s.
     let started = Instant::now();
     // The address it chose itself gone from the machine (DHCP gave another): started again
-    // on the new one (a lab round: it stayed on the old address, not listed). An
+    // on the new one (it stayed on the old address, not listed). An
     // address given with --interface is kept: it is the person's choice.
     let mut address_gone: u32 = 0;
     let mut again = false;

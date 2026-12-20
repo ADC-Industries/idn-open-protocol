@@ -537,17 +537,11 @@ pub(super) async fn fetch_into(
 
 /// A file's SHA-256, opened as [`open_plain`] does (`ours`: this account's only).
 pub(super) fn sha256_file(path: &Path, ours: bool) -> io::Result<String> {
-    let mut f = open_plain(path, std::fs::OpenOptions::new().read(true), ours)?;
-    let mut h = sha2::Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(idn_common::hex::hex(&h.finalize()))
+    crate::hash::sha256_read_hex(open_plain(
+        path,
+        std::fs::OpenOptions::new().read(true),
+        ours,
+    )?)
 }
 
 pub(super) fn sanitize_field(k: &str) -> String {

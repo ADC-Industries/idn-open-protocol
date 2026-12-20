@@ -102,7 +102,7 @@ pub(super) struct Call<'a> {
 
 impl Call<'_> {
     /// An input by id, or (for `id`) by its label: `{"input": "Camera 1"}` (or
-    /// `"camera"`, or a label as `id`), as cues send it (lab 396-B).
+    /// `"camera"`, or a label as `id`), as cues send it.
     pub(super) fn id(&self, k: &str) -> Result<u32, String> {
         let v = self.v;
         if let Some(i) = v[k].as_u64() {

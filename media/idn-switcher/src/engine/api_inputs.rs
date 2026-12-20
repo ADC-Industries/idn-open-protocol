@@ -495,7 +495,7 @@ impl Switcher {
                     latency_ms: lat,
                     max_correction_ppm: 1000.0,
                     // (An ISO track's sound lined up with its pictures as the program's:
-                    // no step a few seconds in, lab 467-B.)
+                    // no step a few seconds in.)
                     keep_start_level: true,
                     ..Default::default()
                 });

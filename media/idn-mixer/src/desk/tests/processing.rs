@@ -202,7 +202,7 @@ fn low_pass_delay_and_limiter() {
     assert!((d.meters().channel_gr[0].2 - 8.0).abs() < 0.3);
 }
 
-/// Lab 498-A: a channel's noise suppression switched on and off under a steady tone
+/// A channel's noise suppression switched on and off under a steady tone
 /// doesn't click: the sharpest bend in the main mix stays near a steady tone's (it was
 /// 12 to 68 times that).
 #[test]

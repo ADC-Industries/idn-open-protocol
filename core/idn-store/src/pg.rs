@@ -145,6 +145,13 @@ pub struct PgConfig {
     schema: String,
     migrate: bool,
     program: String,
+    /// The root CA file the server is checked against when the URL's `sslrootcert`
+    /// names none ([`PgConfig::ca`]).
+    ca: Option<std::path::PathBuf>,
+    /// The key the state folder's files are sealed under in the database, and the one
+    /// they were sealed under before ([`PgConfig::files_key`]).
+    files_key: Option<[u8; 32]>,
+    files_key_old: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for PgConfig {
@@ -154,6 +161,8 @@ impl std::fmt::Debug for PgConfig {
             .field("schema", &self.schema)
             .field("migrate", &self.migrate)
             .field("program", &self.program)
+            .field("ca", &self.ca)
+            .field("files_key", &self.files_key.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -180,6 +189,9 @@ impl PgConfig {
             schema: schema.to_owned(),
             migrate: false,
             program: PROGRAM.to_owned(),
+            ca: None,
+            files_key: None,
+            files_key_old: None,
         }
     }
 
@@ -205,6 +217,9 @@ impl PgConfig {
         let mut c = PgConfig::named(&self.url, &name);
         c.migrate = self.migrate;
         c.program = self.program.clone();
+        c.ca = self.ca.clone();
+        c.files_key = self.files_key;
+        c.files_key_old = self.files_key_old;
         Ok(c)
     }
 
@@ -213,6 +228,9 @@ impl PgConfig {
         let mut c = PgConfig::new(&self.url, schema)?;
         c.migrate = self.migrate;
         c.program = self.program.clone();
+        c.ca = self.ca.clone();
+        c.files_key = self.files_key;
+        c.files_key_old = self.files_key_old;
         Ok(c)
     }
 
@@ -221,6 +239,37 @@ impl PgConfig {
     /// schema without them is an error.
     pub fn migrate(mut self, on: bool) -> PgConfig {
         self.migrate = on;
+        self
+    }
+
+    /// The root CA file the server's certificate is checked against (PEM), for a
+    /// program that names it itself: used when the URL's `sslrootcert` names none, and
+    /// before the switch `IDN_STORE_CA`. As with those, `require` or no `sslmode` at all
+    /// then checks the server against it (`verify-ca`).
+    pub fn ca(mut self, file: &std::path::Path) -> PgConfig {
+        self.ca = Some(file.to_path_buf());
+        self
+    }
+
+    /// Seals the state folder's files in the database (the `files` table: a CA's private
+    /// keys among them) under `key`, so a copy of the database alone doesn't give them
+    /// away: each row's data encrypted (ChaCha20-Poly1305, a key made from `key`), its
+    /// digest keyed. The store's other tables are kept as they are. Rows already there
+    /// are sealed at the next start. `old` is the key they were sealed under before: with
+    /// it and a new `key` the rows are sealed again under the new one; with it and no
+    /// `key` ([`files_key_old`](Self::files_key_old) alone) they are opened and kept
+    /// unsealed. Without the key the rows were sealed under, the start fails.
+    pub fn files_key(mut self, key: [u8; 32], old: Option<[u8; 32]>) -> PgConfig {
+        self.files_key = Some(key);
+        self.files_key_old = old;
+        self
+    }
+
+    /// The key the files were sealed under, to stop sealing them (see
+    /// [`files_key`](Self::files_key)).
+    pub fn files_key_old(mut self, old: [u8; 32]) -> PgConfig {
+        self.files_key = None;
+        self.files_key_old = Some(old);
         self
     }
 
@@ -343,7 +392,7 @@ impl Worker {
         self.client = None;
         self.stmts.clear();
         self.in_tx = false;
-        let tls = pgtls::settings(&self.cfg.url)?;
+        let tls = pgtls::settings_with(&self.cfg.url, self.cfg.ca.as_deref())?;
         let mut c: postgres::Config = tls.url.parse().map_err(pg_err)?;
         if c.get_connect_timeout().is_none() {
             c.connect_timeout(CONNECT_TIMEOUT);
@@ -524,7 +573,8 @@ impl Worker {
             return Err(idn_common::err::other(format!(
                 "database: the schema {:?} has no store tables (or older ones): run \
                  idn-store's migrations/postgres/*.sql in it, or let {} make them \
-                 (IDN_STORE_MIGRATE=on where it takes the store from the environment)",
+                 (IDN_STORE_MIGRATE=on where it takes the store from the environment; \
+                 `migrate` where the program names the store)",
                 self.cfg.schema, self.cfg.program
             )));
         }
@@ -956,6 +1006,9 @@ pub(crate) struct Pg {
     pub(super) files_seen: Mutex<HashMap<String, FileSeen>>,
     /// The largest file the database holds a copy of (files.rs), in bytes.
     pub(super) files_cap: std::sync::atomic::AtomicU64,
+    /// The keys the files are sealed under: the one given and the one before it.
+    /// (Boxed: two keys' state would make this by far the larger kind of store.)
+    files_keys: Box<(Option<crate::files::Sealer>, Option<crate::files::Sealer>)>,
 }
 
 impl Pg {
@@ -972,6 +1025,10 @@ impl Pg {
             readers.push(r);
         }
         let in_write = Conn::spawn(cfg.clone(), false, READERS)?;
+        let files_keys = Box::new((
+            cfg.files_key.as_ref().map(crate::files::Sealer::new),
+            cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
+        ));
         Ok(Pg {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -982,6 +1039,7 @@ impl Pg {
             in_write,
             files_seen: Mutex::new(HashMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
+            files_keys,
         })
     }
 
@@ -1035,6 +1093,10 @@ impl Pg {
         let reader = Conn::spawn(cfg.clone(), false, 1)?;
         reader.call(|w| w.ensure())?;
         let in_write = Conn::spawn(cfg.clone(), false, READERS)?;
+        let files_keys = Box::new((
+            cfg.files_key.as_ref().map(crate::files::Sealer::new),
+            cfg.files_key_old.as_ref().map(crate::files::Sealer::new),
+        ));
         Ok(Pg {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -1045,7 +1107,15 @@ impl Pg {
             in_write,
             files_seen: Mutex::new(HashMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
+            files_keys,
         })
+    }
+
+    /// The key the files are sealed under and the one before it (files.rs).
+    pub(super) fn files_keys(
+        &self,
+    ) -> (Option<&crate::files::Sealer>, Option<&crate::files::Sealer>) {
+        (self.files_keys.0.as_ref(), self.files_keys.1.as_ref())
     }
 
     pub(super) fn describe(&self) -> String {

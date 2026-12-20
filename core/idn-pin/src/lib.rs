@@ -309,6 +309,9 @@ impl ServerCertVerifier for Pin {
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     static P: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
+        // ring by choice (pure Rust and C, no CMake or NASM at the build): rustls marks it
+        // deprecated for having no post-quantum key exchange, which IDN doesn't use.
+        #[allow(deprecated)]
         let mut p = rustls::crypto::ring::default_provider();
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             p.cipher_suites
@@ -391,7 +394,7 @@ mod tests {
     use super::*;
 
     fn provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        crypto_provider()
     }
 
     fn check(pin: &Pin, der: &[u8], name: &str) -> Result<(), rustls::Error> {
@@ -543,7 +546,10 @@ mod tests {
         let mine = Pin::new(provider())
             .certificate(ca)
             .refusal(refusal.clone());
-        assert_eq!(check(&mine, foreign.der(), "desk.site"), Err(refusal.clone()));
+        assert_eq!(
+            check(&mine, foreign.der(), "desk.site"),
+            Err(refusal.clone())
+        );
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let mut named = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         named.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));

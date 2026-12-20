@@ -203,7 +203,7 @@ fn a_channel_muted_at_rest_stays_muted() {
     );
 }
 
-/// Lab 445 (c): a 32-channel desk, tones on 1–4, 5–8 silent and resting; channel 6 muted;
+/// A 32-channel desk, tones on 1–4, 5–8 silent and resting; channel 6 muted;
 /// then sound into channel 6: nothing of it on main.
 #[test]
 fn lab_445c_muted_channel_into_a_resting_bank() {

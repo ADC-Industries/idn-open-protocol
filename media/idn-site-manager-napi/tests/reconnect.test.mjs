@@ -75,6 +75,13 @@ test('a snapshot restored gives a new stream id; the old cursor reads the journa
   const snap = await ep.snapshot(path.join(snaps, 'one'));
   assert.notEqual(snap.stream, hello.stream);
   s.stream.close();
+  // Refused while the endpoint on that folder runs, and the folder left as it is.
+  const before = fs.readdirSync(path.join(dir, 'site')).sort();
+  await assert.rejects(
+    idn.restoreSnapshot(path.join(snaps, 'one'), path.join(dir, 'site'), { replace: true }),
+    /stop the Site Manager first/,
+  );
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'site')).sort(), before);
   await ep.close();
 
   const files = await idn.restoreSnapshot(path.join(snaps, 'one'), path.join(dir, 'site'), { replace: true });

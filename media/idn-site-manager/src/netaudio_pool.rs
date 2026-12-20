@@ -215,7 +215,10 @@ fn request_on(a: &Authority, v: &Value, fp: &str, device: &str) -> Result<String
 /// Kept on disk (`pool-routes.json`) until the machine reports again (a PC off
 /// for 30 min, or the Site Manager restarted, and its pool inputs were let go).
 type Remembered = std::collections::BTreeMap<String, (u64, Vec<(String, u16)>)>;
-static REMEMBERED: std::sync::Mutex<Option<Remembered>> = std::sync::Mutex::new(None);
+/// By the Site Manager's folder: each Site Manager in the process its own, read from its
+/// folder at its first sweep.
+static REMEMBERED: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, Remembered>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// A machine gone this long (removed from the site, never back) no longer holds channels.
 const REMEMBER_S: u64 = 90 * 24 * 3600;
 const ROUTES_FILE: &str = "pool-routes.json";
@@ -279,7 +282,9 @@ pub(super) fn sweep(a: &Authority, dir: &std::path::Path, held_by_presets: &[(St
     // Every machine's routes now, and those of machines gone a short while.
     let routes = {
         let mut held = REMEMBERED.lock_ok();
-        let held = held.get_or_insert_with(|| load_remembered(dir));
+        let held = held
+            .entry(dir.to_owned())
+            .or_insert_with(|| load_remembered(dir));
         let before = held.clone();
         let now = idn_common::epoch::secs();
         for r in &reports {

@@ -115,7 +115,7 @@ pub(crate) fn fake(rt: &tokio::runtime::Runtime) -> Fake {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(":");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = idn_pin::crypto_provider();
     let schemes: Arc<Mutex<Vec<SignatureScheme>>> = Arc::default();
     let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])

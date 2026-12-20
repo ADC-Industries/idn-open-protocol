@@ -1,0 +1,391 @@
+//! The virtual soundcheck ([`Soundcheck`]): transport, sections, and what it plays.
+
+use super::*;
+
+/// Transport commands for a soundcheck.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Transport {
+    Play,
+    Pause,
+    /// To a time, seconds (a section looped is let go when the time is out of it).
+    Locate(f64),
+    Loop(bool),
+    /// A section looped at a speed, its pitch kept: from where it plays when that is in
+    /// the section, else from its start. The same section again changes the speed alone.
+    Section(Section),
+    /// The section loop let go: on from where it is, at 1×.
+    Release,
+}
+
+/// A section of a recording looped: `from..to`, recording frames, at `speed` (0.5–1.5,
+/// pitch kept).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Section {
+    pub from: u64,
+    pub to: u64,
+    pub speed: f64,
+}
+
+pub(super) struct PlayState {
+    pub(super) playing: bool,
+    pub(super) looped: bool,
+    /// Blocks read ahead, each with its frame position.
+    pub(super) queue: VecDeque<(u64, Block)>,
+    /// The frame position the reader is at, and where a locate asks it to go.
+    pub(super) read_at: u64,
+    pub(super) locate: Option<u64>,
+    /// The frame position of the block last played.
+    pub(super) played: u64,
+    pub(super) underruns: u64,
+    pub(super) ended: bool,
+    pub(super) error: Option<String>,
+    /// The section looped (none: the recording as it is), and its changes counted: the
+    /// reader acts on each.
+    pub(super) section: Option<Section>,
+    pub(super) plan: u64,
+    /// The recording's length now, frames: it grows while the recording is followed.
+    pub(super) frames: u64,
+    /// The length it will have, when that is known and more than is there (a copy still
+    /// being fetched of a finished recording): a place up to it can be asked for.
+    pub(super) whole: Option<u64>,
+    /// Following a recording another desk is still making (§M.36); the reader at the end
+    /// of what is there of it, waiting for more.
+    pub(super) following: bool,
+    pub(super) at_end: bool,
+    /// The files of the tracks its manifest names that aren't there (silent until they
+    /// come, while it is followed).
+    pub(super) missing: Vec<String>,
+    /// The edit list it plays through (§M.37), its changes counted (the reader takes
+    /// each), and what the last change moved along the timeline (from a place on, by so
+    /// many frames): the place played goes with the sound.
+    pub(super) edit: Option<Arc<edit::play::Plan>>,
+    pub(super) edits: u64,
+    pub(super) moved: Vec<(u64, i64)>,
+}
+
+/// A place on the timeline after `moved` (each: everything from a place on, by so many
+/// frames; a place in a part closed up waits at the cut).
+pub(super) fn moved_to(moved: &[(u64, i64)], mut at: u64) -> u64 {
+    for &(from, by) in moved {
+        if at >= from {
+            at = at.saturating_add_signed(by);
+        } else if by < 0 && at >= from.saturating_sub(by.unsigned_abs()) {
+            at = from.saturating_sub(by.unsigned_abs());
+        }
+    }
+    at
+}
+
+/// A recording playing in place of the live inputs (virtual soundcheck): read ahead on a
+/// thread of its own, a block handed to the desk each tick.
+pub struct Soundcheck {
+    pub name: String,
+    pub(super) dir: PathBuf,
+    pub(super) labels: Vec<String>,
+    pub inputs: Vec<usize>,
+    pub(super) rate: u32,
+    /// The stretcher's hop at the rate.
+    pub(super) hop: usize,
+    pub(super) st: Arc<(Mutex<PlayState>, Condvar)>,
+    pub(super) stop: Arc<AtomicBool>,
+    /// Blocks played, back to the reader to be freed there ([`Soundcheck::done`]).
+    pub(super) used: SyncSender<Block>,
+    pub(super) thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Read ahead, at most, in seconds (in blocks: by the block's size).
+pub(super) const AHEAD_SECS: usize = 2;
+
+/// Blocks played that can wait to be freed by the reader (it frees them each time it
+/// wakes, which a block taken does).
+pub(super) const USED_DEPTH: usize = 64;
+
+/// A crossfade at a section's turn, and where a change cuts what was read ahead, seconds.
+pub(super) const FADE_SECS: f64 = 0.005;
+
+/// What was read ahead kept when the section loop changes while playing (the rest made
+/// again by the new plan), seconds; two blocks at least.
+pub(super) const KEEP_SECS: f64 = 0.04;
+
+/// A section looped is this many of the stretcher's hops long at least.
+pub(super) const SECTION_HOPS: usize = 4;
+
+/// A recording being made is looked at again this often (§M.36).
+pub const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// Where playing goes on from at recording frame `at`: there, or the section's start
+/// when `at` is out of the section looped.
+pub(super) fn start_in(section: Option<Section>, at: u64) -> u64 {
+    match section {
+        Some(s) if !(s.from..s.to).contains(&at) => s.from,
+        _ => at,
+    }
+}
+
+impl Soundcheck {
+    /// Opens recording `dir` to play `block`-frame blocks to a desk of `inputs` inputs;
+    /// paused at its start. One another desk is still making is followed as it grows
+    /// (§M.36): its length looked at again every [`LOOK_EVERY`], and playing waits at the
+    /// end of what is there for more. A track its manifest names whose file isn't there
+    /// plays silence on its input (its status's `missing`), and is taken in if its file
+    /// comes while the recording is followed.
+    pub fn open(dir: &Path, block: usize, inputs: usize, rate: u32) -> io::Result<Soundcheck> {
+        let ahead = (AHEAD_SECS * rate as usize / block.max(1)).max(16);
+        let session = Session::open_now(dir)?;
+        if session.rate != rate {
+            return Err(idn_common::err::invalid_data(format!(
+                "recorded at {} Hz; the desk runs at {rate}",
+                session.rate
+            )));
+        }
+        // (One being made may have nothing on the disk yet: it comes.)
+        if session.frames == 0 && !session.following() {
+            return Err(idn_common::err::invalid_data(
+                "the recording is empty: its files hold no audio",
+            ));
+        }
+        let st = Arc::new((
+            Mutex::new(PlayState {
+                playing: false,
+                looped: false,
+                queue: VecDeque::new(),
+                read_at: 0,
+                locate: None,
+                played: 0,
+                underruns: 0,
+                ended: false,
+                error: None,
+                section: None,
+                plan: 0,
+                frames: session.frames,
+                whole: session.whole,
+                following: session.following(),
+                at_end: false,
+                missing: session.missing(),
+                edit: None,
+                edits: 0,
+                moved: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (labels, ins) = (session.labels(), session.inputs());
+        let (s2, stop2) = (st.clone(), stop.clone());
+        let (used, used_rx) = sync_channel::<Block>(USED_DEPTH);
+        let thread = std::thread::Builder::new()
+            .name("idn-mixer-soundcheck".into())
+            .spawn(move || read_ahead(session, &s2, &stop2, &used_rx, block, inputs, ahead))?;
+        Ok(Soundcheck {
+            name: dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            dir: dir.to_owned(),
+            labels,
+            inputs: ins,
+            rate,
+            // (A stretcher of no tracks: its hop alone.)
+            hop: Stretch::new(0, rate).hop(),
+            st,
+            stop,
+            used,
+            thread: Some(thread),
+        })
+    }
+
+    /// The recording's folder.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The recording's rate.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// The recording's length, frames: what is there of it while it is followed.
+    pub fn frames(&self) -> u64 {
+        self.st.0.lock_ok().frames
+    }
+
+    /// Whether it follows a recording another desk is still making (§M.36): until a
+    /// look finds it no longer being made ([`being_made`]).
+    pub fn following(&self) -> bool {
+        self.st.0.lock_ok().following
+    }
+
+    /// Played through an edit list from now on (`None`: as recorded): places and the
+    /// length are then the list's timeline's. While playing, the change is heard within
+    /// what is kept of the read-ahead (a few blocks), crossfaded; the place stays, but
+    /// for `moved` (what the change moved along the timeline: from a place on, by so
+    /// many frames), which the place goes with.
+    pub fn set_plan(&self, plan: Option<Arc<edit::play::Plan>>, moved: &[(u64, i64)]) {
+        let (lock, cv) = &*self.st;
+        let mut g = lock.lock_ok();
+        g.edit = plan;
+        g.edits += 1;
+        g.plan += 1;
+        g.moved.extend_from_slice(moved);
+        // (The section looped is a span of the timeline as it was: let go.)
+        g.section = None;
+        drop(g);
+        cv.notify_all();
+    }
+
+    /// The edit list it plays through.
+    pub fn plan(&self) -> Option<Arc<edit::play::Plan>> {
+        self.st.0.lock_ok().edit.clone()
+    }
+
+    /// The shortest section [`Transport::Section`] should loop, frames: four of the
+    /// stretcher's hops.
+    pub fn section_min(&self) -> u64 {
+        (SECTION_HOPS * self.hop) as u64
+    }
+
+    /// A block [`Soundcheck::next`] gave, played: back to the reader, which frees it (the
+    /// clock thread freed one a block, a list a track). With the reader that
+    /// far behind, freed here.
+    pub fn done(&self, b: Block) {
+        let _ = self.used.try_send(b);
+    }
+
+    pub fn transport(&self, t: Transport) {
+        let (lock, cv) = &*self.st;
+        let mut g = lock.lock_ok();
+        // Blocks read ahead and dropped by a locate: freed after the lock (up to 1000,
+        // which the clock waited on).
+        let mut gone = std::collections::VecDeque::new();
+        match t {
+            Transport::Play => {
+                if g.ended && g.queue.is_empty() {
+                    g.locate = Some(0);
+                }
+                g.playing = true;
+            }
+            Transport::Pause => g.playing = false,
+            Transport::Locate(s) => {
+                // What was read ahead is from before it: gone at once. (Past the end, at
+                // the end: of what is there, for a recording being made; of a copy still
+                // being fetched, up to the length it will have: playing waits there.)
+                let f = ((s.max(0.0) * self.rate as f64) as u64)
+                    .min(g.frames.max(g.whole.unwrap_or(0)));
+                gone = std::mem::take(&mut g.queue);
+                g.locate = Some(f);
+                g.played = f;
+                g.ended = false;
+                // Out of the section looped: let go (the reader takes it with the locate).
+                if g.section.is_some_and(|c| !(c.from..c.to).contains(&f)) {
+                    g.section = None;
+                }
+            }
+            Transport::Loop(on) => {
+                g.looped = on;
+                if on && g.ended {
+                    if g.queue.is_empty() {
+                        // Played out (or stopped by an error): from the start again.
+                        g.locate = Some(0);
+                    } else {
+                        // The reader hit the end with blocks still to play: it goes round
+                        // from there (its looped end), those blocks kept. A locate would
+                        // drop them, the last seconds never played.
+                        g.ended = false;
+                    }
+                }
+            }
+            Transport::Section(s) => {
+                let s = Section {
+                    to: s.to.min(g.frames),
+                    speed: if s.speed.is_nan() {
+                        1.0
+                    } else {
+                        s.speed.clamp(SPEED_MIN, SPEED_MAX)
+                    },
+                    ..s
+                };
+                if s.from < s.to && g.section != Some(s) {
+                    g.section = Some(s);
+                    g.plan += 1;
+                }
+            }
+            Transport::Release => {
+                if g.section.take().is_some() {
+                    g.plan += 1;
+                }
+            }
+        }
+        drop(g);
+        drop(gone);
+        cv.notify_all();
+    }
+
+    /// This tick's block, by desk input, while playing (`None`: paused, ended, or not read
+    /// in time — an underrun, counted).
+    pub fn next(&self) -> Option<Block> {
+        let (lock, cv) = &*self.st;
+        let mut g = lock.lock_ok();
+        if !g.playing {
+            return None;
+        }
+        match g.queue.pop_front() {
+            Some((at, b)) => {
+                g.played = at;
+                cv.notify_all();
+                Some(b)
+            }
+            None => {
+                // Waiting for a locate's first block: nothing; at the end, stopped; at the
+                // end of what is there of a recording being made, silence until more
+                // comes; else late (an underrun).
+                if g.locate.is_none() {
+                    if g.ended {
+                        g.playing = false;
+                    } else if !g.at_end {
+                        g.underruns += 1;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        let g = self.st.0.lock_ok();
+        let secs = |f: u64| f as f64 / self.rate as f64;
+        json!({
+            "name": self.name,
+            "tracks": self.labels,
+            "inputs": self.inputs.iter().map(|i| i + 1).collect::<Vec<_>>(),
+            "seconds": secs(g.frames),
+            "following": g.following,
+            "seconds_whole": g.whole.map(secs),
+            "waiting": g.playing && g.at_end && g.queue.is_empty(),
+            "position": secs(g.played),
+            "playing": g.playing,
+            "loop": g.looped,
+            "section": g.section.map(|s| json!({
+                "from": secs(s.from),
+                "to": secs(s.to),
+                "speed": s.speed,
+            })),
+            "ended": g.ended && g.queue.is_empty(),
+            "underruns": g.underruns,
+            "error": g.error,
+            "missing": g.missing,
+        })
+    }
+}
+
+impl Drop for Soundcheck {
+    fn drop(&mut self) {
+        {
+            // Under the lock: the reader checks it under the lock before it sleeps.
+            let _g = self.st.0.lock_ok();
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        self.st.1.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}

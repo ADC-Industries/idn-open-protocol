@@ -10,6 +10,10 @@
 # Default: x64-musl x64-gnu. --test runs the node:test files in each container against
 # what it built (the fake machine included).
 #
+# IDN_TEST_POSTGRES (a postgres:// URL of a throwaway database the containers can reach;
+# NAPI_NETWORK names the Docker network to run them on, `host` for one on loopback) lets
+# --test run the store tests too; without it they are skipped.
+#
 # IDN_BUILD (default "napi") is the build's tag: give the release's TAG
 # (IDN_BUILD=TAG scripts/build-napi.sh) so scripts/release.sh takes the tarball;
 # scripts/package.sh --napi TAG runs it so.
@@ -115,6 +119,8 @@ for v in "${VARIANTS[@]}"; do
     -e FAKE_PKG="$FAKE_PKG" -e FAKE_BIN="$FAKE_BIN" \
     -e JOBS="${NAPI_JOBS:-4}" -e IDN_BUILD="$BUILD" \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+    ${IDN_TEST_POSTGRES:+-e IDN_TEST_POSTGRES="$IDN_TEST_POSTGRES"} \
+    ${NAPI_NETWORK:+--network "$NAPI_NETWORK"} \
     "$image" sh -c "$INSIDE"
 done
 
@@ -126,6 +132,10 @@ P="$STAGE/package"
 mkdir -p "$P/bin"
 cp "$CRATE/index.js" "$CRATE/index.d.ts" "$CRATE/package.json" "$IMPL/LICENSE-MIT" "$IMPL/LICENSE-APACHE" "$P/"
 cp -r "$CRATE/tests" "$P/"
+# The Postgres store's migrations, for an application that runs them itself
+# (`store.migrate` off).
+mkdir -p "$P/migrations/postgres"
+cp "$IMPL"/core/idn-store/migrations/postgres/*.sql "$P/migrations/postgres/"
 found=0 sums=()
 for v in x64-musl x64-gnu arm64-musl arm64-gnu; do
   [ -f "$OUT/$v/idn-site-manager.linux-$v.node" ] || continue

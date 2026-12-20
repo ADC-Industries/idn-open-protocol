@@ -3,7 +3,7 @@
 //! schema of its own and drops it).
 
 use super::*;
-use ::redb::{ReadableDatabase as _, TableDefinition};
+use ::redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition};
 use idn_common::testing::TempDir;
 
 const BYTES: Table<str, [u8]> = Table::new("t_bytes");
@@ -839,4 +839,197 @@ fn postgres_beside_its_program_reads_and_leaves_notes() {
     );
     drop(b);
     drop_schema(&s);
+}
+
+/// The `files` rows' data as the database keeps it, by path.
+#[cfg(feature = "postgres")]
+fn file_rows(s: &Store) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let Kept::Pg(p) = &*s.0 else {
+        panic!("postgres expected")
+    };
+    p.on_writer(|c| {
+        c.query("SELECT path, data FROM files", &[])?
+            .iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_seals_the_state_folders_files_under_a_key() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let (k1, k2) = ([7u8; 32], [9u8; 32]);
+    let a = TempDir::new("kv-pg-seal-a");
+    std::fs::create_dir_all(a.join("authority")).unwrap();
+    std::fs::write(a.join("authority/ca.key"), b"the private key").unwrap();
+    std::fs::write(a.join("users.json"), b"{}").unwrap();
+    let plain = |rows: &std::collections::BTreeMap<String, Vec<u8>>| {
+        rows["authority/ca.key"] == b"the private key" && rows["users.json"] == b"{}"
+    };
+    let sealed = |rows: &std::collections::BTreeMap<String, Vec<u8>>| {
+        rows.len() == 2 && rows.values().all(|d| d.starts_with(b"IDNSEAL1"))
+    };
+    let back = |s: &Store, name: &str| {
+        let d = TempDir::new(name);
+        assert_eq!(s.files_start(d.path()).unwrap(), 2);
+        assert_eq!(
+            std::fs::read(d.join("authority/ca.key")).unwrap(),
+            b"the private key"
+        );
+        assert_eq!(std::fs::read(d.join("users.json")).unwrap(), b"{}");
+    };
+
+    // Kept as they are without a key.
+    let s = Store::open_postgres(&cfg).unwrap();
+    assert_eq!(s.files_start(a.path()).unwrap(), 2);
+    assert!(plain(&file_rows(&s)));
+    drop(s);
+
+    // A key given: the rows already there are sealed at the start, new ones as sent.
+    let c1 = cfg.clone().files_key(k1, None);
+    let s = Store::open_postgres(&c1).unwrap();
+    assert_eq!(s.files_start(a.path()).unwrap(), 0);
+    let rows = file_rows(&s);
+    assert!(sealed(&rows));
+    assert_eq!(s.files_sync(a.path()).unwrap(), 0);
+    std::fs::write(a.join("users.json"), b"{\"ann\":1}").unwrap();
+    assert_eq!(s.files_sync(a.path()).unwrap(), 1);
+    assert!(sealed(&file_rows(&s)));
+    std::fs::write(a.join("users.json"), b"{}").unwrap();
+    assert_eq!(s.files_sync(a.path()).unwrap(), 1);
+    // An empty volume gets them back, opened.
+    back(&s, "kv-pg-seal-b");
+    drop(s);
+
+    // No key, or another: the start refuses, and nothing is changed.
+    for wrong in [cfg.clone(), cfg.clone().files_key(k2, None)] {
+        let s = Store::open_postgres(&wrong).unwrap();
+        let e = s
+            .files_start(TempDir::new("kv-pg-seal-x").path())
+            .unwrap_err();
+        assert!(e.to_string().contains("another key"), "{e}");
+        assert!(sealed(&file_rows(&s)));
+        drop(s);
+    }
+
+    // A new key beside the old: sealed again under the new one.
+    let c2 = cfg.clone().files_key(k2, Some(k1));
+    let s = Store::open_postgres(&c2).unwrap();
+    assert_eq!(s.files_start(a.path()).unwrap(), 0);
+    let again = file_rows(&s);
+    assert!(sealed(&again));
+    assert_ne!(again, rows);
+    drop(s);
+    let s = Store::open_postgres(&cfg.clone().files_key(k2, None)).unwrap();
+    back(&s, "kv-pg-seal-c");
+
+    // A change cut off partway (one row still under the old key, the way marked) is
+    // taken up at the next start with both keys, and refused without the old one.
+    let Kept::Pg(p) = &*s.0 else {
+        panic!("postgres expected")
+    };
+    let old_row = rows["users.json"].clone();
+    let (to, from) = (
+        crate::files::Sealer::new(&k2),
+        crate::files::Sealer::new(&k1),
+    );
+    let mark = format!("{}+{}", to.check(), from.check());
+    p.on_writer(move |c| {
+        c.execute(
+            "UPDATE files SET data = $1 WHERE path = 'users.json'",
+            &[&old_row],
+        )?;
+        c.execute(
+            "UPDATE meta SET value = $1 WHERE key = 'files_sealed'",
+            &[&mark],
+        )
+        .map(drop)
+    })
+    .unwrap();
+    drop(s);
+    let s = Store::open_postgres(&cfg.clone().files_key(k2, None)).unwrap();
+    assert!(s.files_start(TempDir::new("kv-pg-seal-y").path()).is_err());
+    drop(s);
+    let s = Store::open_postgres(&c2).unwrap();
+    back(&s, "kv-pg-seal-d");
+    drop(s);
+
+    // A change to a new key begun while an earlier sealing was cut off partway: one
+    // row unsealed still, one under the first key, the mark naming both. Without the
+    // first key nothing is touched; with it every row ends under the new one, and the
+    // first key's row is never taken for a file's own bytes.
+    let set = |s: &Store, mark: String, path: &'static str, data: Vec<u8>| {
+        let Kept::Pg(p) = &*s.0 else {
+            panic!("postgres expected")
+        };
+        p.on_writer(move |c| {
+            // (The digest as an unsealed row has it: right for the rows put back
+            // unsealed here, and written over for the others.)
+            let sum = crate::files::sha256(&data);
+            c.execute(
+                "UPDATE files SET data = $1, sha256 = $3 WHERE path = $2",
+                &[&data, &path, &sum],
+            )?;
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ('files_sealed', $1) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&mark],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    };
+    let s = Store::open_postgres(&c2).unwrap();
+    set(
+        &s,
+        format!("{}++{}", to.check(), from.check()),
+        "users.json",
+        b"{}".to_vec(),
+    );
+    set(
+        &s,
+        format!("{}++{}", to.check(), from.check()),
+        "authority/ca.key",
+        rows["authority/ca.key"].clone(),
+    );
+    drop(s);
+    let s = Store::open_postgres(&cfg.clone().files_key(k2, None)).unwrap();
+    let e = s
+        .files_start(TempDir::new("kv-pg-seal-f").path())
+        .unwrap_err();
+    assert!(e.to_string().contains("another key"), "{e}");
+    assert_eq!(file_rows(&s)["users.json"], b"{}");
+    drop(s);
+    let s = Store::open_postgres(&c2).unwrap();
+    back(&s, "kv-pg-seal-g");
+    assert!(sealed(&file_rows(&s)));
+    drop(s);
+
+    // The old key alone: opened, and kept unsealed from then on. Cut off partway (one
+    // row opened already, the way marked), it is taken up at the next start.
+    let s = Store::open_postgres(&cfg.clone().files_key(k2, None)).unwrap();
+    set(&s, format!("+{}", to.check()), "users.json", b"{}".to_vec());
+    drop(s);
+    let s = Store::open_postgres(&cfg.clone().files_key_old(k2)).unwrap();
+    assert_eq!(s.files_start(a.path()).unwrap(), 0);
+    assert!(plain(&file_rows(&s)));
+    drop(s);
+    let s = Store::open_postgres(&cfg).unwrap();
+    back(&s, "kv-pg-seal-e");
+    drop_schema(&s);
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn a_files_key_is_sixty_four_hex_digits() {
+    assert_eq!(key_from_hex(&"0a".repeat(32)), Some([0x0a; 32]));
+    assert_eq!(key_from_hex(&"0A".repeat(32)), Some([0x0a; 32]));
+    assert_eq!(key_from_hex(&"0a".repeat(31)), None);
+    assert_eq!(key_from_hex(&"0a".repeat(33)), None);
+    assert_eq!(key_from_hex(&"zz".repeat(32)), None);
+    assert_eq!(key_from_hex(""), None);
 }

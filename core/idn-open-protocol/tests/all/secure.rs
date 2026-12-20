@@ -391,7 +391,7 @@ fn sticky_refusal_is_held_and_not_counted() {
     );
 }
 
-/// Lab item 16: a source that refuses after connecting (sticky record; the refused
+/// A source that refuses after connecting (sticky record; the refused
 /// connection is held about 2 s, §E.8.5) makes the receiver back off instead of
 /// reconnecting at once each time the hold ends.
 #[test]

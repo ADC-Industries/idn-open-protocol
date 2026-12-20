@@ -912,7 +912,7 @@ fn a_message_sent_down_before_the_local_endpoint_starts_waits_for_it() {
 /// A message sent down while nothing on the machine takes it (its local MQTT endpoint
 /// off when the link came up: answered "nothing takes it") is kept by the Site Manager,
 /// not dropped, and goes again after the retry interval: the endpoint turned on and
-/// started after the link was up gets it (lab 629, N5).
+/// started after the link was up gets it.
 #[test]
 fn a_message_nothing_took_goes_again_once_the_endpoint_starts_after_the_link() {
     let d = dir("down-later");

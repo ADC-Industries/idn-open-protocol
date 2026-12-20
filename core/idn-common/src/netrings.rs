@@ -349,7 +349,7 @@ pub fn media_at(site_ns: i128, rate: u32) -> usize {
 /// (Starting again at every tick more than a block off, as this first did, was 800
 /// times in 14 s on a desk without real-time priority, each one a hole in the sound;
 /// starting again as soon as a packet was no longer covered turned a tick a fraction of
-/// a millisecond too late into 3 ms of silence, three times in ten minutes: lab 515-A.)
+/// a millisecond too late into 3 ms of silence, three times in ten minutes.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     /// Samples a block.
@@ -605,7 +605,7 @@ mod tests {
         }
         // Later than the room (a packet no longer covered): said, and the places run on
         // (the device sent silence for the lateness past the room; starting again here
-        // made it two blocks and more: lab 515-A).
+        // made it two blocks and more).
         let t = t0 + 8 * block + 97;
         let x = p.tick(t);
         want.read_at += block;

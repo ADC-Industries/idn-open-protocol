@@ -84,7 +84,7 @@ impl NodeCore {
                         } else if why.is_empty() {
                             " (not the standard ports: no AES67 equipment will hear it)".to_owned()
                         } else {
-                            // Why the standard ports failed (lab 507-A: as root it fell back
+                            // Why the standard ports failed (as root it fell back
                             // with no word of why).
                             format!(
                                 " (not the standard ports, {why}: no AES67 equipment will hear it)"

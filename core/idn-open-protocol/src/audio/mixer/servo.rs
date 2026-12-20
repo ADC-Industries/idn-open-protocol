@@ -105,7 +105,7 @@ pub(crate) fn relevel_step(
             // second's mean, a part of what was just set right read as still there. A
             // lane 1.8 ms off, padded by 1 ms, read 1.3 the next second with nothing to
             // explain it: a fix against the clocks, 1.3 ms the wrong way, and the next
-            // after it; a lab round.)
+            // after it.)
             *late_sum = 0.0;
             *late_n = 0;
             shared.fill_sum.store(0, Ordering::Relaxed);
@@ -256,7 +256,7 @@ pub(crate) fn servo_second(
                         // of the source's sound against its stamps, not a clock's drift:
                         // the proportional part pulls it in. Learned as drift, a 2 ms
                         // step put the drift at the limit, and the correction swung to
-                        // ±1000 ppm, a lab round. Passing through there is no
+                        // ±1000 ppm. Passing through there is no
                         // correction to learn for: what is filtered next starts from
                         // none, as the calm that let it through measured.)
                         if rate.is_through() {

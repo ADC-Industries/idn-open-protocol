@@ -763,7 +763,7 @@ impl SiteManagerPanel {
                         // The site's machines on its MQTT broker (idn-site-manager.md §SM.6), where they changed
                         // (while the broker listens, or the link component takes them),
                         // and the trust connection's `online` / `offline` events either
-                        // way: the only ones a machine on the LAN only gets (a lab round).
+                        // way: the only ones a machine on the LAN only gets.
                         // (The machine list as last made, not the whole status.)
                         if let Some(m) = &s.mqtt {
                             m.publish_machines(

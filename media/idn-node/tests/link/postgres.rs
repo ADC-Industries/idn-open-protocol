@@ -85,3 +85,73 @@ fn a_redb_folder_moves_into_postgres() {
         store.drop_schema().unwrap();
     }
 }
+
+/// Two Site Managers in one process, each with a store the program names
+/// (`Config::store_at`) and none in the environment: each in its own schema, what one
+/// holds unseen by the other, and still there after a restart.
+#[test]
+fn two_in_one_process_each_have_their_own_named_store() {
+    let Some(url) = idn_common::switches::value("IDN_TEST_POSTGRES") else {
+        return;
+    };
+    let d = dir("pg-named");
+    let named = |name: &str| {
+        let schema = format!("idn_test_{}", idn_open_protocol::random::token_hex(6));
+        let cfg = idn_store::PgConfig::new(&url, &schema)
+            .unwrap()
+            .migrate(true);
+        (d.join(name), cfg)
+    };
+    let start = |data: &Path, cfg: &idn_store::PgConfig| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let udp = free_udp();
+        let sm = rt
+            .block_on(SiteManager::start(Config {
+                data_dir: data.to_owned(),
+                quic: Some(format!("127.0.0.1:{udp}").parse().unwrap()),
+                public_urls: vec![format!("idn://127.0.0.1:{udp}")],
+                mqtt: None,
+                stun: Vec::new(),
+                store_at: Some(idn_store::Backend::Postgres(cfg.clone())),
+                ..Config::default()
+            }))
+            .unwrap();
+        (rt, sm)
+    };
+    let (a_dir, a_cfg) = named("a");
+    let (b_dir, b_cfg) = named("b");
+    let (a_rt, a) = start(&a_dir, &a_cfg);
+    let (b_rt, b) = start(&b_dir, &b_cfg);
+    a.set_user("ann", "password1", Some(Role::Operator))
+        .unwrap();
+    a.mint_token(None, BTreeMap::new(), Duration::from_secs(600))
+        .unwrap();
+    b.set_user("bob", "password2", Some(Role::Viewer)).unwrap();
+    assert_eq!(a.tokens().unwrap().len(), 1);
+    assert_eq!(b.tokens().unwrap().len(), 0);
+    assert_eq!(b.verify_user("ann", "password1"), None);
+    assert_eq!(a.verify_user("bob", "password2"), None);
+    // Neither kept a database file: the state is in Postgres.
+    assert!(!a_dir.join("site.redb").exists());
+    assert!(!b_dir.join("site.redb").exists());
+    stop(a_rt, a);
+
+    // One started again while the other runs on: what it held is still there.
+    let (a_rt, a) = start(&a_dir, &a_cfg);
+    assert_eq!(a.verify_user("ann", "password1"), Some(Role::Operator));
+    assert_eq!(a.tokens().unwrap().len(), 1);
+    assert_eq!(b.verify_user("bob", "password2"), Some(Role::Viewer));
+    stop(a_rt, a);
+    stop(b_rt, b);
+
+    for cfg in [a_cfg, b_cfg] {
+        for cfg in [cfg.clone(), cfg.sibling("mqtt").unwrap()] {
+            let store = idn_store::Store::open(&idn_store::Backend::Postgres(cfg)).unwrap();
+            store.drop_schema().unwrap();
+        }
+    }
+}

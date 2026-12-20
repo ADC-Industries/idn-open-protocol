@@ -16,7 +16,10 @@ pub const MAX_WINDOW: usize = 1000;
 
 /// What a stream's pump and the calls that acknowledge or refuse its items share.
 pub struct PumpHandle {
-    sm: SiteManager,
+    /// Not kept running by the handle: an application may hold a stream it has closed
+    /// for as long as it likes, and the Site Manager it was on still stops and lets its
+    /// database go.
+    sm: WeakSiteManager,
     /// Items sent and not yet acknowledged or refused.
     in_flight: std::sync::Mutex<BTreeSet<u64>>,
     /// Room in the window again.
@@ -26,6 +29,7 @@ pub struct PumpHandle {
 /// One stream's position: its journal cursor, its inbox cursor and the items in flight
 /// ([`PumpHandle`]).
 pub struct EventPump {
+    sm: SiteManager,
     handle: Arc<PumpHandle>,
     events_after: u64,
     cursor: u64,
@@ -79,13 +83,14 @@ impl SiteManager {
         })
         .unwrap_or_default();
         let handle = Arc::new(PumpHandle {
-            sm: self.clone(),
+            sm: self.downgrade(),
             in_flight: std::sync::Mutex::new(BTreeSet::new()),
             freed: tokio::sync::Notify::new(),
         });
         Ok((
             hello,
             EventPump {
+                sm: self.clone(),
                 handle,
                 events_after: after,
                 cursor: 0,
@@ -108,10 +113,7 @@ impl EventPump {
     /// waiting, [`changed`](Self::changed)).
     pub async fn due(&mut self) -> io::Result<(Vec<serde_json::Value>, bool)> {
         let after = self.events_after;
-        let mut out = blocking(&self.handle.sm, move |sm| {
-            sm.journal_after(after, JOURNAL_BATCH)
-        })
-        .await?;
+        let mut out = blocking(&self.sm, move |sm| sm.journal_after(after, JOURNAL_BATCH)).await?;
         let more_events = out.len() == JOURNAL_BATCH;
         for e in &out {
             self.events_after = e
@@ -125,7 +127,7 @@ impl EventPump {
         let mut more_items = false;
         if room > 0 {
             let after = self.cursor;
-            let batch = blocking(&self.handle.sm, move |sm| {
+            let batch = blocking(&self.sm, move |sm| {
                 Ok(sm
                     .inbox(after, room)?
                     .into_iter()
@@ -165,11 +167,18 @@ impl EventPump {
 }
 
 impl PumpHandle {
+    /// The Site Manager the stream is on, while it runs.
+    fn sm(&self) -> io::Result<SiteManager> {
+        self.sm.upgrade().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "the Site Manager has stopped")
+        })
+    }
+
     /// Items committed by the application: gone from the inbox in one commit (§SC.3.2),
     /// and out of the window.
     pub async fn ack(&self, seqs: Vec<u64>) -> io::Result<()> {
         let s2 = seqs.clone();
-        blocking(&self.sm, move |sm| sm.stream_ack(&s2)).await?;
+        blocking(&self.sm()?, move |sm| sm.stream_ack(&s2)).await?;
         {
             let mut f = self.in_flight.lock_ok();
             for s in &seqs {
@@ -190,7 +199,7 @@ impl PumpHandle {
         by: &str,
     ) -> io::Result<u64> {
         let by = by.to_owned();
-        let n = blocking(&self.sm, move |sm| {
+        let n = blocking(&self.sm()?, move |sm| {
             sm.reject_item(seq, code.as_deref(), &reason, &by)
         })
         .await?;
@@ -202,7 +211,7 @@ impl PumpHandle {
     /// Items acknowledged another way (`POST /api/inbox/{seq}/done`) leave the window.
     pub async fn sweep(&self) -> io::Result<()> {
         let seqs: Vec<u64> = self.in_flight.lock_ok().iter().copied().collect();
-        let gone = blocking(&self.sm, move |sm| sm.inbox_gone(&seqs)).await?;
+        let gone = blocking(&self.sm()?, move |sm| sm.inbox_gone(&seqs)).await?;
         {
             let mut f = self.in_flight.lock_ok();
             for s in gone {

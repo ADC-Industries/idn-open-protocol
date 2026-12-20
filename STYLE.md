@@ -52,7 +52,8 @@ Use these; don't write another. Below the library, in `idn_common`:
   as people compare it). Never a `format!("{b:02x}")` loop.
 - **`io::Error`s**: `err::other`, `err::invalid_data`, `err::invalid_input` (anything that
   prints). A module that adds a prefix wraps one in a one-line `fn bad`.
-- **Time since 1970**: `epoch::secs()`, `epoch::millis()`, `epoch::now()`.
+- **Time since 1970**: `epoch::secs()`, `epoch::millis()`, `epoch::now()`; a day number
+  as a date: `epoch::civil_from_days`.
 - **Saved files**: `fsutil::write` (whole or not at all, on disk), `write_private`,
   `write_quick`; read back with `fsutil::load_json` (serde) or `fsutil::load_saved` (any
   parser): a damaged file is set aside as `NAME.bad-SECS-PID-N` (the newest 5 kept) and
@@ -104,7 +105,8 @@ In `idn_open_protocol`:
 - **Random**: `random::secure_random::<N>()` is the one source (keys, tokens, ids);
   `random::token_hex(n)`, `code_digits(n)` (uniform: never `% 1_000_000`),
   `code_base32(n)` (no 0/O, 1/I), `below(n)`.
-- **SHA-256**: `hash::sha256`, `hash::sha256_hex` (streaming hashers stay `sha2`'s).
+- **SHA-256**: `hash::sha256`, `hash::sha256_hex`; a whole file or reader as hex:
+  `hash::sha256_file`, `hash::sha256_read_hex` (other streaming hashers stay `sha2`'s).
 - **Secrets compared**: `trust::proto::same_secret(given, want)` for every token, key or
   code a caller sends (constant time; an empty one never matches), never `==`.
 - **TLS**: `secure::crypto_provider()` for every rustls config (never

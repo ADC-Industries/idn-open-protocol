@@ -164,7 +164,7 @@ impl Sender {
                             }
                             crate::log::log(&format!("receiver {peer}: refused, {why}"));
                             // The receiver told why (it said only "the source closes the
-                            // connection at once (refused?)": lab 517-B): in the link's
+                            // connection at once (refused?)"): in the link's
                             // close, or an IDN receiver's x_idn_refused (§E.8.5).
                             match &link {
                                 Some(ls) => ls.conn.close(crate::link::code::REFUSED, &why),

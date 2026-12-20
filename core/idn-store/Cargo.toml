@@ -25,7 +25,7 @@ idn-common = { path = "../idn-common" }
 idn-pin = { path = "../idn-pin" }
 # Random names for a snapshot's folder while it is written.
 idn-open-protocol = { path = "../idn-open-protocol" }
-redb = "4"
+redb = "5"
 # SHA-256 of the files kept in Postgres.
 ring = "0.17"
 postgres = { version = "0.19", optional = true, default-features = false }

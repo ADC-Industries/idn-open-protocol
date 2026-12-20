@@ -60,8 +60,7 @@ pub(crate) fn lan_tags(store: &idn_store::Store) -> LanTags {
 /// A machine's name now, the one rule every list and event about a machine names it by
 /// (§SM.7): its Node's as its last report says (a rename on its panel shows there first),
 /// else its link record's (its last hello's, or its last report's: the record follows a
-/// rename, `SiteManager::follow_name`), else as enrolled. Empty ones are passed over. (Lab
-/// a lab round: one machine's events said "machine r" and "R".)
+/// rename, `SiteManager::follow_name`), else as enrolled. Empty ones are passed over. (One machine's events said "machine r" and "R".)
 pub(crate) fn name_now<'a>(
     report: Option<&'a str>,
     record: Option<&'a str>,

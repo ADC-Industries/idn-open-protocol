@@ -443,7 +443,7 @@ struct Strip {
     /// fade (`nr_gain`, 1 when not switching): out, the switch, and in again, after
     /// `nr_wait` samples of silence when switched on (what the suppressor still holds
     /// from before). Switched at once, the channel jumped 20 ms in its sound and
-    /// clicked, 18 times of 20 (lab 498-A).
+    /// clicked, 18 times of 20.
     nr_on: bool,
     nr_gain: f32,
     nr_wait: usize,

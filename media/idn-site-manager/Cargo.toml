@@ -45,7 +45,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "signal", "process"] }
 futures = "0.3"
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 # Topic checks for what the link hands the broker (rumqttc's own rules).
 rumqttc = { version = "0.25", default-features = false }
 # Voice's HTTPS on both IPv6 and IPv4 at one wildcard (Windows binds IPv6 only otherwise).

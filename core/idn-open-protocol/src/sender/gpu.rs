@@ -121,7 +121,7 @@ impl Sender {
         }
         // The GPU's SpeedHQ encoder made now, apart: made when the first receiver came, its
         // pipelines' making held up the application's GPU work (a 2160p switcher's frame
-        // took 26-107 ms as a network receiver joined, lab 377-A).
+        // took 26-107 ms as a network receiver joined).
         if let Some(hand) = hand
             && crate::node::video::shq_on_gpu_allowed()
         {

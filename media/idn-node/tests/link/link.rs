@@ -169,7 +169,7 @@ fn messages_cross(quic: bool, ws: bool, want: &str) {
     assert_eq!(st.name, "BATCH-PC");
     assert_eq!(n.tags().get("plant").map(String::as_str), Some("PD"));
     // The site's name machines are given at the join (`site`) is the one it is announced
-    // by on the LAN, not its link's host (lab 629).
+    // by on the LAN, not its link's host.
     assert_eq!(hub.sm.site_name(), idn_open_protocol::discovery::hostname());
     for i in 0..200 {
         n.send("batch.ticket", format!("{{\"n\":{i}}}").into_bytes())
@@ -651,7 +651,7 @@ fn a_symmetric_nat_keeps_the_websocket_and_says_so() {
 }
 
 /// Snapshots are every Site Manager's, not the sidecar's alone: one without
-/// `Config::sidecar` writes one into its snapshot folder (lab 629, N8).
+/// `Config::sidecar` writes one into its snapshot folder.
 #[test]
 fn a_site_manager_that_is_not_a_sidecar_takes_snapshots() {
     let d = dir("full-snapshot");

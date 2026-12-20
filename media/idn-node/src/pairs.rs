@@ -206,7 +206,7 @@ impl Pairs {
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(200)
             .collect();
-        // For the log too (it said only "linked computers changed": lab 516-B; and the
+        // For the log too (it said only "linked computers changed"; and the
         // library's logger, which the Node doesn't set, said nothing: Alpha76).
         self.note(format!("link: {text}"));
         *self.last.lock_ok() = Some(Outcome {
@@ -364,7 +364,7 @@ impl Pairs {
                             // address; each waits up to 10 s for its hello. It was 16 in
                             // all: 16 connections from one machine that said nothing
                             // kept every real request out for those 10 s, and for good
-                            // if opened again: lab 484-B.)
+                            // if opened again.)
                             static OPEN: Mutex<
                                 Option<std::collections::HashMap<std::net::IpAddr, usize>>,
                             > = Mutex::new(None);
@@ -512,7 +512,7 @@ impl Pairs {
             Some((true, remember)) => match pair::accept(&mut s, !remember) {
                 // Kept once the asking computer's person confirmed the code there too
                 // (kept at once, it stayed also when the other side then cancelled or
-                // never confirmed: lab 484-A, 499-A).
+                // never confirmed).
                 Ok(()) => match pair::confirmed(&mut s) {
                     Ok(true) => {
                         let l = self.add(&heard.peer, !remember);
@@ -868,7 +868,7 @@ mod tests {
         wait("A's programs told of the request and of the pair", || {
             told.load(Ordering::Relaxed) >= 2
         });
-        // Both have a line for the Node's log (none reached it: lab 516-B), taken once.
+        // Both have a line for the Node's log (none reached it), taken once.
         assert_eq!(a.news(), ["link: linked with Bravo"]);
         assert_eq!(b.news(), ["link: linked with Alpha"]);
         assert!(a.news().is_empty());
@@ -886,7 +886,7 @@ mod tests {
                 .is_some_and(|o| o.attr("state") == Some("rejected"))
         });
         assert!(a.list().is_empty() && b.list().is_empty());
-        // Accepted here, then cancelled there (lab 484-A): nothing kept on either side.
+        // Accepted here, then cancelled there: nothing kept on either side.
         std::thread::sleep(REQUEST_GAP);
         let (_, code) = b.ask(addr, "Bravo", &kb.spki(), b_changed.clone()).unwrap();
         wait("the request at A", || {
@@ -919,7 +919,7 @@ mod tests {
         assert!(e.to_string().contains("site"), "{e}");
     }
 
-    /// Lab 484-B: one address's silent connections don't keep another's request out.
+    /// One address's silent connections don't keep another's request out.
     #[test]
     fn one_address_cant_take_every_place() {
         assert!(may_hear(0, 0) && may_hear(1, 1));

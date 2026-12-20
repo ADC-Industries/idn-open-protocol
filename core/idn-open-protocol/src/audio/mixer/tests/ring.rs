@@ -227,7 +227,7 @@ fn a_ring_keeps_its_frames_when_it_gets_columns() {
 }
 
 /// A route taken away and put back on a playing tone: its sound comes back with one
-/// fade-in, never falling back once it has started (lab 356-A: the fade-in started,
+/// fade-in, never falling back once it has started (the fade-in started,
 /// 2 ms of silence, then started again: a click). 2 ms blocks, as the desk takes them;
 /// the route gone either with the sender still sending (no channel of it routed) or with
 /// nothing arriving for a while.

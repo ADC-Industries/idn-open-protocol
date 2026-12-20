@@ -176,7 +176,7 @@ pub fn backup_copy(store: &Store, dir: &Path) -> io::Result<Vec<u8>> {
         .read(|r| {
             let copy = idn_store::Store::open_redb(&path)?;
             // One commit, the audit made empty rather than copied and cleared: a commit
-            // per table synced the file some thirty times (lab 2026-12-12: about 41 s for
+            // per table synced the file some thirty times (about 41 s for
             // a two-machine site).
             snap::copy_tables_in_one(r, &copy, SNAPSHOT_TABLES, &[AUDIT.name()]).map(drop)
             // (The copy closed here, before its file is read.)
@@ -235,6 +235,10 @@ pub fn move_redb_into(store: &Store, data: &Path) -> io::Result<Option<u64>> {
 /// Puts a snapshot back into a stopped Site Manager's state folder `data` (empty, or
 /// emptied first with `replace`): every file of it, the manifest checked first. Returns
 /// how many files were copied. The Site Manager then starts as usual (§SC.4.2).
+///
+/// Refused, the folder left as it is: while a Site Manager runs on it (in this process
+/// or another), and when its database was moved into Postgres (`site.redb.moved`), whose
+/// state is restored by restoring the database.
 pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u64> {
     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(from.join(MANIFEST))?)
         .map_err(|e| idn_common::err::invalid_data(format!("{MANIFEST}: {e}")))?;
@@ -245,9 +249,23 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
         )));
     }
     std::fs::create_dir_all(data)?;
-    // Running, it holds its database open.
-    snap::ensure_closed(&data.join("site.redb"))
-        .map_err(|e| err(format!("stop the Site Manager first ({e})")))?;
+    // Running, in this process or another, it holds its databases open: `site.redb`
+    // when its store is that file, and the broker's `mqtt.redb` whatever its store (a
+    // sidecar's broker is always the file), so a running Site Manager on Postgres, with
+    // no `site.redb`, is refused too.
+    if crate::files::runs_in(data) {
+        return Err(err(
+            "stop the Site Manager first (it runs on this folder in this process)",
+        ));
+    }
+    for file in ["site.redb", "mqtt.redb"] {
+        snap::ensure_closed(&data.join(file))
+            .map_err(|e| err(format!("stop the Site Manager first ({file}: {e})")))?;
+    }
+    // A folder whose database was moved into Postgres isn't the state: the snapshot's
+    // database would never reach the store, and the folder's files come back from the
+    // store at the next start.
+    refuse_moved_into_postgres(data)?;
     if !snap::is_empty_dir(data)? {
         if !replace {
             return Err(io::Error::new(
@@ -272,6 +290,24 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
     })?;
     renew_after_restore(data)?;
     Ok(files)
+}
+
+/// The name `site.redb` is given once moved into Postgres (`snap::move_from_redb`).
+const MOVED_STORE: &str = "site.redb.moved";
+
+/// Refuses a restore into a state folder whose database was moved into Postgres (its
+/// `site.redb.moved` there and no `site.redb`): the state is the database's, restored by restoring the
+/// database, as the command line's `restore-snapshot` says on Postgres.
+fn refuse_moved_into_postgres(data: &Path) -> io::Result<()> {
+    // (A folder gone back to its own database has both: its state is the folder's.)
+    if data.join(MOVED_STORE).symlink_metadata().is_ok() && !data.join("site.redb").exists() {
+        return Err(idn_common::err::invalid_input(format!(
+            "restore-snapshot: {} holds {MOVED_STORE}: the state is in Postgres: back up \
+             and restore the database instead, then mark it restored (idn-store.md §ST.10.3)",
+            data.display()
+        )));
+    }
+    Ok(())
 }
 
 /// After any restore into the stopped Site Manager's state folder `data` (a snapshot's,
@@ -346,5 +382,31 @@ mod tests {
         assert!(!skipped("voice.redb", 0, true));
         // Its copy's temporary file is never in a snapshot.
         assert!(skipped("voice-backup-0123abcd.redb.part", 1, true));
+    }
+
+    /// A folder whose database was moved into Postgres is refused, `replace` or not, and
+    /// nothing in it is touched.
+    #[test]
+    fn a_folder_moved_into_postgres_is_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "idn-sm-restore-moved-{}",
+            idn_open_protocol::random::token_hex(8)
+        ));
+        let (from, data) = (root.join("snapshot"), root.join("site"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(from.join(MANIFEST), br#"{"stream":"0123"}"#).unwrap();
+        std::fs::write(from.join("settings.json"), b"{}").unwrap();
+        std::fs::write(data.join(MOVED_STORE), b"moved").unwrap();
+        std::fs::write(data.join("ca.key"), b"kept").unwrap();
+        for replace in [false, true] {
+            let e = restore_snapshot(&from, &data, replace).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+            assert!(e.to_string().contains("restore the database"), "{e}");
+        }
+        assert_eq!(std::fs::read(data.join("ca.key")).unwrap(), b"kept");
+        assert!(data.join(MOVED_STORE).is_file());
+        assert!(!data.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

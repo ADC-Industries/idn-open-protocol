@@ -292,7 +292,7 @@ impl Subscriber {
                             info = None;
                         }
                         // Cleared only once a lookup says the rates agree: while one waits
-                        // (no info) it stays "formats don't match" (a lab round: it
+                        // (no info) it stays "formats don't match" (it
                         // went to Unresolved 8 s of every 10, since a bug run).
                         _ if info.is_some()
                             && failed.get(&rx).is_some_and(|&c| {

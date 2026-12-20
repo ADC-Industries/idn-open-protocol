@@ -251,8 +251,8 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
 
 /// A loopback port to suggest for the endpoint when its address `taken` couldn't be had:
 /// the Node's own (`ports::NODE_MQTT_LOOPBACK`) unless that is the one taken, else one the
-/// system finds free now (the message said to take 1885 when 1885 was the port taken:
-/// a lab round). `None` when neither can be bound (the message then says how to set one).
+/// system finds free now (the message said to take 1885 when 1885 was the port taken).
+/// `None` when neither can be bound (the message then says how to set one).
 pub fn other_loopback(taken: &str) -> Option<u16> {
     let taken = taken.parse::<std::net::SocketAddr>().ok().map(|a| a.port());
     // (Bound and let go at once: free now, not held for the Node.)

@@ -99,7 +99,14 @@ pub(crate) struct Settings {
 /// `sslmode` and `sslrootcert` read and taken out of `url` (either form: a
 /// `postgres://` URL or `key=value` words). `IDN_STORE_CA` is the CA file when the URL
 /// names none. With a CA file, `require` or no `sslmode` at all is `verify-ca`.
+#[cfg(test)]
 pub(crate) fn settings(url: &str) -> io::Result<Settings> {
+    settings_with(url, None)
+}
+
+/// [`settings`] for a program that may name the CA file itself (`given`): the URL's
+/// `sslrootcert` first, then `given`, then `IDN_STORE_CA`.
+pub(crate) fn settings_with(url: &str, given: Option<&Path>) -> io::Result<Settings> {
     let (clean, taken) = take_out(url, &["sslmode", "sslrootcert"]);
     let mut mode = Mode::Prefer;
     let mut mode_given = false;
@@ -129,6 +136,9 @@ pub(crate) fn settings(url: &str) -> io::Result<Settings> {
                 }
             }
         }
+    }
+    if ca.is_none() {
+        ca = given.map(Path::to_path_buf);
     }
     if ca.is_none()
         && let Some(v) = idn_common::switches::value("IDN_STORE_CA")
@@ -743,6 +753,18 @@ mod tests {
         assert_eq!(at("postgres://u@127.0.0.1/x"), None);
         assert_eq!(at("postgres://u@[::1]/x"), None);
         assert_eq!(at("host=/run/postgresql dbname=x"), None);
+    }
+
+    #[test]
+    fn a_ca_file_the_program_names_comes_after_the_urls_own() {
+        let given = Path::new("/etc/given.pem");
+        let s = settings_with("postgres://db/idn", Some(given)).unwrap();
+        assert_eq!(s.ca.as_deref(), Some(given));
+        assert_eq!(s.mode, Mode::VerifyCa);
+        let s = settings_with("postgres://db/idn?sslmode=verify-full", Some(given)).unwrap();
+        assert_eq!(s.mode, Mode::VerifyFull);
+        let s = settings_with("postgres://db/idn?sslrootcert=/etc/url.pem", Some(given)).unwrap();
+        assert_eq!(s.ca.as_deref(), Some(Path::new("/etc/url.pem")));
     }
 
     #[test]

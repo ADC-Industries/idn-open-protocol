@@ -116,7 +116,7 @@ impl Watch {
     /// line, and remembered for a lane passing through. Counted as drift, a target
     /// walking down from its start guess read as a steady −200 ppm: no lane passed
     /// through for minutes after a start, and one that did was ended with "the clocks
-    /// drifted" at the second step and never trusted again (a lab round).
+    /// drifted" at the second step and never trusted again.
     ///
     /// Gives whether it changed by over 5 ms (a first settling, a latency set: by time,
     /// what a jump is).
@@ -126,7 +126,7 @@ impl Watch {
     /// explained only a part of it. A lane whose level went up 2 to 4 ms was set right
     /// by half of that as a fix against the clocks, and by the rest a second later as
     /// another: two lanes on locked clocks ended with "the clocks drifted" within four
-    /// minutes, 7 and 16 such fixes made (a lab round).
+    /// minutes, 7 and 16 such fixes made.
     pub(super) fn level(&mut self, hold: f64) -> bool {
         self.changed = false;
         let Some(was) = self.held.replace(hold) else {
@@ -144,7 +144,7 @@ impl Watch {
         // (Passing through, a small change is taken out of the line the same way. The
         // stretch started again at each one, and a lane on 10 ms blocks, whose level
         // moves a little every second, never finished one: its drift was never measured
-        // again (a lab round). A big change starts it again: it is cut or padded.)
+        // again. A big change starts it again: it is cut or padded.)
         match &mut self.thru {
             Some(c) if d.abs() <= 5.0 => c.moved += d,
             _ => self.thru = None,
@@ -188,7 +188,7 @@ impl Watch {
     /// Passing through, `off` ms from where it should be: at a millisecond, a cut or a pad
     /// in a quiet moment (`relevel`). The third such fix the same way, each within 5
     /// minutes of the last, ends it for drift: clocks that are not one go one way, and
-    /// keep going. (Until a lab round found otherwise, the second fix within 5 minutes ended it,
+    /// keep going. (Until found otherwise, the second fix within 5 minutes ended it,
     /// whichever way: a source whose sound wanders a millisecond about its stamps, its
     /// clock locked to the site's, was taken for a drifting one about once in ten
     /// minutes, filtered for two, and never trusted again.) An offset the level's own
@@ -202,7 +202,7 @@ impl Watch {
     /// go back by itself. (A sender that lost 2.4 ms of its capture brought its sound
     /// back to its stamps over the next 40 s; the lane, its level up 2 ms in the same
     /// second, padded 3.9 ms at once and then cut 1 ms four times as the sender came
-    /// back: a lab round. Clocks that drift still show: a slow steady slide
+    /// back. Clocks that drift still show: a slow steady slide
     /// stands still enough, and a fast one reaches a jump's 5 ms.)
     pub(super) fn hold(&mut self, rate: &mut Rate, off: f64, now: Instant, relevel: &mut Relevel) {
         if relevel.is_some() {

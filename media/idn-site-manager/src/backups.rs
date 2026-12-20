@@ -196,7 +196,7 @@ pub(crate) fn voice_store_copy(vdir: &Path) -> io::Result<Option<Vec<u8>>> {
     let made = v
         .read(|r| {
             let copy = idn_store::Store::open_redb(&path)?;
-            // One commit (a commit per table synced the file each time: lab 2026-12-12).
+            // One commit (a commit per table synced the file each time).
             idn_store::snapshot::copy_tables_in_one(r, &copy, idn_voice::store::TABLES, &[])
                 .map(drop)
         })

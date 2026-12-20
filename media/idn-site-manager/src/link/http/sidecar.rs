@@ -353,7 +353,7 @@ pub(super) async fn events(
 mod tests {
     use super::*;
 
-    /// `/api/events` names a parameter it doesn't take (lab 2026-12-12: `since` was
+    /// `/api/events` names a parameter it doesn't take (`since` was
     /// ignored and the whole log came back); its own two pass.
     #[test]
     fn an_unknown_events_parameter_is_named() {

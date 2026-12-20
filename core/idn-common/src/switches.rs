@@ -782,6 +782,16 @@ pub const ALL: &[Switch] = &[
         "Site Manager: a PEM file of certificates to trust for the Postgres store's TLS, those alone in place of the public authorities, and the server's certificate then checked (sslmode unset or require is taken as verify-ca, as libpq does; the URL's sslrootcert does the same)",
     ),
     s(
+        "IDN_STORE_KEY",
+        Secret,
+        "Site Manager: a key (64 hex digits) the state folder's files are sealed under in the Postgres store, so a copy of the database alone doesn't give them away (idn-store.md §ST.6); without the key they were sealed under the start fails",
+    ),
+    s(
+        "IDN_STORE_KEY_OLD",
+        Secret,
+        "Site Manager: the key the Postgres store's files were sealed under before: with IDN_STORE_KEY they are sealed again under the new one, alone they are opened and kept unsealed",
+    ),
+    s(
         "IDN_STORE_MIGRATE",
         Opt,
         "Site Manager: make the Postgres store's schema and tables at the start",

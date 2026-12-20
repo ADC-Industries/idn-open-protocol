@@ -66,6 +66,44 @@ test('close() lets the state folder go, started or still starting', { timeout: 9
   }
 });
 
+/** The store option is checked by the constructor; the URL is never repeated (§J.2). */
+test('a store that is not a Postgres database, or a bad schema, is refused', async (t) => {
+  const dir = tempDir(t);
+  const options = (store) => ({
+    dataDir: path.join(dir, 'site'),
+    publicUrls: ['ws://127.0.0.1:1/idn/link'],
+    store,
+  });
+  assert.throws(
+    () => new idn.Endpoint(options({ url: 'mysql://u:secret@db/x' })),
+    (e) => /store\.url/.test(e.message) && !/secret/.test(e.message),
+  );
+  for (const schema of ['Tenant', '1st', 'a__b', '']) {
+    assert.throws(
+      () => new idn.Endpoint(options({ url: 'postgres://u:secret@db/x', schema })),
+      (e) => /store\.schema/.test(e.message) && !/secret/.test(e.message),
+      schema,
+    );
+  }
+  // A key that isn't 32 bytes of hex: refused, and not repeated.
+  for (const [name, bad] of [['key', 'not-a-key'], ['key', 'ab'.repeat(31)], ['keyOld', 'zz'.repeat(32)]]) {
+    assert.throws(
+      () => new idn.Endpoint(options({ url: 'postgres://u:secret@db/x', [name]: bad })),
+      (e) => new RegExp(`store\\.${name}`).test(e.message) && !e.message.includes(bad),
+      name,
+    );
+  }
+  const withKeys = new idn.Endpoint(
+    options({ url: 'postgres://u:secret@db/x', key: 'ab'.repeat(32), keyOld: 'cd'.repeat(32) }),
+  );
+  await withKeys.close();
+  // Well formed: made without complaint (nothing connects before start()).
+  const ep = new idn.Endpoint(
+    options({ url: 'postgres://u:secret@db/x', schema: 'tenant_a', ca: '/etc/ca.pem', migrate: true }),
+  );
+  await ep.close();
+});
+
 /** The link is the application's own loopback port, never a listener others reach (§J.6). */
 test('a link address that is not loopback is refused', async (t) => {
   const dir = tempDir(t);

@@ -82,7 +82,7 @@ pub fn move_from_redb(
     }
     match to.meta_get(MOVED)?.as_deref() {
         Some("done") => {
-            // Said, not silent (lab 2026-12-12): a file there again after its move (put
+            // Said, not silent: a file there again after its move (put
             // back from a backup, or its rename failed) is left alone, every start.
             idn_common::log::log(&not_moved_line(
                 file,
@@ -181,7 +181,7 @@ pub fn copy_tables(
 /// in `empty` are made, empty, not copied (a backup leaves the audit out). For a copy
 /// that is read back whole at once (a backup's copy of an open store): a commit per table
 /// synced the new file to the disk some thirty times, about 41 s for a two-machine site
-/// on the lab's disk (lab 2026-12-12). Not for a store of any size: the whole copy is one
+/// on the lab's disk. Not for a store of any size: the whole copy is one
 /// transaction.
 pub fn copy_tables_in_one(
     from: &Read<'_>,
@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// A redb file not moved says what was found, why it was not moved, and that it is
-    /// left as it is (lab 2026-12-12: the skip was silent).
+    /// left as it is (the skip was silent).
     #[test]
     fn a_file_not_moved_is_said_plainly() {
         let line = not_moved_line(
@@ -485,8 +485,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let d = TempDir::new("store-snap-private");
         std::fs::create_dir_all(&*d).unwrap();
-        write_new_dir(&d, "snap", "a snapshot", |p| std::fs::write(p.join("f"), b"x")).unwrap();
-        let mode = std::fs::metadata(d.join("snap")).unwrap().permissions().mode();
+        write_new_dir(&d, "snap", "a snapshot", |p| {
+            std::fs::write(p.join("f"), b"x")
+        })
+        .unwrap();
+        let mode = std::fs::metadata(d.join("snap"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o700);
     }
 

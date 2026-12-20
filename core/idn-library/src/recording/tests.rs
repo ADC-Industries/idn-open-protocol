@@ -1,0 +1,515 @@
+use super::*;
+
+#[test]
+fn a_recordings_facts_from_its_files() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-facts");
+    let dir = fake(&lib, "Sunday", 9600);
+    let v = facts(&dir);
+    assert_eq!(v["rate"], 48_000);
+    assert_eq!(v["format"], "float32");
+    // The longest track's length; the parts of a track counted together.
+    assert_eq!(v["seconds"], 0.2);
+    assert_eq!(v["tracks"][0]["files"], json!(["01 Vox.wav"]));
+    assert_eq!(
+        v["tracks"][1]["files"],
+        json!(["02 Keys.wav", "02 Keys part 2.wav"])
+    );
+    assert_eq!(v["tracks"][1]["name"], "Keys");
+    let wavs: u64 = ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"]
+        .iter()
+        .map(|f| std::fs::metadata(dir.join(f)).unwrap().len())
+        .sum();
+    assert_eq!(
+        v["tracks"][0]["bytes"].as_u64().unwrap() + v["tracks"][1]["bytes"].as_u64().unwrap(),
+        wavs
+    );
+    assert_eq!(v["bytes"], stat(&dir).unwrap().0);
+    assert_eq!(v["markers"].as_array().unwrap().len(), 2);
+    assert_eq!(v["markers"][1]["kind"], "song");
+    assert_eq!(v["marker_count"], 2);
+    // The catalog's copy: the count without the list.
+    let (size, mtime) = stat(&dir).unwrap();
+    let l = listing(&dir, size, mtime);
+    assert_eq!(l["marker_count"], 2);
+    assert!(l.get("markers").is_none());
+    assert_eq!(l["seconds"], v["seconds"]);
+    assert_eq!(
+        (&v["start"], &v["start_site_ns"], &v["desk"]),
+        (
+            &json!("2026-12-13 10:30:00"),
+            &json!(1_234_567_890),
+            &json!("Main desk")
+        )
+    );
+    assert_eq!(v["growing"], false);
+    // A header that doesn't say its length yet (being written): to the file's end.
+    let mut b = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+    let at = b.len() - 9600 * 4 - 4;
+    b[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&[0u8; 4800 * 4]);
+    std::fs::write(dir.join("01 Vox.wav"), b).unwrap();
+    assert_eq!(facts(&dir)["seconds"], 0.3);
+    // 24-bit tracks.
+    let mut b = idn_common::wav::header(idn_common::pcm::Pcm::I24, 1, 48_000, 6);
+    b.extend_from_slice(&[0u8; 6]);
+    let d2 = fake(&lib, "Pcm", 10);
+    for f in ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"] {
+        std::fs::write(d2.join(f), &b).unwrap();
+    }
+    assert_eq!(facts(&d2)["format"], "pcm24");
+}
+
+#[test]
+fn growing_while_locked_and_not_once_the_lock_is_stale() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-growing");
+    let dir = fake(&lib, "Live", 480);
+    assert!(!growing(&dir));
+    mark_growing(&dir).unwrap();
+    assert!(growing(&dir));
+    assert_eq!(
+        growing_excludes(&lib),
+        vec!["/Recordings/Live/**".to_owned()]
+    );
+    // An old lock while the tracks are still written: growing.
+    age(&dir, Duration::from_secs(120));
+    std::fs::write(dir.join("01 Vox.wav"), b"more").unwrap();
+    assert!(growing(&dir));
+    // An old lock and nothing written for a minute: left by a desk that stopped.
+    age(&dir, Duration::from_secs(120));
+    assert!(!growing(&dir));
+    assert!(growing_excludes(&lib).is_empty());
+    mark_growing(&dir).unwrap();
+    clear_growing(&dir).unwrap();
+    clear_growing(&dir).unwrap();
+    assert!(!growing(&dir));
+    // A name with the filter's special characters matches only itself.
+    let odd = fake(&lib, "Take [1] {a}", 48);
+    mark_growing(&odd).unwrap();
+    assert_eq!(
+        growing_excludes(&lib),
+        vec![r"/Recordings/Take \[1\] \{a\}/**".to_owned()]
+    );
+}
+
+#[test]
+fn files_inside_only() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-files");
+    let dir = fake(&lib, "Sunday", 48);
+    mark_growing(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("peaks")).unwrap();
+    std::fs::write(dir.join("peaks/01.dat"), b"pk").unwrap();
+    std::fs::write(dir.join(".hidden"), b"x").unwrap();
+    std::fs::write(lib.join("secret.txt"), b"secret").unwrap();
+    let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
+    assert_eq!(
+        names,
+        [
+            "01 Vox.wav",
+            "02 Keys part 2.wav",
+            "02 Keys.wav",
+            "markers.json",
+            "peaks/01.dat",
+            "session.json"
+        ]
+    );
+    assert!(file_in(&dir, "01 Vox.wav").is_some());
+    assert!(file_in(&dir, "peaks/01.dat").is_some());
+    for bad in [
+        "../../secret.txt",
+        "peaks/../../../secret.txt",
+        "/etc/passwd",
+        "",
+        ".hidden",
+        LOCK,
+        "peaks",
+        "nothing.wav",
+    ] {
+        assert!(file_in(&dir, bad).is_none(), "{bad}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(lib.join("secret.txt"), dir.join("out.wav")).unwrap();
+        std::os::unix::fs::symlink(dir.join("01 Vox.wav"), dir.join("in.wav")).unwrap();
+        assert!(file_in(&dir, "out.wav").is_none());
+        assert!(file_in(&dir, "in.wav").is_some());
+        assert!(!files(&dir).iter().any(|(f, _)| f == "out.wav"));
+    }
+}
+
+/// A recording in the library: one item of its own kind, the files in it none; its
+/// facts read again when it changes; refused changes while it is being made; into the
+/// trash and back as a whole folder; its files read by path, never one outside it.
+#[test]
+fn one_item_a_recording() {
+    let base = idn_common::testing::TempDir::new("lib-rec-item");
+    let lib = base.join("library");
+    let dir = fake(&lib, "Sunday 12.13", 9600);
+    // A `session.json` elsewhere is a file; a folder in Recordings without one is a
+    // folder.
+    std::fs::create_dir_all(lib.join("Other")).unwrap();
+    std::fs::write(lib.join("Other/session.json"), b"{}").unwrap();
+    std::fs::create_dir_all(lib.join("Recordings/Loose")).unwrap();
+    std::fs::write(lib.join("Recordings/Loose/01 Bass.wav"), b"RIFF").unwrap();
+    std::fs::write(base.join("secret.txt"), b"secret").unwrap();
+    let s = crate::server::LibraryServer::open(&lib, "SERVER").unwrap();
+    let c = s.catalog();
+    let mut paths: Vec<&str> = c.items.iter().map(|i| i.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "Other/session.json",
+            "Recordings/Loose/01 Bass.wav",
+            "Recordings/Sunday 12.13"
+        ]
+    );
+    assert!(c.folders.contains(&"Recordings/Loose".to_owned()));
+    assert!(!c.folders.iter().any(|f| f.starts_with("Recordings/Sunday")));
+    let it = c.items.iter().find(|i| i.kind == KIND).unwrap().clone();
+    assert_eq!(
+        (it.path.as_str(), it.folder.as_str(), it.title.as_str()),
+        ("Recordings/Sunday 12.13", "Recordings", "Sunday 12.13")
+    );
+    assert_eq!((it.size, it.duration), (stat(&dir).unwrap().0, Some(0.2)));
+    assert!(it.sha256.is_none());
+    let r = it.recording.clone().unwrap();
+    assert_eq!(
+        (r["rate"].as_u64(), r["bytes"].as_u64()),
+        (Some(48_000), Some(it.size))
+    );
+    assert_eq!(r["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(r["growing"], false);
+    assert_eq!(crate::Catalog::from_json(&c.to_json()).unwrap(), c);
+    let text: Value = serde_json::from_slice(&c.to_json_text()).unwrap();
+    assert_eq!(text, c.to_json());
+    let id = it.id.clone();
+    // Never hashed (a folder), never probed.
+    assert!(!s.index.lock_ok().unhashed().iter().any(|(i, _)| *i == id));
+
+    // A file more in it: the same item, its facts read again.
+    std::fs::write(dir.join("03 Click.wav"), b"click").unwrap();
+    let c = s.catalog();
+    let it = c.item(&id).unwrap();
+    assert_eq!(it.size, stat(&dir).unwrap().0);
+    assert_eq!(
+        it.recording.as_ref().unwrap()["bytes"].as_u64(),
+        Some(it.size)
+    );
+
+    // While it is being made: not deleted or moved.
+    mark_growing(&dir).unwrap();
+    s.rescan();
+    assert_eq!(s.item(&id).unwrap().recording.unwrap()["growing"], true);
+    assert_eq!(s.delete(&id, "test", None).unwrap_err(), GROWING);
+    assert_eq!(s.delete(&id, "test", Some(&id)).unwrap_err(), GROWING);
+    assert_eq!(s.move_item(&id, "Recordings", None).unwrap_err(), GROWING);
+    clear_growing(&dir).unwrap();
+    // It stays in Recordings; nothing goes into its folder.
+    assert!(
+        s.move_item(&id, "Archive", None)
+            .unwrap_err()
+            .contains("stays in Recordings/")
+    );
+    assert_eq!(
+        s.move_item(&id, "Recordings", None).unwrap().path,
+        "Recordings/Sunday 12.13"
+    );
+    let other = s.id_of("Other/session.json").unwrap();
+    for into in ["Recordings/Sunday 12.13", "Recordings/Sunday 12.13/sub"] {
+        assert!(
+            s.move_item(&other, into, None)
+                .unwrap_err()
+                .contains("inside a recording"),
+            "{into}"
+        );
+    }
+
+    // Its files by their path in it; nothing outside it, nor its lock.
+    let v = s.recording(&id).unwrap();
+    assert_eq!(v["path"], "Recordings/Sunday 12.13");
+    assert_eq!(v["recording"]["tracks"][0]["name"], "Vox");
+    let names: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["file"].as_str())
+        .collect();
+    assert!(names.contains(&"01 Vox.wav") && names.contains(&"03 Click.wav"));
+    assert!(s.recording(&other).is_err());
+    let vox = dir.join("01 Vox.wav").canonicalize().unwrap();
+    assert_eq!(s.recording_file(&id, "01 Vox.wav").unwrap(), vox);
+    assert_eq!(s.file(&format!("lib:{id}/01 Vox.wav")), Some(vox));
+    mark_growing(&dir).unwrap();
+    for bad in [
+        "../../secret.txt",
+        "../Loose/01 Bass.wav",
+        "/etc/passwd",
+        "..",
+        LOCK,
+    ] {
+        assert!(s.recording_file(&id, bad).is_err(), "{bad}");
+        assert!(s.file(&format!("lib:{id}/{bad}")).is_none(), "{bad}");
+    }
+    clear_growing(&dir).unwrap();
+    // The recording itself is no one file.
+    assert!(s.file(&format!("lib:{id}")).is_none());
+
+    // Into the trash as a whole folder, and back with its id.
+    s.delete(&id, "test", None).unwrap();
+    assert!(!dir.exists() && s.item(&id).is_none());
+    assert!(
+        !s.catalog()
+            .items
+            .iter()
+            .any(|i| i.path.starts_with("Recordings/Sunday"))
+    );
+    let back = s.restore(&id).unwrap();
+    assert_eq!(
+        (back.path.as_str(), back.kind.as_str()),
+        ("Recordings/Sunday 12.13", KIND)
+    );
+    assert!(dir.join(SESSION).is_file() && dir.join("01 Vox.wav").is_file());
+    let c = s.catalog();
+    assert_eq!(c.items.iter().filter(|i| i.kind == KIND).count(), 1);
+    assert_eq!(
+        c.item(&id).unwrap().recording.as_ref().unwrap()["seconds"],
+        0.2
+    );
+    drop(s);
+}
+
+/// Only a mix version's file (or an edit list's) is put into a recording, whole, and
+/// never one too big or outside it.
+#[test]
+fn only_mix_versions_and_edit_lists_are_put_into_a_recording() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-put");
+    let dir = fake(&lib, "Sunday", 48);
+    let longest = format!("mix.{}.jsonl", "a".repeat(MIX_NAME_MAX));
+    for ok in [
+        "mix.follow.jsonl",
+        "mix.Evening_2-b.jsonl",
+        "mix.x.jsonl",
+        longest.as_str(),
+    ] {
+        assert!(mix_file(ok), "{ok}");
+        put(&dir, ok, b"{\"at\": 0}\n").unwrap();
+        assert_eq!(std::fs::read(dir.join(ok)).unwrap(), b"{\"at\": 0}\n");
+    }
+    let too_long = format!("mix.{}.jsonl", "a".repeat(MIX_NAME_MAX + 1));
+    for bad in [
+        "mix..jsonl",
+        "mix.a.b.jsonl",
+        "mix.a b.jsonl",
+        "mix.a/b.jsonl",
+        "mix.a\\b.jsonl",
+        "sub/mix.a.jsonl",
+        "../mix.a.jsonl",
+        "mix.ä.jsonl",
+        "mix.a.json",
+        "mix.a.jsonl.bak",
+        "Mix.a.jsonl",
+        "moves.jsonl",
+        "session.json",
+        "01 Vox.wav",
+        LOCK,
+        "",
+        too_long.as_str(),
+    ] {
+        assert!(!mix_file(bad), "{bad}");
+        assert!(put(&dir, bad, b"x").is_err(), "{bad}");
+    }
+    // Nothing else was written, the recording's own files untouched.
+    assert!(!dir.join("moves.jsonl").exists());
+    assert!(std::fs::read(dir.join(SESSION)).unwrap().starts_with(b"{"));
+    // Replaced whole; too big refused.
+    put(&dir, "mix.follow.jsonl", b"second").unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("mix.follow.jsonl")).unwrap(),
+        b"second"
+    );
+    assert!(put_ok("mix.big.jsonl", PUT_MAX).is_ok());
+    let e = put_ok("mix.big.jsonl", PUT_MAX + 1).unwrap_err();
+    assert!(e.contains("more than"), "{e}");
+    // Not into a folder that is no recording.
+    let plain = lib.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert!(put(&plain, "mix.a.jsonl", b"x").is_err());
+    // No temporary file left beside it, and the files list shows the version.
+    let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
+    assert!(names.contains(&"mix.follow.jsonl".to_owned()));
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+}
+
+/// An edit list's file and its history's are put into a recording and taken out of
+/// it as a mix version's are; its lock never is, and is never listed or read.
+#[test]
+fn edit_lists_are_put_and_taken_out_but_never_their_locks() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-edit");
+    let dir = fake(&lib, "Sunday", 48);
+    for ok in [
+        "edit.cut.json",
+        "edit.cut.undo.jsonl",
+        "edit.Radio_2-b.json",
+    ] {
+        assert!(edit_file(ok) && desk_file(ok) && !edit_lock(ok), "{ok}");
+        put(&dir, ok, b"{}").unwrap();
+        assert_eq!(std::fs::read(dir.join(ok)).unwrap(), b"{}");
+    }
+    for bad in [
+        "edit.cut.lock",
+        "edit.cut.json.bak",
+        "edit..json",
+        "edit.a.b.json",
+        "edit.cut.undo.json",
+        "sub/edit.cut.json",
+        "Edit.cut.json",
+    ] {
+        assert!(!edit_file(bad), "{bad}");
+        assert!(put(&dir, bad, b"x").is_err(), "{bad}");
+        assert!(take_out(&dir, bad).is_err(), "{bad}");
+    }
+    assert!(edit_lock("edit.cut.lock") && !desk_file("edit.cut.lock"));
+    // A lock held there by a desk of the library's machine: not listed, not read, not
+    // taken out.
+    std::fs::write(dir.join("edit.cut.lock"), b"").unwrap();
+    let names: Vec<String> = files(&dir).into_iter().map(|(f, _)| f).collect();
+    assert!(names.contains(&"edit.cut.json".to_owned()));
+    assert!(names.contains(&"edit.cut.undo.jsonl".to_owned()));
+    assert!(!names.iter().any(|n| n.ends_with(".lock")), "{names:?}");
+    assert!(file_in(&dir, "edit.cut.lock").is_none());
+    assert!(file_in(&dir, "edit.cut.json").is_some());
+    assert!(dir.join("edit.cut.lock").is_file());
+    // Taken out: the list and its history, each once.
+    assert_eq!(take_out(&dir, "edit.cut.json"), Ok(true));
+    assert_eq!(take_out(&dir, "edit.cut.undo.jsonl"), Ok(true));
+    assert_eq!(take_out(&dir, "edit.cut.json"), Ok(false));
+    assert!(!dir.join("edit.cut.json").exists() && !dir.join("edit.cut.undo.jsonl").exists());
+    assert!(dir.join("edit.Radio_2-b.json").is_file());
+}
+
+/// The sizes a WAV's header says: RIFF, the float `fact`'s sample count (none for
+/// PCM), data.
+fn said_sizes(path: &Path) -> (u32, Option<u32>, u32) {
+    let b = std::fs::read(path).unwrap();
+    let at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    if &b[38..42] == b"fact" {
+        (at(4), Some(at(46)), at(54))
+    } else {
+        (at(4), None, at(40))
+    }
+}
+
+/// A recording whose desk was killed: its mark stale, its tracks' headers behind what
+/// the files hold (a part of a track too, and one never brought up to date). Each
+/// header is put right to the file's size in whole frames, as the library's own
+/// reader then reads it, and the mark removed. A fresh mark, a finished track with
+/// marker chunks after its sound, a file that is no WAV, a copy being fetched, and a
+/// recording with no mark are left as they are.
+#[test]
+fn a_killed_desks_recording_is_put_right() {
+    let lib = idn_common::testing::TempDir::new("lib-rec-abandoned");
+    let dir = fake(&lib, "Sunday", 9600);
+    let append = |file: &str, bytes: usize| {
+        let mut b = std::fs::read(dir.join(file)).unwrap();
+        b.extend((0..bytes).map(|k| (k % 7) as u8));
+        std::fs::write(dir.join(file), b).unwrap();
+    };
+    // 4800 frames written after the last header, and 2 bytes of a frame not whole.
+    append("01 Vox.wav", 4800 * 4 + 2);
+    append("02 Keys part 2.wav", 1200 * 4);
+    // One never brought up to date: its data size still 0.
+    let mut b = idn_common::wav::header(idn_common::pcm::Pcm::I24, 1, 48_000, 0);
+    b.extend_from_slice(&[1u8; 300 * 3 + 1]);
+    std::fs::write(dir.join("03 Click.wav"), &b).unwrap();
+    let mut session: Value =
+        serde_json::from_slice(&std::fs::read(dir.join(SESSION)).unwrap()).unwrap();
+    session["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"channel": 3, "name": "Click", "input": 3, "file": "03 Click.wav"}));
+    std::fs::write(dir.join(SESSION), session.to_string()).unwrap();
+    let keys = std::fs::read(dir.join("02 Keys.wav")).unwrap();
+    mark_growing(&dir).unwrap();
+    // A fresh mark: being made, nothing touched.
+    let before = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+    assert!(!finish_abandoned(&dir).unwrap());
+    assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), before);
+    assert!(dir.join(LOCK).is_file());
+    // Nothing changed for a while: put right.
+    age(&dir, Duration::from_secs(120));
+    assert!(finish_abandoned(&dir).unwrap());
+    assert!(!dir.join(LOCK).exists());
+    let vox = dir.join("01 Vox.wav");
+    assert_eq!(wav_head(&vox).unwrap().data, (9600 + 4800) * 4);
+    assert_eq!(
+        said_sizes(&vox),
+        (50 + (9600 + 4800) * 4, Some(9600 + 4800), (9600 + 4800) * 4)
+    );
+    assert_eq!(std::fs::metadata(&vox).unwrap().len(), 58 + 14_400 * 4 + 2);
+    assert_eq!(
+        said_sizes(&dir.join("02 Keys part 2.wav")),
+        (50 + 3600 * 4, Some(3600), 3600 * 4)
+    );
+    assert_eq!(said_sizes(&dir.join("03 Click.wav")), (36 + 900, None, 900));
+    // The header agreed already: not rewritten.
+    assert_eq!(std::fs::read(dir.join("02 Keys.wav")).unwrap(), keys);
+    assert_eq!(facts(&dir)["seconds"], 0.3);
+    // Done: nothing more to do.
+    assert!(!finish_abandoned(&dir).unwrap());
+
+    // A finished track with its markers after its sound, a file that is no WAV:
+    // left as they are, the mark removed all the same.
+    let done = fake(&lib, "Finished", 4800);
+    let mut b = std::fs::read(done.join("01 Vox.wav")).unwrap();
+    b.extend_from_slice(b"cue ");
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    std::fs::write(done.join("01 Vox.wav"), &b).unwrap();
+    std::fs::write(done.join("02 Keys.wav"), b"not a sound file at all").unwrap();
+    mark_growing(&done).unwrap();
+    age(&done, Duration::from_secs(120));
+    let found = finish_abandoned_in(&lib);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("Finished"), "{found:?}");
+    assert_eq!(std::fs::read(done.join("01 Vox.wav")).unwrap(), b);
+    assert_eq!(
+        std::fs::read(done.join("02 Keys.wav")).unwrap(),
+        b"not a sound file at all"
+    );
+    assert!(!done.join(LOCK).exists());
+
+    // A copy being fetched (its mark says its whole length): never touched.
+    let fetched = fake(&lib, "Fetched", 4800);
+    append_to(&fetched.join("01 Vox.wav"), 400);
+    let before = std::fs::read(fetched.join("01 Vox.wav")).unwrap();
+    mark_fetching(&fetched, 1.0).unwrap();
+    age(&fetched, Duration::from_secs(120));
+    assert!(!finish_abandoned(&fetched).unwrap());
+    assert!(finish_abandoned_in(&lib).is_empty());
+    assert_eq!(std::fs::read(fetched.join("01 Vox.wav")).unwrap(), before);
+    // No mark: nothing done.
+    clear_growing(&fetched).unwrap();
+    assert!(!finish_abandoned(&fetched).unwrap());
+    assert_eq!(std::fs::read(fetched.join("01 Vox.wav")).unwrap(), before);
+}
+
+/// `bytes` bytes of sound added at the end of the file at `path`.
+fn append_to(path: &Path, bytes: usize) {
+    let mut b = std::fs::read(path).unwrap();
+    b.resize(b.len() + bytes, 0);
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn a_recordings_place() {
+    assert!(item_path("Recordings/Sunday"));
+    for not in [
+        "Recordings",
+        "Recordings/",
+        "Recordings/Sunday/01 Vox.wav",
+        "Sunday/Recordings/x",
+        "RecordingsX/y",
+    ] {
+        assert!(!item_path(not), "{not}");
+    }
+}

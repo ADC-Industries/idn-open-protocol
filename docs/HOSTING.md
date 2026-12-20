@@ -195,6 +195,10 @@ least 8 characters, 512 MB at most (§SM.8).
   the link's file store) and a consistent copy of the open database (and of Voice's).
 - **Stopped:** `idn_site_manager::backup_stopped(dir, passphrase)`, the same contents from
   a stopped Site Manager's folder.
+- After putting a database backup back, mark each restored schema before the start, so
+  the Site Manager renews what a restore must renew (a new stream id, unused tokens
+  voided): `INSERT INTO meta (key, value) VALUES ('restored', '1') ON CONFLICT (key) DO NOTHING;`
+  run in that schema.
 - Both are refused when the state is in Postgres (`IDN_STORE`). Back up the database
   instead and mark it restored (idn-store.md §ST.10.3).
 
@@ -508,6 +512,10 @@ them before you start the part that reads them. The ones a host most likely meet
 | Variable | Read by |
 |---|---|
 | `IDN_STORE`, `IDN_STORE_SCHEMA` | The Site Manager's store: unset (`site.redb` in the folder) or Postgres. |
+| `IDN_STORE_MIGRATE` | On Postgres: `on` lets the Site Manager make its schema and tables at the start (needs `CREATE` on the database). Off (the default): run the SQL in `migrations/postgres/` yourself first. |
+| `IDN_STORE_CA` | On Postgres: a PEM file of the certificates to trust for the database's TLS, instead of the public authorities. |
+| `IDN_STORE_STATEMENT_TIMEOUT` | On Postgres: the longest one statement may run, in seconds (default 60; 0: no limit). |
+| `IDN_STORE_KEY`, `IDN_STORE_KEY_OLD` | On Postgres: a key (64 hex digits) the state folder's files are sealed under in the database, and the key before it when changing or removing one. |
 | `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
 | `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |

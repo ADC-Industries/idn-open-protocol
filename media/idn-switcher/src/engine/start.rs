@@ -386,7 +386,7 @@ fn start_routing(
                 // its other sources; a stream delay is held on top of that (the site's
                 // latency, too, plus the delay). (Held at the switcher's buffer plus the
                 // delay, 80 ms of delay added 51–60: the lane had adapted to more than
-                // the buffer; a lab round.)
+                // the buffer.)
                 let d = delay.load(Ordering::Relaxed);
                 let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
                     mixer.lane(&LaneConfig {

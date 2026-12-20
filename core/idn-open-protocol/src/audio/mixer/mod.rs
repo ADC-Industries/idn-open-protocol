@@ -36,12 +36,12 @@ pub struct LaneConfig {
     /// than set right once by a cut or a pad (at a quiet moment, else at the front after
     /// 5 s): for a consumer that stamps its sound by the buffer's level (the switcher's
     /// program), where that one step showed as a jump in its stamps and a gap ~7 s after
-    /// every cut (lab 467-B).
+    /// every cut.
     pub keep_start_level: bool,
     /// Adapting: a delay held on top of the level the path needs, ms (a switcher's
     /// program-sound delay on its routed sound). Held at a set latency of its buffer
     /// plus the delay instead, the delay added only the difference to what the lane had
-    /// adapted to: 80 ms asked gave 51–60 (a lab round).
+    /// adapted to: 80 ms asked gave 51–60.
     pub extra_ms: u32,
     /// Adapting: how many seconds of the last 30 must have had a block later than the
     /// latency covers before it grows. Default 2: one late second alone (a sender's
@@ -140,7 +140,7 @@ pub struct LaneStats {
     /// minutes) or `measure` (site time came or went); empty if it never has.
     pub through_ended: &'static str,
     /// No block has come from the source for over 2 s ([`Lane::stats`]): what the lane
-    /// last said of its lock is no longer news (a lab round: a stopped source's
+    /// last said of its lock is no longer news (a stopped source's
     /// lane still read `locked`).
     pub source_stopped: bool,
     /// By time: steps of more than 5 ms put right at once (a cut, or silence put in).
@@ -619,7 +619,7 @@ const ADAPT_UNDERRUN_STEP: Duration = Duration::from_millis(500);
 
 /// How much of its source a new lane hears before it first plays (what is older than its
 /// start needs goes unheard): a route's first blocks come unevenly (a few, then a gap of
-/// a few ms), and a lane started on them ran dry at once and started again (lab 373: 3 ms
+/// a few ms), and a lane started on them ran dry at once and started again (3 ms
 /// of sound, 5 ms of silence, a click). Not for a source whose first blocks come evenly
 /// (an application pushing in real time): it starts at once, every sample heard.
 const NEW_LANE_MS: f64 = 40.0;
@@ -1006,7 +1006,7 @@ impl Lane {
     /// starting the source over: lower, the surplus is cut once (crossfaded); higher,
     /// silence goes in where the sound is quiet (by its fill), or the drift correction
     /// takes it up (by time). (Stopped to refill, the sound broke off mid-wave: a desk's
-    /// target for a source on this machine grows with its blocks, lab 374.)
+    /// target for a source on this machine grows with its blocks.)
     pub fn set_latency(&self, latency_ms: u32) {
         let (old, was_adaptive) = {
             let mut c = self.cfg.lock_ok();
@@ -1132,7 +1132,7 @@ impl Lane {
 
 impl Drop for Lane {
     /// Playing, what it holds fades out over up to 5 ms and plays (the rest goes): taken
-    /// away at once, a desk's route removed stopped its sound dead (lab 372). The mixer
+    /// away at once, a desk's route removed stopped its sound dead. The mixer
     /// lets it go once that has played.
     fn drop(&mut self) {
         let s = &self.shared;
@@ -1265,7 +1265,7 @@ impl Mixer {
     /// moment this block was due ([`crate::ptp::mono_ns`]), not the moment the call came.
     /// The lanes by site time measure their lateness against it: measured against the
     /// call, every late start of the consumer's thread read as the sound's lateness
-    /// moving (a lab round: two desks on one machine and one site clock never
+    /// moving (two desks on one machine and one site clock never
     /// stayed locked; a millisecond of scheduling read as a millisecond of drift).
     pub fn fill_planar_at(&self, out: &mut [Vec<f32>], due: i64) {
         self.fill_mix(Mix::Planar(out), Some(due));
@@ -1425,7 +1425,7 @@ impl Shared {
             add_frames(mix, a, b, &ring.cols, dev_ch, have, fade);
         }
         // Run dry with nothing left: what played last ramps down over 1 ms (a sender
-        // stopped just as a block ended stopped dead, lab 373). Else the last frame kept.
+        // stopped just as a block ended stopped dead). Else the last frame kept.
         if dry && have == 0 && spare.played_last.len() == w {
             let n = want.min((self.dev_rate / 1000) as usize).max(1);
             for f in 0..n {

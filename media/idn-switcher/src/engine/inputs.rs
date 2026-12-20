@@ -175,8 +175,8 @@ pub(super) fn on_grid(was: Option<i128>, t: i128, fps: (u64, u64)) -> bool {
 /// The lag is the least that every picture reaches with a quarter of a frame to spare:
 /// raised at once when one needs more (that one may be late for its frame, once), and
 /// brought down when for two stretches of [`SYNC_STRETCH`] pictures a lag lower would
-/// have done with half a frame to spare. (Placed by when the first pictures came, lab
-/// a lab round: a file source's pictures came at other moments after each loop, and
+/// have done with half a frame to spare. (Placed by when the first pictures came;
+/// a file source's pictures came at other moments after each loop, and
 /// a hold chosen once put them right on the frames' moments, 160 repeats in 10 minutes
 /// against none without it.)
 #[derive(Default)]
@@ -645,8 +645,8 @@ fn receive(
                     .store(xml.contains("ntk_ptz=\"true\""), Ordering::Relaxed);
             }
             // The receiver's errors (a picture refused as too large, a decode error):
-            // in the log at most once each 10 s, and in the input's state (lab 521-A:
-            // an 8K camera showed nothing and said nothing).
+            // in the log at most once each 10 s, and in the input's state (an 8K
+            // camera showed nothing and said nothing).
             Some(InputEvent::Error(e)) => {
                 refused.log(&format!("switcher: input {}: {e}", slot.id), "errors");
                 *slot.status.last_error.lock_ok() = Some((Instant::now(), e));
@@ -1359,7 +1359,7 @@ pub(super) fn follow(
         let lane = mixer.lane(&LaneConfig {
             latency_ms: lat,
             max_correction_ppm: 1000.0,
-            // (As the program's lanes: no step a few seconds in, lab 467-B.)
+            // (As the program's lanes: no step a few seconds in.)
             keep_start_level: true,
             ..Default::default()
         });

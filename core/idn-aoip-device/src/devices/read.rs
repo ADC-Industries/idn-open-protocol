@@ -140,7 +140,7 @@ pub(crate) fn reader(
             // Kept as written only when it was (a failed write wasn't tried
             // again until the list changed).
             // Unchanged: its time set to now, so a reader still sees a running device's list
-            // (a lab round: the write of an unchanged file is skipped, the file aged,
+            // (the write of an unchanged file is skipped, the file aged,
             // and past 3 min the Node reported no list at all).
             // (Written again when the file is gone.)
             let done = if doc == written {
@@ -380,7 +380,7 @@ pub(crate) fn channels(
             }
         }
         // Past 32 outputs the first answer holds 32 names at most (D6 §7.3): the others
-        // asked page by page from 33, for the ones not named yet (a lab round: an
+        // asked page by page from 33, for the ones not named yet (an
         // output past 32 not renamed showed its factory name, "39", not "TX 39"). A device
         // that doesn't answer them keeps its page names.
         let mut start = 33u16;

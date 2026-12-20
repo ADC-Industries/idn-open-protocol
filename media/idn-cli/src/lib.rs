@@ -243,7 +243,7 @@ fn run_outside(program: &str, before: &[&str], skip: usize) -> ExitCode {
         if e.kind() == std::io::ErrorKind::NotFound {
             // Not installed: said as that, and with the status the Node's supervisor
             // takes as "can't run here" (5: not started again and again; it was the raw
-            // "No such file or directory" every few seconds, lab 518-A).
+            // "No such file or directory" every few seconds).
             eprintln!(
                 "idn: {program} isn't installed on this computer ({} is missing){}",
                 path.display(),

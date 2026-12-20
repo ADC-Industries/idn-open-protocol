@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_devices_own_change_message_counts() {
-        // Lab 522(b): the channel-change notification as a device sends it (35 bytes).
+        // The channel-change notification as a device sends it (35 bytes).
         let mut d = vec![0xFF, 0xFF, 0, 35];
         d.resize(24, 0);
         d.extend_from_slice(&[0x07, 0x2A, 0x01, 0x02, 0, 0, 0, 0, 0, 1, 1]);

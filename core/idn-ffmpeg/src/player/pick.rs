@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// file (`memory.rs`). And a way decided or remembered is kept, not tried again every
 /// [`AGAIN`] as a network stream's is (a trial shows on a playing file: a software trial
 /// at 4K freezes its pictures for a GOP, and a trial back to the GPU sets up its context
-/// on the player's thread, which held the sound up, lab 453-B). It is measured again
+/// on the player's thread, which held the sound up). It is measured again
 /// when it falls behind: [`SLOW_RUN`] pictures in a row that took a frame period or
 /// more, at most once every [`AGAIN`] after a decision.
 pub(super) struct Pick {

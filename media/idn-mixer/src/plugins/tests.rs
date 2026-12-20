@@ -1,0 +1,354 @@
+use super::*;
+use std::path::PathBuf;
+
+/// A stuck mark goes with its chain: once the chain isn't wanted, it no longer counts
+/// toward setting it aside (and ending the host).
+#[test]
+fn a_removed_chains_stuck_mark_goes() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    p.stuck_since.lock_ok().insert(
+        1,
+        std::time::Instant::now() - std::time::Duration::from_secs(20),
+    );
+    assert_eq!(p.stuck_too_long(), Some(1));
+    let _ = p.apply(&Settings::new(2), false);
+    assert_eq!(p.stuck_too_long(), None);
+    assert!(p.errors().is_empty());
+}
+
+fn insert(key: &str, state: &str, bypass: bool) -> Insert {
+    Insert {
+        key: key.into(),
+        name: key.into(),
+        bypass,
+        state: state.into(),
+    }
+}
+
+fn chain(inserts: Vec<Insert>) -> Built {
+    Built {
+        channels: 2,
+        inserts,
+        latency: 0,
+        fresh: BTreeSet::new(),
+    }
+}
+
+/// The panel's calls don't wait for an apply under way (it holds its turn,
+/// not `built`, while the host loads a plugin).
+#[test]
+fn the_panel_does_not_wait_for_an_apply() {
+    let p = Arc::new(Plugins::new(idn_plugin_host::host_program_at(
+        PathBuf::from("/nonexistent/idn-plugin-host"),
+    )));
+    p.built
+        .lock_ok()
+        .insert(1, chain(vec![insert("clap:/a#x", "s0", false)]));
+    // An apply under way, as far as the others can tell.
+    let turn = p.applying.lock_ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = p.clone();
+    std::thread::spawn(move || {
+        let r = (q.check(1, 0), q.check(1, 1).is_err(), q.chains());
+        let _ = tx.send(r);
+    });
+    let (ok, past_end, chains) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the panel waited for the apply");
+    drop(turn);
+    assert_eq!(ok, Ok(()));
+    assert!(past_end);
+    assert_eq!(chains, BTreeMap::from([(1, 0)]));
+}
+
+/// A state read from a plugin while an apply talked to the host is kept, with its
+/// mark; the apply's other changes (bypass, latency) go in.
+#[test]
+fn a_state_read_meanwhile_is_not_lost() {
+    let before = chain(vec![
+        insert("clap:/a#x", "s0", false),
+        insert("clap:/b#y", "t0", false),
+    ]);
+    let mut next = before.clone();
+    next.inserts[0].bypass = true;
+    next.inserts[1].state = "t1".into();
+    // Meanwhile: plugin 0's knob turned and read.
+    let mut live = before.clone();
+    live.inserts[0].state = "s9".into();
+    live.fresh.insert(0);
+    merge_in_place(&mut live, &before, &next, 2, Some(64));
+    assert_eq!(live.inserts[0].state, "s9");
+    assert!(live.inserts[0].bypass);
+    assert!(live.fresh.contains(&0));
+    assert_eq!(live.inserts[1].state, "t1");
+    assert_eq!(live.latency, 64);
+}
+
+/// A mark the apply took off goes; one taken off meanwhile isn't put back; plugins the
+/// apply didn't get to (an error) stay as they are.
+#[test]
+fn marks_and_unfinished_plugins_merge_as_they_should() {
+    let mut before = chain(vec![
+        insert("clap:/a#x", "s0", false),
+        insert("clap:/b#y", "t0", false),
+        insert("clap:/c#z", "u0", false),
+    ]);
+    before.fresh.extend([0, 1]);
+    let mut next = before.clone();
+    next.fresh.remove(&0);
+    next.inserts[2].bypass = true;
+    let mut live = before.clone();
+    live.fresh.remove(&1);
+    live.latency = 12;
+    merge_in_place(&mut live, &before, &next, 2, None);
+    assert!(live.fresh.is_empty());
+    assert!(!live.inserts[2].bypass);
+    assert_eq!(live.latency, 12);
+}
+
+/// Setting a chain aside drops everything built and moves the epoch, so an apply
+/// under way doesn't write back what it built in the old host.
+#[test]
+fn setting_aside_drops_all_and_moves_the_epoch() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    p.built
+        .lock_ok()
+        .insert(3, chain(vec![insert("clap:/a#x", "s0", false)]));
+    let epoch = p.epoch.load(Ordering::SeqCst);
+    p.set_aside(3);
+    assert_ne!(p.epoch.load(Ordering::SeqCst), epoch);
+    assert!(p.chains().is_empty());
+    assert!(p.failed.lock_ok().contains_key(&3));
+}
+
+/// A plugin's state is saved as the plain string it was, and a copy of the
+/// settings shares the text instead of copying it.
+#[test]
+fn plugin_states_save_as_before_and_copies_share_them() {
+    let i = insert("clap:/a#x", "c3RhdGU=", true);
+    let text = serde_json::to_string(&i).unwrap();
+    assert_eq!(
+        text,
+        r#"{"key":"clap:/a#x","name":"clap:/a#x","bypass":true,"state":"c3RhdGU="}"#
+    );
+    let back: Insert = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, i);
+    let none: Insert = serde_json::from_str(r#"{"key":"k"}"#).unwrap();
+    assert!(none.state.is_empty());
+    assert_eq!(format!("{:?}", i.state), format!("{:?}", "c3RhdGU="));
+    let copy = i.clone();
+    assert!(
+        std::ptr::eq(copy.state.as_str(), i.state.as_str()),
+        "a copy shares the text"
+    );
+}
+
+/// A thread's sound in plugin `plugin` of chain `chain`.
+fn audio(chain: u32, plugin: usize) -> Running {
+    Running {
+        chain,
+        plugin: Some(plugin),
+        main: false,
+    }
+}
+
+/// Chains as built.
+fn built_with(chains: &[(u32, Vec<Insert>)]) -> BTreeMap<u32, Built> {
+    chains
+        .iter()
+        .map(|(id, ins)| (*id, chain(ins.clone())))
+        .collect()
+}
+
+/// The chains wanted, as built.
+fn want_of(built: &BTreeMap<u32, Built>) -> BTreeMap<u32, (u16, Vec<Insert>)> {
+    built
+        .iter()
+        .map(|(&id, b)| (id, (b.channels, b.inserts.clone())))
+        .collect()
+}
+
+/// A crash while one plugin processed sound sets that plugin aside
+/// (bypassed), not its chain's others nor other chains.
+#[test]
+fn a_crash_while_one_plugin_processed_sets_only_that_one_aside() {
+    let built = built_with(&[
+        (
+            3,
+            vec![
+                insert("clap:/eq#e", "", false),
+                insert("clap:/rev#r", "", false),
+            ],
+        ),
+        (5, vec![insert("clap:/comp#c", "", false)]),
+    ]);
+    let mut blame = Blame::default();
+    let now = std::time::Instant::now();
+    let (chain, b) = blame
+        .crashed(&[audio(3, 1)], &built, now, CRASH_WINDOW)
+        .expect("blamed");
+    assert_eq!((chain, b.key.as_str(), b.nth), (3, "clap:/rev#r", 0));
+    let mut want = want_of(&built);
+    let notes = blame.apply_to(&mut want);
+    assert!(want[&3].1[1].bypass, "the one that crashed: bypassed");
+    assert!(
+        !want[&3].1[0].bypass && !want[&5].1[0].bypass,
+        "the others run"
+    );
+    assert_eq!(notes.len(), 1);
+    assert!(notes[&3].contains("clap:/rev#r"), "{notes:?}");
+}
+
+/// A crash that can't be tied to one plugin's sound blames none (it counts toward
+/// giving up, as before).
+#[test]
+fn a_crash_not_tied_to_one_plugin_blames_none() {
+    let built = built_with(&[
+        (3, vec![insert("clap:/a#x", "", false)]),
+        (5, vec![insert("clap:/b#y", "", false)]),
+    ]);
+    let mut blame = Blame::default();
+    let now = std::time::Instant::now();
+    let w = CRASH_WINDOW;
+    // Nothing noted (no shared memory, or between blocks).
+    assert_eq!(blame.crashed(&[], &built, now, w), None);
+    // A plugin's window, loading or saving: the chain's main thread.
+    let main = Running {
+        chain: 3,
+        plugin: Some(0),
+        main: true,
+    };
+    assert_eq!(blame.crashed(&[main], &built, now, w), None);
+    // One chain's sound and another's window at once.
+    assert_eq!(blame.crashed(&[audio(5, 0), main], &built, now, w), None);
+    // A chain's processors being replaced (no one plugin), or a chain not built.
+    let swap = Running {
+        chain: 3,
+        plugin: None,
+        main: false,
+    };
+    assert_eq!(blame.crashed(&[swap], &built, now, w), None);
+    assert_eq!(blame.crashed(&[audio(9, 0)], &built, now, w), None);
+    assert!(blame.blamed.is_empty());
+}
+
+/// Several plugins processing at once: not told apart by one crash; the one that was
+/// processing at the crash before too (within the window) is blamed.
+#[test]
+fn several_processing_at_once_blame_the_one_in_both_crashes() {
+    let built = built_with(&[
+        (1, vec![insert("clap:/a#x", "", false)]),
+        (2, vec![insert("clap:/b#y", "", false)]),
+        (3, vec![insert("clap:/c#z", "", false)]),
+    ]);
+    let w = CRASH_WINDOW;
+    let t0 = std::time::Instant::now();
+    let mut blame = Blame::default();
+    assert_eq!(
+        blame.crashed(&[audio(1, 0), audio(2, 0)], &built, t0, w),
+        None
+    );
+    let later = t0 + Duration::from_secs(5);
+    let (chain, b) = blame
+        .crashed(&[audio(2, 0), audio(3, 0)], &built, later, w)
+        .expect("the one in both");
+    assert_eq!((chain, b.key.as_str()), (2, "clap:/b#y"));
+    // Suspects older than the window don't count.
+    let mut blame = Blame::default();
+    assert_eq!(
+        blame.crashed(&[audio(1, 0), audio(2, 0)], &built, t0, w),
+        None
+    );
+    let too_late = t0 + w + Duration::from_secs(1);
+    assert_eq!(
+        blame.crashed(&[audio(2, 0), audio(3, 0)], &built, too_late, w),
+        None
+    );
+}
+
+/// A blamed plugin stays set aside while others are added around it; bypassing it
+/// (and back) or removing it lets it go.
+#[test]
+fn a_blame_lasts_until_the_plugin_is_removed_or_bypassed_and_back() {
+    let built = built_with(&[(
+        3,
+        vec![
+            insert("clap:/a#x", "", false),
+            insert("clap:/b#y", "", false),
+        ],
+    )]);
+    let now = std::time::Instant::now();
+    let mut blame = Blame::default();
+    blame
+        .crashed(&[audio(3, 1)], &built, now, CRASH_WINDOW)
+        .expect("blamed");
+    // Another plugin added before it: still the one set aside.
+    let mut want = want_of(&built);
+    want.get_mut(&3)
+        .unwrap()
+        .1
+        .insert(0, insert("clap:/n#w", "", false));
+    let notes = blame.apply_to(&mut want);
+    assert!(want[&3].1[2].bypass);
+    assert!(!want[&3].1[0].bypass && !want[&3].1[1].bypass);
+    assert!(notes.contains_key(&3));
+    // Bypassed by the strip itself: let go of; turned on again, it runs.
+    let mut want = want_of(&built);
+    want.get_mut(&3).unwrap().1[1].bypass = true;
+    assert!(blame.apply_to(&mut want).is_empty());
+    let mut want = want_of(&built);
+    assert!(blame.apply_to(&mut want).is_empty());
+    assert!(!want[&3].1[1].bypass);
+    // Removed: let go of.
+    blame
+        .crashed(&[audio(3, 1)], &built, now, CRASH_WINDOW)
+        .expect("blamed again");
+    let mut want = want_of(&built);
+    want.get_mut(&3).unwrap().1.remove(1);
+    assert!(blame.apply_to(&mut want).is_empty());
+    assert!(blame.blamed.is_empty());
+}
+
+/// A chain dropped takes its windows with it: a plugin's window toggled after isn't
+/// taken for open (the toggle closed a window that wasn't there).
+#[test]
+fn a_dropped_chains_windows_are_forgotten() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    p.built
+        .lock_ok()
+        .insert(3, chain(vec![insert("clap:/a#x", "s0", false)]));
+    p.windows.lock_ok().insert((3, 1));
+    assert!(p.editor_open(3, 1));
+    let _ = p.apply(&Settings::new(2), false);
+    assert!(!p.editor_open(3, 1));
+}
+
+/// A plugin set aside shows with the strip's errors, but isn't a failure to load: a
+/// plugin added to that strip isn't taken out for it.
+#[test]
+fn a_set_aside_plugin_shows_with_the_errors_but_does_not_refuse_new_ones() {
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from(
+        "/nonexistent/idn-plugin-host",
+    )));
+    p.notes
+        .lock_ok()
+        .insert(3, "clap:/b#y crashed the plugin host".into());
+    p.errors
+        .lock_ok()
+        .insert(5, "clap:/c#z: not a plugin".into());
+    let all = p.errors();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter().any(|e| e["strip"] == strip_name(3)
+            && e["error"].as_str().unwrap_or("").contains("crashed"))
+    );
+    let load = p.load_errors();
+    assert_eq!(load.len(), 1);
+    assert_eq!(load[0]["strip"], strip_name(5));
+}

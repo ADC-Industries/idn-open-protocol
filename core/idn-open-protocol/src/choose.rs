@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_gpu_that_saves_little_gives_way_to_the_cpu() {
-        // Lab 198 on the test card: the GPU path cost more.
+        // On the test card the GPU path cost more.
         let mut c = quick(vec![F64, F32, Mode::Cpu]);
         let logs = run(
             &mut c,

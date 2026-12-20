@@ -507,7 +507,7 @@ fn adapt_target(
     // after. So the need there is the arrivals' lateness and those. (Without them the
     // first settling went to a target a late block couldn't meet: an underrun within
     // seconds, the start guess taken back, and minutes of coming down from it: ±50 ms
-    // jumps in a lane's first seconds, a lab round.)
+    // jumps in a lane's first seconds.)
     let dev_ms = if *timed {
         let dev = shared.dev_rate as f64 / 1000.0;
         let held = rate.as_ref().map_or(0.0, |(src, _, r)| {

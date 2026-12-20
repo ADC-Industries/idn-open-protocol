@@ -263,7 +263,7 @@ pub fn main_at(before: usize) -> ExitCode {
         Some("retry") => simple("retry"),
         Some("join") => {
             // (`--token` and the target's options in any order: `join --state DIR --token T`
-            // took the token for a join code; a lab round.)
+            // took the token for a join code.)
             let (t, rest) = setup::Target::from_args(&mut args);
             match rest
                 .iter()
@@ -699,7 +699,7 @@ fn status() -> std::io::Result<()> {
         v.ndi.map_or("default (speedhq)", |d| d.name()),
         v.precision.map_or("default (exact)", |p| p.setting_name()),
     );
-    // The machine's sample rate and where it came from (§N.40; a lab round: not
+    // The machine's sample rate and where it came from (§N.40; it was not
     // shown).
     if let Some(r) = s.child("audio_rate")
         && let Some(hz) = r.attr("hz").and_then(|v| v.parse::<u32>().ok())
@@ -756,7 +756,7 @@ fn status() -> std::io::Result<()> {
             ),
             (p, _) => format!("{line}, PTP {p}"),
         };
-        // The jitter (lab 508) and a bridge's two time domains.
+        // The jitter and a bridge's two time domains.
         let line = match ca("jitter_ns").as_str() {
             "" => line,
             j => format!("{line}, jitter {j} ns"),

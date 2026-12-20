@@ -378,8 +378,7 @@ impl SiteManager {
     /// From then on they are the API's, as if set there: shown, changed and switched off
     /// there, and a save of another part keeps them (the API's page sends back what it
     /// read). Before, they ran only while nothing was saved and were kept nowhere: the
-    /// first save of anything else, sent without them, switched them off (lab round
-    /// 2026-12). The tokens go to their private file first, as when set through the API;
+    /// first save of anything else, sent without them, switched them off. The tokens go to their private file first, as when set through the API;
     /// not kept (a write error), they run from the start settings this once, and the next
     /// start tries again.
     fn import_remote_once(&self) {

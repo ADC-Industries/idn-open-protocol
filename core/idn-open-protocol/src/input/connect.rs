@@ -66,7 +66,7 @@ impl Worker {
     /// handed over one more picture just after its session was replaced (a router
     /// switched to another source) got the new session's number, and the picture was
     /// shown after the new source's first: 1 switch in 30, 10 in 30 on a busy machine
-    /// (lab 497-C). Here the number is taken first and the flag looked at after: the
+    ///. Here the number is taken first and the flag looked at after: the
     /// flag is set before the number moves on ([`Self::end_link`]), so what a reader
     /// hands over late either has the old number (dropped where it is taken) or finds the
     /// flag set (dropped here).
@@ -464,7 +464,7 @@ impl Worker {
         }
         // (The link before it, of a source a router switched away from: ended first; and
         // that source's rings and their watcher, which went on handing over its pictures
-        // after the new source's first: lab 497-C on one machine.)
+        // after the new source's first, on one machine.)
         self.end_link();
         self.machine = None;
         self.link = link;

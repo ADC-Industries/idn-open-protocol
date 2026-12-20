@@ -131,7 +131,7 @@ fn a_lower_latency_cuts_the_surplus_once() {
 }
 /// A latency raised while playing (a desk's target for a source on this machine grows
 /// with its blocks) plays on without a break: the buffer grows where the sound is quiet,
-/// not by stopping it to refill (lab 374: cut dead mid-wave 0.7 s after a route's return).
+/// not by stopping it to refill (cut dead mid-wave 0.7 s after a route's return).
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_latency_raised_while_playing_plays_on() {

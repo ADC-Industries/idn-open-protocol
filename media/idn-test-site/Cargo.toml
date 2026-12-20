@@ -19,4 +19,4 @@ idn-node = { path = "../idn-node" }
 idn-site-manager = { path = "../idn-site-manager" }
 serde_json = "1"
 # Each Node's settings document, written before it starts (re-exported: `idn_test_site::toml`).
-toml = "0.8"
+toml = "1.2"

@@ -230,7 +230,7 @@ impl Clock {
         let t0 = Instant::now();
         let stamps = frame_stamps(sh, due, t0);
         // The frame's sound is taken from its lanes as at the frame's due moment, not at
-        // the moment this thread got to it (a lab round: a late start read as the
+        // the moment this thread got to it (a late start read as the
         // lanes' sound arriving early, and they never stayed locked).
         idn_open_protocol::audio::block_due(Some(
             idn_open_protocol::ptp::mono_ns()
@@ -434,7 +434,7 @@ impl Clock {
         // (An HDR program always: it is made HDR from its samples.)
         let wanted = sh.outs.program_out.samples_wanted() || sh.outs.program_hdr.is_some();
         // (Not only while it is shared there: with nothing taking it at all, a 2160p
-        // program was read back each frame for nobody, 6-12 ms of the frame, lab 350.)
+        // program was read back each frame for nobody, 6-12 ms of the frame.)
         // The multiview takes its program tile shrunk on the GPU (`program_small_on_gpu`):
         // it needs none of it here either.
         g.gpu_only = !wanted;
@@ -447,7 +447,7 @@ impl Clock {
         // straight into it, not into this memory first (§E.26).
         // `IDN_SWITCHER_RING_READ=0`: into this memory as before (to compare).
         // Not while a recorder takes the program on the GPU: read into the ring on one
-        // memory, the program is neither there nor in this memory for it (lab 348-A).
+        // memory, the program is neither there nor in this memory for it.
         let ring_only = wanted
             && sh.outs.program_hdr.is_none()
             && multiview_idle
@@ -672,7 +672,7 @@ impl Clock {
             && self.k.is_multiple_of(every)
         {
             // The program at its tile's size: on the GPU, shrunk there and read back (the
-            // whole 2160p program was read back every frame for it, lab 381); else scaled
+            // whole 2160p program was read back every frame for it); else scaled
             // here (the multiview's thread gets no 4K picture to copy). (Its largest
             // program tile's; none: a small one, for the API's look at it.)
             let layout = layout_of(sh, inputs);
@@ -864,7 +864,7 @@ fn spawn_scene_worker(sh: &Arc<Shared>, drawer: SceneDrawer) {
 
 /// The multiview drawn on a thread of its own: its tiles (each input's newest picture
 /// scaled to its tile) took 30-140 ms of a 2160p frame on this one, the program's frames
-/// late meanwhile (lab 381). One waiting at most: one that comes while it draws goes.
+/// late meanwhile. One waiting at most: one that comes while it draws goes.
 fn spawn_multiview_worker(sh: &Arc<Shared>) -> std::sync::mpsc::SyncSender<MultiviewJob> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<MultiviewJob>(1);
     let shared = Arc::downgrade(sh);
@@ -1369,7 +1369,7 @@ pub(super) fn monitor_frame(
     }
     if received {
         // Stamped with the frame's due moment, as the program's sound is (at the send's
-        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms, a lab round).
+        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms).
         let _ = sh.monitor.monitor_net.send_audio(
             AudioBlock::shared(sh.rate(), ch.clone()),
             AudioOptions {

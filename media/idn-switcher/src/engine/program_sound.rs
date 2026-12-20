@@ -101,7 +101,7 @@ impl ProgramSound {
                     latency_ms,
                     max_correction_ppm: 1000.0,
                     // (Its level is in the program's stamps: never stepped once ~7 s
-                    // after a cut, lab 467-B.)
+                    // after a cut.)
                     keep_start_level: true,
                     ..Default::default()
                 }));

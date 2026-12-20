@@ -182,7 +182,7 @@ pub struct Heard {
 /// The asked side (A): the exchange after the request `hello` (`idn_pair`, version 3):
 /// A commits to its nonce, B sends its own, A reveals; both compute the code. After A's
 /// accept comes B's last word, `idn_pair_done ok="true|false"` ([`confirmed`]): A keeps
-/// the link only once B's person confirmed the code too (lab 484-A and 499-A).
+/// the link only once B's person confirmed the code too.
 pub fn hear(
     s: &mut TcpStream,
     hello: &Element,

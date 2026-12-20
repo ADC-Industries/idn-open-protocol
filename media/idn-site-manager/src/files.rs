@@ -5,26 +5,58 @@
 //! redb, where the folder is the store.
 //!
 //! A folder's store is registered while its Site Manager runs ([`register`], ended by
-//! [`unregister`]); a write in a folder with none (a test's panel, `--setup`) sends nothing.
+//! [`unregister`]; or [`keep_store`], ended when its guard is dropped); a write in a folder
+//! with none (a test's panel, `--setup`) sends nothing.
 
 use idn_common::sync::LockOk as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The running Site Managers' folders and their stores.
-static STORES: Mutex<Vec<(PathBuf, idn_store::Store)>> = Mutex::new(Vec::new());
+/// The running Site Managers' folders and their stores, each with the number its
+/// registration was given.
+static STORES: Mutex<Vec<(PathBuf, idn_store::Store, u64)>> = Mutex::new(Vec::new());
 
-/// `dir`'s store, while its Site Manager runs.
-pub(crate) fn register(dir: &Path, store: &idn_store::Store) {
+/// The number the next registration is given.
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+/// `dir`'s store, while its Site Manager runs. Returns the registration's number.
+pub(crate) fn register(dir: &Path, store: &idn_store::Store) -> u64 {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut s = STORES.lock_ok();
-    s.retain(|(d, _)| d != dir);
-    s.push((dir.to_owned(), store.clone()));
+    s.retain(|(d, _, _)| d != dir);
+    s.push((dir.to_owned(), store.clone(), id));
+    id
 }
 
 /// `dir`'s store let go (its Site Manager stopping: the database closes with its last
 /// handle).
 pub(crate) fn unregister(dir: &Path) {
-    STORES.lock_ok().retain(|(d, _)| d != dir);
+    STORES.lock_ok().retain(|(d, _, _)| d != dir);
+}
+
+/// A store registered for its folder while this is held ([`keep_store`]); dropped, let go.
+/// Only that registration: one made since for the same folder (the Site Manager started
+/// again while the one before is still being let go) stays.
+pub(crate) struct StoreKept {
+    dir: PathBuf,
+    id: u64,
+}
+
+impl Drop for StoreKept {
+    fn drop(&mut self) {
+        STORES
+            .lock_ok()
+            .retain(|(d, _, id)| !(d == &self.dir && *id == self.id));
+    }
+}
+
+/// `dir`'s store registered ([`register`]) until the guard is dropped.
+pub(crate) fn keep_store(dir: &Path, store: &idn_store::Store) -> StoreKept {
+    StoreKept {
+        dir: dir.to_owned(),
+        id: register(dir, store),
+    }
 }
 
 /// `dir`'s store, while its Site Manager runs.
@@ -32,8 +64,17 @@ pub(crate) fn store_of(dir: &Path) -> Option<idn_store::Store> {
     STORES
         .lock_ok()
         .iter()
-        .find(|(d, _)| d == dir)
-        .map(|(_, s)| s.clone())
+        .find(|(d, _, _)| d == dir)
+        .map(|(_, s, _)| s.clone())
+}
+
+/// Whether a Site Manager of this process runs on folder `dir` (its store registered),
+/// however either path is spelled.
+pub(crate) fn runs_in(dir: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let dirs: Vec<PathBuf> = STORES.lock_ok().iter().map(|(d, _, _)| d.clone()).collect();
+    let want = canonical(dir);
+    dirs.iter().any(|d| canonical(d) == want)
 }
 
 /// Voice's stores (by Voice's folder) while Voice runs: a site backup copies an open one

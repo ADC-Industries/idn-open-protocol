@@ -326,7 +326,7 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
 fn client_config(trust: &Trust) -> Result<Arc<rustls::ClientConfig>, Error> {
     // (ring's own, as `idn_open_protocol::secure::crypto_provider` is: this crate depends
     // on nothing of IDN's but idn-pin, for the phone builds.)
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = idn_pin::crypto_provider();
     let verifier = pinned(trust, provider.clone())?;
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

@@ -123,7 +123,7 @@ polkit.addRule(function (action, subject) {{
     )
 }
 
-/// A system file written, its folder made if the system has none (a lab round: a
+/// A system file written, its folder made if the system has none (a
 /// machine without udev had no /etc/udev/rules.d), an error naming the file.
 #[cfg(target_os = "linux")]
 fn write_conf(path: &str, text: &str) -> io::Result<()> {
@@ -173,14 +173,14 @@ pub fn install() -> io::Result<()> {
     )?;
     write_conf(UINPUT_MODULE, "uinput\n")?;
     // The unit's extra groups (SupplementaryGroups= below) made where a minimal system has
-    // none (a lab round: the service didn't start without them).
+    // none (the service didn't start without them).
     for g in ["render", "video", "audio", "dialout"] {
         let _ = sh("groupadd", &["-f", "--system", g]);
     }
     let _ = sh("modprobe", &["uinput"]);
     let _ = sh("udevadm", &["control", "--reload"]);
     let _ = sh("udevadm", &["trigger", "--name-match=uinput"]);
-    // Asked quietly (a lab round: "id: 'idn-node': no such user" printed before it
+    // Asked quietly ("id: 'idn-node': no such user" printed before it
     // was made).
     let has_user = {
         use idn_common::cmd::RunWithin as _;

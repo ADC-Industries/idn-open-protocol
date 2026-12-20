@@ -297,7 +297,7 @@ impl Output {
         };
         // Sent by `send` either way: a compressed picture with its picture on the GPU
         // went as `send_coded`, without it, and the switcher's input of a file got
-        // neither samples nor the GPU's picture (lab 321-B, 321-C).
+        // neither samples nor the GPU's picture.
         if let Some(c) = f.coded {
             self.sender.note_coded(&m, c);
         }

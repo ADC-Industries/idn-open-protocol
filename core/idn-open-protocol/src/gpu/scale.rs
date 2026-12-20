@@ -6,7 +6,7 @@ use super::*;
 // Shrinking a picture on the GPU by whole factors: each sample the rounded mean of its
 // block, as the CPU's area scaling gives it (`scale::area`), for a receiver that asks for a
 // smaller picture (the 640-wide proxy) of one that is on the GPU: shrunk and encoded there
-// with no picture read back (lab 349: a proxy of a 2160p program read it back each frame).
+// with no picture read back (a proxy of a 2160p program read it back each frame).
 
 pub(super) const SHRINK_WGSL: &str = r#"
 struct Plane { src_off: u32, src_row: u32, dst_off: u32, dst_row: u32, width: u32, rows: u32, fx: u32, fy: u32 };

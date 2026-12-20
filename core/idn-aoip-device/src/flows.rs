@@ -3,7 +3,7 @@
 //!
 //! Placement follows what netaudio checks: a transmit record's data outside every record;
 //! a receive record's data after its own pointer list and before the next record (lab
-//! 525-B). A configured flow keeps the name it was given (lab 525-C).
+//! 525-B). A configured flow keeps the name it was given.
 
 use crate::device::Device;
 use crate::flowctl::{TxFlow, TxFlows};

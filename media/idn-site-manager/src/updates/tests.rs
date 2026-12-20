@@ -1,0 +1,713 @@
+use super::*;
+
+/// A way standing in for the LAN or the link: its machines, what it was sent.
+pub(crate) struct FakeWay {
+    pub(crate) name: &'static str,
+    pub(crate) machines: Mutex<Vec<(String, UpdateFacts)>>,
+    pub(crate) sent: Mutex<Vec<String>>,
+    pub(crate) refuse: Option<String>,
+    /// The machines whose held offer it was told to withdraw.
+    pub(crate) withdrawn: Mutex<Vec<String>>,
+    /// The machines it reaches now (`connected`).
+    pub(crate) connected: Mutex<Vec<String>>,
+    /// Gives no answer to a send (`Some(sent)`: whether it went out first).
+    pub(crate) silent: Mutex<Option<bool>>,
+}
+
+impl UpdateWay for FakeWay {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn machines(&self) -> Vec<(String, UpdateFacts)> {
+        self.machines.lock_ok().clone()
+    }
+    fn connected(&self, fp: &str) -> bool {
+        self.connected.lock_ok().iter().any(|f| f == fp)
+    }
+    fn send(&self, fp: &str, _: &Release, _: &str, _: &str, _: &str) -> Tried<()> {
+        if let Some(why) = &self.refuse {
+            return Tried::Refused(why.clone());
+        }
+        if let Some(sent) = *self.silent.lock_ok() {
+            return Tried::NoAnswer {
+                why: "the machine didn't answer".into(),
+                sent,
+            };
+        }
+        self.sent.lock_ok().push(fp.to_owned());
+        Tried::Taken(())
+    }
+    fn rollback(&self, fp: &str, _: &str) -> io::Result<()> {
+        self.sent.lock_ok().push(format!("rollback {fp}"));
+        Ok(())
+    }
+    fn withdraw(&self, fp: &str, _: &str) {
+        self.withdrawn.lock_ok().push(fp.to_owned());
+    }
+}
+
+fn fake(name: &'static str, machines: &[(&str, &str, &str)]) -> Arc<FakeWay> {
+    Arc::new(FakeWay {
+        name,
+        machines: Mutex::new(
+            machines
+                .iter()
+                .map(|(fp, n, c)| {
+                    (
+                        fp.to_string(),
+                        UpdateFacts {
+                            name: n.to_string(),
+                            carrier: c.to_string(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        sent: Mutex::default(),
+        refuse: None,
+        withdrawn: Mutex::default(),
+        connected: Mutex::default(),
+        silent: Mutex::default(),
+    })
+}
+
+/// A signed release of `product` `version` kept in a manager's folder, its key trusted.
+fn with_release(dir: &Path, product: &str, version: &str) -> Arc<Updates> {
+    let key = dir.join("release.key");
+    let public = release::keygen(&key, None).unwrap();
+    let base = product.split('@').next().unwrap_or(product);
+    release::write_carrier_keys(dir, &[(base.to_owned(), public)]).unwrap();
+    let pkg = dir.join("pkg.bin");
+    std::fs::write(&pkg, b"package").unwrap();
+    let out = dir.join("r.idnrelease");
+    release::make(
+        &key,
+        None,
+        product,
+        version,
+        "a test",
+        &[(release::platform(), pkg)],
+        &out,
+    )
+    .unwrap();
+    let a = Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let u = Updates::new(dir, a, test_store(dir));
+    u.add_release(&out, "test").unwrap();
+    u
+}
+
+/// A store of its own for a test's manager, in its folder (not `site.redb`, which a
+/// test may open beside it).
+fn test_store(dir: &Path) -> idn_store::Store {
+    idn_store::Store::open_redb(&dir.join("updates-test.redb")).unwrap()
+}
+
+/// One manager over both ways (E7): a machine on both is sent it on the LAN, one on
+/// the link only there; another carrier's or a pinned one isn't; rollback goes the
+/// way the machine is reached.
+#[test]
+fn one_manager_over_both_ways() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-ways");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("bb", "Lobby", "other-app"),
+        ],
+    );
+    let link = fake(
+        "link",
+        &[
+            ("aa", "aa-link", "example-player"),
+            ("cc", "Booth", "example-player"),
+            ("dd", "Pinned", "example-player"),
+        ],
+    );
+    u.set_lan(lan.clone());
+    u.set_link(link.clone());
+    u.set_pin("dd", true, "test").unwrap();
+    let o = u
+        .offer("example-player", "2.0.0", "all", "now", "test")
+        .unwrap();
+    assert_eq!(o.machines, ["Stage PC", "Booth"]);
+    // (Booth: known to the link, not connected now. Held, and the answer says so.)
+    assert_eq!(o.held, ["Booth"]);
+    assert_eq!(
+        o.refused,
+        [(
+            "Lobby".to_owned(),
+            "carried by other-app, not example-player: its releases only".to_owned()
+        )]
+    );
+    assert_eq!(*lan.sent.lock_ok(), ["aa"]);
+    assert_eq!(*link.sent.lock_ok(), ["cc"]);
+    // Named: another carrier's is an error with its name; a pinned one is sent it.
+    let e = u
+        .offer("example-player", "2.0.0", "machine:bb", "now", "test")
+        .unwrap_err();
+    assert!(
+        e.to_string().starts_with("Lobby: carried by other-app"),
+        "{e}"
+    );
+    let o = u
+        .offer("example-player", "2.0.0", "machine:dd", "now", "test")
+        .unwrap();
+    assert_eq!(o.machines, ["Pinned"]);
+    // Neither way: nothing.
+    let o = u
+        .offer("example-player", "2.0.0", "machine:ee", "now", "test")
+        .unwrap();
+    assert_eq!(o, Offered::default());
+    u.rollback("cc", "test").unwrap();
+    assert_eq!(link.sent.lock_ok().last().unwrap(), "rollback cc");
+    assert_eq!(
+        u.rollback("ee", "test").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+/// A machine reached both ways is offered by its link record's tag (the LAN's facts
+/// have none), and rolled back on the LAN with what the link
+/// held for it withdrawn (2b-5).
+#[test]
+fn tags_and_rollback_across_the_ways() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-tags");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake("lan", &[("aa", "Stage PC", "example-player")]);
+    let link = fake(
+        "link",
+        &[
+            ("aa", "aa-link", "example-player"),
+            ("cc", "Booth", "example-player"),
+        ],
+    );
+    for (fp, f) in link.machines.lock_ok().iter_mut() {
+        if fp == "aa" {
+            f.tags.insert("plant".into(), "PD".into());
+        }
+    }
+    u.set_lan(lan.clone());
+    u.set_link(link.clone());
+    let o = u
+        .offer("example-player", "2.0.0", "tag:plant=PD", "now", "test")
+        .unwrap();
+    assert_eq!(o.machines, ["Stage PC"]);
+    assert_eq!(*lan.sent.lock_ok(), ["aa"]);
+    assert!(link.sent.lock_ok().is_empty());
+    link.withdrawn.lock_ok().clear();
+    u.rollback("aa", "test").unwrap();
+    assert_eq!(lan.sent.lock_ok().last().unwrap(), "rollback aa");
+    assert_eq!(*link.withdrawn.lock_ok(), ["aa"]);
+}
+
+/// The staged rollout through the same ways: the first machine, then the rest once
+/// its way says it is done; refusals said in the job.
+#[test]
+fn a_staged_rollout_over_both_ways() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-staged");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake("lan", &[("aa", "Stage PC", "example-player")]);
+    let link = fake(
+        "link",
+        &[
+            ("cc", "Booth", "example-player"),
+            ("bb", "Lobby", "other-app"),
+        ],
+    );
+    u.set_lan(lan.clone());
+    u.set_link(link.clone());
+    let to = ["aa", "bb", "cc"].map(String::from).to_vec();
+    let j = u
+        .start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    assert_eq!(j["state"], "first");
+    assert_eq!(j["first"], "aa");
+    assert_eq!(j["waiting"], json!(["cc"]));
+    let states: Vec<&str> = j["sent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["refused", "sent"]);
+    // Not done yet: waits.
+    u.tick();
+    assert!(link.sent.lock_ok().is_empty());
+    lan.machines.lock_ok()[0].1.update = Some(("done".into(), "2.0.0".into()));
+    u.tick();
+    assert_eq!(*link.sent.lock_ok(), ["cc"]);
+    let s = u.state();
+    assert_eq!(s["job"]["state"], "sent");
+    assert_eq!(s["job"]["sent"][2]["state"], "held for the link");
+    // Every machine refused: the reasons, each once.
+    let e = u
+        .start(
+            "example-player",
+            "2.0.0",
+            vec!["bb".into()],
+            "now",
+            true,
+            "test",
+        )
+        .unwrap_err();
+    assert_eq!(
+        e,
+        "carried by other-app, not example-player: its releases only"
+    );
+    assert_eq!(all_refused(&[]), "choose the machines");
+}
+
+/// The LAN gives no answer (a lab check): a machine whose link is connected is offered
+/// it there, and the answer says which way; one with no link is "unanswered", not
+/// refused, until what it reports settles it. The offer's audit entry comes first,
+/// then one a machine with its way.
+#[test]
+fn no_answer_on_the_lan_goes_by_the_link() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-fallback");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("bb", "Lobby", "example-player"),
+        ],
+    );
+    let link = fake("link", &[("aa", "aa-link", "example-player")]);
+    link.connected.lock_ok().push("aa".into());
+    *lan.silent.lock_ok() = Some(true);
+    u.set_lan(lan.clone());
+    u.set_link(link.clone());
+    let audit: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::default();
+    let a = audit.clone();
+    u.set_audit(Arc::new(
+        move |_: &str, fp: &str, action: &str, d: Value| {
+            a.lock_ok().push((fp.to_owned(), action.to_owned(), d));
+        },
+    ));
+    let o = u
+        .offer("example-player", "2.0.0", "all", "now", "test")
+        .unwrap();
+    assert_eq!(o.machines, ["Stage PC"]);
+    assert_eq!(o.via["Stage PC"], "link");
+    assert!(o.held.is_empty(), "its link is connected: {:?}", o.held);
+    assert_eq!(o.unanswered, ["Lobby"]);
+    assert!(o.refused.is_empty(), "{:?}", o.refused);
+    assert!(lan.sent.lock_ok().is_empty());
+    assert_eq!(*link.sent.lock_ok(), ["aa"]);
+    let entries = audit.lock_ok().clone();
+    let actions: Vec<&str> = entries.iter().map(|(_, a, _)| a.as_str()).collect();
+    assert_eq!(
+        actions,
+        ["update.offer", "update.delivery", "update.delivery"]
+    );
+    let of = |fp: &str| {
+        entries
+            .iter()
+            .find(|(f, a, _)| f == fp && a == "update.delivery")
+            .map(|(_, _, d)| d.clone())
+            .unwrap()
+    };
+    assert_eq!(of("aa")["via"], "link");
+    assert_eq!(of("aa")["result"], "held for the link");
+    assert_eq!(of("bb")["via"], "lan");
+    assert_eq!(of("bb")["result"], "unanswered");
+    // Nothing reported yet: still waited for.
+    u.tick();
+    assert_eq!(audit.lock_ok().len(), 3);
+    // Its report of the version offered settles it, once.
+    lan.machines.lock_ok()[1].1.update = Some(("installing".into(), "2.0.0".into()));
+    u.tick();
+    let last = audit.lock_ok().last().unwrap().clone();
+    assert_eq!(
+        (last.0.as_str(), last.1.as_str()),
+        ("bb", "update.delivery")
+    );
+    assert_eq!(last.2["result"], "sent");
+    assert_eq!(last.2["settled"], true);
+    u.tick();
+    assert_eq!(audit.lock_ok().len(), 4, "settled once");
+}
+
+/// A machine whose carrier is installing one, or on the stable track for a beta
+/// release, is refused alike whichever way reaches it.
+#[test]
+fn refusals_are_one_rule() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-rule");
+    let u = with_release(&dir, "example-player@beta", "2.1.0-Beta1");
+    let r = u.open("example-player", "2.1.0-Beta1").unwrap();
+    let facts = |update: Option<(&str, &str)>| UpdateFacts {
+        name: "PC".into(),
+        carrier: "example-player".into(),
+        update: update.map(|(s, v)| (s.to_owned(), v.to_owned())),
+        tags: BTreeMap::new(),
+    };
+    let why = u.refusal("aa", &facts(None), &r).unwrap();
+    assert_eq!(
+        why,
+        format!(
+            "a {} release, and the machine is on the {} track",
+            release::BETA,
+            release::STABLE
+        )
+    );
+    let none = UpdateFacts::default();
+    assert!(
+        u.refusal("aa", &none, &r)
+            .unwrap()
+            .starts_with("no carrier registered")
+    );
+    let report = Element::new("idn_node_report")
+        .with_attr("name", "PC")
+        .with_child(
+            Element::new("update")
+                .with_attr("managed_by", "example-player")
+                .with_attr("state", "installing")
+                .with_attr("version", "2.0.0"),
+        );
+    let f = facts_of_report(&report);
+    assert_eq!(f.update, Some(("installing".into(), "2.0.0".into())));
+    assert_eq!(managed_by_of(&report).as_deref(), Some("example-player"));
+}
+
+#[test]
+fn versions_as_names_and_pieces_by_token() {
+    for v in ["0.3.0", "0.3.0-rv9", "1.0.0+build.5", "v2_beta"] {
+        assert!(release::safe_version(v), "{v}");
+    }
+    for v in ["", "../x", "a/b", ".hidden", "a b", "x\\y"] {
+        assert!(!release::safe_version(v), "{v}");
+    }
+    let dir = idn_common::testing::TempDir::new("idn-site-updates");
+    let a = Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let u = Updates::new(&dir, a, test_store(&dir));
+    // Uploads in order only.
+    u.upload_piece(0, b"abc").unwrap();
+    assert!(u.upload_piece(10, b"x").is_err());
+    u.upload_piece(3, b"def").unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("releases").join("upload.part")).unwrap(),
+        b"abcdef"
+    );
+    // Not a release: refused, and gone.
+    assert!(u.upload_done("test").is_err());
+    assert!(!dir.join("releases").join("upload.part").exists());
+    let later = Instant::now() + Duration::from_secs(60);
+    const P: &str = "example-player";
+    u.tokens
+        .lock_ok()
+        .insert("t1".into(), (P.into(), "0.3.0".into(), later));
+    u.tokens.lock_ok().insert(
+        "t0".into(),
+        (
+            P.into(),
+            "0.3.0".into(),
+            Instant::now() - Duration::from_millis(1),
+        ),
+    );
+    // No token, a wrong one, another version's, another product's, an expired one.
+    for (p, v, t) in [
+        (P, "0.3.0", ""),
+        (P, "0.3.0", "t2"),
+        (P, "0.2.0", "t1"),
+        ("other-app", "0.3.0", "t1"),
+        (P, "0.3.0", "t0"),
+    ] {
+        assert_eq!(
+            u.piece(p, v, "linux-x86_64", 0, 10, t),
+            Err("403 Forbidden"),
+            "{p} {v} {t}"
+        );
+    }
+    // The right token: then whether the release is here.
+    assert_eq!(
+        u.piece(P, "0.3.0", "linux-x86_64", 0, 10, "t1"),
+        Err("404 Not Found")
+    );
+    // A new token drops the expired ones, the others kept.
+    let t = u.new_token(P, "0.3.0");
+    let tokens = u.tokens.lock_ok();
+    assert!(tokens.contains_key(&t) && tokens.contains_key("t1"));
+    assert!(!tokens.contains_key("t0"));
+}
+
+/// A staged rollout's release can't be removed while the rest wait; one gone all the
+/// same (its files taken away) stops the rollout with the rest said, where it said
+/// "sent" with them never sent.
+#[test]
+fn a_rollout_whose_release_goes() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-gone");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("cc", "Booth", "example-player"),
+        ],
+    );
+    u.set_lan(lan.clone());
+    let to = vec!["aa".to_owned(), "cc".to_owned()];
+    let j = u
+        .start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    assert_eq!(j["state"], "first");
+    let e = u
+        .remove_release("example-player", "2.0.0", "test")
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    std::fs::remove_dir_all(dir.join("releases")).unwrap();
+    lan.machines.lock_ok()[0].1.update = Some(("done".into(), "2.0.0".into()));
+    u.tick();
+    let job = u.job();
+    assert_eq!(job["state"], "stopped: the release is gone", "{job}");
+    assert_eq!(job["sent"][1]["fingerprint"], "cc", "{job}");
+    assert_eq!(job["sent"][1]["ok"], false, "{job}");
+    assert_eq!(*lan.sent.lock_ok(), ["aa"]);
+}
+
+/// The rollout under way is kept in the store: a manager made again (a restart) goes
+/// on with it, the rest sent once the first is done (it was in memory only).
+#[test]
+fn a_rollout_goes_on_after_a_restart() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-kept");
+    let made = with_release(&dir, "example-player", "2.0.0");
+    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("cc", "Booth", "example-player"),
+        ],
+    );
+    let u = Updates::new(&dir, made.authority.clone(), store.clone());
+    u.set_lan(lan.clone());
+    let to = vec!["aa".to_owned(), "cc".to_owned()];
+    u.start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    drop(u);
+    let again = Updates::new(&dir, made.authority.clone(), store);
+    again.set_lan(lan.clone());
+    assert_eq!(again.job()["state"], "first");
+    assert_eq!(again.job()["waiting"], json!(["cc"]));
+    lan.machines.lock_ok()[0].1.update = Some(("done".into(), "2.0.0".into()));
+    again.tick();
+    assert_eq!(*lan.sent.lock_ok(), ["aa", "cc"]);
+    assert_eq!(again.job()["state"], "sent");
+}
+
+/// A rollout taken up again after a restart keeps only the life its pieces' token had
+/// left, not a fresh day each start.
+#[test]
+fn a_rollouts_token_keeps_only_the_life_it_had_left() {
+    let start = 1_765_000_000_000;
+    let day = TOKEN_FOR.as_millis() as i64;
+    assert_eq!(
+        token_left(start, start + 3_600_000),
+        Some(TOKEN_FOR - Duration::from_secs(3600))
+    );
+    assert_eq!(token_left(start, start + day), None);
+    assert_eq!(token_left(start, start + 30 * day), None, "a month on");
+    assert_eq!(
+        token_left(start, start - day),
+        Some(TOKEN_FOR),
+        "a clock set back"
+    );
+}
+
+/// A machine pinned while a staged rollout waits on its first machine isn't sent the
+/// release once the first is done.
+#[test]
+fn a_machine_pinned_during_a_staged_rollout_is_held_back() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-pin-staged");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("cc", "Booth", "example-player"),
+        ],
+    );
+    u.set_lan(lan.clone());
+    let to = vec!["aa".to_owned(), "cc".to_owned()];
+    u.start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    u.set_pin("cc", true, "test").unwrap();
+    lan.machines.lock_ok()[0].1.update = Some(("done".into(), "2.0.0".into()));
+    u.tick();
+    assert_eq!(*lan.sent.lock_ok(), ["aa"]);
+    assert!(u.job().to_string().contains("pinned"), "{}", u.job());
+}
+
+/// While the rest are sent, the kept rollout still lists each not yet sent: a stop then
+/// (the kept job as it was) goes on at the next start and sends them (
+/// it was kept "sent" with none waiting before any was sent).
+#[test]
+fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
+    /// A LAN way that notes the kept rollout as the rest's first send starts.
+    struct Peek {
+        way: Arc<FakeWay>,
+        store: idn_store::Store,
+        kept: Mutex<Option<Vec<u8>>>,
+    }
+    impl UpdateWay for Peek {
+        fn name(&self) -> &'static str {
+            self.way.name()
+        }
+        fn machines(&self) -> Vec<(String, UpdateFacts)> {
+            self.way.machines()
+        }
+        fn connected(&self, fp: &str) -> bool {
+            self.way.connected(fp)
+        }
+        fn send(&self, fp: &str, r: &Release, t: &str, w: &str, b: &str) -> Tried<()> {
+            if fp != "aa" {
+                let job = self.store.read(|x| x.get(JOB, "job")).unwrap();
+                let mut kept = self.kept.lock_ok();
+                if kept.is_none() {
+                    *kept = job;
+                }
+            }
+            self.way.send(fp, r, t, w, b)
+        }
+        fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
+            self.way.rollback(fp, by)
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-cut-short");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let machines = [
+        ("aa", "Stage PC", "example-player"),
+        ("cc", "Booth", "example-player"),
+    ];
+    let lan = Arc::new(Peek {
+        way: fake("lan", &machines),
+        store: u.store.clone(),
+        kept: Mutex::default(),
+    });
+    u.set_lan(lan.clone());
+    let to = vec!["aa".to_owned(), "cc".to_owned()];
+    u.start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    lan.way.machines.lock_ok()[0].1.update = Some(("done".into(), "2.0.0".into()));
+    u.tick();
+    assert_eq!(u.job()["state"], "sent");
+    // What a stop in the middle of the send would have left kept.
+    let kept = lan
+        .kept
+        .lock_ok()
+        .take()
+        .expect("the store read as cc was sent");
+    let job: Job = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(job.rest, ["cc"], "cc still waiting while it is sent");
+    assert_eq!(job.state, SENDING);
+    u.store
+        .write(|w| w.insert(JOB, "job", kept.as_slice()))
+        .unwrap();
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone());
+    let lan = fake("lan", &machines);
+    again.set_lan(lan.clone());
+    assert_eq!(again.job()["waiting"], json!(["cc"]));
+    again.tick();
+    assert_eq!(
+        *lan.sent.lock_ok(),
+        ["cc"],
+        "the rest sent after the restart"
+    );
+    assert_eq!(again.job()["state"], "sent");
+    assert_eq!(again.job()["waiting"], json!([]));
+}
+
+/// A rollout taken up after a restart waits for a machine of its rest that hasn't
+/// reported yet (the LAN lists one once it reports) and sends it then: it was said "no
+/// longer reachable" at the first tick.
+#[test]
+fn a_rollout_after_a_restart_waits_for_machines_not_listed_yet() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-not-listed");
+    let u = with_release(&dir, "example-player", "2.0.0");
+    let lan = fake(
+        "lan",
+        &[
+            ("aa", "Stage PC", "example-player"),
+            ("cc", "Booth", "example-player"),
+        ],
+    );
+    u.set_lan(lan);
+    let to = vec!["aa".to_owned(), "cc".to_owned()];
+    u.start("example-player", "2.0.0", to, "now", true, "test")
+        .unwrap();
+    // What a stop while the rest were sent leaves kept: cc still waiting.
+    {
+        let mut g = u.job.lock_ok();
+        let j = g.as_mut().unwrap();
+        j.first = None;
+        j.state = SENDING.into();
+        u.keep_job(Some(&*j));
+    }
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone());
+    // Only aa has reported since the restart.
+    let lan = fake("lan", &[("aa", "Stage PC", "example-player")]);
+    again.set_lan(lan.clone());
+    again.tick();
+    assert!(lan.sent.lock_ok().is_empty());
+    assert_eq!(again.job()["state"], SENDING);
+    assert_eq!(again.job()["waiting"], json!(["cc"]));
+    lan.machines.lock_ok().push((
+        "cc".to_owned(),
+        UpdateFacts {
+            name: "Booth".into(),
+            carrier: "example-player".into(),
+            ..Default::default()
+        },
+    ));
+    again.tick();
+    assert_eq!(*lan.sent.lock_ok(), ["cc"]);
+    assert_eq!(again.job()["state"], "sent");
+    assert_eq!(again.job()["waiting"], json!([]));
+}
+
+/// The pins live in the site's store: the file a Site Manager
+/// from before kept is moved in once and removed, a pin lands in the store, a restart
+/// reads it back; a file that can't be read stays an error, left in place.
+#[test]
+fn the_pins_move_into_the_store() {
+    let dir = idn_common::testing::TempDir::new("idn-site-updates-pins");
+    let a = Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    std::fs::write(dir.join(PINS), br#"{"pinned": ["dd"]}"#).unwrap();
+    let open = || idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+    {
+        let u = Updates::new(&dir, a.clone(), open());
+        assert!(!dir.join(PINS).exists(), "moved, the file gone");
+        assert_eq!(u.pins().unwrap(), ["dd"]);
+        u.set_link(fake("link", &[("ee", "Booth", "example-player")]));
+        u.set_pin("ee", true, "test").unwrap();
+        u.set_pin("dd", false, "test").unwrap();
+        assert!(!dir.join(PINS).exists(), "never a file again");
+    }
+    let u = Updates::new(&dir, a.clone(), open());
+    assert_eq!(u.pins().unwrap(), ["ee"], "read back after a restart");
+    drop(u);
+    // A damaged file where the store has none: an error, left in place.
+    let other = idn_common::testing::TempDir::new("idn-site-updates-pins-bad");
+    std::fs::write(other.join(PINS), b"{not json").unwrap();
+    let u = Updates::new(&other, a, test_store(&other));
+    let e = u.pins().unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+    assert!(other.join(PINS).exists());
+    // Mended, it moves in at the next look.
+    std::fs::write(other.join(PINS), br#"{"pinned": ["ff"]}"#).unwrap();
+    assert_eq!(u.pins().unwrap(), ["ff"]);
+    assert!(!other.join(PINS).exists());
+}

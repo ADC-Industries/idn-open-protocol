@@ -55,7 +55,7 @@ fn dial(port: u16, secure: Option<&SecureConfig>, sink: Sink) -> io::Result<Link
     )
 }
 
-/// Lab items 55 and 58: being behind shows as round-trip time above the path's floor.
+/// Being behind shows as round-trip time above the path's floor.
 #[test]
 fn queueing_delay_is_the_round_trip_above_its_floor() {
     assert_eq!(super::queueing(300, 300), 0);
@@ -81,7 +81,7 @@ fn the_round_trip_floor_follows_a_slower_path() {
     assert_eq!(f.update(2_000, at(23)), 2_000);
 }
 
-/// Lab item 58: skipping grows with the delay instead of switching on at a line.
+/// Skipping grows with the delay instead of switching on at a line.
 #[test]
 fn video_is_skipped_in_proportion_to_the_delay() {
     assert_eq!(super::skip_share(100_000, 150_000), 0.0);

@@ -35,6 +35,53 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.39-Beta74] — 2026-12-19 (pre-release)
+
+### Added
+- Node.js binding (`@adc-industries/idn-site-manager`): an endpoint's store in Postgres.
+  `new Endpoint({ …, store: { url, schema?, ca?, migrate? } })` keeps that endpoint's
+  tables in the application's database (`schema` defaults to `idn`; one per endpoint)
+  instead of the database file in `dataDir`. The addon is now built with the Postgres
+  store. Without `store`, nothing changes.
+  The package carries the store's SQL (`migrations/postgres/`) for an application that
+  runs the migrations itself.
+- The state folder's files kept in Postgres (the site CA's private keys among them) can
+  be sealed under a key the application gives, so a copy of the database alone doesn't
+  give them away: `store: { …, key, keyOld? }` in the Node.js binding (32 bytes as 64 hex
+  digits), `idn_store::PgConfig::files_key` in Rust. Rows already there are sealed at the
+  next start; a new key beside the old seals them again; the old key alone opens them
+  for good. Without the key they were sealed under, the start fails saying so. The
+  store's other tables are kept as before. A Site Manager that takes its store from the
+  environment has the same in `IDN_STORE_KEY` and `IDN_STORE_KEY_OLD`.
+- `idn_store::PgConfig::ca`: the root CA file named by the program (after the URL's
+  `sslrootcert`, before `IDN_STORE_CA`); `idn_store::is_postgres_conn` is public.
+- `link::server::Config::store_at`: a Site Manager's store named by the program instead of
+  the environment.
+
+### Changed
+- Dependencies brought up to date: every crate to its newest compatible version, and
+  redb 5, str0m 0.26, toml 1.2, x509-parser 0.18, yamux 0.14, x11rb 0.14, bindgen 0.73,
+  napi 3.17 (napi-derive 3.8), openpgp-card 0.7.4, rpassword 7.5.5. Site files written by
+  earlier versions open as before (redb 5 changes the encoding of table types IDN doesn't
+  use). wgpu stays at 30, ashpd at 0.13 and the Windows crates at 0.62/0.61 for now.
+- The TLS provider is made in one place (`idn_pin::crypto_provider`).
+
+### Fixed
+
+- Node.js binding: an endpoint closed after an event stream had been opened on it kept
+  its database open for as long as the application held the stream object (until it was
+  collected), so the same folder could not be opened again in the process. A stream's
+  handle no longer keeps its Site Manager running; `ack` and `reject` on a stream whose
+  endpoint has closed fail saying the Site Manager has stopped.
+- Node.js binding: `restoreSnapshot` is refused for a folder an endpoint in the process
+  runs on, whatever its store, and for a folder whose state was moved into Postgres
+  (restore the database instead).
+- A Site Manager started on a store it opens itself (the binding, a sidecar, a tenant)
+  sends the writes of users, machines, tokens and keys to a Postgres store at once, as
+  the full Site Manager does, not at the next 30-second sync.
+- Two Site Managers in one process no longer share the remembered network-audio pool
+  routes or the 200 ms cache of the levels answer.
+
 ## [v0.4.38-Beta73] — 2026-12-18 (pre-release)
 
 Crates 0.4.38. Built on v0.4.37-Beta72. One fix for synced sets: a media item taken out

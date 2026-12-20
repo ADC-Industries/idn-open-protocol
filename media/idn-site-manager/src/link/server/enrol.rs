@@ -913,7 +913,7 @@ impl SiteManager {
     /// Keeps machine `fp`'s tags where they live (§SM.4.5): on its link record when it has
     /// one, else, for a machine of the site on the LAN only (the site CA's, not revoked),
     /// in [`LAN_TAGS`] until its record is made. Any machine of the machine list can be
-    /// tagged, not only one that has been on the link (a lab round: 400 "no such machine"
+    /// tagged, not only one that has been on the link (400 "no such machine"
     /// for one on the LAN). One write, the record looked for in it: a record its first
     /// link made a moment ago takes them, not the table it was just moved out of.
     /// `NotFound` "no such machine" for any other fingerprint.
@@ -968,8 +968,8 @@ impl SiteManager {
     /// Machine `fp`'s record follows its name as its Node reports it on the LAN (a rename
     /// on its panel, `name` as `report` says it): once it no longer reports, its record's
     /// name is what names it (the machine list, its events, `crate::machines::name_now`),
-    /// and that was the name from its last hello, from before the rename (a lab round:
-    /// "machine r" and "R" for one machine). Made safe as a hello's name; its topic stays
+    /// and that was the name from its last hello, from before the rename (one
+    /// machine showed as "machine r" and "R"). Made safe as a hello's name; its topic stays
     /// as made (§SM.4.5). Nothing without a record or when the names agree.
     pub(crate) fn follow_name(&self, fp: &str, name: &str) {
         let Some(name) = hello_name(&serde_json::json!({ "name": name })) else {

@@ -159,7 +159,7 @@ fn area_blocks(p: &Plane, nw: usize, nh: usize) -> Plane {
     crate::pool::for_each(d.chunks_mut(nw * BAND).collect(), |bi, out| {
         // The block's rows added down first, whole rows at a time (which vectorises), then
         // each block's columns across once: a few bytes at a time across every row, a
-        // 640-wide proxy of a 2160p program cost the switcher more than a core (lab 349).
+        // 640-wide proxy of a 2160p program cost the switcher more than a core.
         let mut col = vec![0u32; nw * fx];
         for (r, o) in out.chunks_mut(nw).enumerate() {
             let y = bi * BAND + r;

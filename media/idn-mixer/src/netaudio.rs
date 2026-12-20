@@ -241,7 +241,7 @@ impl NetAudio {
     /// that stretch as silence already. The tick was on time and the block itself took
     /// too long (the desk waited for its own lock, or the machine was busy): two blocks
     /// of silence in ten minutes on a machine without real-time priority, with nothing
-    /// counting them (lab 515-A2). Counted here, and the desk writes a millisecond
+    /// counting them. Counted here, and the desk writes a millisecond
     /// further ahead from then on (up to 8 ms more): the smallest lead this machine
     /// keeps without holes, found by measuring.
     pub fn write(&mut self, t: &Tick, out: &[Vec<f32>], site_ns: Option<i128>) {
@@ -502,7 +502,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Lab 515-A2: a block that lands late is counted, and the lead grows by a
+    /// A block that lands late is counted, and the lead grows by a
     /// millisecond for it, to 8 ms more at most.
     #[test]
     fn a_block_that_lands_late_moves_the_lead_out() {

@@ -248,7 +248,7 @@ impl Sender {
                 .filter(|t| {
                     // (A tap on the GPU takes a picture without samples from its copy
                     // there; without one, as while no recorder wants pictures, it has
-                    // nothing to take: lab 348-A.)
+                    // nothing to take.)
                     #[cfg(feature = "gpu")]
                     if gpu.contains(&t.0) && f.gpu.is_some() {
                         return true;

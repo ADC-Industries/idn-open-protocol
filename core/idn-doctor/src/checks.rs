@@ -856,7 +856,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
                     .fix("Give the source the site's passphrase, or enrol both in the site.")
                 } else if st.secure_fallback {
                     // Encrypted all the same: the blocked UDP is the receive check's to say
-                    // (a lab round: the fix sat here while receiving read ok).
+                    // (the fix sat here while receiving read ok).
                     Check::new(
                         g,
                         ids::MEDIA_ENCRYPTION,

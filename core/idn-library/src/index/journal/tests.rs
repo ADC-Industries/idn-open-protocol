@@ -1,0 +1,548 @@
+use super::*;
+
+fn dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "idn-libjournal-{tag}-{}-{}",
+        std::process::id(),
+        idn_common::hex::hex(&idn_open_protocol::random::secure_random::<4>())
+    ));
+    std::fs::create_dir_all(d.join(META_DIR)).unwrap();
+    d
+}
+
+fn entry(id: &str, path: &str) -> Entry {
+    Entry::new(id.into(), path.into(), 10, 20)
+}
+
+/// The journal's records as JSON.
+fn records(ix: &Index) -> Vec<Value> {
+    let b = std::fs::read(journal_path(ix)).unwrap();
+    let rest = b.strip_prefix(JOURNAL_MAGIC.as_slice()).unwrap();
+    let (vs, end) = unframe(rest, 0);
+    assert_eq!(end, rest.len());
+    vs
+}
+
+#[test]
+fn changes_go_to_the_journal_and_come_back() {
+    let d = dir("back");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    // (The first write is whole.)
+    assert!(!journal_path(&ix).exists());
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.take("00000000000000a1");
+    ix.put_alias("00000000000000a1", "00000000000000b2");
+    ix.sets.insert(
+        "5e70000000000001".into(),
+        Set {
+            id: "5e70000000000001".into(),
+            name: "Sunday".into(),
+            items: vec!["00000000000000b2".into()],
+            ..Default::default()
+        },
+    );
+    ix.top_sets.push("5e70000000000001".into());
+    ix.marks
+        .insert("h".into(), ["00000000000000b2".to_owned()].into());
+    ix.seq = 7;
+    ix.save().unwrap();
+    assert_eq!(records(&ix).len(), 6, "{:?}", records(&ix));
+    // Nothing more changed: nothing written.
+    ix.save().unwrap();
+    assert_eq!(records(&ix).len(), 6);
+    // One item changed and the feed's place moved with it: one record, the item and
+    // the place, not every setting again.
+    let mut e = ix.items["00000000000000b2"].clone();
+    e.title = "T".into();
+    ix.put(e);
+    ix.seq = 8;
+    ix.save().unwrap();
+    let r = records(&ix);
+    assert_eq!(r.len(), 7, "{r:?}");
+    assert_eq!(r[6]["item"]["title"], "T");
+    assert_eq!(r[6]["seq"], 8);
+    assert_eq!(Index::load(&d).unwrap().seq, 8);
+    let back = Index::load(&d).unwrap();
+    assert!(back.get("00000000000000b2").is_some() && !back.items.contains_key("00000000000000a1"));
+    assert_eq!(
+        back.get("00000000000000a1").map(|e| e.id.as_str()),
+        Some("00000000000000b2")
+    );
+    assert_eq!(
+        back.aliases_of("00000000000000b2"),
+        vec!["00000000000000a1".to_owned()]
+    );
+    assert_eq!(back.sets["5e70000000000001"].name, "Sunday");
+    assert_eq!(back.top_sets, vec!["5e70000000000001".to_owned()]);
+    assert_eq!(back.holders("00000000000000a1"), vec!["h".to_owned()]);
+    assert_eq!(back.seq, 8);
+    assert_eq!(back.items["00000000000000b2"].title, "T");
+    // Read with a journal: folded at the next write.
+    back.save().unwrap();
+    assert!(!journal_path(&back).exists());
+    let again = Index::load(&d).unwrap();
+    assert_eq!(again.items, back.items);
+    assert_eq!(again.sets, back.sets);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_last_line_cut_short_is_left_out() {
+    let d = dir("cut");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    let p = journal_path(&ix);
+    let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+    let whole = frame(&json!({"item": {"id": "00000000000000c3", "path": "z.mp4"}}));
+    f.write_all(&whole[..whole.len() - 3]).unwrap();
+    drop(f);
+    let mut back = Index::load(&d).unwrap();
+    assert!(back.get("00000000000000b2").is_some());
+    assert!(back.get("00000000000000c3").is_none());
+    // The next change isn't written after the bytes no one can read past: it is read
+    // back.
+    back.put(entry("00000000000000d4", "w.mp4"));
+    back.save().unwrap();
+    let again = Index::load(&d).unwrap();
+    assert!(again.get("00000000000000d4").is_some() && again.get("00000000000000b2").is_some());
+    // Nor after a journal a power cut left empty.
+    std::fs::write(journal_path(&again), b"").unwrap();
+    let mut back = Index::load(&d).unwrap();
+    back.put(entry("00000000000000e5", "v.mp4"));
+    back.save().unwrap();
+    assert!(Index::load(&d).unwrap().get("00000000000000e5").is_some());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A record whose bytes changed (its CRC-32 no longer theirs) is left out, and so is
+/// everything after it.
+#[test]
+fn a_damaged_record_and_those_after_it_are_left_out() {
+    let d = dir("damaged");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    let b2_ends = std::fs::metadata(journal_path(&ix)).unwrap().len() as usize;
+    ix.put(entry("00000000000000c3", "z.mp4"));
+    ix.save().unwrap();
+    ix.put(entry("00000000000000d4", "w.mp4"));
+    ix.save().unwrap();
+    let mut b = std::fs::read(journal_path(&ix)).unwrap();
+    b[b2_ends + 12] ^= 0xff;
+    std::fs::write(journal_path(&ix), b).unwrap();
+    let back = Index::load(&d).unwrap();
+    assert!(back.get("00000000000000b2").is_some());
+    assert!(back.get("00000000000000c3").is_none() && back.get("00000000000000d4").is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A holder's marks: what was added or taken away, not all of them each time.
+#[test]
+fn marks_are_written_as_what_changed() {
+    let d = dir("marks");
+    let mut ix = Index::load(&d).unwrap();
+    let ids: Vec<String> = (0..50).map(|i| format!("{i:016x}")).collect();
+    for id in &ids {
+        ix.put(entry(id, &format!("{id}.mp4")));
+    }
+    ix.marks
+        .insert("show-app".into(), ids[..40].iter().cloned().collect());
+    ix.save().unwrap();
+    ix.marks
+        .get_mut("show-app")
+        .unwrap()
+        .insert(ids[45].clone());
+    ix.save().unwrap();
+    ix.marks.get_mut("show-app").unwrap().remove(&ids[0]);
+    ix.marks.insert("other".into(), [ids[1].clone()].into());
+    ix.save().unwrap();
+    let r = records(&ix);
+    assert!(
+        r.contains(&json!({"marks_add": ["show-app", [ids[45]]]})),
+        "{r:?}"
+    );
+    assert!(
+        r.contains(&json!({"marks_remove": ["show-app", [ids[0]]]})),
+        "{r:?}"
+    );
+    assert!(r.contains(&json!({"marks": ["other", [ids[1]]]})), "{r:?}");
+    ix.marks.remove("other");
+    ix.save().unwrap();
+    assert_eq!(records(&ix).last(), Some(&json!({"marks_gone": "other"})));
+    let back = Index::load(&d).unwrap();
+    assert_eq!(back.marks, ix.marks);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn read_again_over_a_newer_snapshot_ends_the_same() {
+    let d = dir("refold");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.save().unwrap();
+    let mut e = entry("00000000000000a1", "x.mp4");
+    e.title = "one".into();
+    ix.put(e.clone());
+    ix.save().unwrap();
+    e.title = "two".into();
+    ix.put(e);
+    ix.take("00000000000000a1");
+    ix.put(entry("00000000000000b2", "y.mp4"));
+    ix.save().unwrap();
+    // A fold cut after the snapshot, before the journal went.
+    let j = std::fs::read(journal_path(&ix)).unwrap();
+    ix.save_whole().unwrap();
+    std::fs::write(journal_path(&ix), j).unwrap();
+    let back = Index::load(&d).unwrap();
+    assert_eq!(back.items, ix.items);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A set's entries, folders and layout go to the journal and the snapshot and come
+/// back as they were; a set kept before them (no such fields) comes back with its
+/// items its whole layout.
+#[test]
+fn a_sets_entries_folders_and_layout_come_back() {
+    let d = dir("set-parts");
+    let mut ix = Index::load(&d).unwrap();
+    ix.put(entry("00000000000000a1", "x.mp4"));
+    ix.put(entry("00000000000000b2", "y.pptx"));
+    ix.save().unwrap();
+    let (sid, e1, e2, f1) = (
+        "5e70000000000001",
+        "e000000000000001",
+        "e000000000000002",
+        "f000000000000001",
+    );
+    let mut s = Set {
+        id: sid.into(),
+        name: "Sunday".into(),
+        items: vec!["00000000000000a1".into()],
+        rev: 4,
+        ..Default::default()
+    };
+    s.entries.insert(
+        e1.into(),
+        SetEntry {
+            id: e1.into(),
+            kind: "presentation".into(),
+            name: "Welcome".into(),
+            item: Some("00000000000000b2".into()),
+            data: Some(json!({"slides": [1, 2, {"#1": "x"}], "deadbeefdeadbeef": null})),
+            rev: 3,
+            conflict_of: None,
+            conflict_by: None,
+            chosen_at: 1_765_000_000_200,
+            changed: 1_765_000_000_100,
+        },
+    );
+    s.entries.insert(
+        e2.into(),
+        SetEntry {
+            id: e2.into(),
+            kind: "playlist".into(),
+            name: "Songs".into(),
+            rev: 1,
+            conflict_of: Some(e1.into()),
+            conflict_by: Some("00000000000000c1".into()),
+            ..Default::default()
+        },
+    );
+    s.folders.insert(
+        f1.into(),
+        SetFolder {
+            id: f1.into(),
+            name: "Music".into(),
+            parent: None,
+            data: Some(json!({"colour": "blue"})),
+            changed: 1_765_000_000_100,
+        },
+    );
+    s.layout.insert(String::new(), vec![e1.into(), f1.into()]);
+    s.layout
+        .insert(f1.into(), vec!["00000000000000a1".into(), e2.into()]);
+    s.layout_at = 1_765_000_000_123;
+    s.layout_by = Some(json!({"holder": "show-app", "user": "ann"}));
+    s.settle();
+    ix.sets.insert(sid.into(), s.clone());
+    ix.top_sets.push(sid.into());
+    ix.save().unwrap();
+    assert!(records(&ix).iter().any(|r| r["set"]["id"] == sid));
+    let back = Index::load(&d).unwrap();
+    assert_eq!(back.sets[sid], s);
+    assert_eq!(back.sets[sid].folders[f1].parent, None);
+    // Folded into the snapshot: the same.
+    back.save_whole().unwrap();
+    assert_eq!(Index::load(&d).unwrap().sets[sid], s);
+
+    // A set as kept before entries and folders, in the journal.
+    let old = "5e70000000000002";
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(journal_path(&ix))
+        .or_else(|_| {
+            std::fs::write(journal_path(&ix), JOURNAL_MAGIC)?;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(journal_path(&ix))
+        })
+        .unwrap();
+    f.write_all(&frame(&json!({"set": {"id": old, "name": "Old",
+            "items": ["00000000000000b2", "00000000000000a1"], "children": [], "rev": 2}})))
+        .unwrap();
+    drop(f);
+    let back = Index::load(&d).unwrap();
+    let o = &back.sets[old];
+    assert_eq!(o.items, ["00000000000000b2", "00000000000000a1"]);
+    assert!(o.entries.is_empty() && o.folders.is_empty());
+    assert_eq!(o.layout, BTreeMap::from([(String::new(), o.items.clone())]));
+    assert_eq!(o.layout_at, 0);
+    // (Its things' times not kept then: the layout's.)
+    assert_eq!(o.placed.len(), 2);
+    assert!(o.placed.values().chain(o.ordered.values()).all(|t| *t == 0));
+    assert_eq!(back.sets[sid], s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+const SID: &str = "5e70000000000001";
+const F1: &str = "f000000000000001";
+const F2: &str = "f000000000000002";
+
+/// Entry `i`'s id in [`set_of`].
+fn e(i: usize) -> String {
+    format!("e{i:015x}")
+}
+
+/// A set of `n` entries (no media items) spread over two folders and its top,
+/// settled.
+fn set_of(sid: &str, n: usize) -> Set {
+    let mut s = Set {
+        id: sid.into(),
+        name: "Sunday".into(),
+        rev: 1,
+        layout_at: 1_765_000_000_000,
+        ..Default::default()
+    };
+    for f in [F1, F2] {
+        s.folders.insert(
+            f.into(),
+            SetFolder {
+                id: f.into(),
+                name: "Folder".into(),
+                ..Default::default()
+            },
+        );
+        s.layout.entry(String::new()).or_default().push(f.into());
+    }
+    let lists = [String::new(), F1.to_owned(), F2.to_owned()];
+    for i in 0..n {
+        s.entries.insert(
+            e(i),
+            SetEntry {
+                id: e(i),
+                kind: "presentation".into(),
+                name: format!("Entry {i}"),
+                data: Some(json!({ "slides": i })),
+                rev: 1,
+                ..Default::default()
+            },
+        );
+        s.layout.entry(lists[i % 3].clone()).or_default().push(e(i));
+    }
+    s.settle();
+    s
+}
+
+/// The journal's records of sets: `set`, `set_parts`, `set_gone`.
+fn set_records(ix: &Index) -> Vec<Value> {
+    records(ix)
+        .into_iter()
+        .filter(|r| {
+            ["set", "set_parts", "set_gone"]
+                .iter()
+                .any(|k| r.get(*k).is_some())
+        })
+        .collect()
+}
+
+/// Changes noted part by part are written as those parts only (one entry changed: that
+/// entry and the set's head), and read back as the set they were made to: from the
+/// journal, from the journal read twice, and over a newer snapshot.
+#[test]
+fn a_sets_parts_come_back_as_the_set_they_were_made_to() {
+    let d = dir("parts");
+    let mut ix = Index::load(&d).unwrap();
+    ix.sets.insert(SID.into(), set_of(SID, 300));
+    ix.top_sets.push(SID.into());
+    ix.save().unwrap();
+    {
+        let (s, t) = ix.sets.edit(SID).unwrap();
+        s.entries.get_mut(&e(3)).unwrap().name = "Renamed".into();
+        s.rev += 1;
+        t.entry(&e(3));
+    }
+    ix.save().unwrap();
+    let r = set_records(&ix);
+    assert_eq!(r.len(), 1, "{r:?}");
+    let p = &r[0]["set_parts"];
+    assert_eq!(p["entries"].as_array().map(Vec::len), Some(1));
+    assert_eq!(p["entries"][0]["name"], "Renamed");
+    assert_eq!(p["head"]["rev"], 2);
+    assert!(p.get("lists").is_none() && p.get("items").is_none(), "{p}");
+    assert!(frame(&r[0]).len() < 300, "{}", frame(&r[0]).len());
+
+    // An entry deleted, a folder renamed, the top's order given.
+    {
+        let (s, t) = ix.sets.edit(SID).unwrap();
+        let gone = e(7);
+        let k = s.list_of(&gone).unwrap().to_owned();
+        s.layout.get_mut(&k).unwrap().retain(|i| *i != gone);
+        s.entries.remove(&gone);
+        s.placed.remove(&gone);
+        t.entry(&gone);
+        t.list(&k);
+        s.folders.get_mut(F1).unwrap().name = "Songs".into();
+        s.set_folder_changed(F1, 1_765_000_000_500);
+        t.folder(F1);
+        s.layout.get_mut("").unwrap().reverse();
+        s.set_ordered("", 1_765_000_000_600);
+        t.list("");
+        s.rev += 1;
+    }
+    ix.save().unwrap();
+    // A folder deleted with what it holds.
+    {
+        let (s, t) = ix.sets.edit(SID).unwrap();
+        for i in s.layout.remove(F2).unwrap() {
+            s.entries.remove(&i);
+            s.placed.remove(&i);
+            t.entry(&i);
+        }
+        s.folders.remove(F2);
+        s.ordered.remove(F2);
+        s.placed.remove(F2);
+        s.layout.get_mut("").unwrap().retain(|i| i != F2);
+        t.folder(F2);
+        t.list(F2);
+        t.list("");
+        s.rev += 1;
+    }
+    ix.save().unwrap();
+    let r = set_records(&ix);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert!(r.iter().all(|r| r["set_parts"]["id"] == SID), "{r:?}");
+    assert_eq!(r[2]["set_parts"]["folders_gone"], json!([F2]));
+    assert_eq!(r[2]["set_parts"]["lists_gone"], json!([F2]));
+    let want = ix.sets[SID].clone();
+    // (Still settled, as every change leaves a set.)
+    let mut settled = want.clone();
+    settled.settle();
+    assert_eq!(settled, want);
+    assert_eq!(Index::load(&d).unwrap().sets[SID], want);
+
+    // Read twice: the same.
+    let j = std::fs::read(journal_path(&ix)).unwrap();
+    let mut twice = j.clone();
+    twice.extend_from_slice(&j[JOURNAL_MAGIC.len()..]);
+    std::fs::write(journal_path(&ix), &twice).unwrap();
+    assert_eq!(Index::load(&d).unwrap().sets[SID], want);
+    // Over a newer snapshot (a fold cut before the journal went): the same.
+    Index::load(&d).unwrap().save_whole().unwrap();
+    assert!(!journal_path(&ix).exists());
+    std::fs::write(journal_path(&ix), &j).unwrap();
+    let back = Index::load(&d).unwrap();
+    assert_eq!(back.sets[SID], want);
+    assert!(back.sets == ix.sets);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A change through the set as a whole (nothing noted) is still written: the set is
+/// compared whole and what differs written; one changed in most of its parts is
+/// written whole, and parts after it read over it. A set taken away: said gone.
+#[test]
+fn a_change_that_notes_nothing_is_still_written() {
+    let d = dir("unnoted");
+    let mut ix = Index::load(&d).unwrap();
+    ix.sets.insert(SID.into(), set_of(SID, 100));
+    ix.save().unwrap();
+    ix.sets
+        .get_mut(SID)
+        .unwrap()
+        .entries
+        .get_mut(&e(5))
+        .unwrap()
+        .name = "Changed".into();
+    ix.save().unwrap();
+    let r = set_records(&ix);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(
+        r[0]["set_parts"]["entries"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(r[0]["set_parts"]["entries"][0]["name"], "Changed");
+    assert_eq!(Index::load(&d).unwrap().sets[SID], ix.sets[SID]);
+    // Its head through `edit`, nothing noted: written.
+    ix.sets.edit(SID).unwrap().0.name = "Easter".into();
+    ix.save().unwrap();
+    assert_eq!(set_records(&ix)[1]["set_parts"]["head"]["name"], "Easter");
+    // Most of it changed: written whole.
+    for en in ix.sets.get_mut(SID).unwrap().entries.values_mut() {
+        en.rev += 1;
+    }
+    ix.save().unwrap();
+    let r = set_records(&ix);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(r[2]["set"]["id"], SID);
+    {
+        let (s, t) = ix.sets.edit(SID).unwrap();
+        s.entries.get_mut(&e(9)).unwrap().name = "After".into();
+        t.entry(&e(9));
+    }
+    ix.save().unwrap();
+    assert_eq!(set_records(&ix)[3]["set_parts"]["id"], SID);
+    assert!(Index::load(&d).unwrap().sets == ix.sets);
+    ix.sets.remove(SID);
+    ix.save().unwrap();
+    assert_eq!(set_records(&ix).last(), Some(&json!({ "set_gone": SID })));
+    assert!(Index::load(&d).unwrap().sets.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A journal cut short inside a set's parts' record: read up to the record before it.
+#[test]
+fn a_sets_parts_cut_short_are_left_out() {
+    let d = dir("parts-cut");
+    let mut ix = Index::load(&d).unwrap();
+    ix.sets.insert(SID.into(), set_of(SID, 30));
+    ix.save().unwrap();
+    {
+        let (s, t) = ix.sets.edit(SID).unwrap();
+        s.entries.get_mut(&e(1)).unwrap().name = "One".into();
+        s.rev += 1;
+        t.entry(&e(1));
+    }
+    ix.save().unwrap();
+    let kept = ix.sets[SID].clone();
+    let len = std::fs::metadata(journal_path(&ix)).unwrap().len() as usize;
+    {
+        let (s, t) = ix.sets.edit(SID).unwrap();
+        s.entries.get_mut(&e(2)).unwrap().name = "Two".into();
+        s.rev += 1;
+        t.entry(&e(2));
+    }
+    ix.save().unwrap();
+    let b = std::fs::read(journal_path(&ix)).unwrap();
+    assert!(b.len() > len + 16);
+    std::fs::write(journal_path(&ix), &b[..len + (b.len() - len) / 2]).unwrap();
+    let back = Index::load(&d).unwrap();
+    assert_eq!(back.sets[SID], kept);
+    assert_eq!(back.sets[SID].entries[&e(2)].name, "Entry 2");
+    let _ = std::fs::remove_dir_all(&d);
+}

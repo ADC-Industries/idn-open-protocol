@@ -279,7 +279,7 @@ fn start_now(
     // The local MQTT endpoint first, before the modules: a message the Site Manager kept
     // while the Node was stopped comes as soon as the link connects and waits for it, and
     // the modules' start (every module a `module on node` turned on: SQL, remote
-    // support, polls) mustn't hold it back (lab 629).
+    // support, polls) mustn't hold it back.
     let mqtt = crate::link::modules::load(state)
         .settings
         .mqtt

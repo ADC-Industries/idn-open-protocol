@@ -1,0 +1,402 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[test]
+fn five_failures_block_an_address_for_the_window() {
+    let l = Logins::default();
+    let ip: IpAddr = "192.168.1.5".parse().unwrap();
+    for _ in 0..5 {
+        assert!(l.allowed(ip));
+        l.failed(ip);
+    }
+    assert!(!l.allowed(ip));
+    assert!(!l.attempt(ip));
+    assert!(l.allowed("192.168.1.6".parse().unwrap()));
+    l.succeeded(ip);
+    assert!(l.allowed(ip));
+    // Counted before the check; over when the window has passed.
+    let l = Logins::new(LoginLimits {
+        per_address: 2,
+        per_name: 10,
+        window: Duration::from_millis(100),
+        ..LoginLimits::default()
+    });
+    assert!(l.attempt(ip) && l.attempt(ip));
+    assert!(!l.attempt(ip), "two tries still being checked count");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(l.attempt(ip));
+}
+
+#[test]
+fn a_name_is_counted_over_every_address() {
+    let l = Logins::new(LoginLimits {
+        per_address: 2,
+        per_name: 3,
+        window: Duration::from_secs(60),
+        ..LoginLimits::default()
+    });
+    let a = |n: u8| IpAddr::from([10, 0, 0, n]);
+    assert!(l.attempt_as(a(1), "Admin"));
+    assert!(l.attempt_as(a(2), "admin "));
+    assert!(l.attempt_as(a(3), "ADMIN"));
+    assert!(
+        !l.attempt_as(a(4), "admin"),
+        "the name's limit, from a fresh address"
+    );
+    assert!(l.attempt_as(a(4), "sam"), "another name");
+    assert!(
+        l.attempt(a(4)),
+        "the refused try wasn't counted against the address"
+    );
+    assert!(!l.attempt_as(a(4), "lee"), "the address's limit");
+    // The right password takes back its own try; its address then passes the name's
+    // limit (others using up the name's count don't keep its owner out).
+    l.succeeded_as(a(1), "admin");
+    assert!(
+        l.attempt_as(a(5), "admin"),
+        "its try taken back: one more for others"
+    );
+    assert!(!l.attempt_as(a(6), "admin"), "the name's limit for others");
+    assert!(
+        l.attempt_as(a(1), "admin"),
+        "its owner's address still gets through"
+    );
+}
+
+#[test]
+fn a_login_takes_back_its_own_try_only() {
+    let l = Logins::new(LoginLimits {
+        per_address: 3,
+        ..LoginLimits::default()
+    });
+    let ip = IpAddr::from([10, 0, 0, 9]);
+    // Two wrong guesses at other names, then a valid account's login: the guesses stay.
+    assert!(l.attempt_as(ip, "alice") && l.attempt_as(ip, "bob"));
+    assert!(l.attempt_as(ip, "viewer"));
+    l.succeeded_as(ip, "viewer");
+    assert!(l.attempt_as(ip, "carol"));
+    assert!(
+        !l.attempt_as(ip, "dave"),
+        "two guesses + carol: the address's limit"
+    );
+}
+
+#[test]
+fn a_login_whole_counts_checks_and_takes_back() {
+    let l = Logins::new(LoginLimits {
+        per_address: 2,
+        per_name: 3,
+        ..LoginLimits::default()
+    });
+    let a = |n: u8| IpAddr::from([10, 0, 1, n]);
+    // Wrong: counted; right: its own try taken back.
+    assert_eq!(l.check(a(1), || false), Err(LoginRefused::Wrong));
+    assert_eq!(l.check(a(1), || Some(7)), Ok(7));
+    assert_eq!(l.check(a(1), || None::<()>), Err(LoginRefused::Wrong));
+    // Over the limit: refused, and not checked.
+    assert_eq!(
+        l.check(a(1), || -> bool { panic!("checked while over the limit") }),
+        Err(LoginRefused::TooMany)
+    );
+    // Per name too: three wrong for "admin" from three addresses, then refused from a
+    // fourth; the check's own refusal passed through (its try not counted: no
+    // password was checked).
+    for n in 2..5 {
+        assert_eq!(
+            l.check_as(a(n), "admin", || false),
+            Err(LoginRefused::Wrong)
+        );
+    }
+    assert_eq!(
+        l.check_as(a(5), "Admin", || true),
+        Err(LoginRefused::TooMany)
+    );
+    assert_eq!(
+        l.check_as(a(6), "sam", || Err::<(), _>(LoginRefused::TooMany)),
+        Err(LoginRefused::TooMany)
+    );
+    assert_eq!(l.check_as(a(6), "sam", || true), Ok(()));
+    // A known address's right login takes back only its own count, not someone
+    // else's failure on the name.
+    let k = Logins::new(LoginLimits {
+        per_name: 2,
+        ..LoginLimits::default()
+    });
+    assert_eq!(k.check_as(a(1), "boss", || true), Ok(()));
+    for n in 2..4 {
+        assert_eq!(k.check_as(a(n), "boss", || false), Err(LoginRefused::Wrong));
+    }
+    assert_eq!(k.check_as(a(1), "boss", || true), Ok(()));
+    assert_eq!(
+        k.check_as(a(4), "boss", || true),
+        Err(LoginRefused::TooMany)
+    );
+    // The check's own refusal doesn't make the address known for the name: the
+    // name's limit still applies to it.
+    let t = Logins::new(LoginLimits {
+        per_name: 1,
+        ..LoginLimits::default()
+    });
+    assert_eq!(
+        t.check_as(a(9), "kit", || Err::<(), _>(LoginRefused::TooMany)),
+        Err(LoginRefused::TooMany)
+    );
+    assert_eq!(t.check_as(a(8), "kit", || false), Err(LoginRefused::Wrong));
+    assert_eq!(t.check_as(a(9), "kit", || true), Err(LoginRefused::TooMany));
+    // From async code: the same.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let l = Logins::new(LoginLimits {
+        per_address: 1,
+        ..LoginLimits::default()
+    });
+    rt.block_on(async {
+        assert_eq!(l.check_async(a(7), async { Some(1) }).await, Ok(1));
+        assert_eq!(
+            l.check_as_async(a(7), "lee", async { false }).await,
+            Err(LoginRefused::Wrong)
+        );
+        assert_eq!(
+            l.check_as_async(a(7), "lee", async { true }).await,
+            Err(LoginRefused::TooMany)
+        );
+    });
+}
+
+#[test]
+fn ipv6_is_counted_by_address_and_by_its_64_and_mapped_ipv4_as_ipv4() {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    assert_eq!(address_key(ip("192.168.1.5")), ip("192.168.1.5"));
+    assert_eq!(address_key(ip("::ffff:192.168.1.5")), ip("192.168.1.5"));
+    assert_eq!(
+        address_key(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+        ip("2001:db8:1:2::")
+    );
+    let l = Logins::new(LoginLimits {
+        per_address: 2,
+        per_name: 4,
+        ..LoginLimits::default()
+    });
+    // One address: its own limit.
+    assert_eq!(
+        l.check(ip("2001:db8:1:2::1"), || false),
+        Err(LoginRefused::Wrong)
+    );
+    assert_eq!(
+        l.check(ip("2001:db8:1:2::1"), || false),
+        Err(LoginRefused::Wrong)
+    );
+    assert_eq!(
+        l.check(ip("2001:db8:1:2::1"), || -> bool {
+            panic!("checked over the limit")
+        }),
+        Err(LoginRefused::TooMany)
+    );
+    // Its neighbours on the LAN's /64 aren't locked out by it...
+    assert!(l.allowed(ip("2001:db8:1:2::2")), "a neighbour in the /64");
+    // ...but one host taking a new address in its /64 for each try meets the /64's
+    // (the name's) limit.
+    assert_eq!(
+        l.check(ip("2001:db8:1:2::2"), || false),
+        Err(LoginRefused::Wrong)
+    );
+    assert_eq!(
+        l.check(ip("2001:db8:1:2::3"), || false),
+        Err(LoginRefused::Wrong)
+    );
+    assert_eq!(
+        l.check(ip("2001:db8:1:2::4"), || -> bool {
+            panic!("checked over the limit")
+        }),
+        Err(LoginRefused::TooMany)
+    );
+    assert!(!l.allowed(ip("2001:db8:1:2:ffff::9")));
+    assert!(l.allowed(ip("2001:db8:1:3::1")), "another /64");
+    // The same IPv4 address written both ways is one address.
+    assert_eq!(l.check(ip("10.0.0.1"), || false), Err(LoginRefused::Wrong));
+    assert_eq!(
+        l.check(ip("::ffff:10.0.0.1"), || false),
+        Err(LoginRefused::Wrong)
+    );
+    assert!(!l.allowed(ip("10.0.0.1")));
+    // Known per address: a login from one address of a /64 doesn't pass the name's
+    // limit for the others.
+    let k = Logins::new(LoginLimits {
+        per_name: 1,
+        ..LoginLimits::default()
+    });
+    assert_eq!(k.check_as(ip("2001:db8::1"), "", || true), Ok(()));
+    assert_eq!(
+        k.check_as(ip("10.0.2.1"), "", || false),
+        Err(LoginRefused::Wrong)
+    );
+    assert_eq!(
+        k.check_as(ip("10.0.2.2"), "", || true),
+        Err(LoginRefused::TooMany)
+    );
+    assert_eq!(k.check_as(ip("2001:db8::1"), "", || true), Ok(()));
+    assert_eq!(
+        k.check_as(ip("2001:db8::77"), "", || true),
+        Err(LoginRefused::TooMany)
+    );
+}
+
+#[test]
+fn a_password_without_a_name_is_limited_over_every_address() {
+    let l = Logins::new(LoginLimits {
+        per_name: 3,
+        ..LoginLimits::default()
+    });
+    let a = |n: u8| IpAddr::from([10, 0, 3, n]);
+    // An address that logged in with the LAN password before the guessing.
+    assert_eq!(l.check_as(a(1), "", || true), Ok(()));
+    for n in 2..5 {
+        assert_eq!(l.check_as(a(n), "", || false), Err(LoginRefused::Wrong));
+    }
+    // A new address is refused, unchecked; one known lately still gets in.
+    assert_eq!(
+        l.check_as(a(5), "", || -> bool {
+            panic!("checked over the name's limit")
+        }),
+        Err(LoginRefused::TooMany)
+    );
+    assert_eq!(l.check_as(a(1), "", || true), Ok(()));
+    // This machine is never refused for the name's count, written either way, but
+    // still for its own address's count.
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    let six: IpAddr = "::1".parse().unwrap();
+    assert_eq!(l.check_as(mapped, "", || true), Ok(()));
+    assert_eq!(l.check_as(six, "", || true), Ok(()));
+    for _ in 0..5 {
+        assert_eq!(l.check_as(local, "", || false), Err(LoginRefused::Wrong));
+    }
+    assert_eq!(l.check_as(mapped, "", || true), Err(LoginRefused::TooMany));
+    // Its wrong tries don't add to the name's count either.
+    let f = Logins::new(LoginLimits {
+        per_name: 3,
+        ..LoginLimits::default()
+    });
+    for _ in 0..5 {
+        assert_eq!(f.check_as(local, "", || false), Err(LoginRefused::Wrong));
+    }
+    for n in 6..9 {
+        assert_eq!(f.check_as(a(n), "", || false), Err(LoginRefused::Wrong));
+    }
+    assert_eq!(f.check_as(a(9), "", || true), Err(LoginRefused::TooMany));
+}
+
+#[test]
+fn a_pin_locks_after_its_tries_and_unlocks_after_the_wait() {
+    let p = PinLock::new(3, Duration::from_millis(100));
+    assert_eq!(p.check(|| false), Err("wrong PIN".into()));
+    assert_eq!(p.check(|| false), Err("wrong PIN".into()));
+    // The right one clears the count.
+    assert_eq!(p.check(|| true), Ok(()));
+    for _ in 0..3 {
+        assert_eq!(p.check(|| false), Err("wrong PIN".into()));
+    }
+    // Locked: even the right one is refused, without being checked.
+    let e = p.check(|| panic!("checked while locked")).unwrap_err();
+    assert!(e.contains("wait"), "{e}");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(p.check(|| true), Ok(()));
+    // Counted before the check: tries at once can't pass the limit.
+    let p = Arc::new(PinLock::new(5, Duration::from_secs(60)));
+    let checked = Arc::new(AtomicUsize::new(0));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (p, checked) = (p.clone(), checked.clone());
+            std::thread::spawn(move || {
+                p.check(|| {
+                    checked.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(50));
+                    false
+                })
+            })
+        })
+        .collect();
+    for t in threads {
+        assert!(t.join().unwrap().is_err());
+    }
+    assert_eq!(checked.load(Ordering::Relaxed), 5);
+    assert_eq!(wait_text(Duration::from_secs(60)), "a minute");
+    assert_eq!(wait_text(Duration::from_secs(300)), "5 minutes");
+    assert_eq!(wait_text(Duration::from_secs(90)), "90 seconds");
+}
+
+#[test]
+fn password_checks_run_so_many_at_once() {
+    let checks = Arc::new(PasswordChecks::new(2));
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let threads: Vec<_> = (0..6)
+        .map(|i| {
+            let (c, now, most) = (checks.clone(), now.clone(), most.clone());
+            std::thread::spawn(move || {
+                c.run_blocking(|| {
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    i
+                })
+            })
+        })
+        .collect();
+    let got: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(got, 15);
+    assert!(most.load(Ordering::SeqCst) <= 2, "at most two at once");
+    // From async code: on a blocking thread, the same cap.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let checks = Arc::new(PasswordChecks::new(1));
+    let ok = rt.block_on(async {
+        let a = checks.run(|| 1);
+        let b = checks.run(|| 2);
+        let (a, b) = tokio::join!(a, b);
+        a.unwrap() + b.unwrap()
+    });
+    assert_eq!(ok, 3);
+    assert!(std::ptr::eq(
+        PasswordChecks::shared(),
+        PasswordChecks::shared()
+    ));
+}
+
+#[test]
+fn password_check_keeps_its_turn_when_the_caller_stops_waiting() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let checks = PasswordChecks::new(1);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    rt.block_on(async {
+        let mut run = Box::pin(checks.run(move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().ok();
+        }));
+        // Wait until the check runs, then drop the caller (a client gone mid-login).
+        let started = tokio::task::spawn_blocking(move || started_rx.recv());
+        tokio::select! {
+            _ = &mut run => panic!("the check ended before it was let go"),
+            _ = started => {}
+        }
+        drop(run);
+    });
+    // The check still runs: its turn is still taken.
+    assert_eq!(
+        checks.0.available_permits(),
+        0,
+        "turn freed while the check runs"
+    );
+    go_tx.send(()).unwrap();
+    // Given back once the check itself ends.
+    while checks.0.available_permits() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}

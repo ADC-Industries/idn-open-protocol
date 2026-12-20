@@ -1,0 +1,371 @@
+//! Uploads: offers, what arrives on the channel and how a push ends.
+
+use super::*;
+
+/// An upload, from its offer to its item.
+#[derive(Debug, Clone)]
+pub(super) struct Upload {
+    /// The uploading machine's fingerprint (only it may send the file).
+    pub(super) from: String,
+    pub(super) folder: String,
+    pub(super) name: String,
+    pub(super) size: u64,
+    /// `waiting`, `receiving`, `cut` (stopped part way: what arrived is kept, and a push
+    /// again goes on after it), `done` or `failed`.
+    pub(super) state: &'static str,
+    pub(super) done: Arc<AtomicU64>,
+    pub(super) item: Option<String>,
+    /// The item was in the library already (same SHA-256): that one is answered.
+    pub(super) existing: bool,
+    pub(super) error: String,
+    pub(super) at: Instant,
+    /// Its bytes arrived when last looked at, and when it last showed life (offered, its
+    /// push begun, a byte more since the look before): [`UPLOAD_IDLE`].
+    pub(super) seen: u64,
+    pub(super) active: Instant,
+    /// Its pushes under way, and the newest one's number: a push still going when a newer
+    /// began writes nothing more, and its end says nothing of the upload.
+    pub(super) pushes: u32,
+    pub(super) latest: Arc<Mutex<u64>>,
+    /// When a push last showed life (begun, a byte written): [`UPLOAD_STALLED`].
+    pub(super) stirred: Arc<Mutex<Instant>>,
+    /// What it is for beyond a new item: an item's new bytes, or an entry made or changed
+    /// with it ([`crate::replace`]); and that entry once in.
+    pub(super) then: Option<crate::replace::Then>,
+    pub(super) entry: Option<Value>,
+}
+
+impl LibraryServer {
+    /// An upload offered by machine `from`: its token, once the name, folder and size are
+    /// good and it fits.
+    pub(super) fn upload_offer(&self, from: &Peer, v: &Value) -> Result<Value, String> {
+        let name = safe_file_name(v["name"].as_str().unwrap_or(""))
+            .ok_or("name: a file name the library takes (not hidden, not a temp file)")?;
+        // (The library's own folder, or an indexed folder with its write switch on.)
+        let (_, folder) = self
+            .index
+            .lock_ok()
+            .folder_place(v["folder"].as_str().unwrap_or(""))?;
+        let size = v["size"].as_u64().ok_or("size: the file's bytes")?;
+        self.offer(from, name, folder, size, None)
+    }
+
+    /// An upload of `size` bytes offered by machine `from`, into `folder` as `name`, or
+    /// for `then` ([`crate::replace`]): its token and file id, once it fits.
+    pub(crate) fn offer(
+        &self,
+        from: &Peer,
+        name: String,
+        folder: String,
+        size: u64,
+        then: Option<crate::replace::Then>,
+    ) -> Result<Value, String> {
+        // (Before the room is counted: those ended don't count.)
+        self.end_old_uploads(Instant::now());
+        // The same file again from the same machine after a cut, or after its push stalled
+        // (its program gave up on it and started the upload anew): that upload, going on
+        // after what arrived (its room counted). A push still under way is not taken.
+        {
+            let mut ups = self.uploads.lock_ok();
+            if let Some((token, u)) = ups.iter_mut().find(|(_, u)| {
+                let stalled =
+                    u.state == "receiving" && u.stirred.lock_ok().elapsed() >= UPLOAD_STALLED;
+                (u.state == "cut" || stalled)
+                    && u.from == from.fingerprint
+                    && u.folder == folder
+                    && u.name == name
+                    && u.size == size
+                    && u.then == then
+            }) {
+                (u.state, u.active) = ("waiting", Instant::now());
+                u.error.clear();
+                return Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}));
+            }
+        }
+        self.fits(size)?;
+        let token = idn_common::hex::hex(&idn_open_protocol::random::secure_random::<12>());
+        let mut ups = self.uploads.lock_ok();
+        if ups.len() >= 256 {
+            return Err("too many uploads at once".into());
+        }
+        ups.insert(
+            token.clone(),
+            Upload {
+                from: from.fingerprint.clone(),
+                folder,
+                name,
+                size,
+                state: "waiting",
+                done: Arc::default(),
+                item: None,
+                existing: false,
+                error: String::new(),
+                at: Instant::now(),
+                seen: 0,
+                active: Instant::now(),
+                pushes: 0,
+                latest: Arc::default(),
+                stirred: Arc::new(Mutex::new(Instant::now())),
+                then,
+                entry: None,
+            },
+        );
+        Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}))
+    }
+
+    /// Uploads ended, their partial files with them: one still to come (or arriving)
+    /// after [`UPLOAD_IDLE`] without a byte, any other a day old. One whose bytes keep
+    /// coming stays, however long it takes.
+    pub(crate) fn end_old_uploads(&self, now: Instant) {
+        self.uploads.lock_ok().retain(|token, u| {
+            let keep = if matches!(u.state, "waiting" | "receiving" | "cut") {
+                let done = u.done.load(Ordering::Relaxed);
+                if done != u.seen {
+                    (u.seen, u.active) = (done, now);
+                }
+                now.saturating_duration_since(u.active) < UPLOAD_IDLE
+            } else {
+                now.saturating_duration_since(u.at) < Duration::from_secs(24 * 3600)
+            };
+            if !keep {
+                self.remove_incoming(token);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn upload_state(&self, token: &str) -> Result<Value, String> {
+        let ups = self.uploads.lock_ok();
+        let u = ups.get(token).ok_or("no such upload")?;
+        let mut v = json!({"state": u.state, "done": u.done.load(Ordering::Relaxed),
+            "total": u.size, "item": u.item, "existing": u.existing, "error": u.error});
+        // (An entry made or changed with the file: the entry, once in.)
+        if let Some(e) = &u.entry {
+            v["entry"] = e.clone();
+        }
+        Ok(v)
+    }
+
+    pub(super) fn incoming(&self, token: &str) -> PathBuf {
+        self.dir.join(META_DIR).join(INCOMING_DIR).join(token)
+    }
+
+    /// An upload's files in the incoming folder (whole, partial, its version) removed.
+    pub(super) fn remove_incoming(&self, token: &str) {
+        let f = self.incoming(token);
+        for ext in ["", ".part", ".part.version"] {
+            let mut p = f.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(PathBuf::from(p));
+        }
+    }
+
+    /// An upload arrived whole, its SHA-256 `sha` (checked by the channel as it arrived:
+    /// not read again): taken in (or the same file found already there). The item, whether
+    /// it was there already, and the entry made or changed with it.
+    pub(super) fn upload_arrived(
+        &self,
+        token: &str,
+        sha: &str,
+    ) -> Result<(String, bool, Option<Value>), String> {
+        let u = self
+            .uploads
+            .lock_ok()
+            .get(token)
+            .cloned()
+            .ok_or("no such upload")?;
+        let file = self.incoming(token);
+        let sha = sha.to_ascii_lowercase();
+        // (An item's new bytes, or an entry's content: in as that, or dropped.)
+        if let Some(then) = &u.then {
+            return crate::replace::arrived(self, then, &u.name, &u.folder, &file, &sha)
+                .map(|(item, entry)| (item, false, entry));
+        }
+        let font = crate::filekinds::names_if_font(&index::kind_for(&u.name), &file);
+        // Placed under the lock: two uploads of one name at once get "NAME (2)", not one
+        // file over the other. (An indexed folder's write switch turned off since the
+        // offer: refused.)
+        let mut ix = self.index.lock_ok();
+        if let Some(e) = ix.by_sha(&sha).cloned() {
+            let _ = std::fs::remove_file(&file);
+            return Ok((e.id, true, None));
+        }
+        let (into, folder) = ix.folder_place(&u.folder)?;
+        std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
+        let to = index::free_place(&into, &u.name);
+        crate::merge::move_file(&file, &to).map_err(|e| e.to_string())?;
+        let rel = index::in_folder(&folder, &to);
+        let e = ix.add(&rel, sha, font).map_err(|e| e.to_string())?;
+        self.saved(&ix);
+        Ok((e.id, false, None))
+    }
+
+    /// An upload's file offered by `from` (`upload:<token>`): where it is received.
+    pub fn on_push(&self, from: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {
+        let token = offer.id.strip_prefix(UPLOAD_PREFIX)?;
+        let mut ups = self.uploads.lock_ok();
+        let u = ups.get_mut(token)?;
+        if u.from != from.fingerprint || u.size != offer.size || u.state == "done" {
+            return None;
+        }
+        let path = self.incoming(token);
+        let _ = std::fs::create_dir_all(path.parent()?);
+        u.state = "receiving";
+        u.active = Instant::now();
+        *u.stirred.lock_ok() = Instant::now();
+        // (A push again after a cut, the one before perhaps not yet ended: this one
+        // takes over, after the bytes the file holds.)
+        u.pushes += 1;
+        let push = {
+            let mut latest = u.latest.lock_ok();
+            *latest += 1;
+            *latest
+        };
+        Some(Box::new(Counting {
+            inner: PathSink::new(path),
+            done: u.done.clone(),
+            latest: u.latest.clone(),
+            stirred: u.stirred.clone(),
+            push,
+        }))
+    }
+
+    /// An upload's file arrived, or failed: cut (bytes stopped coming; a push again goes
+    /// on) or failed for good (the library's own side, a file not the one offered).
+    pub fn on_received(&self, offer: &FileInfo, result: io::Result<()>) {
+        let Some(token) = offer.id.strip_prefix(UPLOAD_PREFIX) else {
+            return;
+        };
+        // A push that failed while a newer one goes on, or once the file is in: the
+        // newer one says how the upload went.
+        if let Some(u) = self.uploads.lock_ok().get_mut(token) {
+            u.pushes = u.pushes.saturating_sub(1);
+            if let Err(e) = &result
+                && (u.pushes > 0 || u.state == "done" || is_superseded(e))
+            {
+                return;
+            }
+        }
+        let outcome = result
+            .map_err(|e| (is_cut(&e), e.to_string()))
+            .and_then(|()| {
+                self.upload_arrived(token, &offer.version)
+                    .map_err(|e| (false, e))
+            });
+        match self.uploads.lock_ok().get_mut(token) {
+            Some(u) => match outcome {
+                Ok((id, existing, entry)) => {
+                    (u.state, u.item, u.existing, u.entry) = ("done", Some(id), existing, entry)
+                }
+                Err((true, e)) => (u.state, u.error, u.active) = ("cut", e, Instant::now()),
+                Err((false, e)) => (u.state, u.error) = ("failed", e),
+            },
+            // Ended meanwhile ([`UPLOAD_IDLE`]): what arrived isn't kept.
+            None => self.remove_incoming(token),
+        }
+    }
+}
+
+/// A sink that counts what it writes (an upload's progress), for one push of the upload:
+/// once a newer push began, it changes nothing more.
+pub(super) struct Counting {
+    pub(super) inner: PathSink,
+    pub(super) done: Arc<AtomicU64>,
+    /// The upload's newest push ([`Upload::latest`]), and this one's number.
+    pub(super) latest: Arc<Mutex<u64>>,
+    pub(super) push: u64,
+    /// When a byte was last written ([`Upload::stirred`]).
+    pub(super) stirred: Arc<Mutex<Instant>>,
+}
+
+impl Counting {
+    pub(super) fn newest(&self) -> io::Result<()> {
+        if *self.latest.lock_ok() == self.push {
+            Ok(())
+        } else {
+            Err(superseded())
+        }
+    }
+}
+
+impl FileSink for Counting {
+    fn held(&mut self) -> io::Result<Option<(u64, String)>> {
+        self.inner.held().map_err(own_side)
+    }
+    fn restart(&mut self) -> io::Result<()> {
+        let latest = self.latest.lock_ok();
+        if *latest != self.push {
+            return Err(superseded());
+        }
+        self.done.store(0, Ordering::Relaxed);
+        self.inner.restart().map_err(own_side)
+    }
+    fn begin(&mut self, info: &FileInfo) -> io::Result<()> {
+        self.newest()?;
+        self.inner.begin(info).map_err(own_side)
+    }
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        // (Held while written: a newer push reads what the file holds after.)
+        let latest = self.latest.lock_ok();
+        if *latest != self.push {
+            return Err(superseded());
+        }
+        self.done.fetch_add(data.len() as u64, Ordering::Relaxed);
+        *self.stirred.lock_ok() = Instant::now();
+        self.inner.write(data).map_err(own_side)
+    }
+    fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
+        self.newest()?;
+        self.inner.finish(info).map_err(own_side)
+    }
+}
+
+/// A push's error from the library's own side (its disk, the file's check): not a cut.
+#[derive(Debug)]
+pub(super) struct OwnSide(io::Error);
+
+impl std::fmt::Display for OwnSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for OwnSide {}
+
+pub(super) fn own_side(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), OwnSide(e))
+}
+
+/// A push's error once a newer push of its upload began.
+#[derive(Debug)]
+pub(super) struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a newer push of this upload took over")
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+pub(super) fn superseded() -> io::Error {
+    io::Error::other(Superseded)
+}
+
+pub(super) fn is_superseded(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Superseded>())
+}
+
+/// Whether a push failed because its bytes stopped coming (a connection lost, a stall):
+/// a push again goes on after those that arrived. Not an error of the library's own side,
+/// a file that isn't the one offered, or a refusal.
+pub(super) fn is_cut(e: &io::Error) -> bool {
+    !e.get_ref()
+        .is_some_and(|i| i.is::<OwnSide>() || i.is::<Superseded>())
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::PermissionDenied
+        )
+}

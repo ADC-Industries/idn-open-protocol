@@ -844,7 +844,7 @@ fn an_editor_send_reaches_an_editor_return() {
 
 /// A desk's lane (10 ms, 2 ms blocks) on a routed tone: the route taken away and put
 /// back, then the sender paused and resumed. Each stop fades out and each start fades in,
-/// with no step either way (lab 356-A, 372: the sound stopped dead, and came back with a
+/// with no step either way (the sound stopped dead, and came back with a
 /// fade cut short, then a jump to full level).
 #[test]
 fn a_routed_lane_starts_and_stops_without_a_step() {

@@ -33,7 +33,7 @@ pub(crate) fn route_channels_into<C: AsRef<[f32]>>(
 /// Fades the interleaved ring's front in over `fade` frames. What it doesn't hold yet of
 /// the fade is left in `left` for the frames that come next ([`fade_in_rest`]): faded
 /// only over what it held, a start at a desk's low latency rose to half and jumped to
-/// full level (lab 372).
+/// full level.
 pub(crate) fn fade_in_front(
     ring: &mut VecDeque<f32>,
     rw: usize,

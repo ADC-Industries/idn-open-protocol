@@ -33,9 +33,8 @@ pub(super) fn topic(st: &State, name: &str) -> serde_json::Value {
     let v = match name {
         "network_devices" => netaudio::devices_json(&st.authority.node_reports()),
         "matrix" => crate::matrix::build(&st.authority.node_reports(), &st.ds_sources()),
-        "levels" => {
-            serde_json::from_str(&crate::requests::site_levels(&st.authority)).unwrap_or_default()
-        }
+        "levels" => serde_json::from_str(&crate::requests::site_levels(&st.authority, &st.dir))
+            .unwrap_or_default(),
         "reports" => st.reports(),
         _ => serde_json::Value::Null,
     };

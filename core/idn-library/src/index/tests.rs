@@ -1,0 +1,749 @@
+use super::*;
+
+fn dir(t: &str) -> idn_common::testing::TempDir {
+    idn_common::testing::TempDir::new(&format!("lib-index-{t}"))
+}
+
+#[test]
+fn ids_and_paths_from_files_stay_inside_the_library() {
+    assert!(is_id("0123456789abcdef") && !is_id("../../..") && !is_id("/srv"));
+    assert!(is_sha(&"a".repeat(64)) && !is_sha("../x"));
+    for ok in [
+        "a.mp4",
+        "Sunday/Welcome.mp4",
+        "@NAS/x/y.wav",
+        "Sunday/a:b.mp4",
+    ] {
+        assert!(is_safe_path(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "/etc/shadow",
+        "../x",
+        "a/../../x",
+        "a//b",
+        "./a",
+        "a\\..\\b",
+        "a\0b",
+    ] {
+        assert!(!is_safe_path(bad), "{bad:?}");
+    }
+    // (A drive on Windows; a plain name elsewhere.)
+    assert_eq!(is_safe_path("C:x"), !cfg!(windows));
+    // An entry naming a place outside, or an id that isn't one: not taken.
+    let e = |id: &str, path: &str| Entry::from_json(&json!({"id": id, "path": path}));
+    assert!(e("0123456789abcdef", "a.mp4").is_some());
+    assert!(e("/srv", "a.mp4").is_none() && e("0123456789abcdef", "/abs").is_none());
+    let t = json!({"entry": {"id": "../..", "path": "x.mp4"}, "at": 0});
+    assert!(Trashed::from_json(&t).is_none());
+}
+
+#[test]
+fn readable_index_refuses_a_folder_without_one() {
+    let d = dir("readable");
+    // No such folder, and a folder with no index: refused, nothing written.
+    let e = readable_index(&d.join("nowhere")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    let e = readable_index(&d).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    assert!(!d.join(META_DIR).exists());
+    // Once indexed, it reads.
+    std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+    let mut ix = Index::open(&d);
+    assert!(ix.rescan());
+    ix.save().unwrap();
+    let v: Value = serde_json::from_str(&readable_index(&d).unwrap()).unwrap();
+    assert_eq!(v["items"].as_array().map(|a| a.len()), Some(1));
+}
+
+/// A file in the library's exports stays on this campus, as a recording does: known
+/// from its place, through a look and a reopen; elsewhere (a folder only named so
+/// lower down, or `Exports` as a file's name) a file may travel.
+#[test]
+fn exports_stay_on_this_campus() {
+    assert!(in_exports("Exports/Sunday/main.wav") && in_exports("exports/x.wav"));
+    for not in [
+        "Exports",
+        "Sunday/Exports/x.wav",
+        "ExportsX/x.wav",
+        "@NAS/Exports/x.wav",
+    ] {
+        assert!(!in_exports(not), "{not}");
+    }
+    let d = dir("exports");
+    std::fs::create_dir_all(d.join("Exports/Sunday/stems")).unwrap();
+    std::fs::write(d.join("Exports/Sunday/main.wav"), b"main").unwrap();
+    std::fs::write(d.join("Exports/Sunday/stems/01 Kick.wav"), b"kick").unwrap();
+    std::fs::write(d.join("Welcome.mp4"), b"welcome").unwrap();
+    crate::recording::fake(&d, "Sunday", 480);
+    let mut ix = Index::open(&d);
+    assert!(ix.rescan());
+    let only = |ix: &Index, p: &str| ix.by_path(p).unwrap().local_only();
+    let check = |ix: &Index| {
+        assert_eq!(ix.by_path("Exports/Sunday/main.wav").unwrap().kind, "sound");
+        assert!(only(ix, "Exports/Sunday/main.wav"));
+        assert!(only(ix, "Exports/Sunday/stems/01 Kick.wav"));
+        assert!(only(ix, "Recordings/Sunday"));
+        assert!(!only(ix, "Welcome.mp4"));
+    };
+    check(&ix);
+    ix.save().unwrap();
+    ix.rescan();
+    check(&ix);
+    drop(ix);
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    check(&ix);
+}
+
+#[test]
+fn ids_last_through_renames_and_moves() {
+    let d = dir("ids");
+    std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+    std::fs::create_dir_all(d.join("Sunday")).unwrap();
+    let mut ix = Index::open(&d);
+    assert!(ix.rescan());
+    let id = ix.by_path("a.mp4").unwrap().id.clone();
+    assert_eq!(id.len(), 16);
+    // Moved and renamed: the same item.
+    std::fs::rename(d.join("a.mp4"), d.join("Sunday/Welcome.mp4")).unwrap();
+    assert!(ix.rescan());
+    assert_eq!(ix.by_path("Sunday/Welcome.mp4").unwrap().id, id);
+    assert!(ix.by_path("a.mp4").is_none());
+    let (ch, next, missed) = ix.changes(0);
+    assert!(!missed && next == ix.seq());
+    assert_eq!(
+        ch.iter().map(|c| c.kind).collect::<Vec<_>>(),
+        ["added", "changed"]
+    );
+    // Saved and opened again: the same.
+    ix.save().unwrap();
+    let ix2 = Index::open(&d);
+    assert_eq!(ix2.get(&id).unwrap().path, "Sunday/Welcome.mp4");
+}
+
+/// A file moved away and back after a look found it gone (out of the folder, or to a
+/// name the library doesn't take): the same item again, at its place, removed and
+/// added; also after the index was saved and opened between; not after the time kept.
+#[test]
+fn a_file_back_after_a_look_found_it_gone_keeps_its_id() {
+    let d = dir("gone-back");
+    std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+    let out = idn_common::testing::TempDir::new("lib-index-gone-out");
+    let mut ix = Index::open(&d);
+    assert!(ix.rescan());
+    let id = ix.by_path("a.mp4").unwrap().id.clone();
+    let away = || std::fs::rename(d.join("a.mp4"), out.join("a.mp4")).unwrap();
+    let back = || std::fs::rename(out.join("a.mp4"), d.join("a.mp4")).unwrap();
+    away();
+    assert!(ix.rescan());
+    assert!(ix.get(&id).is_none());
+    back();
+    assert!(ix.rescan());
+    assert_eq!(ix.by_path("a.mp4").unwrap().id, id);
+    let (ch, _, _) = ix.changes(0);
+    assert_eq!(
+        ch.iter().map(|c| c.kind).collect::<Vec<_>>(),
+        ["added", "removed", "added"]
+    );
+    assert!(ch.iter().all(|c| c.id == id));
+    // Saved and opened between the two looks: the same.
+    away();
+    assert!(ix.rescan());
+    ix.save().unwrap();
+    let mut ix = Index::open(&d);
+    back();
+    assert!(ix.rescan());
+    assert_eq!(ix.by_path("a.mp4").unwrap().id, id);
+    // Back at another name, same size and time: that item too.
+    std::fs::rename(d.join("a.mp4"), d.join("a.txt-away")).unwrap();
+    assert!(ix.rescan() || ix.get(&id).is_none());
+    std::fs::rename(d.join("a.txt-away"), d.join("b.mp4")).unwrap();
+    ix.rescan();
+    assert_eq!(ix.by_path("b.mp4").unwrap().id, id);
+    // Kept no longer: a new item.
+    ix.set_gone_kept_s(1);
+    away_b(&d, &out);
+    assert!(ix.rescan());
+    ix.gone.iter_mut().for_each(|(_, at)| *at = 0);
+    std::fs::rename(out.join("b.mp4"), d.join("b.mp4")).unwrap();
+    assert!(ix.rescan());
+    assert_ne!(ix.by_path("b.mp4").unwrap().id, id);
+}
+
+fn away_b(d: &Path, out: &Path) {
+    std::fs::rename(d.join("b.mp4"), out.join("b.mp4")).unwrap();
+}
+
+/// A file copied back with another time after its item went away: by its SHA-256,
+/// once worked out, that item again (the new id removed). A file rewritten in place
+/// to the same bytes as one gone stays itself.
+#[test]
+fn a_file_back_with_another_time_is_its_item_by_sha() {
+    let d = dir("gone-sha");
+    std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+    std::fs::write(d.join("keep.mp4"), b"kkkkkk").unwrap();
+    let mut ix = Index::open(&d);
+    assert!(ix.rescan());
+    let a = ix.by_path("a.mp4").unwrap().clone();
+    let keep = ix.by_path("keep.mp4").unwrap().id.clone();
+    let sha = sha256_of(&d.join("a.mp4"), 0).unwrap();
+    ix.set_sha(&a.id, (a.size, a.mtime), sha.clone());
+    std::fs::remove_file(d.join("a.mp4")).unwrap();
+    assert!(ix.rescan());
+    // (Another time: a size the move match can't take.)
+    std::fs::write(d.join("copy.mp4"), b"aaaa").unwrap();
+    let f = std::fs::File::options()
+        .write(true)
+        .open(d.join("copy.mp4"))
+        .unwrap();
+    f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+        .unwrap();
+    drop(f);
+    assert!(ix.rescan());
+    let new = ix.by_path("copy.mp4").unwrap().clone();
+    assert_ne!(new.id, a.id);
+    ix.set_sha(&new.id, (new.size, new.mtime), sha.clone());
+    assert_eq!(ix.by_path("copy.mp4").unwrap().id, a.id);
+    assert!(ix.get(&new.id).is_none());
+    assert_eq!(ix.by_sha(&sha).unwrap().id, a.id);
+    // Rewritten in place to the bytes of one gone: itself still.
+    std::fs::remove_file(d.join("copy.mp4")).unwrap();
+    assert!(ix.rescan());
+    std::fs::write(d.join("keep.mp4"), b"aaaa").unwrap();
+    assert!(ix.rescan());
+    let k = ix.by_path("keep.mp4").unwrap().clone();
+    ix.set_sha(&k.id, (k.size, k.mtime), sha);
+    assert_eq!(ix.by_path("keep.mp4").unwrap().id, keep);
+}
+
+/// A NAS share indexed in place: its files get ids (`@NAME/…`), read-only; a share
+/// down a moment keeps its items; removed, they leave.
+#[test]
+fn a_folder_is_indexed_in_place() {
+    let d = dir("roots");
+    let nas = dir("roots-nas");
+    std::fs::create_dir_all(nas.join("Videos")).unwrap();
+    std::fs::write(nas.join("Videos/Christmas.mp4"), b"xmas").unwrap();
+    let mut ix = Index::open(&d);
+    assert!(ix.add_root("bad name", &nas).is_err());
+    assert!(ix.add_root("NAS", Path::new("relative")).is_err());
+    ix.add_root("NAS", &nas).unwrap();
+    ix.rescan();
+    let e = ix.by_path("@NAS/Videos/Christmas.mp4").unwrap().clone();
+    assert_eq!(ix.full(&e.path).unwrap(), nas.join("Videos/Christmas.mp4"));
+    let err = ix.delete(&e.id, "x").unwrap_err();
+    assert!(err.contains("indexed folder"), "{err}");
+    assert!(nas.join("Videos/Christmas.mp4").exists());
+    ix.save().unwrap();
+    assert_eq!(Index::open(&d).roots().len(), 1);
+    // Down a moment: kept.
+    std::fs::rename(&nas, nas.with_extension("away")).unwrap();
+    ix.rescan();
+    assert!(ix.get(&e.id).is_some());
+    std::fs::rename(nas.with_extension("away"), &nas).unwrap();
+    ix.remove_root("NAS").unwrap();
+    assert!(ix.get(&e.id).is_none());
+    let _ = std::fs::remove_dir_all(&nas);
+}
+
+/// An index written by the release before the journal (one file, roots as paths, no
+/// kinds or revisions) is read as it is: its ids, trash, marks and folders kept.
+#[test]
+fn an_index_from_before_the_journal_keeps_its_ids() {
+    let d = dir("old-format");
+    let nas = dir("old-format-nas");
+    std::fs::write(d.join("Welcome.mp4"), b"welcome").unwrap();
+    std::fs::create_dir_all(d.join(META_DIR)).unwrap();
+    let old = json!({
+        "seq": 7, "trash_days": 14,
+        "roots": {"NAS": nas.to_string_lossy()},
+        "items": [{"id": "00112233aabbccdd", "path": "Welcome.mp4", "size": 7,
+            "mtime": mtime_of(&std::fs::metadata(d.join("Welcome.mp4")).unwrap()),
+            "sha256": null, "added": 1, "title": "Hello", "tags": ["a"]}],
+        "trash": [{"entry": {"id": "99887766aabbccdd", "path": "Old.mp4", "size": 3,
+            "mtime": 1, "sha256": null, "added": 1, "title": "", "tags": []},
+            "at": 5, "by": "x"}],
+        "marks": {"show-app": ["00112233aabbccdd"]},
+    });
+    std::fs::write(d.join(META_DIR).join("index.json"), old.to_string()).unwrap();
+    // (And its JSON-lines journal: a tag added after the snapshot.)
+    let mut later = old["items"][0].clone();
+    later["tags"] = json!(["a", "b"]);
+    std::fs::write(
+        d.join(META_DIR).join(OLD_JOURNAL_FILE),
+        format!("{}\n", json!({ "item": later })),
+    )
+    .unwrap();
+    let mut ix = Index::open(&d);
+    assert_eq!(ix.by_path("Welcome.mp4").unwrap().tags, ["a", "b"]);
+    ix.rescan();
+    let e = ix.by_path("Welcome.mp4").unwrap();
+    assert_eq!(e.id, "00112233aabbccdd");
+    assert_eq!(e.title, "Hello");
+    assert_eq!(e.kind, "video");
+    assert_eq!(ix.trash().len(), 1);
+    assert_eq!(ix.holders("00112233aabbccdd"), ["show-app"]);
+    assert_eq!(ix.roots()["NAS"].path, nas.to_path_buf());
+    assert_eq!(ix.trash_days(), 14);
+    // Written in the new form at the first write: the JSON kept beside, its journal
+    // gone.
+    ix.save().unwrap();
+    let meta = d.join(META_DIR);
+    assert!(meta.join(INDEX_FILE).is_file());
+    assert!(!meta.join(OLD_INDEX_FILE).exists() && meta.join("index.json.old").is_file());
+    assert!(!meta.join(OLD_JOURNAL_FILE).exists());
+    let again = Index::open(&d);
+    assert_eq!(again.by_path("Welcome.mp4").unwrap().id, "00112233aabbccdd");
+    assert_eq!(again.by_path("Welcome.mp4").unwrap().tags, ["a", "b"]);
+    assert_eq!(again.holders("00112233aabbccdd"), ["show-app"]);
+    let _ = std::fs::remove_dir_all(&nas);
+}
+
+/// An indexed folder with its write switch on: its items move, go to the trash and
+/// come back there, and move into the library's own folder; off again: refused. Its
+/// `all_files` switch takes in every file at once.
+#[test]
+fn a_shares_switches_open_it_to_the_library() {
+    let d = dir("share-write");
+    let nas = dir("share-write-nas");
+    std::fs::create_dir_all(nas.join("Videos")).unwrap();
+    std::fs::write(nas.join("Videos/Easter.mp4"), b"easter").unwrap();
+    std::fs::write(nas.join("Videos/notes.txt"), b"notes").unwrap();
+    let mut ix = Index::open(&d);
+    ix.add_root("NAS", &nas).unwrap();
+    ix.rescan();
+    let id = ix.by_path("@NAS/Videos/Easter.mp4").unwrap().id.clone();
+    assert!(ix.by_path("@NAS/Videos/notes.txt").is_none());
+    assert!(ix.folder_place("@NAS/Old").is_err());
+    assert!(ix.set_share("Nope", Some(true), None).is_err());
+    assert!(!ix.set_share("NAS", Some(true), None).unwrap());
+
+    let e = ix.move_to(&id, "@NAS/Old", None).unwrap();
+    assert_eq!(e.path, "@NAS/Old/Easter.mp4");
+    assert!(nas.join("Old/Easter.mp4").exists());
+    ix.delete(&id, "x").unwrap();
+    assert!(!nas.join("Old/Easter.mp4").exists());
+    let e = ix.restore(&id).unwrap();
+    assert_eq!(e.path, "@NAS/Old/Easter.mp4");
+    assert!(nas.join("Old/Easter.mp4").exists());
+    let e = ix.move_to(&id, "Moved", None).unwrap();
+    assert_eq!(e.path, "Moved/Easter.mp4");
+    assert!(d.join("Moved/Easter.mp4").exists());
+    let e = ix.move_to(&id, "@NAS", None).unwrap();
+    assert_eq!(e.path, "@NAS/Easter.mp4");
+
+    // Deleted while writing is on, then turned off: put back there only once it's on
+    // again (not into the library's own folder behind the person's back).
+    ix.delete(&id, "x").unwrap();
+    ix.set_share("NAS", Some(false), None).unwrap();
+    let err = ix.restore(&id).unwrap_err();
+    assert!(err.contains("write switch"), "{err}");
+    assert_eq!(ix.trash().len(), 1);
+    ix.set_share("NAS", Some(true), None).unwrap();
+    assert_eq!(ix.restore(&id).unwrap().path, "@NAS/Easter.mp4");
+
+    assert!(ix.set_share("NAS", None, Some(true)).unwrap());
+    ix.rescan();
+    assert!(ix.by_path("@NAS/Videos/notes.txt").is_some());
+    ix.save().unwrap();
+    let again = Index::open(&d);
+    assert!(again.roots()["NAS"].write && again.roots()["NAS"].all_files);
+
+    ix.set_share("NAS", Some(false), None).unwrap();
+    let err = ix.move_to(&id, "", None).unwrap_err();
+    assert!(err.contains("write switch"), "{err}");
+    assert!(ix.delete(&id, "x").is_err());
+    let _ = std::fs::remove_dir_all(&nas);
+}
+
+/// A folder that fails to list for a moment (in the library, or in an indexed folder
+/// still there itself) keeps its items and their ids; one gone for good still loses
+/// them. (Unreadable by its permissions: as root, every folder reads, and nothing is
+/// shown.)
+#[cfg(unix)]
+#[test]
+fn a_folder_that_fails_to_list_keeps_its_items() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("unlisted");
+    let nas = dir("unlisted-nas");
+    std::fs::create_dir_all(d.join("Sunday")).unwrap();
+    std::fs::write(d.join("Sunday/Welcome.mp4"), b"video").unwrap();
+    std::fs::create_dir_all(nas.join("Videos")).unwrap();
+    std::fs::write(nas.join("Videos/Christmas.mp4"), b"xmas").unwrap();
+    let mut ix = Index::open(&d);
+    ix.add_root("NAS", &nas).unwrap();
+    ix.rescan();
+    let ids: Vec<String> = ["Sunday/Welcome.mp4", "@NAS/Videos/Christmas.mp4"]
+        .iter()
+        .map(|p| ix.by_path(p).unwrap().id.clone())
+        .collect();
+    let seq = ix.seq();
+    let lock = |p: &Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    lock(&d.join("Sunday"), 0o000);
+    lock(&nas.join("Videos"), 0o000);
+    let changed = ix.rescan();
+    lock(&d.join("Sunday"), 0o755);
+    lock(&nas.join("Videos"), 0o755);
+    assert!(!changed);
+    for id in &ids {
+        assert!(ix.get(id).is_some(), "{id} removed");
+    }
+    assert_eq!(ix.seq(), seq, "a change was told");
+    // Listed again: the same items. Gone for good: removed.
+    assert!(!ix.rescan());
+    std::fs::remove_dir_all(d.join("Sunday")).unwrap();
+    assert!(ix.rescan());
+    assert!(ix.get(&ids[0]).is_none());
+    assert!(ix.get(&ids[1]).is_some());
+    let _ = std::fs::remove_dir_all(&nas);
+}
+
+#[test]
+fn marks_protect_and_the_trash_restores() {
+    let d = dir("trash");
+    std::fs::write(d.join("b.mp3"), b"bbbb").unwrap();
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let id = ix.by_path("b.mp3").unwrap().id.clone();
+    ix.mark("mylibrary", "set", std::slice::from_ref(&id))
+        .unwrap();
+    // Only ids of items here are kept (any id, without end).
+    assert_eq!(
+        ix.mark("mylibrary", "add", &["made-up".into(), id.clone()])
+            .unwrap(),
+        1
+    );
+    assert!(ix.mark("", "add", std::slice::from_ref(&id)).is_err());
+    let e = ix.delete(&id, "Presenter").unwrap_err();
+    assert!(e.contains("mylibrary"), "{e}");
+    // Overriding needs the name (or id) typed back; the holders see it.
+    assert!(ix.delete_in_use(&id, "Presenter", "wrong").is_err());
+    let held = ix.delete_in_use(&id, "Presenter", "b.mp3").unwrap();
+    assert_eq!(held, ["mylibrary"]);
+    assert_eq!(ix.changes(0).0.last().unwrap().kind, "removed_in_use");
+    ix.restore(&id).unwrap();
+    ix.mark("mylibrary", "set", &[]).unwrap();
+    ix.delete(&id, "Presenter").unwrap();
+    assert!(!d.join("b.mp3").exists() && ix.get(&id).is_none());
+    assert_eq!(ix.trash()[0].by, "Presenter");
+    let back = ix.restore(&id).unwrap();
+    assert_eq!(
+        (back.id.as_str(), back.path.as_str()),
+        (id.as_str(), "b.mp3")
+    );
+    assert!(d.join("b.mp3").exists());
+    // The trash's length: adjustable, 1–365 days, kept.
+    assert_eq!(ix.trash_days(), TRASH_DAYS);
+    assert!(ix.set_trash_days(0).is_err() && ix.set_trash_days(400).is_err());
+    ix.set_trash_days(7).unwrap();
+    ix.save().unwrap();
+    assert_eq!(Index::open(&d).trash_days(), 7);
+    // The preview copies' settings: the defaults, changed in part and kept; refused
+    // out of bounds.
+    assert_eq!(ix.previews(), crate::proxy::Previews::default());
+    assert!(ix.set_previews(&json!({"height": 4000})).is_err());
+    ix.set_previews(&json!({"height": 720, "kbps": 2500}))
+        .unwrap();
+    ix.save().unwrap();
+    let p = Index::open(&d).previews();
+    assert_eq!((p.on, p.height, p.kbps), (true, 720, 2500));
+    // The sync's size limit: 1 GB unless set, 0 none, refused past the most; kept.
+    assert_eq!(ix.sync_max_mb(), SYNC_MAX_MB);
+    assert!(ix.too_big_to_sync((SYNC_MAX_MB << 20) + 1));
+    assert!(!ix.too_big_to_sync(SYNC_MAX_MB << 20));
+    assert!(ix.set_sync_max_mb(SYNC_MAX_MB_MOST + 1).is_err());
+    ix.set_sync_max_mb(0).unwrap();
+    assert!(!ix.too_big_to_sync(u64::MAX));
+    ix.set_sync_max_mb(5).unwrap();
+    ix.save().unwrap();
+    assert_eq!(Index::open(&d).sync_max_mb(), 5);
+    // The library's folder out of reach (a drive not mounted yet): its items kept.
+    let away = d.with_extension("away");
+    std::fs::rename(&d, &away).unwrap();
+    assert!(!ix.rescan());
+    assert!(ix.get(&id).is_some());
+    std::fs::rename(&away, &d).unwrap();
+    let sha = sha256_of(&d.join("b.mp3"), 0).unwrap();
+    assert_eq!(sha.len(), 64);
+}
+
+/// A title and tags kept in the index (and in its file); a move keeps the id, is
+/// refused while held unless the name is typed back, and stays inside the library.
+#[test]
+fn titles_tags_and_moves_keep_the_id() {
+    let d = dir("move");
+    std::fs::create_dir_all(d.join("Sunday")).unwrap();
+    std::fs::write(d.join("Sunday/Welcome.mp4"), b"video").unwrap();
+    std::fs::write(d.join("Welcome.mp4"), b"other").unwrap();
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let id = ix.by_path("Sunday/Welcome.mp4").unwrap().id.clone();
+    let e = ix
+        .set_info(&id, " Welcome! ", &["intro".into(), " ".into()])
+        .unwrap();
+    assert_eq!(
+        (e.title.as_str(), e.tags.clone()),
+        ("Welcome!", vec!["intro".to_owned()])
+    );
+    assert!(ix.set_info("nope", "x", &[]).is_err());
+    ix.save().unwrap();
+    assert_eq!(Index::open(&d).get(&id).unwrap().tags, ["intro"]);
+    ix.mark("show", "set", std::slice::from_ref(&id)).unwrap();
+    assert!(ix.move_to(&id, "", None).unwrap_err().contains("show"));
+    assert!(ix.move_to(&id, "", Some("wrong")).is_err());
+    for bad in ["../x", "@NAS", "a/../../b"] {
+        assert!(ix.move_to(&id, bad, Some("Welcome.mp4")).is_err(), "{bad}");
+    }
+    // Beside one of the same name: numbered; the id, title and tags kept.
+    let e = ix.move_to(&id, "", Some("Welcome.mp4")).unwrap();
+    assert_eq!(
+        (e.id.as_str(), e.path.as_str()),
+        (id.as_str(), "Welcome (2).mp4")
+    );
+    assert_eq!(e.title, "Welcome!");
+    assert!(d.join("Welcome (2).mp4").is_file() && !d.join("Sunday/Welcome.mp4").exists());
+    ix.mark("show", "set", &[]).unwrap();
+    let e = ix.move_to(&id, "Archive/2026", None).unwrap();
+    assert_eq!(e.path, "Archive/2026/Welcome (2).mp4");
+    // The folder looked at again: the same item, not a new one.
+    assert!(!ix.rescan());
+    assert_eq!(ix.by_path("Archive/2026/Welcome (2).mp4").unwrap().id, id);
+}
+
+/// `by_path` and `by_sha` answer as a look through every item would, through hashes,
+/// copies, moves, rewrites, deletes and restores (kept in lookups
+/// instead of a scan).
+#[test]
+fn lookups_follow_every_change() {
+    let d = dir("lookups");
+    std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+    std::fs::write(d.join("b.mp4"), b"bbbb").unwrap();
+    let mut ix = Index::open(&d);
+    ix.rescan();
+    let check = |ix: &Index| {
+        for e in ix.items() {
+            let first = ix.items().find(|x| x.path == e.path).map(|x| &x.id);
+            assert_eq!(ix.by_path(&e.path).map(|x| &x.id), first, "{}", e.path);
+            if let Some(sha) = &e.sha256 {
+                let first = ix
+                    .items()
+                    .find(|x| x.sha256.as_deref() == Some(sha))
+                    .map(|x| &x.id);
+                assert_eq!(ix.by_sha(sha).map(|x| &x.id), first);
+            }
+        }
+    };
+    let a = ix.by_path("a.mp4").unwrap().clone();
+    let b = ix.by_path("b.mp4").unwrap().id.clone();
+    let sha = sha256_of(&d.join("a.mp4"), 0).unwrap();
+    ix.set_sha(&a.id, (a.size, a.mtime), sha.clone());
+    assert_eq!(ix.by_sha(&sha).unwrap().id, a.id);
+    // A copy: its own item, the same SHA-256.
+    std::fs::write(d.join("c.mp4"), b"aaaa").unwrap();
+    let c = ix.add("c.mp4", sha.clone(), None).unwrap().id;
+    assert_eq!(ix.by_sha(&sha).unwrap().id, a.id.clone().min(c.clone()));
+    check(&ix);
+    // Moved in the folder: found at its new place only, its SHA-256 kept.
+    std::fs::create_dir_all(d.join("Sunday")).unwrap();
+    std::fs::rename(d.join("a.mp4"), d.join("Sunday/a.mp4")).unwrap();
+    assert!(ix.rescan());
+    assert!(ix.by_path("a.mp4").is_none());
+    assert_eq!(ix.by_path("Sunday/a.mp4").unwrap().id, a.id);
+    check(&ix);
+    // The copy rewritten: its SHA-256 dropped.
+    std::fs::write(d.join("c.mp4"), b"cccccc").unwrap();
+    assert!(ix.rescan());
+    assert_eq!(ix.by_sha(&sha).unwrap().id, a.id);
+    check(&ix);
+    // Moved by the library; deleted and restored.
+    ix.move_to(&b, "Archive", None).unwrap();
+    assert!(ix.by_path("b.mp4").is_none());
+    assert_eq!(ix.by_path("Archive/b.mp4").unwrap().id, b);
+    ix.delete(&a.id, "Presenter").unwrap();
+    assert!(ix.by_sha(&sha).is_none() && ix.by_path("Sunday/a.mp4").is_none());
+    ix.restore(&a.id).unwrap();
+    assert_eq!(ix.by_sha(&sha).unwrap().id, a.id);
+    check(&ix);
+    // Saved and opened again: the same.
+    ix.save().unwrap();
+    let ix2 = Index::open(&d);
+    assert_eq!(ix2.by_path("Sunday/a.mp4").unwrap().id, a.id);
+    check(&ix2);
+}
+
+/// A set's layout holds each of its entries, folders and media items once, whatever it
+/// was given: unknown ids and second places dropped, a gone folder's list and a loop of
+/// folders brought to the top, parents taken from the lists; the media items in each
+/// list follow `items`, and `items` is the layout's walk.
+#[test]
+fn a_sets_layout_holds_each_of_its_ids_once() {
+    let id = |n: u32| format!("{n:016x}");
+    let ids = |ns: &[u32]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+    // Media items alone: the layout is the items.
+    let mut s = Set {
+        id: id(1),
+        items: ids(&[10, 11, 12, 10]),
+        ..Default::default()
+    };
+    s.settle();
+    assert_eq!(s.items, ids(&[10, 11, 12]));
+    assert_eq!(s.layout, BTreeMap::from([(String::new(), s.items.clone())]));
+
+    for e in [20, 21] {
+        s.entries.insert(
+            id(e),
+            SetEntry {
+                id: id(e),
+                kind: "show".into(),
+                name: "x".into(),
+                ..Default::default()
+            },
+        );
+    }
+    for f in [30, 31, 32] {
+        s.folders.insert(
+            id(f),
+            SetFolder {
+                id: id(f),
+                name: "f".into(),
+                parent: Some(id(32)),
+                ..Default::default()
+            },
+        );
+    }
+    s.layout = BTreeMap::from([
+        (String::new(), ids(&[20, 30, 99, 10])),
+        (id(30), ids(&[11, 20])),
+        // (A folder no longer there.)
+        (id(40), ids(&[21, 12])),
+        // (A loop: each in the other.)
+        (id(31), ids(&[32])),
+        (id(32), ids(&[31])),
+    ]);
+    s.settle();
+    assert_eq!(s.layout[""], ids(&[20, 30, 10, 21, 12, 31]));
+    assert_eq!(s.layout[&id(30)], ids(&[11]));
+    assert_eq!(s.layout[&id(31)], ids(&[32]));
+    assert!(s.layout[&id(32)].is_empty());
+    assert!(!s.layout.contains_key(&id(40)));
+    assert_eq!(s.folders[&id(30)].parent, None);
+    assert_eq!(s.folders[&id(31)].parent, None);
+    assert_eq!(s.folders[&id(32)].parent, Some(id(31)));
+    assert_eq!(s.items, ids(&[11, 10, 12]));
+    let all: Vec<&String> = s.layout.values().flatten().collect();
+    let once: BTreeSet<&String> = all.iter().copied().collect();
+    assert_eq!(all.len(), once.len());
+    assert_eq!(all.len(), 2 + 3 + 3);
+
+    // A new order of the items: the media items reorder in their places.
+    s.items = ids(&[12, 10, 11]);
+    s.settle();
+    assert_eq!(s.layout[""], ids(&[20, 30, 12, 21, 10, 31]));
+    assert_eq!(s.items, ids(&[11, 12, 10]));
+    // A new layout: the items follow it.
+    s.layout
+        .insert(String::new(), ids(&[10, 20, 30, 12, 21, 31]));
+    s.items_follow_layout();
+    s.settle();
+    assert_eq!(s.items, ids(&[10, 11, 12]));
+    assert_eq!(s.layout[""], ids(&[10, 20, 30, 12, 21, 31]));
+    // An item gone from `items` leaves the layout; one new goes to the top's end.
+    s.items = ids(&[10, 11, 13]);
+    s.settle();
+    assert_eq!(s.layout[""], ids(&[10, 20, 30, 21, 31, 13]));
+    assert_eq!(s.items, ids(&[10, 11, 13]));
+    // A folder deep in levels: its depth and branch.
+    assert_eq!((s.folder_depth(""), s.folder_depth(&id(32))), (0, 2));
+    assert_eq!(s.folder_branch(&id(31)), vec![(id(31), 1), (id(32), 2)]);
+    assert_eq!(s.list_of(&id(32)), Some(id(31).as_str()));
+
+    // As kept and read back: the same.
+    assert_eq!(Set::from_json(&s.to_json()).as_ref(), Some(&s));
+    // A set kept before entries and folders: its items its whole layout.
+    let old = json!({"id": id(2), "name": "Old", "parent": null, "holder": null,
+            "items": ids(&[11, 10]), "children": [], "rights": null, "rev": 3});
+    let o = Set::from_json(&old).unwrap();
+    assert_eq!(o.layout, BTreeMap::from([(String::new(), ids(&[11, 10]))]));
+    assert!(o.entries.is_empty() && o.folders.is_empty() && o.layout_by.is_none());
+    let mut back = o.to_json();
+    assert_eq!(back["layout"], json!({"": ids(&[11, 10])}));
+    for k in [
+        "entries",
+        "folders",
+        "layout",
+        "layout_at",
+        "placed",
+        "ordered",
+    ] {
+        back.as_object_mut().unwrap().remove(k);
+    }
+    assert_eq!(back, old);
+}
+
+/// A set kept without its things' times (as before they were kept) takes its layout's
+/// for all of them; one stamped keeps its own through being kept and read back, and
+/// loses those of what is gone; [`Set::stamp_since`] stamps what moved and the lists
+/// whose order changed, nothing else.
+#[test]
+fn a_set_kept_without_times_takes_its_layouts() {
+    let id = |n: u32| format!("{n:016x}");
+    let ids = |ns: &[u32]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+    let old = json!({"id": id(1), "name": "Old", "items": ids(&[10, 11]),
+            "entries": [{"id": id(20), "kind": "show", "name": "x"}],
+            "folders": [{"id": id(30), "name": "f"}],
+            "layout": {"": ids(&[30, 10]), id(30): ids(&[20, 11])},
+            "layout_at": 1234, "rev": 2});
+    let mut s = Set::from_json(&old).unwrap();
+    assert_eq!(s.placed.len(), 4);
+    assert!(s.placed.values().all(|t| *t == 1234));
+    assert_eq!(
+        s.ordered,
+        BTreeMap::from([(String::new(), 1234), (id(30), 1234)])
+    );
+    assert_eq!(s.folders[&id(30)].changed, 1234);
+    assert_eq!(s.folder_changed_at(&id(30)), 1234);
+    assert_eq!((s.placed_at(&id(99)), s.ordered_at(&id(99))), (1234, 1234));
+
+    // Stamped one at a time: the layout's time the newest.
+    s.set_placed(&id(20), 2000);
+    s.set_ordered(&id(30), 1500);
+    s.set_folder_changed(&id(30), 1800);
+    assert_eq!(s.layout_at, 2000);
+    assert!(s.time_now() > 2000);
+    let back = Set::from_json(&s.to_json()).unwrap();
+    assert_eq!(back, s);
+
+    // What moved, and the lists whose order changed.
+    let was = s.layout.clone();
+    s.layout.insert(String::new(), ids(&[11, 30, 10]));
+    s.layout.insert(id(30), ids(&[20]));
+    s.items_follow_layout();
+    s.settle();
+    let st = s.stamp_since(&was, 3000);
+    assert_eq!(st.moved, [id(11)]);
+    assert!(st.ordered.is_empty(), "{:?}", st.ordered);
+    assert!(st.any);
+    assert_eq!((s.placed_at(&id(11)), s.placed_at(&id(10))), (3000, 1234));
+    let was = s.layout.clone();
+    s.layout.insert(String::new(), ids(&[30, 11, 10]));
+    s.items_follow_layout();
+    s.settle();
+    let st = s.stamp_since(&was, 4000);
+    assert!(st.moved.is_empty());
+    assert_eq!(st.ordered, [String::new()]);
+    assert_eq!((s.ordered_at(""), s.ordered_at(&id(30))), (4000, 1500));
+    assert_eq!(s.layout_at, 4000);
+    let same = s.layout.clone();
+    let st = s.stamp_since(&same, 5000);
+    assert!(!st.any && s.layout_at == 4000);
+
+    // What is gone: its times with it.
+    s.entries.clear();
+    s.folders.clear();
+    s.settle();
+    assert_eq!(s.placed.keys().collect::<Vec<_>>(), [&id(10), &id(11)]);
+    assert_eq!(s.ordered.keys().collect::<Vec<_>>(), [&String::new()]);
+}

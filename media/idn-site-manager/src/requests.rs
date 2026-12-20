@@ -244,9 +244,8 @@ impl State {
             // The matrix's meters (idn-routing.md §A.15): the levels of every machine
             // with transmitters, asked of each at once (0.4 s at most), `{"tx": {name:
             // [dB, …]}}` (a transmitter's name holds its machine's).
-            ("GET", "/api/v1/levels") => {
-                Response::json(site_levels(&self.authority)).with("Cache-Control", "no-store")
-            }
+            ("GET", "/api/v1/levels") => Response::json(site_levels(&self.authority, &self.dir))
+                .with("Cache-Control", "no-store"),
             // The routing matrix with the network's devices (crate::matrix), for any UI.
             ("GET", "/api/v1/matrix") => Response::json(
                 crate::matrix::build(&self.authority.node_reports(), &self.ds_sources())
@@ -504,14 +503,24 @@ fn crash_app(name: &str) -> String {
 /// The matrix's levels from every machine with transmitters (`{"tx": …}`), asked of each
 /// at once (0.4 s at most). One answer serves every page for 200 ms (two pages open asked
 /// every machine twice as often), and a machine that didn't answer in time is left out
-/// for 5 s (its asks piled up, a thread each).
-pub(super) fn site_levels(a: &Authority) -> String {
+/// for 5 s (its asks piled up, a thread each). `dir`: the Site Manager's folder, whose
+/// answer this is (two Site Managers in one process never serve each other's).
+pub(super) fn site_levels(a: &Authority, dir: &std::path::Path) -> String {
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Instant;
-    static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    type Last = Arc<Mutex<Option<(Instant, String)>>>;
+    static LAST: Mutex<Option<HashMap<std::path::PathBuf, Last>>> = Mutex::new(None);
     static SLOW: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
-    // (Held while asking: a second page's request waits and takes the same answer.)
-    let mut last = LAST.lock_ok();
+    let last = LAST
+        .lock_ok()
+        .get_or_insert_with(HashMap::new)
+        .entry(dir.to_owned())
+        .or_default()
+        .clone();
+    // (Held while asking: a second page's request waits and takes the same answer; another
+    // Site Manager's doesn't wait for it.)
+    let mut last = last.lock_ok();
     if let Some((at, body)) = last.as_ref()
         && at.elapsed() < Duration::from_millis(200)
     {

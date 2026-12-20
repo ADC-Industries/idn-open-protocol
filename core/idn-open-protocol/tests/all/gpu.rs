@@ -163,8 +163,8 @@ fn pictures_go_gpu_to_gpu_and_samples_stay_out_of_shared_memory() {
     assert!(checked);
 }
 
-/// A picture shrunk on the GPU by whole factors (the proxy of a 1080p or 2160p picture,
-/// lab 349) has exactly the samples the CPU's area scaling gives.
+/// A picture shrunk on the GPU by whole factors (the proxy of a 1080p or 2160p picture)
+/// has exactly the samples the CPU's area scaling gives.
 #[test]
 fn a_picture_shrinks_on_the_gpu_as_on_the_cpu() {
     use idn_open_protocol::gpu::{GpuPicture, PlaneShrink, open_device, slot_layout};

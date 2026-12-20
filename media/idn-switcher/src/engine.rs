@@ -445,7 +445,7 @@ struct SlotStatus {
     off_grid: AtomicU64,
     /// The source says it takes PTZ commands (its `ndi_capabilities`).
     ptz_capable: AtomicBool,
-    /// How its pictures are decoded (lab 521: nothing showed it): 0 not yet, 1 on the
+    /// How its pictures are decoded (nothing showed it): 0 not yet, 1 on the
     /// CPU, 2 kept on the GPU (decoded there), 3 coefficients reconstructed on the GPU.
     decode_path: std::sync::atomic::AtomicU8,
     /// What decoded its last picture from compressed video, as the decoder says
@@ -454,7 +454,7 @@ struct SlotStatus {
     /// Its pictures' chroma as they arrive (`chroma::Native::code`: 0 none yet, 1 4:2:0,
     /// 2 4:2:2, 3 4:4:4), for the compositor's choice (§S.2a).
     chroma_in: std::sync::atomic::AtomicU8,
-    /// The receiver's last error and when (lab 521-A: an 8K picture was refused with
+    /// The receiver's last error and when (an 8K picture was refused with
     /// nothing said), in the state for 30 s.
     last_error: Mutex<Option<(Instant, String)>>,
     /// Why the source was lost, while it is (cleared when it connects again): the state's
@@ -1076,7 +1076,7 @@ struct SceneDrawer {
     /// Opaque scenes left on the GPU (the compositor takes them there; what needs their
     /// samples reads them back): set by the scene worker while the compositor is on the
     /// GPU. A 2160p scene read back each frame and uploaded again was two copies of 12 MB
-    /// for nothing (lab 350's rig).
+    /// for nothing.
     // (Used by the GPU path only.)
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     keep_scenes: bool,

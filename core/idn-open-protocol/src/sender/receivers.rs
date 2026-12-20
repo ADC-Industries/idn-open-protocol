@@ -168,7 +168,7 @@ pub(super) fn send_text(s: &Mutex<TcpStream>, k: u16, xml: &str) -> io::Result<(
 /// address (`local`: this machine's own): `None` when it is taken. One address is held to
 /// 16 so a single machine can't take a sender's every place; this machine's own programs
 /// (a multiview, displays, a recorder beside the sender) only to the total (20 receivers
-/// on the sender's machine: the last 4 were refused, lab 497-A).
+/// on the sender's machine: the last 4 were refused).
 pub(super) fn session_refused(total: usize, mine: usize, local: bool) -> Option<String> {
     if total >= MAX_SESSIONS {
         Some(format!("too many connections ({total} in all)"))
@@ -178,7 +178,7 @@ pub(super) fn session_refused(total: usize, mine: usize, local: bool) -> Option<
         None
     }
 }
-/// A refused TCP receiver told why (lab 517-B), by one thread for them all: its first
+/// A refused TCP receiver told why, by one thread for them all: its first
 /// message read (within a second), and an IDN receiver's (it offers `x_idn_ext`) answered
 /// with `x_idn_refused` (§E.8.5; an NDI receiver gets nothing it doesn't know). At most
 /// 16 wait; more are closed at once, as before.

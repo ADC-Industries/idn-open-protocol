@@ -821,7 +821,7 @@ fn a_restored_site_manager_keeps_its_machines() {
 }
 
 /// A machine whose Node stops (SIGTERM, as a service stop does) counts as offline on its
-/// site within seconds (lab 395-B: the site said nothing until it came back).
+/// site within seconds (the site said nothing until it came back).
 #[cfg(unix)]
 #[test]
 fn a_stopped_node_goes_offline_on_its_site() {

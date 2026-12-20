@@ -268,10 +268,28 @@ pub enum Backend {
     Postgres(PgConfig),
 }
 
+/// A files key from the switch `name`: 64 hex digits (32 bytes), or unset. What was
+/// given is never repeated.
+#[cfg(feature = "postgres")]
+fn env_key(name: &str) -> io::Result<Option<[u8; 32]>> {
+    let Some(v) = idn_common::switches::value(name) else {
+        return Ok(None);
+    };
+    key_from_hex(v.trim())
+        .map(Some)
+        .ok_or_else(|| idn_common::err::invalid_input(format!("{name}: 64 hex digits (32 bytes)")))
+}
+
+/// The 32 bytes that 64 hex digits spell.
+#[cfg(feature = "postgres")]
+fn key_from_hex(v: &str) -> Option<[u8; 32]> {
+    idn_common::hex::unhex(v)?.try_into().ok()
+}
+
 /// A Postgres connection string: a `postgres://` or `postgresql://` URL (the scheme as a
 /// URL's, either case), or libpq's key=value form (`host=/var/run/postgresql dbname=idn
 /// …`), told by its first word being one of libpq's connection keys.
-fn is_postgres_conn(v: &str) -> bool {
+pub fn is_postgres_conn(v: &str) -> bool {
     let scheme = |p: &[u8]| v.len() >= p.len() && v.as_bytes()[..p.len()].eq_ignore_ascii_case(p);
     if scheme(b"postgres://") || scheme(b"postgresql://") {
         return true;
@@ -305,7 +323,9 @@ impl Backend {
     /// unset or `redb` is the redb file `redb`; a `postgres://` (or `postgresql://`) URL, or
     /// libpq's key=value form, is
     /// that database, in the schema `IDN_STORE_SCHEMA` (`idn` when unset), its tables made
-    /// at the start when `IDN_STORE_MIGRATE` is on. The program then names itself to the
+    /// at the start when `IDN_STORE_MIGRATE` is on, the state folder's files sealed there
+    /// under `IDN_STORE_KEY` when one is set (`IDN_STORE_KEY_OLD`: the key before, see
+    /// [`PgConfig::files_key`]). The program then names itself to the
     /// database with [`Backend::program`].
     pub fn from_env(redb: &Path) -> io::Result<Backend> {
         let Some(v) = idn_common::switches::value("IDN_STORE") else {
@@ -338,7 +358,13 @@ impl Backend {
     fn postgres_from_env(url: &str) -> io::Result<Backend> {
         let schema =
             idn_common::switches::value("IDN_STORE_SCHEMA").unwrap_or_else(|| "idn".to_owned());
-        let cfg = PgConfig::new(url, &schema)?.migrate(idn_common::switches::on("IDN_STORE_MIGRATE"));
+        let cfg =
+            PgConfig::new(url, &schema)?.migrate(idn_common::switches::on("IDN_STORE_MIGRATE"));
+        let cfg = match (env_key("IDN_STORE_KEY")?, env_key("IDN_STORE_KEY_OLD")?) {
+            (Some(key), old) => cfg.files_key(key, old),
+            (None, Some(old)) => cfg.files_key_old(old),
+            (None, None) => cfg,
+        };
         Ok(Backend::Postgres(cfg))
     }
 
@@ -830,7 +856,10 @@ impl Read<'_> {
             Inner::RedbRead(r) => rb::get_r(r, t, k),
             Inner::RedbWrite(w, made) => rb::get_w(w, made, t, k),
             #[cfg(feature = "postgres")]
-            Inner::Pg(s) => s.get(t.name(), K::encode(k))?.map(|b| V::decode(&b)).transpose(),
+            Inner::Pg(s) => s
+                .get(t.name(), K::encode(k))?
+                .map(|b| V::decode(&b))
+                .transpose(),
         }
     }
 
@@ -919,7 +948,9 @@ impl Read<'_> {
         &self,
         t: Table<K, V>,
     ) -> io::Result<Option<Row<K, V>>> {
-        Ok(self.page(t, Bound::Unbounded, Bound::Unbounded, false, 1)?.pop())
+        Ok(self
+            .page(t, Bound::Unbounded, Bound::Unbounded, false, 1)?
+            .pop())
     }
 
     /// The last row (largest key).
@@ -927,7 +958,9 @@ impl Read<'_> {
         &self,
         t: Table<K, V>,
     ) -> io::Result<Option<Row<K, V>>> {
-        Ok(self.page(t, Bound::Unbounded, Bound::Unbounded, true, 1)?.pop())
+        Ok(self
+            .page(t, Bound::Unbounded, Bound::Unbounded, true, 1)?
+            .pop())
     }
 
     /// Rows in the table. Postgres counts them (it is a scan there): not for every request.
@@ -1021,7 +1054,10 @@ impl Write<'_> {
         match &self.0.0 {
             Inner::RedbWrite(w, _) => rb::remove(w, t, k),
             #[cfg(feature = "postgres")]
-            Inner::Pg(s) => s.remove(t.name(), K::encode(k))?.map(|b| V::decode(&b)).transpose(),
+            Inner::Pg(s) => s
+                .remove(t.name(), K::encode(k))?
+                .map(|b| V::decode(&b))
+                .transpose(),
             Inner::RedbRead(_) => Err(read_only()),
         }
     }
@@ -1075,7 +1111,8 @@ impl Write<'_> {
                 loop {
                     // Each page starts again at the range's start: the rows before it are
                     // gone.
-                    let rows = self.page(t, borrowed_bound(&lo), borrowed_bound(&hi), false, PAGE)?;
+                    let rows =
+                        self.page(t, borrowed_bound(&lo), borrowed_bound(&hi), false, PAGE)?;
                     if rows.is_empty() {
                         return Ok(n);
                     }
@@ -1086,7 +1123,10 @@ impl Write<'_> {
     }
 
     /// Removes every row (the table stays).
-    pub fn clear<K: KeyCodec + ?Sized, V: Codec + ?Sized>(&self, t: Table<K, V>) -> io::Result<u64> {
+    pub fn clear<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
+        &self,
+        t: Table<K, V>,
+    ) -> io::Result<u64> {
         self.remove_range(t, ..)
     }
 
@@ -1129,9 +1169,10 @@ impl Write<'_> {
         match &self.0.0 {
             Inner::RedbWrite(w, _) => rb::remove_keys(w, t, &keys),
             #[cfg(feature = "postgres")]
-            Inner::Pg(s) => {
-                s.remove_keys(t.name(), keys.iter().map(|k| K::encode(k.borrow())).collect())
-            }
+            Inner::Pg(s) => s.remove_keys(
+                t.name(),
+                keys.iter().map(|k| K::encode(k.borrow())).collect(),
+            ),
             Inner::RedbRead(_) => Err(read_only()),
         }
     }

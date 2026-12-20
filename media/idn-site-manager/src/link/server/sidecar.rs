@@ -249,6 +249,10 @@ impl SiteManager {
         // Its tasks for its life ended and the QUIC endpoint closed: nothing holds it
         // but its callers (a tenant removed lets go of its UDP port and its database).
         self.end_tasks();
+        // The store it opened for its folder no longer registered (one it was given is
+        // its host's, let go by the host): a stop cut short lets it go as the Site
+        // Manager itself is dropped.
+        drop(self.0.store_kept.lock_ok().take());
         idn_open_protocol::log::log(&format!(
             "site manager: stopping; {closed} machine links closed"
         ));

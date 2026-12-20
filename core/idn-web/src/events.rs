@@ -258,8 +258,8 @@ pub fn skipped(id: Value) -> Value {
     with_id(json!({"type": "reply", "ok": true, "skipped": true}), id)
 }
 
-/// A reply with the message's `id`, left out when the message had none (a lab round:
-/// `"id": null` before).
+/// A reply with the message's `id`, left out when the message had none (`"id": null`
+/// before).
 fn with_id(mut reply: Value, id: Value) -> Value {
     if !id.is_null()
         && let Some(o) = reply.as_object_mut()

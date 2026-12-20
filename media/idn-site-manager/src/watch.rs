@@ -251,8 +251,7 @@ impl Watch {
     /// `offline`: a machine's going and coming back are its `offline` / `online` events,
     /// the link's for a machine with a link record, else the trust connection's
     /// (`crate::mqtt_site`). Told here too, one outage was two offline events ("Lobby:
-    /// offline", "Lobby isn't reporting…") and an online one with an "over" (lab round
-    /// 2026-12); the problem stays in the roll-up, for the status.
+    /// offline", "Lobby isn't reporting…") and an online one with an "over"); the problem stays in the roll-up, for the status.
     fn attention_events(&self, st: &mut WatchState, a: &Authority, reports: &[NodeReport]) {
         if self.started.elapsed() < SETTLE {
             return;
@@ -306,8 +305,7 @@ impl Watch {
                 f,
             );
         }
-        // Ended: with the machine, as its start was (it read "offline: over", no machine;
-        // lab 2026-12-12).
+        // Ended: with the machine, as its start was (it read "offline: over", no machine).
         for (key, (machine, since)) in &st.attention {
             if now.contains_key(key) {
                 continue;
@@ -731,7 +729,7 @@ mod tests {
     use super::*;
     use idn_open_protocol::xml::Element;
 
-    /// A roll-up problem's ending names the machine and reads plainly (lab 2026-12-12:
+    /// A roll-up problem's ending names the machine and reads plainly (it read
     /// "offline: over", no machine).
     #[test]
     fn a_problem_ending_names_the_machine() {

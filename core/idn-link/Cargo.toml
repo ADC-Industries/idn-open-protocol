@@ -26,14 +26,14 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "connect"] }
 axum = { version = "0.8", default-features = false, features = ["ws", "tokio"] }
 webpki-roots = "1"
-yamux = "0.13"
+yamux = "0.14"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["compat", "io"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 # Values' JSON, and the module settings' JSON written as TOML (`config`).
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 ring = "0.17"
 data-encoding = "2"
 

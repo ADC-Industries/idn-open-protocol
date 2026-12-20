@@ -248,7 +248,7 @@ fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
 }
 
 /// The name a join or a hello offers: the machine's files' name first, then the Node's
-/// name now (set after the link started: lab 2026-12-12, `set name=U4` then a token join
+/// name now (set after the link started: `set name=U4` then a token join
 /// went in under the host name), then the one the link started with; blanks skipped.
 #[test]
 fn the_name_offered_is_the_one_set_now() {

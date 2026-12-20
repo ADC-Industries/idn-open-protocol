@@ -265,7 +265,7 @@ fn parked_and_hidden_channels_send_nothing() {
     );
 }
 
-/// Lab 477(c): a soloed channel hidden from the desk leaves the headphones on the main
+/// A soloed channel hidden from the desk leaves the headphones on the main
 /// mix, not on silence; a lab check: a pan out of range is held to the edge in the
 /// setting too.
 #[test]

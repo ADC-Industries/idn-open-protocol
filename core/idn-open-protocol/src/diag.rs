@@ -75,10 +75,10 @@ pub fn init_in(app: &str, dir: &Path) {
     std::panic::set_hook(Box::new(move |info| {
         // Whoever read this program's output went away (`| head`, a closed terminal):
         // the next `println!` panics. Not a crash: no report and no message; the
-        // program ends as it would have (lab 475-A: idn-audio filed a crash report).
+        // program ends as it would have (idn-audio filed a crash report).
         if output_closed(info) {
-            // On the main thread the program was ending (with 101, a panic's status:
-            // lab 514-A): ended as a pipe's writer is when its reader leaves (SIGPIPE's
+            // On the main thread the program was ending (with 101, a panic's status):
+            // ended as a pipe's writer is when its reader leaves (SIGPIPE's
             // 128 + 13 on Unix). Another thread's print ends only that thread, as before.
             if std::thread::current().name() == Some("main") {
                 std::process::exit(if cfg!(unix) { 141 } else { 1 });

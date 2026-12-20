@@ -43,5 +43,5 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security"
 [build-dependencies]
 # Bindings to libobs's C API are generated at build time from the installed headers
 # (libobs-dev); nothing from OBS is copied into this repository.
-bindgen = "0.72"
+bindgen = "0.73"
 pkg-config = "0.3"

@@ -111,7 +111,7 @@ impl SiteManager {
     /// Every stored module file: (scope, name, text), by scope then name; scope `site`,
     /// `machine:<fp>` or `tag:<key>=<value>`. The scopes in the order they apply, each
     /// overriding the ones before for a name: the site's, the tags', the machines'
-    /// (by their text they came machine, site, tag; a lab round).
+    /// (by their text they came machine, site, tag).
     pub fn module_files(&self) -> io::Result<Vec<(String, String, String)>> {
         let mut v: Vec<(String, String, String)> = self
             .0

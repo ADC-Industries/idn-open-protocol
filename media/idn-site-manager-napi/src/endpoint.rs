@@ -14,6 +14,28 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The endpoint's store in the application's Postgres (idn-store.md §ST.10) instead of
+/// the database file in the state folder.
+#[napi(object)]
+pub struct StoreOptions {
+    /// The database: a `postgres://` URL or libpq's key=value words. Never logged.
+    pub url: String,
+    /// The endpoint's schema in it: `idn` unless set. Two endpoints never share one.
+    pub schema: Option<String>,
+    /// The root CA file (PEM) the server is checked against, when the URL's
+    /// `sslrootcert` names none.
+    pub ca: Option<String>,
+    /// Whether the endpoint makes its schema and tables at the start when they are
+    /// missing or older; off unless set: the application runs the migrations.
+    pub migrate: Option<bool>,
+    /// Seals the state folder's files kept in the database (the site CA's keys among
+    /// them) under this key: 32 bytes as 64 hex digits. Never logged.
+    pub key: Option<String>,
+    /// The key they were sealed under before: beside `key`, they are sealed again under
+    /// the new one at the start; alone, they are opened and kept unsealed.
+    pub key_old: Option<String>,
+}
+
 /// What `new NativeEndpoint(options)` takes (index.d.ts `EndpointOptions`).
 #[napi(object)]
 pub struct EndpointOptions {
@@ -41,6 +63,8 @@ pub struct EndpointOptions {
     pub worker_threads: Option<u32>,
     /// Its threads for disk work at most: 32 unless set (4 to 512).
     pub max_blocking_threads: Option<u32>,
+    /// The store in Postgres; the database file in `dataDir` unless set.
+    pub store: Option<StoreOptions>,
 }
 
 /// Where an endpoint is in its life.
@@ -197,6 +221,37 @@ impl NativeEndpoint {
                 .collect(),
             ..Config::default()
         };
+        if let Some(st) = &o.store {
+            // The URL isn't repeated in an error: it may hold a password.
+            if !idn_store::is_postgres_conn(st.url.trim()) {
+                return Err(js_err(
+                    "store.url: a postgres:// URL or a key=value connection string",
+                ));
+            }
+            let schema = st.schema.as_deref().map_or("idn", str::trim);
+            let mut pg = idn_store::PgConfig::new(st.url.trim(), schema)
+                .map_err(|e| js_err(format_args!("store.schema: {e}")))?
+                .migrate(st.migrate.unwrap_or(false));
+            if let Some(ca) = st.ca.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                pg = pg.ca(std::path::Path::new(ca));
+            }
+            // Neither key is repeated in an error.
+            let key = |what: &str, v: &Option<String>| -> napi::Result<Option<[u8; 32]>> {
+                let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+                    return Ok(None);
+                };
+                idn_common::hex::unhex(v)
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .map(Some)
+                    .ok_or_else(|| js_err(format_args!("store.{what}: 32 bytes as 64 hex digits")))
+            };
+            pg = match (key("key", &st.key)?, key("keyOld", &st.key_old)?) {
+                (Some(k), old) => pg.files_key(k, old),
+                (None, Some(old)) => pg.files_key_old(old),
+                (None, None) => pg,
+            };
+            config.store_at = Some(idn_store::Backend::Postgres(pg));
+        }
         if let Some(s) = o.stun {
             config.stun = s.into_iter().filter(|s| !s.trim().is_empty()).collect();
         }

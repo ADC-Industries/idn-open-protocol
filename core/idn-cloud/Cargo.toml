@@ -17,4 +17,3 @@ idn-web = { path = "../idn-web", features = ["http-client"] }
 # (Sign-ins sealed with this machine's key.)
 ring = "0.17"
 serde_json = "1"
-sha2 = "0.11"

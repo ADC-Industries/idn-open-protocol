@@ -470,7 +470,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
 mod tests {
     use super::*;
 
-    /// Lab 473(c): two reads of a locked clock a moment apart are the same report; a
+    /// Two reads of a locked clock a moment apart are the same report; a
     /// change of its state or leader is not.
     #[test]
     fn a_clocks_running_numbers_dont_make_a_new_report() {

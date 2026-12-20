@@ -125,7 +125,7 @@ pub(crate) fn tx_names(dev: &Device, start: u16) -> (u16, Vec<u8>) {
     }
     // A controller asks once for 1..count and takes 32 names at most (D6 §7.3); with more
     // outputs, the 32 given are the renamed ones first (any channel numbers, in order:
-    // layout B), the rest by number (a lab round: outputs past 32 read back bare).
+    // layout B), the rest by number (outputs past 32 read back bare).
     if start == 1 && dev.tx.len() > TX_PAGE {
         let renamed = |n: usize| dev.tx[n - 1].name != format!("TX {n}");
         let mut pick: Vec<usize> = (1..=dev.tx.len())

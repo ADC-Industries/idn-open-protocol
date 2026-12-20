@@ -225,7 +225,7 @@ fn a_receiver_here_keeps_the_ring_beside_one_the_gpu_encodes_for() {
 /// A recorder on the GPU whose recording stopped (a gateway idle for its last seconds)
 /// gets no picture with neither samples nor a copy on the GPU: the switcher's pictures,
 /// left on the GPU while nothing records, reached the encoder so and it panicked, and
-/// every later recording of that switcher was empty (lab 348-A).
+/// every later recording of that switcher was empty.
 #[cfg(feature = "gpu")]
 #[test]
 fn an_idle_recorder_on_the_gpu_gets_no_empty_pictures() {

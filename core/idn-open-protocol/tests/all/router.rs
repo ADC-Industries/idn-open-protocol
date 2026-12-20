@@ -332,7 +332,7 @@ fn a_routed_input_whose_target_restarts_follows_the_next_route() {
     feed_b.join().unwrap();
 }
 
-/// Lab 497-C: switched between two sources again and again on a busy machine, an input
+/// Switched between two sources again and again on a busy machine, an input
 /// never shows a picture of the source it left after the first of the one it went to.
 /// (A link's reader that handed over one more picture just after the switch had it
 /// stamped with the new session's number: 1 switch in 30, 10 in 30 under load.)

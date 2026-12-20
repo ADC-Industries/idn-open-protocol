@@ -468,7 +468,7 @@ fn emit(sh: &Shared, e: Event) {
 fn run(sh: &Arc<Shared>, video: bool) {
     let mut codec: Option<Vmx> = None;
     // Connections that ended within a second running (a source at its limit refusing):
-    // the wait grows, 1 s doubling to 16 s (lab 523: refused receivers kept trying).
+    // the wait grows, 1 s doubling to 16 s (refused receivers kept trying).
     let mut quick = 0u32;
     let mut lookup = Lookup::new(&sh.source, resolve);
     while !sh.stop.load(Ordering::Relaxed) {

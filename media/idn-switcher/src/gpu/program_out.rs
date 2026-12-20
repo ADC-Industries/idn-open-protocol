@@ -56,7 +56,7 @@ impl Gpu {
     /// The program as composed, shrunk on the GPU to `w` × `h` for the multiview's program
     /// tile: a small read instead of the whole picture's (at 2160p the multiview had the
     /// program read back every frame, 6-8 ms of it, and a frame of over 60 ms when it
-    /// stopped, lab 381). Submitted only: the small picture there and the device, for
+    /// stopped). Submitted only: the small picture there and the device, for
     /// another thread to read back with [`read_small`] (waited for on the frame clock, the
     /// read lengthened a 2160p frame to about 10 ms). `None` where it can't (the caller
     /// reads it all).

@@ -42,6 +42,202 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
+/// The first bytes of a file's data sealed under a key.
+const SEALED: &[u8; 8] = b"IDNSEAL1";
+/// A sealed row's bytes before the sealed data: [`SEALED`], then the nonce.
+const SEAL_HEAD: usize = SEALED.len() + ring::aead::NONCE_LEN;
+/// The `meta` row saying how the files' data is kept: absent, as it is; `CHECK`, every
+/// row sealed under the key with that check; `TO+FROM`, on the way from one to the other
+/// (either side empty for "not sealed"), cut off partway and taken up at the next start.
+const SEAL_META: &str = "files_sealed";
+
+/// A key the files' data is sealed under ([`crate::PgConfig::files_key`]): what is made of
+/// its 32 bytes, each for one use.
+pub(crate) struct Sealer {
+    seal: ring::aead::LessSafeKey,
+    mac: ring::hmac::Key,
+    /// Which key this is, as [`SEAL_META`] names it: nothing of the key can be told from it.
+    check: String,
+}
+
+impl Sealer {
+    pub(crate) fn new(key: &[u8; 32]) -> Sealer {
+        let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+        let part = |label: &[u8]| ring::hmac::sign(&root, label);
+        let seal = ring::aead::UnboundKey::new(
+            &ring::aead::CHACHA20_POLY1305,
+            part(b"idn-store files seal").as_ref(),
+        )
+        .expect("a 32-byte key");
+        Sealer {
+            seal: ring::aead::LessSafeKey::new(seal),
+            mac: ring::hmac::Key::new(
+                ring::hmac::HMAC_SHA256,
+                part(b"idn-store files digest").as_ref(),
+            ),
+            check: idn_common::hex::hex(&part(b"idn-store files check").as_ref()[..8]),
+        }
+    }
+
+    /// Which key this is, as the store's `meta` names it.
+    #[cfg(test)]
+    pub(crate) fn check(&self) -> &str {
+        &self.check
+    }
+
+    /// `data` sealed as the row of `rel` (a row moved to another path doesn't open).
+    fn seal(&self, rel: &str, data: &[u8]) -> io::Result<Vec<u8>> {
+        use ring::rand::SecureRandom as _;
+        let mut nonce = [0u8; ring::aead::NONCE_LEN];
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| idn_common::err::other("store: files: no random bytes"))?;
+        let mut out = Vec::with_capacity(SEAL_HEAD + data.len() + 16);
+        out.extend_from_slice(SEALED);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(data);
+        let tag = self
+            .seal
+            .seal_in_place_separate_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(rel.as_bytes()),
+                &mut out[SEAL_HEAD..],
+            )
+            .map_err(|_| idn_common::err::other("store: files: sealing failed"))?;
+        out.extend_from_slice(tag.as_ref());
+        Ok(out)
+    }
+
+    /// What [`seal`](Self::seal) sealed; `None`: not sealed under this key as `rel`'s row.
+    fn open(&self, rel: &str, row: &[u8]) -> Option<Vec<u8>> {
+        if row.len() < SEAL_HEAD || &row[..SEALED.len()] != SEALED {
+            return None;
+        }
+        let nonce =
+            ring::aead::Nonce::try_assume_unique_for_key(&row[SEALED.len()..SEAL_HEAD]).ok()?;
+        let mut data = row[SEAL_HEAD..].to_vec();
+        let len = self
+            .seal
+            .open_in_place(nonce, ring::aead::Aad::from(rel.as_bytes()), &mut data)
+            .ok()?
+            .len();
+        data.truncate(len);
+        Some(data)
+    }
+}
+
+/// What the `sha256` column holds for `data`: its SHA-256, or under a key a keyed digest
+/// (so the column says nothing of a sealed file).
+fn digest(key: Option<&Sealer>, data: &[u8]) -> Vec<u8> {
+    match key {
+        Some(k) => ring::hmac::sign(&k.mac, data).as_ref().to_vec(),
+        None => sha256(data),
+    }
+}
+
+/// A row's bytes as the database keeps them: sealed under `key`, or as they are.
+fn kept(key: Option<&Sealer>, rel: &str, data: Vec<u8>) -> io::Result<Vec<u8>> {
+    match key {
+        Some(k) => k.seal(rel, &data),
+        None => Ok(data),
+    }
+}
+
+/// The key every row is sealed under, when [`SEAL_META`] agrees with the key given;
+/// else the rows are brought to it first (sealed, sealed under the new key, or opened),
+/// one row at a time, the way marked so one cut off partway is taken up again.
+fn seal_as_asked(p: &Pg) -> io::Result<()> {
+    let (key, old) = p.files_keys();
+    let want = key.map_or("", |k| k.check.as_str());
+    let have = p.meta_get(SEAL_META)?.unwrap_or_default();
+    if have == want {
+        return Ok(());
+    }
+    // What a row may be under now: the state the mark names, or, a change having been
+    // cut off partway (`TO+FROM+…`), where it was going and everything it came from.
+    // "" is unsealed. A change begun now adds to that list rather than starting it
+    // over, so that rows left by one cut off earlier are never taken for unsealed ones.
+    let mut under: Vec<&str> = have.split('+').collect();
+    under.sort_unstable();
+    under.dedup();
+    let given = |check: &str| [key, old].into_iter().flatten().find(|k| k.check == check);
+    if under.iter().any(|u| !u.is_empty() && given(u).is_none()) {
+        return Err(idn_common::err::invalid_input(
+            "store: the state folder's files in the database are sealed under another \
+             key: give that key (as the key, or as the old key beside a new one)",
+        ));
+    }
+    let mut mark = want.to_owned();
+    for u in &under {
+        mark.push('+');
+        mark.push_str(u);
+    }
+    p.meta_set(SEAL_META, &mark)?;
+    let mut n = 0u64;
+    for rel in listed(p)?.into_keys() {
+        let Some((row, _)) = fetch_row(p, &rel)? else {
+            continue;
+        };
+        // Already there (a way taken up again)?
+        if key.is_some_and(|k| k.open(&rel, &row).is_some()) {
+            continue;
+        }
+        // Under one of the keys it may be under, else unsealed where that may be.
+        let opened = under
+            .iter()
+            .filter_map(|u| given(u))
+            .find_map(|k| k.open(&rel, &row));
+        let data = match opened {
+            Some(d) => d,
+            None if under.contains(&"") => {
+                // Sealed by its look and opened by no key given: damaged, or under a
+                // key the mark doesn't know of. Never taken for a file's own bytes.
+                if row.starts_with(SEALED) {
+                    return Err(idn_common::err::invalid_data(format!(
+                        "store: files: {rel} in the database is sealed and doesn't open \
+                         under the keys given"
+                    )));
+                }
+                if key.is_none() {
+                    continue;
+                }
+                row
+            }
+            None => {
+                return Err(idn_common::err::invalid_data(format!(
+                    "store: files: {rel} in the database doesn't open under the key it was \
+                     sealed with"
+                )));
+            }
+        };
+        let sum = digest(key, &data);
+        let row = kept(key, &rel, data)?;
+        p.on_writer(move |c| {
+            c.execute(
+                "UPDATE files SET data = $2, sha256 = $3 WHERE path = $1",
+                &[&rel, &row, &sum],
+            )
+            .map(drop)
+        })?;
+        n += 1;
+    }
+    if want.is_empty() {
+        p.on_writer(|c| {
+            c.execute("DELETE FROM meta WHERE key = $1", &[&SEAL_META])
+                .map(drop)
+        })?;
+        idn_common::log::log(&format!(
+            "store: the state folder's files in Postgres are no longer sealed ({n})"
+        ));
+    } else {
+        p.meta_set(SEAL_META, want)?;
+        idn_common::log::log(&format!(
+            "store: the state folder's files in Postgres sealed under the key given ({n})"
+        ));
+    }
+    Ok(())
+}
+
 /// A file as last sent or written.
 pub(crate) struct FileSeen {
     len: u64,
@@ -78,11 +274,7 @@ fn rel_ok(rel: &str) -> bool {
         && !rel.starts_with('/')
         && rel.split('/').next() != Some(LINK_FILES)
         && rel.split('/').all(|c| {
-            !c.is_empty()
-                && c != "."
-                && c != ".."
-                && !c.contains(['\\', ':', '\0'])
-                && !skipped(c)
+            !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', ':', '\0']) && !skipped(c)
         })
 }
 
@@ -137,7 +329,7 @@ fn walk(dir: &Path) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>>
     Ok(out)
 }
 
-fn sha256(data: &[u8]) -> Vec<u8> {
+pub(crate) fn sha256(data: &[u8]) -> Vec<u8> {
     ring::digest::digest(&ring::digest::SHA256, data)
         .as_ref()
         .to_vec()
@@ -188,12 +380,30 @@ fn meta_has(p: &Pg, key: &'static str) -> io::Result<bool> {
     })
 }
 
-/// The database's file at `rel`, its data and mode.
+/// The database's file at `rel`, its data and mode; sealed data opened.
 fn fetch(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
+    let Some((row, mode)) = fetch_row(p, rel)? else {
+        return Ok(None);
+    };
+    let Some(key) = p.files_keys().0 else {
+        return Ok(Some((row, mode)));
+    };
+    match key.open(rel, &row) {
+        Some(data) => Ok(Some((data, mode))),
+        None => Err(idn_common::err::invalid_data(format!(
+            "store: files: {rel} in the database doesn't open under the key given"
+        ))),
+    }
+}
+
+/// The database's row at `rel` as it is kept (sealed or not), and its mode.
+fn fetch_row(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
     let rel = rel.to_owned();
     p.on_writer(move |c| {
         c.query_opt("SELECT data, mode FROM files WHERE path = $1", &[&rel])?
-            .map(|r| Ok::<_, postgres::Error>((r.try_get::<_, Vec<u8>>(0)?, r.try_get::<_, i32>(1)?)))
+            .map(|r| {
+                Ok::<_, postgres::Error>((r.try_get::<_, Vec<u8>>(0)?, r.try_get::<_, i32>(1)?))
+            })
             .transpose()
     })
 }
@@ -207,6 +417,8 @@ fn fetch(p: &Pg, rel: &str) -> io::Result<Option<(Vec<u8>, i32)>> {
 /// on a database sends everything.
 pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     std::fs::create_dir_all(dir)?;
+    seal_as_asked(p)?;
+    let key = p.files_keys().0;
     if !meta_has(p, "files_seeded")? {
         let n = sync(p, dir)?;
         p.on_writer(|c| {
@@ -262,7 +474,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
                 continue;
             }
             if let Ok(data) = std::fs::read(&path)
-                && &sha256(&data) == sha
+                && &digest(key, &data) == sha
             {
                 seen.insert(rel.clone(), seen_of(m, sha.clone()));
                 continue;
@@ -273,7 +485,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
         };
         put(&path, &data, mode)?;
         let m = std::fs::metadata(&path)?;
-        seen.insert(rel.clone(), seen_of(&m, sha256(&data)));
+        seen.insert(rel.clone(), seen_of(&m, digest(key, &data)));
         n += 1;
     }
     for (rel, (path, m)) in &local {
@@ -314,7 +526,10 @@ fn put(path: &Path, data: &[u8], mode: i32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode((mode & 0o7777) as u32))?;
+        std::fs::set_permissions(
+            path,
+            std::fs::Permissions::from_mode((mode & 0o7777) as u32),
+        )?;
     }
     Ok(())
 }
@@ -324,6 +539,7 @@ fn put(path: &Path, data: &[u8], mode: i32) -> io::Result<()> {
 pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
     // One sync at a time: the list of what was sent is held throughout.
     let cap = cap(p);
+    let key = p.files_keys().0;
     let mut seen = p.files_seen.lock_ok();
     let db = listed(p)?;
     let local = walk(dir)?;
@@ -361,9 +577,10 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
-        let sha = sha256(&data);
+        let sha = digest(key, &data);
         if db.get(rel) != Some(&sha) {
             let (rel2, sha2, mode) = (rel.clone(), sha.clone(), mode_of(m));
+            let data = kept(key, rel, data)?;
             let now = idn_common::epoch::millis() as i64;
             p.on_writer(move |c| {
                 c.execute(
@@ -397,6 +614,44 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sealed_row_opens_under_its_key_and_path_alone() {
+        let (a, b) = (Sealer::new(&[1; 32]), Sealer::new(&[2; 32]));
+        let row = a.seal("authority/ca.key", b"the key").unwrap();
+        assert!(row.starts_with(SEALED));
+        assert!(!row.windows(7).any(|w| w == b"the key"));
+        assert_eq!(
+            a.open("authority/ca.key", &row).as_deref(),
+            Some(&b"the key"[..])
+        );
+        assert_eq!(a.open("authority/server.key", &row), None);
+        assert_eq!(b.open("authority/ca.key", &row), None);
+        let mut bent = row.clone();
+        *bent.last_mut().unwrap() ^= 1;
+        assert_eq!(a.open("authority/ca.key", &bent), None);
+        assert_eq!(a.open("x", b"IDNSEAL1"), None);
+        assert_eq!(a.open("x", b"plain"), None);
+        // Sealed twice, two rows: a nonce each.
+        assert_ne!(row, a.seal("authority/ca.key", b"the key").unwrap());
+        // An empty file too.
+        let empty = a.seal("e", b"").unwrap();
+        assert_eq!(a.open("e", &empty).as_deref(), Some(&b""[..]));
+    }
+
+    #[test]
+    fn the_digest_is_keyed_under_a_key() {
+        let (a, b) = (Sealer::new(&[1; 32]), Sealer::new(&[2; 32]));
+        assert_eq!(digest(None, b"x"), sha256(b"x"));
+        assert_ne!(digest(Some(&a), b"x"), sha256(b"x"));
+        assert_ne!(digest(Some(&a), b"x"), digest(Some(&b), b"x"));
+        assert_eq!(
+            digest(Some(&a), b"x"),
+            digest(Some(&Sealer::new(&[1; 32])), b"x")
+        );
+        assert_ne!(a.check, b.check);
+        assert_eq!(a.check.len(), 16);
+    }
 
     #[test]
     fn paths_from_the_database_stay_in_the_folder() {
@@ -439,7 +694,11 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["authority/ca.key", "authority/reports/x.txt", "settings.json"]
+            [
+                "authority/ca.key",
+                "authority/reports/x.txt",
+                "settings.json"
+            ]
         );
     }
 
@@ -465,7 +724,8 @@ mod tests {
         let seen = seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"));
         assert!(seen.modified.is_none(), "its time not trusted yet");
         let f = std::fs::File::options().write(true).open(&path).unwrap();
-        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
         drop(f);
         let seen = seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"));
         assert!(seen.modified.is_some(), "an older file's time is");

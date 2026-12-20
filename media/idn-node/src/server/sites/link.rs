@@ -113,7 +113,7 @@ impl crate::link::sites::SiteStore for NodeCore {
     }
 
     /// The Node's name now: one set after the link started (`idn-node set name=U4` before
-    /// `idn-node join --token …`) is the one a token join offers (lab 2026-12-12: it
+    /// `idn-node join --token …`) is the one a token join offers (it
     /// joined under the host name). Empty: the link's own.
     fn machine_name(&self) -> Option<String> {
         Some(self.settings().name).filter(|n| !n.trim().is_empty())

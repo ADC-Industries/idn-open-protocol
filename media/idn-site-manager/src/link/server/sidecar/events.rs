@@ -251,7 +251,7 @@ impl SiteManager {
         let m = self.machine(fp);
         // Its name by the machine list's one rule (`crate::machines::name_now`): its Node's
         // as it reports on the LAN, else its record's, else as enrolled; every event about
-        // a machine names it so (a lab round: a renamed machine's events mixed its names).
+        // a machine names it so (a renamed machine's events mixed its names).
         let name = if fp.is_empty() {
             None
         } else {

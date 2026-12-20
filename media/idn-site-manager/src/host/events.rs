@@ -167,7 +167,7 @@ pub(super) fn online_now(a: &Authority) -> std::collections::BTreeMap<String, (S
 /// `device_offline` on the push channel (not the log: the link and the trust connection's
 /// `online` / `offline` say it there). Each named as the machine list names it
 /// (`crate::machines::name_now`: its Node's report, else `record_name`, its link record's,
-/// else as enrolled), not by the name it was enrolled by (a lab round).
+/// else as enrolled), not by the name it was enrolled by.
 pub(super) fn online_events(
     a: &Authority,
     ev: &crate::journal::Journal,

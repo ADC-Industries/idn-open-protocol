@@ -56,8 +56,12 @@ pub fn set_log_mode(mode: String) -> napi::Result<()> {
 
 /// Puts a snapshot back into a stopped endpoint's state folder (sidecar §SC.4.2): `replace`
 /// empties the folder first, else it must be empty. The database gets a new stream id and
-/// every unused enrolment token is voided. Refused while an endpoint on that folder runs
-/// (close it first). Resolves to the number of files copied.
+/// every unused enrolment token is voided. Refused, the folder left as it is, while an
+/// endpoint on that folder runs, in this process or another (close it first), whatever
+/// its store. For an endpoint whose store is the database file in the folder: one whose
+/// store is in Postgres is restored by restoring the database (then marked restored), and
+/// a folder whose database was moved there (`site.redb.moved`) is refused. Resolves to the
+/// number of files copied.
 #[napi]
 pub async fn restore_snapshot(from: String, data_dir: String, replace: bool) -> napi::Result<i64> {
     let r = tokio::task::spawn_blocking(move || {

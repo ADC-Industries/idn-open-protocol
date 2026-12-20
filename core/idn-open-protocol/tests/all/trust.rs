@@ -46,7 +46,7 @@ fn a_join_by_code_waits_for_this_device_to_confirm_the_code() {
         } else {
             std::thread::sleep(Duration::from_millis(500));
             assert!(d.ca_id().is_none(), "{:?}", d.state());
-            // The join ends (lab 328-B): the authority takes the certificate back and
+            // The join ends: the authority takes the certificate back and
             // doesn't list the device, and the device doesn't ask again by itself (its
             // retries came every 5 s, each a new code, with the window still open).
             assert!(
@@ -426,7 +426,7 @@ mod sessions {
             }
         }
         assert_eq!(n, 0, "revoked device still receiving");
-        assert!(told, "the revoked receiver wasn't told why (lab item 92)");
+        assert!(told, "the revoked receiver wasn't told why");
         // And it doesn't storm the sender with reconnects (lab: 421 in 8.5 s).
         let attempts = input.stats().reconnects - before;
         assert!(
@@ -761,7 +761,7 @@ mod sessions {
         stop.store(true, Ordering::Relaxed);
     }
 
-    /// Lab item 92: the site's "require encryption" reaches a running output. An NDI
+    /// The site's "require encryption" reaches a running output. An NDI
     /// receiver watching it is cut off within seconds, and refused when it reconnects.
     #[test]
     fn requiring_encryption_on_the_authority_cuts_off_running_ndi_sessions() {
@@ -832,7 +832,7 @@ mod sessions {
         stop.store(true, Ordering::Relaxed);
     }
 
-    /// Lab item 92: a receiver revoked while it was offline still holds its certificate.
+    /// A receiver revoked while it was offline still holds its certificate.
     /// The sender turns it down after the receiver's side of the link handshake is done;
     /// the receiver says so instead of "broken pipe".
     #[test]
@@ -892,7 +892,7 @@ mod sessions {
 
     #[test]
     fn a_revoked_machines_output_is_refused_by_members() {
-        // Lab item 81 gap a: a revoked machine reached members as an unknown device.
+        // A revoked machine reached members as an unknown device.
         let site = site("trust-s4", Some("hall"));
         let (e_out, e_in) = (site.member("out4 (App)"), site.member("in4 (App)"));
         let port = free_port();
