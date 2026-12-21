@@ -439,9 +439,45 @@ enum Kept {
     Pg(Box<pg::Pg>),
 }
 
+/// What every clone of a store shares: the database, then the mark a [`Probe`] watches.
+/// (Fields drop in order: the mark goes only once the database has closed.)
+struct Open {
+    kept: Kept,
+    mark: Arc<()>,
+}
+
+impl Open {
+    fn new(kept: Kept) -> Arc<Open> {
+        Arc::new(Open {
+            kept,
+            mark: Arc::new(()),
+        })
+    }
+}
+
 /// The store. Cheap to clone; every clone is the same store.
 #[derive(Clone)]
-pub struct Store(Arc<Kept>);
+pub struct Store(Arc<Open>);
+
+/// Tells when a store has closed ([`Store::probe`]): every clone of it dropped and its
+/// database closed to the end, wherever the last clone went. A redb file is then free to
+/// be opened again at once (its lock let go); a Postgres store's connections have been
+/// told to end, and end on their own threads just after. Holds nothing open itself.
+#[derive(Clone)]
+pub struct Probe(std::sync::Weak<()>);
+
+impl Probe {
+    /// Whether the store is closed.
+    pub fn is_closed(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+impl std::fmt::Debug for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Probe(closed: {})", self.is_closed())
+    }
+}
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -483,13 +519,13 @@ impl Store {
     /// [`Write::create_table`]).
     pub fn open_redb(path: &Path) -> io::Result<Store> {
         let db = ::redb::Database::create(path).map_err(rb::db_err)?;
-        Ok(Store(Arc::new(Kept::Redb(db))))
+        Ok(Store(Open::new(Kept::Redb(db))))
     }
 
     /// A redb database the program already opened: for code moving onto the store a part
     /// at a time, the rest still using the database through [`Store::redb`].
     pub fn from_redb(db: ::redb::Database) -> Store {
-        Store(Arc::new(Kept::Redb(db)))
+        Store(Open::new(Kept::Redb(db)))
     }
 
     /// An application's Postgres: connects now (one writer, [`pg::READERS`] readers; the
@@ -498,7 +534,7 @@ impl Store {
     /// the start.
     #[cfg(feature = "postgres")]
     pub fn open_postgres(cfg: &PgConfig) -> io::Result<Store> {
-        Ok(Store(Arc::new(Kept::Pg(Box::new(pg::Pg::open(cfg)?)))))
+        Ok(Store(Open::new(Kept::Pg(Box::new(pg::Pg::open(cfg)?)))))
     }
 
     /// The store `b` opened beside the program that owns it, running or not: for that
@@ -516,15 +552,21 @@ impl Store {
                 "store: only a Postgres store is opened beside its program",
             )),
             #[cfg(feature = "postgres")]
-            Backend::Postgres(cfg) => Ok(Store(Arc::new(Kept::Pg(Box::new(pg::Pg::open_beside(
-                cfg,
-            )?))))),
+            Backend::Postgres(cfg) => Ok(Store(Open::new(Kept::Pg(Box::new(
+                pg::Pg::open_beside(cfg)?,
+            ))))),
         }
+    }
+
+    /// What tells when this store has closed: every clone dropped and the database
+    /// closed ([`Probe`]).
+    pub fn probe(&self) -> Probe {
+        Probe(Arc::downgrade(&self.0.mark))
     }
 
     /// Where it is, for a log line (never a password).
     pub fn describe(&self) -> String {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => "redb".to_owned(),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.describe(),
@@ -534,7 +576,7 @@ impl Store {
     /// One of the store's own lines in the log, after the name it was given
     /// (`PgConfig::log_name`) when it has one.
     pub(crate) fn log(&self, msg: &str) {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => idn_common::log::log(msg),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.log(msg),
@@ -543,14 +585,14 @@ impl Store {
 
     /// Whether it is an application's Postgres.
     pub fn is_postgres(&self) -> bool {
-        !matches!(&*self.0, Kept::Redb(_))
+        !matches!(&self.0.kept, Kept::Redb(_))
     }
 
     /// Drops a Postgres store's schema with everything in it (a test's own schema, a
     /// tenant removed for good); the store is no use afterwards. On redb: `Unsupported`
     /// (remove the file).
     pub fn drop_schema(&self) -> io::Result<()> {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "a redb store has no schema: remove its file",
@@ -563,7 +605,7 @@ impl Store {
     /// The redb database underneath, for what is about the file itself (a snapshot's
     /// copy, a restore's check that it is closed); `None` on Postgres.
     pub fn redb(&self) -> Option<&::redb::Database> {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(db) => Some(db),
             #[cfg(feature = "postgres")]
             Kept::Pg(_) => None,
@@ -588,7 +630,7 @@ impl Store {
 
     /// Runs `f` on one consistent view of the store.
     pub fn read<T>(&self, f: impl FnOnce(&Read<'_>) -> io::Result<T>) -> io::Result<T> {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(db) => {
                 use ::redb::ReadableDatabase as _;
                 let r = db.begin_read().map_err(rb::db_err)?;
@@ -612,7 +654,7 @@ impl Store {
         }
         WRITING.with(|w| w.borrow_mut().push(id));
         let _mark = WritingMark(id);
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(db) => {
                 let w = db.begin_write().map_err(rb::db_err)?;
                 let made = rb::Made::default();
@@ -653,7 +695,7 @@ impl Store {
     /// how many files were written or sent.
     pub fn files_start(&self, dir: &Path) -> io::Result<u64> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = dir;
                 Ok(0)
@@ -668,7 +710,7 @@ impl Store {
     /// the library writes on its own. Returns how many changed. Nothing to do on redb.
     pub fn files_sync(&self, dir: &Path) -> io::Result<u64> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = dir;
                 Ok(0)
@@ -687,7 +729,7 @@ impl Store {
     /// (an empty one is still kept in the store). Read once at the start of each pass, so
     /// a change made while one runs takes effect at the next.
     pub fn set_files_cap(&self, bytes: u64) {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = bytes;
             }
@@ -706,7 +748,7 @@ impl Store {
     /// [`files_start`](Self::files_start). Nothing on redb, where the files are the
     /// folder's.
     pub fn files_skip(&self, rel_prefixes: Vec<String>) {
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = rel_prefixes;
             }
@@ -726,7 +768,7 @@ impl Store {
     /// the store is dropped; failures are logged and tried again. Nothing on redb.
     pub fn files_sync_every(&self, dir: PathBuf, every: std::time::Duration) {
         #[cfg(feature = "postgres")]
-        if let Kept::Pg(p) = &*self.0 {
+        if let Kept::Pg(p) = &self.0.kept {
             let (stop, stopped) = std::sync::mpsc::channel::<()>();
             p.files_stop
                 .lock()
@@ -762,7 +804,7 @@ impl Store {
     /// The store's own `meta` value at `key` (Postgres only; `None` on redb).
     pub(crate) fn meta_get(&self, key: &str) -> io::Result<Option<String>> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = key;
                 Ok(None)
@@ -775,7 +817,7 @@ impl Store {
     /// Sets the store's own `meta` value at `key` (Postgres only; nothing on redb).
     pub(crate) fn meta_set(&self, key: &str, value: &str) -> io::Result<()> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = (key, value);
                 Ok(())
@@ -793,7 +835,7 @@ impl Store {
     /// program's own commands, [`snapshot`]).
     pub fn restored(&self) -> io::Result<bool> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => Ok(false),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.restored(),
@@ -822,7 +864,7 @@ impl Store {
     /// needs is done. Nothing on redb.
     pub fn clear_restored(&self) -> io::Result<()> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => Ok(()),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.clear_restored(),
@@ -837,7 +879,7 @@ impl Store {
     /// command line has the folder).
     pub fn notes(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = prefix;
                 Ok(Vec::new())
@@ -850,7 +892,7 @@ impl Store {
     /// Sets the note `key` ([`notes`](Self::notes)) to `value`. `Unsupported` on redb.
     pub fn set_note(&self, key: &str, value: &str) -> io::Result<()> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = (key, value);
                 Err(io::Error::new(
@@ -867,7 +909,7 @@ impl Store {
     /// for the next look); whether it was. `false` on redb.
     pub fn take_note(&self, key: &str, value: &str) -> io::Result<bool> {
         self.not_writing()?;
-        match &*self.0 {
+        match &self.0.kept {
             Kept::Redb(_) => {
                 let _ = (key, value);
                 Ok(false)

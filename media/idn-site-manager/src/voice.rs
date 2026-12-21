@@ -276,6 +276,8 @@ pub(crate) struct Running {
     _rt: idn_common::runtime::OwnedRuntime,
     /// Its HTTPS port, when it serves one.
     pub port: Option<u16>,
+    /// What tells when its store (`voice.redb`, or its Postgres schema) has closed.
+    pub store: Option<idn_store::Probe>,
 }
 
 impl Running {
@@ -544,6 +546,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     }
     // Kept for the site's backups (a consistent copy of the open file, §SM.8).
     let kept = crate::files::keep_voice_store(&cfg.dir, &kv);
+    let store = kv.probe();
     let v = {
         let _g = rt.enter();
         Voice::start_with_store(cfg, kv, Arc::new(SiteHost(parts, Default::default())))?
@@ -591,6 +594,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         _link: link,
         _rt: rt,
         port,
+        store: Some(store),
     })
 }
 

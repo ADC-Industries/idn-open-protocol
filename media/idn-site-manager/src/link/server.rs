@@ -448,6 +448,9 @@ impl SiteManager {
     /// Voice, run by this Site Manager (a sidecar's), kept for its life (dropped, it
     /// stops).
     pub(crate) fn hold_voice(&self, v: crate::voice::Running) {
+        if let Some(p) = v.store.clone() {
+            self.watch_database(p);
+        }
         self.set_voice_found(v.found());
         *self.0.voice.lock_ok() = Some(v);
     }

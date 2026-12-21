@@ -14,6 +14,9 @@ pub(super) struct QueuedHost {
     queue: Arc<Publishing>,
     /// Its Voice's name in log lines ([`crate::VoiceConfig::log_name`]).
     log_name: Option<String>,
+    /// Its thread, and what tells when it has ended (nothing is sent: the sender goes
+    /// with the thread).
+    ended: Mutex<Option<(std::thread::ThreadId, std::sync::mpsc::Receiver<()>)>>,
 }
 
 /// What waits for the host.
@@ -47,52 +50,77 @@ struct Publishing {
     ready: std::sync::Condvar,
 }
 
+/// The most a host let go of waits for its thread to publish what is still queued and
+/// end.
+const ENDED_WITHIN: Duration = Duration::from_secs(1);
+
 impl QueuedHost {
     pub(super) fn wrap(inner: Arc<dyn Host>, log_name: Option<String>) -> Arc<dyn Host> {
         let queue = Arc::new(Publishing::default());
         let (host, q) = (inner.clone(), queue.clone());
-        // (Ends when the hub, and so this host, goes: `stop` set by its Drop.)
-        let _ = std::thread::Builder::new()
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        // (Ends when the hub, and so this host, goes: `stop` set by its Drop, which waits
+        // for it.)
+        let thread = std::thread::Builder::new()
             .name("idn-voice-publish".into())
             .spawn(move || {
-                loop {
-                    let (kept, others, audits) = {
-                        let mut g = q.q.lock_ok();
-                        while g.is_empty() && !g.stop {
-                            g = q.ready.wait(g).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if g.stop && g.is_empty() {
-                            return;
-                        }
-                        (
-                            std::mem::take(&mut g.kept),
-                            std::mem::take(&mut g.others),
-                            std::mem::take(&mut g.audits),
-                        )
-                    };
-                    for (who, action, detail) in audits {
-                        host.audit(&who, &action, detail);
-                    }
-                    for (topic, body) in kept {
-                        host.publish(&topic, &body, true);
-                    }
-                    for (topic, body) in others {
-                        host.publish(&topic, &body, false);
-                    }
-                }
+                publish_all(host, &q);
+                // Told only once the host it held (and what that holds: the site's
+                // broker and its database) is let go.
+                drop(done);
             });
         Arc::new(QueuedHost {
             inner,
             queue,
             log_name,
+            ended: Mutex::new(thread.ok().map(|t| (t.thread().id(), ended))),
         })
     }
 }
 
+/// The thread's work: what is queued handed to `host` until the queue is stopped and
+/// empty; `host` dropped as it returns.
+fn publish_all(host: Arc<dyn Host>, q: &Publishing) {
+    loop {
+        let (kept, others, audits) = {
+            let mut g = q.q.lock_ok();
+            while g.is_empty() && !g.stop {
+                g = q.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            if g.stop && g.is_empty() {
+                return;
+            }
+            (
+                std::mem::take(&mut g.kept),
+                std::mem::take(&mut g.others),
+                std::mem::take(&mut g.audits),
+            )
+        };
+        for (who, action, detail) in audits {
+            host.audit(&who, &action, detail);
+        }
+        for (topic, body) in kept {
+            host.publish(&topic, &body, true);
+        }
+        for (topic, body) in others {
+            host.publish(&topic, &body, false);
+        }
+    }
+}
+
 impl Drop for QueuedHost {
+    /// Its thread stopped, and waited for ([`ENDED_WITHIN`] at most) until it has
+    /// published what was queued and let go of the host: what the host holds (the
+    /// site's broker, its database) is closed by the time the hub's drop returns, not a
+    /// moment later on that thread. (Not waited for on that thread itself.)
     fn drop(&mut self) {
         self.queue.q.lock_ok().stop = true;
         self.queue.ready.notify_all();
+        if let Some((id, ended)) = self.ended.lock_ok().take()
+            && id != std::thread::current().id()
+        {
+            let _ = ended.recv_timeout(ENDED_WITHIN);
+        }
     }
 }
 

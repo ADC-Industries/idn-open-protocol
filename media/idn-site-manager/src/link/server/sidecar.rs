@@ -83,6 +83,9 @@ pub(crate) struct State {
     voice: tokio::sync::broadcast::Sender<Arc<serde_json::Value>>,
     /// Voice's notices a slow reader lost, since the start.
     voice_dropped: std::sync::atomic::AtomicU64,
+    /// The databases this Site Manager opened itself (its store, its broker's, Voice's):
+    /// what [`Closed`] waits for besides the Site Manager.
+    databases: Arc<Mutex<Vec<idn_store::Probe>>>,
 }
 
 impl State {
@@ -94,19 +97,24 @@ impl State {
             stream: Mutex::new(None),
             voice: tokio::sync::broadcast::channel(voice_notices.max(1)).0,
             voice_dropped: Default::default(),
+            databases: Default::default(),
         }
     }
 }
 
-/// Tells when a Site Manager has closed: every handle to it dropped, and its database
-/// with them, so the next start finds it closed cleanly and has nothing to repair
+/// Tells when a Site Manager has closed: every handle to it dropped, and every database
+/// it opened in its folder (its store, its broker's, Voice's) closed to the end, so a
+/// start on the same folder right after opens them and has nothing to repair
 /// ([`SiteManager::closed_probe`]).
-pub struct Closed(std::sync::Weak<Shared>);
+pub struct Closed {
+    sm: std::sync::Weak<Shared>,
+    databases: Arc<Mutex<Vec<idn_store::Probe>>>,
+}
 
 impl Closed {
-    /// Whether the Site Manager (and its database) is closed.
+    /// Whether the Site Manager and its databases are closed.
     pub fn is_closed(&self) -> bool {
-        self.0.strong_count() == 0
+        self.sm.strong_count() == 0 && self.databases.lock_ok().iter().all(|p| p.is_closed())
     }
 }
 
@@ -252,7 +260,16 @@ impl SiteManager {
 
     /// What tells the caller when this Site Manager (its database) has closed.
     pub fn closed_probe(&self) -> Closed {
-        Closed(Arc::downgrade(&self.0))
+        Closed {
+            sm: Arc::downgrade(&self.0),
+            databases: self.0.sidecar.databases.clone(),
+        }
+    }
+
+    /// A database this Site Manager opened, watched by its [`Closed`]: a stop is closed
+    /// only once that database is too.
+    pub(crate) fn watch_database(&self, p: idn_store::Probe) {
+        self.0.sidecar.databases.lock_ok().push(p);
     }
 
     /// Stops cleanly (SIGTERM): no new links or streams, the store's commit in progress
@@ -846,6 +863,133 @@ mod tests {
         wait("the keep choice taken", &|| !choice.exists());
         assert_eq!(nb(), first, "kept");
         sm.shutdown().await;
+    }
+
+    /// The next message of type `t` on Voice's socket `ws` (others passed over).
+    fn voice_message(
+        ws: &mut tungstenite::WebSocket<std::net::TcpStream>,
+        t: &str,
+    ) -> serde_json::Value {
+        loop {
+            match ws.read() {
+                Ok(tungstenite::Message::Text(m)) => {
+                    let v: serde_json::Value = serde_json::from_str(m.as_str()).unwrap_or_default();
+                    if v["t"] == t {
+                        return v;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => panic!("no {t} on Voice's socket: {e}"),
+            }
+        }
+    }
+
+    /// Stopped as an application's endpoint stops it (the engine's stop, its HTTP
+    /// server's, then its runtime) while Voice's WebSocket sessions are still connected
+    /// and in a channel: once the probe says closed, every database in the folder (the
+    /// store, the broker's, Voice's) opens again at once, round after round.
+    #[test]
+    fn the_databases_open_again_at_once_after_a_stop_with_voice_sessions_connected() {
+        use serde_json::{Value, json};
+        use tungstenite::client::IntoClientRequest as _;
+        const KEY: &str = "test-key";
+        let d = idn_common::testing::TempDir::new("idn-sm-reopen-voice");
+        for round in 0..20 {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let sm = rt
+                .block_on(SiteManager::start(Config {
+                    data_dir: d.path().to_owned(),
+                    endpoint: Some(SidecarOptions {
+                        revocations_first: false,
+                        voice: true,
+                        voice_https: Some(None),
+                    }),
+                    off_site: OffSite {
+                        stun: Vec::new(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }))
+                .unwrap_or_else(|e| panic!("round {round}: the start: {e}"));
+            let probe = sm.closed_probe();
+            let (stop_http, served, port) = rt.block_on(async {
+                let api = crate::link::http::router_opts(
+                    sm.clone(),
+                    KEY.into(),
+                    crate::link::http::RouterOptions {
+                        voice: true,
+                        voice_routes: None,
+                        trust: idn_web::TrustedProxies::default(),
+                    },
+                );
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = l.local_addr().unwrap().port();
+                let (stop, served) = crate::link::http::serve(l, api);
+                (stop, served, port)
+            });
+            // A channel guests may join, made by the application.
+            let name = format!("Crew{round}");
+            let body = json!({"name": name, "kind": "walkie", "access": "guest"}).to_string();
+            let (st, out) = idn_web::httpc::request(
+                "POST",
+                &format!("http://127.0.0.1:{port}/voice/api/channels"),
+                &[
+                    ("Authorization".into(), format!("Bearer {KEY}")),
+                    ("Content-Type".into(), "application/json".into()),
+                ],
+                Some(body.as_bytes()),
+                false,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            let made: Value = serde_json::from_slice(&out).unwrap_or_default();
+            assert_eq!(st, 200, "round {round}: the channel: {made}");
+            let channel = made["id"].as_u64().expect("the channel's id");
+            // Two sessions connected and in the channel, left open across the stop.
+            let sockets: Vec<_> = ["Ann", "Bob"]
+                .into_iter()
+                .map(|name| {
+                    let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    let req = format!("ws://127.0.0.1:{port}/voice/ws?guest={name}")
+                        .into_client_request()
+                        .unwrap();
+                    let (mut ws, _) = tungstenite::client(req, tcp).expect("Voice's socket opens");
+                    voice_message(&mut ws, "hello");
+                    ws.send(tungstenite::Message::text(
+                        json!({"t": "join", "channel": channel}).to_string(),
+                    ))
+                    .unwrap();
+                    voice_message(&mut ws, "joined");
+                    ws
+                })
+                .collect();
+            // The endpoint's close: the engine's stop and its HTTP server's, 4 s each at
+            // most, then its runtime (1 s), then the probe (0.5 s).
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(4), sm.shutdown()).await;
+                let _ = stop_http.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(4), served).await;
+                drop(sm);
+            });
+            rt.shutdown_timeout(Duration::from_secs(1));
+            let until = std::time::Instant::now() + Duration::from_millis(500);
+            while !probe.is_closed() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(probe.is_closed(), "round {round}: not closed in time");
+            // At once: every database the next start opens is free.
+            for file in ["site.redb", "mqtt.redb", "voice/voice.redb"] {
+                if let Err(e) = idn_store::Store::open_redb(&d.join(file)) {
+                    panic!("round {round}: {file} still held after the probe said closed: {e}");
+                }
+            }
+            drop(sockets);
+        }
     }
 }
 

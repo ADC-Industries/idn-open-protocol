@@ -202,3 +202,64 @@ test('quicPublic takes a list of addresses, shown by the reach; a string is refu
     await ep.close();
   }
 });
+
+/** The next message of type `type` on Voice's socket `ws` (others passed over). */
+function nextOfType(ws, type, ms = 10000) {
+  return new Promise((resolve, reject) => {
+    const on = (e) => {
+      let m;
+      try {
+        m = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (m.t !== type) return;
+      clearTimeout(timer);
+      ws.removeEventListener('message', on);
+      resolve(m);
+    };
+    const timer = setTimeout(() => {
+      ws.removeEventListener('message', on);
+      reject(new Error(`no ${type} on Voice's socket`));
+    }, ms);
+    ws.addEventListener('message', on);
+  });
+}
+
+/**
+ * Voice's sessions still connected and in a channel when `close()` is called: once it
+ * resolves with `closed: true`, an endpoint opens on the same folder at once, round after
+ * round (the database refuses a second opener).
+ */
+test(
+  'close() with Voice sessions still connected lets the folder go at once',
+  { timeout: 120000, skip: typeof WebSocket !== 'function' && 'no WebSocket in this Node' },
+  async (t) => {
+    const dataDir = path.join(tempDir(t), 'site');
+    const options = { dataDir, publicUrls: ['ws://127.0.0.1:1/idn/link'], voice: true };
+    const sockets = [];
+    t.after(() => {
+      for (const s of sockets) s.close();
+    });
+    for (let round = 0; round < 10; round++) {
+      const ep = await idn.Endpoint.open(options);
+      const made = await ep.request('POST', '/voice/api/channels', {
+        name: `Crew${round}`,
+        kind: 'walkie',
+        access: 'guest',
+      });
+      for (const name of ['Ann', 'Bob']) {
+        const ws = new WebSocket(`ws://127.0.0.1:${ep.linkAddress.port}/voice/ws?guest=${name}`);
+        sockets.push(ws);
+        await nextOfType(ws, 'hello');
+        ws.send(JSON.stringify({ t: 'join', channel: made.id }));
+        await nextOfType(ws, 'joined');
+      }
+      // Closed with both sessions open; the next round opens the folder right away.
+      assert.deepEqual(await ep.close(), { closed: true }, `round ${round}`);
+    }
+    const last = await idn.Endpoint.open(options);
+    assert.equal(last.info().running, true);
+    assert.deepEqual(await last.close(), { closed: true });
+  },
+);

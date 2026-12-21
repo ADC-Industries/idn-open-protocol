@@ -560,7 +560,7 @@ fn encrypted_sessions(url: &str, program: &str) -> i64 {
 
 #[cfg(feature = "postgres")]
 fn drop_schema(s: &Store) {
-    if let Kept::Pg(p) = &*s.0 {
+    if let Kept::Pg(p) = &s.0.kept {
         let _ = p.drop_schema();
     }
 }
@@ -685,7 +685,7 @@ fn postgres_keeps_the_state_folders_files() {
     assert_eq!(s.files_sync(b.path()).unwrap(), 0);
     // The restore mark: it stays until cleared.
     assert!(!s.restored().unwrap());
-    if let Kept::Pg(p) = &*s.0 {
+    if let Kept::Pg(p) = &s.0.kept {
         p.on_writer(|c| {
             c.execute(
                 "INSERT INTO meta (key, value) VALUES ('restored', '1') \
@@ -754,7 +754,7 @@ fn postgres_leaves_a_file_over_the_cap_in_the_folder() {
     std::fs::write(a.join("big.bin"), vec![b'y'; 80]).unwrap();
     // A restore: the big file is neither written over nor removed, though the store holds
     // an older, smaller copy of it.
-    if let Kept::Pg(p) = &*s.0 {
+    if let Kept::Pg(p) = &s.0.kept {
         p.on_writer(|c| {
             c.execute(
                 "INSERT INTO meta (key, value) VALUES ('restored', '1') \
@@ -806,7 +806,7 @@ fn postgres_leaves_a_folder_kept_out_alone() {
     assert!(b.join("voice/keys.json").exists());
     assert!(!b.join("voice/rec").exists());
     // A restore leaves the folder's own files under it.
-    if let Kept::Pg(p) = &*s.0 {
+    if let Kept::Pg(p) = &s.0.kept {
         p.on_writer(|c| {
             c.execute(
                 "INSERT INTO meta (key, value) VALUES ('restored', '1') \
@@ -923,7 +923,7 @@ fn postgres_beside_its_program_reads_and_leaves_notes() {
 /// The `files` rows' data as the database keeps it, by path.
 #[cfg(feature = "postgres")]
 fn file_rows(s: &Store) -> std::collections::BTreeMap<String, Vec<u8>> {
-    let Kept::Pg(p) = &*s.0 else {
+    let Kept::Pg(p) = &s.0.kept else {
         panic!("postgres expected")
     };
     p.on_writer(|c| {
@@ -1011,7 +1011,7 @@ fn postgres_seals_the_state_folders_files_under_a_key() {
 
     // A change cut off partway (one row still under the old key, the way marked) is
     // taken up at the next start with both keys, and refused without the old one.
-    let Kept::Pg(p) = &*s.0 else {
+    let Kept::Pg(p) = &s.0.kept else {
         panic!("postgres expected")
     };
     let old_row = rows["users.json"].clone();
@@ -1045,7 +1045,7 @@ fn postgres_seals_the_state_folders_files_under_a_key() {
     // first key nothing is touched; with it every row ends under the new one, and the
     // first key's row is never taken for a file's own bytes.
     let set = |s: &Store, mark: String, path: &'static str, data: Vec<u8>| {
-        let Kept::Pg(p) = &*s.0 else {
+        let Kept::Pg(p) = &s.0.kept else {
             panic!("postgres expected")
         };
         p.on_writer(move |c| {
@@ -1114,7 +1114,7 @@ fn postgres_errors_carry_the_servers_words() {
         return;
     };
     let s = Store::open_postgres(&cfg).unwrap();
-    let Kept::Pg(p) = &*s.0 else {
+    let Kept::Pg(p) = &s.0.kept else {
         panic!("postgres expected")
     };
     let e = p
@@ -1177,4 +1177,41 @@ fn a_files_key_is_sixty_four_hex_digits() {
     assert_eq!(key_from_hex(&"0a".repeat(33)), None);
     assert_eq!(key_from_hex(&"zz".repeat(32)), None);
     assert_eq!(key_from_hex(""), None);
+}
+
+/// A store's probe says closed only once the last clone is dropped, wherever it went (a
+/// thread of its own here), and then the redb file opens again at once.
+#[test]
+fn the_probe_says_closed_only_once_the_file_can_be_opened_again() {
+    let d = TempDir::new("kv-probe");
+    let path = d.join("site.redb");
+    for _ in 0..20 {
+        let s = Store::open_redb(&path).unwrap();
+        s.write(|w| w.insert(BYTES, "a", b"one".as_slice()))
+            .unwrap();
+        let probe = s.probe();
+        let held = s.clone();
+        drop(s);
+        assert!(!probe.is_closed(), "a clone still holds it");
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let _ = wait.recv();
+            drop(held);
+        });
+        assert!(!probe.is_closed());
+        drop(go);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !probe.is_closed() {
+            assert!(std::time::Instant::now() < until, "never closed");
+            std::thread::yield_now();
+        }
+        // Closed: the file is free the moment the probe says so.
+        let again = Store::open_redb(&path).expect("opened again at once");
+        assert_eq!(
+            again.read(|r| r.get(BYTES, "a")).unwrap(),
+            Some(b"one".to_vec())
+        );
+        drop(again);
+        t.join().unwrap();
+    }
 }

@@ -720,8 +720,10 @@ impl NativeEndpoint {
 
     /// Stops cleanly (the sidecar's SIGTERM, §SC.7): no new links or streams, the store's
     /// commit in progress finished, every link closed, the link server stopped (open
-    /// connections cut after 4 s), then the endpoint's runtime and the database closed.
-    /// Well within 10 s. Resolves to `{closed}`: whether the database was closed by then.
+    /// connections cut after 4 s), then the endpoint's runtime and the databases closed.
+    /// Well within 10 s. Resolves to `{closed}`: whether every database the endpoint opened
+    /// in its data dir (its store, its broker's, Voice's) was closed to the end by then;
+    /// with `closed: true` an endpoint can be opened on the same data dir at once.
     /// A `start()` in progress finishes first (its engine stopped again, the start
     /// rejected); a second `close()` waits for the first and resolves the same.
     #[napi]
@@ -753,6 +755,8 @@ impl NativeEndpoint {
             if let Some(rt) = rt {
                 rt.shutdown_timeout(Duration::from_secs(1));
             }
+            // (The probe sees the Site Manager gone and each of its databases closed to
+            // the end, wherever the last of it was let go.)
             let closed = probe.is_none_or(|p| {
                 let until = std::time::Instant::now() + Duration::from_millis(500);
                 while !p.is_closed() && std::time::Instant::now() < until {

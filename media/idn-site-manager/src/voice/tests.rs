@@ -22,6 +22,7 @@ fn dropped_inside_async_code_without_a_panic() {
         _rt: idn_common::runtime::OwnedRuntime::new(runtime()),
         port: None,
         _kept: None,
+        store: None,
     };
     outer.block_on(async move { drop(r) });
     drop(Running {
@@ -30,6 +31,7 @@ fn dropped_inside_async_code_without_a_panic() {
         _rt: idn_common::runtime::OwnedRuntime::new(runtime()),
         port: None,
         _kept: None,
+        store: None,
     });
 }
 

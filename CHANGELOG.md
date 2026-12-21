@@ -35,6 +35,17 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.45-Beta80] — 2026-12-21 (pre-release)
+
+### Fixed
+
+- The Node.js binding's `close()` could resolve `{closed: true}` while a database in the
+  data dir was still open (most often with Voice's WebSocket sessions still connected),
+  so an endpoint opened on the same data dir right after failed with "Database already
+  open". `closed: true` now means the Site Manager's store, its broker's and Voice's are
+  all closed, and the data dir can be opened again at once; Voice's publishing thread
+  lets go of what it holds before Voice's stop returns.
+
 ## [v0.4.44-Beta79] — 2026-12-21 (pre-release)
 
 ### Added

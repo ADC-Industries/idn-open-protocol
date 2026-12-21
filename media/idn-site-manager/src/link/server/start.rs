@@ -48,7 +48,11 @@ impl SiteManager {
             &authority.ca_der(),
         )?);
         let (events, _) = broadcast::channel(1024);
-        let (broker, hooks, journal) = broker_at_start(&cfg, parts.journal, &store, &backend)?;
+        let (broker, hooks, journal, broker_db) =
+            broker_at_start(&cfg, parts.journal, &store, &backend)?;
+        // The databases opened here, watched by `closed_probe` (a store given is the
+        // host's, closed by it).
+        let site_db = opened_here.then(|| store.probe());
         let updates = parts.updates.unwrap_or_else(|| {
             crate::updates::Updates::new(
                 &cfg.data_dir,
@@ -128,6 +132,10 @@ impl SiteManager {
         // From here on a failed step ends what the start began (its tasks hold it, and
         // with it the store, the broker, DDNS and the tunnel); let go once started.
         let mut started = StartGuard(Some(sm.clone()));
+        sm.watch_database(broker_db);
+        if let Some(p) = site_db {
+            sm.watch_database(p);
+        }
         sm.wire_up_at_start();
         if let Some(addr) = cfg.listen.mqtt {
             sm.serve_mqtt_tcp(addr).await?;
@@ -514,6 +522,7 @@ fn broker_at_start(
     Broker,
     tokio::sync::mpsc::UnboundedReceiver<Hook>,
     crate::journal::Journal,
+    idn_store::Probe,
 )> {
     // The broker's store beside the Site Manager's (on Postgres its own schema). A
     // sidecar's broker serves no application (its inbox goes to the API), so it stays
@@ -528,6 +537,7 @@ fn broker_at_start(
     let mqtt_store = Store::open(&mqtt_backend)?;
     // A broker that ran on `mqtt.redb` before: moved in at the first start on Postgres.
     idn_store::snapshot::move_from_redb(&mqtt_store, &mqtt_at_file, idn_mqtt::TABLES)?;
+    let probe = mqtt_store.probe();
     let (broker, hooks) = Broker::open_store(mqtt_store)?;
     broker.set_commands(cfg.listen.mqtt_commands);
     // The site's one event log, published on this broker (§SM.6.2).
@@ -536,7 +546,7 @@ fn broker_at_start(
         None => crate::journal::Journal::open(store, cfg.log_name.clone())?,
     };
     journal.set_broker(broker.clone());
-    Ok((broker, hooks, journal))
+    Ok((broker, hooks, journal, probe))
 }
 
 /// Where machines reach the Site Manager: as set through the API, else the start

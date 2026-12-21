@@ -877,8 +877,10 @@ export declare class Endpoint {
   handleRequest(req: IncomingMessage, res: ServerResponse): void;
 
   /**
-   * Stops cleanly within 10 s; `closed`: whether the database was closed by then. A start()
-   * in progress finishes first (and rejects); a second close() resolves as the first.
+   * Stops cleanly within 10 s; `closed`: whether every database the endpoint opened in its
+   * data dir (its store, its broker's, Voice's) was closed by then. With `closed: true` an
+   * endpoint can be opened on the same data dir at once. A start() in progress finishes
+   * first (and rejects); a second close() resolves as the first.
    *
    * Memory: by the time it resolves the endpoint's runtime and its threads have ended and
    * what the engine held is freed; on Linux with glibc the allocator is then asked to give
