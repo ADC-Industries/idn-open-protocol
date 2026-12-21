@@ -6,10 +6,11 @@
 #
 # The build stage is Alpine, so Rust's host target there is musl
 # (x86_64-unknown-linux-musl / aarch64-unknown-linux-musl), static by default; ring's C
-# parts need only build-base. No other C library is linked (no OpenSSL, no FFmpeg, no
-# ODBC: those are the Node's).
+# parts need only build-base, libopus (Voice decodes its recordings: waveforms, exports)
+# CMake too. No other C library is linked (no OpenSSL, no FFmpeg, no ODBC: those are the
+# Node's).
 FROM alpine:3.22 AS build
-RUN apk add --no-cache build-base curl ca-certificates
+RUN apk add --no-cache build-base cmake curl ca-certificates
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1
 WORKDIR /src

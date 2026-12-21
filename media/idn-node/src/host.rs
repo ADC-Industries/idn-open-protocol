@@ -633,6 +633,18 @@ impl Handle {
         self.panel_port
     }
 
+    /// What makes the media library's transcripts on request: a program hosting the Node
+    /// hands in its own transcriber (`idn_captions::library::for_library` of one it runs
+    /// for the process, which Voice may share), or none (none are made; those kept are
+    /// still read, searched and removed). It goes to the library open now and to each
+    /// opened after, in place of the one the Node's `transcripts` feature starts.
+    pub fn set_library_transcriber(
+        &self,
+        t: Option<Arc<dyn idn_library::transcripts::Transcriber>>,
+    ) {
+        self.core.set_library_transcriber(t);
+    }
+
     /// The link in-process (idn-link.md §L.9.1): status, joining by token, messages,
     /// values, requests, the Site Manager's commands. `None` when [`Config::link`] is off.
     pub fn link(&self) -> Option<&crate::link::handle::LinkHandle> {

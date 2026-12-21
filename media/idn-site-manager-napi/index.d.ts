@@ -78,6 +78,162 @@ export interface EndpointOptions {
    * Keys snake_case; left out: the defaults.
    */
   linkLimits?: LinkLimits;
+  /**
+   * Where Voice's recordings are kept. Left out: `{ store: 'database' }`. Checked whole by
+   * the constructor (a store it doesn't know, a key it doesn't know, what a bucket needs
+   * missing: refused, naming it, `voiceRecordings.s3.bucket: …`). Changed later, the
+   * recordings made before stay where they were put and are still played from there.
+   */
+  voiceRecordings?: VoiceRecordingsOptions;
+}
+
+/** Where Voice's recordings are kept (`EndpointOptions.voiceRecordings`). */
+export interface VoiceRecordingsOptions {
+  /**
+   * Left out: as it was (`database` at first). `database`: files in the state folder, copied into the store with the
+   * other state files (with `store` set; else the folder is the store). `folder`: files in
+   * the state folder only, left out of the store's copy. `s3`: an S3-compatible bucket
+   * (Garage, MinIO, AWS S3): each recording is sent there as an Ogg Opus file once its talk
+   * ended, and its file removed once the bucket has it; while the bucket can't be reached
+   * recordings wait in the state folder and are tried again (`Health.voice_recordings`).
+   */
+  store?: 'database' | 'folder' | 's3' | 'remote';
+  /** The bucket, for `s3` (needed then; refused with another store). */
+  s3?: VoiceRecordingsS3;
+  /**
+   * The destination, for `remote` (needed then; refused with another store): a Google
+   * Drive, an SMB share or a folder, which the rclone shipped with IDN serves as a bucket on
+   * this machine only. Recordings go there as for `s3` and lie there as plain `.opus` files
+   * under the same names, in a folder named as `bucket`. rclone is started at the first
+   * recording sent and kept running; while the destination can't be reached recordings
+   * wait in the state folder and are tried again (`Health.voice_recordings`).
+   */
+  remote?: VoiceRecordingsRemote;
+  /**
+   * How transcripts of recordings are made on request (Voice's
+   * `POST /api/recordings/{id}/transcript`): by whisper on this machine, from models put
+   * in a folder beforehand (`ggml-NAME.bin`; nothing is downloaded for a transcript).
+   */
+  transcripts?: VoiceTranscriptsOptions;
+}
+
+/** How Voice's transcripts are made (`VoiceRecordingsOptions.transcripts`). */
+export interface VoiceTranscriptsOptions {
+  /** The folder the models are read from. Unset: `models` in the state folder. */
+  modelsDir?: string;
+  /**
+   * The program whisper runs in, at the lowest priority, so a transcript never takes
+   * the processor from this process: an `idn` program built from the same release.
+   * Unset: looked for in the programs folder (`setProgramsDir`). None found and
+   * `inProcess` off: each transcript job fails saying so.
+   */
+  worker?: string;
+  /**
+   * `true`: whisper runs inside this process on threads of its own, at normal priority,
+   * with no worker program. Default `false`.
+   */
+  inProcess?: boolean;
+}
+
+/** A destination rclone serves for Voice's recordings (`VoiceRecordingsOptions.remote`). */
+export interface VoiceRecordingsRemote {
+  /** The destination, with its sign-in. Never logged, shown in the health or in an error. */
+  to: VoiceRecordingsDestination;
+  /** The folder in the destination the recordings go under: lower case letters, digits, `-` and `.` (default `voice`). */
+  bucket?: string;
+  /** The names' first parts (`idn/voice`); default none. */
+  prefix?: string;
+  /** The site's part of the names; default the site CA's fingerprint's first 16 hex digits. */
+  site?: string;
+  /** Recordings sent at once, 1 to 16 (default 2). */
+  uploads?: number;
+  /** The first wait after a failure, seconds, 1 to 3600 (default 5); each next one twice the last. */
+  retryMinS?: number;
+  /** The longest wait between tries, seconds (default 300). */
+  retryMaxS?: number;
+  /** The longest one call may take, seconds, 5 to 3600 (default 60; never under 120 for a served destination). */
+  timeoutS?: number;
+  /** Tries of one recording's removal, 1 to 100 (default 3). */
+  deleteTries?: number;
+}
+
+/** Where a served destination is (`VoiceRecordingsRemote.to`). */
+export type VoiceRecordingsDestination =
+  | {
+      kind: 'folder';
+      /** A folder on this machine (a full path). */
+      path: string;
+      /**
+       * The mounted share the folder is on (an NFS or other mount; `path` is inside it).
+       * Given, nothing is written or read while that share isn't mounted: recordings wait
+       * and are tried again, instead of landing on the disk under the mount.
+       */
+      mount?: string;
+    }
+  | {
+      kind: 'smb';
+      /** The server's name or address. */
+      host: string;
+      /** Default 445. */
+      port?: number;
+      /** A server that takes guests: `guest`, with no `pass`. */
+      user: string;
+      pass?: string;
+      /** Default the server's own (`WORKGROUP`). */
+      domain?: string;
+      share: string;
+      /** A folder in the share; default its top. */
+      path?: string;
+    }
+  | {
+      kind: 'drive';
+      /** The Google Drive sign-in rclone gave (JSON text). */
+      token: string;
+      /** A Google client of your own (better limits); default rclone's. */
+      client_id?: string;
+      client_secret?: string;
+      /** The folder in the Drive; default `IDN`. */
+      folder?: string;
+    };
+
+/**
+ * An S3-compatible bucket for Voice's recordings. Objects are named
+ * `<prefix>/<site>/<yyyy-mm-dd>/<channel or "direct">/<HHMMSS>-<who>-<id>.opus` (UTC),
+ * `who` the talker's stable id (`person-…`, `driver-…`, `handset-…`; a site user's name),
+ * never a display name; each part lower case letters, digits, `-`, `_` and `.`.
+ */
+export interface VoiceRecordingsS3 {
+  /** The service's address: `https://s3.example.com` (`http://` for one on the site's own network). */
+  endpoint: string;
+  /** The region requests are signed for (default `us-east-1`; Garage's own setting, often `garage`). */
+  region?: string;
+  bucket: string;
+  /** The keys' first parts (`voice`, `idn/voice`); default none. */
+  prefix?: string;
+  /** The site's part of the keys; default the site CA's fingerprint's first 16 hex digits. */
+  site?: string;
+  /** The access key's id. */
+  accessKey: string;
+  /** The access key's secret. Never logged, shown in the health or in an error. */
+  secretKey: string;
+  /** Path-style addresses (`https://host/bucket/key`, what Garage and MinIO take); default true. */
+  pathStyle?: boolean;
+  /** Recordings sent at once, 1 to 16 (default 2). */
+  uploads?: number;
+  /** The first wait after the bucket failed, seconds, 1 to 3600 (default 5); each next one twice the last. */
+  retryMinS?: number;
+  /** The longest wait between tries, seconds, up to 86400 (default 300). */
+  retryMaxS?: number;
+  /** The longest one call to the bucket may take, seconds, 5 to 3600 (default 60). */
+  timeoutS?: number;
+  /**
+   * Tries of one object's removal, 1 to 100 (default 3): a bucket with versioning or an
+   * object lock may refuse it; after the last the object is left there for good
+   * (`Health.voice_recordings.delete_failed`). The recording's entry goes at once either way.
+   */
+  deleteTries?: number;
+  /** A PEM file of the authority the service's certificate is checked against (beside the system's); it must exist. */
+  ca?: string;
 }
 
 export interface InboxLimits {
@@ -379,6 +535,22 @@ export interface WaitingDown {
   tries: number;
 }
 
+/** One SQL query on a machine (`Machine.sql`). */
+export interface MachineSqlQuery {
+  /** `ok`, `unavailable`, `timeout`, `error`, `waiting`, `refused` or `starting`; null until reported. */
+  state: string | null;
+  /** The last failure's text while it is failing; null when fine. */
+  error: string | null;
+  /** When it last ran, ms since 1970 (0: not yet). */
+  last_run_ms: number;
+  /** When it last ran without a failure (0: not yet). */
+  last_ok_ms: number;
+  /** Rows of the last run that worked. */
+  rows: number;
+  /** When the newest of these was reported. */
+  time_ms: number;
+}
+
 /** A value a machine reports (`health/…`, `node/…`): the newest of the link's and its Node's. */
 export interface ReportedValue {
   value: unknown;
@@ -489,6 +661,12 @@ export interface Machine {
   health: Record<string, ReportedValue>;
   /** Its `node/…` values from the link (`node/update`, `node/carrier`, …), by name. */
   node_values: Record<string, ReportedValue>;
+  /**
+   * Its SQL module's queries as it last reported them, by query name; empty without the
+   * module. A change of state arrives at once; the figures are otherwise sent at most once
+   * a minute (the machine's `[sql] status_every_s`, 5 to 3600).
+   */
+  sql: Record<string, MachineSqlQuery>;
   /** The `to/` items kept for it until its link is back. */
   down_waiting: number;
   /** What needs attention on it (empty: nothing), each `{problem, level, text, …}`. */
@@ -512,8 +690,29 @@ export interface Health {
   stream_connected: boolean;
   /** Voice's live notices the stream's reader lost (it fell behind), since the start. */
   voice_notices_dropped: number;
+  /** Where Voice's recordings are kept and how sending them is going; null while Voice isn't running. */
+  voice_recordings: VoiceRecordingsHealth | null;
   /** The QUIC door; null while QUIC is off. */
   door: DoorHealth | null;
+}
+
+/** Voice's recordings in the health (`Health.voice_recordings`). */
+export interface VoiceRecordingsHealth {
+  /** `database`, `folder`, `s3` or `remote`. */
+  store: string;
+  /** Recordings in the state folder waiting to be sent to the bucket (those being sent too). */
+  waiting: number;
+  /** Their files' bytes. */
+  waiting_bytes: number;
+  /** The bucket's last failure, until a call to it works again (never its secret); null: none. */
+  last_error: string | null;
+  /** Recordings sent to the bucket since the start. */
+  uploaded: number;
+  /**
+   * Objects a removal couldn't take out of the bucket (refused, as by an object lock or
+   * versioning, or failing at every try), left there, since the start.
+   */
+  delete_failed: number;
 }
 
 /** The QUIC door in the health (`Health.door`). */

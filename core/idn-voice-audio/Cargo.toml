@@ -12,7 +12,7 @@ publish = false
 default = ["opus"]
 # Opus coding and the talker that plays it (`opus`, `talker`): libopus, a C build. Off,
 # the rest (the frame's header, the jitter buffer, the limiter, the resampler) is pure
-# Rust: the Site Manager's Voice takes the frame's header so, without the C build.
+# Rust: Voice's server built without its own `opus` takes the frame's header so.
 opus = ["dep:opusic-c"]
 # The link's frames (`link`): one definition for the Voice server and the handset library;
 # tokio's I/O traits only (no runtime).

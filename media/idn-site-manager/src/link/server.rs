@@ -169,6 +169,7 @@ mod records;
 mod shared_door;
 mod start;
 mod state;
+mod voice_recordings;
 pub(crate) use config::HostParts;
 use config::*;
 pub use config::{
@@ -184,6 +185,11 @@ pub use shared_door::{
 pub use state::HOLD_DAYS;
 pub(crate) use state::log_as;
 use state::*;
+pub use voice_recordings::{
+    DEFAULT_REGION, REMOTE_BUCKET, RecordingsStore, RemoteSet, RemoteSettings, S3Set, S3Settings,
+    StoreName, TranscriptsSet, VOICE_REC_FOLDER, VOICE_REC_WORK, VoiceRecordings,
+    VoiceRecordingsSet, VoiceTranscripts,
+};
 
 pub use bandwidth::{Bandwidth, LinkNeed, LinkNeedChange, LinkTest, TestRefused};
 pub use downlink::WaitingDown;
@@ -488,6 +494,10 @@ impl SiteManager {
         self.0.tls.clone()
     }
 }
+
+/// The values of a machine that its entry in the machine list shows: its health, its
+/// Node's own and its SQL queries' (the start of their names).
+pub(crate) const LISTED_VALUES: [&str; 3] = ["health/", "node/", "sql/"];
 
 /// A value's name as topic levels: `/` keeps its meaning, empty levels are dropped, and
 /// each level is written as [`idn_mqtt::topic::level`] writes one.

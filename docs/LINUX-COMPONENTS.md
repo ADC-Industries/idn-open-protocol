@@ -295,7 +295,7 @@ plug-in and driver libraries are `libidn_audio_plugins.so` and `libidn_asio.so` 
 
 **rclone** (cloud backup) is rclone's own release, not built: version `v1.76.1`,
 `rclone-v1.76.1-linux-amd64.zip`, its zip checked against rclone's signed `SHA256SUMS` and
-the `rclone` inside against the SHA-256 pinned in `core/idn-cloud/src/lib.rs`
+the `rclone` inside against the SHA-256 pinned in `core/idn-rclone/src/lib.rs`
 (`RCLONE_VERSION` and `PINNED`, one hash per platform). The programs run no other rclone.
 `linux-x86_64`:
 

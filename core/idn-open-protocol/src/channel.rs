@@ -177,10 +177,12 @@ pub trait Handler: Send + Sync + 'static {
     }
 
     /// The file a peer fetches by `id`, if this device offers it (files offered with
-    /// [`Channel::push`] are served without asking).
+    /// [`Channel::push`] are served without asking). `Ok(None)`: no such file (the peer
+    /// hears "no such file"); `Err(why)`: one this device has but can't serve now (the
+    /// peer's fetch fails with `why`, so it can say it or try again later).
     #[allow(unused_variables)]
-    fn file(&self, from: &Peer, id: &str) -> Option<PathBuf> {
-        None
+    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
     }
 
     /// A peer offers a file (a push). Return where to keep it to accept: the library

@@ -19,6 +19,10 @@ test = false
 # (spec/extensions/idn-store.md §ST.10; IDN_STORE=postgres://…). Off by default; the
 # sidecar's image turns it on.
 postgres = ["idn-store/postgres"]
+# Transcripts of Voice's recordings on request (whisper.cpp on this machine, built from
+# source: a C++ compiler and CMake). Off by default; the programs that carry the Site
+# Manager turn it on.
+transcripts = ["dep:idn-captions"]
 
 [dependencies]
 idn-authority = { path = "../../core/idn-authority" }
@@ -29,6 +33,9 @@ schemars = "1"
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-library = { path = "../../core/idn-library" }
 idn-cloud = { path = "../../core/idn-cloud" }
+idn-rclone = { path = "../../core/idn-rclone" }
+# Voice's transcripts on request (the `transcripts` feature).
+idn-captions = { path = "../idn-captions", default-features = false, features = ["voice"], optional = true }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
 idn-common = { path = "../../core/idn-common", features = ["tokio"] }
 # The site's MQTT broker (§N.33).
@@ -36,6 +43,8 @@ idn-mqtt = { path = "../../core/idn-mqtt" }
 # IDN Voice beside the API (idn-voice.md), and at `/voice` on the link component's HTTP
 # port.
 idn-voice = { path = "../../core/idn-voice" }
+# (Voice's recordings in an S3-compatible bucket.)
+idn-s3 = { path = "../../core/idn-s3" }
 # The link component (src/link): the machine link, its store, NAT traversal.
 idn-link = { path = "../../core/idn-link" }
 idn-store = { path = "../../core/idn-store" }

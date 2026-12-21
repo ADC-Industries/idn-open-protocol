@@ -403,13 +403,10 @@ fn write_track(path: &Path, list: &MarkerList) -> io::Result<()> {
     Ok(())
 }
 
-/// A marker as a WAV holds it: a cue point's id, its sample in that file, and its label.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WavCue {
-    pub id: u32,
-    pub at: u32,
-    pub label: String,
-}
+/// A marker as a WAV holds it: a cue point's id, its sample in that file, and its label
+/// (the WAV writer's, shared with IDN Voice's exports).
+pub use idn_common::wav::WavCue;
+use idn_common::wav::cue_chunks;
 
 fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
@@ -575,43 +572,6 @@ fn layout(f: &mut File) -> io::Result<Layout> {
         fact,
         kept,
     })
-}
-
-/// A `cue ` chunk and a `LIST`/`adtl` chunk of `labl`s for `cues` (nothing for none).
-fn cue_chunks(cues: &[WavCue]) -> Vec<u8> {
-    if cues.is_empty() {
-        return Vec::new();
-    }
-    let n = cues.len() as u32;
-    let mut b = Vec::new();
-    b.extend_from_slice(b"cue ");
-    b.extend_from_slice(&(4 + 24 * n).to_le_bytes());
-    b.extend_from_slice(&n.to_le_bytes());
-    for c in cues {
-        b.extend_from_slice(&c.id.to_le_bytes());
-        // Its place in play order: its sample, in a file without a playlist.
-        b.extend_from_slice(&c.at.to_le_bytes());
-        b.extend_from_slice(b"data");
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
-        b.extend_from_slice(&c.at.to_le_bytes());
-    }
-    let mut list = b"adtl".to_vec();
-    for c in cues {
-        let len = 4 + c.label.len() + 1;
-        list.extend_from_slice(b"labl");
-        list.extend_from_slice(&(len as u32).to_le_bytes());
-        list.extend_from_slice(&c.id.to_le_bytes());
-        list.extend_from_slice(c.label.as_bytes());
-        list.push(0);
-        if len % 2 == 1 {
-            list.push(0);
-        }
-    }
-    b.extend_from_slice(b"LIST");
-    b.extend_from_slice(&(list.len() as u32).to_le_bytes());
-    b.extend_from_slice(&list);
-    b
 }
 
 /// `cues` in the file laid out as `l`, in place of its marker chunks (other chunks after

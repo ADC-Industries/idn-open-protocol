@@ -41,6 +41,8 @@ mod trash;
 pub use forms::Stamped;
 use forms::*;
 pub use scan::{Look, look, sha256_of, sha256_of_until};
+pub use trash::PROTECTED;
+pub(crate) use trash::protected_refusal;
 
 /// The index's file in the library's [`META_DIR`].
 pub const INDEX_FILE: &str = "index.cbor";
@@ -94,8 +96,53 @@ pub struct Entry {
     /// A font's names, read from its file.
     pub font: Option<FontNames>,
     /// When it was last used (fetched or played from the library), Unix seconds; 0 not
-    /// known.
+    /// known. What the archive rule counts as its last read ([`crate::archive`]).
     pub used: u64,
+    /// Its bytes are kept in the library's bucket, not in its folder ([`crate::archive`]):
+    /// when, and the object's key.
+    pub archived: Option<Archived>,
+    /// Never archived by the rule ([`crate::archive`]).
+    pub pinned: bool,
+    /// Kept from deletes, replaces, merges and rules until unprotected: by whom, when.
+    pub protected: Option<Protected>,
+}
+
+/// Where an archived item's bytes are ([`Entry::archived`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Archived {
+    /// When it was archived (Unix seconds).
+    pub at: u64,
+    /// The object's key in the library's bucket; a recording's: the first part of its
+    /// files' keys (`KEY/FILE`).
+    pub key: String,
+    /// A recording's files whose bytes are in the bucket (its sound files), each as it was
+    /// in its folder; none for any other item.
+    pub files: Vec<ArchivedFile>,
+    /// A recording's facts as the catalog listed them when it was archived (its tracks
+    /// can't be read while they are away); `null` for any other item.
+    pub facts: Value,
+}
+
+/// A file of an archived recording ([`Archived::files`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArchivedFile {
+    /// Its path in the recording (`01 Vox.wav`).
+    pub file: String,
+    /// Bytes.
+    pub size: u64,
+    /// When it last changed (Unix seconds): put back so.
+    pub mtime: u64,
+    /// Its SHA-256 (64 hex digits).
+    pub sha256: String,
+}
+
+/// Who protected an item, and when ([`Entry::protected`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Protected {
+    /// Who (a machine and its user, or a program on the library's machine).
+    pub by: String,
+    /// When (Unix seconds).
+    pub at: u64,
 }
 
 /// A font's names as its file gives them.

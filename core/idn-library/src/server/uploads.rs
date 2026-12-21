@@ -370,3 +370,20 @@ pub(super) fn is_cut(e: &io::Error) -> bool {
                 | io::ErrorKind::PermissionDenied
         )
 }
+
+impl LibraryServer {
+    /// The items whose new bytes are coming in now (an upload replacing them, offered and
+    /// not yet in or failed): never archived meanwhile ([`crate::archive`]).
+    pub(crate) fn replacing(&self) -> std::collections::BTreeSet<String> {
+        self.inbound
+            .uploads
+            .lock_ok()
+            .values()
+            .filter(|u| matches!(u.state, "waiting" | "receiving" | "cut"))
+            .filter_map(|u| match &u.then {
+                Some(crate::replace::Then::Replace { id, .. }) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}

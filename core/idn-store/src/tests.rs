@@ -779,6 +779,52 @@ fn postgres_leaves_a_file_over_the_cap_in_the_folder() {
     drop_schema(&s);
 }
 
+/// A folder the opener keeps out: its rows already in the store go at the next sync, its
+/// files are never sent, and a restore neither writes into it nor removes from it.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_leaves_a_folder_kept_out_alone() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-files-skip");
+    std::fs::create_dir_all(a.join("voice/rec")).unwrap();
+    std::fs::write(a.join("voice/rec/1.vfr"), b"one").unwrap();
+    std::fs::write(a.join("voice/keys.json"), b"{}").unwrap();
+    // Kept at first, as any other folder.
+    assert_eq!(s.files_start(a.path()).unwrap(), 2);
+    // Kept out from now on: the row goes, the file stays.
+    s.files_skip(vec!["/voice/rec/".to_owned()]);
+    assert_eq!(s.files_sync(a.path()).unwrap(), 1, "the row is taken out");
+    assert!(a.join("voice/rec/1.vfr").exists());
+    std::fs::write(a.join("voice/rec/2.vfr"), b"two").unwrap();
+    assert_eq!(s.files_sync(a.path()).unwrap(), 0, "a new file isn't sent");
+    // A fresh folder gets the rest, and nothing under the folder kept out.
+    let b = TempDir::new("kv-pg-files-skip-b");
+    s.files_start(b.path()).unwrap();
+    assert!(b.join("voice/keys.json").exists());
+    assert!(!b.join("voice/rec").exists());
+    // A restore leaves the folder's own files under it.
+    if let Kept::Pg(p) = &*s.0 {
+        p.on_writer(|c| {
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ('restored', '1') \
+                 ON CONFLICT (key) DO NOTHING",
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    }
+    s.files_start(a.path()).unwrap();
+    assert_eq!(std::fs::read(a.join("voice/rec/1.vfr")).unwrap(), b"one");
+    assert_eq!(std::fs::read(a.join("voice/rec/2.vfr")).unwrap(), b"two");
+    assert!(a.join("voice/keys.json").exists());
+    s.clear_restored().unwrap();
+    drop_schema(&s);
+}
+
 #[test]
 fn either_form_of_a_postgres_connection_string_is_postgres() {
     for v in [

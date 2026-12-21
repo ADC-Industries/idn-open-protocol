@@ -276,6 +276,19 @@ impl NodeCore {
             (None, Some(f)) => dir.join(f),
             _ => return rq.error("bad", "path or file: a file of the media folder"),
         };
+        // An archived library item: its bytes are in the library's bucket, not here; it
+        // is restored first (`archive_restore`), then sent.
+        if !path.exists()
+            && let Some(rel) = idn_library::index::rel(&dir, &path)
+            && let Some(ix) = self.media.index()
+            && let Some(id) = ix.id_of(&rel)
+            && ix.is_archived(&id)
+        {
+            return rq.error(
+                "archived",
+                &format!("{rel}: {} (restore it first)", idn_library::ARCHIVED),
+            );
+        }
         if !crate::media::inside(&dir, &path) {
             return rq.error(
                 "bad",

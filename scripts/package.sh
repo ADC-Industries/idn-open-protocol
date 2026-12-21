@@ -204,8 +204,8 @@ fi
 done_step b-windows
 fi # (not a Linux lab build)
 
-# rclone (MIT) as released, for cloud backup (idn-cloud): its zip checked against rclone's
-# signed SHA256SUMS, the program against the SHA-256 idn-cloud pins (it runs no other).
+# rclone (MIT) as released, for cloud backup and stores (idn-rclone): its zip checked against rclone's
+# signed SHA256SUMS, the program against the SHA-256 idn-rclone pins (it runs no other).
 RC="$ROOT/build-kit/rclone/v1.76.1"
 rclone_into() { # PLATFORM DIR
   local z="rclone-v1.76.1-$1.zip" exe=rclone t
@@ -214,8 +214,8 @@ rclone_into() { # PLATFORM DIR
     || { echo "rclone: $z isn't the one rclone signed" >&2; exit 1; }
   t=$(mktemp -d)
   unzip -q -j -o "$RC/$z" "rclone-v1.76.1-$1/$exe" -d "$t"
-  grep -q "$(sha256sum "$t/$exe" | cut -c1-64)" core/idn-cloud/src/lib.rs \
-    || { echo "rclone: $1's program isn't the one idn-cloud pins" >&2; rm -rf "$t"; exit 1; }
+  grep -q "$(sha256sum "$t/$exe" | cut -c1-64)" core/idn-rclone/src/lib.rs \
+    || { echo "rclone: $1's program isn't the one idn-rclone pins" >&2; rm -rf "$t"; exit 1; }
   install -m 755 "$t/$exe" "$2/$exe"
   rm -rf "$t"
 }
@@ -255,7 +255,7 @@ cp "$LB/libidn_audio_plugins.so" "$H/IDN.vst3/Contents/x86_64-linux/IDN.so"
 for x in decode_bench compose_bench avsync stream_log beep_offset audio_chain gpu_recv; do
   if [ -f "$LB/examples/$x" ]; then cp "$LB/examples/$x" "$H/"; else echo "package.sh: $x didn't build (left out)" >&2; fi
 done
-for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link site_viewer helper_host handset; do
+for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link site_viewer helper_host handset library_lab; do
   [ -f "$LB/examples/$x" ] && cp "$LB/examples/$x" "$H/"
 done
 cp $K/h264/uhd.h264 $K/h264/uhd_1slice.h264 $K/h264/uhd.mp4 "$H/"
@@ -289,7 +289,7 @@ licences() { # DIR
     printf '\n\n======================================== cwASIO (the ASIO interface definitions), MIT License\n\n'
     sed -n '/^MIT License/,$p' core/idn-asio-abi/NOTICE-cwASIO.txt
     printf '\n\n======================================== rclone (cloud backup), MIT License\n\n'
-    cat core/idn-cloud/NOTICE-rclone.txt
+    cat core/idn-rclone/NOTICE-rclone.txt
   } > "$1/LICENSE.txt"
   cp LICENSE-MIT LICENSE-APACHE NOTICE "$1/"
   echo "$LINE" > "$1/BUILD.txt"

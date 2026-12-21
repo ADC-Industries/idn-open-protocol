@@ -1,5 +1,5 @@
-//! The HTTP side: the WebSocket, logins, the administrators' API
-//! (channels, settings, recordings) and the programs' (a dispatch system's, §V.10:
+//! The HTTP side: the WebSocket, logins, the administrators' API (channels, settings,
+//! recordings, the timeline's markers) and the programs' (a dispatch system's, §V.10:
 //! presence, a message into a channel, a link that signs a user into the embedded
 //! console).
 
@@ -25,8 +25,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod handsets;
+mod markers;
 pub(crate) mod people;
 mod recordings;
+mod transcripts;
 
 /// A login lasts this long without use.
 const LOGIN_FOR: Duration = Duration::from_secs(12 * 3600);
@@ -294,8 +296,34 @@ pub fn router(v: Voice) -> Router {
         .route("/api/channels/{id}", delete(channel_remove))
         .route("/api/settings", get(settings_get).post(settings_put))
         .route("/api/recordings", get(recordings::list))
+        .route("/api/recordings/listened", get(recordings::listened_list))
+        .route("/api/recordings/export", post(recordings::export))
+        .route("/api/recordings/search", get(transcripts::search))
+        .route("/api/recordings/transcripts", post(transcripts::bulk))
+        .route("/api/recordings/transcripts/jobs", get(transcripts::jobs))
+        .route(
+            "/api/recordings/transcripts/jobs/{job}",
+            delete(transcripts::cancel_job),
+        )
+        .route(
+            "/api/recordings/{id}/transcript",
+            get(transcripts::get_one)
+                .post(transcripts::make)
+                .delete(transcripts::remove),
+        )
         .route("/api/recordings/{id}", delete(recordings::remove))
         .route("/api/recordings/{id}/sound", get(recordings::sound))
+        .route("/api/recordings/{id}/analyse", post(recordings::analyse))
+        .route(
+            "/api/recordings/{id}/protect",
+            post(recordings::protect).delete(recordings::unprotect),
+        )
+        .route(
+            "/api/recordings/{id}/listened",
+            post(recordings::listened_add),
+        )
+        .route("/api/markers", get(markers::list).post(markers::add))
+        .route("/api/markers/{id}", delete(markers::remove))
         .route("/api/presence", get(presence))
         .route("/api/messages", post(post_message))
         .route("/api/links", post(link_make))
@@ -854,6 +882,10 @@ async fn settings_put(
     match v.hub.put_settings(s.clone()) {
         Ok(()) => {
             v.hub.host.audit(&who.name, "voice.settings", json!(s));
+            // (More transcript jobs at once may be allowed now: those waiting are handed
+            // over without waiting for one to end.)
+            let hub = v.hub.clone();
+            tokio::task::spawn_blocking(move || hub.transcripts.pump());
             Json(json!(s)).into_response()
         }
         Err(e) => bad(e),

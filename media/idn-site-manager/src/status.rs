@@ -117,6 +117,12 @@ pub struct MachineStatus {
     /// Its `node/…` values from the link (`node/update`, `node/carrier`,
     /// `node/restart_needed`), as `health`.
     pub node_values: BTreeMap<String, serde_json::Value>,
+    /// Its SQL module's queries as it last reported them over the link (idn-node.md
+    /// §N.47.6.4), by query: `{"state", "error", "last_run_ms", "last_ok_ms", "rows",
+    /// "time_ms"}` (`time_ms`: when the newest of these was reported; the figures follow a
+    /// change of state at once and are otherwise sent at most once a minute unless the
+    /// machine's settings say another time). Empty without the module.
+    pub sql: BTreeMap<String, serde_json::Value>,
     /// The `to/` items the Site Manager keeps for it until its link is back
     /// (`POST /api/machines/{fp}/to`, idn-site-manager.md §SM.6.4); 0 without a link record.
     pub down_waiting: usize,
@@ -196,6 +202,7 @@ pub(crate) fn machine_list(
             link: side.map(|l| l.record.clone()),
             health: under(&values, "health"),
             node_values: under(&values, "node"),
+            sql: sql_queries(&values),
             down_waiting: side.map_or(0, |l| l.down_waiting),
             attention: problems(fp),
         }
@@ -888,6 +895,39 @@ fn node_view(n: &idn_authority::NodeReport) -> NodeView {
     }
 }
 
+/// A machine's SQL queries from its `sql/<query>/state`, `/error` and `/run` values, by
+/// query (a query's name may hold slashes: the last part says which value it is).
+fn sql_queries(
+    values: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for (k, v) in values {
+        let Some((query, part)) = k.strip_prefix("sql/").and_then(|r| r.rsplit_once('/')) else {
+            continue;
+        };
+        if !matches!(part, "state" | "error" | "run") {
+            continue;
+        }
+        let q = out.entry(query.to_owned()).or_insert_with(|| {
+            serde_json::json!({"state": null, "error": null, "last_run_ms": 0,
+                "last_ok_ms": 0, "rows": 0, "time_ms": 0})
+        });
+        match part {
+            "run" => {
+                for f in ["last_run_ms", "last_ok_ms", "rows"] {
+                    q[f] = v["value"][f].clone();
+                }
+            }
+            _ => q[part] = v["value"].clone(),
+        }
+        let at = v["time_ms"].as_i64().unwrap_or(0);
+        if at > q["time_ms"].as_i64().unwrap_or(0) {
+            q["time_ms"] = at.into();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::machines::{LinkSide, LinkSides};
@@ -1076,5 +1116,40 @@ mod tests {
             &a, &a
         )));
         assert!(version_moves(1, 2, Duration::ZERO, || false));
+    }
+
+    #[test]
+    fn a_machines_sql_queries_are_gathered_by_query() {
+        use super::sql_queries;
+        use std::collections::BTreeMap;
+        let val = |value: serde_json::Value, t: i64| serde_json::json!({"value": value, "time_ms": t, "quality": "good"});
+        let values = BTreeMap::from([
+            ("sql/orders/state".to_owned(), val("ok".into(), 10)),
+            (
+                "sql/orders/error".to_owned(),
+                val(serde_json::Value::Null, 10),
+            ),
+            (
+                "sql/orders/run".to_owned(),
+                val(
+                    serde_json::json!({"last_run_ms": 40, "last_ok_ms": 40, "rows": 14}),
+                    41,
+                ),
+            ),
+            ("sql/plant/a/state".to_owned(), val("timeout".into(), 7)),
+            ("sql/plant/a/error".to_owned(), val("no answer".into(), 7)),
+            ("sql/other".to_owned(), val(1.into(), 1)),
+            ("health/disk".to_owned(), val(1.into(), 1)),
+        ]);
+        let q = sql_queries(&values);
+        assert_eq!(q.len(), 2);
+        assert_eq!(
+            q["orders"],
+            serde_json::json!({"state": "ok", "error": null, "last_run_ms": 40,
+                "last_ok_ms": 40, "rows": 14, "time_ms": 41})
+        );
+        assert_eq!(q["plant/a"]["state"], "timeout");
+        assert_eq!(q["plant/a"]["error"], "no answer");
+        assert_eq!(q["plant/a"]["rows"], 0);
     }
 }

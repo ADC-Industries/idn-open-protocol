@@ -70,6 +70,33 @@ impl SiteManager {
         }
     }
 
+    /// The values of `vals` that the machine list shows ([`super::LISTED_VALUES`]) kept
+    /// as the newest of machine `fp`: retained on the broker, where the list reads them.
+    /// For an application's endpoint, whose inbox never goes to the broker.
+    pub(super) fn keep_listed_values(&self, fp: &str, vals: &[idn_link::Value]) {
+        let Some(topic) = self.topic_of(fp) else {
+            return;
+        };
+        for v in vals {
+            if !super::LISTED_VALUES.iter().any(|p| v.name.starts_with(p)) {
+                continue;
+            }
+            let Some(point) = point_topic(&v.name) else {
+                continue;
+            };
+            let body = serde_json::json!({
+                "value": v.value, "time_ms": v.time_ms, "quality": v.quality,
+            });
+            let msg = Msg::new(
+                &format!("idn/{topic}/v/{point}"),
+                serde_json::to_vec(&body).unwrap_or_default(),
+                1,
+                true,
+            );
+            let _ = self.0.broker.publish(&msg);
+        }
+    }
+
     /// What a machine sent, as MQTT messages (idn-site-manager.md §SM.6.2).
     /// `tags`: the machine's tags when the item arrived (the Site Manager's record, never
     /// the machine's word), as the `tags` property.

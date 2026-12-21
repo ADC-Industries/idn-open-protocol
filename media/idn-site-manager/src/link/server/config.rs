@@ -33,6 +33,9 @@ pub struct Config {
     /// The folders snapshots may be written into (`POST /api/snapshot`,
     /// idn-site-manager-sidecar.md §SC.4.1), in every mode; empty: snapshots refused.
     pub snapshot_dirs: Vec<PathBuf>,
+    /// Where Voice's recordings are kept: with the other state files in the store (the
+    /// default), in the state folder alone, or in an S3-compatible bucket.
+    pub voice_recordings: VoiceRecordings,
 }
 
 /// The door of a Site Manager: its UDP port for QUIC links.
@@ -491,7 +494,7 @@ fn days(n: u64) -> Duration {
 
 /// A whole number from the environment variable `name` (its text `v`) that `ok` takes,
 /// else the refusal `"<name>: <v>: <what>"`.
-fn env_number<T: std::str::FromStr>(
+pub(super) fn env_number<T: std::str::FromStr>(
     name: &str,
     v: &str,
     ok: impl Fn(&T) -> bool,
@@ -644,14 +647,16 @@ impl Config {
         ] {
             within(field, b.what, v, b.lo, Some(b.hi))?;
         }
+        self.voice_recordings.check()?;
         Ok(())
     }
 
     /// The link's settings from the environment, each group's in turn: large files'
     /// ([`FileLimits::from_env`]), how machines off the site reach it
     /// ([`OffSite::from_env`]), the inbox's ([`InboxLimits::from_env`]), the links'
-    /// ([`LinkLimits::from_env`]), `IDN_TOKENS_PER_USER` (one user's most login tokens in
-    /// the record, 10 to 10000) and `IDN_SNAPSHOT_DIR` (the folders snapshots may be
+    /// ([`LinkLimits::from_env`]), where Voice's recordings are kept
+    /// ([`VoiceRecordings::from_env`]), `IDN_TOKENS_PER_USER` (one user's most login tokens
+    /// in the record, 10 to 10000) and `IDN_SNAPSHOT_DIR` (the folders snapshots may be
     /// written into, comma separated). A value out of range is refused, naming its
     /// variable.
     pub fn link_from_env(mut self) -> io::Result<Config> {
@@ -664,6 +669,15 @@ impl Config {
         }
         self.inbox.from_env()?;
         self.link.from_env()?;
+        if idn_common::switches::value("IDN_VOICE_REC_STORE").is_some() {
+            self.voice_recordings = VoiceRecordings::from_env()?;
+        } else {
+            // (Transcripts have variables of their own, read whatever the store.)
+            let t = super::VoiceTranscripts::from_env();
+            if t != super::VoiceTranscripts::default() {
+                self.voice_recordings.transcripts = t;
+            }
+        }
         // (Read where a token is recorded; refused here when out of range.)
         crate::tokens::per_user_from_env()?;
         if let Some(v) = idn_common::switches::value("IDN_SNAPSHOT_DIR") {
@@ -963,6 +977,22 @@ mod tests {
             },
             "files.index_names",
         );
+        let e = refused(
+            Config {
+                voice_recordings: VoiceRecordings {
+                    store: RecordingsStore::S3(S3Settings {
+                        endpoint: "https://s3.example.com".into(),
+                        access_key: "AKID".into(),
+                        secret_key: "very-secret-text".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "voice_recordings.s3.bucket",
+        );
+        assert!(!e.contains("very-secret-text"), "{e}");
     }
 
     /// A tenant's own limits, as the tenants file gives them: set over the process's,

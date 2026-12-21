@@ -4,7 +4,12 @@
 //! and writes a WAV or has the `ffmpeg` program encode it, with tags and chapters.
 
 use super::{Fades, Format, Target};
-use std::collections::VecDeque;
+/// The limiter, the chapters as comments, dB: shared with IDN Voice's exports
+/// (`idn_dsp::finish`).
+pub use idn_dsp::finish::Chapter;
+#[cfg(test)]
+use idn_dsp::finish::clock;
+use idn_dsp::finish::{Limiter, chapter_comments, db, lin};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -183,14 +188,6 @@ pub struct Measured {
     pub peak: f32,
 }
 
-fn db(x: f32) -> f32 {
-    if x > 1e-7 { 20.0 * x.log10() } else { -144.0 }
-}
-
-fn lin(db: f32) -> f32 {
-    10f32.powf(db / 20.0)
-}
-
 /// The loudness and peaks of `raw` (mono counts as the same sound on both sides, as it
 /// plays; more than two channels: the first two). `Interrupted` once `cancel` is set.
 pub fn measure(raw: &Raw, cancel: &AtomicBool) -> io::Result<Measured> {
@@ -250,10 +247,9 @@ impl Plan {
     /// ceiling lower by what the true peak stood above the sample peak, so the true peak
     /// stays under too.
     pub fn of(m: Measured, target: Target) -> Plan {
-        if m.lufs <= -70.0 {
+        let Some(gain_db) = idn_dsp::finish::gain_to(m.lufs, target.lufs, 40.0) else {
             return Plan::AS_IT_IS;
-        }
-        let gain_db = (target.lufs - m.lufs).clamp(-40.0, 40.0);
+        };
         let over = m.true_peak + gain_db > target.true_peak;
         let between = (m.true_peak - m.peak).clamp(0.0, 3.0);
         Plan {
@@ -307,109 +303,6 @@ pub fn fit(
 
 /// How often [`fit`] lowers the ceiling at most.
 const FIT_TRIES: usize = 4;
-
-/// The limiter's look-ahead and release, seconds.
-const LOOK_S: f64 = 0.005;
-const RELEASE_S: f64 = 0.100;
-
-/// A look-ahead limiter over all channels together: frames go in, and come out `look`
-/// frames later with no sample over the ceiling, the gain moving smoothly to each peak
-/// before it comes.
-struct Limiter {
-    ceiling: f32,
-    look: usize,
-    channels: usize,
-    /// The frames waiting, interleaved.
-    delay: VecDeque<f32>,
-    /// The gain each frame asks for, after the release (never more than it asks).
-    release: f32,
-    last: f32,
-    /// The lowest asked over the last `look + 1` frames: (frame number, gain), rising.
-    mins: VecDeque<(u64, f32)>,
-    /// Those lows over the last `look` frames, and their sum.
-    lows: VecDeque<f32>,
-    sum: f64,
-    /// Frames in, and out.
-    n: u64,
-    out: u64,
-}
-
-impl Limiter {
-    fn new(ceiling_db: f32, rate: u32, channels: usize) -> Limiter {
-        let look = ((LOOK_S * f64::from(rate)) as usize).max(1);
-        Limiter {
-            ceiling: lin(ceiling_db),
-            look,
-            channels,
-            delay: VecDeque::with_capacity((look + CHUNK) * channels),
-            release: (1.0 - (-1.0 / (RELEASE_S * f64::from(rate))).exp()) as f32,
-            last: 1.0,
-            mins: VecDeque::new(),
-            lows: VecDeque::with_capacity(look + 1),
-            sum: 0.0,
-            n: 0,
-            out: 0,
-        }
-    }
-
-    /// One frame in; one out into `out` once `look` frames are in.
-    fn frame(&mut self, f: &[f32], out: &mut Vec<f32>) {
-        let peak = f.iter().fold(0f32, |m, x| m.max(x.abs()));
-        let ask = if peak > self.ceiling {
-            self.ceiling / peak
-        } else {
-            1.0
-        };
-        // Back up slowly after a peak; down at once (the window below smooths that).
-        let g = ask.min(self.last + (1.0 - self.last) * self.release);
-        self.last = g;
-        while self.mins.back().is_some_and(|&(_, m)| m >= g) {
-            self.mins.pop_back();
-        }
-        self.mins.push_back((self.n, g));
-        while self
-            .mins
-            .front()
-            .is_some_and(|&(k, _)| k + (self.look as u64) < self.n)
-        {
-            self.mins.pop_front();
-        }
-        let low = self.mins.front().map_or(1.0, |&(_, m)| m);
-        self.lows.push_back(low);
-        self.sum += f64::from(low);
-        if self.lows.len() > self.look
-            && let Some(old) = self.lows.pop_front()
-        {
-            self.sum -= f64::from(old);
-        }
-        self.delay.extend(f.iter().copied());
-        self.n += 1;
-        if self.n > self.look as u64 {
-            let gain = (self.sum / self.lows.len() as f64) as f32;
-            for _ in 0..self.channels {
-                let x = self.delay.pop_front().unwrap_or(0.0);
-                out.push(x * gain);
-            }
-            self.out += 1;
-        }
-    }
-
-    /// The frames still waiting, out.
-    fn flush(&mut self, out: &mut Vec<f32>) {
-        let silent = vec![0f32; self.channels];
-        let all = self.n;
-        while self.out < all {
-            self.frame(&silent, out);
-        }
-    }
-}
-
-/// A chapter: where it starts in the file (seconds) and its name.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Chapter {
-    pub at_s: f64,
-    pub name: String,
-}
 
 /// What [`finish`] makes of a render's raw sound.
 #[derive(Debug, Clone)]
@@ -700,34 +593,6 @@ fn ffmeta(tags: &[(String, String)], chapters: &[Chapter], seconds: f64) -> Stri
         ));
     }
     s
-}
-
-/// `HH:MM:SS.mmm`, as chapter comments give a time.
-fn clock(seconds: f64) -> String {
-    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        ms / 3_600_000,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
-}
-
-/// The chapters inside `seconds` of sound as comments (`CHAPTERnnn=HH:MM:SS.mmm`,
-/// `CHAPTERnnnNAME=…`), the way players and `ffmpeg` read them from FLAC and Ogg files.
-fn chapter_comments(chapters: &[Chapter], seconds: f64) -> Vec<String> {
-    chapters
-        .iter()
-        .filter(|c| c.at_s >= 0.0 && c.at_s < seconds)
-        .enumerate()
-        .flat_map(|(i, c)| {
-            [
-                format!("CHAPTER{:03}={}", i + 1, clock(c.at_s)),
-                format!("CHAPTER{:03}NAME={}", i + 1, c.name),
-            ]
-        })
-        .collect()
 }
 
 /// `ffmpeg`'s arguments: the raw sound (`sound`; `None`: on its standard input) and the

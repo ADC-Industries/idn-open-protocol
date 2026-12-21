@@ -566,6 +566,17 @@ fn mentions_node_value(payload: &[u8]) -> bool {
     payload.windows(NEEDLE.len()).any(|w| w == NEEDLE)
 }
 
+/// Whether a values item's payload names a value the machine list shows
+/// ([`LISTED_VALUES`](super::LISTED_VALUES)).
+fn mentions_listed_value(payload: &[u8]) -> bool {
+    super::LISTED_VALUES.iter().any(|p| {
+        let needle = format!("\"{p}");
+        payload
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

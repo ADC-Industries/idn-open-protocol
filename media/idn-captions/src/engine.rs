@@ -135,18 +135,19 @@ fn pass_params(cfg: &EngineConfig, previous: &str) -> PassParams {
             .join(" "),
         max_tokens: None,
         temperature_inc: None,
+        timestamps: false,
     }
 }
 
 /// Where whisper runs: in this process, or in a worker.
-enum Whisper {
+pub(crate) enum Whisper {
     Local(Box<Local>),
     Worker(Box<worker::Remote>),
 }
 
 impl Whisper {
     /// One pass; with `stop`, ended when it is set (the error [`STOPPED`]).
-    fn pass(
+    pub(crate) fn pass(
         &mut self,
         p: &PassParams,
         audio: &[f32],

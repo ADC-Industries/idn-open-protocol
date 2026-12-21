@@ -193,7 +193,8 @@ impl LibraryServer {
 
     /// The library's requests beyond the items' own: sets ([`crate::sets`]), duplicates
     /// and merges ([`crate::merge`]), kinds, attachments, programs' data and fonts
-    /// ([`crate::filekinds`]). `None`: not one of those.
+    /// ([`crate::filekinds`]), the archive ([`crate::archive`]) and transcripts
+    /// ([`crate::transcripts`]). `None`: not one of those.
     pub(crate) fn extended(
         &self,
         who: &Caller,
@@ -203,6 +204,8 @@ impl LibraryServer {
         crate::sets::request(self, who, kind, v)
             .or_else(|| crate::merge::request(self, who, kind, v))
             .or_else(|| crate::filekinds::request(self, who, kind, v))
+            .or_else(|| crate::archive::request(self, who, kind, v))
+            .or_else(|| crate::transcripts::request(self, who, kind, v))
     }
 
     /// What checks the site token a request that changes the folders or the settings
@@ -275,6 +278,16 @@ impl LibraryServer {
                 if let Some(k) = v["kinds"].as_array() {
                     c.items
                         .retain(|i| k.iter().any(|x| x.as_str() == Some(i.kind.as_str())));
+                }
+                // (`archived`, `protected`, `pinned`: only items so, or not so.)
+                if let Some(a) = v["archived"].as_bool() {
+                    c.items.retain(|i| i.archived == a);
+                }
+                if let Some(p) = v["protected"].as_bool() {
+                    c.items.retain(|i| i.protected.is_some() == p);
+                }
+                if let Some(p) = v["pinned"].as_bool() {
+                    c.items.retain(|i| i.pinned == p);
                 }
                 return Some(Reply::Ok(c.to_json_text()));
             }
@@ -431,9 +444,17 @@ impl LibraryServer {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
                 match (self.rel_path(&id), self.path_of(&id)) {
                     (Some(rel), Some(path)) => {
-                        self.note_used(&id);
+                        self.note_played(from, &id, "link");
                         self.link_to(&rel, path, false)
                             .ok_or_else(|| "no links served".to_owned())
+                    }
+                    // An archived item: played from the bucket, through the library.
+                    (Some(rel), None) if self.is_archived(&id) => {
+                        self.archived_source(&id).and_then(|src| {
+                            self.note_played(from, &id, "link");
+                            self.archived_link_to(&rel, src)
+                                .ok_or_else(|| "no links served".to_owned())
+                        })
                     }
                     _ => Err("no such item".into()),
                 }
@@ -443,12 +464,35 @@ impl LibraryServer {
                     v["id"].as_str().unwrap_or(""),
                     v["file"].as_str().unwrap_or(""),
                 );
-                self.recording_file(id, file).and_then(|path| {
-                    self.note_used(id);
-                    self.link_to(file, path, true)
-                        .ok_or_else(|| "no links served".to_owned())
-                })
+                // (An archived recording's track: played from the bucket, through the
+                // library.)
+                match self.archived_track(id, file) {
+                    Ok(src) => {
+                        self.note_used(id);
+                        self.archive.note_read(&self.real_id(id));
+                        self.archived_link_to(file, src)
+                            .ok_or_else(|| "no links served".to_owned())
+                    }
+                    Err(_) => self.recording_file(id, file).and_then(|path| {
+                        self.note_used(id);
+                        self.link_to(file, path, true)
+                            .ok_or_else(|| "no links served".to_owned())
+                    }),
+                }
             }
+            // A recording described for a browser's player, its segments on the links
+            // served here ([`crate::play`]). (Otherwise the IDN Node's: on its own links.)
+            kinds::RECORDING_PLAY if self.play.links.lock_ok().is_some() => {
+                let base = self
+                    .play
+                    .links
+                    .lock_ok()
+                    .as_ref()
+                    .map(|l| l.base().to_owned())
+                    .unwrap_or_default();
+                self.recording_play(&v, &base)
+            }
+            kinds::RECORDING_PEAKS => self.recording_peaks(&v),
             _ => {
                 let who = self.caller(from, &v);
                 // (An item's new bytes and entries with their files first: they may need
@@ -485,7 +529,8 @@ impl LibraryServer {
 
 /// A library alone on a machine's channel (a program hosting the Site Manager): its
 /// requests, files and uploads.
-/// The refusal of a play link (`idn.library.link`, `recording_link`, `proxy`) by a library
+/// The refusal of a play link (`idn.library.link`, `recording_link`, `recording_play`,
+/// `proxy`) by a library
 /// a program serves itself without [`LibraryServer::serve_links`]: there is a library,
 /// it gives no links (no IDN Node behind it gives them either).
 pub const NO_LINKS: &str = "this library serves no play links";
@@ -498,7 +543,11 @@ impl LibraryServer {
     pub fn answer(&self, from: &Peer, kind: &str, payload: &[u8]) -> Reply {
         match self.request(from, kind, payload) {
             Some(r) => r,
-            None if matches!(kind, kinds::LINK | kinds::RECORDING_LINK | kinds::PROXY) => {
+            None if matches!(
+                kind,
+                kinds::LINK | kinds::RECORDING_LINK | kinds::RECORDING_PLAY | kinds::PROXY
+            ) =>
+            {
                 Reply::Error(NO_LINKS.into())
             }
             None => Reply::Unknown,
@@ -511,8 +560,8 @@ impl Handler for LibraryServer {
         self.answer(from, kind, &payload)
     }
 
-    fn file(&self, _from: &Peer, id: &str) -> Option<PathBuf> {
-        LibraryServer::file(self, id)
+    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+        LibraryServer::file_for(self, from, id)
     }
 
     fn on_push(&self, from: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {

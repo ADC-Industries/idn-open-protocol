@@ -364,6 +364,18 @@ pub struct SqlConfig {
     /// Cadences set centrally: query → seconds.
     #[serde(default)]
     pub every: BTreeMap<String, u64>,
+    /// How often, at most, a query's figures (when it last ran and last worked, its
+    /// rows) go to the Site Manager while its state stays the same, seconds (default
+    /// 60, held to 5 to 3600). A change of state goes at once.
+    pub status_every_s: Option<u64>,
+}
+
+impl SqlConfig {
+    /// [`status_every_s`](Self::status_every_s) as a time, its default and limits
+    /// applied.
+    pub fn status_every(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.status_every_s.unwrap_or(60).clamp(5, 3600))
+    }
 }
 
 /// Who a connection's queries run as.

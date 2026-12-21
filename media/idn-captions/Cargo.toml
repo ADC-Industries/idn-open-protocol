@@ -16,6 +16,11 @@ serde_json = "1"
 sha2 = "0.11"
 whisper-rs = { version = "0.16.0", default-features = false }
 whisper-rs-sys = "0.15.0"
+# The transcriber as IDN Voice takes one (the `voice` feature; Voice's own Opus build left
+# to the host).
+idn-voice = { path = "../../core/idn-voice", default-features = false, optional = true }
+# The transcriber as the media library takes one (the `library` feature).
+idn-library = { path = "../../core/idn-library", optional = true }
 
 # The captions worker (worker.rs): its nice value and descriptors; its priority class and standard handles.
 [target.'cfg(unix)'.dependencies]
@@ -24,9 +29,20 @@ libc = "0.2.191"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 
+# A library with every setting from the environment and whisper as its transcriber, on
+# plain TCP, and any request of it: a lab tool.
+[[example]]
+name = "library_lab"
+required-features = ["library"]
+
 [features]
 default = ["gpu"]
 # whisper on the GPU through Vulkan: any GPU whose driver has
 # Vulkan (integrated, AMD, Intel, NVIDIA). The driver is opened at run time, so a machine
 # without one still runs, on the CPU. Building needs the Vulkan headers and glslc.
 gpu = ["whisper-rs/vulkan"]
+# `voice::for_voice`: a transcriber handed to IDN Voice for its recordings' transcripts.
+voice = ["dep:idn-voice"]
+# `library::for_library`: a transcriber handed to the media library for transcripts of its
+# sound items and desk recordings.
+library = ["dep:idn-library"]

@@ -107,7 +107,23 @@ pub struct Response {
     /// body would have.
     pub length: Option<u64>,
     /// A WebSocket: the connection is handed over after the 101 ([`Response::websocket`]).
-    pub upgrade: Option<Upgrade>,
+    pub upgrade: Option<Box<Upgrade>>,
+    /// The rest of the body, sent after `body` a piece at a time ([`Response::then`]).
+    pub more: Option<More>,
+}
+
+/// The rest of a body too large to hold whole: pieces asked for one after another as the
+/// ones before are sent.
+#[derive(Clone)]
+pub struct More(Arc<std::sync::Mutex<Option<NextPiece>>>);
+
+/// What gives a body's next piece.
+type NextPiece = Box<dyn FnMut() -> io::Result<Vec<u8>> + Send>;
+
+impl std::fmt::Debug for More {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("More")
+    }
 }
 
 /// A connection both ways (plain or TLS), as a WebSocket runs over it.
@@ -146,7 +162,22 @@ impl Response {
             body: body.into(),
             length: None,
             upgrade: None,
+            more: None,
         }
+    }
+
+    /// A body of `total` bytes in all, sent a piece at a time: `body` first, then what
+    /// `next` gives, asked again and again until `total` bytes went out (more than that is
+    /// left out). A piece that fails or comes empty before then ends the connection there:
+    /// the client sees a body shorter than the length it was told, never a whole one.
+    pub fn then(
+        mut self,
+        total: u64,
+        next: impl FnMut() -> io::Result<Vec<u8>> + Send + 'static,
+    ) -> Self {
+        self.length = Some(total);
+        self.more = Some(More(Arc::new(std::sync::Mutex::new(Some(Box::new(next))))));
+        self
     }
 
     /// A WebSocket for request `r` (its `Upgrade: websocket` and key checked): `run` gets
@@ -173,10 +204,10 @@ impl Response {
             .with("Upgrade", "websocket")
             .with("Connection", "Upgrade")
             .with("Sec-WebSocket-Accept", &accept);
-        resp.upgrade = Some(Upgrade(
+        resp.upgrade = Some(Box::new(Upgrade(
             Arc::new(std::sync::Mutex::new(Some(Box::new(run)))),
             None,
-        ));
+        )));
         resp
     }
 
@@ -242,13 +273,24 @@ impl Response {
 
     fn write(&self, w: &mut impl Write) -> io::Result<()> {
         let mut h = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}\
 X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
 Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n\
 Connection: close\r\n",
             self.status,
             self.ctype,
-            self.length.unwrap_or(self.body.len() as u64)
+            self.length.unwrap_or(self.body.len() as u64),
+            // (Nothing is kept by a browser unless the answer says how itself: two
+            // such headers read as one, and `no-store` won over the answer's own.)
+            if self
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))
+            {
+                ""
+            } else {
+                "Cache-Control: no-store\r\n"
+            }
         );
         for (k, v) in &self.headers {
             h.push_str(&format!("{k}: {v}\r\n"));
@@ -256,6 +298,24 @@ Connection: close\r\n",
         h.push_str("\r\n");
         w.write_all(h.as_bytes())?;
         w.write_all(&self.body)?;
+        let next = self.more.as_ref().and_then(|m| {
+            m.0.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
+        if let Some(mut next) = next {
+            let total = self.length.unwrap_or(0);
+            let mut sent = self.body.len() as u64;
+            while sent < total {
+                let piece = next()?;
+                if piece.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let n = usize::try_from(total - sent).map_or(piece.len(), |l| l.min(piece.len()));
+                w.write_all(&piece[..n])?;
+                sent += n as u64;
+            }
+        }
         w.flush()
     }
 }

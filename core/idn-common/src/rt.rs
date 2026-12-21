@@ -42,6 +42,26 @@ pub fn lower_this_thread() {
     }
 }
 
+/// The calling thread below normal priority, on any CPU (a background job that may use
+/// several cores at once: work made ahead of need, such as sound coded for a player). On
+/// Linux `nice` 10 for this thread only, allowed without privileges; on Windows below
+/// normal. Unlike [`lower_this_thread`] it is not kept to one CPU.
+pub fn background_this_thread() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain call about this thread.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, 10);
+    }
+    #[cfg(windows)]
+    // SAFETY: the current thread's pseudo-handle; no other preconditions.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 /// Very small floats as zero on the calling thread (flush-to-zero and denormals-are-zero):
 /// filters and envelopes decaying after silence otherwise run through denormals, many
 /// times slower, and plugins expect the host to have set it.

@@ -17,7 +17,7 @@ doctest = false
 
 [dependencies]
 # With the engine's Postgres store: an endpoint's `store` option.
-idn-site-manager = { path = "../idn-site-manager", features = ["postgres"] }
+idn-site-manager = { path = "../idn-site-manager", features = ["postgres", "transcripts"] }
 idn-store = { path = "../../core/idn-store", features = ["postgres"] }
 # The link's WebSocket path.
 idn-link = { path = "../../core/idn-link" }

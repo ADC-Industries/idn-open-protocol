@@ -16,6 +16,9 @@
 //!   server's and the handset library's one copy).
 //! - [`resample`]: a small streaming sample-rate converter (a 44.1 kHz microphone to
 //!   48 kHz, a mix to a sound card's rate).
+//! - [`ogg`]: whole Ogg Opus streams made at once and read back, each with its own
+//!   pre-skip and exact end (a media library's recording played in a browser, a segment
+//!   at a time).
 //!
 //! It depends on nothing but libopus (opusic-c), so it builds for Android and iOS; with
 //! the default feature `opus` off, `opus` and `talker` are left out and nothing of C is
@@ -28,6 +31,7 @@ pub mod jitter;
 pub mod limit;
 #[cfg(feature = "link")]
 pub mod link;
+pub mod ogg;
 #[cfg(feature = "opus")]
 pub mod opus;
 pub mod reason;

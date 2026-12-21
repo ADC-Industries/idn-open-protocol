@@ -8,7 +8,7 @@ use axum::body::Body;
 use idn_common::sync::LockOk as _;
 use idn_site_manager::link::server::{
     Config, Door, FilesSet, InboxSet, LinkSet, Listen, OffSite, SidecarOptions, SiteManager,
-    StoreAt,
+    StoreAt, VoiceRecordingsSet,
 };
 use napi_derive::napi;
 use std::net::SocketAddr;
@@ -100,6 +100,15 @@ pub struct EndpointOptions {
     /// `per_address`, `ipv6_block`, `sample_s`, `test_mb`, `test_ms`, `test_busy_kbps`,
     /// `stream_max` and `stream_idle_s`; what is left out keeps its default.
     pub link_limits: Option<serde_json::Value>,
+    /// Where Voice's recordings are kept: `{ store: 'database' | 'folder' | 's3', s3 }`,
+    /// `database` unless set (the state folder's files copied into the store), `folder`
+    /// (the state folder alone), `s3` (an S3-compatible bucket: `s3` then gives
+    /// `endpoint`, `bucket`, `accessKey`, `secretKey`, and may give `region`, `prefix`,
+    /// `site`, `pathStyle`, `uploads`, `retryMinS`, `retryMaxS`, `timeoutS`,
+    /// `deleteTries`, `ca`: the authority's PEM file, which must exist). Taken as
+    /// any value so that a bad one is refused here with a message of its own. The secret
+    /// is never logged or shown.
+    pub voice_recordings: Option<serde_json::Value>,
 }
 
 /// Where an endpoint is in its life.
@@ -397,6 +406,10 @@ impl NativeEndpoint {
             .map(serde_json::from_value::<LinkSet>)
             .transpose()
             .map_err(|e| js_err(format_args!("linkLimits: {e}")))?;
+        let voice_recordings = limits_object("voiceRecordings", o.voice_recordings)?
+            .map(serde_json::from_value::<VoiceRecordingsSet>)
+            .transpose()
+            .map_err(|e| js_err(format_args!("voiceRecordings: {e}")))?;
         let mut config = Config {
             data_dir: PathBuf::from(&o.data_dir),
             door: quic.map_or(Door::None, Door::Own),
@@ -445,6 +458,17 @@ impl NativeEndpoint {
         }
         if let Some(set) = &link_limits {
             set.apply(&mut config.link);
+        }
+        // Checked whole here (what a bucket needs given, its address one): a store the
+        // endpoint can't use is refused before anything runs.
+        if let Some(set) = &voice_recordings {
+            set.apply(&mut config.voice_recordings)
+                .and_then(|()| config.voice_recordings.check())
+                .map_err(|e| {
+                    let e = e.to_string();
+                    let e = e.strip_prefix("voice_recordings.").unwrap_or(&e);
+                    js_err(format_args!("voiceRecordings.{e}"))
+                })?;
         }
         let trust = trusted_proxies(o.trust_proxy.as_deref())?;
         let name = log_name(o.name.as_deref(), schema.as_deref(), &config.data_dir);

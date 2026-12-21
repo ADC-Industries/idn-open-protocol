@@ -229,7 +229,12 @@ pub fn verify_with(
         ..Default::default()
     };
     let folder = folder.trim_matches('/');
-    match find_copies(r, remote, folder, only, stop) {
+    // (A folder on a share that dropped: what is under it isn't the copies.)
+    let found = match remote.mounted() {
+        Err(e) => Err(Halt::Failed(e)),
+        Ok(()) => find_copies(r, remote, folder, only, stop),
+    };
+    match found {
         Err(Halt::Stopped) => report.stopped = true,
         Err(Halt::Failed(e)) => report.error = format!("the remote: {e}"),
         Ok(copies) if copies.is_empty() => {

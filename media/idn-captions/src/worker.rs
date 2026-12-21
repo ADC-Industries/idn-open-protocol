@@ -29,11 +29,11 @@
 //! # Messages
 //!
 //! - First, from the worker unasked: `{"op":"hello","program":"idn-captions",
-//!   "version":V,"protocol":2}` ([`PROTOCOL`]). A program that doesn't say it within
+//!   "version":V,"protocol":3}` ([`PROTOCOL`]). A program that doesn't say it within
 //!   [`HELLO_WITHIN`] isn't a captions worker (GNU libidn's `idn`, say) and isn't used;
 //!   one of another protocol isn't used either (the engine and its worker ship together
 //!   in one `idn`). Protocol 2 added `"gpu_device"` to `load` and `devices`, and
-//!   `gpus`.
+//!   `gpus`; protocol 3 added `"timestamps"` and the language `"auto"` to `pass`.
 //! - Each request carries an `"id"` (counting up from 1 within a worker's life) and its
 //!   answer the same `"id"`; the engine discards answers to requests it gave up on.
 //! - `{"op":"load","path":P,"gpu":B,"gpu_device":G}` → `{"ok":true,"device":NAME,
@@ -55,10 +55,13 @@
 //!   whisper can use there, best first, each with its index in ggml's numbering
 //!   (`idn captions --list-gpus`).
 //! - `{"op":"pass","threads":T,"lang":L,"prompt":S}` (and when measuring
-//!   `"max_tokens":M`, `"temperature_inc":X`), the sound after it as `f32` little-endian
-//!   16 kHz mono → `{"segments":[{"text":S,"no_speech":X,"probs":[X…]}…]}` or
-//!   `{"error":WHY}`. Each segment's `probs` leaves out the special tokens (at or above
-//!   end-of-text).
+//!   `"max_tokens":M`, `"temperature_inc":X`; for a transcript `"timestamps":true`), the
+//!   sound after it as `f32` little-endian 16 kHz mono →
+//!   `{"segments":[{"text":S,"no_speech":X,"probs":[X…]}…]}` or `{"error":WHY}`. Each
+//!   segment's `probs` leaves out the special tokens (at or above end-of-text). With
+//!   `timestamps` the pass is cut where the speech pauses and each segment has `"t0"` and
+//!   `"t1"`, its start and end in the pass's sound (ms); with `"lang":"auto"` each has
+//!   `"lang"`, the language whisper heard.
 //! - `{"op":"abort","id":N}`, no answer of its own: pass `N` (under way, or still to
 //!   come) stops as soon as whisper asks, answering `{"error":"stopped"}`
 //!   ([`crate::STOPPED`]). Read on a thread of its own while a pass runs.
@@ -91,7 +94,7 @@ use std::time::{Duration, Instant};
 /// The argument that makes a program a captions worker ([`serve_if_asked`]).
 pub const FLAG: &str = "--idn-captions-worker";
 /// The version of these messages, in the worker's hello.
-pub const PROTOCOL: u64 = 2;
+pub const PROTOCOL: u64 = 3;
 /// The longest frame either side takes (8 MiB).
 pub const MAX_FRAME: usize = 8 << 20;
 /// How long a started worker has to say hello.
@@ -109,13 +112,13 @@ const POLL: Duration = Duration::from_millis(100);
 mod process;
 mod remote;
 mod serve;
-mod wire;
 #[cfg(test)]
 mod tests;
+mod wire;
 
 // The parts, to each other (`use super::*`) and to the rest of the crate as before.
 pub(crate) use process::*;
 pub(crate) use remote::*;
-pub(crate) use serve::*;
 pub use serve::serve_if_asked;
+pub(crate) use serve::*;
 pub(crate) use wire::*;

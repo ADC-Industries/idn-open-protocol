@@ -273,21 +273,32 @@ fn skipped(name: &str) -> bool {
 /// The folder's top-level folder of large files over the link, never kept here.
 const LINK_FILES: &str = "files";
 
+/// Whether `rel` is in (or is) one of the folders the opener said are never kept
+/// ([`Store::files_skip`](crate::Store::files_skip)).
+fn left_out(skip: &[String], rel: &str) -> bool {
+    skip.iter().any(|s| {
+        rel.strip_prefix(s.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// A path from the database that may be written under the folder: relative, `/`
-/// separated, no `.` or `..`, nothing a file system reads differently, nothing skipped.
-fn rel_ok(rel: &str) -> bool {
+/// separated, no `.` or `..`, nothing a file system reads differently, nothing skipped
+/// (by name, or under a folder in `skip`).
+fn rel_ok(rel: &str, skip: &[String]) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
         && rel.split('/').next() != Some(LINK_FILES)
+        && !left_out(skip, rel)
         && rel.split('/').all(|c| {
             !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', ':', '\0']) && !skipped(c)
         })
 }
 
-/// The folder's files kept here, by their `/`-separated path under it. The folder itself
-/// missing (moved aside, its volume gone) is an error, not an empty folder: a sync would
-/// take every file out of the database.
-fn walk(dir: &Path) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>> {
+/// The folder's files kept here, by their `/`-separated path under it; nothing under a
+/// folder in `skip`. The folder itself missing (moved aside, its volume gone) is an error,
+/// not an empty folder: a sync would take every file out of the database.
+fn walk(dir: &Path, skip: &[String]) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>> {
     let mut out = HashMap::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
     while let Some((d, prefix)) = stack.pop() {
@@ -313,6 +324,9 @@ fn walk(dir: &Path) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>>
             } else {
                 format!("{prefix}/{name}")
             };
+            if left_out(skip, &rel) {
+                continue;
+            }
             // Links aren't followed: what they point at isn't the folder's. A file gone
             // since the folder was listed is left out (the next sync sees it gone).
             let t = match e.file_type() {
@@ -441,12 +455,13 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
         return Ok(n);
     }
     let restored = meta_has(p, "restored")?;
+    let skip = p.files_skip.lock_ok().clone();
     let db = listed(p)?;
-    let local = walk(dir)?;
+    let local = walk(dir, &skip)?;
     if !restored {
         let mut n = 0u64;
         for rel in db.keys() {
-            if !rel_ok(rel) || local.contains_key(rel) || dir.join(rel).exists() {
+            if !rel_ok(rel, &skip) || local.contains_key(rel) || dir.join(rel).exists() {
                 continue;
             }
             let Some((data, mode)) = fetch(p, rel)? else {
@@ -467,7 +482,12 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     seen.clear();
     let mut n = 0u64;
     for (rel, sha) in &db {
-        if !rel_ok(rel) {
+        // A folder the opener keeps out: its rows go at the next sync, the folder's files
+        // stay as they are.
+        if left_out(&skip, rel) {
+            continue;
+        }
+        if !rel_ok(rel, &skip) {
             p.log(&format!(
                 "store: files: {rel:?} in the database isn't a path in the state folder; left out"
             ));
@@ -547,8 +567,10 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
     let cap = cap(p);
     let key = p.files_keys().0;
     let mut seen = p.files_seen.lock_ok();
+    let skip = p.files_skip.lock_ok().clone();
     let db = listed(p)?;
-    let local = walk(dir)?;
+    // Rows under a folder kept out aren't in this list: taken out below.
+    let local = walk(dir, &skip)?;
     let mut n = 0u64;
     for (rel, (path, m)) in &local {
         if m.len() > cap {
@@ -661,15 +683,15 @@ mod tests {
 
     #[test]
     fn paths_from_the_database_stay_in_the_folder() {
-        assert!(rel_ok("authority/ca.key"));
-        assert!(rel_ok("settings.json"));
-        assert!(!rel_ok("../etc/passwd"));
-        assert!(!rel_ok("/etc/passwd"));
-        assert!(!rel_ok("a//b"));
-        assert!(!rel_ok("a/./b"));
-        assert!(!rel_ok("c:\\x"));
-        assert!(!rel_ok("site.redb"));
-        assert!(!rel_ok(""));
+        assert!(rel_ok("authority/ca.key", &[]));
+        assert!(rel_ok("settings.json", &[]));
+        assert!(!rel_ok("../etc/passwd", &[]));
+        assert!(!rel_ok("/etc/passwd", &[]));
+        assert!(!rel_ok("a//b", &[]));
+        assert!(!rel_ok("a/./b", &[]));
+        assert!(!rel_ok("c:\\x", &[]));
+        assert!(!rel_ok("site.redb", &[]));
+        assert!(!rel_ok("", &[]));
     }
 
     #[test]
@@ -696,7 +718,7 @@ mod tests {
         std::fs::write(d.join("authority/reports/x.txt"), b"r").unwrap();
         std::fs::write(d.join("site.redb"), b"db").unwrap();
         std::fs::write(d.join("settings.json"), b"{}").unwrap();
-        let mut names: Vec<String> = walk(d.path()).unwrap().into_keys().collect();
+        let mut names: Vec<String> = walk(d.path(), &[]).unwrap().into_keys().collect();
         names.sort();
         assert_eq!(
             names,
@@ -708,15 +730,35 @@ mod tests {
         );
     }
 
+    /// A folder the opener keeps out is neither walked nor written from the database; a
+    /// folder whose name merely starts the same is.
+    #[test]
+    fn a_folder_kept_out_is_left_alone() {
+        let d = idn_common::testing::TempDir::new("kv-files-skip");
+        std::fs::create_dir_all(d.join("voice/rec")).unwrap();
+        std::fs::create_dir_all(d.join("voice/recent")).unwrap();
+        std::fs::write(d.join("voice/rec/1.vfr"), b"s").unwrap();
+        std::fs::write(d.join("voice/recent/a"), b"a").unwrap();
+        std::fs::write(d.join("voice/keys.json"), b"{}").unwrap();
+        let skip = vec!["voice/rec".to_owned()];
+        let mut names: Vec<String> = walk(d.path(), &skip).unwrap().into_keys().collect();
+        names.sort();
+        assert_eq!(names, ["voice/keys.json", "voice/recent/a"]);
+        assert!(!rel_ok("voice/rec/1.vfr", &skip));
+        assert!(!rel_ok("voice/rec", &skip));
+        assert!(rel_ok("voice/recent/a", &skip));
+        assert!(rel_ok("voice/rec/1.vfr", &[]));
+    }
+
     /// A state folder that is gone is not an empty one: a sync then removed every file
     /// from the database.
     #[test]
     fn a_missing_folder_is_not_an_empty_one() {
         let d = idn_common::testing::TempDir::new("kv-files-gone");
         std::fs::create_dir_all(d.path()).unwrap();
-        let e = walk(&d.join("moved-aside")).unwrap_err();
+        let e = walk(&d.join("moved-aside"), &[]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        assert!(walk(d.path()).unwrap().is_empty(), "an empty one is");
+        assert!(walk(d.path(), &[]).unwrap().is_empty(), "an empty one is");
     }
 
     /// A file written just now isn't taken as unchanged by its size and time at the next

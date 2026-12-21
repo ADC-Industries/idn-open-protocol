@@ -217,6 +217,10 @@ impl Index {
         if e.kind == crate::recording::KIND {
             return Err(RECORDING.into());
         }
+        index::protected_refusal(e)?;
+        if e.archived.is_some() {
+            return Err(crate::archive::archived_refusal());
+        }
         if !self.may_write(&e.path) {
             return Err(index::READ_ONLY_SHARE.to_owned() + ": its bytes can't be replaced there");
         }

@@ -153,15 +153,27 @@ pub(super) fn hook_link_and_api(l: &LinkRunning, p: &Arc<crate::SiteManagerPanel
     }
 }
 
+/// Where Voice's recordings are kept: the link component's setting when it runs (read
+/// from the environment with its others), else the environment's; checked.
+pub(super) fn voice_recordings(cfg: &Config) -> io::Result<crate::link::server::VoiceRecordings> {
+    let v = match &cfg.link {
+        Some(l) => l.server.voice_recordings.clone(),
+        None => crate::link::server::VoiceRecordings::from_env()?,
+    };
+    v.check()?;
+    Ok(v)
+}
+
 /// IDN Voice: one per Site Manager (§SM.12), its users the site's, at `/voice` on the
-/// link's HTTP port too when that runs; where it is told to both APIs.
+/// link's HTTP port too when that runs; where it is told to both APIs. Its recordings
+/// kept as `recordings` says.
 pub(super) fn start_voice(
     cfg: &Config,
+    recordings: &crate::link::server::VoiceRecordings,
     a: &Authority,
     users: &Arc<crate::users::Users>,
     backend: &idn_store::Backend,
-    link: Option<&LinkRunning>,
-    api: Option<&Arc<crate::SiteManagerPanel>>,
+    (link, api): (Option<&LinkRunning>, Option<&Arc<crate::SiteManagerPanel>>),
     say: &(dyn Fn(String) + Send + Sync),
 ) -> Option<crate::voice::Running> {
     let (caller, audit): (Option<crate::voice::Caller>, crate::voice::Audit) =
@@ -199,6 +211,8 @@ pub(super) fn start_voice(
         door_site: link.and_then(|l| l.sm.door_site_name()),
         door_addrs: link.map(|l| crate::link::http::voice::door_addrs(&l.sm)),
         log_name: link.and_then(|l| l.sm.log_name()),
+        recordings: recordings.store.clone(),
+        transcripts: recordings.transcripts.clone(),
         public_urls: link.map(|l| {
             let w = l.sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())

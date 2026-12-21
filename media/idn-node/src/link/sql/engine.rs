@@ -72,7 +72,8 @@ impl Run for Workers {
     }
 }
 
-/// A query's state, for the local API and the Site Manager (`sql/<query>/state` values).
+/// A query's state, for the local API and the Site Manager (`sql/<query>/state`,
+/// `sql/<query>/error` and `sql/<query>/run` values).
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct QueryState {
     /// `ok`, `unavailable`, `timeout`, `error`, `waiting` (no one logged in), `refused`
@@ -92,6 +93,8 @@ pub struct Engine {
     out: Arc<dyn Out>,
     dir: PathBuf,
     states: Mutex<BTreeMap<String, QueryState>>,
+    /// When each query's figures last went to the Site Manager.
+    reported: Mutex<BTreeMap<String, std::time::Instant>>,
     /// Problems with the settings: those queries don't run.
     bad: BTreeMap<String, String>,
 }
@@ -131,6 +134,7 @@ impl Engine {
             out,
             dir,
             states: Mutex::new(states),
+            reported: Mutex::new(BTreeMap::new()),
             bad,
         })
     }
@@ -482,11 +486,47 @@ impl Engine {
                 ));
             }
             self.report(&q.name, st);
+        } else if self.figures_due(&q.name) {
+            // The same state: its figures alone, no oftener than the settings say (a
+            // query may run every second).
+            let _ = self.out.send_values(&[Self::figures(&q.name, &st)]);
+        }
+    }
+
+    /// Whether `name`'s figures may go now ([`SqlConfig::status_every`] since the last
+    /// time), which is then now.
+    fn figures_due(&self, name: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut r = self.reported.lock_ok();
+        match r.get(name) {
+            Some(at) if now.duration_since(*at) < self.cfg.status_every() => false,
+            _ => {
+                r.insert(name.to_owned(), now);
+                true
+            }
+        }
+    }
+
+    /// `sql/<name>/run`: when the query last ran and last worked, and its rows then.
+    fn figures(name: &str, st: &QueryState) -> Value {
+        Value {
+            name: format!("sql/{name}/run"),
+            value: serde_json::json!({
+                "last_run_ms": st.last_run_ms,
+                "last_ok_ms": st.last_ok_ms,
+                "rows": st.rows,
+            }),
+            time_ms: 0,
+            quality: "good".into(),
         }
     }
 
     fn report(&self, name: &str, st: QueryState) {
+        self.reported
+            .lock_ok()
+            .insert(name.to_owned(), std::time::Instant::now());
         let v = [
+            Self::figures(name, &st),
             Value {
                 name: format!("sql/{name}/state"),
                 value: Json::String(st.state.clone()),

@@ -248,6 +248,8 @@ fn phones_are_told_where_a_running_voice_is() {
         door_site: None,
         door_addrs: None,
         log_name: None,
+        recordings: Default::default(),
+        transcripts: Default::default(),
     };
     let mut cfg = idn_voice::VoiceConfig::new(dir.join("voice"));
     std::fs::create_dir_all(&cfg.dir).unwrap();
@@ -481,6 +483,8 @@ fn the_link_is_served_on_the_door_without_https() {
         door: Some(door.clone()),
         door_site: None,
         log_name: Some("acme".into()),
+        recordings: Default::default(),
+        transcripts: Default::default(),
     };
     let running = super::start_inner(parts).unwrap();
     assert_eq!(running.port, None, "no HTTPS port");
@@ -712,6 +716,8 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
             door: Some(door.clone()),
             door_site: Some(name.clone()),
             log_name: Some(n.into()),
+            recordings: Default::default(),
+            transcripts: Default::default(),
         };
         let running = super::start_inner(parts).unwrap();
         let crt =
@@ -764,4 +770,97 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
         assert!(dial(port, &name_two, pin_two).await.is_ok());
     });
     drop(two);
+}
+
+/// The stores on disk need no bucket; an S3 setting makes the client, its settings
+/// checked (nothing is asked of the bucket yet).
+#[test]
+fn a_bucket_is_made_from_the_s3_settings() {
+    use crate::link::server::{RecordingsStore, S3Settings};
+    assert!(
+        super::clip_store(&RecordingsStore::Database, std::path::Path::new("."))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        super::clip_store(&RecordingsStore::Folder, std::path::Path::new("."))
+            .unwrap()
+            .is_none()
+    );
+    let e = super::clip_store(
+        &RecordingsStore::S3(S3Settings::default()),
+        std::path::Path::new("."),
+    )
+    .err()
+    .expect("refused");
+    assert!(e.to_string().contains("endpoint"), "{e}");
+    let set = S3Settings {
+        endpoint: "http://127.0.0.1:9".into(),
+        bucket: "clips".into(),
+        access_key: "key".into(),
+        secret_key: "secret".into(),
+        ..S3Settings::default()
+    };
+    assert!(
+        super::clip_store(&RecordingsStore::S3(set), std::path::Path::new("."))
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The keys' site part: the one set, else the site CA's fingerprint's first 16 hex
+/// digits, lower case; the timings as set.
+#[test]
+fn the_bucket_settings_come_from_the_site_managers() {
+    use crate::link::server::S3Settings;
+    let fp = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let s = S3Settings {
+        prefix: "voice".into(),
+        uploads: 3,
+        retry_min: std::time::Duration::from_secs(7),
+        ..Default::default()
+    };
+    let c = super::clip_settings(&s, fp);
+    assert_eq!(c.site, "0123456789abcdef");
+    assert_eq!(c.prefix, "voice");
+    assert_eq!(c.uploads, 3);
+    assert_eq!(c.retry_first, std::time::Duration::from_secs(7));
+    let c = super::clip_settings(
+        &S3Settings {
+            site: Some("north-campus".into()),
+            ..Default::default()
+        },
+        fp,
+    );
+    assert_eq!(c.site, "north-campus");
+}
+
+/// A bucket's error never carries the secret, whatever the client put in it.
+#[test]
+fn the_buckets_errors_never_carry_the_secret() {
+    struct Leaky;
+    impl idn_voice::ClipStore for Leaky {
+        fn put(&self, _: &str, _: Vec<u8>, _: &str) -> idn_voice::ClipFuture<'_, ()> {
+            Box::pin(async { Err(std::io::Error::other("refused for key very-secret-text")) })
+        }
+        fn get(&self, _: &str) -> idn_voice::ClipFuture<'_, Option<Vec<u8>>> {
+            Box::pin(async { Err(std::io::Error::other("very-secret-text")) })
+        }
+        fn delete(&self, _: &str) -> idn_voice::ClipFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    use idn_voice::ClipStore as _;
+    let b = super::Scrubbed {
+        inner: std::sync::Arc::new(Leaky),
+        secret: "very-secret-text".into(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let e = rt.block_on(b.put("k", Vec::new(), "x")).unwrap_err();
+    assert_eq!(e.to_string(), "refused for key (hidden)");
+    let e = rt.block_on(b.get("k")).unwrap_err();
+    assert!(!e.to_string().contains("very-secret-text"));
+    rt.block_on(b.delete("k")).unwrap();
 }

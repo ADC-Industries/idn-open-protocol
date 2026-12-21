@@ -167,16 +167,26 @@ impl LibraryServer {
                     Reply::Refused => refuse(stream, "refused", ""),
                 }
             }
-            "fetch" => self.stream_fetch(&head, stream),
+            "fetch" => self.stream_fetch(from, &head, stream),
             "push" => self.stream_push(from, &head, stream),
             _ => refuse(stream, "unknown", "no such operation"),
         }
     }
 
-    fn stream_fetch(&self, head: &Value, stream: &mut dyn LibraryStream) -> io::Result<()> {
+    fn stream_fetch(
+        &self,
+        from: &Peer,
+        head: &Value,
+        stream: &mut dyn LibraryStream,
+    ) -> io::Result<()> {
         let id = head["id"].as_str().unwrap_or("");
-        let Some(path) = self.file(id) else {
-            return write_json(stream, &json!({"st": "unknown", "error": "no such item"}));
+        let path = match self.file_for(from, id) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return write_json(stream, &json!({"st": "unknown", "error": "no such item"}));
+            }
+            // (Why not now: an archived item coming back, the bucket not answering.)
+            Err(why) => return write_json(stream, &json!({"st": "error", "error": why})),
         };
         let size = std::fs::metadata(&path)?.len();
         // Its version as the index has it, else worked out now (a new big file not yet

@@ -35,6 +35,161 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.43-Beta78] — 2026-12-21 (pre-release)
+
+### Added
+- **Transcripts of the media library's sound, on request only.** `idn.library.transcribe`, `transcript`, `transcript_remove`, `transcript_jobs`, `transcript_cancel` and `transcript_search` (`Library::transcribe` …): a sound item's (WAV or Ogg Opus), a desk recording's mix or one of its tracks, written out with segment times by the transcriber the host hands the library (`LibraryServer::set_transcriber`, `idn_library::Transcriber`); a bounded job queue with `transcript` events on the changes feed; kept in `.library/transcripts/` and a recording's `Transcripts/`, gone with their subject and given only while their subject's sound is what they were made of (an item's bytes; a recording's mixdown or summed tracks, a track's files); each item's `transcripts` languages in the catalog. Nothing is ever transcribed by itself.
+- `idn-captions`: feature `library`, `library::for_library`, whisper as the library's transcriber. `idn-node`: feature `transcripts` (off by default) hands the Node's library whisper's with the models in `<state>/models`; `NodeCore::set_library_transcriber` and `host::Handle::set_library_transcriber` for a host's own.
+- **Voice's transcripts at the Site Manager.** Built with its `transcripts` feature (the
+  `idn` program and the Node.js binding are), the Site Manager hands Voice a transcriber:
+  whisper on this machine, from models put in a folder beforehand. Settings
+  `voice_recordings.transcripts` (`models_dir`, `worker`, `in_process`; the binding's
+  `voiceRecordings.transcripts: { modelsDir, worker, inProcess }`), and
+  `IDN_VOICE_TRANSCRIPT_MODELS`, `_WORKER`, `_IN_PROCESS`. The health and Voice's status
+  name a served destination's store `remote`; the Site Manager's own backup leaves
+  rclone's work folder for it out.
+- **A machine's SQL queries at the Site Manager.** Each machine in the machines list has `sql`: by query, its `state`, `error`, `last_run_ms`, `last_ok_ms`, `rows` and `time_ms`. The Node sends a third value per query, `sql/<query>/run`, with the figures: at once on a change of state, otherwise at most every `[sql] status_every_s` seconds (default 60, 5 to 3600).
+- **Voice recordings in a Google Drive, on an SMB share or in a folder.** A fourth store, `remote`, beside `database`, `folder` and `s3`: the rclone shipped with IDN serves the destination as a bucket on the machine itself (`127.0.0.1`, keys made for each run, every sign-in in rclone's environment and never on a command line), and recordings lie there as plain `.opus` files under their names. A folder may name the mounted share it is on (`mount`): while that share isn't mounted nothing is written or read, so no recording lands on the disk under it.
+- **`idn-rclone`: every use of rclone in one crate.** The pinned program and its check, its remote-control client, the Drive sign-in, the list of destinations and a destination served as an S3 store (`ServeS3`) moved out of `idn-cloud`, which keeps the backup, the restore rehearsal, the sealed sign-ins and the shared speed.
+- **Backups to an SMB share.** A destination `{"kind": "smb", "host", "user", "pass", "share", "path"}` beside `folder`, `s3`, `drive` and `rclone`; rclone reaches the share itself, nothing is mounted.
+- **A folder destination can name its mount.** `{"kind": "folder", "path", "mount"}`: a backup run, a restore rehearsal and a served store refuse while the share isn't mounted, and a copy under way is stopped at its next look (every 5 s) when the share drops.
+- **`idn-s3`: a small client for S3-compatible stores** (signature version 4, path-style or host-style addresses, ranged reads, multipart uploads that are aborted when they fail, an authority file of your own), used by Voice's recordings and the library's archive.
+- **A library's recordings play in a web browser.** `idn.library.recording_play` (`Library::recording_play`) describes a finished recording for `RecordingPlayer.load` (length, tracks, mix, markers, waveform links) with links on the library's own links server: each track and the mix cut on one fixed grid (10 s by default) into segments that are each a self-contained Ogg Opus stream decoding to exactly their stretch (80 ms pre-roll, end trimmed by the granule position, resampled sample-exactly to 48 kHz), and each track's waveform at the density asked. The mix is the newest whole-length mixdown of the recording stored in the library, else every track summed. Segments are coded once on low-priority threads and kept in a size- and age-bounded cache (`PlaySettings`, `LibraryServer::set_play_settings`; a Node's own library: `IDN_LIBRARY_PLAY_*`); an archived recording plays from the bucket; one still being made is refused. `idn.library.recording_peaks` gives a waveform alone.
+- `idn-voice-audio`: `ogg`, a small Ogg Opus writer and reader (`ogg::stream`, `ogg::read`), and `EncoderConfig::music` (the Opus audio mode at a given bitrate).
+
+- `@adc-industries/idn-voice-web`: `RecordingTimeline`, a recordings timeline player with no user interface (real and packed time, scrubbing, speed 0.5–2× with the pitch kept by the library's own time-stretcher, mute and solo, level matching, waveforms, markers, live follow, a listened-to hook), fed by the page's own `list` and `sound` functions.
+- `@adc-industries/idn-voice-web`: `RecordingPlayer`, a multi-track recording player with no user interface: one mix stream (mono or stereo) or every track at once (built for 32–64, mono or stereo) with gain, mute, solo and pan per track and a master gain, seek, speed 0.5–2× after the track sum, per-track waveforms from given peaks, markers; sound comes through the page's `sound(trackId, fromMs, toMs, {signal})` in independently decodable segments on a fixed whole-millisecond grid (10 s by default), held decoded only in a window around the playhead under a memory cap, fetched ahead and cancelled on a seek; all tracks run on one clock and wait together (`buffering`) for a track still loading. The time-stretcher takes several channels with one shared search, and both recording players share one engine core and worklet.
+- `@adc-industries/idn-voice-web`: `RecordingTimeline` level matching uses an entry's `loudness_db` (the server's integrated loudness, LUFS) when present, falling back to its own measurement, and follows a `loudness_db` that comes later.
+- `@adc-industries/idn-voice-web`: `RecordingTimeline` mute and solo by channel match an entry's `channel_name` as well as its `channel` id, so a selection may mix names and ids.
+- **Where Voice's recordings are kept is a host setting.** `database` (the default, as
+  before: the recording files copied into the store with the other state files),
+  `folder` (the files in the state folder only, left out of the store's copy) or `s3`
+  (an S3-compatible bucket such as Garage or AWS S3: each recording sent as an Ogg Opus
+  file once its talk ended, its file removed once the bucket confirmed it, kept waiting
+  and tried again while the bucket can't be reached, read back from the bucket by
+  `/sound`, `format=raw` and message replay, its object removed with its entry, a
+  removal the bucket refuses tried a few times and then left there and counted). The
+  link `Config`'s `voice_recordings`, `IDN_VOICE_REC_STORE` and `IDN_VOICE_REC_S3_*`, and
+  the Node.js binding's `voiceRecordings` option; `GET /api/health` and Voice's
+  `/api/status` say how sending goes (`voice_recordings`, `recordings`). The store keeps
+  a folder left out of its copy of the state folder (`Store::files_skip`). The bucket
+  is reached with IDN's own S3 client (`idn-s3`).
+- **The media library's archive tier.** Items' bytes can be moved into an S3-compatible
+  bucket (`LibraryServer::set_archive`, `ArchiveSettings`; a Node's own library:
+  `IDN_LIBRARY_S3_*`) with the catalog entry kept (`archived`, `archived_at`; size and
+  SHA-256 unchanged) and the thumbnail, preview copy and facts beside it. An archived
+  item plays from the bucket through the library (play links, ranged reads with a small
+  read-ahead cache) and fetches over the file channel (a copy fetched first); what needs
+  the file itself is refused with `archived` until `archive_restore` brings it back
+  (resumable, checked by size and SHA-256). Calls `archive`, `archive_folder`,
+  `archive_restore`, `archive_restore_folder`, `archive_stop`, `archive_status`
+  (`idn.library.archive*`), an optional rule (`after_days`, off by default; `min_bytes`),
+  pins (`pin` / `unpin`), events `archived`, `restored`, `archive_progress`,
+  `restore_progress`, `archive_failed`, and `space()`'s `archive`. Sends are checked
+  against the index's SHA-256 before and the object's size after; one job at a time, a
+  bounded queue, an optional speed limit; a bucket that doesn't answer is said
+  (`bucket unreachable`) and waited for. Deleting an archived item deletes its object
+  once the trash's days are up (a refused delete tried a few times, then left and
+  counted). The secret key is never shown.
+- **Protected items.** `Library::protect` / `unprotect` (`idn.library.protect`,
+  `idn.library.unprotect`): a protected item (`protected: {by, at}`) can't be deleted,
+  replaced, merged away or removed by a rule until an administrator, or whoever
+  protected it, unprotects it.
+- **The library's listened-to log**, off by default (`LibraryServer::set_listened`; a
+  Node's own library: `IDN_LIBRARY_LISTENED`): each play link and fetch with who, when,
+  which item and how, kept `keep_days` (365); read per item and time range a page at a
+  time (`Library::listened`, `idn.library.listened`, administrators only).
+- The catalog request takes `archived`, `protected` and `pinned` filters.
+- A Node's `media_send` of an archived library item is refused with error code
+  `archived`.
+- **Voice: a waveform and a loudness for each recording.** Once a talk's recording is
+  written, the server decodes it on a thread of its own and keeps `peaks` (`{per_s,
+  pairs}`, base64 of signed (lowest, highest) byte pairs; the site's `peaks_per_s`, 50,
+  fewer for a long talk so one stays under 200 kB) and `loudness_db` (integrated, gated;
+  `null` for silence) in its entry. `GET /api/recordings` gives `loudness_db` always and
+  `peaks` with `peaks=1`; `POST /api/recordings/{id}/analyse` makes them for a recording
+  from before.
+- **Voice: protected recordings.** `POST` / `DELETE /api/recordings/{id}/protect`
+  (audited): kept whatever the retention, `DELETE /api/recordings/{id}` answers 409
+  while protected; `?protected=1` lists them.
+- **Voice: who listened to what.** `POST /api/recordings/{id}/listened` (`who`, `ms`) and
+  `GET /api/recordings/listened` (newest first, by recording, person and time), kept for
+  the site's `listened_keep_days` (365), after the recording too.
+- **Voice: the recordings' timeline markers.** `GET /api/markers`: SOS alerts (now kept,
+  raised and acknowledged, for `keep_days`, across restarts), messages and the program's
+  own notes (`POST /api/markers`, `DELETE /api/markers/{id}`, audited), by time, channel,
+  handset and kind.
+- **Voice: a time range exported as one file.** `POST /api/recordings/export` (audited):
+  the talks of a range (one channel's, talker's or handset's) mixed as they happened or
+  packed, each brought toward the site's `export_target_db` (−20 LUFS, `export_range_db`
+  12 dB at most) under a limiter at `export_ceiling_db` (−1 dBFS), as a 16-bit WAV with a
+  cue point and label for each talk or Ogg Opus with chapter comments. Written to a file
+  in Voice's folder and removed once sent; at most 4 hours of range and 2 hours of sound
+  (`VoiceConfig::export_max_range`, `export_max_sound`: 413), one at a time (429).
+- Voice's recordings and messages carry `handset_id`, the handset's id beside its name;
+  `?handset=` on recordings matches it too.
+- `idn_voice::ogg`: `Writer::with_tags` and `opus_tags_with` (comments in `OpusTags`,
+  over as many pages as they take) and `tag_comments` to read them back.
+- `idn_common::wav::WavWriter::end_with` (chunks after the sound data, the RIFF size
+  taking them in).
+- **The library's archive in a Google Drive, on an SMB share or in a folder.** `ArchiveSettings::store` is `ArchiveStore::S3 { .. }` (an S3-compatible store reached directly) or `ArchiveStore::Remote { remote, bucket }` (an `idn_rclone::Remote`: a Google Drive, an SMB share or a folder that may name its mount, served by the rclone shipped with IDN on the archive's thread, kept while the library has the bucket and stopped with it); the files land there as plain files under their paths. A Node's own library: `IDN_LIBRARY_ARCHIVE_STORE`, `IDN_LIBRARY_ARCHIVE_REMOTE` (the destination's JSON), `IDN_LIBRARY_ARCHIVE_BUCKET`. Until rclone answers, or while the folder's share isn't mounted, jobs wait as for a bucket that doesn't answer, the reason in `archive_status()`'s `last_error` and `store_state`. No sign-in is shown in `Debug`, the settings as said, the status or an error.
+- **Recordings in the library's archive.** A recording's sound files go to the bucket under `PREFIX/LIBRARY/PATH/FILE` while its manifest, markers, waveforms, edit lists and mix versions stay in its folder, so it still lists (`idn.library.recording` answers its facts as they were and its archived files with `"archived": true`) and its tracks play from the bucket; it is restored, moved, trashed and deleted after the trash's days as an item is. A recording being made or fetched, with an edit list open, or read within `recording_idle` (10 min) is left, by hand or by the rule, with why. The rule takes recordings only by `recordings_after_days` (`IDN_LIBRARY_ARCHIVE_RECORDINGS_AFTER_DAYS`, 0 by default: never). Progress counts bytes over all its files.
+- **Archived items come back on open.** A fetch over the file channel of an archived item, or of an archived recording's track, queues its restore first and is refused meanwhile with `restoring: DONE of TOTAL bytes …` (`idn_library::RESTORING`, `restoring_progress`); above `restore_on_open_max_mb` (0 by default: no limit) it is refused with `archived` for the application to ask first. `restore_on_open` (on by default; `IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN`, `_RESTORE_ON_OPEN_MAX_MB`); off, a fetch is served from a copy fetched from the bucket as before.
+- **The file channel says why a fetch is refused.** `idn_open_protocol::channel::Handler::file` returns `Result<Option<PathBuf>, String>`: `Err(why)` is answered as an error carrying the reason (a library's `bucket unreachable`, `restoring`, `archived`) instead of "no such file".
+- **Archived objects carry their type.** Each object the library's archive sends is typed by its name (`video/mp4`, `audio/wav`, …; `Bucket::put_file` takes the content type), so a plain read of the bucket plays in a browser.
+- **The listened-to log reads from near where it is asked.** A small index in memory (where every 512th entry starts) lets a page after an entry, or a time range, start near its first entry instead of reading the whole file.
+- **Transcripts on request (`idn_captions::transcribe`).** A job engine for whole recordings: `Transcriber::start(TranscribeConfig)`, `submit` (a sound source opened when the job's turn comes, the language or `auto`, an installed model or the default), progress with the text so far, `cancel`, `status` and `jobs`. whisper runs in the captions worker process at the lowest priority, one job at a time by default, the model kept loaded a minute between jobs; the sound is read 30 s at a time (memory bounded whatever its length) and the segments carry their times from the recording's start. A language or model not installed is refused with the installed models listed; a worker that ends fails its job with the reason and the next one runs. Settings with ranges: `jobs_at_once` (1, at most 8), `queue` (256), `window`, `keep_loaded`, `finished_kept`. The worker protocol is 3: a pass may ask for segment times (`"timestamps"`) and the language heard (`"auto"`). With the feature `voice`, `idn_captions::voice::for_voice` hands it to IDN Voice.
+- **Voice: transcripts of recordings, on request.** `POST /api/recordings/{id}/transcript` (`language`, `model`, `again`: 200 with the one kept, else 202 with its job), `GET` and `DELETE …/transcript`, `POST /api/recordings/transcripts` (by ids or a time range with the list's filters), `GET /api/recordings/transcripts/jobs`, `DELETE …/jobs/{job}` and `GET /api/recordings/search?text=…` (any case, whole words optional, the list's filters; the segments that match with their times). Kept with the recording (one per language; gone with it, kept while protected), listed in its entry's `transcripts`; progress and ends as `transcript` events (`voice.transcript` on an endpoint's stream); audited. The host hands Voice a transcriber (`Voice::set_transcriber`, the `idn_voice::Transcriber` trait); without one the calls that make transcripts answer 501. Site settings `transcript_language` (`en`), `transcript_model`, `transcript_queue` (200), `transcript_jobs` (1) and `transcript_bulk_max` (100).
+
+### Fixed
+
+- **A library link asked without a `Range` gave only the first 8 MiB** (as a `206`), so
+  a plain download of a larger item saved a cut file. It now answers `200` with the
+  whole file, sent a piece at a time (an archived item's read from the bucket as it
+  goes); a request with a `Range` is answered as before. The same for IDN Data's
+  `proxy?id=` and a recording's files. `idn_web::Response::then` is the call behind it.
+- **Library links say each file's own content type**: `.opus`/`.ogg` as `audio/ogg`
+  (they were `audio/mpeg`), FLAC, M4A, PNG (it was `image/jpeg`), GIF, WebP, WebM, MOV
+  and MKV too.
+
+- **A backup to an SMB share failed at once** ("parameter to --backup-dir has to be on
+  the same remote as destination"): the share's sign-in now reads the same for every
+  place in it.
+- **An application's endpoint lists its machines' values.** The Node.js binding's
+  `machines()` and the sidecar's `GET /api/machines` gave empty `health` and
+  `node_values` for a machine on the link alone (the inbox goes to the application,
+  and the list read the site's broker); the endpoint now keeps each machine's newest
+  `health/`, `node/` and `sql/` values itself. The application still gets every value
+  in its inbox.
+- The library's `archive_status` kept its `last_error` after the job went through.
+- An answer of IDN's web server that says itself how it may be kept (`Cache-Control`)
+  no longer carries `no-store` beside it: a browser kept none of a recording's
+  segments, the library's preview copies or the like.
+- A recording's play link given before the recording was archived answered `500` for
+  a segment not made yet; it answers `410` (describe the recording again), as for any
+  recording that changed.
+- **Voice's waveforms, loudness, transcripts and range exports read a talk's packets
+  back to back.** Each packet was placed at the millisecond it arrived, so the
+  network's jitter left holes of a millisecond or two inside a talk (a range export
+  clicked) and a talk came out a little long. Only a pause of 100 ms or more in the
+  packets' times is silence now, as a player plays the recording's file, and the
+  decoder's first 6.5 ms (the file's pre-skip) are dropped as a player drops them.
+- A cloud backup to a folder on a share checks the mount before every copy: a copy
+  tried again after the share dropped wrote onto the disk under the mount point.
+
+### Changed
+
+- **The Site Manager now builds libopus (CMake).** `idn-voice` has an `opus` feature, on
+  by default, that decodes recordings for the waveforms, loudness and exports; the Site
+  Manager, its sidecar and the Node.js binding take it, so their builds need CMake (added
+  to the Site Manager's Docker images). Without it those calls answer 501.
+- The desk's loudness meter, its export's limiter and chapter comments, and its tracks'
+  waveform pairs moved to `idn-dsp` (`idn_dsp::loudness`, `idn_dsp::finish`,
+  `idn_dsp::peaks`), shared with Voice; `idn_mixer::dsp::{Loudness, k_weight}` and
+  `idn_mixer::render::finish::Chapter` are re-exports. `WavCue` and the cue chunks moved
+  to `idn_common::wav` (`idn_mixer::record::markers::WavCue` re-exports it). `idn-dsp`'s
+  noise suppression is its `denoise` feature (on by default).
+
 ## [v0.4.42-Beta77] — 2026-12-20 (pre-release)
 
 ### Fixed

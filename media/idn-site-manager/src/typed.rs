@@ -269,7 +269,7 @@ pub enum SiteCommand {
     /// A scheduled-style backup now, into the schedule's folder.
     BackupNow {},
     /// The cloud backup's settings (§SM.8.2): the fields given. `remote` as
-    /// `idn_cloud::Remote` takes it (`{"kind": "s3"|"drive"|"folder"|"rclone", …}`; kept sealed,
+    /// `idn_rclone::Remote` takes it (`{"kind": "s3"|"drive"|"folder"|"smb"|"rclone", …}`; kept sealed,
     /// shown masked); `folder` the copies' folder in the remote; the hours copies run in
     /// (`from_hour` to `to_hour`, 0–23); `limit` the bandwidth (rclone's `--bwlimit`, empty:
     /// none); `keep_days` (1–3650); `overdue_days` (0: not looked at); what is copied

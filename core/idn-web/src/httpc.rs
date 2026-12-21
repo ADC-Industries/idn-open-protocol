@@ -678,6 +678,105 @@ fn exchange(
     limit: usize,
     policy: &Policy,
 ) -> io::Result<(u16, Option<String>, Vec<u8>)> {
+    let (raw, cut) = exchange_raw(
+        method, url, headers, body, insecure, timeout, limit, policy, None,
+    )?;
+    let (status, location, b) = parse_full(&raw, cut)?;
+    if b.len() > limit {
+        return Err(too_long(limit));
+    }
+    Ok((status, location, b))
+}
+
+/// An answer with its headers ([`request_full`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    /// The answer's headers in the order they came, names in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    /// The first header `name` (given in lower case).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// As [`request`], with the answer's headers and a body of up to `limit` bytes (a store's
+/// objects read in ranges, an upload's part tags). `tls`: the TLS settings for an `https`
+/// address when not the web's own authorities ([`client_config_with_ca`]). Redirects are
+/// not followed.
+pub fn request_full(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+    limit: usize,
+) -> io::Result<Answer> {
+    let policy = Policy::default();
+    let (raw, cut) = exchange_raw(
+        method, url, headers, body, false, timeout, limit, &policy, tls,
+    )?;
+    // (A HEAD's answer names a length and carries no body.)
+    let (status, _, body) = if method.eq_ignore_ascii_case("HEAD") {
+        let end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| bad("no answer"))?;
+        let text = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| bad("no status"))?;
+        (status, None, Vec::new())
+    } else {
+        parse_full(&raw, cut)?
+    };
+    if body.len() > limit {
+        return Err(too_long(limit));
+    }
+    Ok(Answer {
+        status,
+        headers: headers_of(&raw),
+        body,
+    })
+}
+
+/// The headers of a raw answer, names in lower case.
+fn headers_of(raw: &[u8]) -> Vec<(String, String)> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end])
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect()
+}
+
+/// The raw answer, and whether the connection ended without TLS's closing notice.
+#[allow(clippy::too_many_arguments)]
+fn exchange_raw(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    insecure: bool,
+    timeout: Duration,
+    limit: usize,
+    policy: &Policy,
+    tls_given: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<(Vec<u8>, bool)> {
     // The method starts the request line: a token (RFC 9110), never a space or a line
     // break that would add lines of the caller's choosing, as a header's are refused (the
     // address's path is checked by `split_url`).
@@ -714,9 +813,12 @@ fn exchange(
     req.push_str("\r\n");
     let mut raw = Vec::new();
     let cut = if tls {
-        let cfg = client_config(insecure)?;
+        let cfg = match tls_given {
+            Some(c) => c.clone(),
+            None => Arc::new(client_config(insecure)?),
+        };
         let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(bad)?;
-        let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(bad)?;
+        let conn = rustls::ClientConnection::new(cfg, name).map_err(bad)?;
         let mut s = rustls::StreamOwned::new(conn, tcp);
         s.write_all(req.as_bytes())?;
         if let Some(b) = body {
@@ -731,11 +833,7 @@ fn exchange(
         }
         read_all(&mut s, &mut raw, limit)?
     };
-    let (status, location, b) = parse_full(&raw, cut)?;
-    if b.len() > limit {
-        return Err(too_long(limit));
-    }
-    Ok((status, location, b))
+    Ok((raw, cut))
 }
 
 /// An answer over `limit` bytes.
@@ -857,6 +955,31 @@ pub fn client_config(insecure: bool) -> io::Result<rustls::ClientConfig> {
         })
         .with_no_client_auth()
     })
+}
+
+/// A TLS client's settings that trust the web's authorities and those in `pem` as well (a
+/// private store behind an authority of its owner's).
+pub fn client_config_with_ca(pem: &[u8]) -> io::Result<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject as _;
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut any = false;
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
+        roots
+            .add(cert.map_err(|e| bad(format_args!("the authority's file: {e}")))?)
+            .map_err(|e| bad(format_args!("the authority's file: {e}")))?;
+        any = true;
+    }
+    if !any {
+        return Err(bad("the authority's file holds no certificate"));
+    }
+    let p = idn_open_protocol::secure::crypto_provider();
+    Ok(rustls::ClientConfig::builder_with_provider(p)
+        .with_safe_default_protocol_versions()
+        .map_err(bad)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 #[cfg(test)]

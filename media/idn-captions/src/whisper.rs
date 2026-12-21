@@ -25,16 +25,29 @@ pub(crate) struct PassParams {
     /// How much hotter each try after a failed one (measuring: 0, no second try), else
     /// whisper's own.
     pub temperature_inc: Option<f32>,
+    /// Segments with their times (a transcript), not one line of text (captions): whisper
+    /// then splits the pass where the speech pauses and times each part.
+    pub timestamps: bool,
 }
 
 /// One segment of a pass: its text, how sure whisper is it isn't speech, and each of its
-/// tokens' probability (the special ones, at or above end-of-text, left out).
-#[derive(Debug, Clone, PartialEq)]
+/// tokens' probability (the special ones, at or above end-of-text, left out). With
+/// [`PassParams::timestamps`], where it starts and ends in the pass's sound; with the
+/// language `auto`, the language whisper heard.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Segment {
     pub text: String,
     pub no_speech: f32,
     pub probs: Vec<f32>,
+    /// Its start and end from the pass's start, ms (0 without timestamps).
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The language whisper heard, when asked to find it (`auto`); empty otherwise.
+    pub lang: String,
 }
+
+/// The language whisper finds for itself, asked for as a pass's language.
+pub(crate) const AUTO: &str = "auto";
 
 /// Asked during a pass whether to stop it.
 pub(crate) type Abort = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -52,7 +65,9 @@ fn full_params(p: &PassParams) -> FullParams<'_, '_> {
     let threads = crate::cpu_threads(p.threads);
     f.set_n_threads(threads as i32);
     f.set_language(Some(&p.lang));
-    f.set_single_segment(true);
+    // Captions want one line a pass; a transcript wants the pass cut where the speech
+    // pauses, each part timed.
+    f.set_single_segment(!p.timestamps);
     f.set_no_context(true);
     f.set_print_progress(false);
     f.set_print_special(false);
@@ -137,6 +152,11 @@ impl Local {
         }
         r.map_err(|e| e.to_string())?;
         let eot = self.ctx.token_eot();
+        let lang = if p.lang == AUTO {
+            self.heard_language()
+        } else {
+            String::new()
+        };
         Ok(self
             .state
             .as_iter()
@@ -147,12 +167,51 @@ impl Local {
                     .filter(|k| k.token_id() < eot)
                     .map(|k| k.token_probability())
                     .collect();
+                // (whisper times segments in hundredths of a second.)
+                let (start_ms, end_ms) = if p.timestamps {
+                    (s.start_timestamp() * 10, s.end_timestamp() * 10)
+                } else {
+                    (0, 0)
+                };
                 Some(Segment {
                     text,
                     no_speech: s.no_speech_probability(),
                     probs,
+                    start_ms,
+                    end_ms,
+                    lang: lang.clone(),
                 })
             })
             .collect())
     }
+
+    /// The language whisper heard in the last pass (one asked to find it): its code, or
+    /// empty when it can't say.
+    fn heard_language(&self) -> String {
+        let id = self.state.full_lang_id_from_state();
+        if id < 0 {
+            return String::new();
+        }
+        // SAFETY: whisper.cpp's table of language codes: a static NUL-terminated string
+        // for an id it knows, NULL otherwise (looked for before it is read).
+        let code = unsafe { whisper_rs_sys::whisper_lang_str(id) };
+        if code.is_null() {
+            return String::new();
+        }
+        // SAFETY: not NULL, so one of the table's static NUL-terminated strings.
+        unsafe { std::ffi::CStr::from_ptr(code) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Whether whisper knows `code` as a language (`en`, `es`, … as its table has them):
+/// asked of its own table, no model needed.
+pub(crate) fn known_language(code: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(code) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated string that outlives the call; whisper only reads it and
+    // looks it up in its static table.
+    unsafe { whisper_rs_sys::whisper_lang_id(c.as_ptr()) >= 0 }
 }

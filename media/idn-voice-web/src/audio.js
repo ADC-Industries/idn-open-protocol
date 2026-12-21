@@ -16,8 +16,43 @@ const MAX_DECODE_QUEUE = 50;
 
 const g = globalThis;
 
-function audioContextClass() {
+export function audioContextClass() {
   return g.AudioContext || g.webkitAudioContext || null;
+}
+
+/**
+ * A new AudioContext (48 kHz, interactive, then `contextOptions`; the browser's own
+ * defaults where it refuses those), or null where there is no Web Audio.
+ */
+export function createAudioContext(contextOptions) {
+  const AC = audioContextClass();
+  if (!AC) return null;
+  try {
+    return new AC({ sampleRate: 48000, latencyHint: 'interactive', ...(contextOptions || {}) });
+  } catch {
+    return new AC();
+  }
+}
+
+/**
+ * Waits for a context's start (`resumed`, the promise of its `resume()`); outside a
+ * user's gesture the browser never starts it and never says so, so after `waitMs` it
+ * rejects with code `audio-locked` rather than leaving the caller waiting.
+ */
+export async function awaitStarted(resumed, waitMs = 3000) {
+  let timer;
+  const started = await Promise.race([
+    Promise.resolve(resumed).then(() => true),
+    new Promise((done) => {
+      timer = setTimeout(() => done(false), waitMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  if (!started) {
+    const e = new Error('the sound output is still locked: call this from a click or a key press');
+    e.code = 'audio-locked';
+    throw e;
+  }
 }
 
 /**
@@ -117,15 +152,10 @@ export class BrowserAudio {
   resumeNow() {
     if (this.state === 'closed') return null;
     if (!this.ctx) {
-      const AC = audioContextClass();
-      if (!AC) {
+      this.ctx = createAudioContext(this.opts.contextOptions);
+      if (!this.ctx) {
         this._setState('unavailable');
         return null;
-      }
-      try {
-        this.ctx = new AC({ sampleRate: 48000, latencyHint: 'interactive', ...(this.opts.contextOptions || {}) });
-      } catch {
-        this.ctx = new AC();
       }
       this.ctx.onstatechange = () => {
         const s = this.ctx && this.ctx.state;
@@ -145,19 +175,10 @@ export class BrowserAudio {
       if (!this.ctx) throw new Error('this browser has no Web Audio');
       // Outside a user's gesture the browser never starts it, and never says so: after
       // a while it is told as still locked, not left waiting.
-      const waitMs = this.opts.unlockTimeoutMs ?? 3000;
-      let timer;
-      const started = await Promise.race([
-        Promise.resolve(resumed).then(() => true),
-        new Promise((done) => {
-          timer = setTimeout(() => done(false), waitMs);
-        }),
-      ]);
-      clearTimeout(timer);
-      if (!started) {
+      try {
+        await awaitStarted(resumed, this.opts.unlockTimeoutMs ?? 3000);
+      } catch (e) {
         if (mic) mic.catch(() => {});
-        const e = new Error('the sound output is still locked: call this from a click or a key press');
-        e.code = 'audio-locked';
         throw e;
       }
       await this._ensurePlayer();

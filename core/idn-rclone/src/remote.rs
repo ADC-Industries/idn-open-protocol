@@ -3,13 +3,37 @@
 //! so no sign-in is ever written to rclone's own config.
 
 use serde_json::{Value, json};
+use std::io;
+use std::path::Path;
 
-/// A place copies go to, with its sign-in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A place copies go to, with its sign-in (never part of its `Debug` form).
+#[derive(Clone, PartialEq, Eq)]
 pub enum Remote {
     /// A folder on this machine or a share mounted on it (two buildings on one network,
     /// no cloud account).
-    Folder { path: String },
+    Folder {
+        path: String,
+        /// The mounted share the folder is on (an NFS or other mount; the folder is
+        /// inside it), if it is on one: nothing is written or read while that share
+        /// isn't mounted ([`crate::mount`]).
+        mount: Option<String>,
+    },
+    /// A share of an SMB server (a Windows share, a NAS), reached by rclone itself:
+    /// nothing is mounted on this machine.
+    Smb {
+        /// The server's name or address.
+        host: String,
+        /// 0: the usual one (445).
+        port: u16,
+        /// (A server that takes guests: `guest`, with no password.)
+        user: String,
+        pass: String,
+        /// Empty: the server's default (`WORKGROUP`).
+        domain: String,
+        share: String,
+        /// A folder in the share ("" its top).
+        path: String,
+    },
     /// An S3-compatible store (AWS, Backblaze B2, Wasabi, MinIO…).
     S3 {
         /// rclone's name for it: `AWS`, `Wasabi`, `Minio`, `Other`…
@@ -36,6 +60,12 @@ pub enum Remote {
     /// Any rclone remote, as rclone writes it (`sftp,host=…:path`), for what the others
     /// don't cover.
     Rclone { fs: String },
+}
+
+impl std::fmt::Debug for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Remote({})", self.public_json())
+    }
 }
 
 /// A value in a connection string: as is when plain, else quoted (`'` doubled inside).
@@ -73,23 +103,71 @@ fn join(a: &str, c: &str) -> String {
 }
 
 impl Remote {
-    /// Its kind's name, as in its JSON: `folder`, `s3`, `drive`, `rclone`.
+    /// Its kind's name, as in its JSON: `folder`, `smb`, `s3`, `drive`, `rclone`.
     pub fn kind(&self) -> &'static str {
         match self {
             Remote::Folder { .. } => "folder",
+            Remote::Smb { .. } => "smb",
             Remote::S3 { .. } => "s3",
             Remote::Drive { .. } => "drive",
             Remote::Rclone { .. } => "rclone",
         }
     }
 
-    /// `text` (an error about it) without its secrets: each of them, wherever it stands
-    /// (as it is, or as its connection string quotes it), is [`crate::rc::HIDDEN`]; then
-    /// [`crate::rc::hidden`]. For an error that repeats a key on its own, as a store's
-    /// answer may.
-    pub fn hide(&self, text: &str) -> String {
-        let secrets: Vec<String> = match self {
+    /// Whether its settings can be used (nothing is reached).
+    pub fn check(&self) -> io::Result<()> {
+        let bad = |what: &str| Err(idn_common::err::invalid_input(what));
+        match self {
+            Remote::Folder { path, mount } => {
+                if path.trim().is_empty() {
+                    return bad("path: needed");
+                }
+                if let Some(m) = mount
+                    && !Path::new(path).starts_with(Path::new(m))
+                {
+                    return bad("mount: the folder must be inside it");
+                }
+                Ok(())
+            }
+            Remote::Smb {
+                host,
+                user,
+                pass,
+                share,
+                ..
+            } => {
+                if host.is_empty() || host.contains(['/', '\\', ' ', ',', ':', '\'']) {
+                    return bad("host: the server's name or address");
+                }
+                if share.is_empty() || share.contains(['/', '\\', ':']) {
+                    return bad("share: the share's name");
+                }
+                if user.is_empty() {
+                    return bad("user: needed (a server that takes guests: guest)");
+                }
+                if pass.contains(['\n', '\r']) {
+                    return bad("pass: one line");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// An error while the folder's mount (if it names one) isn't mounted: to ask before
+    /// each use, so nothing lands on the disk under a share that dropped.
+    pub fn mounted(&self) -> io::Result<()> {
+        match self {
+            Remote::Folder { mount: Some(m), .. } => crate::mount::check(m),
+            _ => Ok(()),
+        }
+    }
+
+    /// Its secrets (each as it is).
+    pub fn secrets(&self) -> Vec<String> {
+        match self {
             Remote::Folder { .. } => Vec::new(),
+            Remote::Smb { pass, .. } => vec![pass.clone()],
             // (Whatever its connection string names as one.)
             Remote::Rclone { fs } => crate::rc::secrets_in(fs),
             Remote::S3 {
@@ -102,7 +180,15 @@ impl Remote {
                 client_secret,
                 ..
             } => vec![token.clone(), client_secret.clone()],
-        };
+        }
+    }
+
+    /// `text` (an error about it) without its secrets: each of them, wherever it stands
+    /// (as it is, or as its connection string quotes it), is [`crate::rc::HIDDEN`]; then
+    /// [`crate::rc::hidden`]. For an error that repeats a key on its own, as a store's
+    /// answer may.
+    pub fn hide(&self, text: &str) -> String {
+        let secrets = self.secrets();
         let mut t = text.to_owned();
         for s in &secrets {
             // (Short ones are left: taking every "ab" out of a text hides nothing.)
@@ -117,13 +203,37 @@ impl Remote {
     /// The place `sub` (`library/current`) in it, as rclone takes it.
     pub fn fs(&self, sub: &str) -> String {
         match self {
-            Remote::Folder { path } => {
+            Remote::Folder { path, .. } => {
                 let base = path.trim_end_matches(['/', '\\']);
                 if sub.is_empty() {
                     base.to_owned()
                 } else {
                     format!("{base}/{}", sub.trim_matches('/'))
                 }
+            }
+            // (The password as rclone keeps one: it is never the password itself that
+            // stands in a call. The same text for every place in it: rclone takes two
+            // places for one store only when their sign-ins read the same.)
+            Remote::Smb {
+                host,
+                port,
+                user,
+                pass,
+                domain,
+                share,
+                path,
+            } => {
+                let mut o = format!(":smb,host={},user={}", quoted(host), quoted(user));
+                if *port != 0 {
+                    o.push_str(&format!(",port={port}"));
+                }
+                if !domain.is_empty() {
+                    o.push_str(&format!(",domain={}", quoted(domain)));
+                }
+                if !pass.is_empty() {
+                    o.push_str(&format!(",pass={}", crate::obscure::obscured_same(pass)));
+                }
+                format!("{o}:{}", join(share, &join(path, sub)))
             }
             Remote::S3 {
                 provider,
@@ -184,7 +294,19 @@ impl Remote {
     /// characters, [`masked`]).
     pub fn public_json(&self) -> Value {
         match self {
-            Remote::Folder { path } => json!({"kind": "folder", "path": path}),
+            Remote::Folder { path, mount } => {
+                json!({"kind": "folder", "path": path, "mount": mount})
+            }
+            Remote::Smb {
+                host,
+                port,
+                user,
+                domain,
+                share,
+                path,
+                ..
+            } => json!({"kind": "smb", "host": host, "port": port, "user": user,
+                "domain": domain, "share": share, "path": path, "signed_in": true}),
             Remote::S3 {
                 provider,
                 endpoint,
@@ -209,7 +331,19 @@ impl Remote {
     /// All of it, the sign-in too (kept sealed, [`crate::Sealed`]).
     pub fn to_json(&self) -> Value {
         match self {
-            Remote::Folder { path } => json!({"kind": "folder", "path": path}),
+            Remote::Folder { path, mount } => {
+                json!({"kind": "folder", "path": path, "mount": mount})
+            }
+            Remote::Smb {
+                host,
+                port,
+                user,
+                pass,
+                domain,
+                share,
+                path,
+            } => json!({"kind": "smb", "host": host, "port": port, "user": user,
+                "pass": pass, "domain": domain, "share": share, "path": path}),
             Remote::S3 {
                 provider,
                 endpoint,
@@ -243,9 +377,26 @@ impl Remote {
                 Ok(x)
             }
         };
-        Ok(match v["kind"].as_str().unwrap_or("") {
+        let r = match v["kind"].as_str().unwrap_or("") {
             "folder" => Remote::Folder {
                 path: need("path")?,
+                mount: Some(s("mount")).filter(|m| !m.is_empty()),
+            },
+            "smb" => Remote::Smb {
+                host: need("host")?,
+                port: match &v["port"] {
+                    Value::Null => 0,
+                    p => p
+                        .as_u64()
+                        .and_then(|p| u16::try_from(p).ok())
+                        .ok_or("port: 1 to 65535, or left out")?,
+                },
+                user: need("user")?,
+                // (As typed: a password may begin or end with a space.)
+                pass: v["pass"].as_str().unwrap_or("").to_owned(),
+                domain: s("domain"),
+                share: need("share")?,
+                path: s("path"),
             },
             "s3" => Remote::S3 {
                 provider: s("provider"),
@@ -267,8 +418,10 @@ impl Remote {
                 },
             },
             "rclone" => Remote::Rclone { fs: need("fs")? },
-            other => return Err(format!("kind {other:?}: folder, s3, drive or rclone")),
-        })
+            other => return Err(format!("kind {other:?}: folder, smb, s3, drive or rclone")),
+        };
+        r.check().map_err(|e| e.to_string())?;
+        Ok(r)
     }
 }
 
@@ -309,7 +462,11 @@ mod tests {
              buckets"
         );
         assert_eq!(
-            Remote::Folder { path: "/a".into() }.hide("no such folder /a"),
+            Remote::Folder {
+                path: "/a".into(),
+                mount: None
+            }
+            .hide("no such folder /a"),
             "no such folder /a"
         );
     }
@@ -318,6 +475,7 @@ mod tests {
     fn places_as_rclone_takes_them() {
         let f = Remote::Folder {
             path: "/mnt/nas/idn/".into(),
+            mount: None,
         };
         assert_eq!(f.fs("library/current"), "/mnt/nas/idn/library/current");
         let s = Remote::S3 {
@@ -372,5 +530,52 @@ mod tests {
         assert!(!k.public_json().to_string().contains("GK31c2"));
         assert_eq!(Remote::from_json(&s.to_json()).unwrap(), s);
         assert!(Remote::from_json(&json!({"kind": "s3"})).is_err());
+    }
+
+    #[test]
+    fn an_smb_share_and_a_folder_on_a_mount() {
+        let v = json!({"kind": "smb", "host": "nas.local", "user": "idn",
+            "pass": " hunter2hunter2", "share": "media", "path": "idn"});
+        let r = Remote::from_json(&v).unwrap();
+        assert_eq!(Remote::from_json(&r.to_json()).unwrap(), r);
+        let fs = r.fs("site/current");
+        assert!(fs.starts_with(":smb,host=nas.local,user=idn,pass="), "{fs}");
+        assert!(fs.ends_with(":media/idn/site/current"), "{fs}");
+        // (Another place in it: the same store to rclone, only the path differs.)
+        let other = r.fs("site/removed/1");
+        assert_eq!(
+            fs.strip_suffix("current"),
+            other.strip_suffix("removed/1"),
+            "{other}"
+        );
+        assert!(!fs.contains("hunter2"));
+        assert!(!r.public_json().to_string().contains("hunter2"));
+        assert_eq!(
+            r.hide("NT_STATUS_LOGON_FAILURE for  hunter2hunter2"),
+            "NT_STATUS_LOGON_FAILURE for ***"
+        );
+        for bad in [
+            json!({"kind": "smb", "host": "nas/x", "user": "u", "share": "s"}),
+            json!({"kind": "smb", "host": "nas", "user": "u", "share": "s", "pass": "a\nb"}),
+            json!({"kind": "smb", "host": "nas", "user": "u", "share": "s", "port": 70000}),
+            json!({"kind": "smb", "host": "nas", "share": "s"}),
+            json!({"kind": "folder", "path": "/srv/a", "mount": "/mnt/nas"}),
+        ] {
+            assert!(Remote::from_json(&bad).is_err(), "{bad}");
+        }
+        let f = Remote::from_json(&json!({"kind": "folder", "path": "/mnt/nas/idn",
+            "mount": "/mnt/nas"}))
+        .unwrap();
+        assert_eq!(Remote::from_json(&f.to_json()).unwrap(), f);
+        // (No share is mounted there.)
+        assert!(f.mounted().is_err());
+        assert!(
+            Remote::Folder {
+                path: "/mnt/nas/idn".into(),
+                mount: None
+            }
+            .mounted()
+            .is_ok()
+        );
     }
 }

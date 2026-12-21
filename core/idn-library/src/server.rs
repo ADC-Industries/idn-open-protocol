@@ -121,6 +121,15 @@ pub struct LibraryServer {
     thumbs: Thumbs,
     /// Play links served here.
     play: PlayLinks,
+    /// The archive tier: its bucket, jobs and reads ([`crate::archive`]), and the
+    /// listened-to log.
+    pub(crate) archive: crate::archive::Archive,
+    /// Recordings played in browsers: the tokens given, the segments kept and their
+    /// coding ([`crate::play`]). Shared with the links' server.
+    pub(crate) playback: Arc<crate::play::Playback>,
+    /// Transcripts made on request: the transcriber, its jobs and what is kept
+    /// ([`crate::transcripts`]).
+    pub(crate) transcripts: crate::transcripts::Transcripts,
 }
 
 /// The folders a library is open on in this program: one at a time (an
@@ -239,6 +248,10 @@ impl Drop for LibraryServer {
         if let Some(c) = self.previews.copies.get() {
             c.wake();
         }
+        // (A store the archive started, rclone's, ends with the library.)
+        self.archive.halt();
+        // (No segment coded once the library is gone: those waiting are told.)
+        self.playback.stop();
         // (Dropped on the worker itself, when it held the last reference: not waited for,
         // which would never end; it returns at its next look at `stop`. The same for the
         // preview copies' thread, whose copy under way is stopped, and the links' server,
@@ -247,6 +260,7 @@ impl Drop for LibraryServer {
             &self.work.worker,
             &self.previews.previews_worker,
             &self.play.links_worker,
+            &self.archive.worker,
         ] {
             if let Some(w) = w.lock_ok().take()
                 && w.thread().id() != std::thread::current().id()
@@ -354,6 +368,8 @@ impl LibraryServer {
         if ix.rescan() {
             ix.save()?;
         }
+        let archive = crate::archive::Archive::new();
+        let playback = Arc::new(crate::play::Playback::new(dir, archive.reads.clone()));
         let s = Arc::new(LibraryServer {
             dir: dir.to_owned(),
             name: Mutex::new(name.to_owned()),
@@ -397,9 +413,14 @@ impl LibraryServer {
                 links: Mutex::new(None),
                 links_worker: Mutex::new(None),
             },
+            archive,
+            playback,
+            transcripts: crate::transcripts::Transcripts::new(),
         });
         // (Held by the instance from now on: its `Drop` lets go.)
         holding.0 = None;
+        s.transcripts.attach(Arc::downgrade(&s));
+        s.transcripts_tidy();
         let weak = Arc::downgrade(&s);
         let stop = s.work.stop.clone();
         let w = std::thread::Builder::new()
@@ -421,6 +442,7 @@ impl LibraryServer {
         if let Some(c) = self.previews.copies.get() {
             c.wake();
         }
+        self.archive.halt();
         drop(self);
         let open = open_dirs_wait(OPEN_WAIT, |o| !o.contains(&held));
         if open.contains(&held) {
@@ -531,18 +553,47 @@ impl LibraryServer {
     /// "path", "recording", "files": [{"file", "bytes", "mtime_ms"}]}`, its facts in full
     /// (the catalog's item's and its `markers`) and its files by their path in it, each
     /// with its modification time (Unix milliseconds; `null` when the disk doesn't say).
+    ///
+    /// An archived recording ([`crate::archive`]) answers `"archived": true`, its facts as
+    /// they were when it was archived (its markers as they are), and its files in the
+    /// bucket listed too, each with `"archived": true` (fetching one brings the recording
+    /// back, [`LibraryServer::file_for`]; a link plays it from the bucket).
     pub fn recording(&self, id: &str) -> Result<Value, String> {
         let dir = self.recording_dir(id)?;
         let it = self.item(id).ok_or("no such item")?;
-        let files: Vec<Value> = crate::recording::files(&dir)
+        let mut files: Vec<Value> = crate::recording::files(&dir)
             .into_iter()
             .map(|(f, b)| {
                 let ms = crate::recording::stamp(&dir, &f).map(|(_, ms)| ms);
                 json!({"file": f, "bytes": b, "mtime_ms": ms})
             })
             .collect();
-        let facts = crate::recording::facts(&dir);
-        Ok(json!({"id": it.id, "path": it.path, "recording": facts, "files": files}))
+        let mut facts = crate::recording::facts(&dir);
+        let archived = self
+            .index
+            .lock_ok()
+            .get(id)
+            .and_then(|e| e.archived.clone());
+        if let Some(a) = &archived
+            && !a.files.is_empty()
+        {
+            let markers = facts["markers"].take();
+            let count = facts["marker_count"].take();
+            facts = a.facts.clone();
+            facts["markers"] = markers;
+            facts["marker_count"] = count;
+            facts["growing"] = json!(false);
+            for f in &a.files {
+                files.push(json!({"file": f.file, "bytes": f.size,
+                    "mtime_ms": f.mtime.saturating_mul(1000), "archived": true}));
+            }
+            files.sort_by(|x, y| x["file"].as_str().cmp(&y["file"].as_str()));
+        }
+        self.annotate_recording_facts(&it.id, &mut facts);
+        Ok(
+            json!({"id": it.id, "path": it.path, "recording": facts, "files": files,
+            "archived": archived.is_some()}),
+        )
     }
 
     /// The machine edit list `name` of recording `id` (in `dir`) is open on, when that is
@@ -685,10 +736,34 @@ impl LibraryServer {
 
     /// File `file` of recording `id` (its path in the recording, as
     /// [`recording`](Self::recording) lists it): never one outside its folder.
+    /// Its files' reads are noted: a recording read lately is not archived meanwhile
+    /// ([`crate::archive`]). A file of an archived recording that is in the bucket is
+    /// refused with [`crate::ARCHIVED`] ([`LibraryServer::archived_track`] reads it there).
     pub fn recording_file(&self, id: &str, file: &str) -> Result<PathBuf, String> {
         let dir = self.recording_dir(id)?;
+        let real = self
+            .index
+            .lock_ok()
+            .get(id)
+            .map_or_else(|| id.to_owned(), |e| e.id.clone());
+        self.archive.note_read(&real);
+        if self.archived_file(&real, file) {
+            return Err(crate::archive::archived_refusal());
+        }
         crate::recording::file_in(&dir, file)
             .ok_or_else(|| format!("no file {file:?} in the recording"))
+    }
+
+    /// The recordings with an edit list held open by a machine now (their ids, and that
+    /// machine's name): for the archive, which leaves them.
+    pub(crate) fn edit_holds(&self) -> BTreeMap<String, String> {
+        self.inbound
+            .holds
+            .lock_ok()
+            .iter()
+            .filter(|(_, (_, _, at))| at.elapsed() < crate::recording::HOLD_FOR)
+            .map(|((id, _), (_, by, _))| (id.clone(), by.clone()))
+            .collect()
     }
 
     /// Recording `id`'s folder.
@@ -766,6 +841,8 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             probe_waits.retain(|id| ix.known(id));
             drop(ix);
             s.drop_stale_facts();
+            // (Transcripts of items gone for good, or of their old bytes: removed.)
+            s.transcripts_tidy();
             last_purge = Some(Instant::now());
         }
         // One file hashed at a time, outside the lock (one that couldn't be read is left
@@ -820,7 +897,12 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             .index
             .lock_ok()
             .items()
-            .find(|e| e.kind == "font" && e.font.is_none() && !no_names.contains(&e.id))
+            .find(|e| {
+                e.kind == "font"
+                    && e.font.is_none()
+                    && e.archived.is_none()
+                    && !no_names.contains(&e.id)
+            })
             .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime));
         if let Some((id, path, size, mtime)) = nameless {
             let file = s.index.lock_ok().full(&path).unwrap_or_default();
@@ -853,8 +935,9 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                     .lock_ok()
                     .items()
                     .find(|e| {
-                        // (Only media is probed.)
+                        // (Only media is probed, and only what is in the folder.)
                         matches!(e.kind.as_str(), "video" | "picture" | "sound")
+                            && e.archived.is_none()
                             && facts
                                 .get(&e.id)
                                 .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))

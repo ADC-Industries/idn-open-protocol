@@ -141,6 +141,27 @@ pub(crate) fn noise(text: &str) -> bool {
         || t == "."
 }
 
+/// Why a segment is left out (whisper itself thinks it is not speech, a short one it is
+/// unsure of, a stock phrase, a video's sign-off), or none; and how sure whisper is of its
+/// words, on average.
+pub(crate) fn left_out(s: &Segment) -> (Option<&'static str>, f32) {
+    let t = &s.text;
+    let sure = s.probs.iter().sum::<f32>() / s.probs.len().max(1) as f32;
+    let short = t.split_whitespace().count() <= 3;
+    let why = if s.no_speech >= 0.6 {
+        Some("not speech")
+    } else if short && sure < UNSURE {
+        Some("unsure")
+    } else if ALWAYS_MADE_UP.contains(&t.trim().to_lowercase().as_str()) {
+        Some("a stock phrase")
+    } else if sign_off(t) {
+        Some("a video's sign-off")
+    } else {
+        None
+    };
+    (why, sure)
+}
+
 /// A pass's segments as one line of text: segments whisper itself thinks are not speech
 /// ("Thank you." in the quiet), short ones it is unsure of (what it makes of music: "The
 /// End"), stock phrases and a video's sign-off left out, each logged with why (with
@@ -149,20 +170,8 @@ pub(crate) fn kept_text(segments: Vec<Segment>, log_sent: bool) -> String {
     segments
         .into_iter()
         .filter_map(|s| {
-            let (t, no_speech, probs) = (s.text, s.no_speech, s.probs);
-            let sure = probs.iter().sum::<f32>() / probs.len().max(1) as f32;
-            let short = t.split_whitespace().count() <= 3;
-            let why = if no_speech >= 0.6 {
-                Some("not speech")
-            } else if short && sure < UNSURE {
-                Some("unsure")
-            } else if ALWAYS_MADE_UP.contains(&t.trim().to_lowercase().as_str()) {
-                Some("a stock phrase")
-            } else if sign_off(&t) {
-                Some("a video's sign-off")
-            } else {
-                None
-            };
+            let (why, sure) = left_out(&s);
+            let (t, no_speech) = (s.text, s.no_speech);
             if why.is_none() && log_sent && !noise(&t) {
                 idn_open_protocol::log::log(&format!(
                     "captions: kept (no speech {no_speech:.2}, sure {sure:.2}): {:?}",

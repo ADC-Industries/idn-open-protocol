@@ -37,6 +37,10 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
         .program("idn-site-manager")
         .log_name(log_name.as_deref());
     let store = idn_store::Store::open(&backend)?;
+    // Voice's recordings kept in the folder alone or in a bucket: the store's copy of the
+    // folder leaves them out (and takes out what it holds of them).
+    let recordings = voice_recordings(&cfg)?;
+    store.files_skip(recordings.store.folders_left_out());
     store.files_start(&cfg.dir)?;
     store.files_sync_every(cfg.dir.clone(), Duration::from_secs(30));
     crate::files::register(&cfg.dir, &store, log_name.clone());
@@ -215,13 +219,15 @@ pub(super) fn start_with(
         hook_link_and_api(l, p);
     }
     let voice = if cfg.voice {
+        // (Read and checked once already, before the store's copy began.)
+        let recordings = voice_recordings(&cfg)?;
         start_voice(
             &cfg,
+            &recordings,
             &a,
             &users,
             &backend,
-            link.as_ref(),
-            api.as_ref(),
+            (link.as_ref(), api.as_ref()),
             &*say,
         )
     } else {

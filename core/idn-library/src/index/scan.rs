@@ -39,6 +39,11 @@ impl Index {
                 found.insert(e.path.clone(), (e.size, e.mtime));
             }
         }
+        // An archived item: its bytes in the library's bucket, not in its folder. Kept as
+        // it is (a file put at its place since is not taken in while it is archived).
+        for e in self.items.values().filter(|e| e.archived.is_some()) {
+            found.insert(e.path.clone(), (e.size, e.mtime));
+        }
         let here = |ix: &Index, path: &str| {
             ix.full(path).is_some_and(|f| {
                 f.is_file()
@@ -213,7 +218,9 @@ impl Index {
     pub fn unhashed(&self) -> Vec<(String, String)> {
         self.items
             .values()
-            .filter(|e| e.sha256.is_none() && e.kind != crate::recording::KIND)
+            .filter(|e| {
+                e.sha256.is_none() && e.kind != crate::recording::KIND && e.archived.is_none()
+            })
             .map(|e| (e.id.clone(), e.path.clone()))
             .collect()
     }
@@ -338,6 +345,21 @@ impl Index {
         if e.path.rsplit_once('/').map_or("", |(f, _)| f) == folder {
             return Ok(e);
         }
+        // An archived item: its place in the library changes, its object stays where it
+        // is in the bucket (its key kept with it). An archived recording's folder (its
+        // small files) moves as any recording's, below.
+        let folder_here =
+            e.kind == crate::recording::KIND && self.full(&e.path).is_some_and(|d| d.is_dir());
+        if e.archived.is_some() && !folder_here {
+            let path = self.free_path(&folder, &into, &name);
+            let Some(mut e) = self.take(id) else {
+                return Err("no such item".into());
+            };
+            e.path = path;
+            self.put(e.clone());
+            self.note("changed", id);
+            return Ok(e);
+        }
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         let to = free_place(&into, &name);
         let from = self.full(&e.path).ok_or("no such folder")?;
@@ -350,6 +372,28 @@ impl Index {
         self.put(e.clone());
         self.note("changed", id);
         Ok(e)
+    }
+
+    /// A library path in folder `folder` (its place on disk `into`) for a file named
+    /// `name`: itself, else "NAME (2).EXT"…, free on disk and among the items (an archived
+    /// item's place has no file).
+    pub(crate) fn free_path(&self, folder: &str, into: &Path, name: &str) -> String {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+            _ => (name.to_owned(), String::new()),
+        };
+        (1..)
+            .map(|n| {
+                if n == 1 {
+                    name.to_owned()
+                } else {
+                    format!("{stem} ({n}){ext}")
+                }
+            })
+            .map(|f| (in_folder(folder, &into.join(&f)), into.join(&f)))
+            .find(|(path, disk)| !self.paths.contains_key(path) && !disk.exists())
+            .map(|(path, _)| path)
+            .expect("a free name")
     }
 
     /// Who holds item `id` in use.

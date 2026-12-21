@@ -331,6 +331,44 @@ pub struct Settings {
     /// 1–1000, default 8.
     #[serde(default = "d_auth_waiting_per_address")]
     pub auth_waiting_per_address: u32,
+    /// Each recording's waveform (`peaks`): pairs a second, a long recording's fewer so
+    /// its waveform stays small. 1–200, default 50.
+    #[serde(default = "d_peaks_per_s")]
+    pub peaks_per_s: u32,
+    /// Days the log of who listened to which recording is kept (0: until deleted).
+    /// 0–3650, default 365.
+    #[serde(default = "d_listened_keep_days")]
+    pub listened_keep_days: u32,
+    /// An export's recordings brought to this loudness each (`level_match`), LUFS.
+    /// −40 to −10, default −20.
+    #[serde(default = "d_export_target_db")]
+    pub export_target_db: i32,
+    /// ... by this much at most either way, dB. 0–24, default 12.
+    #[serde(default = "d_export_range_db")]
+    pub export_range_db: i32,
+    /// An export's peaks held under this, dBFS (a limiter). −12 to 0, default −1.
+    #[serde(default = "d_export_ceiling_db")]
+    pub export_ceiling_db: i32,
+    /// The language a transcript is made in when the request names none: whisper's code
+    /// (`en`, `es`, …) or `auto` (whisper's own guess). Default `en`.
+    #[serde(default = "d_transcript_language")]
+    pub transcript_language: String,
+    /// The model a transcript is made with when the request names none (one the host
+    /// installed: `base.en`, `small`…); empty: the host's choice. Default empty.
+    #[serde(default)]
+    pub transcript_model: String,
+    /// Transcript jobs waiting or under way at most, the site's; past it a request is
+    /// refused (429). 1–10000, default 200.
+    #[serde(default = "d_transcript_queue")]
+    pub transcript_queue: u32,
+    /// Transcript jobs handed to the host's transcriber at once (the rest wait in Voice's
+    /// own queue): 1–8, default 1. The host's transcriber may run fewer at once still.
+    #[serde(default = "d_transcript_jobs")]
+    pub transcript_jobs: u32,
+    /// Recordings one request for a range's transcripts may queue at most. 1–1000,
+    /// default 100.
+    #[serde(default = "d_transcript_bulk_max")]
+    pub transcript_bulk_max: u32,
 }
 
 fn thirty() -> u32 {
@@ -395,6 +433,49 @@ fn d_auth_waiting() -> u32 {
 }
 fn d_auth_waiting_per_address() -> u32 {
     8
+}
+fn d_peaks_per_s() -> u32 {
+    50
+}
+fn d_listened_keep_days() -> u32 {
+    365
+}
+fn d_export_target_db() -> i32 {
+    -20
+}
+fn d_export_range_db() -> i32 {
+    12
+}
+fn d_export_ceiling_db() -> i32 {
+    -1
+}
+fn d_transcript_language() -> String {
+    "en".to_owned()
+}
+fn d_transcript_queue() -> u32 {
+    200
+}
+fn d_transcript_jobs() -> u32 {
+    1
+}
+fn d_transcript_bulk_max() -> u32 {
+    100
+}
+
+/// Whether `l` has the form of a transcript's language: `auto`, or whisper's code (two or
+/// three lower-case letters; `haw` and `yue` have three). Whether whisper knows it is the
+/// transcriber's to say.
+pub fn transcript_language_form(l: &str) -> bool {
+    l == "auto" || ((2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// Whether `m` has the form of a model's name (`base.en`, `large-v3-turbo`): lower-case
+/// letters, digits, `.` and `-`, 40 at most.
+pub fn model_name_form(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 40
+        && m.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
 }
 
 impl Default for Settings {
@@ -461,6 +542,30 @@ impl Settings {
             1,
             1000,
         )?;
+        within("peaks_per_s", self.peaks_per_s, 1, 200)?;
+        within("listened_keep_days", self.listened_keep_days, 0, 3650)?;
+        let db = |name: &str, v: i32, lo: i32, hi: i32| {
+            if (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{name}: {lo} to {hi}"))
+            }
+        };
+        db("export_target_db", self.export_target_db, -40, -10)?;
+        db("export_range_db", self.export_range_db, 0, 24)?;
+        db("export_ceiling_db", self.export_ceiling_db, -12, 0)?;
+        if !transcript_language_form(&self.transcript_language) {
+            return Err("transcript_language: auto, or a language's code (en, es, …)".to_owned());
+        }
+        if !self.transcript_model.is_empty() && !model_name_form(&self.transcript_model) {
+            return Err(
+                "transcript_model: empty (the host's choice) or a model's name (base.en, small, …)"
+                    .to_owned(),
+            );
+        }
+        within("transcript_queue", self.transcript_queue, 1, 10_000)?;
+        within("transcript_jobs", self.transcript_jobs, 1, 8)?;
+        within("transcript_bulk_max", self.transcript_bulk_max, 1, 1000)?;
         Ok(())
     }
 

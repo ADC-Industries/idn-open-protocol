@@ -72,10 +72,13 @@ mkdir -p "$OUT"
 INSIDE='
 set -eu
 if [ -f /etc/alpine-release ]; then
-  apk add --no-cache build-base curl ca-certificates >/dev/null
+  # (CMake and libclang: libopus and whisper.cpp are built from source.)
+  apk add --no-cache build-base curl ca-certificates cmake clang-dev linux-headers >/dev/null
   # Node.js on Alpine links musl dynamically, so the addon must too: Rust builds musl
   # programs static unless told, and a static cdylib cannot be loaded.
   export RUSTFLAGS="-C target-feature=-crt-static"
+elif ! command -v cmake >/dev/null 2>&1 || ! ls /usr/lib/llvm-*/lib/libclang* >/dev/null 2>&1; then
+  apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends cmake libclang-dev >/dev/null
 fi
 export RUSTUP_HOME=/rust/rustup CARGO_HOME=/rust/cargo PATH=/rust/cargo/bin:$PATH
 if ! rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1; then

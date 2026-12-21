@@ -9,10 +9,11 @@
 //! users also sign in with the site's access tokens for [`crate::tokens::VOICE_APP`]
 //! (§SM.3.5), and the API tells phones where it is (`GET /api/v1/voice`, [`info`]).
 
+use crate::link::server::{RecordingsStore, S3Settings};
 use crate::users::{Role, Users};
 use axum::http::HeaderMap;
 use idn_authority::Authority;
-use idn_voice::{Host, LoginRefused, User, Voice, VoiceConfig};
+use idn_voice::{ClipFuture, ClipStore, Host, LoginRefused, User, Voice, VoiceConfig};
 use idn_web::{Logins, TrustedProxies};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -78,6 +79,10 @@ pub(crate) struct Parts {
     /// one process; `None`: no prefix. Voice's own lines take it too
     /// ([`VoiceConfig::log_name`]).
     pub log_name: Option<String>,
+    /// Where its recordings are kept ([`crate::link::server::VoiceRecordings`]).
+    pub recordings: RecordingsStore,
+    /// How transcripts of them are made ([`crate::link::server::VoiceTranscripts`]).
+    pub transcripts: crate::link::server::VoiceTranscripts,
 }
 
 /// The site's public addresses now (`wss://hub.example.com/idn/link`, …).
@@ -302,6 +307,14 @@ pub(crate) struct Found {
     urls: Vec<String>,
 }
 
+impl Found {
+    /// Where its recordings are kept and how sending them is going; `None`: Voice
+    /// stopped.
+    pub(crate) fn recordings(&self) -> Option<idn_voice::ClipStatus> {
+        self.hub.upgrade().map(|h| h.recordings_status())
+    }
+}
+
 /// `GET /api/v1/voice`, `GET /api/voice` (§SM.12): where phones find Voice, for a request
 /// that reached the Site Manager by `host` (its `Host` header; the machine's name when none
 /// or unusable) and, on the link component's HTTP port where Voice is at `/voice`, by
@@ -463,6 +476,7 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     // (Taken: held by the link alone, never by Voice's host, so a stopped Voice keeps no
     // door open.)
     let parts_door = parts.door.take();
+    let (transcripts, state_dir) = (parts.transcripts.clone(), parts.dir.clone());
     // The name handsets send to Voice's QUIC: the site's (idn-link.md §L.4.1), told on a
     // door of its own too; on a shared door the one Voice's connections are picked by.
     let link_name = match (
@@ -515,6 +529,9 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
     {
         cfg.cert_sha256 = Some(p.clone());
     }
+    // Where its recordings go: a bucket's failure to be made fails the start (said), as
+    // recordings kept on disk unasked for would fill it.
+    cfg.recordings = recordings(&parts.recordings, &parts.authority, &cfg.dir)?;
     // Voice's tables beside the Site Manager's.
     let redb = cfg.dir.join("voice.redb");
     let kv = match &parts.backend {
@@ -531,6 +548,13 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         let _g = rt.enter();
         Voice::start_with_store(cfg, kv, Arc::new(SiteHost(parts, Default::default())))?
     };
+    #[cfg(feature = "transcripts")]
+    match transcriber(&transcripts, &state_dir) {
+        Ok(t) => v.set_transcriber(Some(t)),
+        Err(e) => say(&format!("site manager: Voice's transcripts off ({e})")),
+    }
+    #[cfg(not(feature = "transcripts"))]
+    let _ = (&transcripts, &state_dir);
     v.serve_local(local, rt.handle())?;
     let mut port = None;
     let tls_certs = tls.as_ref().map(|t| t.cert_resolver.clone());
@@ -568,6 +592,266 @@ fn start_inner(mut parts: Parts) -> std::io::Result<Running> {
         _rt: rt,
         port,
     })
+}
+
+/// The transcriber Voice's transcripts are made with as `set` says: whisper at the lowest
+/// priority in a worker program, or in this process when asked; the models read from
+/// `set`'s folder or `models` under `dir`.
+#[cfg(feature = "transcripts")]
+fn transcriber(
+    set: &crate::link::server::VoiceTranscripts,
+    dir: &std::path::Path,
+) -> Result<Arc<dyn idn_voice::Transcriber>, String> {
+    let models = set.models_dir.clone().unwrap_or_else(|| dir.join("models"));
+    let mut cfg = idn_captions::TranscribeConfig::new(models);
+    cfg.engine.worker = set.worker.clone();
+    if set.in_process {
+        cfg.engine.priority = idn_captions::Priority::Normal;
+    }
+    idn_captions::Transcriber::start(cfg).map(idn_captions::voice::for_voice)
+}
+
+/// The bucket Voice's recordings go to for `set`: `None` for the stores that keep them in
+/// the state folder. For [`RecordingsStore::S3`], the S3-compatible client ([`idn_s3`])
+/// made from the settings (endpoint, region, bucket, keys, path style, and `ca`, the
+/// authority's PEM file; the tries are Voice's own, [`idn_voice::ClipSettings`]). Only the
+/// settings are checked here: the bucket is first asked at the first upload.
+///
+/// For [`RecordingsStore::Remote`], the destination as rclone serves it on this machine
+/// ([`Served`]), its work files in `dir`'s `rec-store` folder: rclone is first started
+/// at the first upload, so a Drive that can't be reached holds up no start.
+fn clip_store(
+    set: &RecordingsStore,
+    dir: &std::path::Path,
+) -> std::io::Result<Option<Arc<dyn idn_voice::ClipStore>>> {
+    match set {
+        RecordingsStore::Database | RecordingsStore::Folder => Ok(None),
+        RecordingsStore::Remote(r) => Ok(Some(Arc::new(Served(Arc::new(ServedInner {
+            work: dir.join("rec-store"),
+            to: r.to.clone(),
+            bucket: r.sending.bucket.clone(),
+            timeout: r.sending.timeout,
+            up: std::sync::Mutex::new(None),
+        }))))),
+        RecordingsStore::S3(s) => {
+            let client = idn_s3::Client::new(idn_s3::Settings {
+                endpoint: s.endpoint.clone(),
+                region: s.region.clone(),
+                bucket: s.bucket.clone(),
+                access_key: s.access_key.clone(),
+                secret_key: s.secret_key.clone(),
+                path_style: s.path_style,
+                ca: s.ca.clone(),
+                timeout: s.timeout,
+                ..Default::default()
+            })?;
+            Ok(Some(Arc::new(Bucket(Arc::new(client)))))
+        }
+    }
+}
+
+/// The S3-compatible client as Voice's bucket. The client waits on the network, so each
+/// call runs where waiting is allowed (the calls come from Voice's own sender runtime,
+/// never from the hub's or the sound's threads).
+struct Bucket(Arc<idn_s3::Client>);
+
+impl Bucket {
+    fn off<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&idn_s3::Client) -> std::io::Result<T> + Send + 'static,
+    ) -> idn_voice::ClipFuture<'_, T> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || call(&client))
+                .await
+                .map_err(std::io::Error::other)?
+        })
+    }
+}
+
+impl idn_voice::ClipStore for Bucket {
+    fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let (key, content_type) = (key.to_owned(), content_type.to_owned());
+        self.off(move |c| c.put(&key, &body, &content_type))
+    }
+
+    fn get(&self, key: &str) -> idn_voice::ClipFuture<'_, Option<Vec<u8>>> {
+        let key = key.to_owned();
+        self.off(move |c| c.get(&key))
+    }
+
+    fn delete(&self, key: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let key = key.to_owned();
+        self.off(move |c| c.delete(&key))
+    }
+}
+
+/// A destination rclone serves on this machine, as Voice's bucket. Started at the first
+/// call and again after it gave up; before every call the folder's mount (if it names
+/// one) is asked for, so nothing lands on the disk under a share that dropped: such a
+/// call fails and Voice tries it again later, as with any bucket that can't be reached.
+struct Served(Arc<ServedInner>);
+
+struct ServedInner {
+    work: std::path::PathBuf,
+    to: idn_rclone::Remote,
+    bucket: String,
+    timeout: std::time::Duration,
+    up: std::sync::Mutex<Option<(idn_rclone::ServeS3, Arc<idn_s3::Client>)>>,
+}
+
+impl ServedInner {
+    /// The client of the served store, rclone started if it isn't up. (One caller
+    /// starts it; the others wait for that start.)
+    fn client(&self) -> std::io::Result<Arc<idn_s3::Client>> {
+        use idn_common::sync::LockOk as _;
+        self.to.mounted()?;
+        let mut up = self.up.lock_ok();
+        if up.as_ref().is_some_and(|(s, _)| s.gave_up()) {
+            *up = None;
+        }
+        if let Some((s, c)) = up.as_ref() {
+            // (Its bucket made again when rclone was started again meanwhile.)
+            s.ready()
+                .map_err(|e| std::io::Error::new(e.kind(), self.to.hide(&e.to_string())))?;
+            return Ok(c.clone());
+        }
+        let served = idn_rclone::ServeS3::start(&self.work, &self.to, &self.bucket)
+            .map_err(|e| std::io::Error::new(e.kind(), self.to.hide(&e.to_string())))?;
+        let client = Arc::new(idn_s3::Client::new(idn_s3::Settings {
+            timeout: self.timeout.max(served.settings().timeout),
+            ..served.settings().clone()
+        })?);
+        *up = Some((served, client.clone()));
+        Ok(client)
+    }
+}
+
+impl Served {
+    fn off<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&idn_s3::Client) -> std::io::Result<T> + Send + 'static,
+    ) -> idn_voice::ClipFuture<'_, T> {
+        let inner = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let client = inner.client()?;
+                call(&client)
+                    .map_err(|e| std::io::Error::new(e.kind(), inner.to.hide(&e.to_string())))
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        })
+    }
+}
+
+impl idn_voice::ClipStore for Served {
+    fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let (key, content_type) = (key.to_owned(), content_type.to_owned());
+        self.off(move |c| c.put(&key, &body, &content_type))
+    }
+
+    fn get(&self, key: &str) -> idn_voice::ClipFuture<'_, Option<Vec<u8>>> {
+        let key = key.to_owned();
+        self.off(move |c| c.get(&key))
+    }
+
+    fn delete(&self, key: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let key = key.to_owned();
+        self.off(move |c| c.delete(&key))
+    }
+}
+
+/// Voice's recordings setting from the Site Manager's: the bucket ([`clip_store`]), its
+/// errors kept free of the secret ([`Scrubbed`]), the keys' site part the one set or the
+/// site CA's fingerprint's first 16 hex digits.
+fn recordings(
+    set: &RecordingsStore,
+    a: &Authority,
+    dir: &std::path::Path,
+) -> std::io::Result<idn_voice::Recordings> {
+    let s = match set {
+        RecordingsStore::Database => return Ok(idn_voice::Recordings::Database),
+        RecordingsStore::Folder => return Ok(idn_voice::Recordings::Folder),
+        RecordingsStore::S3(s) => s,
+        // (Its errors are cleaned of the sign-in where they are made, [`Served`].)
+        RecordingsStore::Remote(r) => &r.sending,
+    };
+    let store = clip_store(set, dir)
+        .map_err(|e| scrub(e, s))?
+        .ok_or_else(|| std::io::Error::other("no bucket was made for the S3 setting"))?;
+    Ok(idn_voice::Recordings::Bucket(idn_voice::ClipsConfig {
+        store: Arc::new(Scrubbed {
+            inner: store,
+            secret: s.secret_key.clone(),
+        }),
+        settings: idn_voice::ClipSettings {
+            name: set.name(),
+            ..clip_settings(s, &a.ca_fingerprint())
+        },
+    }))
+}
+
+/// How recordings go to the bucket `s`, the keys' site part `s.site` or, unset, the first
+/// 16 hex digits of the site CA's fingerprint `ca_fp`.
+fn clip_settings(s: &S3Settings, ca_fp: &str) -> idn_voice::ClipSettings {
+    let site = s.site.clone().unwrap_or_else(|| {
+        ca_fp
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    });
+    idn_voice::ClipSettings {
+        prefix: s.prefix.clone(),
+        site,
+        retry_first: s.retry_min,
+        retry_max: s.retry_max,
+        uploads: s.uploads,
+        timeout: s.timeout,
+        delete_tries: s.delete_tries,
+        ..Default::default()
+    }
+}
+
+/// `e` with the bucket's secret taken out of its text, wherever the client put it.
+fn scrub(e: std::io::Error, s: &S3Settings) -> std::io::Error {
+    scrub_text(e, &s.secret_key)
+}
+
+fn scrub_text(e: std::io::Error, secret: &str) -> std::io::Error {
+    if secret.is_empty() {
+        return e;
+    }
+    let text = e.to_string();
+    if text.contains(secret) {
+        std::io::Error::new(e.kind(), text.replace(secret, "(hidden)"))
+    } else {
+        e
+    }
+}
+
+/// A bucket whose errors never carry its secret: they reach the log and the health.
+struct Scrubbed {
+    inner: Arc<dyn ClipStore>,
+    secret: String,
+}
+
+impl ClipStore for Scrubbed {
+    fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> ClipFuture<'_, ()> {
+        let f = self.inner.put(key, body, content_type);
+        Box::pin(async move { f.await.map_err(|e| scrub_text(e, &self.secret)) })
+    }
+
+    fn get(&self, key: &str) -> ClipFuture<'_, Option<Vec<u8>>> {
+        let f = self.inner.get(key);
+        Box::pin(async move { f.await.map_err(|e| scrub_text(e, &self.secret)) })
+    }
+
+    fn delete(&self, key: &str) -> ClipFuture<'_, ()> {
+        let f = self.inner.delete(key);
+        Box::pin(async move { f.await.map_err(|e| scrub_text(e, &self.secret)) })
+    }
 }
 
 /// A TCP listener on `addr`: an IPv6 wildcard takes IPv4 too (dual stack, asked for:

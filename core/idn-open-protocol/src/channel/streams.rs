@@ -291,14 +291,16 @@ pub(super) async fn serve_fetch(
         .filter(|(_, at, _)| at.elapsed() < OFFER_LIFE)
         .map(|(p, _, ident)| (p.clone(), *ident));
     let (path, ident) = match path {
-        Some((p, ident)) => (Some(p), ident),
+        Some((p, ident)) => (p, ident),
         None => {
             let (h, p, i) = (ch.handler.clone(), peer.clone(), id.clone());
-            (blocking(move || h.file(&p, &i)).await?, None)
+            match blocking(move || h.file(&p, &i)).await? {
+                Ok(Some(p)) => (p, None),
+                Ok(None) => return answer_end(&mut send, ST_UNKNOWN, b"").await,
+                // (Known but not served now: the fetcher hears why.)
+                Err(why) => return answer_end(&mut send, ST_ERROR, why.as_bytes()).await,
+            }
         }
-    };
-    let Some(path) = path else {
-        return answer_end(&mut send, ST_UNKNOWN, b"").await;
     };
     // The application hears how it went: the box that fetched an offered file has it all,
     // or not (a sender's "sent").

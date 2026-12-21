@@ -45,6 +45,10 @@ pub(crate) fn entry_item(
         used: e.used,
         local_only: e.local_only(),
         tags: e.tags.clone(),
+        archived: e.archived.is_some(),
+        archived_at: e.archived.as_ref().map_or(0, |a| a.at),
+        pinned: e.pinned,
+        protected: e.protected.clone(),
         ..Default::default()
     };
     crate::apply_meta(&mut it, meta.get(&e.id).unwrap_or(&Value::Null));
@@ -79,13 +83,23 @@ pub(crate) fn entry_item(
         .flatten()
         .find_map(|v| crate::proxy::making_size(&ix.dir, v));
     }
-    // A recording's facts, read from its folder (again only once it changed).
-    if e.kind == crate::recording::KIND
-        && let Some(dir) = ix.full(&e.path)
-    {
-        let r = crate::recording::listing(&dir, e.size, e.mtime);
-        it.duration = r["seconds"].as_f64();
-        it.recording = Some(r);
+    // A recording's facts, read from its folder (again only once it changed); an archived
+    // one's as they were when its tracks went to the bucket.
+    if e.kind == crate::recording::KIND {
+        let r = match e.archived.as_ref().filter(|a| !a.facts.is_null()) {
+            Some(a) => {
+                let mut r = a.facts.clone();
+                r["growing"] = json!(false);
+                Some(r)
+            }
+            None => ix
+                .full(&e.path)
+                .map(|dir| crate::recording::listing(&dir, e.size, e.mtime)),
+        };
+        if let Some(r) = r {
+            it.duration = r["seconds"].as_f64();
+            it.recording = Some(r);
+        }
     }
     Some(it)
 }
@@ -146,19 +160,27 @@ impl LibraryServer {
         self.rescan();
         let name = self.name.lock_ok().clone();
         let meta = self.meta();
-        let facts = self.known.facts.lock_ok();
-        let ix = self.index.lock_ok();
-        // (From the index and the look it just took: the folder isn't walked again.)
-        catalog_of(&ix, name, &meta, &facts)
+        let mut c = {
+            let facts = self.known.facts.lock_ok();
+            let ix = self.index.lock_ok();
+            // (From the index and the look it just took: the folder isn't walked again.)
+            catalog_of(&ix, name, &meta, &facts)
+        };
+        self.annotate_transcripts(&mut c.items);
+        c
     }
 
     /// Item `id` as the catalog lists it (without a look at the folder or a whole
     /// catalog made).
     pub fn item(&self, id: &str) -> Option<crate::Item> {
         let meta = self.meta();
-        let facts = self.known.facts.lock_ok();
-        let ix = self.index.lock_ok();
-        entry_item(&ix, ix.get(id)?, &meta, &facts)
+        let mut it = {
+            let facts = self.known.facts.lock_ok();
+            let ix = self.index.lock_ok();
+            entry_item(&ix, ix.get(id)?, &meta, &facts)?
+        };
+        self.annotate_transcripts(std::slice::from_mut(&mut it));
+        Some(it)
     }
 
     /// IDN Data's facts ([`crate::read_meta`]): as last read while their file is the same.
@@ -271,6 +293,7 @@ impl LibraryServer {
             "items": ix.items().count(), "trash": ix.trash().len(),
             "trash_days": ix.trash_days(), "keep_free": KEEP_FREE,
             "previews": self.previews_json(&ix)});
+        v["archive"] = self.archive_status_of(&ix);
         if let Some(r) = self.thumbnail_maker() {
             v["thumbnails"] = json!({"made_here": true});
             if let Err(e) = r {

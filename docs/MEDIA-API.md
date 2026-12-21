@@ -1561,13 +1561,334 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     IDN Node's library does: `{url, expires}` (`size` too for a recording's file and a
     preview copy; the copy's `state` and `height` with it), a link
     `BASE/lib/TOKEN/NAME` with a 128-bit token good for 12 h, answering `GET` and `HEAD`
-    with byte ranges (`206`, at most 8 MiB an answer; `416` for a range that doesn't
+    with byte ranges (a range asked for: `206`, at most 8 MiB an answer; none: `200` with the whole file; `416` for a range that doesn't
     fit, `404` for a token never given or a file gone, `403` once the link has ended), so
     `Library::link`, `recording_link` and `proxy_link` work. It stops when the library
     closes (its port free then). Once per run: a second call is refused
     (`AlreadyExists`), and a `base_url` that isn't `http://` or `https://` with a host
     (`InvalidInput`). The token is the key and the bytes aren't encrypted: bind it on the
     site's own network.
+  - **Archive tier.** A library can keep items' bytes in a bucket while the folder stays
+    its working store. The host gives it with `lib.set_archive(Some(ArchiveSettings {
+    store, prefix, library, after_days, recordings_after_days, restore_on_open,
+    restore_on_open_max_mb, .. }))` (`None`: no bucket; checked first, nothing asked of
+    the bucket then). `store` is one of:
+    - `ArchiveStore::S3 { endpoint, region, bucket, access_key, secret_key, path_style,
+      ca }`: an S3-compatible store reached directly (Garage, MinIO, AWS S3, Wasabi…). A
+      Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=s3` (the default when
+      `IDN_LIBRARY_S3_ENDPOINT` is set), `IDN_LIBRARY_S3_ENDPOINT`, `_REGION` (default
+      `us-east-1`), `_BUCKET`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE` (on by
+      default), `_CA` (a PEM file).
+    - `ArchiveStore::Remote { remote: idn_rclone::Remote, bucket }`: a Google Drive
+      (`Remote::Drive`, its sign-in from `idn_rclone::drive`), an SMB share
+      (`Remote::Smb`: a Windows share or a NAS, nothing mounted on the machine) or a folder
+      (`Remote::Folder { path, mount }`: on this machine, or on a share mounted on it,
+      `mount` naming it so nothing is written while it is down), reached through rclone on
+      the machine (`idn_rclone::ServeS3`, the pinned rclone IDN ships). The files land in
+      the folder `bucket` (default `idn-library`) at the destination as plain files under
+      their keys, readable without IDN. rclone is started on the archive's thread, not as
+      the library opens, kept while the library has this bucket and stopped when it
+      closes or another is set; its work folder is `.library/archive/rclone`. Until it
+      answers (rclone missing, the share not mounted, the Drive refusing) every job waits
+      as for a bucket that doesn't answer, the reason in the status's `last_error` and
+      `store_state`. An S3 store or a raw rclone remote is refused here (an S3 store is
+      reached directly). A Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=remote` (the
+      default when only `IDN_LIBRARY_ARCHIVE_REMOTE` is set), `IDN_LIBRARY_ARCHIVE_REMOTE`
+      (the destination's JSON as `Remote::from_json` reads it: `{"kind": "smb", "host",
+      "user", "pass", "share", "path"}`, `{"kind": "folder", "path", "mount"}`, `{"kind":
+      "drive", "token", "folder"}`) and `IDN_LIBRARY_ARCHIVE_BUCKET`.
+
+    For both: `IDN_LIBRARY_S3_PREFIX`, `_NAME` and `_TIMEOUT_S`. No sign-in is ever shown:
+    not by `Debug`, the settings as said (`lib.archive_settings()`: `{"store": "s3", ..,
+    "secret_key_set"}` or `{"store": "remote", "remote": {its public form}, "bucket"}`, then
+    the limits), the status, a log line, an event or a refusal. Another store, or a test
+    double, is given with `lib.set_archive_bucket(settings, Arc<dyn idn_library::Bucket>)`.
+    - An archived item's object is at `PREFIX/LIBRARY/PATH` (`LIBRARY`: `library`, else
+      the library's name; `PATH`: its place when archived), the file as it is: the bucket
+      is readable without IDN; each object is sent with its type by its name
+      (`video/mp4`, `audio/wav`, …), so a plain read of it plays in a browser. The file
+      leaves the folder; its catalog entry stays (`archived: true`, `archived_at`, its
+      `size` and `sha256` as they were), with its thumbnail, preview copy and facts.
+      Moves, titles, tags, sets, versions and marks go on working; a move leaves the
+      object where it is.
+    - Recordings: a recording's sound files (its tracks, and any other sound in its
+      folder) go to the bucket, each at `PREFIX/LIBRARY/PATH/FILE`, each checked as an
+      item's file is; its manifest, markers, waveforms, edit lists, mix versions and
+      other small files stay in its folder, so it still lists and draws.
+      `idn.library.recording` answers `"archived": true`, its facts as they were when it
+      was archived (its length, tracks, format; its markers as they are now), and its
+      files in the bucket listed with the others, each `"archived": true`. A track plays
+      from the bucket (`idn.library.recording_link`); fetching one over the file channel
+      brings the recording back (below). Never archived: a recording being made or
+      fetched, one with an edit list open (on this machine, or held by another), and one
+      whose files were read within `recording_idle` (10 min: a machine following it, a mix
+      of it being exported, a play link asked for or a segment of it fetched), asked by hand or by the rule, with why. It follows the
+      archived lifecycle as an item: restored, moved, trashed with its small files, its
+      objects deleted once the trash's days are up. Progress (`archive_progress`,
+      `restore_progress`) counts its bytes over all its files.
+    - Reading: `idn.library.link` answers a link as for any item (`size` too) that
+      streams from the bucket through the library, ranges of at most 8 MiB fetched as
+      asked with a small read-ahead cache (`cache_ranges`, 4).
+    - Restore on open (`restore_on_open`, on by default; `IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN=off`):
+      a fetch over the file channel (`Library::fetch`) of an archived item, or of an
+      archived recording's track (the recording opened), queues its restore ahead of the
+      others and is refused meanwhile with an error starting `restoring`:
+      `restoring: DONE of TOTAL bytes back from the library's bucket (ask again shortly)`
+      (`idn_library::restoring_progress(text)` reads `(DONE, TOTAL)`), the
+      `restore_progress` events flowing; ask again once `restored` comes. An item bigger
+      than `restore_on_open_max_mb` (0, the default: no limit;
+      `IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN_MAX_MB`) is refused with `archived: N MB …:
+      restore it first`, for the application to ask the person, then call
+      `archive_restore`; one whose restore failed lately is refused with `archived:
+      bringing it back failed: WHY`. While the bucket doesn't answer the refusal starts
+      `bucket unreachable` (never "no such file": the file channel carries the reason).
+      Links and ranged reads keep reading from the bucket meanwhile. With it off, a fetch
+      is served from a copy fetched first (a slower start; the copy kept an hour after its
+      last use, `stage_keep`). What needs the file itself
+      is refused with an error starting `archived` until the item is restored: a replace,
+      a merge that would drop it, `LibraryServer::local_path(id)` (a desk playing it from
+      the folder), an IDN Node's `media_send` (error code `archived`). While the bucket
+      doesn't answer, a read fails within `timeout` (30 s) saying `bucket unreachable`
+      (a link answers `503`); items in the folder are not touched.
+    - Moving: `Library::archive(id)` / `archive_folder(folder)` (`idn.library.archive
+      {"id"} | {"folder"}`, `""` the whole library) and `archive_restore(id)` /
+      `archive_restore_folder(folder)` (`idn.library.archive_restore`) queue jobs and
+      answer `{"queued": [ids], "skipped": [{"id", "why"}]}`. Never archived: a
+      recording in use (above), an item of an indexed folder (`@NAME/…`), one whose SHA-256
+      isn't worked out yet, one whose new bytes are being uploaded. Before an item is sent its file's
+      SHA-256 is worked out again and checked against the index's; after, the object's
+      size is checked; only then is the file removed. A restore fetches the object
+      beside the library (carried on from where a stopped try left off), checks its size
+      and SHA-256, puts it back at the item's place with its time, and deletes the
+      object. One job at a time, at most `queue_max` (1000) waiting, `rate` bytes a
+      second at most (none by default); `Library::archive_stop()`
+      (`idn.library.archive_stop`) stops the job under way and drops the rest:
+      `{"stopped", "dropped"}`. A bucket that doesn't answer is waited for: 5 s
+      (`retry_min`), doubling to 5 min (`retry_max`), its job tried again first.
+    - The rule, off by default: `after_days` (`IDN_LIBRARY_ARCHIVE_AFTER_DAYS`) archives
+      the items not read and not changed for that many days, at least `min_bytes` big
+      (1 MiB; `IDN_LIBRARY_ARCHIVE_MIN_MB`), looked for every `rule_every` (1 h).
+      Recordings go by their own days, `recordings_after_days`
+      (`IDN_LIBRARY_ARCHIVE_RECORDINGS_AFTER_DAYS`; 0, the default: the rule never
+      archives a recording). It
+      leaves a pinned item and one held in use (marks). `Library::pin(id)` /
+      `unpin(id)` (`idn.library.pin`, `idn.library.unpin`) answer the item
+      (`pinned: true`); asked by hand, a pinned item is archived.
+    - Deleting an archived item puts it in the trash with its object kept; once the
+      trash's days are up the object is deleted, then the entry leaves the trash. A delete
+      the bucket refuses (versions kept, a locked object) is tried `delete_tries` (3)
+      times, then left in the bucket, counted (`delete_failed`) and said once in the log.
+    - `Library::archive_status()` (`idn.library.archive_status`; also `space()`'s
+      `archive`): `{"bucket", "store": "s3" | "remote" | null, "store_state",
+      "archived_items", "archived_bytes", "queued", "running": {"id", "what", "done",
+      "total"} | null, "waiting_s", "last_error", "delete_failed"}` (`store_state`: a
+      store reached through rclone, `{"remote", "bucket", "running", "why"}`;
+      `archived_bytes`: a recording's sound files counted; `last_error`: null again once
+      a job goes through). Events on the changes feed:
+      `archived` (`{"key", "at"}`, a recording's with `"files"`), `restored`, `archive_progress` and
+      `restore_progress` (`{"done", "total"}`, every 2 s at most) and `archive_failed`
+      (`{"what": "archive" | "restore", "error"}`).
+    - The catalog takes `"archived"`, `"protected"` and `"pinned"` (`true` / `false`):
+      only items so, or not so. Each item has `archived`, `archived_at`, `pinned` and
+      `protected` (`{"by", "at"}` or none).
+    - Protect: `Library::protect(id)` / `unprotect(id)` (`idn.library.protect`,
+      `idn.library.unprotect`) answer the item. A protected item can't be deleted (here
+      or everywhere), replaced, merged away or removed by a rule (an error starting
+      `protected: kept by WHO`); archiving it is still allowed. A viewer's token can't
+      protect; an administrator, or whoever protected it, unprotects it.
+    - The listened-to log, off by default: `lib.set_listened(true, keep_days)` (365 by
+      default; a Node's own library: `IDN_LIBRARY_LISTENED=on`,
+      `IDN_LIBRARY_LISTENED_KEEP_DAYS`) writes each play link made and each fetch begun:
+      who (the machine and its token's user), when, the item, how (`link` or `fetch`),
+      in `.library/listened.jsonl`, kept its days (a small index in memory lets a page
+      or a time range start near its first entry). `Library::listened(id, from, to,
+      after, limit)` (`idn.library.listened {"id"?, "from"?, "to"?, "after"?,
+      "limit"?}`, administrators only) answers `{"on", "entries": [{"seq", "at", "id",
+      "user", "machine", "how"}], "next"}`: give `next` as `after` for the next page
+      (`null` once there is no more).
+    - A Node's Send To (`media_send`) of an archived item is refused with `archived`:
+      restore it first.
+  - **Playing a recording in a browser.** A finished recording plays in a web page's
+    `RecordingPlayer` (`@adc-industries/idn-voice-web`): every track at once, or its mix,
+    a segment at a time over HTTP, nothing fetched whole.
+    - Describe it: `idn.library.recording_play {"id", "mode"?, "per_s"?}`
+      (`Library::recording_play(id, mode, per_s)`; `LibraryServer::recording_play(v,
+      base)` for a host) answers what the player's `load` takes, with its links:
+      `{"id", "version", "name", "mode", "durationMs", "segmentMs", "segments",
+      "sampleRate": 48000, "rate", "mix": {"channels": 2, "source": "mixdown" | "sum",
+      "path"?, "peaksUrl"}, "tracks": [{"id", "name", "channels", "peaksUrl"}],
+      "missing", "markers": [{"id", "kind", "atMs", "text"}], "urls": {"segment",
+      "peaks", "description"}, "expires"}`. `mode` is `"tracks"` (the default) or
+      `"mix"`; `per_s` the waveforms' density in their links (100 by default, 1 to
+      1000). A track's `id` is its place in the recording (0 for the first, as `transcribe`'s `track`), not its desk channel; `rate` the
+      recording's own; `missing` the tracks whose files aren't there (not played);
+      `markers` the recording's markers in milliseconds from its start, `text` their
+      names; `peaksUrl` is `null` for a track without a waveform file. It needs the
+      library's links: an IDN Node's library always has them, a host's once it calls
+      `serve_links` (else refused, as `recording_link` is).
+    - The links (one 128-bit token for the description, good for 12 h as play links
+      are; `expires` in Unix seconds), `GET` and `HEAD`, each answered with
+      `Access-Control-Allow-Origin: *` so a page on another origin plays them:
+      - `BASE/lib/TOKEN/VERSION/TRACK/INDEX.opus`: segment `INDEX` (from 0) of track
+        `TRACK` (its `id`, or `mix`), `audio/ogg`. Segment `i` is `[i × segmentMs, (i +
+        1) × segmentMs)` from the recording's start, the last one ending at its end;
+        every track and the mix are cut at the same 48 kHz samples. Each is one Ogg Opus
+        stream of its own (its own `OpusHead` and `OpusTags`; mono for a mono track,
+        stereo for a stereo one and for the mix) that decodes by itself to exactly that
+        stretch: it is coded from `preroll_ms` (80) before its start (silence before the
+        recording's start), the header's pre-skip drops that pre-roll and the encoder's
+        delay, and the last page's granule position ends it at its last sample. The
+        sound is resampled to 48 kHz on the samples' own positions, so a recording at
+        44.1 or 96 kHz stays sample-exact across tracks. `Cache-Control: private,
+        max-age=86400, immutable` and an `ETag` (`If-None-Match` answered `304`): a
+        link's answer never changes. `503` with `Retry-After: 2` while it is still
+        being coded after `wait_s`; ask again.
+      - `BASE/lib/TOKEN/VERSION/TRACK/peaks?per_s=N`: its waveform, `{"per_s",
+        "pairs"}` (base64 of signed bytes, a low and a high a pair, `per_s` pairs a
+        second, the recording's whole length), as the player's `peaks` and `setPeaks`
+        take it, read from the track's `.peaks` file. The mix's is the widest of its
+        tracks' (`"of": "tracks"`).
+      - `BASE/lib/TOKEN/VERSION/recording.json?mode=&per_s=`: the description again.
+
+      `VERSION` is worked out from the recording's track files (names, sizes, times),
+      its mixdown and the settings that shape the sound: when any changes the next
+      description names another version, and a link to the old one answers `410` (the
+      recording changed: describe it again). So does a link given before the recording was
+      archived, restored or moved, for a segment not made yet (its files are no longer
+      where they were). A token never given is `404`, an ended one
+      `403`.
+    - In the page: `sound: (id, fromMs, toMs, {signal, index}) =>
+      fetch(urls.segment.replace('{track}', id).replace('{index}', index), {signal})`
+      (on `503`, wait and fetch again), `load({mode, durationMs, segmentMs, mix,
+      tracks, markers})` from the description, and each track's `peaksUrl` fetched into
+      `setPeaks`.
+    - The mix: the newest mixdown of the recording's main mix in the library's
+      `Exports/` (an offline desk's `render` stored in the library, a WAV of its whole
+      length, not through an edit list; `"source": "mixdown"`, `path` its place),
+      else every track summed at unity, mono tracks on both sides, with a soft clip
+      above −1 dB (`"source": "sum"`).
+    - Waveforms alone, over the site: `idn.library.recording_peaks {"id", "track": N |
+      "mix", "per_s"?}` (`Library::recording_peaks(id, track, per_s)`) answers the same
+      `{"per_s", "pairs"}`; at most 4,000,000 pairs an answer (fewer a second for a
+      very long recording).
+    - Refused: a recording still being made (`growing`: it plays once it is finished)
+      and a copy of one still coming in. An archived recording plays from the library's
+      bucket, its tracks read a range at a time, and isn't brought back; playing it
+      counts as reading it, so it isn't archived while played. WAV tracks only.
+    - Made once, kept a while: segments are coded on threads of their own below normal
+      priority (`encodes` at once), once however many ask for one, and kept in
+      `.library/play-cache/` (made again when missing, so a backup need not carry it)
+      up to `cache_mb`, the least
+      lately used going first, and none unused longer than `cache_days`. Settings:
+      `lib.set_play_settings(PlaySettings {..})` (checked; `play_settings()`), a Node's
+      own library from the environment: `segment_ms` (10000; 1000 to 60000;
+      `IDN_LIBRARY_PLAY_SEGMENT_MS`), `preroll_ms` (80; 80 to 1000;
+      `_PREROLL_MS`), `kbps_mono` (64; 16 to 256; `_KBPS_MONO`), `kbps_stereo` (96; 24
+      to 510; `_KBPS_STEREO`), `cache_mb` (2000; 64 to 1,000,000; `_CACHE_MB`),
+      `cache_days` (30; 1 to 365; `_CACHE_DAYS`), `encodes` (half the machine's CPUs, 2
+      at least; 1 to 64; `_ENCODES`), `wait_s` (60; 5 to 600; `_WAIT_S`), `per_s` (100;
+      1 to 1000; `_PER_S`). A setting refused is said in the log and the defaults kept.
+    - A host serving the library's links itself (as an IDN Node does on its own port)
+      hands a request for a token it didn't give to `lib.play_answer(&request)`
+      (`Some(answer)` when it is a recording's).
+  - **Transcripts.** A sound item's speech, a recording's mix's or one of its tracks',
+    written out with each part's times, made **on request only**: no rule, scan, import
+    or recording ever makes one. The library queues the job, hands it to the
+    transcriber its host gave it and keeps the result beside its subject, so the next
+    ask is answered at once.
+    - The transcriber: `lib.set_transcriber(Some(Arc<dyn idn_library::Transcriber>))`
+      (`None`: no more made; jobs waiting fail; jobs already handed to a transcriber
+      run on with it, and are stopped by it). IDN's is whisper:
+      `idn_captions::library::for_library(idn_captions::Transcriber)` (the transcriber
+      by value: its clones share one queue; crate feature `library`), its models (`ggml-NAME.bin`) installed beforehand in its
+      models folder by the host; nothing is downloaded. An IDN Node built with its
+      `transcripts` feature (off by default) hands its library whisper's with the models
+      in `<state>/models`; any host may give its own (`NodeCore::
+      set_library_transcriber`, `host::Handle::set_library_transcriber`). Without one,
+      making is refused with `transcripts are not available on this machine: …`; those
+      kept are still read, searched and removed.
+    - Make: `idn.library.transcribe {"id", "track"?, "language"?, "model"?, "again"?}`
+      (`Library::transcribe(&v)`). `track` is for a recording: a track's number (its
+      place in the recording's manifest, as the player's and peaks' `track`; a number
+      or a string of its digits) or `"mix"`
+      (the default: the mix as the browser player plays it, the newest whole-length
+      mixdown in `Exports/`, else the tracks summed). `language`: `auto` (whichever is
+      spoken) or a code of 2–3 letters (`en`, `es`, …; the settings' `language` when
+      none). `model`: an installed model's name (the transcriber's default when none).
+      Answers `{"id", "track"?, "transcript"}` when one is kept in that language,
+      else `{"id", "track"?, "job"}`: the job queued, or the one already under way for
+      that subject and language. `"again": true` makes it anew; the new one replaces
+      the one kept. Several at once: `{"subjects": [{"id", "track"?}], "language"?,
+      "model"?, "again"?}` (1 to `bulk_max`) answers `{"queued": [job], "kept":
+      [{"id", "track"?}], "already": [job], "refused": [{"id", "track"?, "why"}],
+      "full", "language", "model"}` (`full`: the queue filled; the rest not asked).
+      Every answer gives the item's own `id` (one asked by an alias: the item it was
+      merged into); a subject not found, the id as asked.
+    - Read: `idn.library.transcript {"id", "track"?, "language"?}` answers
+      `{"id", "track"?, "transcript": {"language", "model", "made_ms",
+      "duration_ms", "text", "segments": [{"start_ms", "end_ms", "text"}]}}` (no
+      language: the settings' one if kept, else the first kept), or `{"id", "track"?,
+      "job"}` while one is made; else refused (saying why the last try failed, when it
+      did).
+    - Remove: `idn.library.transcript_remove {"id", "track"?, "language"?}` answers
+      `{"id", "track"?, "removed": [{"track"?, "language"}], "cancelled"}`: the
+      subject's transcripts in that language removed (no language: all of them) and its
+      jobs that would make one cancelled, `cancelled` how many (a language: its jobs
+      asked in it and those asked as `auto`; none: all its jobs). `"track": "all"`:
+      every part of a recording, every job of the recording cancelled, whether any of
+      its parts has a transcript kept or not. `"language": "auto"` removes nothing: it
+      cancels the jobs asked as `auto` only.
+    - Jobs: `idn.library.transcript_jobs {}` answers `{"available", "jobs", "waiting",
+      "settings", "models": [{"name", "english_only"}]}`; a job is `{"job", "id",
+      "track"?, "language", "model", "state" (queued, running, done, failed,
+      cancelled), "progress" (0 to 1), "text" (its end so far), "error", "by",
+      "queued_ms", "started_ms", "ended_ms"}`: those not ended in the order asked, then
+      the 200 that ended last, the last first; jobs are not kept across a restart (the transcripts are). `idn.library.transcript_cancel
+      {"job"}` answers `{"job"}`.
+    - Search: `idn.library.transcript_search {"text", "whole_word"?, "language"?,
+      "id"?, "in"? ("items" | "recordings"), "limit"? (50; 1 to 500), "from"?}` (text 1
+      to 200 characters, any case) answers `{"hits": [{"id", "track"?, "path", "title",
+      "language", "model", "duration_ms", "segments": [{"start_ms", "end_ms",
+      "text"}]}], "next"}`: for each subject and language, the segments that have the
+      text (a phrase running from one segment into the next: both), by path; give
+      `next` as `from` for the next page (`null`: none).
+    - Making, removing and cancelling need a token that may change the library (not a
+      read-only one); reading and searching, one that may read it.
+    - The sound: a sound item's WAV (16-, 24- or 32-bit integer or 32-bit float, any
+      rate) or Ogg Opus file (one or two channels, read a piece at a time: no size
+      limit), mono; an archived one's read from the bucket by ranged reads when its turn
+      comes. A recording's mix and tracks at 48 kHz,
+      read 10 s at a time. Refused, saying why: video, other sound formats (MP3, FLAC,
+      AAC, Ogg Vorbis, …: convert them first), other kinds, a recording still being
+      made (`growing`) or fetched, a track it hasn't.
+    - Kept: a sound item's in `.library/transcripts/ID.LANG.json`, a recording's in its
+      own folder, `Transcripts/mix.LANG.json` and `Transcripts/track-K.LANG.json`: they
+      move, go into the trash, come back and are backed up with their subject. An
+      item's go once it leaves the trash for good; one whose bytes change (replaced, or
+      another file put in its place) keeps none (those of its old sound are no longer
+      given and are removed at the next tidy, when the library opens and hourly). A
+      recording's mix's and tracks' are of their sound as it was: the mix's of its
+      mixdown file (its path, size and time) or of the tracks summed (each track's files,
+      sizes and times), a track's of its files. Once that changes (a newer whole-length
+      mixdown lands in `Exports/`, the mixdown goes and the tracks are summed, a track's
+      file changes) it is no longer given nor listed, and the next tidy removes it (one
+      of a recording being made or fetched is given and kept as it is; one of a track
+      whose files aren't there now is not given but kept). A recording's transcripts
+      are read from its folder whenever its `Transcripts/` folder isn't as it was when
+      they were last read (the recording new in the library, back from the trash, moved,
+      or its folder copied in with them), so they are listed and given at once.
+    - The catalog: each item's `transcripts`, the languages it has one in (a
+      recording's: its mix's); a recording's facts (in the catalog and
+      `idn.library.recording`) have `transcripts` (its mix's) and each track's
+      `tracks[K].transcripts`.
+    - The changes feed: `transcript` events `{"id", "job", "track"?, "language",
+      "model", "state", "progress", "error", "by"}` as a job is queued, starts, goes
+      on (at most every 2 s) and ends; a transcript made or removed is the item's
+      `changed` with `"what": "transcripts"`.
+    - Settings, for a host: `lib.set_transcript_settings(TranscriptSettings {..})`
+      (checked; `transcript_settings()`): `queue` (jobs waiting or under way, 256; 1 to
+      10,000), `jobs_at_once` (with the transcriber, 1; 1 to 8), `bulk_max` (100; 1 to
+      1,000), `language` (`en`), `model` (none: the transcriber's default).
 - `join_own_site(dir, name, role)`: a service on the Site Manager's own machine (such as a host's library)
   joins the site as a member, approved at once, and gets its `Enrollment` (for
   `channel/1`). Its identity and certificate live in `dir`. After a site restore (or a
@@ -2297,8 +2618,8 @@ membership of the test's own. Several sites run side by side in one process.
   channel. Its library is the Node's media folder with the Node's index (the same
   lasting ids as `idn.library.*`): `thumb?id=`, `proxy?id=` and
   `lib_item`/`lib_move`/`lib_delete` take those ids; `GET proxy?id=` (and `HEAD`) is the
-  item's preview copy (`video/mp4`) with byte ranges: `206` with `Content-Range`, at most
-  8 MiB an answer, `416` for a range past its end, `404` when it has none;
+  item's preview copy (`video/mp4`) with byte ranges: a range asked for: `206` with `Content-Range`, at most
+  8 MiB an answer; none: `200` with the whole copy, `416` for a range past its end, `404` when it has none;
   `lib_previews {on?, height?, kbps?}` → `{ok, previews}` changes the copies' settings;
   `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
   refused while a program holds it in use unless `confirm` types back its file's name

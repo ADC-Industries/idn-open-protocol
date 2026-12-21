@@ -314,6 +314,17 @@ fn a_snapshot_is_one_set_in_parts() {
             .iter()
             .any(|v| v.name == "sql/silos/state" && v.value == "ok")
     );
+    // The figures go with the state.
+    let runs: Vec<Json> = out
+        .values
+        .lock_ok()
+        .iter()
+        .filter(|v| v.name == "sql/silos/run")
+        .map(|v| v.value.clone())
+        .collect();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["rows"], json!(e.states()["silos"].rows));
+    assert!(runs[0]["last_ok_ms"].as_i64().unwrap() > 0);
     // An empty result is still a (empty) set: everything is gone.
     let empty = engine(
         c.clone(),

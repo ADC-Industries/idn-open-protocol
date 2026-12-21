@@ -7,13 +7,23 @@ version.workspace = true
 edition = "2024"
 publish = false
 
+[features]
+default = ["opus"]
+# Recordings decoded on the server (libopus, a C build with CMake: idn-voice-audio's
+# `opus`): each talk's waveform and loudness, and a time range exported as one WAV or Ogg
+# Opus file. Off, those calls answer 501 and recordings carry neither.
+opus = ["idn-voice-audio/opus"]
+
 [dependencies]
 idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
 idn-web = { path = "../idn-web", features = ["axum"] }
-# The sound frame's bytes, as the clients read them (one definition); no Opus (no C
-# build for the Site Manager).
+# The sound frame's bytes, as the clients read them (one definition); Opus coding with the
+# `opus` feature.
 idn-voice-audio = { path = "../idn-voice-audio", default-features = false, features = ["link"] }
+# Waveform pairs, loudness, the limiter and chapters: the desk's own, shared (no noise
+# suppression: plain Rust, no dependency).
+idn-dsp = { path = "../idn-dsp", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
 bytes = "1"
 idn-store = { path = "../idn-store" }

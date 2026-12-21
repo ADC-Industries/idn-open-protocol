@@ -134,6 +134,38 @@ impl Library {
             .ok_or_else(|| io::Error::other("no link"))
     }
 
+    /// Recording `id` described for a browser's player ([`kinds::RECORDING_PLAY`],
+    /// [`crate::play`]): `mode` `"tracks"` (none: the same) or `"mix"`, `per_s` the
+    /// waveforms' density in its links (none: the library's). Its links (its segments',
+    /// its waveforms') are good for [`LINK_LIFE`] and fetched over HTTP by the page.
+    pub fn recording_play(
+        &self,
+        id: &str,
+        mode: Option<&str>,
+        per_s: Option<u32>,
+    ) -> io::Result<Value> {
+        let mut v = json!({ "id": id });
+        if let Some(m) = mode {
+            v["mode"] = json!(m);
+        }
+        if let Some(p) = per_s {
+            v["per_s"] = json!(p);
+        }
+        self.ask_json(kinds::RECORDING_PLAY, v.to_string().as_bytes())
+    }
+
+    /// The waveform of track `track` (its id in [`recording_play`](Self::recording_play)'s
+    /// description, or `"mix"`) of recording `id` at `per_s` pairs a second (none: the
+    /// library's): `{"per_s", "pairs"}` as the browser's player takes it
+    /// ([`kinds::RECORDING_PEAKS`]).
+    pub fn recording_peaks(&self, id: &str, track: &str, per_s: Option<u32>) -> io::Result<Value> {
+        let mut v = json!({"id": id, "track": track});
+        if let Some(p) = per_s {
+            v["per_s"] = json!(p);
+        }
+        self.ask_json(kinds::RECORDING_PEAKS, v.to_string().as_bytes())
+    }
+
     /// Fetches file `file` of recording `id` to the file `to`, as [`fetch`](Self::fetch)
     /// does an item's (resumed, checked).
     pub fn recording_fetch(

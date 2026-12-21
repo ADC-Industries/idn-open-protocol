@@ -257,7 +257,8 @@ impl LibraryServer {
         let facts = self.known.facts.lock_ok();
         let ix = self.index.lock_ok();
         ix.items().find_map(|e| {
-            if e.kind == crate::recording::KIND {
+            // (An archived item's bytes aren't here: its thumbnail stays as it was.)
+            if e.kind == crate::recording::KIND || e.archived.is_some() {
                 return None;
             }
             let (size, mtime, f) = facts.get(&e.id)?;
@@ -309,7 +310,10 @@ impl LibraryServer {
     /// [`kinds::THUMB`] for a library that makes its thumbnails here: the JPEG of an item
     /// whose file is here.
     pub(super) fn thumb_answer(&self, id: &str) -> Result<Vec<u8>, String> {
-        self.path_of(id).ok_or("no such item")?;
+        // (An archived item's thumbnail too: it stays in the library.)
+        if self.path_of(id).is_none() && !self.is_archived(id) {
+            return Err("no such item".into());
+        }
         let file = self.thumbnail_file(id).ok_or("no thumbnail")?;
         std::fs::read(file).map_err(|_| "no thumbnail".to_owned())
     }
@@ -319,7 +323,9 @@ impl LibraryServer {
     /// it), as an IDN Node does for its library: `idn.library.link`,
     /// `idn.library.recording_link` and `idn.library.proxy` from this library then answer
     /// `{"url", "expires"}` (`"size"` too for a recording's file and a copy), and
-    /// `Library::link`, `recording_link` and `proxy_link` work. A link is
+    /// `Library::link`, `recording_link` and `proxy_link` work; `idn.library.recording_play`
+    /// describes a recording for a browser's player, its segments served here too
+    /// ([`crate::play`]). A link is
     /// `BASE/lib/TOKEN/NAME`, `base_url` (`http://HOST:PORT` as clients reach the listener;
     /// a path after it too) its start, its token 128 random bits good for
     /// [`LINK_LIFE`](crate::LINK_LIFE), answered with byte ranges ([`crate::links`]). Until
@@ -345,14 +351,36 @@ impl LibraryServer {
         }
         let l = Arc::new(crate::links::Links::new(base));
         let answers = l.clone();
+        // (A recording played in a browser: its segments by the tokens its descriptions
+        // gave, beside the play links.)
+        let playback = self.playback.clone();
         let w = idn_web::Server::default().start(
             listener,
-            Arc::new(move |r: idn_web::Request| answers.answer(&r)),
+            Arc::new(move |r: idn_web::Request| {
+                let path = answers.local(&r.path).to_owned();
+                playback
+                    .answer(&r, &path)
+                    .unwrap_or_else(|| answers.answer(&r))
+            }),
             self.work.stop.clone(),
         )?;
         *self.play.links_worker.lock_ok() = Some(w);
         *links = Some(l);
         Ok(())
+    }
+
+    /// A link to archived item `src` named `name` while this library serves links: read
+    /// from the bucket through the library as it is played. `{"url", "expires", "size"}`.
+    pub(super) fn archived_link_to(
+        &self,
+        name: &str,
+        src: crate::archive::ArchivedSource,
+    ) -> Option<Value> {
+        let links = self.play.links.lock_ok().clone()?;
+        let size = src.size();
+        let mut v = links.make_target(name, crate::links::Target::Archived(src));
+        v["size"] = json!(size);
+        Some(v)
     }
 
     /// A link to the file at `path` named `name` while this library serves links

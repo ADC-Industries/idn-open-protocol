@@ -4,6 +4,7 @@
 //! the recordings themselves are files in that folder (`record.rs`).
 
 use crate::model::{Channel, Handset, Person, Settings, UserSettings};
+use crate::transcripts::Transcript;
 use idn_common::sync::LockOk as _;
 use idn_store::{Table, Write};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,26 @@ const USERS: Table<str, [u8]> = Table::new("users");
 const HANDSETS: Table<str, [u8]> = Table::new("handsets");
 /// People the site's program signed in, by its id for them (§V.13).
 const PEOPLE: Table<str, [u8]> = Table::new("people");
+/// Recordings still to be sent to the site's bucket, by transmission id: marked in the
+/// write that indexes each one while a bucket is set, taken off once its upload is
+/// confirmed (or the recording is gone). What is marked is sent again after a restart.
+const CLIP_UPLOADS: Table<u64, [u8]> = Table::new("clip_uploads");
+/// Objects still to be removed from the site's bucket, by key: marked in the write that
+/// forgets their recording, taken off once the bucket confirms the removal.
+const CLIP_DELETES: Table<str, [u8]> = Table::new("clip_deletes");
+/// Who listened to which recording, by number ([`Listened`]): kept the site's
+/// `listened_keep_days`, also once the recording is gone.
+const LISTENED: Table<u64, [u8]> = Table::new("listened");
+/// SOS alerts, raised and acknowledged, by number ([`SosRecord`]): kept the site's
+/// `keep_days`.
+const SOS_LOG: Table<u64, [u8]> = Table::new("sos_log");
+/// Notes the site's program puts on the recordings' timeline, by number ([`Note`]): kept
+/// the site's `keep_days`.
+const NOTES: Table<u64, [u8]> = Table::new("notes");
+/// Transcripts of recordings ([`Transcript`]), one a language: the key is the recording's
+/// id (u64 BE) then the language's code. Removed with their recording (in the same write),
+/// kept as long as it is.
+const TRANSCRIPTS: Table<[u8], [u8]> = Table::new("transcripts");
 
 /// Every table of Voice's store, for a program moving an old `voice.redb` into its own
 /// store (`idn_store::snapshot::move_from_redb`).
@@ -34,6 +55,12 @@ pub const TABLES: &[&dyn idn_store::snapshot::AnyTable] = &[
     &USERS,
     &HANDSETS,
     &PEOPLE,
+    &CLIP_UPLOADS,
+    &CLIP_DELETES,
+    &LISTENED,
+    &SOS_LOG,
+    &NOTES,
+    &TRANSCRIPTS,
 ];
 
 fn db_err(e: impl std::fmt::Display) -> io::Error {
@@ -61,10 +88,22 @@ pub struct Message {
     /// Who sent it when that isn't `from` (a handset's key, `driver:…`, §V.13.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_id: Option<String>,
+    /// The handset's id, when a handset sent it (`handset` is its name then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handset_id: Option<String>,
+}
+
+/// A recording's waveform: a (lowest, highest) pair of signed bytes (full scale ±127) for
+/// every `48000 / per_s` samples of its sound, base64 (low, high, low, high, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peaks {
+    /// Pairs a second.
+    pub per_s: u32,
+    pub pairs: String,
 }
 
 /// A recorded transmission (§V.7).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Transmission {
     pub id: u64,
     /// The channel it went into, or none for a user's own (instant talk, a call).
@@ -84,6 +123,135 @@ pub struct Transmission {
     /// Who talked when that isn't `from` (a handset's key, `driver:…`, §V.13.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_id: Option<String>,
+    /// Its sound's object in the site's bucket (an Ogg Opus file), set once the upload is
+    /// confirmed; none while its sound is on this machine's disk only. Kept, not worked
+    /// out again: the key names the channel as it was called then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    /// That object's size, bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_bytes: Option<u64>,
+    /// The handset's id, when a handset talked (`handset` is its name as it was then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handset_id: Option<String>,
+    /// Its waveform, made once its talk ended (or when asked, for one from before).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peaks: Option<Peaks>,
+    /// Its integrated loudness, LUFS (one decimal); none for silence, or a talk shorter
+    /// than 400 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_db: Option<f32>,
+    /// Kept whatever the retention, and not removed until unprotected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+    /// Who protected it, and when (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_ms: Option<i64>,
+    /// Whether its waveform and loudness were worked out (`loudness_db` may be none for
+    /// silence all the same).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub analysed: bool,
+    /// The languages of the transcripts kept of it, sorted (each in [`Store::transcript`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcripts: Vec<String>,
+}
+
+/// One time a person listened to a recording, as the site's program reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listened {
+    /// Its number in the log.
+    pub seq: u64,
+    /// The recording (which may be gone since).
+    pub id: u64,
+    pub who: String,
+    pub at_ms: i64,
+    /// How much of it was played, ms, when the program said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+}
+
+/// Which listens [`Store::listened`] gives: newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListenedPick {
+    pub id: Option<u64>,
+    pub who: Option<String>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    /// Only numbers below this (paging back).
+    pub before: Option<u64>,
+    pub limit: usize,
+}
+
+/// An SOS alert as kept: raised, and acknowledged once it is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SosRecord {
+    /// Its number in the log (alerts' own numbers start again with each start).
+    pub key: u64,
+    /// The alert's number while it was open.
+    pub alert: u64,
+    pub handset_id: String,
+    /// The handset's name then.
+    pub handset: String,
+    /// Who pressed it (its driver's name, or the handset's).
+    pub from: String,
+    /// ... for good: `driver:…` or `handset:…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    pub first_ms: i64,
+    /// Its last press.
+    pub time_ms: i64,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// When it was acknowledged, and by whom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// A note the site's program put on the recordings' timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: u64,
+    /// `note`, or the program's own word for it.
+    pub kind: String,
+    pub at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u32>,
+    /// Who put it there.
+    pub by: String,
+    pub made_ms: i64,
+}
+
+/// Who a message is from: `from` the name shown (a handset's driver's), `from_id` their
+/// key, `handset` the handset's name and `handset_id` its id.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sender<'a> {
+    pub from: &'a str,
+    pub from_id: Option<&'a str>,
+    pub handset: Option<&'a str>,
+    pub handset_id: Option<&'a str>,
+}
+
+/// What [`Store::remove_unprotected`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Removal {
+    /// Removed: what it was.
+    Gone(Box<Transmission>),
+    /// Kept: it is protected.
+    Protected,
+    /// There was none.
+    Missing,
 }
 
 /// Which transmissions [`Store::transmissions`] gives.
@@ -131,18 +299,40 @@ pub fn in_channel(id: u32) -> String {
     format!("c:{id}")
 }
 
+/// A transcript's key: its recording's id, then its language.
+fn transcript_key(id: u64, language: &str) -> Vec<u8> {
+    let mut k = id.to_be_bytes().to_vec();
+    k.extend_from_slice(language.as_bytes());
+    k
+}
+
+/// The keys of every transcript of recording `id`: from its id to the next one's.
+fn transcripts_of_key(id: u64) -> ([u8; 8], [u8; 8]) {
+    (id.to_be_bytes(), id.saturating_add(1).to_be_bytes())
+}
+
 pub struct Store {
     kv: idn_store::Store,
     /// The next message and transmission numbers, given here at once; written down with
     /// what has them.
     next_message: AtomicU64,
     next_transmission: AtomicU64,
+    /// The next SOS record's number ([`SosRecord::key`]), given at once.
+    next_sos: AtomicU64,
     /// The writer: messages and transmissions are written down on a thread of their own,
     /// so that a talk's start or end or a message never waits for the disk in the hub's
     /// lock; what reads them waits for what was handed in before.
     writer: Mutex<Option<mpsc::Sender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Told each recording the writer indexed, once written ([`Store::on_recorded`]).
+    recorded: Recorded,
+    /// Told it too, whatever the store of the sound ([`Store::on_indexed`]).
+    indexed: Recorded,
 }
+
+/// What is told of each recording indexed: its id. Set once; while it is, each recording
+/// is also marked to be sent to the bucket (`CLIP_UPLOADS`) in the write that indexes it.
+type Recorded = std::sync::Arc<std::sync::OnceLock<Box<dyn Fn(u64) + Send + Sync>>>;
 
 /// What the writer does.
 enum Job {
@@ -153,12 +343,21 @@ enum Job {
     /// A transmission whose recording is still being written: run (outside the write)
     /// to wait for it, the transmission to keep or none.
     Recorded(Box<dyn FnOnce() -> Option<Transmission> + Send>),
+    /// An SOS record: its number, its value.
+    Sos(u64, Vec<u8>),
     /// Answered once everything handed in before is written.
     Flush(mpsc::SyncSender<()>),
 }
 
-/// The writer's loop: each batch of jobs waiting in one transaction.
-fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>, log_name: Option<&str>) {
+/// The writer's loop: each batch of jobs waiting in one transaction. Recordings indexed
+/// are told to [`Store::on_recorded`]'s hook once the transaction is written.
+fn write_jobs(
+    kv: &idn_store::Store,
+    rx: &mpsc::Receiver<Job>,
+    log_name: Option<&str>,
+    recorded: &Recorded,
+    told: &Recorded,
+) {
     while let Ok(first) = rx.recv() {
         let mut jobs = vec![first];
         while jobs.len() < 256 {
@@ -168,17 +367,20 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>, log_name: Option<
             }
         }
         // Recordings waited for before the write, so no transaction stays open on them.
+        let mut indexed: Vec<u64> = Vec::new();
         let mut jobs: Vec<Job> = jobs
             .into_iter()
             .filter_map(|j| match j {
                 Job::Recorded(wait) => {
                     let t = wait()?;
                     let v = serde_json::to_vec(&t).ok()?;
+                    indexed.push(t.id);
                     Some(Job::Transmission(t.id, v))
                 }
                 j => Some(j),
             })
             .collect();
+        let hook = recorded.get();
         let mut answers = Vec::new();
         let r = kv.write(|w| {
             let stored = |w: &Write<'_>, k: &str| meta_u64(w.get(META, k).ok().flatten());
@@ -196,18 +398,43 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>, log_name: Option<
                             w.insert(META, "next_transmission", (id + 1).to_le_bytes().as_slice())?;
                         }
                     }
+                    Job::Sos(key, v) => {
+                        w.insert(SOS_LOG, &key, v.as_slice())?;
+                        if stored(w, "next_sos") <= key {
+                            w.insert(META, "next_sos", (key + 1).to_le_bytes().as_slice())?;
+                        }
+                    }
                     Job::Flush(a) => answers.push(a),
                     // (Made into a `Transmission` or dropped above.)
                     Job::Recorded(_) => {}
                 }
             }
+            // A bucket set: each recording indexed now is marked to be sent, in this same
+            // write (sent again after a restart until its upload is confirmed).
+            if hook.is_some() {
+                for id in &indexed {
+                    w.insert(CLIP_UPLOADS, id, &[][..])?;
+                }
+            }
             Ok(())
         });
-        if let Err(e) = r {
-            crate::log_as(
+        match r {
+            Err(e) => crate::log_as(
                 log_name,
                 &format!("voice: writing messages and recordings: {e}"),
-            );
+            ),
+            Ok(()) => {
+                if let Some(h) = hook {
+                    for id in &indexed {
+                        h(*id);
+                    }
+                }
+                if let Some(h) = told.get() {
+                    for id in &indexed {
+                        h(*id);
+                    }
+                }
+            }
         }
         for a in answers {
             let _ = a.send(());
@@ -235,24 +462,55 @@ impl Store {
             w.create_table(TRANSMISSIONS)?;
             w.create_table(USERS)?;
             w.create_table(HANDSETS)?;
-            w.create_table(PEOPLE)
+            w.create_table(PEOPLE)?;
+            w.create_table(CLIP_UPLOADS)?;
+            w.create_table(CLIP_DELETES)?;
+            w.create_table(LISTENED)?;
+            w.create_table(SOS_LOG)?;
+            w.create_table(NOTES)?;
+            w.create_table(TRANSCRIPTS)
         })?;
-        let (next_message, next_transmission) = kv.read(|r| {
+        let (next_message, next_transmission, next_sos) = kv.read(|r| {
             let get = |k: &str| -> io::Result<u64> { Ok(meta_u64(r.get(META, k)?).max(1)) };
-            Ok((get("next_message")?, get("next_transmission")?))
+            Ok((
+                get("next_message")?,
+                get("next_transmission")?,
+                get("next_sos")?,
+            ))
         })?;
         let (tx, rx) = mpsc::channel();
         let d = kv.clone();
+        let recorded: Recorded = Default::default();
+        let indexed: Recorded = Default::default();
+        let (to_send, to_tell) = (recorded.clone(), indexed.clone());
         let thread = std::thread::Builder::new()
             .name("idn-voice-store".into())
-            .spawn(move || write_jobs(&d, &rx, log_name.as_deref()))?;
+            .spawn(move || write_jobs(&d, &rx, log_name.as_deref(), &to_send, &to_tell))?;
         Ok(Store {
             kv,
             next_message: AtomicU64::new(next_message),
             next_transmission: AtomicU64::new(next_transmission),
+            next_sos: AtomicU64::new(next_sos),
             writer: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
+            recorded,
+            indexed,
         })
+    }
+
+    /// `f` is told each recording's id once its entry is written (on the store's writer
+    /// thread: it must not wait), and from now on each recording indexed is marked to be
+    /// sent to the bucket in the same write ([`Store::clip_uploads`]). Set once (a second
+    /// call does nothing): when the recordings go to a bucket.
+    pub fn on_recorded(&self, f: impl Fn(u64) + Send + Sync + 'static) {
+        let _ = self.recorded.set(Box::new(f));
+    }
+
+    /// `f` is told each recording's id once its entry is written, wherever its sound is
+    /// kept (on the store's writer thread: it must not wait). Set once: the recordings'
+    /// waveform and loudness are made from it.
+    pub fn on_indexed(&self, f: impl Fn(u64) + Send + Sync + 'static) {
+        let _ = self.indexed.set(Box::new(f));
     }
 
     fn hand(&self, j: Job) {
@@ -395,20 +653,31 @@ impl Store {
         text: &str,
         time_ms: i64,
     ) -> io::Result<Message> {
-        self.add_message_by(conv, from, None, None, text, time_ms)
+        self.add_message_by(
+            conv,
+            &Sender {
+                from,
+                ..Default::default()
+            },
+            text,
+            time_ms,
+        )
     }
 
-    /// [`add_message`](Self::add_message) from a handset (`from` its driver's name shown,
-    /// `from_id` its key, §V.13).
+    /// [`add_message`](Self::add_message) from a handset ([`Sender`], §V.13).
     pub fn add_message_by(
         &self,
         conv: &str,
-        from: &str,
-        from_id: Option<&str>,
-        handset: Option<&str>,
+        by: &Sender<'_>,
         text: &str,
         time_ms: i64,
     ) -> io::Result<Message> {
+        let Sender {
+            from,
+            from_id,
+            handset,
+            handset_id,
+        } = *by;
         let seq = self.next_message.fetch_add(1, Ordering::Relaxed);
         let m = Message {
             seq,
@@ -418,6 +687,7 @@ impl Store {
             time_ms,
             handset: handset.map(str::to_owned),
             from_id: from_id.map(str::to_owned),
+            handset_id: handset_id.map(str::to_owned),
         };
         let mut k = conv.as_bytes().to_vec();
         k.push(0);
@@ -535,33 +805,535 @@ impl Store {
         Ok(out)
     }
 
-    pub fn remove_transmission(&self, id: u64) -> io::Result<()> {
+    /// Forgets transmission `id`: what it was, if it was there. Its mark to be sent to the
+    /// bucket and its transcripts go with it, and its object there, if it has one, is
+    /// marked to be removed ([`Store::clip_deletes`]), in the same write.
+    pub fn remove_transmission(&self, id: u64) -> io::Result<Option<Transmission>> {
         self.flush();
-        self.kv.write(|w| w.remove(TRANSMISSIONS, &id).map(|_| ()))
+        self.kv.write(|w| {
+            let gone = w
+                .remove(TRANSMISSIONS, &id)?
+                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
+            w.remove(CLIP_UPLOADS, &id)?;
+            let (lo, hi) = transcripts_of_key(id);
+            w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
+            if let Some(key) = gone.as_ref().and_then(|t| t.object.as_deref()) {
+                w.insert(CLIP_DELETES, key, &[][..])?;
+            }
+            Ok(gone)
+        })
     }
 
-    /// Forgets messages and transmissions older than `before_ms`; the transmissions' ids
-    /// (their files are the caller's to delete).
-    pub fn prune(&self, before_ms: i64) -> io::Result<Vec<u64>> {
+    /// Forgets transmission `id` as [`remove_transmission`](Self::remove_transmission)
+    /// does, unless it is protected.
+    pub fn remove_unprotected(&self, id: u64) -> io::Result<Removal> {
+        self.flush();
+        self.kv.write(|w| {
+            let Some(t) = w
+                .get(TRANSMISSIONS, &id)?
+                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
+            else {
+                return Ok(Removal::Missing);
+            };
+            if t.protected {
+                return Ok(Removal::Protected);
+            }
+            w.remove(TRANSMISSIONS, &id)?;
+            w.remove(CLIP_UPLOADS, &id)?;
+            let (lo, hi) = transcripts_of_key(id);
+            w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
+            if let Some(key) = t.object.as_deref() {
+                w.insert(CLIP_DELETES, key, &[][..])?;
+            }
+            Ok(Removal::Gone(Box::new(t)))
+        })
+    }
+
+    /// Changes transmission `id`'s entry in one write: what it is now, or none when there
+    /// is none.
+    fn change_transmission(
+        &self,
+        id: u64,
+        f: impl FnOnce(&mut Transmission),
+    ) -> io::Result<Option<Transmission>> {
+        self.flush();
+        self.kv.write(|w| {
+            let Some(mut t) = w
+                .get(TRANSMISSIONS, &id)?
+                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
+            else {
+                return Ok(None);
+            };
+            f(&mut t);
+            let v = serde_json::to_vec(&t).map_err(db_err)?;
+            w.insert(TRANSMISSIONS, &id, v.as_slice())?;
+            Ok(Some(t))
+        })
+    }
+
+    /// Transmission `id`'s waveform and loudness, worked out: kept in its entry (`false`
+    /// when the entry is gone).
+    pub fn set_analysis(
+        &self,
+        id: u64,
+        peaks: Option<Peaks>,
+        loudness_db: Option<f32>,
+    ) -> io::Result<bool> {
+        let t = self.change_transmission(id, |t| {
+            t.peaks = peaks;
+            t.loudness_db = loudness_db;
+            t.analysed = true;
+        })?;
+        Ok(t.is_some())
+    }
+
+    /// Protects transmission `id` (`by` who, at what ms) or (none) unprotects it: its
+    /// entry as it is now, or none when there is none.
+    pub fn set_protected(
+        &self,
+        id: u64,
+        by: Option<(&str, i64)>,
+    ) -> io::Result<Option<Transmission>> {
+        self.change_transmission(id, |t| match by {
+            Some((who, ms)) => {
+                t.protected = true;
+                t.protected_by = Some(who.to_owned());
+                t.protected_ms = Some(ms);
+            }
+            None => {
+                t.protected = false;
+                t.protected_by = None;
+                t.protected_ms = None;
+            }
+        })
+    }
+
+    /// Forgets messages, transmissions (with their transcripts), SOS records and notes older
+    /// than `before_ms` (protected transmissions stay): the transmissions' ids and their objects in the
+    /// bucket (their files are the caller's to delete; their objects are marked to be
+    /// removed, [`Store::clip_deletes`], in the same write).
+    pub fn prune(&self, before_ms: i64) -> io::Result<Vec<(u64, Option<String>)>> {
         self.flush();
         self.kv.write(|w| {
             let mut gone = Vec::new();
             // A record that doesn't read as a transmission is kept (it names no file).
             w.retain(TRANSMISSIONS, |id, v| {
-                let old =
-                    serde_json::from_slice::<Transmission>(v).is_ok_and(|x| x.end_ms < before_ms);
-                if old {
-                    gone.push(*id);
+                let old = serde_json::from_slice::<Transmission>(v)
+                    .ok()
+                    .filter(|x| x.end_ms < before_ms && !x.protected);
+                match old {
+                    Some(x) => {
+                        gone.push((*id, x.object));
+                        false
+                    }
+                    None => true,
                 }
-                !old
             })?;
+            for (id, object) in &gone {
+                w.remove(CLIP_UPLOADS, id)?;
+                let (lo, hi) = transcripts_of_key(*id);
+                w.remove_range(TRANSCRIPTS, lo.as_slice()..hi.as_slice())?;
+                if let Some(key) = object {
+                    w.insert(CLIP_DELETES, key.as_str(), &[][..])?;
+                }
+            }
             w.retain(MESSAGES, |_, v| {
                 serde_json::from_slice::<Message>(v)
                     .map(|x| x.time_ms >= before_ms)
                     .unwrap_or(false)
             })?;
+            w.retain(SOS_LOG, |_, v| {
+                serde_json::from_slice::<SosRecord>(v)
+                    .map(|x| x.ack_ms.unwrap_or(x.time_ms).max(x.time_ms) >= before_ms)
+                    .unwrap_or(false)
+            })?;
+            w.retain(NOTES, |_, v| {
+                serde_json::from_slice::<Note>(v)
+                    .map(|x| x.end_ms.unwrap_or(x.at_ms).max(x.at_ms) >= before_ms)
+                    .unwrap_or(false)
+            })?;
             Ok(gone)
         })
+    }
+
+    /// Messages sent from `since_ms` until before `until_ms`, oldest first: a channel's
+    /// only, or every conversation's.
+    pub fn messages_between(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        channel: Option<u32>,
+    ) -> io::Result<Vec<Message>> {
+        self.flush();
+        let (lo, hi) = match channel {
+            Some(c) => {
+                let conv = in_channel(c);
+                let mut lo = conv.as_bytes().to_vec();
+                lo.push(0);
+                let mut hi = conv.into_bytes();
+                hi.push(1);
+                (Some(lo), Some(hi))
+            }
+            None => (None, None),
+        };
+        use std::ops::Bound;
+        let range = (
+            lo.as_deref().map_or(Bound::Unbounded, Bound::Included),
+            hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(MESSAGES, range, false, |_, v| {
+                if let Ok(m) = serde_json::from_slice::<Message>(&v)
+                    && m.time_ms >= since_ms
+                    && m.time_ms < until_ms
+                {
+                    out.push(m);
+                }
+                Ok(true)
+            })
+        })?;
+        out.sort_by_key(|m| (m.time_ms, m.seq));
+        Ok(out)
+    }
+
+    // ---- who listened to what
+
+    /// `who` listened to recording `id` (`ms` of it, when said) at `at_ms`: numbered and
+    /// written at once.
+    pub fn add_listened(
+        &self,
+        id: u64,
+        who: &str,
+        at_ms: i64,
+        ms: Option<u64>,
+    ) -> io::Result<Listened> {
+        self.kv.write(|w| {
+            let seq = meta_u64(w.get(META, "next_listened")?).max(1);
+            let l = Listened {
+                seq,
+                id,
+                who: who.to_owned(),
+                at_ms,
+                ms,
+            };
+            let v = serde_json::to_vec(&l).map_err(db_err)?;
+            w.insert(LISTENED, &seq, v.as_slice())?;
+            w.insert(META, "next_listened", (seq + 1).to_le_bytes().as_slice())?;
+            Ok(l)
+        })
+    }
+
+    /// The listens `pick` names, newest first (numbers grow with time).
+    pub fn listened(&self, pick: &ListenedPick) -> io::Result<Vec<Listened>> {
+        use std::ops::Bound;
+        let below = pick.before.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut out = Vec::new();
+        if pick.limit == 0 {
+            return Ok(out);
+        }
+        self.kv.read(|r| {
+            r.scan(LISTENED, (Bound::Unbounded, below), true, |_, v| {
+                let Ok(l) = serde_json::from_slice::<Listened>(&v) else {
+                    return Ok(true);
+                };
+                if pick.since_ms.is_some_and(|s| l.at_ms < s) {
+                    return Ok(false);
+                }
+                let keep = pick.until_ms.is_none_or(|u| l.at_ms < u)
+                    && pick.id.is_none_or(|id| l.id == id)
+                    && pick.who.as_deref().is_none_or(|who| l.who == who);
+                if keep {
+                    out.push(l);
+                }
+                Ok(out.len() < pick.limit)
+            })
+        })?;
+        Ok(out)
+    }
+
+    /// Forgets listens before `before_ms`; how many went.
+    pub fn prune_listened(&self, before_ms: i64) -> io::Result<u64> {
+        self.kv.write(|w| {
+            w.retain(LISTENED, |_, v| {
+                serde_json::from_slice::<Listened>(v)
+                    .map(|x| x.at_ms >= before_ms)
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    // ---- the SOS log
+
+    /// A number for a new SOS record, given at once.
+    pub fn next_sos(&self) -> u64 {
+        self.next_sos.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// An SOS record as it is now (raised, pressed again, acknowledged): written down by
+    /// the writer, never waited for.
+    pub fn put_sos(&self, r: &SosRecord) {
+        if let Ok(v) = serde_json::to_vec(r) {
+            self.hand(Job::Sos(r.key, v));
+        }
+    }
+
+    /// The SOS records open at some time from `since_ms` until before `until_ms` (from
+    /// their first press to their acknowledgement, or their last press while open), by
+    /// first press.
+    pub fn sos_records(&self, since_ms: i64, until_ms: i64) -> io::Result<Vec<SosRecord>> {
+        self.flush();
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(SOS_LOG, .., false, |_, v| {
+                if let Ok(x) = serde_json::from_slice::<SosRecord>(&v) {
+                    let end = x.ack_ms.unwrap_or(x.time_ms).max(x.first_ms);
+                    if x.first_ms < until_ms && end >= since_ms {
+                        out.push(x);
+                    }
+                }
+                Ok(true)
+            })
+        })?;
+        out.sort_by_key(|x| (x.first_ms, x.key));
+        Ok(out)
+    }
+
+    // ---- notes on the timeline
+
+    /// A note, numbered and written at once (its `id` is set here).
+    pub fn add_note(&self, mut n: Note) -> io::Result<Note> {
+        self.kv.write(|w| {
+            let id = meta_u64(w.get(META, "next_note")?).max(1);
+            n.id = id;
+            let v = serde_json::to_vec(&n).map_err(db_err)?;
+            w.insert(NOTES, &id, v.as_slice())?;
+            w.insert(META, "next_note", (id + 1).to_le_bytes().as_slice())?;
+            Ok(n)
+        })
+    }
+
+    /// Forgets note `id`: whether it was there.
+    pub fn remove_note(&self, id: u64) -> io::Result<bool> {
+        self.kv.write(|w| w.remove(NOTES, &id).map(|v| v.is_some()))
+    }
+
+    /// The notes from `since_ms` until before `until_ms` (any part of them), by time.
+    pub fn notes(&self, since_ms: i64, until_ms: i64) -> io::Result<Vec<Note>> {
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(NOTES, .., false, |_, v| {
+                if let Ok(x) = serde_json::from_slice::<Note>(&v) {
+                    let end = x.end_ms.unwrap_or(x.at_ms).max(x.at_ms);
+                    if x.at_ms < until_ms && end >= since_ms {
+                        out.push(x);
+                    }
+                }
+                Ok(true)
+            })
+        })?;
+        out.sort_by_key(|x| (x.at_ms, x.id));
+        Ok(out)
+    }
+
+    // ---- transcripts (§V.7)
+
+    /// Keeps `t` as recording `id`'s transcript in its language (replacing one there was),
+    /// its language listed in the recording's entry, in one write. `false` when the
+    /// recording is gone (removed while its transcript was made): nothing is kept then.
+    pub fn put_transcript(&self, id: u64, t: &Transcript) -> io::Result<bool> {
+        self.flush();
+        let v = serde_json::to_vec(t).map_err(db_err)?;
+        self.kv.write(|w| {
+            let Some(mut x) = w
+                .get(TRANSMISSIONS, &id)?
+                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
+            else {
+                return Ok(false);
+            };
+            w.insert(
+                TRANSCRIPTS,
+                transcript_key(id, &t.language).as_slice(),
+                v.as_slice(),
+            )?;
+            if !x.transcripts.contains(&t.language) {
+                x.transcripts.push(t.language.clone());
+                x.transcripts.sort();
+                let e = serde_json::to_vec(&x).map_err(db_err)?;
+                w.insert(TRANSMISSIONS, &id, e.as_slice())?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Recording `id`'s transcript in `language`, if one is kept.
+    pub fn transcript(&self, id: u64, language: &str) -> io::Result<Option<Transcript>> {
+        Ok(self
+            .kv
+            .read(|r| r.get(TRANSCRIPTS, transcript_key(id, language).as_slice()))?
+            .and_then(|v| serde_json::from_slice(&v).ok()))
+    }
+
+    /// Every transcript kept of recording `id`, by language.
+    pub fn transcripts_of(&self, id: u64) -> io::Result<Vec<Transcript>> {
+        let (lo, hi) = transcripts_of_key(id);
+        let rows = self
+            .kv
+            .read(|r| r.range(TRANSCRIPTS, lo.as_slice()..hi.as_slice(), usize::MAX))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+            .collect())
+    }
+
+    /// Forgets recording `id`'s transcript in `language`, or (none) all of them, and takes
+    /// them off its entry, in one write: the languages forgotten, or none when there is no
+    /// such recording.
+    pub fn remove_transcripts(
+        &self,
+        id: u64,
+        language: Option<&str>,
+    ) -> io::Result<Option<Vec<String>>> {
+        self.flush();
+        self.kv.write(|w| {
+            let Some(mut x) = w
+                .get(TRANSMISSIONS, &id)?
+                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok())
+            else {
+                return Ok(None);
+            };
+            let (lo, hi) = transcripts_of_key(id);
+            let mut gone = Vec::new();
+            for (k, _) in w.range(TRANSCRIPTS, lo.as_slice()..hi.as_slice(), usize::MAX)? {
+                let lang = String::from_utf8_lossy(k.get(8..).unwrap_or_default()).into_owned();
+                if language.is_none_or(|l| l == lang) {
+                    w.remove(TRANSCRIPTS, k.as_slice())?;
+                    gone.push(lang);
+                }
+            }
+            let before = x.transcripts.len();
+            x.transcripts
+                .retain(|l| language.is_some_and(|one| one != l));
+            if x.transcripts.len() != before {
+                let e = serde_json::to_vec(&x).map_err(db_err)?;
+                w.insert(TRANSMISSIONS, &id, e.as_slice())?;
+            }
+            Ok(Some(gone))
+        })
+    }
+
+    /// The transmissions `pick` names that match `keep` and have a transcript `found` takes,
+    /// each with those transcripts: at most [`Pick::limit`] transmissions, newest first in
+    /// the scan, in the order `pick` asks. One read: the transcripts are read only for the
+    /// transmissions that have any.
+    pub fn search_transcripts(
+        &self,
+        pick: &Pick,
+        keep: impl Fn(&Transmission) -> bool,
+        found: impl Fn(&Transcript) -> bool,
+    ) -> io::Result<Vec<(Transmission, Vec<Transcript>)>> {
+        use std::ops::Bound;
+        self.flush();
+        let mut out = Vec::new();
+        if pick.limit == 0 {
+            return Ok(out);
+        }
+        let below = pick
+            .before_id
+            .as_ref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        self.kv.read(|r| {
+            r.scan(TRANSMISSIONS, (Bound::Unbounded, below), true, |_, v| {
+                let Ok(x) = serde_json::from_slice::<Transmission>(&v) else {
+                    return Ok(true);
+                };
+                if x.start_ms < pick.since_ms {
+                    return Ok(false);
+                }
+                if x.transcripts.is_empty()
+                    || pick.until_ms.is_some_and(|u| x.start_ms >= u)
+                    || !keep(&x)
+                {
+                    return Ok(true);
+                }
+                let (lo, hi) = transcripts_of_key(x.id);
+                let hits: Vec<Transcript> = r
+                    .range(TRANSCRIPTS, lo.as_slice()..hi.as_slice(), usize::MAX)?
+                    .into_iter()
+                    .filter_map(|(_, t)| serde_json::from_slice::<Transcript>(&t).ok())
+                    .filter(|t| found(t))
+                    .collect();
+                if !hits.is_empty() {
+                    out.push((x, hits));
+                }
+                Ok(out.len() < pick.limit)
+            })
+        })?;
+        if !pick.newest_first {
+            out.reverse();
+        }
+        Ok(out)
+    }
+
+    // ---- the site's bucket (§V.7)
+
+    /// The recordings marked to be sent to the bucket, oldest first.
+    pub fn clip_uploads(&self) -> io::Result<Vec<u64>> {
+        self.flush();
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(CLIP_UPLOADS, .., false, |id, _| {
+                out.push(id);
+                Ok(true)
+            })
+        })?;
+        Ok(out)
+    }
+
+    /// The objects marked to be removed from the bucket.
+    pub fn clip_deletes(&self) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        self.kv.read(|r| {
+            r.scan(CLIP_DELETES, .., false, |key, _| {
+                out.push(key);
+                Ok(true)
+            })
+        })?;
+        Ok(out)
+    }
+
+    /// Transmission `id`'s sound is in the bucket, at `key` (`bytes` long): its entry says
+    /// so and its mark to be sent is taken off, in one write. `false` when the entry is
+    /// gone meanwhile (removed while it was sent): the object is marked to be removed
+    /// then.
+    pub fn set_object(&self, id: u64, key: &str, bytes: u64) -> io::Result<bool> {
+        self.flush();
+        self.kv.write(|w| {
+            w.remove(CLIP_UPLOADS, &id)?;
+            let found = w
+                .get(TRANSMISSIONS, &id)?
+                .and_then(|v| serde_json::from_slice::<Transmission>(&v).ok());
+            let Some(mut t) = found else {
+                w.insert(CLIP_DELETES, key, &[][..])?;
+                return Ok(false);
+            };
+            t.object = Some(key.to_owned());
+            t.object_bytes = Some(bytes);
+            let v = serde_json::to_vec(&t).map_err(db_err)?;
+            w.insert(TRANSMISSIONS, &id, v.as_slice())?;
+            Ok(true)
+        })
+    }
+
+    /// Transmission `id` needs no sending (gone, sent already, nothing to send): its mark
+    /// taken off.
+    pub fn clip_upload_done(&self, id: u64) -> io::Result<()> {
+        self.kv.write(|w| w.remove(CLIP_UPLOADS, &id).map(|_| ()))
+    }
+
+    /// The object at `key` is gone from the bucket: its mark taken off.
+    pub fn clip_delete_done(&self, key: &str) -> io::Result<()> {
+        self.kv.write(|w| w.remove(CLIP_DELETES, key).map(|_| ()))
     }
 }
 
@@ -599,6 +1371,9 @@ mod tests {
             frames: 3,
             handset: None,
             from_id: None,
+            object: None,
+            object_bytes: None,
+            ..Default::default()
         };
         {
             let s = Store::open(&d, None).unwrap();
@@ -677,6 +1452,9 @@ mod tests {
             frames: 50,
             handset: Some("Truck 12".into()),
             from_id: Some("driver:D1".into()),
+            object: None,
+            object_bytes: None,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(s.transmissions_since(4000, 10, |_| true).unwrap().len(), 1);
@@ -685,7 +1463,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(s.prune(7000).unwrap(), vec![id]);
+        assert_eq!(s.prune(7000).unwrap(), vec![(id, None)]);
         assert!(s.history(&in_channel(1), 10).unwrap().is_empty());
         drop(s);
         let s = Store::open(&d, None).unwrap();
@@ -739,6 +1517,9 @@ mod tests {
                 frames: 1,
                 handset: None,
                 from_id: None,
+                object: None,
+                object_bytes: None,
+                ..Default::default()
             })
             .unwrap();
         }
@@ -776,5 +1557,81 @@ mod tests {
         assert_eq!(ids(window, true), [4, 6]);
         assert_eq!(ids(three, true), [6, 8, 10]);
         drop(s);
+    }
+
+    /// SOS records (raised, then acknowledged), notes, messages by range and channel, and
+    /// listens: kept, read back, pruned, and numbered on after a restart.
+    #[test]
+    fn sos_notes_messages_and_listens_are_kept() {
+        let d = dir("timeline");
+        let s = Store::open(&d, None).unwrap();
+        let key = s.next_sos();
+        let mut r = SosRecord {
+            key,
+            alert: 1,
+            handset_id: "H1".into(),
+            handset: "Truck 3".into(),
+            from: "Dan".into(),
+            from_id: Some("driver:D1".into()),
+            driver: Some("D1".into()),
+            first_ms: 1000,
+            time_ms: 1000,
+            count: 1,
+            position: None,
+            text: String::new(),
+            ack_ms: None,
+            by: None,
+        };
+        s.put_sos(&r);
+        r.ack_ms = Some(3000);
+        r.by = Some("ann".into());
+        s.put_sos(&r);
+        assert_eq!(s.sos_records(0, i64::MAX).unwrap(), [r.clone()]);
+        assert_eq!(s.sos_records(2500, 2600).unwrap().len(), 1);
+        assert!(s.sos_records(3001, i64::MAX).unwrap().is_empty());
+        let note = |at_ms| Note {
+            id: 0,
+            kind: "note".into(),
+            at_ms,
+            end_ms: None,
+            text: "x".into(),
+            channel: Some(1),
+            by: "ann".into(),
+            made_ms: 0,
+        };
+        let n = s.add_note(note(2000)).unwrap();
+        assert_eq!(n.id, 1);
+        assert_eq!(s.notes(0, 5000).unwrap(), std::slice::from_ref(&n));
+        assert!(s.notes(2001, 5000).unwrap().is_empty());
+        s.add_message("c:1", "ann", "hi", 1500).unwrap();
+        s.add_message("c:2", "ann", "there", 1600).unwrap();
+        s.add_message(&direct("ann", "bob"), "ann", "psst", 1700)
+            .unwrap();
+        assert_eq!(s.messages_between(0, 5000, Some(1)).unwrap().len(), 1);
+        assert_eq!(s.messages_between(0, 5000, None).unwrap().len(), 3);
+        assert_eq!(
+            s.messages_between(1550, 1650, None).unwrap()[0].text,
+            "there"
+        );
+        let l = s.add_listened(7, "Sam", 1000, Some(5)).unwrap();
+        let l2 = s.add_listened(8, "Kim", 4000, None).unwrap();
+        let all = ListenedPick {
+            limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(s.listened(&all).unwrap(), [l2.clone(), l.clone()]);
+        // Before 2500: the SOS (acknowledged at 3000) stays, the note and messages go.
+        s.prune(2500).unwrap();
+        assert_eq!(s.sos_records(0, i64::MAX).unwrap().len(), 1);
+        assert!(s.notes(0, i64::MAX).unwrap().is_empty());
+        assert!(s.messages_between(0, i64::MAX, None).unwrap().is_empty());
+        assert_eq!(s.prune_listened(2000).unwrap(), 1);
+        assert_eq!(s.listened(&all).unwrap(), [l2]);
+        assert!(s.remove_note(n.id).is_ok_and(|gone| !gone));
+        drop(s);
+        let s = Store::open(&d, None).unwrap();
+        assert_eq!(s.next_sos(), key + 1);
+        assert_eq!(s.add_note(note(1)).unwrap().id, 2);
+        assert_eq!(s.add_listened(9, "Lee", 5000, None).unwrap().seq, l.seq + 2);
     }
 }

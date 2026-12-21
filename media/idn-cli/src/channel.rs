@@ -59,7 +59,7 @@ impl Handler for App {
             _ => Reply::Unknown,
         }
     }
-    fn file(&self, from: &Peer, id: &str) -> Option<PathBuf> {
+    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
         let p = self
             .offers
             .lock_ok()
@@ -72,7 +72,7 @@ impl Handler for App {
             p.as_ref()
                 .map_or("not offered".into(), |p| p.display().to_string())
         );
-        p
+        Ok(p)
     }
     fn on_push(&self, from: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {
         // Only the file's own name, in the inbox.

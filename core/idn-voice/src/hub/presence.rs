@@ -151,6 +151,8 @@ impl Hub {
     }
 
     pub fn status(&self) -> Value {
+        // (Read before the lock: the recordings' sender has its own.)
+        let recordings = self.recordings_status();
         let st = self.st.lock_ok();
         json!({
             "sessions": st.sessions.len(),
@@ -166,6 +168,7 @@ impl Hub {
             "frame_bytes": self.budget.used(),
             "budget_dropped": self.budget.dropped.load(std::sync::atomic::Ordering::Relaxed),
             "sos": st.alerts.values().map(sos::Alert::json).collect::<Vec<_>>(),
+            "recordings": recordings,
         })
     }
 }

@@ -387,7 +387,7 @@ fn mark_checked(path: &Path, pin: idn_web::httpc::Expected) -> std::io::Result<(
 /// Whether the model at `path` is the pinned file. Hashed once (a 1.6 GB model takes a
 /// few seconds); after that a marker with its size and time stands for the check, until
 /// the file or the pin changes.
-fn already_checked(
+pub(crate) fn already_checked(
     path: &Path,
     pin: idn_web::httpc::Expected,
     stop: &AtomicBool,

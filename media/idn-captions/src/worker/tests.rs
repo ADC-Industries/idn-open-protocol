@@ -39,6 +39,7 @@ fn frames_round_trip() {
         prompt: "Pastor Okafor\nEphesians".into(),
         max_tokens: Some(32),
         temperature_inc: Some(0.0),
+        timestamps: true,
     };
     let mut bytes = encode(&pass_header(&p), &audio_bytes(&audio));
     bytes.extend(encode(&json!({"op": "abort", "id": 7}), &[]));
@@ -57,16 +58,32 @@ fn frames_round_trip() {
     };
     let h = pass_header(&plain);
     assert!(h.get("max_tokens").is_none() && h.get("temperature_inc").is_none());
+    assert!(h.get("timestamps").is_none());
     assert_eq!(pass_params_of(&h), plain);
     // Segments, a NaN kept as NaN.
     let s = Segment {
         text: " Hello.".into(),
         no_speech: f32::NAN,
         probs: vec![0.5, 0.25],
+        start_ms: 1200,
+        end_ms: 2400,
+        lang: "es".into(),
     };
     let back = segment_of(&segment_json(&s)).unwrap();
     assert!(back.no_speech.is_nan());
+    assert_eq!(
+        (back.start_ms, back.end_ms, back.lang.as_str()),
+        (1200, 2400, "es")
+    );
     assert_eq!((back.text, back.probs), (s.text, s.probs));
+    // A caption's segment: no times, no language, and none on the wire.
+    let plain_segment = Segment {
+        text: " Hi.".into(),
+        ..Default::default()
+    };
+    let j = segment_json(&plain_segment);
+    assert!(j.get("t0").is_none() && j.get("lang").is_none());
+    assert_eq!(segment_of(&j).unwrap(), plain_segment);
     // A GPU, and none.
     let g = Gpu {
         index: 1,

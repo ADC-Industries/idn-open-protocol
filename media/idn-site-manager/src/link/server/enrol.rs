@@ -770,7 +770,7 @@ impl SiteManager {
 
     /// What the link knows of each machine with a record (idn-site-manager.md §SM.7): its
     /// record, whether it is connected now, its version and `compat`, the `to/` items
-    /// waiting for it, and its latest `health/` and `node/…` values (kept retained on the broker, `idn/<machine>/v/…`),
+    /// waiting for it, and its latest `health/`, `node/…` and `sql/…` values (kept retained on the broker, `idn/<machine>/v/…`),
     /// by fingerprint. The Site Manager's machine list joins it with the trust
     /// connection's side.
     pub fn link_sides(&self) -> crate::machines::LinkSides {
@@ -812,7 +812,7 @@ impl SiteManager {
         // device's values on the site.
         let prefixes: Vec<String> = by_topic
             .keys()
-            .flat_map(|t| [format!("idn/{t}/v/health/"), format!("idn/{t}/v/node/")])
+            .flat_map(|t| super::LISTED_VALUES.map(|p| format!("idn/{t}/v/{p}")))
             .collect();
         {
             for msg in self.0.broker.retained_under(&prefixes) {

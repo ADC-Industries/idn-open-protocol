@@ -69,6 +69,8 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         door_site: sm.door_site_name(),
         door_addrs: Some(door_addrs(sm)),
         log_name: sm.log_name(),
+        recordings: sm.voice_recordings().store.clone(),
+        transcripts: sm.voice_recordings().transcripts.clone(),
         public_urls: Some({
             let w = sm.downgrade();
             Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())

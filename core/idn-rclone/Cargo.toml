@@ -1,0 +1,21 @@
+[package]
+name = "idn-rclone"
+description = "rclone as IDN uses it (shipped with IDN, run as its own program): the pinned program, its remote-control API, destinations and their sign-ins, a destination served as an S3 store"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+# (A destination served as an S3 store on this machine, and the client that reaches it.)
+idn-s3 = { path = "../idn-s3" }
+# (rclone's remote-control API over HTTP on this machine.)
+idn-web = { path = "../idn-web", features = ["http-client"] }
+# (A password as rclone keeps one in its settings: AES-256 in counter mode.)
+aes = "0.9"
+ctr = "0.10"
+serde_json = "1"

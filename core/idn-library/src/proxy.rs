@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 /// The folder in [`crate::META_DIR`] that holds the copies.
 pub const DIR: &str = "proxies";
-/// The most one answer of [`file_answer`] carries (players ask for the rest).
+/// The most one answer of [`file_answer`] to a range carries (players ask for the rest),
+/// and the piece a whole file is sent in.
 pub const CHUNK: u64 = 8 << 20;
 /// A copy's most lines: the bounds of the setting.
 pub const HEIGHTS: RangeInclusive<u32> = 144..=1080;
@@ -193,10 +194,10 @@ pub fn byte_range(v: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end && start < size).then_some((start, end))
 }
 
-/// The answer to a `GET` (or `HEAD`: no bytes) of the file at `path`, `range` the
-/// request's `Range` header: `206` with up to `chunk` bytes from where it asks (the start
-/// when it asks for none) and `Content-Range`, so a player opens it and seeks; `416` for a
-/// range that doesn't fit; `404` when the file can't be opened.
+/// The answer to a `GET` or `HEAD` of the file at `path` (`range`: the request's `Range`
+/// header). A range asked for: `206` with at most `chunk` bytes of it (a player asks for
+/// the rest). None asked for: `200` with the whole file, sent `chunk` bytes at a time (a
+/// download). `416` for a range past the end, `404` when the file is gone.
 pub fn file_answer(
     method: &str,
     range: Option<&str>,
@@ -204,19 +205,43 @@ pub fn file_answer(
     ctype: &'static str,
     chunk: u64,
 ) -> Response {
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Ok(f) = std::fs::File::open(path) else {
         return Response::json_err("404 Not Found", "no such file");
     };
     let size = f.metadata().map_or(0, |m| m.len());
+    range_answer(method, range, size, ctype, chunk, move |start, len| {
+        let mut f = &f;
+        let mut body = vec![0u8; usize::try_from(len).unwrap_or(0)];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut body)?;
+        Ok(body)
+    })
+    .unwrap_or_else(|_| Response::json_err("500 Internal Server Error", "read"))
+}
+
+/// [`file_answer`] for any bytes of `size` that `read` gives (`read(start, len)`: exactly
+/// `len` bytes from `start`, or fewer when the source has fewer there, ending the answer
+/// there): an item kept in the library's bucket ([`crate::archive`]). The error of the
+/// answer's first `read` is given back for the caller to answer; a whole body's later
+/// ones end the connection short of the length said.
+pub fn range_answer(
+    method: &str,
+    range: Option<&str>,
+    size: u64,
+    ctype: &'static str,
+    chunk: u64,
+    mut read: impl FnMut(u64, u64) -> std::io::Result<Vec<u8>> + Send + 'static,
+) -> std::io::Result<Response> {
+    let chunk = chunk.max(1);
     let (start, end) = match range.and_then(|v| byte_range(v, size)) {
         Some(x) => x,
         None if range.is_some() => {
-            return Response::new("416 Range Not Satisfiable", "text/plain", "")
-                .with("Content-Range", &format!("bytes */{size}"));
+            return Ok(Response::new("416 Range Not Satisfiable", "text/plain", "")
+                .with("Content-Range", &format!("bytes */{size}")));
         }
         None => (0, size.saturating_sub(1)),
     };
-    let end = end.min(start + chunk.max(1) - 1);
+    let end = end.min(start + chunk - 1);
     // A HEAD: the whole file's length (no range: 200), or the range's, without the bytes.
     if method == "HEAD" {
         let (status, length) = match range {
@@ -231,24 +256,38 @@ pub fn file_answer(
             r = r.with("Content-Range", &format!("bytes {start}-{end}/{size}"));
         }
         r.length = Some(length);
-        return r;
+        return Ok(r);
     }
-    let mut body = vec![
-        0u8;
-        if size == 0 {
-            0
-        } else {
-            (end - start + 1) as usize
+    let body = if size == 0 {
+        Vec::new()
+    } else {
+        read(start, end - start + 1)?
+    };
+    if size > 0 && body.is_empty() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    // None asked for: the whole of it, the rest read as the pieces before go out.
+    if range.is_none() {
+        let mut at = body.len() as u64;
+        let r = Response::new("200 OK", ctype, body).with("Accept-Ranges", "bytes");
+        if at >= size {
+            return Ok(r);
         }
-    ];
-    if !body.is_empty()
-        && (f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut body).is_err())
-    {
-        return Response::json_err("500 Internal Server Error", "read");
+        return Ok(r.then(size, move || {
+            let piece = read(at, chunk.min(size.saturating_sub(at)))?;
+            at += piece.len() as u64;
+            Ok(piece)
+        }));
     }
-    Response::new("206 Partial Content", ctype, body)
+    // (A source that gave fewer bytes: the answer says the range it carries.)
+    let end = if size == 0 {
+        end
+    } else {
+        start + body.len() as u64 - 1
+    };
+    Ok(Response::new("206 Partial Content", ctype, body)
         .with("Accept-Ranges", "bytes")
-        .with("Content-Range", &format!("bytes {start}-{end}/{size}"))
+        .with("Content-Range", &format!("bytes {start}-{end}/{size}")))
 }
 
 #[cfg(test)]
@@ -379,10 +418,14 @@ mod tests {
             (r.body.as_slice(), header(&r, "Content-Range").unwrap()),
             (&bytes[95..], "bytes 95-99/100".to_owned())
         );
-        // None asked for: from the start, a chunk at most.
+        // None asked for: the whole file, a chunk held at a time.
         let r = file_answer("GET", None, &f, "video/mp4", 30);
+        assert_eq!((r.status, r.length), ("200 OK", Some(100)));
         assert_eq!(r.body, &bytes[..30]);
-        assert_eq!(header(&r, "Content-Range").unwrap(), "bytes 0-29/100");
+        assert!(r.more.is_some() && header(&r, "Content-Range").is_none());
+        let r = file_answer("GET", None, &f, "video/mp4", CHUNK);
+        assert_eq!((r.status, r.body.as_slice()), ("200 OK", &bytes[..]));
+        assert!(r.more.is_none());
         let r = file_answer("GET", Some("bytes=50-99"), &f, "video/mp4", 30);
         assert_eq!(header(&r, "Content-Range").unwrap(), "bytes 50-79/100");
         // Past the end, or not a range.

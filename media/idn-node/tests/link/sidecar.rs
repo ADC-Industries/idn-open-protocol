@@ -601,6 +601,50 @@ fn a_machine_too_old_or_too_new_stays_linked_and_says_so() {
     hub.stop();
 }
 
+/// A machine's health and its SQL queries' state reach the machine list of an
+/// application's endpoint (whose inbox goes to the application, not to a broker); the
+/// machine's other values don't.
+#[test]
+fn the_machine_list_shows_a_machines_health_and_sql_queries() {
+    let d = dir("sidecar-listed-values");
+    let hub = Hub::start(&d.join("hub"), free_tcp(), false, &d.join("snaps"));
+    let n = node(&d, "batch-1");
+    n.enrol(&hub.token()).unwrap();
+    wait("online", 20, || n.status().connected);
+    let value = |name: &str, value: Value| idn_link::Value {
+        name: name.into(),
+        value,
+        time_ms: 0,
+        quality: "good".into(),
+    };
+    n.send_values(&[
+        value("health/cpu/percent", json!(12.5)),
+        value("sql/silos/state", json!("ok")),
+        value("sql/silos/error", Value::Null),
+        value(
+            "sql/silos/run",
+            json!({"last_run_ms": 7, "last_ok_ms": 7, "rows": 3}),
+        ),
+        value("silo/3/level", json!(72.5)),
+    ])
+    .unwrap();
+    let mine = || {
+        let (st, list) = hub.call("GET", "/api/machines", None);
+        assert_eq!(st, 200);
+        list.as_array().unwrap()[0].clone()
+    };
+    wait("listed", 20, || mine()["sql"]["silos"]["state"] == "ok");
+    let m = mine();
+    assert_eq!(m["sql"]["silos"]["rows"], 3, "{m}");
+    assert_eq!(m["sql"]["silos"]["last_ok_ms"], 7, "{m}");
+    assert_eq!(m["health"]["health/cpu/percent"]["value"], 12.5, "{m}");
+    assert!(!m.to_string().contains("silo/3"), "{m}");
+    // The application still gets every value in its inbox.
+    assert_eq!(hub.sm.inbox(0, 100).unwrap().len(), 1);
+    n.stop();
+    hub.stop();
+}
+
 #[test]
 fn a_stop_closes_the_links_and_takes_no_new_ones() {
     let d = dir("sidecar-stop");

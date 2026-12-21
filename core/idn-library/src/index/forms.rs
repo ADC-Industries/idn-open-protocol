@@ -52,6 +52,26 @@ impl Entry {
         if self.used > 0 {
             v["used"] = json!(self.used);
         }
+        if let Some(a) = &self.archived {
+            v["archived"] = json!({"at": a.at, "key": a.key});
+            if !a.files.is_empty() {
+                v["archived"]["files"] = a
+                    .files
+                    .iter()
+                    .map(|f| {
+                        json!({"file": f.file, "size": f.size, "mtime": f.mtime,
+                        "sha256": f.sha256})
+                    })
+                    .collect();
+                v["archived"]["facts"] = a.facts.clone();
+            }
+        }
+        if self.pinned {
+            v["pinned"] = json!(true);
+        }
+        if let Some(p) = &self.protected {
+            v["protected"] = json!({"by": p.by, "at": p.at});
+        }
         v
     }
 
@@ -94,9 +114,45 @@ impl Entry {
                 weight: f["weight"].as_u64().unwrap_or(400).min(1000) as u16,
             }),
             used: v["used"].as_u64().unwrap_or(0),
+            // (A key with a control character, or none, is not one: read from a file.)
+            archived: v["archived"]["key"]
+                .as_str()
+                .filter(|k| !k.is_empty() && !k.chars().any(char::is_control))
+                .map(|key| Archived {
+                    at: v["archived"]["at"].as_u64().unwrap_or(0),
+                    key: key.to_owned(),
+                    files: archived_files(&v["archived"]["files"]),
+                    facts: v["archived"]["facts"].clone(),
+                }),
+            pinned: v["pinned"] == true,
+            protected: v["protected"].as_object().map(|p| Protected {
+                by: p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
+                at: p.get("at").and_then(Value::as_u64).unwrap_or(0),
+            }),
             path,
         })
     }
+}
+
+/// An archived recording's files as kept: only those whose path is a plain one inside
+/// the recording and whose SHA-256 is one (read from a file anyone with the share may
+/// have written: a restore puts each at its path).
+fn archived_files(v: &Value) -> Vec<ArchivedFile> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            Some(ArchivedFile {
+                file: f["file"]
+                    .as_str()
+                    .filter(|p| crate::safe_name(p))?
+                    .to_owned(),
+                size: f["size"].as_u64()?,
+                mtime: f["mtime"].as_u64().unwrap_or(0),
+                sha256: f["sha256"].as_str().filter(|s| is_sha(s))?.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Whether item record `v` says its file isn't held here (`"away"`, as older versions

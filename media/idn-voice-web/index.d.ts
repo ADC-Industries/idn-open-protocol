@@ -596,3 +596,546 @@ export function backoffMs(failures: number): number;
 export function talkTarget(target: TalkTarget): TalkTarget;
 /** The WebSocket address for a way of signing in. */
 export function socketUrl(url: string, signIn: SignIn, opts?: { allowPlain?: boolean }): string;
+
+// ---------------------------------------------------------------- the recordings timeline
+
+/** A recording as `GET BASE/api/recordings` lists it (§10), and what the page adds. */
+export interface RecordingEntry {
+  id: number;
+  /** The channel's id (absent for talk to people, a call, an all-call). */
+  channel?: number;
+  /** The channel's name (mute and solo by channel match it as well as `channel`). */
+  channel_name?: string;
+  to?: string[];
+  /** Who talked, by name. */
+  from: string;
+  /** Who talked for good: `driver:…`, `handset:…`, `person:…` or a user's name. */
+  from_id?: string;
+  handset?: string;
+  start_ms: number;
+  end_ms: number;
+  duration_ms?: number;
+  frames?: number;
+  /** The sound file's size, while it is there. */
+  bytes?: number;
+  /** A waveform summary for drawing before the sound is fetched. */
+  peaks?: RecordingPeaks;
+  /** The recording's integrated loudness, LUFS, when the server has measured it: level matching uses it instead of its own measurement. */
+  loudness_db?: number | null;
+  [key: string]: unknown;
+}
+
+/**
+ * A recording's waveform summary: `pairs`, base64 of signed bytes (low0, high0, low1,
+ * high1, …; full scale ±127), `per_s` pairs a second; or `values`, magnitudes 0..1.
+ */
+export type RecordingPeaks = { per_s: number; pairs: string } | { per_s: number; values: number[] };
+
+export interface TimelineMarker {
+  id?: string | number;
+  /** `sos`, `message`, or the page's own kinds. */
+  kind: 'sos' | 'message' | string;
+  atMs: number;
+  endMs?: number;
+  from?: string;
+  channel?: number | string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export type TimelineMode = 'real' | 'packed';
+export type TimelineState = 'playing' | 'paused' | 'stopped' | 'buffering';
+export type ClipState = 'idle' | 'loading' | 'ready' | 'failed';
+
+export interface TimelineSettings {
+  /** Sound fetched this far ahead of the playhead (playback ms, times the speed past 1×). Default 30000. */
+  aheadMs: number;
+  /** Decoded sound kept while this near the playhead, ms. Default 120000. */
+  keepDecodedMs: number;
+  /** Sounds fetched at once at most. Default 3. */
+  fetchConcurrency: number;
+  /** Decoded sound held at most, MB (the least recently near let go first). Default 64. */
+  maxDecodedMb: number;
+  /** The packed mode's longest silence, ms. Default 250. */
+  packedGapMs: number;
+  /** The packed mode leaves out muted and unsoloed clips too (their time shortened like silence). Default true. */
+  packedSkipsInaudible: boolean;
+  /** Seeks, mode changes, pause/play and mute ramps, ms. Default 8. */
+  rampMs: number;
+  /** A seek while paused plays this much as a preview, ms (0: none). Default 0. */
+  scrubPreviewMs: number;
+  /** Each clip brought toward a common loudness. Default true. */
+  levelMatch: boolean;
+  /** dBFS. Default −20. */
+  levelTargetDb: number;
+  /** Gain at most up or down, dB. Default 12. */
+  levelMaxGainDb: number;
+  /** A clip's peak never past this, dBFS. Default −1. */
+  levelCeilingDb: number;
+  /** Blocks quieter than this are left out of the level, dBFS. Default −50. */
+  levelGateDb: number;
+  /** ... and blocks this far below the mean of the rest, dB. Default −15. */
+  levelRelativeGateDb: number;
+  /** Following: a poll for new entries this often, ms. Default 2000. */
+  followPollMs: number;
+  /** Following: within this of the newest sound's end is live, ms. Default 1500. */
+  liveEdgeMs: number;
+  /** `position` events at most this often while playing (audio time), ms. Default 100. */
+  positionEveryMs: number;
+  /** A clip counts as listened to after this much of it was heard (or all of a shorter one), ms. Default 1000. */
+  listenedAfterMs: number;
+  /** `previous()` within this of a clip's start goes to the clip before, ms. Default 1000. */
+  previousGraceMs: number;
+  /** Entries asked for a page (the server gives 1000 at most). Default 500. */
+  pageLimit: number;
+  /** Entries in one window at most. Default 50000. */
+  maxEntries: number;
+  /** Waveform values a second kept from decoded sound. Default 100. */
+  waveformPerS: number;
+  /** The player reports the playhead this often, ms. Default 20. */
+  reportEveryMs: number;
+  /** The stretcher's frame, ms. Default 20. */
+  stretchFrameMs: number;
+  /** The stretcher's search either way, ms. Default 7. */
+  stretchSearchMs: number;
+  /** unlock()/play() give up when the browser keeps the sound stopped this long, ms (code `audio-locked`). Default 3000. */
+  unlockTimeoutMs: number;
+  /** Default `real`. */
+  mode: TimelineMode;
+  /** Default 1. */
+  speed: number;
+}
+
+export interface RecordingTimelineOptions {
+  /** The entries of a time range (the page's backend asks `GET BASE/api/recordings`): the newest `limit` that started in [sinceMs, untilMs), oldest first; with `beforeId`, ids below it, newest first. */
+  list(q: { sinceMs: number; untilMs: number; beforeId?: number; limit?: number }): Promise<RecordingEntry[]>;
+  /** One entry's sound, the Ogg Opus file (`GET BASE/api/recordings/{id}/sound`). */
+  sound(entry: RecordingEntry): Promise<ArrayBuffer | ArrayBufferView | { arrayBuffer(): Promise<ArrayBuffer> }>;
+  /** Markers of a time range (SOS alerts, messages, the page's own). */
+  markers?(q: { sinceMs: number; untilMs: number }): Promise<TimelineMarker[]>;
+  /** Called once per clip per load when it has been heard for `listenedAfterMs` (`ms`: how much). */
+  onListened?(entry: RecordingEntry, info: { ms: number }): void | Promise<unknown>;
+  /** An AudioContext the page already has (not closed by close()); default: one made here (48 kHz). */
+  audioContext?: BaseAudioContext;
+  /** Added to a context made here. */
+  contextOptions?: AudioContextOptions;
+  /** Where the sound goes (default the context's destination). */
+  destination?: AudioNode;
+  /** Where src/timeline-worklet.js is served (default next to src/timeline.js). */
+  workletUrl?: string;
+  /** The clock, Unix ms (tests). */
+  now?: () => number;
+  options?: Partial<TimelineSettings>;
+}
+
+/** An entry as `clips` gives it: with its sound's state, and once decoded its level and the gain level matching gives it. */
+export type TimelineClip = RecordingEntry & {
+  state: ClipState;
+  error?: string;
+  /** The level matched from: `loudness_db` (`levelFrom` `server`) or the decoded sound's gated RMS (`measured`). */
+  levelDb?: number | null;
+  levelFrom?: 'server' | 'measured';
+  /** The level-matching gain, dB. */
+  gainDb?: number;
+};
+
+export interface TimelineLoaded {
+  /** `load`, `follow` (new entries polled), `audible` (mute or solo changed the packed axis). */
+  reason: 'load' | 'follow' | 'audible';
+  sinceMs: number;
+  untilMs: number;
+  count: number;
+  markers: number;
+  durationMs: { real: number; packed: number };
+  added?: number;
+  addedMarkers?: number;
+}
+
+export interface TimelinePosition {
+  realMs: number;
+  playbackMs: number;
+  speed: number;
+  mode: TimelineMode;
+  live: boolean;
+}
+
+export interface TimelineWaveform {
+  sinceMs: number;
+  untilMs: number;
+  axis: TimelineMode;
+  buckets: number;
+  /** The lowest sample per bucket, −1..0. */
+  min: number[];
+  /** The highest sample per bucket, 0..1. */
+  max: number[];
+  /** False where a clip has neither the server's peaks nor decoded sound yet. */
+  known: boolean[];
+}
+
+export interface TimelineEvents {
+  state: [state: TimelineState, detail: { why?: 'end' | 'closed' }];
+  position: [TimelinePosition];
+  /** A clip started or ended sounding; `active`: all sounding now. */
+  clip: [{ entry: RecordingEntry; on: boolean; active: RecordingEntry[] }];
+  loaded: [TimelineLoaded];
+  marker: [TimelineMarker];
+  live: [{ live: boolean }];
+  /**
+   * `list-failed`, `markers-failed`, `fetch-failed`, `decode-failed` (with `entry`),
+   * `listened-failed`, `filter-failed`, `no-audio`, `engine-failed`.
+   */
+  error: [VoiceError & { entry?: RecordingEntry; cause?: unknown }];
+}
+
+export const TIMELINE_DEFAULTS: Readonly<TimelineSettings>;
+
+/** A recordings timeline player with no user interface: the page draws. */
+export class RecordingTimeline extends Emitter<TimelineEvents> {
+  constructor(options: RecordingTimelineOptions);
+  readonly options: TimelineSettings;
+
+  readonly state: TimelineState;
+  readonly mode: TimelineMode;
+  readonly speed: number;
+  /** The playhead's real time, Unix ms. */
+  readonly positionMs: number;
+  /** The window's playback length in the current mode, ms. */
+  readonly durationMs: number;
+  readonly window: { sinceMs: number; untilMs: number } | null;
+  readonly clips: TimelineClip[];
+  /** The entries sounding now. */
+  readonly active: RecordingEntry[];
+  readonly markers: TimelineMarker[];
+  readonly live: boolean;
+  readonly following: boolean;
+  readonly levelMatch: boolean;
+  /** The AudioContext played through, or null before there is one. */
+  readonly audioContext: BaseAudioContext | null;
+
+  durationOf(mode: TimelineMode): number;
+  /** A real time's playback position in the current mode (ms from the window's start). */
+  toPlayback(ms: number): number;
+  toReal(pos: number): number;
+
+  /** Lists a time range (every page) and its markers; the playhead to its start. Rejects with `list-failed`, or `replaced` by a newer load. */
+  load(range: { sinceMs: number; untilMs: number; filter?: (entry: RecordingEntry) => boolean }): Promise<TimelineLoaded>;
+  /** From a click: starts the sound output. Rejects with `audio-locked` or `no-audio`. */
+  unlock(): Promise<void>;
+  /** From a click the first time. From the start when at the window's end. */
+  play(): Promise<void>;
+  pause(): void;
+  /** Pauses and goes back to the window's start. */
+  stop(): void;
+  /** To a real time, inside a clip too; while paused, a preview of `scrubPreviewMs`. */
+  seek(realMs: number): void;
+  /** To the next heard clip's start; null at the last. */
+  next(): RecordingEntry | null;
+  /** To the previous heard clip's start (the current one's within `previousGraceMs` of its start goes to the one before). */
+  previous(): RecordingEntry | null;
+  setMode(mode: TimelineMode): void;
+  /** 0.5–2.0 with the pitch kept (held to the range). */
+  setSpeed(x: number): void;
+  /** Channels (id or name) and people (`from_id` or `from`) silenced; replaces the last call's. */
+  setMuted(sel?: { channels?: Array<number | string>; people?: string[] }): void;
+  /** Only these heard (none: everyone); replaces the last call's. */
+  setSolo(sel?: { channels?: Array<number | string>; people?: string[] }): void;
+  setLevelMatch(on: boolean): void;
+  /** Keeps the window's end at now, polling for new entries and markers. */
+  follow(on?: boolean): void;
+  /** To the newest sound's end, following. */
+  goLive(): void;
+  markersIn(range: { sinceMs: number; untilMs: number }): TimelineMarker[];
+  waveform(q: { sinceMs: number; untilMs: number; buckets: number; axis?: TimelineMode }): TimelineWaveform;
+  clipWaveform(id: number, buckets: number): { id: number; buckets: number; min: number[]; max: number[]; known: boolean } | null;
+  /** Lets go of the player, the decoded sound and the timers (and a context made here). */
+  close(): void;
+}
+
+/** A timeline's two axes: piecewise linear knots (real ms, playback ms). */
+export class TimeMap {
+  constructor(real: ArrayLike<number>, pos: ArrayLike<number>);
+  static build(o: { intervals?: Array<[number, number]>; sinceMs: number; untilMs: number; gapMs?: number }): TimeMap;
+  static from(k: { real: number[]; pos: number[] }): TimeMap;
+  knots(): { real: number[]; pos: number[] };
+  readonly sinceMs: number;
+  readonly untilMs: number;
+  readonly durationMs: number;
+  toPlayback(ms: number): number;
+  toReal(pos: number): number;
+}
+
+export const SPEED_MIN: 0.5;
+export const SPEED_MAX: 2;
+
+/**
+ * Overlap-add time-stretching with a waveform similarity search (pitch kept). Several
+ * channels share one search (on their sum), so they stay locked to each other.
+ */
+export class Stretcher {
+  constructor(sampleRate: number, opts?: { speed?: number; frameMs?: number; searchMs?: number; block?: number; channels?: number });
+  readonly speed: number;
+  readonly channels: number;
+  /** The input sample the next output sample stands for. */
+  readonly heard: number;
+  setSpeed(x: number): void;
+  /** The input sample before which everything the next `n` output samples may read lies. */
+  reach(n: number): number;
+  /** Fills `out` (one channel); `source` fills a zeroed block with the next input. */
+  pull(out: Float32Array, source: (block: Float32Array) => void): void;
+  /** Fills one plane a channel; `source` fills zeroed blocks, one a channel. */
+  pull(out: Float32Array[], source: (blocks: Float32Array[]) => void): void;
+}
+
+/** A whole buffer at `speed` (about `length / speed` samples); 1.0 is a copy bit for bit. */
+export function stretch(input: Float32Array, speed: number, sampleRate: number, opts?: { frameMs?: number; searchMs?: number }): Float32Array;
+
+export interface LevelSettings {
+  targetDb: number;
+  maxGainDb: number;
+  ceilingDb: number;
+  gateDb: number;
+  relativeGateDb: number;
+  blockMs: number;
+}
+export const LEVEL_DEFAULTS: Readonly<LevelSettings>;
+/** A clip's gated RMS (null: nothing above the gate) and peak. */
+export function measureLevel(samples: Float32Array, sampleRate: number, opts?: Partial<LevelSettings>): { rmsDb: number | null; peak: number };
+/** The largest magnitude of a block of samples. */
+export function peakOf(samples: Float32Array): number;
+/** The linear gain toward the target, within ±maxGainDb and under the ceiling. */
+export function levelGain(level: { rmsDb: number | null; peak: number }, opts?: Partial<LevelSettings>): number;
+/** An entry's `peaks` as lows and highs (−1..1), or null. */
+export function parsePeaks(peaks: unknown): { perS: number; min: Float32Array; max: Float32Array } | null;
+
+// ---------------------------------------------------------------- the multi-track recording player
+
+export type RecordingPlayerMode = 'mix' | 'tracks';
+export type RecordingPlayerState = 'playing' | 'paused' | 'stopped' | 'buffering';
+
+/**
+ * One segment of one track as `sound()` may give it:
+ * - encoded bytes the context's decodeAudioData takes (an independently decodable Ogg
+ *   Opus file of exactly [fromMs, toMs)), as an ArrayBuffer, a typed array, or anything
+ *   with `arrayBuffer()` (a Blob, a Response);
+ * - `{data, prerollMs}`: the same with `prerollMs` of sound before `fromMs` at its start,
+ *   dropped after decoding (the decoder's warm-up, so segments join without a seam);
+ * - `{sampleRate, channels}`: decoded already, one Float32Array a channel (resampled when
+ *   the rate is not the context's), optionally with `prerollMs`;
+ * - null or undefined: silence (nothing recorded there).
+ * One channel or two; a mono track takes a stereo segment averaged, a stereo track a mono
+ * one on both sides. The result is cut or padded to the segment's exact length on the grid.
+ */
+export type RecordingSegment =
+  | ArrayBuffer
+  | ArrayBufferView
+  | { arrayBuffer(): Promise<ArrayBuffer> }
+  | { data: ArrayBuffer | ArrayBufferView | { arrayBuffer(): Promise<ArrayBuffer> }; prerollMs?: number }
+  | { sampleRate?: number; channels: Array<Float32Array | ArrayLike<number>>; prerollMs?: number }
+  | null
+  | undefined;
+
+export interface RecordingPlayerSettings {
+  /** The grid segments are cut on, whole ms, when the description gives none. Default 10000. */
+  segmentMs: number;
+  /** Sound decoded this far ahead of the playhead (times the speed past 1×), ms. Default 15000. */
+  aheadMs: number;
+  /** ... and kept this far behind it, ms. Default 3000. */
+  behindMs: number;
+  /** Decoded sound held at most (16-bit), MB; the playhead's own segments of the heard tracks come even past it. Default 256. */
+  maxDecodedMb: number;
+  /** Segments fetched at once at most. Default 6. */
+  fetchConcurrency: number;
+  /** Muted and unsoloed tracks are fetched too (after the heard ones), so unmuting doesn't wait. Default true. */
+  fetchInaudible: boolean;
+  /** Seeks, pause/play and mixer changes ramp this long, ms. Default 8. */
+  rampMs: number;
+  /** A seek while paused plays this much as a preview, ms (0: none). Default 0. */
+  scrubPreviewMs: number;
+  /** `position` events at most this often while playing (audio time), ms. Default 100. */
+  positionEveryMs: number;
+  /** The player reports the playhead this often, ms. Default 20. */
+  reportEveryMs: number;
+  /** Waveform values a second kept from decoded segments. Default 100. */
+  waveformPerS: number;
+  /** The stretcher's frame, ms. Default 20. */
+  stretchFrameMs: number;
+  /** The stretcher's search either way, ms. Default 7. */
+  stretchSearchMs: number;
+  /** unlock()/play() give up when the browser keeps the sound stopped this long, ms. Default 3000. */
+  unlockTimeoutMs: number;
+  /** Default 1. */
+  speed: number;
+}
+
+export interface RecordingPlayerOptions {
+  /**
+   * One segment of one track (`'mix'` for the mix stream): [fromMs, toMs) of the
+   * recording, on the grid (fromMs = index × segmentMs; toMs the next boundary or the
+   * recording's end). Called again for a segment let go of and needed again: the answer
+   * may be cached. `signal` aborts when the segment is no longer wanted (a seek, close).
+   */
+  sound(trackId: string | number, fromMs: number, toMs: number, o: { signal?: AbortSignal; index: number }): RecordingSegment | Promise<RecordingSegment>;
+  /** An AudioContext the page already has (not closed by close()); default: one made here (48 kHz). */
+  audioContext?: BaseAudioContext;
+  contextOptions?: AudioContextOptions;
+  /** Where the sound goes (default the context's destination). Two channels. */
+  destination?: AudioNode;
+  /** Where src/timeline-worklet.js is served (default next to src/recording.js). */
+  workletUrl?: string;
+  options?: Partial<RecordingPlayerSettings>;
+}
+
+export interface RecordingTrackDescription {
+  id: string | number;
+  name?: string;
+  /** Default 1. */
+  channels?: 1 | 2;
+  gainDb?: number;
+  mute?: boolean;
+  solo?: boolean;
+  /** −1 (left) … 1 (right). */
+  pan?: number;
+  /** The track's waveform for drawing, the whole recording. */
+  peaks?: RecordingPeaks;
+}
+
+export interface RecordingMarker {
+  id?: string | number;
+  kind?: string;
+  /** ms from the recording's start. */
+  atMs: number;
+  endMs?: number;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface RecordingDescription {
+  mode: RecordingPlayerMode;
+  durationMs: number;
+  /** The grid the server cuts segments on, whole ms (default the setting, 10000). */
+  segmentMs?: number;
+  /** The mix stream (`mix` mode; in `tracks` mode only its `peaks`, for an overview). */
+  mix?: { channels?: 1 | 2; peaks?: RecordingPeaks; gainDb?: number };
+  /** Every track (`tracks` mode): same length and start. `mix` is not a track's id. */
+  tracks?: RecordingTrackDescription[];
+  markers?: RecordingMarker[];
+  masterGainDb?: number;
+}
+
+export interface RecordingTrackState {
+  id: string | number;
+  name: string;
+  channels: 1 | 2;
+  gainDb: number;
+  mute: boolean;
+  solo: boolean;
+  pan: number;
+  /** Heard now (not muted, and soloed if anything is). */
+  audible: boolean;
+}
+
+export interface RecordingLoaded {
+  mode: RecordingPlayerMode;
+  durationMs: number;
+  segmentMs: number;
+  segments: number;
+  tracks: number;
+  markers: number;
+}
+
+export interface RecordingRanges {
+  /** Where every heard track is decoded (a failed segment counts: it plays as silence), [fromMs, toMs) ranges. */
+  playable: Array<[number, number]>;
+  /** Each track's decoded ranges. */
+  tracks: Array<{ id: string | number; ranges: Array<[number, number]> }>;
+}
+
+export interface RecordingWaveform {
+  trackId: string | number;
+  fromMs: number;
+  toMs: number;
+  points: number;
+  min: number[];
+  max: number[];
+  /** False where neither peaks were given nor the segment is decoded now. */
+  known: boolean[];
+}
+
+export interface RecordingPlayerEvents {
+  /** `buffering`: a heard track's sound hasn't come at the playhead; all tracks wait (`waiting`: which). */
+  state: [state: RecordingPlayerState, detail: { why?: 'end' | 'closed'; waiting?: Array<string | number> }];
+  position: [{ ms: number; durationMs: number; speed: number }];
+  loaded: [RecordingLoaded];
+  /** The decoded ranges changed. */
+  ranges: [RecordingRanges];
+  /** A track's (or, `track` null, the master's) settings changed; `tracks`: all of them now. */
+  track: [{ track: RecordingTrackState | null; tracks: RecordingTrackState[]; masterGainDb: number }];
+  marker: [RecordingMarker];
+  /** `fetch-failed`, `decode-failed` (with `trackId`, `fromMs`, `toMs`; the segment plays as silence), `no-audio`, `engine-failed`. */
+  error: [VoiceError & { trackId?: string | number; fromMs?: number; toMs?: number; cause?: unknown }];
+}
+
+export const RECORDING_DEFAULTS: Readonly<RecordingPlayerSettings>;
+/** A gain's most, dB. */
+export const GAIN_MAX_DB: 24;
+
+/**
+ * Each track's left and right gain from its settings: solo (mute wins), gain plus master,
+ * constant-power pan for a mono track, balance for a stereo one; `panLaw: false` for one
+ * mix stream (the gain on both sides).
+ */
+export function mixGains(
+  tracks: Array<{ id: unknown; channels?: number; gainDb?: number; mute?: boolean; solo?: boolean; pan?: number }>,
+  o?: { masterGainDb?: number; panLaw?: boolean },
+): Array<{ id: unknown; audible: boolean; gl: number; gr: number }>;
+
+/** A multi-track recording player with no user interface: one mix stream, or every track through a mixer. */
+export class RecordingPlayer extends Emitter<RecordingPlayerEvents> {
+  constructor(options: RecordingPlayerOptions);
+  readonly options: RecordingPlayerSettings;
+
+  readonly state: RecordingPlayerState;
+  readonly mode: RecordingPlayerMode | null;
+  readonly speed: number;
+  /** ms from the recording's start. */
+  readonly positionMs: number;
+  readonly durationMs: number;
+  readonly segmentMs: number;
+  readonly tracks: RecordingTrackState[];
+  readonly masterGainDb: number;
+  readonly markers: RecordingMarker[];
+  /** While buffering: the tracks waited for. */
+  readonly waiting: Array<string | number>;
+  /** Decoded sound held now, bytes. */
+  readonly decodedBytes: number;
+  readonly audioContext: BaseAudioContext | null;
+
+  /** Takes a recording (stopped at its start); throws RangeError or TypeError for a description it cannot use. */
+  load(description: RecordingDescription): RecordingLoaded;
+  /** From a click: starts the sound output. Rejects with `audio-locked` or `no-audio`. */
+  unlock(): Promise<void>;
+  /** From a click the first time; from the start when at the end. Rejects with `not-loaded` before a load. */
+  play(): Promise<void>;
+  pause(): void;
+  /** Pauses and goes back to the start. */
+  stop(): void;
+  /** ms from the recording's start; fetches the old place no longer needs are cancelled. */
+  seek(ms: number): void;
+  /** 0.5–2.0 with the pitch kept; every track the same. */
+  setSpeed(x: number): void;
+  /** dB (−Infinity: silent; at most GAIN_MAX_DB). RangeError for an unknown track. */
+  setTrackGain(id: string | number, db: number): void;
+  setTrackMute(id: string | number, on: boolean): void;
+  setTrackSolo(id: string | number, on: boolean): void;
+  /** −1 … 1: constant power for a mono track, balance for a stereo one. */
+  setTrackPan(id: string | number, pan: number): void;
+  setMasterGain(db: number): void;
+  /** A track's (or `'mix'`'s) peaks, given later or replaced. */
+  setPeaks(trackId: string | number, peaks: RecordingPeaks | null): void;
+  /** `points` buckets over [fromMs, toMs): lowest and highest sample, known or not. `'mix'` in tracks mode: the mix's peaks, else the widest of all tracks. */
+  waveform(trackId: string | number, fromMs: number, toMs: number, points: number): RecordingWaveform;
+  markersIn(fromMs: number, toMs: number): RecordingMarker[];
+  loadedRanges(): RecordingRanges;
+  /** Cancels the fetches and lets go of the player, the decoded sound (and a context made here). */
+  close(): void;
+}

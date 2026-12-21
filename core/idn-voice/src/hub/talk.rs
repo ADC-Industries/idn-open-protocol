@@ -232,6 +232,8 @@ impl Hub {
                 end_ms: start_ms,
                 frames: 0,
                 handset: who.handset.as_ref().map(|h| h.name.clone()),
+                handset_id: who.handset.as_ref().map(|h| h.id.clone()),
+                ..Transmission::default()
             });
         }
         let ids: Vec<u64> = recordings.iter().map(|t| t.id).collect();

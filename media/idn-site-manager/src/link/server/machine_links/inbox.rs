@@ -232,17 +232,27 @@ impl SiteManager {
                     .collect();
                 let fp2 = fp.to_owned();
                 let machine = sidecar::blocking(self, move |sm| {
+                    // An application's endpoint hands the inbox to the application, not
+                    // to the broker: the values the machine list shows are kept here.
+                    let own = sm.0.cfg.endpoint.is_some();
                     for v in &values {
-                        // (Read only when they name a Node's value: most items are a
-                        // machine's own values, read for nothing twice before.)
-                        if !mentions_node_value(v) {
+                        // (Read only when they name a Node's value, or one the list
+                        // shows: most items are a machine's own values, read for nothing
+                        // twice before.)
+                        let node = mentions_node_value(v);
+                        if !node && !(own && mentions_listed_value(v)) {
                             continue;
                         }
                         let Ok(vals) = serde_json::from_slice::<Vec<idn_link::Value>>(v) else {
                             continue;
                         };
-                        sm.note_carrier(&fp2, &vals);
-                        sm.note_name(&fp2, &vals);
+                        if node {
+                            sm.note_carrier(&fp2, &vals);
+                            sm.note_name(&fp2, &vals);
+                        }
+                        if own {
+                            sm.keep_listed_values(&fp2, &vals);
+                        }
                     }
                     Ok(sm.machine(&fp2).map(|m| m.topic).unwrap_or_default())
                 })

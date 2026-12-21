@@ -38,8 +38,9 @@ pub(crate) use verify::VERIFY_WORK;
 
 use super::*;
 use idn_cloud::backup::Stopping;
-use idn_cloud::{Backup, Job, Plan, Remote, Sealed};
+use idn_cloud::{Backup, Job, Plan, Sealed};
 use idn_library::server::LibraryServer;
+use idn_rclone::Remote;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Weak;
@@ -107,7 +108,7 @@ pub(super) struct Running {
     ending: Option<Stopping>,
     /// The Site Manager stopped ([`State::cloud_stop`]): nothing is started again.
     stopped: bool,
-    sign_in: Option<(std::time::Instant, idn_cloud::drive::SignIn)>,
+    sign_in: Option<(std::time::Instant, idn_rclone::drive::SignIn)>,
     machines: BTreeMap<String, Machine>,
     /// The last "now" (Unix seconds; 0 none).
     now_at: u64,
@@ -335,7 +336,7 @@ impl State {
 
     /// `cloud_backup {on?, remote?, folder?, from_hour?, to_hour?, limit?, keep_days?,
     /// site?, library?, recordings?, overdue_days?}` (admins): the fields given.
-    /// `remote`: `{"kind": "folder"|"s3"|"rclone", …}` with its sign-in (Google Drive:
+    /// `remote`: `{"kind": "folder"|"smb"|"s3"|"rclone", …}` with its sign-in (Google Drive:
     /// [`State::cloud_drive_finish`]). `overdue_days`: 0 to 365 (0: not looked at).
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
         let s = {
@@ -373,7 +374,7 @@ impl State {
     fn cloud_change(&self, s: &mut Settings, v: &Value) -> Result<(), String> {
         if !v["remote"].is_null() {
             let r = Remote::from_json(&v["remote"])?;
-            if let Remote::Folder { path } = &r
+            if let Remote::Folder { path, .. } = &r
                 && !Path::new(path).is_absolute()
             {
                 return Err("remote: a folder's full path".into());
@@ -466,7 +467,7 @@ impl State {
         let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         // (One at a time: rclone waits on one port for it.)
         self.cloud.lock_ok().sign_in = None;
-        let si = idn_cloud::drive::SignIn::start(&s("client_id"), &s("client_secret"))
+        let si = idn_rclone::drive::SignIn::start(&s("client_id"), &s("client_secret"))
             .map_err(|e| e.to_string())?;
         let url = si.consent_url().to_owned();
         self.cloud.lock_ok().sign_in = Some((std::time::Instant::now(), si));
@@ -910,7 +911,7 @@ impl State {
             "now_at": c.now_at,
             "copies": copies,
             "verify": verify,
-            "rclone": idn_cloud::RCLONE_VERSION,
+            "rclone": idn_rclone::RCLONE_VERSION,
         })
     }
 }
@@ -948,6 +949,7 @@ mod tests {
         let plan = Plan {
             remote: Remote::Folder {
                 path: "/mnt/nas".into(),
+                mount: None,
             },
             folder: "IDN".into(),
             machine: "Site Manager (aaaaaa)".into(),
@@ -982,6 +984,7 @@ mod tests {
         let plan = Plan {
             remote: Remote::Folder {
                 path: "/mnt/nas".into(),
+                mount: None,
             },
             folder: "IDN".into(),
             ..Default::default()

@@ -22,22 +22,34 @@
 //! # }
 //! ```
 
+pub mod archive;
 pub mod cache;
 pub mod filekinds;
 pub mod index;
 pub mod links;
+pub mod listened;
 pub mod merge;
+pub mod play;
 pub mod proxy;
 pub mod recording;
 pub mod replace;
 pub mod server;
 pub mod sets;
 pub mod stream;
+pub mod transcripts;
 
-pub use index::{FontNames, Replaced, Rights, Set, SetEntry, SetFolder};
+pub use archive::{
+    ARCHIVED, ArchiveSettings, ArchiveStore, ArchivedSource, BUCKET_UNREACHABLE, Bucket, RESTORING,
+    restoring_progress,
+};
+pub use index::{ArchivedFile, FontNames, Protected, Replaced, Rights, Set, SetEntry, SetFolder};
 pub use merge::Rev;
+pub use play::PlaySettings;
 pub use proxy::{Previews, Proxy, proxy_file};
 pub use server::Caller;
+pub use transcripts::{
+    TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment, TranscriptSettings,
+};
 
 use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_open_protocol::channel::{Channel, ChannelConfig, Handler, PathSink, Reply};

@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// What a protected item is refused with: then who protected it.
+pub const PROTECTED: &str = "protected";
+
+/// Refused for entry `e` when it is protected ([`Entry::protected`]): it can't be
+/// deleted, replaced, merged away or removed by a rule until unprotected.
+pub(crate) fn protected_refusal(e: &Entry) -> Result<(), String> {
+    match &e.protected {
+        Some(p) => Err(format!(
+            "{PROTECTED}: kept by {} (unprotect it first)",
+            if p.by.is_empty() {
+                "the library"
+            } else {
+                p.by.as_str()
+            }
+        )),
+        None => Ok(()),
+    }
+}
+
 impl Index {
     /// Refused for entry `e`, a recording still being made ([`crate::recording::growing`]).
     pub(crate) fn not_growing(&self, e: &Entry) -> Result<(), String> {
@@ -199,15 +218,23 @@ impl Index {
         kind: &'static str,
     ) -> Result<(), String> {
         let e = self.items.get(id).cloned().ok_or("no such item")?;
+        protected_refusal(&e)?;
         if !self.may_write(&e.path) {
             return Err(READ_ONLY_SHARE.to_owned() + ": delete it there");
         }
         self.not_growing(&e)?;
-        let into = self.trash_dir_of(&e.path).join(id);
-        std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
-        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
-        let from = self.full(&e.path).ok_or("no such folder")?;
-        crate::merge::move_file(&from, &into.join(name)).map_err(|x| x.to_string())?;
+        // An archived item has no file here: its object stays in the bucket for the
+        // trash's days, then goes ([`crate::archive`]). An archived recording's folder
+        // (its small files), if it is still there, goes into the trash as any recording's.
+        let folder_here =
+            e.kind == crate::recording::KIND && self.full(&e.path).is_some_and(|d| d.is_dir());
+        if e.archived.is_none() || folder_here {
+            let into = self.trash_dir_of(&e.path).join(id);
+            std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
+            let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
+            let from = self.full(&e.path).ok_or("no such folder")?;
+            crate::merge::move_file(&from, &into.join(name)).map_err(|x| x.to_string())?;
+        }
         self.take(id);
         self.trash.insert(
             id.to_owned(),
@@ -263,8 +290,23 @@ impl Index {
     pub fn restore(&mut self, id: &str) -> Result<Entry, String> {
         let t = self.trash.get(id).cloned().ok_or("not in the trash")?;
         // (An indexed folder's item goes back there while its write switch is on, else
-        // into the library's own folder.)
-        let path = self.put_back(&t)?;
+        // into the library's own folder. An archived one has no file to move: its place
+        // again, or beside one that took it.)
+        let folder_kept = t.entry.kind == crate::recording::KIND && {
+            let name = t.entry.path.rsplit('/').next().unwrap_or(&t.entry.path);
+            self.trashed_at(&t.entry.path, id).join(name).exists()
+        };
+        let path = match &t.entry.archived {
+            Some(_) if !folder_kept => {
+                let path = &t.entry.path;
+                let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+                let into = self
+                    .full(folder)
+                    .ok_or("its indexed folder is no longer indexed")?;
+                self.free_path(folder, &into, name)
+            }
+            _ => self.put_back(&t)?,
+        };
         let mut e = t.entry;
         e.path = path;
         self.trash.remove(id);
@@ -277,10 +319,12 @@ impl Index {
     /// Trash older than [`trash_days`](Self::trash_days) removed for good.
     pub fn purge_trash(&mut self) {
         let old = idn_common::epoch::secs().saturating_sub(self.trash_days() * 86_400);
+        // (An archived item's object is deleted from the bucket first, then it leaves
+        // the trash: [`crate::archive`].)
         let ids: Vec<(String, PathBuf)> = self
             .trash
             .iter()
-            .filter(|(_, t)| t.at < old)
+            .filter(|(_, t)| t.at < old && t.entry.archived.is_none())
             .map(|(id, t)| (id.clone(), self.trashed_at(&t.entry.path, id)))
             .collect();
         for (id, dir) in ids {
@@ -298,6 +342,17 @@ impl Index {
             self.drop_version_file(&id);
         }
         self.replaced.retain(|_, r| r.at >= old);
+    }
+
+    /// The archived items in the trash longer than its days: (id, where its bytes are),
+    /// for their objects to be deleted ([`crate::archive`]).
+    pub(crate) fn archived_trash_due(&self) -> Vec<(String, Archived)> {
+        let old = idn_common::epoch::secs().saturating_sub(self.trash_days() * 86_400);
+        self.trash
+            .iter()
+            .filter(|(_, t)| t.at < old)
+            .filter_map(|(id, t)| Some((id.clone(), t.entry.archived.clone()?)))
+            .collect()
     }
 
     /// The bytes the library's items and trash take (items' bytes kept as versions count

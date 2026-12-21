@@ -731,6 +731,7 @@ impl Copies {
             .filter(|e| {
                 set.on
                     && e.kind != crate::recording::KIND
+                    && e.archived.is_none()
                     && crate::kind_of(e.path.rsplit('/').next().unwrap_or(&e.path)) == Some("video")
             })
             .filter_map(|e| {

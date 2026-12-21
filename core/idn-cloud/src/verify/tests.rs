@@ -190,6 +190,7 @@ fn two_copies(root: &Path) -> String {
 fn remote(root: &Path) -> Remote {
     Remote::Folder {
         path: root.to_string_lossy().into_owned(),
+        mount: None,
     }
 }
 

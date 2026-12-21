@@ -152,6 +152,7 @@ impl Default for Plan {
         Plan {
             remote: Remote::Folder {
                 path: String::new(),
+                mount: None,
             },
             folder: String::new(),
             machine: String::new(),
@@ -833,6 +834,8 @@ fn failed(js: &mut JobState, why: &str, now_round: bool, still: Option<&str>, ke
 /// top is refused, the plan's folder is listed instead, and the top's refusal said only
 /// when that fails too.
 fn check_remote(r: &Rclone, plan: &Plan) -> io::Result<()> {
+    // (A folder on a share that dropped: nothing is copied onto the disk under it.)
+    plan.remote.mounted()?;
     let list = |sub: &str| {
         r.call(
             "operations/list",
@@ -910,6 +913,9 @@ fn copy(
             format!("{} isn't there", job.source.display()),
         )));
     }
+    // A folder on a share that isn't mounted: no copy is started (one tried again after
+    // the share dropped wrote onto the disk under it until the first look found out).
+    plan.remote.mounted().map_err(Fail::Failed)?;
     // (Its share of the speed given before it starts.)
     let _busy = member.busy();
     let started = r.call("sync/sync", &sync_params(plan, job, folder, stamp))?;
@@ -933,6 +939,13 @@ fn copy(
         if !wait_unless_stopped(LOOK, stop) {
             let _ = r.call("job/stop", &json!({ "jobid": id }));
             return Err(Fail::Stopped);
+        }
+        // A folder on a share that dropped since the copy began: stopped at this look,
+        // before more lands on the disk under it.
+        if let Err(e) = plan.remote.mounted() {
+            let _ = r.call("job/stop", &json!({ "jobid": id }));
+            let _ = r.call("core/stats-delete", &json!({ "group": group }));
+            return Err(Fail::Failed(e));
         }
         let s = r.call("job/status", &json!({ "jobid": id }))?;
         let finished = s["finished"] == true;

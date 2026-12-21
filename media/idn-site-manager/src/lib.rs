@@ -237,6 +237,8 @@ pub const BACKUP_SKIP: &[&str] = &[
     idn_cloud::sealed::KEY_FILE,
     // Voice's recordings (§SM.12): large, and written while they are made.
     "voice/rec",
+    // rclone's work files for a destination it serves for them.
+    crate::link::server::VOICE_REC_WORK,
     // The link's large-file store (idn-link.md §L.9.2): transfers between machines, never
     // the site's state, and up to gigabytes (a backup past 512 MB is refused).
     "files",

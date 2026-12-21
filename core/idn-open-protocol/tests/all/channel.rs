@@ -45,9 +45,9 @@ impl Handler for App {
             _ => Reply::Unknown,
         }
     }
-    fn file(&self, _: &Peer, id: &str) -> Option<PathBuf> {
+    fn file(&self, _: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
         let f = self.files.lock_ok();
-        f.iter().find(|(i, _)| i == id).map(|(_, p)| p.clone())
+        Ok(f.iter().find(|(i, _)| i == id).map(|(_, p)| p.clone()))
     }
     fn on_push(&self, _: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {
         offer

@@ -175,7 +175,7 @@ pub(crate) async fn handset(addr: SocketAddr, credential: &str, query: &str) -> 
 }
 
 /// A handset made with its credential at once (the site's program provisioning it).
-async fn provision(addr: SocketAddr, admin: &str, name: &str) -> (String, String) {
+pub(crate) async fn provision(addr: SocketAddr, admin: &str, name: &str) -> (String, String) {
     let (st, r) = call(
         addr,
         "POST",

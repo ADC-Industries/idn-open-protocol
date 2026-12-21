@@ -76,6 +76,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     `index_watch`;
   - `store: StoreAt`: `at` and `schema`, where the store is kept when the program names
     it;
+  - `voice_recordings: VoiceRecordings`: where Voice's recordings are kept (below);
   - `data_dir`, `log_name`, `endpoint` (an application's own endpoint) and
     `snapshot_dirs`.
 
@@ -87,6 +88,69 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
   time the Site Manager starts, whoever set the value (the environment, a host, a tenants
   file); a value out of range is refused with a text naming the field
   (`inbox.max_items: 0: items, 1 to …`).
+
+**Where Voice's recordings are kept.** `server.voice_recordings.store` is one of:
+
+- `RecordingsStore::Database` (the default): files in `<dir>/voice/rec/`, copied into the
+  store with the other state files (with a Postgres store; on redb the folder is the
+  store);
+- `RecordingsStore::Folder`: the same files, left out of the store's copy (what it held
+  of them is taken out at its next pass);
+- `RecordingsStore::S3(S3Settings)`: an S3-compatible bucket (Garage, MinIO, AWS S3).
+  `S3Settings` has `endpoint` (`https://…`, or `http://…` on the site's own network),
+  `region` (default `us-east-1`), `bucket`, `prefix` (the keys' first parts; default
+  none), `site` (the keys' site part; `None`: the site CA's fingerprint's first 16 hex
+  digits), `access_key`, `secret_key`, `path_style` (default `true`, what Garage and
+  MinIO take), `ca` (a PEM file of the authority the service's certificate is checked
+  against, handed to the S3 client as it is; it must exist at the start), and the
+  sender's `uploads` (at once, default 2), `retry_min` (5 s), `retry_max` (5 min),
+  `timeout` (one call, 60 s) and `delete_tries` (3: a bucket with versioning or an object
+  lock may refuse a removal; after the last try the object is left there, counted in the
+  health's `delete_failed`). Its `Debug` never shows the
+  secret, and the bucket's errors are cleaned of it before the log or the health sees
+  them.
+
+  Each recording is sent as an Ogg Opus file once its talk ended, and its file removed
+  once the bucket confirmed it; while the bucket can't be reached recordings wait in the
+  folder and are tried again (after a restart too). `GET /api/health` says how it goes in
+  `voice_recordings` (`store`, `waiting`, `waiting_bytes`, `last_error`, `uploaded`,
+  `delete_failed`). Removing a recording
+  or its retention removes the object too. Changing the store later leaves recordings
+  where they are. docs/VOICE-CLIENT.md §10 has the object names and the rest.
+
+  The bucket is reached with IDN's own S3 client (`idn-s3`: signature version 4, no
+  newer checksum headers), made in `clip_store()` in the Site Manager's `voice.rs`.
+- `RecordingsStore::Remote(RemoteSettings)`: a Google Drive, an SMB share or a folder,
+  which rclone serves as a bucket on this machine (`idn_rclone::ServeS3`: `127.0.0.1`
+  only, keys made for each run, every sign-in in rclone's environment and never on a
+  command line). `RemoteSettings` has `to` (an `idn_rclone::Remote` of kind `drive`,
+  `smb` or `folder`) and `sending` (an `S3Settings` of which `bucket`, the folder in the
+  destination, default `voice`, `prefix`, `site` and the sender's settings are used).
+  Recordings go there as for a bucket and lie there as plain `.opus` files under the
+  same names, readable without IDN. A folder may name the mounted share it is on
+  (`Remote::Folder { path, mount }`, an NFS mount for one): while that share isn't
+  mounted nothing is written or read, and recordings wait as for a bucket that can't be
+  reached, instead of landing on the disk under the mount. rclone is the one IDN pins
+  (its SHA-256 is checked): in IDN's programs folder or at `IDN_RCLONE` (below); it is
+  started at the first recording sent, kept running, and its work files
+  (`<dir>/voice/rec-store/`) are left out of the store's copy.
+
+`Config::check()` refuses an `s3` store without its address, bucket or keys, or with an
+address that isn't `https://` or `http://`, naming the field
+(`voice_recordings.s3.bucket: …`). `link_from_env()` reads `IDN_VOICE_REC_STORE`
+(`database`, `folder`, `s3`, `remote`); for a served destination `IDN_VOICE_REC_REMOTE`
+(the destination as JSON, `{"kind": "drive" | "smb" | "folder", …}` with its sign-in),
+`IDN_VOICE_REC_REMOTE_BUCKET`, `_PREFIX` and `_SITE`; for a bucket, `IDN_VOICE_REC_S3_ENDPOINT`, `_REGION`,
+`_BUCKET`, `_PREFIX`, `_SITE`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE`, `_CA`,
+`_UPLOADS`, `_RETRY_MIN_S`, `_RETRY_MAX_S`, `_TIMEOUT_S` and `_DELETE_TRIES`. A Site Manager without the link
+component reads the same variables. The Node.js binding takes the same as
+`voiceRecordings` (`{ store, s3: { endpoint, region, bucket, prefix, site, accessKey,
+secretKey, pathStyle, ca, uploads, retryMinS, retryMaxS, timeoutS, deleteTries } }`, or
+`{ store: 'remote', remote: { to, bucket, prefix, site, … } }`; and `transcripts:
+{ modelsDir, worker, inProcess }` for transcripts on request, whose environment variables
+are `IDN_VOICE_TRANSCRIPT_MODELS`, `_WORKER` and `_IN_PROCESS`),
+checked by its
+constructor.
 
 `server.off_site.cloudflared: Option<PathBuf>` is where `cloudflared` is installed. A host
 that installs it gives its path here instead of setting an environment variable (see
@@ -591,6 +655,48 @@ that hosts the Site Manager (`site.link()` → `serve_library(&library)`). Its c
 A library kept on another machine: that machine calls `link().serve_library(&library)`,
 and the Site Manager's program `serve_library_on(Some("MACHINE"))`.
 
+A library's archive tier (items' bytes kept in a bucket, the folder its working store)
+and its listened-to log are the host's to set on the `LibraryServer` it opens:
+`set_archive(Some(ArchiveSettings { .. }))` and `set_listened(on, keep_days)`;
+MEDIA-API.md, "Archive tier". Where the bucket is, `ArchiveSettings::store`:
+
+- `ArchiveStore::S3 { .. }`: an S3-compatible store reached directly (Garage, MinIO,
+  AWS S3, Wasabi…).
+- `ArchiveStore::Remote { remote, bucket }`: a Google Drive, an SMB share (a Windows
+  share or a NAS, nothing mounted on the machine) or a folder (on the machine, or on a
+  share mounted on it), reached through rclone on the machine: the files land in folder
+  `bucket` (default `idn-library`) there as plain files under their paths, readable
+  without IDN. rclone (the pinned version IDN ships, found as for cloud backup) is
+  started on the archive's thread, not as the library opens, and stopped when the library
+  closes. For a folder on a mounted share, name the mount (`Remote::Folder { path, mount:
+  Some(..) }`): while it isn't mounted nothing is written (the disk under it would fill)
+  and jobs wait, said in `archive_status()`'s `last_error` and `store_state`.
+
+Recordings go into the tier too: their sound files move to the bucket, their small files
+(manifest, markers, waveforms, edit lists) stay, and a recording in use (being made or
+fetched, an edit list open, its files read in the last `recording_idle`) is left. The rule
+archives them only with `recordings_after_days` set (0 by default). A fetch of an archived
+item over the file channel, or of an archived recording's track, brings it back by itself
+(`restore_on_open`, on by default; above `restore_on_open_max_mb` it is refused with
+`archived` for the application to ask first): the fetch is refused with `restoring: DONE of
+TOTAL bytes …` until it is back, so a player retries.
+
+The Node's own library takes them from the environment (`IDN_LIBRARY_ARCHIVE_STORE`,
+`IDN_LIBRARY_S3_*`, `IDN_LIBRARY_ARCHIVE_REMOTE`, `_BUCKET`, `_AFTER_DAYS`,
+`_RECORDINGS_AFTER_DAYS`, `_MIN_MB`, `_RATE`, `_RESTORE_ON_OPEN`,
+`_RESTORE_ON_OPEN_MAX_MB`, `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`); a
+setting it refuses is said in the log and the library runs without a bucket. No sign-in (a
+secret key, an SMB password, a Drive's token) is ever shown.
+
+Finished recordings play in a web page (MEDIA-API.md, "Playing a recording in a
+browser") from segments the library codes and keeps under `.library/play-cache/` (2 GB by
+default). The Node's own library takes its settings from `IDN_LIBRARY_PLAY_SEGMENT_MS`,
+`_PREROLL_MS`, `_KBPS_MONO`, `_KBPS_STEREO`, `_CACHE_MB`, `_CACHE_DAYS`, `_ENCODES`,
+`_WAIT_S` and `_PER_S` (a value refused: said in the log, the defaults kept); a host's
+library from `set_play_settings`. The browser fetches the segments from the library's
+links, so the page's machine must reach the links' port (a host's: the one it gave
+`serve_links`), or a proxy in front of it passing `GET` and `HEAD` under `/lib/`.
+
 A Node stopped with `stop()` can be started again in the same process, with its link.
 
 An enrolment token is an approval: the machine that joins with it is a machine of the
@@ -648,6 +754,7 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
 | `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
+| `IDN_VOICE_REC_STORE`, `IDN_VOICE_REC_S3_*`, `IDN_VOICE_REC_REMOTE*` | Where Voice's recordings are kept (`database`, `folder`, `s3`, `remote`), the bucket and the served destination, through `link_from_env` or read at `start` without the link component; a bucket missing its address, name or keys fails `start`. |
 | `IDN_API_KEY` | `link::api_key`. |
 | `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
 | `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
@@ -657,8 +764,9 @@ On/off switches take `0`, `off`, `false` or `no` (any case) as off.
 
 **IDN's programs beside yours.** Some parts start one of IDN's own programs rather than
 run in your process: IDN Voice's channels as sources (`voice-out`, phone talkback to the
-desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; cloud backup
-runs rclone (`IDN_RCLONE`). `idn-codec` is looked for in IDN's programs folder only (not
+desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; cloud backup and
+a served destination (Voice's recordings in a Drive, on an SMB share or in a folder) run
+rclone (`IDN_RCLONE`, else `rclone` in the programs folder; only the version IDN pins is run). `idn-codec` is looked for in IDN's programs folder only (not
 the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
 Node's `Config::programs_dir` sets it; the Node.js binding's `setProgramsDir(dir)`), else
 the folder of your process's executable.

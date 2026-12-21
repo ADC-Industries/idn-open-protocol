@@ -3,11 +3,18 @@ name = "idn-dsp"
 version.workspace = true
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Sound processing the IDN programs share: noise suppression (the mixer's channels, the switcher's stream sound)"
+description = "Sound processing the IDN programs share: noise suppression (the mixer's channels, the switcher's stream sound); waveform pairs, loudness and an export's finishing (the desk's recordings and IDN Voice's)"
 publish = false
+
+[features]
+default = ["denoise"]
+# Noise suppression (`denoise`): the network and the protocol library's resampler. Off,
+# the rest (peaks, loudness, finishing) is plain Rust with no dependency: IDN Voice takes
+# it so.
+denoise = ["dep:nnnoiseless", "dep:idn-open-protocol"]
 
 [dependencies]
 # RNNoise in Rust (BSD-3-Clause): steady noise out of speech.
-nnnoiseless = { version = "0.5.2", default-features = false }
+nnnoiseless = { version = "0.5.2", default-features = false, optional = true }
 # The conversions to and from the network's 48 kHz at other rates (§N.40).
-idn-open-protocol = { path = "../idn-open-protocol" }
+idn-open-protocol = { path = "../idn-open-protocol", optional = true }

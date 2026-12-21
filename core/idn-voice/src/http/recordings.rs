@@ -1,10 +1,12 @@
 //! Recordings over HTTP (§V.7, §V.10): the list with its filters, a recording's sound as
-//! an Ogg Opus file any player takes (or its packets as stored), and a recording removed.
-//! Administrators and the site's program only.
+//! an Ogg Opus file any player takes (or its packets as stored), its waveform and loudness,
+//! protecting it from removal, who listened to it, a recording removed, and a time range
+//! exported as one file. Administrators and the site's program only. A recording's sound
+//! is read from disk, else from the site's bucket once it was sent there.
 
 use super::{admin, asked_here, bad, err, not_here};
 use crate::Voice;
-use crate::store::{Pick, Transmission};
+use crate::store::{ListenedPick, Pick, Removal, Transmission};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -23,29 +25,78 @@ const CHUNK: usize = 32 << 10;
 const AHEAD: usize = 4;
 
 /// `GET BASE/api/recordings`'s filters, all optional.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct ListQuery {
     /// Started at or after (ms).
-    since_ms: Option<i64>,
+    pub(super) since_ms: Option<i64>,
     /// Started before (ms).
-    until_ms: Option<i64>,
+    pub(super) until_ms: Option<i64>,
     /// The channel's id or name.
-    channel: Option<String>,
+    pub(super) channel: Option<String>,
     /// Who talked: a key (`driver:…`, `handset:…`, `person:…`) or a user's name.
-    from_id: Option<String>,
+    pub(super) from_id: Option<String>,
     /// The handset's id or name.
-    handset: Option<String>,
+    pub(super) handset: Option<String>,
     /// At most this many ([`LIST_DEFAULT`], at most [`LIST_MAX`]).
-    limit: Option<usize>,
+    pub(super) limit: Option<usize>,
     /// Only ids below this (paging): newest first then.
-    before_id: Option<u64>,
+    pub(super) before_id: Option<u64>,
     /// `asc` (oldest first, the default) or `desc` (newest first).
-    order: Option<String>,
+    pub(super) order: Option<String>,
+    /// `1`: each with its waveform (`peaks`), when it has one.
+    pub(super) peaks: Option<String>,
+    /// `1`: the protected ones only.
+    pub(super) protected: Option<String>,
+}
+
+/// A query's yes or no (`1`, `true`; `0`, `false`, empty); `Err` for anything else.
+pub(super) fn yes(v: Option<&str>, what: &str) -> Result<bool, String> {
+    match v.map(str::trim) {
+        None | Some("" | "0" | "false") => Ok(false),
+        Some("1" | "true") => Ok(true),
+        Some(_) => Err(format!("{what}: 1 or 0")),
+    }
+}
+
+/// A channel asked by its id, else by its name as it is now; none for none asked. `Err`
+/// for a name no channel has.
+pub(super) fn channel_id(v: &Voice, c: Option<&str>) -> Result<Option<u32>, String> {
+    match c.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(c) => match c.parse::<u32>() {
+            Ok(id) => Ok(Some(id)),
+            Err(_) => v
+                .hub
+                .channels()
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(c))
+                .map(|x| Some(x.id))
+                .ok_or_else(|| "no such channel".to_owned()),
+        },
+    }
+}
+
+/// A handset asked by its id or its name: (its id, its name, its key `handset:<id>`).
+/// Recordings and messages name it and give its id, and without a driver give its key; one
+/// removed since is still found by what was asked.
+pub(super) fn handset_of(v: &Voice, h: Option<&str>) -> Option<(String, String, String)> {
+    let h = h.map(str::trim).filter(|h| !h.is_empty())?;
+    let known = v.hub.store.handsets().unwrap_or_default();
+    let found = known
+        .iter()
+        .find(|x| x.id == h || x.name.eq_ignore_ascii_case(h));
+    let id = found.map_or(h, |x| x.id.as_str()).to_owned();
+    let name = found.map_or(h.to_owned(), |x| x.name.clone());
+    let key = format!("handset:{id}");
+    Some((id, name, key))
 }
 
 /// The query as the store picks it, and the filter asked in its scan; `Err`: why it is
 /// refused.
-fn pick_of(v: &Voice, q: &ListQuery) -> Result<(Pick, impl Fn(&Transmission) -> bool), String> {
+pub(super) fn pick_of(
+    v: &Voice,
+    q: &ListQuery,
+) -> Result<(Pick, impl Fn(&Transmission) -> bool), String> {
     let newest_first = match q.order.as_deref() {
         None => q.before_id.is_some(),
         Some("asc") => false,
@@ -59,58 +110,45 @@ fn pick_of(v: &Voice, q: &ListQuery) -> Result<(Pick, impl Fn(&Transmission) -> 
         limit: q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX),
         newest_first,
     };
-    // A channel by its id, else by its name as it is now.
-    let channel = match q.channel.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(c) => match c.parse::<u32>() {
-            Ok(id) => Some(id),
-            Err(_) => Some(
-                v.hub
-                    .channels()
-                    .iter()
-                    .find(|x| x.name.eq_ignore_ascii_case(c))
-                    .map(|x| x.id)
-                    .ok_or("no such channel")?,
-            ),
-        },
-    };
-    // A handset by its id or its name: the recordings name it (`handset`) and, without a
-    // driver, give its key (`handset:<id>`). One removed since is still found by either.
-    let handset = q
-        .handset
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(|h| {
-            let known = v.hub.store.handsets().unwrap_or_default();
-            let found = known
-                .iter()
-                .find(|x| x.id == h || x.name.eq_ignore_ascii_case(h));
-            let name = found.map_or(h.to_owned(), |x| x.name.clone());
-            let key = format!("handset:{}", found.map_or(h, |x| x.id.as_str()));
-            (name, key)
-        });
+    let channel = channel_id(v, q.channel.as_deref())?;
+    let handset = handset_of(v, q.handset.as_deref());
     let from = q.from_id.clone().filter(|f| !f.is_empty());
+    let protected = yes(q.protected.as_deref(), "protected")?;
     let keep = move |t: &Transmission| {
         channel.is_none_or(|c| t.channel == Some(c))
             && from.as_deref().is_none_or(|f| t.from_key() == f)
-            && handset.as_ref().is_none_or(|(name, key)| {
-                t.handset
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && (!protected || t.protected)
+            && handset.as_ref().is_none_or(|(id, name, key)| {
+                t.handset_id.as_deref() == Some(id.as_str())
+                    || t.handset
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
                     || t.from_id.as_deref() == Some(key.as_str())
             })
     };
     Ok((pick, keep))
 }
 
-/// A transmission as listed: its record, `duration_ms` and, while its file is there, its
-/// file's `bytes`.
-fn entry(v: &Voice, t: &Transmission) -> Value {
+/// A transmission as listed: its record, `duration_ms`, the languages of its `transcripts`
+/// and its sound's `bytes`: its file's while that is on disk, else its object's in the
+/// bucket (as its entry says), else none. Its waveform only when asked (`peaks`).
+pub(super) fn entry(v: &Voice, t: &Transmission, peaks: bool) -> Value {
     let mut e = json!(t);
+    if !peaks && let Some(o) = e.as_object_mut() {
+        o.remove("peaks");
+    }
+    // (Always there: none for silence, or not worked out yet.)
+    e["loudness_db"] = json!(t.loudness_db);
     e["duration_ms"] = json!((t.end_ms - t.start_ms).max(0));
-    if let Ok(m) = std::fs::metadata(crate::record::path(&v.hub.dir, t.id)) {
-        e["bytes"] = json!(m.len());
+    // (Always there: none made yet.)
+    e["transcripts"] = json!(t.transcripts);
+    match std::fs::metadata(crate::record::path(&v.hub.dir, t.id)) {
+        Ok(m) => e["bytes"] = json!(m.len()),
+        Err(_) => {
+            if let Some(b) = t.object_bytes.filter(|_| t.object.is_some()) {
+                e["bytes"] = json!(b);
+            }
+        }
     }
     e
 }
@@ -127,13 +165,14 @@ pub(super) async fn list(
     }
     // (The store's scan off the runtime that carries everyone's sound.)
     let r = tokio::task::spawn_blocking(move || {
+        let peaks = yes(q.peaks.as_deref(), "peaks").map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let (pick, keep) = pick_of(&v, &q).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let list = v
             .hub
             .store
             .transmissions(&pick, keep)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok::<_, (StatusCode, String)>(list.iter().map(|t| entry(&v, t)).collect::<Vec<_>>())
+        Ok::<_, (StatusCode, String)>(list.iter().map(|t| entry(&v, t, peaks)).collect::<Vec<_>>())
     })
     .await;
     match r {
@@ -143,7 +182,9 @@ pub(super) async fn list(
     }
 }
 
-/// `DELETE BASE/api/recordings/{id}`: its index entry and its file gone, audited.
+/// `DELETE BASE/api/recordings/{id}`: its index entry and its file gone, audited; its
+/// object in the bucket removed too (tried again until the bucket confirms it). 409 while
+/// it is protected.
 pub(super) async fn remove(
     State(v): State<Voice>,
     headers: HeaderMap,
@@ -156,12 +197,219 @@ pub(super) async fn remove(
         Ok(u) => u,
         Err(e) => return e,
     };
-    let _ = v.hub.store.remove_transmission(id);
+    let hub = v.hub.clone();
+    let gone = tokio::task::spawn_blocking(move || hub.store.remove_unprotected(id))
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
+    match gone {
+        Ok(Removal::Protected) => {
+            return err(
+                StatusCode::CONFLICT,
+                "the recording is protected: unprotect it first",
+            );
+        }
+        Ok(Removal::Gone(t)) => {
+            // (Marked in the store with the entry's removal: with no bucket set now, it
+            // waits.)
+            if let (Some(key), Some(c)) = (t.object, v.hub.clips()) {
+                c.delete(key);
+            }
+        }
+        Ok(Removal::Missing) => {}
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    // (Its transcripts went with its entry; one being made is of no use now.)
+    v.hub.transcripts.cancel_clip(id, None);
     crate::record::remove(&v.hub.dir, id);
     v.hub
         .host
         .audit(&who.name, "voice.recording.remove", json!({"id": id}));
     axum::Json(json!({})).into_response()
+}
+
+/// `POST BASE/api/recordings/{id}/protect` (`on`) and `DELETE` (off): kept whatever the
+/// retention and not removed while protected; who did it and when kept with it, audited.
+/// The entry as it is now; 404 for none.
+async fn set_protected(v: Voice, headers: HeaderMap, id: u64, on: bool) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    let who = match admin(&v, &headers) {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let (hub, name) = (v.hub.clone(), who.name.clone());
+    let r = tokio::task::spawn_blocking(move || {
+        let by = on.then(|| (name.as_str(), crate::hub::now_ms()));
+        hub.store.set_protected(id, by)
+    })
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(e)));
+    match r {
+        Ok(Some(t)) => {
+            let action = if on {
+                "voice.recording.protect"
+            } else {
+                "voice.recording.unprotect"
+            };
+            v.hub.host.audit(&who.name, action, json!({"id": id}));
+            axum::Json(entry(&v, &t, false)).into_response()
+        }
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such recording"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(super) async fn protect(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    set_protected(v, headers, id, true).await
+}
+
+pub(super) async fn unprotect(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    set_protected(v, headers, id, false).await
+}
+
+/// `POST BASE/api/recordings/{id}/listened`'s body.
+#[derive(Deserialize)]
+pub(super) struct ListenedBody {
+    /// Who listened, as the site's program names them.
+    who: String,
+    /// How much of it was played, ms.
+    ms: Option<u64>,
+}
+
+/// The longest name a listen is kept under.
+const LISTENER_MAX: usize = 200;
+
+/// `POST BASE/api/recordings/{id}/listened`: the site's program says who listened to a
+/// recording (now): kept for the site's `listened_keep_days`, after the recording too.
+/// The record kept; 404 for a recording there is none of.
+pub(super) async fn listened_add(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    axum::Json(b): axum::Json<ListenedBody>,
+) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    if let Err(e) = admin(&v, &headers) {
+        return e;
+    }
+    let who: String = b.who.trim().chars().filter(|c| !c.is_control()).collect();
+    if who.is_empty() || who.chars().count() > LISTENER_MAX {
+        return bad(format!("who: a name of 1 to {LISTENER_MAX} characters"));
+    }
+    let hub = v.hub.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        if hub.store.transmission(id)?.is_none() {
+            return Ok(None);
+        }
+        hub.store
+            .add_listened(id, &who, crate::hub::now_ms(), b.ms)
+            .map(Some)
+    })
+    .await
+    .unwrap_or_else(|e| Err(io::Error::other(e)));
+    match r {
+        Ok(Some(l)) => axum::Json(json!(l)).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such recording"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `GET BASE/api/recordings/listened`'s filters, all optional.
+#[derive(Deserialize)]
+pub(super) struct ListenedQuery {
+    id: Option<u64>,
+    who: Option<String>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    /// At most this many ([`LIST_DEFAULT`], at most [`LIST_MAX`]).
+    limit: Option<usize>,
+    /// Only records numbered below this (paging back: the last one's `seq`).
+    before: Option<u64>,
+}
+
+/// `GET BASE/api/recordings/listened`: who listened to what, newest first.
+pub(super) async fn listened_list(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Query(q): Query<ListenedQuery>,
+) -> Response {
+    if let Err(e) = admin(&v, &headers) {
+        return e;
+    }
+    let pick = ListenedPick {
+        id: q.id,
+        who: q.who.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()),
+        since_ms: q.since_ms,
+        until_ms: q.until_ms,
+        before: q.before,
+        limit: q.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX),
+    };
+    let hub = v.hub.clone();
+    match tokio::task::spawn_blocking(move || hub.store.listened(&pick)).await {
+        Ok(Ok(list)) => axum::Json(json!(list)).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `POST BASE/api/recordings/{id}/analyse`: its waveform and loudness made now from its
+/// sound (a recording from before they were made, or one the thread that makes them
+/// missed) and kept; the entry with its `peaks`. 404 for no such recording or sound; 502
+/// when the bucket can't be read; 501 on a server built without Opus.
+pub(super) async fn analyse(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    if let Err(e) = admin(&v, &headers) {
+        return e;
+    }
+    analyse_now(v, id).await
+}
+
+#[cfg(feature = "opus")]
+async fn analyse_now(v: Voice, id: u64) -> Response {
+    let hub = v.hub.clone();
+    let r = tokio::task::spawn_blocking(move || crate::analyse::analyse_and_keep(&hub, id))
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
+    match r {
+        Ok(Some(t)) => axum::Json(entry(&v, &t, true)).into_response(),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such recording"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            err(StatusCode::NOT_FOUND, "its sound is gone")
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("its sound: {e}")),
+    }
+}
+
+/// Without Opus nothing is decoded.
+#[cfg(not(feature = "opus"))]
+async fn analyse_now(_v: Voice, _id: u64) -> Response {
+    no_opus()
+}
+
+/// The answer of a call that decodes sound on a server built without Opus.
+#[cfg(not(feature = "opus"))]
+fn no_opus() -> Response {
+    err(
+        StatusCode::NOT_IMPLEMENTED,
+        "this server decodes no sound (built without Opus)",
+    )
 }
 
 #[derive(Deserialize)]
@@ -179,10 +427,19 @@ enum Format {
     Raw,
 }
 
+/// Where a recording's sound is read from.
+enum Source {
+    /// Its file on disk.
+    Disk(crate::record::Frames),
+    /// Its object in the site's bucket, at this key.
+    Bucket(String),
+}
+
 /// `GET BASE/api/recordings/{id}/sound`: the recording as an Ogg Opus file
 /// (`?format=raw`: its packets, each its length as u16 LE then its bytes), sent as it is
-/// read (never held whole). The whole file each time: no `Range`. 404 for a recording
-/// not listed or whose file is gone.
+/// read (never held whole) from its file; once sent to the site's bucket, read from there
+/// (the object is that Ogg Opus file). The whole file each time: no `Range`. 404 for a
+/// recording not listed or whose sound is gone; 502 when the bucket can't be read.
 pub(super) async fn sound(
     State(v): State<Voice>,
     headers: HeaderMap,
@@ -198,16 +455,25 @@ pub(super) async fn sound(
         Some(_) => return bad("format: ogg or raw"),
     };
     let dir = v.hub.dir.clone();
+    let hub = v.hub.clone();
     let opened = tokio::task::spawn_blocking(move || {
-        if v.hub.store.transmission(id)?.is_none() {
+        let Some(t) = hub.store.transmission(id)? else {
             return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        match crate::record::Frames::open(&dir, id) {
+            Ok(f) => Ok(Source::Disk(f)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match t.object {
+                Some(key) => Ok(Source::Bucket(key)),
+                None => Err(e),
+            },
+            Err(e) => Err(e),
         }
-        crate::record::Frames::open(&dir, id)
     })
     .await
     .unwrap_or_else(|e| Err(io::Error::other(e)));
     let frames = match opened {
-        Ok(f) => f,
+        Ok(Source::Disk(f)) => f,
+        Ok(Source::Bucket(key)) => return from_bucket(&v, id, &key, format).await,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return err(StatusCode::NOT_FOUND, "no such recording");
         }
@@ -218,8 +484,49 @@ pub(super) async fn sound(
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|c| (c, rx))
     }));
+    sound_answer(format, id, body)
+}
+
+/// A recording's sound from its object in the site's bucket: the Ogg Opus file as it is,
+/// or its packets read out of it.
+async fn from_bucket(v: &Voice, id: u64, key: &str, format: Format) -> Response {
+    let Some(c) = v.hub.clips() else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "its sound is in the site's bucket, and no bucket is set",
+        );
+    };
+    let file = match c.fetch(key).await {
+        Ok(Some(f)) => f,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "its sound is gone from the bucket"),
+        Err(e) => return err(StatusCode::BAD_GATEWAY, format!("the site's bucket: {e}")),
+    };
+    let body = match format {
+        Format::Ogg => file,
+        Format::Raw => match crate::ogg::packets(&file) {
+            Ok(packets) => {
+                let mut out = Vec::with_capacity(file.len());
+                for p in packets {
+                    out.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    out.extend_from_slice(&p);
+                }
+                out
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("the bucket's copy of recording {id}: {e}"),
+                );
+            }
+        },
+    };
+    sound_answer(format, id, Body::from(body))
+}
+
+/// A sound answer: its type and file name as `format` says, never cached.
+fn sound_answer(format: Format, id: u64, body: Body) -> Response {
     let (ctype, name) = match format {
-        Format::Ogg => ("audio/ogg; codecs=opus", format!("voice-{id}.opus")),
+        Format::Ogg => (crate::clips::CONTENT_TYPE, format!("voice-{id}.opus")),
         Format::Raw => ("application/octet-stream", format!("voice-{id}.raw")),
     };
     (
@@ -277,7 +584,7 @@ fn send_sound(
         Some(Ok((_, p))) if crate::ogg::packet_stereo(p) => 2,
         _ => 1,
     };
-    let (mut w, head) = crate::ogg::Writer::new(id as u32, channels, "idn-voice");
+    let (mut w, head) = crate::ogg::Writer::new(id as u32, channels, crate::ogg::VENDOR);
     buf.extend(head);
     for f in frames {
         match f {
@@ -299,4 +606,296 @@ fn send_sound(
     }
     buf.extend(w.finish());
     let _ = out(&mut buf, true);
+}
+
+/// `POST BASE/api/recordings/export`'s body.
+#[derive(Deserialize)]
+#[cfg_attr(not(feature = "opus"), allow(dead_code))]
+pub(super) struct ExportBody {
+    /// The talks that started from `since_ms` until before `until_ms`.
+    since_ms: i64,
+    until_ms: i64,
+    /// One channel's (its id or name), else every channel's and every call's.
+    channel: Option<Value>,
+    /// One talker's: a key (`driver:…`, `handset:…`, `person:…`) or a user's name.
+    from_id: Option<String>,
+    /// One handset's: its id or name.
+    handset: Option<String>,
+    /// `wav` (the default) or `opus`.
+    format: Option<String>,
+    /// `real` (the default: the time between talks kept) or `packed`.
+    mode: Option<String>,
+    /// Each talk brought toward the site's loudness target (the default), or each as it is.
+    level_match: Option<bool>,
+    /// `packed`: each gap longer than this (ms) shortened to it.
+    packed_gap_ms: Option<u64>,
+}
+
+/// Talks one export takes at most.
+#[cfg(feature = "opus")]
+const EXPORT_CLIPS_MAX: usize = 100_000;
+/// A packed export's gap between talks: by default, and at most.
+#[cfg(feature = "opus")]
+const PACKED_GAP_DEFAULT: u64 = 250;
+#[cfg(feature = "opus")]
+const PACKED_GAP_MAX: u64 = 60_000;
+
+/// `POST BASE/api/recordings/export`: the talks of a time range (one channel's, talker's
+/// or handset's, when asked) as one WAV or Ogg Opus file, a chapter for each talk, audited.
+/// 400 for an ask that doesn't hold; 404 when no talk is in it; 413 for a range or a sound
+/// longer than the server makes at once ([`crate::VoiceConfig::export_max_range`],
+/// [`crate::VoiceConfig::export_max_sound`]); 429 while another export is being made; 501
+/// on a server built without Opus.
+pub(super) async fn export(
+    State(v): State<Voice>,
+    headers: HeaderMap,
+    axum::Json(b): axum::Json<ExportBody>,
+) -> Response {
+    if !asked_here(&headers) {
+        return not_here();
+    }
+    let who = match admin(&v, &headers) {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    export_now(v, who.name, b).await
+}
+
+#[cfg(not(feature = "opus"))]
+async fn export_now(_v: Voice, _who: String, _b: ExportBody) -> Response {
+    no_opus()
+}
+
+/// A length as the limits' messages give it: hours, minutes or seconds.
+#[cfg(feature = "opus")]
+fn span(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 && s.is_multiple_of(3600) {
+        format!("{} h", s / 3600)
+    } else if s >= 60 && s.is_multiple_of(60) {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// A talk's chapter name: who talked, and the channel (as it is called now) or the people
+/// it went to.
+#[cfg(feature = "opus")]
+fn chapter_name(t: &Transmission, channels: &std::collections::BTreeMap<u32, String>) -> String {
+    let place = match t.channel {
+        Some(c) => channels
+            .get(&c)
+            .cloned()
+            .unwrap_or_else(|| format!("channel {c}")),
+        None if !t.to.is_empty() => format!("to {}", t.to.join(", ")),
+        None => "direct".to_owned(),
+    };
+    format!("{} · {}", t.from, place)
+}
+
+/// The export's file while it is sent: removed once dropped (sent, the client gone, or an
+/// error).
+#[cfg(feature = "opus")]
+struct TempFile(std::path::PathBuf);
+
+#[cfg(feature = "opus")]
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(feature = "opus")]
+async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
+    use crate::export::{self as ex, Format, Levels, Mode};
+    let format = match Format::parse(b.format.as_deref().unwrap_or("wav")) {
+        Some(f) => f,
+        None => return bad("format: wav or opus"),
+    };
+    let mode = match b.mode.as_deref().unwrap_or("real") {
+        "real" => Mode::Real,
+        "packed" => Mode::Packed,
+        _ => return bad("mode: real or packed"),
+    };
+    let gap = b.packed_gap_ms.unwrap_or(PACKED_GAP_DEFAULT);
+    if gap > PACKED_GAP_MAX {
+        return bad(format!("packed_gap_ms: 0 to {PACKED_GAP_MAX}"));
+    }
+    if b.until_ms <= b.since_ms {
+        return bad("until_ms: after since_ms");
+    }
+    let range_most = v.cfg.export_max_range;
+    if (b.until_ms - b.since_ms) as u128 > range_most.as_millis() {
+        return err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "the range is longer than this server exports at once ({}): ask for a shorter one",
+                span(range_most)
+            ),
+        );
+    }
+    let channel = match &b.channel {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::String(_)) => None,
+        Some(_) => return bad("channel: its id or name"),
+    };
+    let Some(slot) = v.hub.export_slot() else {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "an export is being made: try again once it is done",
+        );
+    };
+    let s = v.hub.settings();
+    let levels = Levels {
+        level_match: b.level_match.unwrap_or(true),
+        target_db: s.export_target_db as f32,
+        range_db: s.export_range_db as f32,
+        ceiling_db: s.export_ceiling_db as f32,
+    };
+    let one_copy = channel.is_none();
+    let q = ListQuery {
+        since_ms: Some(b.since_ms),
+        until_ms: Some(b.until_ms),
+        channel,
+        from_id: b.from_id.clone(),
+        handset: b.handset.clone(),
+        limit: None,
+        before_id: None,
+        order: None,
+        peaks: None,
+        protected: None,
+    };
+    let sound_most = v.cfg.export_max_sound;
+    let most_samples = sound_most.as_millis() as u64 * u64::from(crate::analyse::RATE / 1000);
+    let v2 = v.clone();
+    // (Listed, decoded, mixed and written off the runtime that carries everyone's sound;
+    // the slot and the file come back with the answer, or go with it when the client is
+    // gone first.)
+    let made = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+        let fail = |status: StatusCode, e: String| (status, e);
+        let (mut pick, keep) = pick_of(&v2, &q).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+        pick.limit = EXPORT_CLIPS_MAX;
+        pick.newest_first = false;
+        let clips = v2
+            .hub
+            .store
+            .transmissions(&pick, keep)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if clips.is_empty() {
+            return Err(fail(StatusCode::NOT_FOUND, "no recordings in that range".into()));
+        }
+        let names: std::collections::BTreeMap<u32, String> = v2
+            .hub
+            .channels()
+            .into_iter()
+            .map(|c| (c.id, c.name))
+            .collect();
+        let plan = ex::plan(clips, mode, gap, &levels, one_copy, |t| {
+            chapter_name(t, &names)
+        });
+        if plan.samples > most_samples {
+            return Err(fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "the sound would be longer than this server exports at once ({}): ask for a shorter range, one channel, or packed",
+                    span(sound_most)
+                ),
+            ));
+        }
+        let tmp = TempFile(
+            v2.hub
+                .dir
+                .join(format!("export-{}.tmp", crate::hub::now_ms())),
+        );
+        let most = most_samples + u64::from(crate::analyse::RATE);
+        let done = ex::write(&v2.hub, &plan, format, &levels, most, &tmp.0)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let file = std::fs::File::open(&tmp.0)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok((tmp, file, done, slot))
+    })
+    .await;
+    let (tmp, file, done, slot) = match made {
+        Ok(Ok(x)) => x,
+        Ok(Err((status, e))) => return err(status, e),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let bytes = file.metadata().map(|m| m.len()).ok();
+    let ms = done.samples / u64::from(crate::analyse::RATE / 1000);
+    let mode_name = match mode {
+        Mode::Real => "real",
+        Mode::Packed => "packed",
+    };
+    v.hub.host.audit(
+        &who,
+        "voice.recording.export",
+        json!({
+            "since_ms": b.since_ms, "until_ms": b.until_ms, "channel": b.channel,
+            "from_id": b.from_id, "handset": b.handset, "format": format.extension(),
+            "mode": mode_name,
+            "clips": done.clips, "missing": done.missing, "duration_ms": ms,
+        }),
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(AHEAD);
+    tokio::task::spawn_blocking(move || send_file(file, tmp, slot, &tx));
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|c| (c, rx))
+    }));
+    let name = ex::file_name(b.since_ms, b.until_ms, format);
+    let mut r = (
+        [
+            (header::CONTENT_TYPE, format.content_type().to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        body,
+    )
+        .into_response();
+    let h = r.headers_mut();
+    if let Some(n) = bytes {
+        h.insert(header::CONTENT_LENGTH, n.into());
+    }
+    h.insert("x-voice-export-clips", done.clips.into());
+    h.insert("x-voice-export-missing", done.missing.into());
+    h.insert("x-voice-export-duration-ms", ms.into());
+    r
+}
+
+/// Sends the export's file in chunks of [`CHUNK`] until its end or the client is gone,
+/// then removes it and lets the next export start (on a blocking thread).
+#[cfg(feature = "opus")]
+fn send_file(
+    mut file: std::fs::File,
+    tmp: TempFile,
+    slot: crate::hub::ExportSlot,
+    tx: &tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+) {
+    use std::io::Read;
+    loop {
+        let mut buf = vec![0u8; CHUNK];
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.truncate(n);
+                if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                break;
+            }
+        }
+    }
+    // (Closed before it is removed: a file still open can't be removed everywhere.)
+    drop(file);
+    drop(tmp);
+    drop(slot);
 }

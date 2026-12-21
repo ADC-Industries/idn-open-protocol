@@ -72,11 +72,11 @@ pub const HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(45);
 pub const EDIT_NAME_MAX: usize = MIX_NAME_MAX;
 
 /// The manifest read, at most (bytes).
-const SESSION_MAX: u64 = 1 << 20;
+pub(crate) const SESSION_MAX: u64 = 1 << 20;
 /// The markers read, at most (bytes): the desk's most markers, each with the most data.
-const MARKERS_MAX: u64 = 16 << 20;
+pub(crate) const MARKERS_MAX: u64 = 16 << 20;
 /// Tracks read from a manifest, at most.
-const TRACKS_MAX: usize = 1024;
+pub(crate) const TRACKS_MAX: usize = 1024;
 /// Parts of one track looked for, at most.
 const PARTS_MAX: u32 = 1000;
 /// Folders inside a recording looked into, at most this deep.
@@ -842,13 +842,19 @@ pub(crate) fn stat(dir: &Path) -> io::Result<(u64, u64)> {
 }
 
 /// Whether `f` is a plain file name: no folder, nothing that leads out.
-fn plain(f: &str) -> bool {
+pub(crate) fn plain(f: &str) -> bool {
     !f.is_empty() && f != "." && f != ".." && !f.contains(['/', '\\', '\0'])
 }
 
 /// A track's file `file` and the later parts the desk wrote after it (`STEM part 2.wav`,
 /// `part 3`…), those there.
 fn parts(dir: &Path, file: &str) -> Vec<String> {
+    parts_where(file, |p| dir.join(p).is_file())
+}
+
+/// [`parts`] for files that may be elsewhere (an archived recording's, in the bucket):
+/// those `there` says are there.
+pub(crate) fn parts_where(file: &str, there: impl Fn(&str) -> bool) -> Vec<String> {
     let mut out = vec![file.to_owned()];
     let stem = file
         .len()
@@ -857,7 +863,7 @@ fn parts(dir: &Path, file: &str) -> Vec<String> {
         .map_or(file, |n| &file[..n]);
     for n in 2..=PARTS_MAX {
         let next = format!("{stem} part {n}.wav");
-        if !dir.join(&next).is_file() {
+        if !there(&next) {
             break;
         }
         out.push(next);

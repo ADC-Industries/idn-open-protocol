@@ -433,9 +433,159 @@ pub const ALL: &[Switch] = &[
         "sound lanes on the consumer's clock (by site time, at its rate) pass their samples through unresampled",
     ),
     s(
+        "IDN_LIBRARY_ARCHIVE_AFTER_DAYS",
+        Value,
+        "IDN Node's library: items not read and not changed for this many days are moved into its bucket (default 0: the rule is off)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_BUCKET",
+        Value,
+        "IDN Node's library: with the remote store, the folder at the destination its archived items go into (default idn-library)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_MIN_MB",
+        Value,
+        "IDN Node's library: the archive rule leaves items smaller than this many MiB in the folder (default 1)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_RATE",
+        Value,
+        "IDN Node's library: the most bytes a second an archive or restore moves (default none)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_RECORDINGS_AFTER_DAYS",
+        Value,
+        "IDN Node's library: recordings not read and not changed for this many days have their sound files moved into its bucket (default 0: the rule never archives a recording)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_REMOTE",
+        Secret,
+        "IDN Node's library: with the remote store, the destination as JSON (a Google Drive, an SMB share or a folder, reached through rclone; holds its sign-in)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN",
+        Default,
+        "IDN Node's library: a fetch of an archived item (or an archived recording's track) brings it back by itself; off: served from a copy fetched from the bucket",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN_MAX_MB",
+        Value,
+        "IDN Node's library: archived items bigger than this many MiB are not brought back on open, the open refused for the application to ask first (default 0: no limit)",
+    ),
+    s(
+        "IDN_LIBRARY_ARCHIVE_STORE",
+        Value,
+        "IDN Node's library: where its archive bucket is, s3 (an S3-compatible store; the default with IDN_LIBRARY_S3_ENDPOINT) or remote (IDN_LIBRARY_ARCHIVE_REMOTE through rclone)",
+    ),
+    s(
         "IDN_LIBRARY_BENCH_MB",
         Test,
         "the library-over-the-link speed test: the file's size in MB (default 512)",
+    ),
+    s(
+        "IDN_LIBRARY_LISTENED",
+        Opt,
+        "IDN Node's library: keep the listened-to log (who played or fetched which item, when)",
+    ),
+    s(
+        "IDN_LIBRARY_LISTENED_KEEP_DAYS",
+        Value,
+        "IDN Node's library: days an entry of the listened-to log is kept (default 365)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_CACHE_DAYS",
+        Value,
+        "IDN Node's library, recordings played in a browser: days a coded segment unused is kept (default 30; 1 to 365)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_CACHE_MB",
+        Value,
+        "IDN Node's library, recordings played in a browser: the coded segments kept on its disk at most, MB (default 2000; 64 to 1000000)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_ENCODES",
+        Value,
+        "IDN Node's library, recordings played in a browser: segments coded at once (default half the CPUs, 2 at least; 1 to 64)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_KBPS_MONO",
+        Value,
+        "IDN Node's library, recordings played in a browser: a mono track's Opus bitrate, kbit/s (default 64; 16 to 256)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_KBPS_STEREO",
+        Value,
+        "IDN Node's library, recordings played in a browser: a stereo track's and the mix's Opus bitrate, kbit/s (default 96; 24 to 510)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_PER_S",
+        Value,
+        "IDN Node's library, recordings played in a browser: waveform pairs a second when an ask names none (default 100; 1 to 1000)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_PREROLL_MS",
+        Value,
+        "IDN Node's library, recordings played in a browser: sound coded before each segment and dropped by its decoder, ms (default 80; 80 to 1000)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_SEGMENT_MS",
+        Value,
+        "IDN Node's library, recordings played in a browser: the segments' length, ms (default 10000; 1000 to 60000)",
+    ),
+    s(
+        "IDN_LIBRARY_PLAY_WAIT_S",
+        Value,
+        "IDN Node's library, recordings played in a browser: how long an ask waits for its segment's coding before it is answered busy, s (default 60; 5 to 600)",
+    ),
+    s(
+        "IDN_LIBRARY_S3_ACCESS_KEY",
+        Value,
+        "IDN Node's library: the access key's id for its archive bucket",
+    ),
+    s(
+        "IDN_LIBRARY_S3_BUCKET",
+        Value,
+        "IDN Node's library: the bucket archived items are kept in",
+    ),
+    s(
+        "IDN_LIBRARY_S3_CA",
+        Value,
+        "IDN Node's library: a PEM file of the authority the archive bucket's service is checked against, beside the system's",
+    ),
+    s(
+        "IDN_LIBRARY_S3_ENDPOINT",
+        Value,
+        "IDN Node's library: the archive bucket's S3-compatible service (https:// or http:// address; none: no S3 store, IDN_LIBRARY_ARCHIVE_STORE)",
+    ),
+    s(
+        "IDN_LIBRARY_S3_NAME",
+        Value,
+        "IDN Node's library: the library's part of the archived items' keys (default the library's name)",
+    ),
+    s(
+        "IDN_LIBRARY_S3_PATH_STYLE",
+        Default,
+        "IDN Node's library: path-style bucket addresses (off: the bucket's own host name)",
+    ),
+    s(
+        "IDN_LIBRARY_S3_PREFIX",
+        Value,
+        "IDN Node's library: the first parts of the archived items' keys (default none)",
+    ),
+    s(
+        "IDN_LIBRARY_S3_REGION",
+        Value,
+        "IDN Node's library: the region the bucket's requests are signed for (default us-east-1)",
+    ),
+    s(
+        "IDN_LIBRARY_S3_SECRET_KEY",
+        Secret,
+        "IDN Node's library: the access key's secret for its archive bucket",
+    ),
+    s(
+        "IDN_LIBRARY_S3_TIMEOUT_S",
+        Value,
+        "IDN Node's library: the longest one call to the bucket may take, seconds (default 30)",
     ),
     s(
         "IDN_LIB_ORPHAN_CHILD",
@@ -928,6 +1078,11 @@ pub const ALL: &[Switch] = &[
         "the store's TLS test: a Postgres URL with TLS on, whose sslrootcert names the server's authority",
     ),
     s(
+        "IDN_TEST_S3",
+        Test,
+        "the object store tests: a store to test in, as endpoint,region,bucket,access key,secret key (path-style)",
+    ),
+    s(
         "IDN_TOKEN",
         Secret,
         "idn iem listen: the desk token when --token isn't given",
@@ -1002,6 +1157,116 @@ pub const ALL: &[Switch] = &[
         "IDN_VOICE_HTTPS",
         Value,
         "IDN Voice at the Site Manager: its HTTPS listener, and IDN's link on the same UDP address (ADDR:PORT, PORT, or off; default 0.0.0.0:29203)",
+    ),
+    s(
+        "IDN_VOICE_REC_REMOTE",
+        Value,
+        "IDN Voice at the Site Manager: the destination rclone serves for the recordings, as JSON with its sign-in (kind drive, smb or folder; IDN_VOICE_REC_STORE=remote)",
+    ),
+    s(
+        "IDN_VOICE_REC_REMOTE_BUCKET",
+        Value,
+        "IDN Voice at the Site Manager: the folder in the served destination the recordings go under (default voice)",
+    ),
+    s(
+        "IDN_VOICE_REC_REMOTE_PREFIX",
+        Value,
+        "IDN Voice at the Site Manager: the first parts of the recordings' names in the served destination (default none)",
+    ),
+    s(
+        "IDN_VOICE_REC_REMOTE_SITE",
+        Value,
+        "IDN Voice at the Site Manager: the site's part of the recordings' names in the served destination (default: from the site CA's fingerprint)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_ACCESS_KEY",
+        Value,
+        "IDN Voice at the Site Manager: the access key's id for the recordings' S3-compatible bucket",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_BUCKET",
+        Value,
+        "IDN Voice at the Site Manager: the bucket Voice's recordings are kept in (IDN_VOICE_REC_STORE=s3)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_CA",
+        Value,
+        "IDN Voice at the Site Manager: a PEM file of the authority the recordings' bucket service is checked against, beside the system's",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_DELETE_TRIES",
+        Value,
+        "IDN Voice at the Site Manager: tries of one object's removal from the bucket before it is left there (default 3)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_ENDPOINT",
+        Value,
+        "IDN Voice at the Site Manager: the recordings' S3-compatible service (https:// or http:// address)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_PATH_STYLE",
+        Default,
+        "IDN Voice at the Site Manager: path-style bucket addresses (off: the bucket's own host name)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_PREFIX",
+        Value,
+        "IDN Voice at the Site Manager: the first parts of the recordings' keys in the bucket (default none)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_REGION",
+        Value,
+        "IDN Voice at the Site Manager: the region the bucket's requests are signed for (default us-east-1)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_RETRY_MAX_S",
+        Value,
+        "IDN Voice at the Site Manager: the longest wait between tries while the bucket fails, seconds (default 300)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_RETRY_MIN_S",
+        Value,
+        "IDN Voice at the Site Manager: the first wait after the bucket failed, seconds (default 5)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_SECRET_KEY",
+        Secret,
+        "IDN Voice at the Site Manager: the access key's secret for the recordings' bucket",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_SITE",
+        Value,
+        "IDN Voice at the Site Manager: the site's part of the recordings' keys (default the site CA's fingerprint, first 16 hex digits)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_TIMEOUT_S",
+        Value,
+        "IDN Voice at the Site Manager: the longest one call to the bucket may take, seconds (default 60)",
+    ),
+    s(
+        "IDN_VOICE_REC_S3_UPLOADS",
+        Value,
+        "IDN Voice at the Site Manager: recordings sent to the bucket at once (default 2)",
+    ),
+    s(
+        "IDN_VOICE_REC_STORE",
+        Value,
+        "IDN Voice at the Site Manager: where recordings are kept (database, folder, s3 or remote; default database)",
+    ),
+    s(
+        "IDN_VOICE_TRANSCRIPT_IN_PROCESS",
+        Value,
+        "IDN Voice at the Site Manager: on = whisper for transcripts runs in this process, with no worker program (default off)",
+    ),
+    s(
+        "IDN_VOICE_TRANSCRIPT_MODELS",
+        Value,
+        "IDN Voice at the Site Manager: the folder whisper's models for transcripts are read from (default: models in the state folder)",
+    ),
+    s(
+        "IDN_VOICE_TRANSCRIPT_WORKER",
+        Value,
+        "IDN Voice at the Site Manager: the program whisper runs in for transcripts (default: looked for beside this one)",
     ),
     s(
         "IDN_VOICE_URLS",

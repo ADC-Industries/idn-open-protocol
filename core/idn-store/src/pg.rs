@@ -1059,6 +1059,9 @@ pub(crate) struct Pg {
     pub(super) files_seen: Mutex<HashMap<String, FileSeen>>,
     /// The largest file the database holds a copy of (files.rs), in bytes.
     pub(super) files_cap: std::sync::atomic::AtomicU64,
+    /// Folders under the state folder whose files are never kept (files.rs): `/`-separated
+    /// paths, no slash at either end.
+    pub(super) files_skip: Mutex<Vec<String>>,
     /// Held for the threads that send the files now and then: gone with the store, which
     /// wakes them to end at once and not at their next pass.
     pub(super) files_stop: Mutex<Vec<mpsc::Sender<()>>>,
@@ -1095,6 +1098,7 @@ impl Pg {
             in_write,
             files_seen: Mutex::new(HashMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
+            files_skip: Mutex::new(Vec::new()),
             files_stop: Mutex::new(Vec::new()),
             files_keys,
         })
@@ -1164,6 +1168,7 @@ impl Pg {
             in_write,
             files_seen: Mutex::new(HashMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
+            files_skip: Mutex::new(Vec::new()),
             files_stop: Mutex::new(Vec::new()),
             files_keys,
         })

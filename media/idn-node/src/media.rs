@@ -231,8 +231,8 @@ pub struct Media {
     /// The machine's name, and the address links name ("" : the one it goes out by).
     name: Mutex<String>,
     host: Mutex<String>,
-    /// Links to play items directly: token → (the file, until when, Unix seconds).
-    links: Mutex<BTreeMap<String, (PathBuf, u64)>>,
+    /// Links to play items directly: token → (what it plays, until when, Unix seconds).
+    links: Mutex<BTreeMap<String, (LinkTo, u64)>>,
     /// The links' port once their server runs.
     link_port: Mutex<Option<u16>>,
     /// Set by [`Media::stop`]: the links' server ends and its port is free (a hosted
@@ -246,6 +246,16 @@ pub struct Media {
     /// Answers a request for this machine's offline desk (§N.49); `None` from it: the
     /// Node is ending.
     desk: Mutex<Option<DeskRequests>>,
+    /// What makes the library's transcripts on request, given to each index opened.
+    transcriber: Mutex<Option<Arc<dyn lib::transcripts::Transcriber>>>,
+}
+
+/// What a play link plays: a file, or an archived library item read from the library's
+/// bucket through the library (idn_library's archive tier).
+#[derive(Debug, Clone)]
+enum LinkTo {
+    File(PathBuf),
+    Archived(lib::ArchivedSource),
 }
 
 /// What answers a request for the machine's offline desk, given its payload.
@@ -278,6 +288,7 @@ impl Media {
             server: Mutex::new(None),
             admins: Mutex::new(None),
             desk: Mutex::new(None),
+            transcriber: Mutex::new(None),
         })
     }
 
@@ -305,6 +316,10 @@ impl Media {
                     if let Some(c) = self.admins.lock_ok().clone() {
                         x.set_admin_check(c);
                     }
+                    if let Some(t) = self.transcriber.lock_ok().clone() {
+                        x.set_transcriber(Some(t));
+                    }
+                    library_from_env(&x);
                     *s = Some(x)
                 }
                 Err(e) => {
@@ -322,6 +337,19 @@ impl Media {
             s.set_admin_check(check.clone());
         }
         *self.admins.lock_ok() = Some(check);
+    }
+
+    /// What makes the library's transcripts on request (none: none are made; those kept
+    /// are still read, searched and removed): given to the index open now and to each
+    /// opened after. The Node built with its `transcripts` feature gives whisper's at its
+    /// start; a program hosting the Node may give its own
+    /// ([`crate::host::Handle::set_library_transcriber`]).
+    pub fn set_transcriber(&self, t: Option<Arc<dyn lib::transcripts::Transcriber>>) {
+        *self.transcriber.lock_ok() = t.clone();
+        let open = self.server.lock_ok().clone();
+        if let Some(s) = open {
+            s.set_transcriber(t);
+        }
     }
 
     /// What answers the site's requests for this machine's offline desk (§N.49).
@@ -354,20 +382,21 @@ impl Media {
 
     /// A link to play `path` directly, its server started the first time.
     fn link(&self, id: &str, path: PathBuf) -> Result<serde_json::Value, String> {
-        let port = self.link_server()?;
+        self.link_to(id, LinkTo::File(path))
+    }
+
+    /// A link to play `to`, named after `id` (its last part), its server started the first
+    /// time.
+    fn link_to(&self, id: &str, to: LinkTo) -> Result<serde_json::Value, String> {
+        let base = self.link_base()?;
         let token = idn_open_protocol::random::token_hex(16);
         let expires = idn_common::epoch::secs() + lib::LINK_LIFE.as_secs();
         {
             let mut l = self.links.lock_ok();
             let now = idn_common::epoch::secs();
             l.retain(|_, (_, until)| *until > now);
-            l.insert(token.clone(), (path, expires));
+            l.insert(token.clone(), (to, expires));
         }
-        let host = Some(self.host.lock_ok().clone())
-            .filter(|h| !h.is_empty())
-            .or_else(|| idn_common::net::outgoing_ip().map(|ip| ip.to_string()))
-            .or_else(link_host_without_route)
-            .unwrap_or_else(|| "127.0.0.1".into());
         let name: String = id
             .rsplit('/')
             .next()
@@ -381,7 +410,19 @@ impl Media {
                 }
             })
             .collect();
-        Ok(json!({"url": format!("http://{host}:{port}/lib/{token}/{name}"), "expires": expires}))
+        Ok(json!({"url": format!("{base}/lib/{token}/{name}"), "expires": expires}))
+    }
+
+    /// What the links start with (`http://HOST:PORT`, as the site's machines reach this
+    /// one), their server started the first time.
+    fn link_base(&self) -> Result<String, String> {
+        let port = self.link_server()?;
+        let host = Some(self.host.lock_ok().clone())
+            .filter(|h| !h.is_empty())
+            .or_else(|| idn_common::net::outgoing_ip().map(|ip| ip.to_string()))
+            .or_else(link_host_without_route)
+            .unwrap_or_else(|| "127.0.0.1".into());
+        Ok(format!("http://{host}:{port}"))
     }
 
     /// The links' server (plain HTTP on the network: a link's token is its key, 128 bits,
@@ -428,26 +469,31 @@ impl Media {
         else {
             return not_found();
         };
-        let path = {
+        let found = {
             let l = self.links.lock_ok();
             match l.get(token) {
                 Some((p, until)) if *until > idn_common::epoch::secs() && self.library() => {
-                    p.clone()
+                    Some(p.clone())
                 }
-                _ => return not_found(),
+                _ => None,
             }
         };
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase());
-        let ctype = match (ext.as_deref(), lib::kind_of(&path.to_string_lossy())) {
-            // (A recording's tracks and its own files.)
-            (Some("wav"), _) => "audio/wav",
-            (Some("json"), _) => "application/json",
-            (_, Some("picture")) => "image/jpeg",
-            (_, Some("sound")) => "audio/mpeg",
-            _ => "video/mp4",
+        let Some(path) = found else {
+            // A recording played in a browser: its segments and waveforms, by the token
+            // the library's description gave (idn_library's `play`).
+            if let Some(server) = self.server()
+                && let Some(answer) = server.play_answer(r)
+            {
+                return answer;
+            }
+            return not_found();
         };
+        let path = match path {
+            LinkTo::File(p) => p,
+            // (Read from the library's bucket as it is played: ranges fetched as asked.)
+            LinkTo::Archived(src) => return src.answer(&r.method, r.header("range"), LINK_CHUNK),
+        };
+        let ctype = lib::links::content_type(&path);
         // (The same byte ranges as IDN Data's preview copies.)
         lib::proxy::file_answer(&r.method, r.header("range"), &path, ctype, LINK_CHUNK)
     }
@@ -615,6 +661,39 @@ impl Media {
     }
 }
 
+/// The library's archive tier and listened-to log as the environment sets them
+/// (`IDN_LIBRARY_ARCHIVE_STORE`: `s3` with `IDN_LIBRARY_S3_…`, or `remote` with
+/// `IDN_LIBRARY_ARCHIVE_REMOTE` and `_BUCKET`: a Google Drive, an SMB share or a folder
+/// through rclone; the rule's and the open's `IDN_LIBRARY_ARCHIVE_…`;
+/// `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`): nothing set, none
+/// ([`lib::ArchiveSettings::from_env`]). A setting refused is said in the log (never a
+/// sign-in), and the library runs without a bucket. The playing of recordings in browsers
+/// as `IDN_LIBRARY_PLAY_…` sets it ([`lib::PlaySettings::from_env`]); refused, its
+/// defaults.
+fn library_from_env(server: &Arc<lib::server::LibraryServer>) {
+    match lib::ArchiveSettings::from_env().and_then(|s| match s {
+        Some(s) => server.set_archive(Some(s)),
+        None => Ok(()),
+    }) {
+        Ok(()) => {}
+        Err(e) => idn_open_protocol::log::log(&format!("library: its bucket: {e}")),
+    }
+    // Recordings played in browsers: the segments' length, coding and keeping.
+    if let Err(e) = lib::PlaySettings::from_env().and_then(|s| server.set_play_settings(s)) {
+        idn_open_protocol::log::log(&format!(
+            "library: playing recordings in a browser (the defaults kept): {e}"
+        ));
+    }
+    if idn_common::switches::on("IDN_LIBRARY_LISTENED") {
+        let days = idn_common::switches::value("IDN_LIBRARY_LISTENED_KEEP_DAYS")
+            .and_then(|d| d.trim().parse::<u32>().ok())
+            .unwrap_or(lib::listened::KEEP_DAYS);
+        if let Err(e) = server.set_listened(true, days) {
+            idn_open_protocol::log::log(&format!("library: {e}"));
+        }
+    }
+}
+
 /// A [`PathSink`] that counts what arrived.
 struct Counting {
     inner: PathSink,
@@ -691,16 +770,18 @@ impl Handler for Media {
             let id = id();
             Some((server.rel_path(&id)?, server.path_of(&id)?))
         };
+        // (An archived item: its thumbnail and preview copy stay in the library.)
+        let known = || server.rel_path(&id()).is_some();
         let r: Result<Vec<u8>, String> = match kind {
             // (Kept by the item's lasting id: it goes with the item when moved.)
-            kinds::THUMB => match item() {
-                Some(_) => std::fs::read(lib::thumb_file(&dir, &id()))
+            kinds::THUMB => match known() {
+                true => std::fs::read(lib::thumb_file(&dir, &id()))
                     .map_err(|_| "no thumbnail".to_owned()),
-                None => Err("no such item".into()),
+                false => Err("no such item".into()),
             },
             // A link to its preview copy (IDN Data makes it, by the item's lasting id).
-            kinds::PROXY => match item() {
-                Some((rel, _)) => {
+            kinds::PROXY => match server.rel_path(&id()) {
+                Some(rel) => {
                     let p = lib::proxy_file(&dir, &id());
                     match std::fs::metadata(&p) {
                         Ok(m) if m.is_file() => {
@@ -719,9 +800,22 @@ impl Handler for Media {
             },
             kinds::LINK => match item() {
                 Some((rel, p)) => {
-                    server.note_used(&id());
+                    server.note_played(from, &id(), "link");
                     self.link(&rel, p).map(|v| v.to_string().into_bytes())
                 }
+                // An archived item: played from the library's bucket, through here.
+                None if server.is_archived(&id()) => server
+                    .archived_source(&id())
+                    .and_then(|src| {
+                        server.note_played(from, &id(), "link");
+                        let size = src.size();
+                        let rel = src.path().to_owned();
+                        self.link_to(&rel, LinkTo::Archived(src)).map(|mut v| {
+                            v["size"] = json!(size);
+                            v
+                        })
+                    })
+                    .map(|v| v.to_string().into_bytes()),
                 None => Err("no such item".into()),
             },
             // One file of a recording (a folder: no link of its own), by its path in it.
@@ -731,14 +825,33 @@ impl Handler for Media {
                     v["id"].as_str().unwrap_or(""),
                     v["file"].as_str().unwrap_or(""),
                 );
-                server.recording_file(id, file).and_then(|p| {
-                    server.note_used(id);
-                    let size = std::fs::metadata(&p).map_or(0, |m| m.len());
-                    self.link(file, p).map(|mut v| {
-                        v["size"] = json!(size);
-                        v.to_string().into_bytes()
-                    })
-                })
+                match server.archived_track(id, file) {
+                    // An archived recording's track: played from the library's bucket,
+                    // through here.
+                    Ok(src) => {
+                        server.note_used(id);
+                        let size = src.size();
+                        self.link_to(file, LinkTo::Archived(src)).map(|mut v| {
+                            v["size"] = json!(size);
+                            v.to_string().into_bytes()
+                        })
+                    }
+                    Err(_) => server.recording_file(id, file).and_then(|p| {
+                        server.note_used(id);
+                        let size = std::fs::metadata(&p).map_or(0, |m| m.len());
+                        self.link(file, p).map(|mut v| {
+                            v["size"] = json!(size);
+                            v.to_string().into_bytes()
+                        })
+                    }),
+                }
+            }
+            // A recording described for a browser's player: its segments on these links.
+            kinds::RECORDING_PLAY => {
+                let v: serde_json::Value = serde_json::from_slice(&payload).unwrap_or_default();
+                self.link_base()
+                    .and_then(|base| server.recording_play(&v, &base))
+                    .map(|v| v.to_string().into_bytes())
             }
             kinds::DOWNLOAD => self
                 .request_download(from, &payload)
@@ -762,9 +875,13 @@ impl Handler for Media {
     }
 
     /// A library item, fetched by a machine of the site (§N.26).
-    fn file(&self, _from: &Peer, id: &str) -> Option<PathBuf> {
-        // By its lasting id (`lib:<id>`).
-        self.server()?.file(id)
+    fn file(&self, from: &Peer, id: &str) -> Result<Option<PathBuf>, String> {
+        // By its lasting id (`lib:<id>`): an archived item brought back first (answered
+        // why not yet meanwhile: coming back, the bucket not answering).
+        match self.server() {
+            Some(s) => s.file_for(from, id),
+            None => Ok(None),
+        }
     }
 
     fn on_push(&self, from: &Peer, offer: &FileInfo) -> Option<Box<dyn FileSink>> {

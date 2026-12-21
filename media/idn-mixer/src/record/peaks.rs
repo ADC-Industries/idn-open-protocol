@@ -8,6 +8,7 @@
 //! written as the track is ([`PeaksWriter`]), or made from a track's files ([`make`]);
 //! [`read`] gives a range at any coarser level, worked out from the pairs.
 
+use idn_dsp::peaks::{Pairs, reduce};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -40,24 +41,15 @@ fn header(rate: u32, frames: u64) -> [u8; HEAD as usize] {
     h
 }
 
-/// A sample as its 8-bit value: low values rounded down, high ones up, so the pair
-/// always holds the sound (a quiet track still shows as a line, not as nothing).
-fn low(x: f32) -> i8 {
-    (x.clamp(-1.0, 1.0) * 127.0).floor() as i8
-}
-
-fn high(x: f32) -> i8 {
-    (x.clamp(-1.0, 1.0) * 127.0).ceil() as i8
-}
-
-/// A track's peaks being written as its samples come.
+/// A track's peaks being written as its samples come (the pairs built by the builder the
+/// desk shares with IDN Voice, `idn_dsp::peaks`: low values rounded down, high ones up, so
+/// a pair always holds the sound).
 pub struct PeaksWriter {
     out: BufWriter<File>,
     rate: u32,
-    /// The pair being filled, and how many samples it has.
-    lo: f32,
-    hi: f32,
-    n: u32,
+    /// The pairs being built, and the bytes of those made by the last push.
+    pairs: Pairs,
+    buf: Vec<u8>,
     frames: u64,
     /// Pairs written since the last flush (flushed about once a second, so a recording
     /// being made can be drawn as it grows).
@@ -71,9 +63,8 @@ impl PeaksWriter {
         Ok(PeaksWriter {
             out,
             rate,
-            lo: 0.0,
-            hi: 0.0,
-            n: 0,
+            pairs: Pairs::new(BASE),
+            buf: Vec::new(),
             frames: 0,
             unflushed: 0,
         })
@@ -81,18 +72,10 @@ impl PeaksWriter {
 
     /// The track's next samples.
     pub fn push(&mut self, samples: &[f32]) -> io::Result<()> {
-        for &x in samples {
-            if self.n == 0 {
-                (self.lo, self.hi) = (x, x);
-            } else {
-                self.lo = self.lo.min(x);
-                self.hi = self.hi.max(x);
-            }
-            self.n += 1;
-            if self.n == BASE {
-                self.pair()?;
-            }
-        }
+        self.buf.clear();
+        let made = self.pairs.push(samples, &mut self.buf);
+        self.out.write_all(&self.buf)?;
+        self.unflushed += made as u32;
         self.frames += samples.len() as u64;
         if self.unflushed >= self.rate / BASE {
             self.out.flush()?;
@@ -101,18 +84,10 @@ impl PeaksWriter {
         Ok(())
     }
 
-    fn pair(&mut self) -> io::Result<()> {
-        self.out
-            .write_all(&[low(self.lo) as u8, high(self.hi) as u8])?;
-        self.n = 0;
-        self.unflushed += 1;
-        Ok(())
-    }
-
     /// The track ended: its last samples' pair, and its length in the header.
     pub fn finish(mut self) -> io::Result<()> {
-        if self.n > 0 {
-            self.pair()?;
+        if let Some((lo, hi)) = self.pairs.finish() {
+            self.out.write_all(&[lo as u8, hi as u8])?;
         }
         self.out.flush()?;
         let f = self.out.get_mut();
@@ -208,15 +183,7 @@ pub fn read(path: &Path, level: u32, from: u64, to: Option<u64>) -> io::Result<R
         f.read_exact(&mut bytes)?;
     }
     let (mut min, mut max) = (Vec::with_capacity(want), Vec::with_capacity(want));
-    for g in bytes.chunks(2 * group as usize) {
-        let (mut lo, mut hi) = (i8::MAX, i8::MIN);
-        for p in g.as_chunks::<2>().0 {
-            lo = lo.min(p[0] as i8);
-            hi = hi.max(p[1] as i8);
-        }
-        min.push(lo);
-        max.push(hi);
-    }
+    reduce(&bytes, group as usize, &mut min, &mut max);
     Ok(Range {
         rate,
         level: level as u32,

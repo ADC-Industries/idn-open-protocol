@@ -291,6 +291,12 @@ impl Library {
         }
     }
 
+    /// Any request of the library by its kind (`idn.library.…`), `ask` its JSON: the
+    /// answer's JSON. For the requests with no call of their own here, and for tools.
+    pub fn request(&self, kind: &str, ask: &Value) -> io::Result<Value> {
+        self.ask_json(kind, ask.to_string().as_bytes())
+    }
+
     pub(crate) fn ask_json(&self, kind: &str, payload: &[u8]) -> io::Result<Value> {
         let payload = self.with_token(payload);
         serde_json::from_slice(&self.ask(kind, &payload)?).map_err(io::Error::other)

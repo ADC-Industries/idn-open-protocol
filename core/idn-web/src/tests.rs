@@ -164,3 +164,48 @@ fn json_strings_escape() {
         "\"a\\\"b\\\\c\\n\\u003c/script>\""
     );
 }
+
+/// A body given a piece at a time goes out whole under the length said; a piece that
+/// comes empty too early ends the answer short, as an error.
+#[test]
+fn a_body_in_pieces_is_sent_whole_or_ends_short() {
+    let pieces = |n: usize| {
+        let mut left = n;
+        move || {
+            let now = left.min(3);
+            left -= now;
+            Ok(vec![b'x'; now])
+        }
+    };
+    let mut out = Vec::new();
+    let r = Response::ok("text/plain", "ab").then(10, pieces(20));
+    r.write(&mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Content-Length: 10\r\n"), "{text}");
+    assert!(text.ends_with("\r\n\r\nabxxxxxxxx"), "{text}");
+    // The pieces end before the length said.
+    let mut out = Vec::new();
+    let r = Response::ok("text/plain", "ab").then(10, pieces(4));
+    let e = r.write(&mut out).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(out.ends_with(b"abxxxx"));
+}
+
+/// An answer says `no-store` unless it says itself how it may be kept: then only that.
+#[test]
+fn an_answers_own_cache_control_stands_alone() {
+    let text = |r: Response| {
+        let mut out = Vec::new();
+        r.write(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let plain = text(Response::ok("text/plain", "a"));
+    assert_eq!(plain.matches("Cache-Control:").count(), 1, "{plain}");
+    assert!(plain.contains("Cache-Control: no-store\r\n"), "{plain}");
+    let kept = text(Response::ok("text/plain", "a").with("Cache-Control", "private, max-age=60"));
+    assert_eq!(kept.matches("Cache-Control:").count(), 1, "{kept}");
+    assert!(
+        kept.contains("Cache-Control: private, max-age=60\r\n"),
+        "{kept}"
+    );
+}

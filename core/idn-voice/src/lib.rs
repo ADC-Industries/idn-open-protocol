@@ -8,7 +8,14 @@
 //! logins, audit, MQTT), or [`Voice::start_with_store`] to keep its tables in a store the
 //! Site Manager gives it (a schema of its Postgres), then mounts [`Voice::router`] (at `/voice` on the link's HTTP
 //! port, and over HTTPS on a port of its own).
+//!
+//! Recorded sound stays in Voice's folder, or goes to a bucket the host gives it
+//! ([`VoiceConfig::recordings`], [`ClipStore`]).
 
+pub mod analyse;
+pub mod clips;
+#[cfg(feature = "opus")]
+pub mod export;
 pub mod feeds;
 pub mod http;
 pub mod hub;
@@ -18,10 +25,17 @@ pub mod ogg;
 pub mod record;
 mod session;
 pub mod store;
+pub mod transcripts;
 mod web;
 pub mod ws;
 
+pub use clips::{
+    ClipFuture, ClipSettings, ClipStatus, ClipStore, ClipsConfig, MemoryClips, Recordings,
+};
 pub use link::{LinkName, LinkOffer, VoiceLink};
+pub use transcripts::{
+    OpenPcm, Pcm, TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment,
+};
 
 use idn_common::switches;
 use std::path::PathBuf;
@@ -176,7 +190,20 @@ pub struct VoiceConfig {
     /// The name its log lines start with (`[name] voice: …`), when several Voices run in
     /// one process; `None`: no prefix.
     pub log_name: Option<String>,
+    /// Where recorded sound is kept: in its folder's `rec/` (the default), or sent to a
+    /// bucket once each talk has ended.
+    pub recordings: Recordings,
+    /// The longest time range one export of recordings may cover ([`EXPORT_MAX_RANGE`]).
+    pub export_max_range: Duration,
+    /// The longest sound one export may make ([`EXPORT_MAX_SOUND`]): in `real` mode the
+    /// range's first talk to its last talk's end, gaps and all.
+    pub export_max_sound: Duration,
 }
+
+/// [`VoiceConfig::export_max_range`]'s default: 4 hours.
+pub const EXPORT_MAX_RANGE: Duration = Duration::from_secs(4 * 3600);
+/// [`VoiceConfig::export_max_sound`]'s default: 2 hours.
+pub const EXPORT_MAX_SOUND: Duration = Duration::from_secs(2 * 3600);
 
 /// One log line of a Voice, after its name when it has one ([`VoiceConfig::log_name`]).
 pub(crate) fn log_as(name: Option<&str>, msg: &str) {
@@ -194,6 +221,9 @@ impl VoiceConfig {
                 .and_then(|v| model::fingerprint_text(&v)),
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
             log_name: None,
+            recordings: Recordings::Database,
+            export_max_range: EXPORT_MAX_RANGE,
+            export_max_sound: EXPORT_MAX_SOUND,
         }
     }
 }
@@ -347,7 +377,8 @@ impl Voice {
 
     /// [`start`](Self::start) keeping what Voice keeps in a store the host program gives
     /// it (its Postgres: `Backend::sibling(…, "voice")`, idn-store.md §ST.8); the
-    /// recordings stay files in `cfg.dir`.
+    /// recordings stay files in `cfg.dir` (or go to the bucket [`VoiceConfig::recordings`]
+    /// names).
     pub fn start_with_store(
         cfg: VoiceConfig,
         kv: idn_store::Store,
@@ -362,7 +393,13 @@ impl Voice {
         store: store::Store,
         host: Arc<dyn Host>,
     ) -> std::io::Result<Voice> {
-        let hub = hub::Hub::new(store, cfg.dir.clone(), host, cfg.log_name.clone())?;
+        let hub = hub::Hub::with_recordings(
+            store,
+            cfg.dir.clone(),
+            host,
+            cfg.log_name.clone(),
+            cfg.recordings.clone(),
+        )?;
         let cfg = Arc::new(cfg);
         let v = Voice {
             feeds: feeds::Feeds::new(cfg.clone()),
@@ -394,6 +431,14 @@ impl Voice {
             })?;
         v.feeds.sync(|| v.hub.channels());
         Ok(v)
+    }
+
+    /// The transcriber recordings' transcripts are made with from now on (§V.7), none for
+    /// none (the calls that make one then answer 501). Jobs in Voice's queue go to it;
+    /// those handed to the one before run to their end there. It may wait on Voice's store:
+    /// call it off the runtime's threads (at the start, or in `spawn_blocking`).
+    pub fn set_transcriber(&self, transcriber: Option<Arc<dyn Transcriber>>) {
+        self.hub.transcripts.set(transcriber);
     }
 
     /// The HTTP routes: the WebSocket, logins, the administration and program API.
@@ -501,16 +546,30 @@ impl Voice {
     }
 }
 
-/// Forgets what is older than the site's retention (§V.7).
+/// Forgets what is older than the site's retention (§V.7), and the record of who listened
+/// to what older than its own (`listened_keep_days`).
 fn prune(h: &hub::Hub) {
-    let days = h.settings().keep_days;
-    if days == 0 {
-        return;
+    let s = h.settings();
+    let now = hub::now_ms();
+    if s.keep_days != 0 {
+        prune_before(h, now - s.keep_days as i64 * 86_400_000);
     }
-    let before = hub::now_ms() - days as i64 * 86_400_000;
-    if let Ok(ids) = h.store.prune(before) {
-        for id in ids {
+    if s.listened_keep_days != 0 {
+        let _ = h
+            .store
+            .prune_listened(now - s.listened_keep_days as i64 * 86_400_000);
+    }
+}
+
+/// Forgets the messages and recordings that ended before `before_ms`: the recordings'
+/// files, and their objects in the bucket (marked in the store, removed by the sender).
+pub(crate) fn prune_before(h: &hub::Hub, before_ms: i64) {
+    if let Ok(gone) = h.store.prune(before_ms) {
+        for (id, object) in gone {
             record::remove(&h.dir, id);
+            if let (Some(key), Some(c)) = (object, h.clips()) {
+                c.delete(key);
+            }
         }
     }
 }

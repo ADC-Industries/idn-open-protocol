@@ -253,6 +253,7 @@ pub fn load(state: &Path) -> Loaded {
             for (k, v) in q.every {
                 cur.every.entry(k).or_insert(v);
             }
+            cur.status_every_s = cur.status_every_s.or(q.status_every_s);
             all.sql = Some(cur);
         }
     }
@@ -1010,7 +1011,7 @@ mod tests {
         "# } });
         std::fs::write(
             d.join("modules/sql.toml"),
-            "[sql]\n[[sql.connection]]\nname = \"batch\"\nas = \"system\"\n",
+            "[sql]\nstatus_every_s = 5\n[[sql.connection]]\nname = \"batch\"\nas = \"system\"\n",
         )
         .unwrap();
         write_pushed(&d, &pushed).unwrap();
@@ -1025,6 +1026,7 @@ mod tests {
         );
         assert_eq!(q.query[0].name, "silos");
         assert_eq!(q.every["silos"], 30);
+        assert_eq!(q.status_every_s, Some(5));
         assert!(
             l.warnings
                 .iter()

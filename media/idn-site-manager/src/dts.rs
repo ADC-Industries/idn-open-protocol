@@ -128,6 +128,14 @@ fn door_health_is_the_engine_s() {
 }
 
 #[test]
+fn voice_recordings_health_is_the_engine_s() {
+    assert_eq!(
+        interface("VoiceRecordingsHealth"),
+        schema_fields::<crate::link::server::sidecar::VoiceRecordingsHealth>()
+    );
+}
+
+#[test]
 fn hello_is_the_engine_s() {
     assert_eq!(
         interface("HelloMessage"),

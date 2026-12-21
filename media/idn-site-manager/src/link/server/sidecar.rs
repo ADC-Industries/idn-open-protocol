@@ -146,6 +146,11 @@ impl SiteManager {
         self.sidecar().is_none_or(|s| s.voice)
     }
 
+    /// Where Voice's recordings are kept ([`Config::voice_recordings`]).
+    pub fn voice_recordings(&self) -> &VoiceRecordings {
+        &self.0.cfg.voice_recordings
+    }
+
     fn revocations_first(&self) -> bool {
         self.sidecar().is_some_and(|s| s.revocations_first)
     }
@@ -390,6 +395,16 @@ impl SiteManager {
                 .as_ref()
                 .is_some_and(|tx| !tx.is_closed()),
             voice_notices_dropped: self.0.sidecar.voice_dropped.load(Ordering::Relaxed),
+            voice_recordings: self.voice_found().and_then(|f| f.recordings()).map(|s| {
+                VoiceRecordingsHealth {
+                    store: s.store.to_owned(),
+                    waiting: s.waiting,
+                    waiting_bytes: s.waiting_bytes,
+                    last_error: s.last_error,
+                    uploaded: s.uploaded,
+                    delete_failed: s.delete_failed,
+                }
+            }),
             door: self.door_health(),
         };
         serde_json::to_value(health).unwrap_or_default()
@@ -855,8 +870,30 @@ pub(crate) struct Health {
     pub stream_connected: bool,
     /// Voice's live notices the stream's reader lost (it fell behind), since the start.
     pub voice_notices_dropped: u64,
+    /// Where Voice's recordings are kept and how sending them is going; `None` while
+    /// Voice isn't running.
+    pub voice_recordings: Option<VoiceRecordingsHealth>,
     /// The QUIC door; `None` while QUIC is off.
     pub door: Option<DoorHealth>,
+}
+
+/// Voice's recordings in the health ([`Health::voice_recordings`]; the napi binding's
+/// `VoiceRecordingsHealth`, held to its index.d.ts by `crate::dts`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VoiceRecordingsHealth {
+    /// `database`, `folder`, `s3` or `remote`.
+    pub store: String,
+    /// Recordings on disk waiting to be sent to the bucket (those being sent too).
+    pub waiting: u64,
+    /// Their files' bytes.
+    pub waiting_bytes: u64,
+    /// The bucket's last failure, until a call to it works again (never its secret).
+    pub last_error: Option<String>,
+    /// Recordings sent to the bucket since the start.
+    pub uploaded: u64,
+    /// Objects a removal couldn't take out of the bucket (refused, as by an object lock,
+    /// or failing at every try), left there, since the start.
+    pub delete_failed: u64,
 }
 
 /// The QUIC door in the health (the napi binding's `DoorHealth`, held to its index.d.ts by

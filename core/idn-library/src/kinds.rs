@@ -2,8 +2,9 @@
 
 /// `{}` → `{"name", "items", "version"}`: is this the library.
 pub const HELLO: &str = "idn.library.hello";
-/// `{"kinds"?}` → the [`Catalog`](super::Catalog) as JSON (only items of those kinds
-/// when given).
+/// `{"kinds"?, "archived"?, "protected"?, "pinned"?}` → the [`Catalog`](super::Catalog)
+/// as JSON (only items of those kinds when given; only those archived or not, protected
+/// or not, pinned or not when given).
 pub const CATALOG: &str = "idn.library.catalog";
 /// An item's id → its thumbnail (JPEG). From a library a program serves itself, once
 /// it makes its own
@@ -150,8 +151,10 @@ pub const REPLACED: &str = "idn.library.replaced";
 /// in turn.
 pub const REPLACED_RESTORE: &str = "idn.library.replaced_restore";
 // Recordings (a desk's multitrack, one item a folder; [`crate::recording`]).
-/// `{"id"}` → `{"id", "path", "recording", "files": [{"file", "bytes"}]}`: a
-/// recording's facts (as the catalog's item has them) and its files.
+/// `{"id"}` → `{"id", "path", "recording", "files": [{"file", "bytes"}], "archived"}`:
+/// a recording's facts (as the catalog's item has them) and its files. An archived
+/// recording's facts are those it had when archived, and its files in the bucket are
+/// listed too, each `"archived": true` (fetching one brings the recording back).
 pub const RECORDING: &str = "idn.library.recording";
 /// `{"id", "file"}` → `{"url", "expires", "size"}`: a link to play one file of a
 /// recording (its path in the recording, as [`RECORDING`] lists it), as [`LINK`]'s.
@@ -166,3 +169,62 @@ pub const RECORDING_PUT: &str = "idn.library.recording_put";
 /// held, by whom. A list another machine holds, or a desk on the library's own
 /// machine has open, is not taken: it answers `"mine": false`.
 pub const RECORDING_HOLD: &str = "idn.library.recording_hold";
+/// `{"id", "mode"?, "per_s"?}` → a recording described for a browser's player
+/// ([`crate::play`]): its length, the segment grid, its tracks and mix, its markers, and
+/// the links (by a token, as [`LINK`]'s) its segments and waveforms are fetched from over
+/// HTTP. Refused while it is still being recorded or fetched.
+pub const RECORDING_PLAY: &str = "idn.library.recording_play";
+/// `{"id", "track": N | "mix", "per_s"?}` → `{"per_s", "pairs"}`: a track's waveform
+/// (or the mix's outline) at `per_s` pairs a second, `pairs` base64 of signed bytes
+/// (low, high; full scale ±127), as a browser's player takes it ([`crate::play`]).
+pub const RECORDING_PEAKS: &str = "idn.library.recording_peaks";
+// The archive tier, pins, protection and the listened-to log ([`crate::archive`]).
+/// `{"id"}` or `{"folder"}` → `{"queued": [ids], "skipped": [{"id", "why"}]}`: items'
+/// bytes moved into the library's bucket, a recording's sound files (`archived` and
+/// `archive_progress` events; an `archive_failed` event when one can't be).
+pub const ARCHIVE: &str = "idn.library.archive";
+/// `{"id"}` or `{"folder"}` → as [`ARCHIVE`]: archived items brought back into the
+/// library's folder (`restore_progress`, then `restored`).
+pub const ARCHIVE_RESTORE: &str = "idn.library.archive_restore";
+/// `{}` → `{"stopped", "dropped"}`: the archive job under way stopped, those waiting
+/// dropped.
+pub const ARCHIVE_STOP: &str = "idn.library.archive_stop";
+/// `{}` → `{"bucket", "store", "store_state", "archived_items", "archived_bytes",
+/// "queued", "running": {"id", "what", "done", "total"}, "waiting_s", "last_error",
+/// "delete_failed"}` (also [`SPACE`]'s `"archive"`).
+pub const ARCHIVE_STATUS: &str = "idn.library.archive_status";
+/// `{"id"}` → the item: never archived by the library's rule.
+pub const PIN: &str = "idn.library.pin";
+/// `{"id"}` → the item: no longer pinned.
+pub const UNPIN: &str = "idn.library.unpin";
+/// `{"id"}` → the item: protected (`"protected": {"by", "at"}`): not deleted, replaced,
+/// merged away or removed by a rule until unprotected.
+pub const PROTECT: &str = "idn.library.protect";
+/// `{"id"}` → the item: no longer protected (an administrator, or who protected it).
+pub const UNPROTECT: &str = "idn.library.unprotect";
+/// `{"id"?, "from"?, "to"?, "after"?, "limit"?}` → `{"on", "entries": [{"seq", "at",
+/// "id", "user", "machine", "how"}], "next"}`: the listened-to log, a page at a time
+/// (administrators only).
+pub const LISTENED: &str = "idn.library.listened";
+// Transcripts, made on request only ([`crate::transcripts`]).
+/// `{"id", "track"?, "language"?, "model"?, "again"?}` → `{"id", "track"?,
+/// "transcript"}` (kept already) or `{"id", "track"?, "job"}` (queued, or under way
+/// already): a sound item's transcript, or a recording's mix's (`track` left out or
+/// `"mix"`) or one track's (`track`: its number). `{"subjects": [{"id", "track"?}…],
+/// …}` → `{"queued", "kept", "already", "refused", "full", "language", "model"}`.
+pub const TRANSCRIBE: &str = "idn.library.transcribe";
+/// `{"id", "track"?, "language"?}` → `{"id", "track"?, "transcript"}`, or `{"id",
+/// "track"?, "job"}` while one is being made.
+pub const TRANSCRIPT: &str = "idn.library.transcript";
+/// `{"id", "track"?, "language"?}` → `{"id", "track"?, "removed": [{"track"?,
+/// "language"}], "cancelled"}` (`"track": "all"`: every part of a recording, and every
+/// job of it; `"language": "auto"`: the jobs asked as `auto` cancelled, nothing removed).
+pub const TRANSCRIPT_REMOVE: &str = "idn.library.transcript_remove";
+/// `{}` → `{"available", "jobs", "waiting", "settings", "models"}`.
+pub const TRANSCRIPT_JOBS: &str = "idn.library.transcript_jobs";
+/// `{"job"}` → `{"job"}`: a job stopped.
+pub const TRANSCRIPT_CANCEL: &str = "idn.library.transcript_cancel";
+/// `{"text", "whole_word"?, "language"?, "id"?, "in"?, "limit"?, "from"?}` →
+/// `{"hits": [{"id", "track"?, "path", "title", "language", "model", "duration_ms",
+/// "segments": [{"start_ms", "end_ms", "text"}]}], "next"}`.
+pub const TRANSCRIPT_SEARCH: &str = "idn.library.transcript_search";

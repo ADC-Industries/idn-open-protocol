@@ -143,6 +143,73 @@ impl<W: Write + Seek> WavWriter<W> {
     pub fn get_mut(&mut self) -> &mut W {
         &mut self.out
     }
+
+    /// The file ended with `tail` (whole chunks, each of an even length, such as
+    /// [`cue_chunks`]) after the sound data: the header brought up to date, the data's pad
+    /// byte where it needs one, the chunks, and the RIFF size taking them in. Nothing is
+    /// written after this; flushed.
+    pub fn end_with(&mut self, tail: &[u8]) -> io::Result<()> {
+        self.update_header()?;
+        let pad = self.data % 2;
+        if pad == 1 {
+            self.out.write_all(&[0])?;
+        }
+        self.out.write_all(tail)?;
+        let head = header(self.fmt, self.channels, self.rate, self.data).len() as u64;
+        let riff = (head - 8 + self.data.min(MAX_DATA) + pad + tail.len() as u64)
+            .min(u64::from(u32::MAX)) as u32;
+        self.out.flush()?;
+        self.out.seek(SeekFrom::Start(4))?;
+        self.out.write_all(&riff.to_le_bytes())?;
+        self.out.seek(SeekFrom::End(0))?;
+        self.out.flush()
+    }
+}
+
+/// A marker as a WAV holds it: a cue point's id, its sample in that file, and its label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WavCue {
+    pub id: u32,
+    pub at: u32,
+    pub label: String,
+}
+
+/// A `cue ` chunk and a `LIST`/`adtl` chunk of `labl`s for `cues` (nothing for none): the
+/// markers other audio editors show (the desk's recordings, IDN Voice's exports).
+pub fn cue_chunks(cues: &[WavCue]) -> Vec<u8> {
+    if cues.is_empty() {
+        return Vec::new();
+    }
+    let n = cues.len() as u32;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"cue ");
+    b.extend_from_slice(&(4 + 24 * n).to_le_bytes());
+    b.extend_from_slice(&n.to_le_bytes());
+    for c in cues {
+        b.extend_from_slice(&c.id.to_le_bytes());
+        // Its place in play order: its sample, in a file without a playlist.
+        b.extend_from_slice(&c.at.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&c.at.to_le_bytes());
+    }
+    let mut list = b"adtl".to_vec();
+    for c in cues {
+        let len = 4 + c.label.len() + 1;
+        list.extend_from_slice(b"labl");
+        list.extend_from_slice(&(len as u32).to_le_bytes());
+        list.extend_from_slice(&c.id.to_le_bytes());
+        list.extend_from_slice(c.label.as_bytes());
+        list.push(0);
+        if len % 2 == 1 {
+            list.push(0);
+        }
+    }
+    b.extend_from_slice(b"LIST");
+    b.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    b.extend_from_slice(&list);
+    b
 }
 
 #[cfg(test)]
@@ -189,5 +256,51 @@ mod tests {
             .collect();
         assert_eq!(s, [16_384, 8_192, -16_384, 32_767]);
         assert!(!w.full());
+    }
+
+    /// Cue points and their labels after the sound data, the RIFF size taking them in;
+    /// an odd label is padded to an even chunk.
+    #[test]
+    fn a_file_ends_with_its_cues() {
+        let cues = [
+            WavCue {
+                id: 1,
+                at: 0,
+                label: "One".into(),
+            },
+            WavCue {
+                id: 2,
+                at: 3,
+                label: "Two!".into(),
+            },
+        ];
+        let tail = cue_chunks(&cues);
+        assert!(cue_chunks(&[]).is_empty());
+        assert_eq!(&tail[..4], b"cue ");
+        assert_eq!(u32::from_le_bytes(tail[4..8].try_into().unwrap()), 4 + 48);
+        assert_eq!(u32::from_le_bytes(tail[8..12].try_into().unwrap()), 2);
+        // The second point's sample, twice (its place and its offset).
+        assert_eq!(
+            u32::from_le_bytes(tail[12 + 28..12 + 32].try_into().unwrap()),
+            3
+        );
+        assert_eq!(
+            u32::from_le_bytes(tail[12 + 44..12 + 48].try_into().unwrap()),
+            3
+        );
+        assert_eq!(&tail[60..64], b"LIST");
+        assert_eq!(&tail[68..72], b"adtl");
+        assert_eq!(tail.len() % 2, 0);
+        let mut w = WavWriter::new(Cursor::new(Vec::new()), Pcm::I16, 1, 48_000).unwrap();
+        w.write(&[0.1, 0.2, 0.3, 0.4]).unwrap();
+        w.end_with(&tail).unwrap();
+        let b = w.get_mut().get_ref().clone();
+        assert_eq!(b.len(), 44 + 8 + tail.len());
+        assert_eq!(
+            u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize,
+            b.len() - 8
+        );
+        assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 8);
+        assert_eq!(&b[52..56], b"cue ");
     }
 }

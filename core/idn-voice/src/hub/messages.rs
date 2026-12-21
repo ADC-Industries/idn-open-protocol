@@ -84,6 +84,7 @@ impl Hub {
         let key = me.who.key().to_owned();
         let ident = me.who.ident.clone();
         let handset = me.who.handset.as_ref().map(|h| h.name.clone());
+        let handset_id = me.who.handset.as_ref().map(|h| h.id.clone());
         let conv = match to {
             Target::Channel(c) => {
                 if !me.channels.contains_key(c) {
@@ -108,9 +109,12 @@ impl Hub {
             .store
             .add_message_by(
                 &conv,
-                &from,
-                ident.as_deref(),
-                handset.as_deref(),
+                &store::Sender {
+                    from: &from,
+                    from_id: ident.as_deref(),
+                    handset: handset.as_deref(),
+                    handset_id: handset_id.as_deref(),
+                },
                 text,
                 now_ms(),
             )
@@ -236,7 +240,9 @@ impl Hub {
             .unwrap_or_default()
     }
 
-    /// Sends a recording to `id` as replay frames, paced in real time, on a thread.
+    /// Sends a recording to `id` as replay frames, paced in real time, on a thread. Read
+    /// here, so called where waiting is allowed (never on a runtime's worker): a recording
+    /// sent to the site's bucket is read from there.
     pub fn replay(self: &Arc<Self>, id: Sid, tid: u64) -> Result<(), String> {
         let t = self
             .store
@@ -249,11 +255,20 @@ impl Hub {
         if !self.st.lock_ok().replaying.insert(id) {
             return Err("a recording is playing already".into());
         }
+        // On disk, else (sent there) from the site's bucket.
         let frames = match crate::record::read(&self.dir, tid) {
+            Ok(f) => Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match t.object.as_deref() {
+                Some(key) => self.bucket_frames(key),
+                None => Err(e.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        let frames = match frames {
             Ok(f) => f,
             Err(e) => {
                 self.st.lock_ok().replaying.remove(&id);
-                return Err(e.to_string());
+                return Err(e);
             }
         };
         // (Gone meanwhile: its mark taken off too; a session given its number again was

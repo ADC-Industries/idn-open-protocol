@@ -4,6 +4,14 @@ use super::requests::Req;
 use super::*;
 
 impl NodeCore {
+    /// What makes the media library's transcripts on request (none: none are made).
+    pub fn set_library_transcriber(
+        &self,
+        t: Option<Arc<dyn idn_library::transcripts::Transcriber>>,
+    ) {
+        self.media.set_transcriber(t);
+    }
+
     /// The machine's key in state folder `dir` (`device.key`; made there the first time,
     /// the folder too): the Node's at its start, and a host's before it starts it.
     pub(crate) fn device_key_in(dir: &Path) -> io::Result<KeyFile> {
@@ -129,6 +137,10 @@ impl NodeCore {
             let weak = Arc::downgrade(&core);
             Arc::new(move |payload: &[u8]| weak.upgrade().map(|c| c.offline_desk_asked(payload)))
         });
+        // The library's transcripts on request (the `transcripts` feature): whisper at the
+        // lowest priority in a worker program, its models in `models` in the state folder.
+        #[cfg(feature = "transcripts")]
+        core.media.set_transcriber(library_transcriber(dir));
         // A server set by hand with no slot: the site there, as setting it makes it.
         core.take_server_without_slot();
         core.listen_for_links();
@@ -779,6 +791,24 @@ impl NodeCore {
         match self.leave_site() {
             Ok(()) => rq.ok(),
             Err(e) => rq.error("bad", &e),
+        }
+    }
+}
+
+/// The transcriber the library's transcripts are made with: whisper's, its models read
+/// from `models` in the state folder `dir` (installed there beforehand as
+/// `ggml-NAME.bin`; nothing is downloaded). One that can't start is said in the log, and
+/// the library makes no transcripts.
+#[cfg(feature = "transcripts")]
+fn library_transcriber(dir: &Path) -> Option<Arc<dyn idn_library::transcripts::Transcriber>> {
+    let cfg = idn_captions::TranscribeConfig::new(dir.join("models"));
+    match idn_captions::Transcriber::start(cfg) {
+        Ok(t) => Some(idn_captions::library::for_library(t)),
+        Err(e) => {
+            idn_open_protocol::log::log(&format!(
+                "library: transcripts are off (the transcriber didn't start): {e}"
+            ));
+            None
         }
     }
 }

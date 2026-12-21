@@ -594,7 +594,10 @@ unacknowledged, dispatch gets it again every `sos_realert_s` (30 s) with `realer
 and every dispatcher who connects gets it. Acknowledged (`{"t": "sos_ack", "id"}` from a
 dispatcher; `POST BASE/api/sos/{id}/ack`, with an optional body `{"by"}` where a program
 acknowledges for a person): dispatch and the handset get `{"t": "sos_ack", "id", "by", "time_ms"}`. `GET
-BASE/api/sos` lists open alerts.
+BASE/api/sos` lists open alerts. Every alert is also kept, raised and acknowledged, for
+the site's `keep_days`: the recordings' timeline shows them (`GET BASE/api/markers`, §10),
+after a restart too (an alert's `id` above starts again at 1 with each start; the
+timeline's own `sos:N` does not).
 
 ## 10. The site's program: HTTP and MQTT
 
@@ -617,11 +620,26 @@ Administrators (a site user's session) or the API key:
 | `GET /api/people` | | [{`id`, `name`, `key`, `roles`, `channels`, `dispatch`, `talk_default`, `direct`, `since_ms`, `expires_ms`, `connected`}] |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos` |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed}`: see "Where recordings are kept" below) |
 | `GET /api/presence` | | the same |
-| `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, and `bytes` (its file's size) while its file is there]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
-| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). 404 for an unknown id or a recording whose file is gone |
-| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone) |
+| `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `protected` (`1`: the protected ones only), `peaks` (`1`: each with its waveform), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, `loudness_db` (always there; `null` for silence or before it is worked out), and `bytes` (its file's size while its file is there, else its object's in the bucket); `object` (its key in the bucket) once it was sent there; `transcripts` (the languages of the transcripts kept of it, `[]` for none); `peaks` only with `peaks=1`]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
+| `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the bucket. 404 for an unknown id, or a recording whose file and object are gone (or whose object is in a bucket no longer set); 502 when the bucket can't be read now |
+| `DELETE /api/recordings/{id}` | | `{}` (its index entry and file gone at once; its object in the bucket removed, tried a few times (default 3) and then left there: see below); 409 while it is protected |
+| `POST /api/recordings/{id}/analyse` | | the recording with `peaks` and `loudness_db`, made now from its sound and kept (one from before they were made); 404 for an unknown id or sound that is gone, 502 when the bucket can't be read, 501 on a server built without Opus |
+| `POST /api/recordings/{id}/protect`, `DELETE …/protect` | | the recording, `protected` true with `protected_by` and `protected_ms`, or unprotected; 404 for an unknown id |
+| `POST /api/recordings/{id}/listened` | `who`, `ms` (optional: how much was played) | the record kept: `{seq, id, who, at_ms, ms}`; 404 for an unknown recording, 400 without `who` |
+| `GET /api/recordings/listened` | query, all optional: `id`, `who`, `since_ms`, `until_ms`, `limit` (200; at most 1000), `before` (only `seq` below it, paging back) | [`{seq, id, who, at_ms, ms}`], newest first |
+| `POST /api/recordings/export` | `since_ms`, `until_ms`, and optional `channel` (id or name), `from_id`, `handset`, `format` (`wav` default, `opus`), `mode` (`real` default, `packed`), `level_match` (true), `packed_gap_ms` (250; 0–60000) | the file (`audio/wav` or `audio/ogg; codecs=opus`, `attachment; filename="voice-YYYYMMDD-HHMMSS-to-YYYYMMDD-HHMMSS.wav"`), with `X-Voice-Export-Clips`, `X-Voice-Export-Missing`, `X-Voice-Export-Duration-Ms`; 400, 404 (no talk in the range), 413, 429, 501: see "Exporting a time range" below |
+| `POST /api/recordings/{id}/transcript` | all optional: `language` (`en`, `es`, … or `auto`; the site's `transcript_language`), `model` (one the host installed; the site's `transcript_model`, else the host's choice), `again` (true: made again though one is kept) | 200 `{"id", "transcript": TRANSCRIPT}` when one is kept in that language (`auto`: any kept); 202 `{"id", "job": JOB}` once queued, or the job under way already; 400 for a language or model the host's transcriber hasn't (the reason lists the models installed), 404 for an unknown recording, 429 with the queue full, 501 without a transcriber: see "Transcripts" below |
+| `GET /api/recordings/{id}/transcript` | `?language=` (optional: the site's `transcript_language` when kept, else the first kept) | 200 `{"id", "transcript"}`; 202 `{"id", "job"}` while one is made (its `progress` and `text` so far); 404 for neither (saying why the last try failed, if it did) |
+| `DELETE /api/recordings/{id}/transcript` | `?language=` (optional: all of them) | `{"id", "removed": [languages], "cancelled": N}` (the jobs of it stopped too); 404 for an unknown recording |
+| `POST /api/recordings/transcripts` | `ids` (at most the site's `transcript_bulk_max`) or a range: `since_ms`, `until_ms` (optional) with `channel`, `from_id`, `handset` (optional) and `limit` (the site's `transcript_bulk_max`, at most that); `language`, `model`, `again` as for one | `{"queued": [JOB], "kept": [ids], "already": [ids], "missing": [ids], "more", "full", "language", "model"}`: see "Transcripts" below |
+| `GET /api/recordings/transcripts/jobs` | | `{"jobs": [JOB], "waiting", "queue", "jobs_at_once", "bulk_max", "language", "model", "models": [{"name", "english_only"}]}`: the jobs not ended in their order, then the last 200 ended, newest first; 501 without a transcriber |
+| `DELETE /api/recordings/transcripts/jobs/{job}` | | `{"job": JOB}` stopped (`cancelled`); 404 for an unknown job, 409 for one ended |
+| `GET /api/recordings/search` | query: `text` (1–200 characters), all optional: `whole_word` (`1`), `language`, and the list's `since_ms`, `until_ms`, `channel`, `from_id`, `handset`, `limit` (50; at most 1000), `before_id`, `order` | [`{"id", "recording", "language", "model", "segments": [{"start_ms", "end_ms", "at_ms", "text"}]}`]: see "Transcripts" below |
+| `GET /api/markers` | query, all optional: `since_ms`, `until_ms`, `channel` (id or name), `handset` (id or name), `kind` (comma-separated), `limit` (1000; at most 10000) | [MARKER] by time: see "The timeline's markers" below |
+| `POST /api/markers` | `at_ms`, `end_ms` (optional), `text`, `channel` (optional, id or name), `kind` (optional, `note` by default) | the MARKER made, its `id` `note:N` |
+| `DELETE /api/markers/{id}` | | `{}`; `note:N` (or `N`) only, 400 for another kind, 404 for no such note |
 | `POST /api/messages` | `channel` (name or id), `text`, `from` | the message |
 | `POST /api/links` | `user` | a one-time console sign-in link |
 | `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels (with `store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps; `latency`: `standard`, `low` or `datagram` sets the channel's own mode, `null` unsets (the site's), left out keeps; an IEM `source` may be `SOURCE|ch=N`, N 1–63) |
@@ -639,7 +657,7 @@ MQTT on the site's broker (`idn/site/voice/…`):
 |---|---|
 | `presence` (retained) | `{"users", "handsets", "people", "time_ms"}` |
 | `messages/CHANNEL` | each MESSAGE in a channel |
-| `events` | `talk_start`/`talk_end`: `{"event", "from", "key", "handset", "target", "why", "time_ms"}`: `key` who talks for good, as `talkers` gives it (null for a guest or a program), `handset` its name (handsets only), `target` `{"channel", "channel_id"}` (the name as it is now and the id), `{"all": true}`, `{"user"}` or `{"call"}`, `why` (`talk_end`) as `talking`'s; `sos`, `sos_realert`: the SOS (§9) with `"event"`, its `position` and `text` as the handset sent them (null and empty when it sent none); `sos_ack`: `{"event", "id", "handset", "from", "by", "time_ms"}` |
+| `events` | `talk_start`/`talk_end`: `{"event", "from", "key", "handset", "target", "why", "time_ms"}`: `key` who talks for good, as `talkers` gives it (null for a guest or a program), `handset` its name (handsets only), `target` `{"channel", "channel_id"}` (the name as it is now and the id), `{"all": true}`, `{"user"}` or `{"call"}`, `why` (`talk_end`) as `talking`'s; `sos`, `sos_realert`: the SOS (§9) with `"event"`, its `position` and `text` as the handset sent them (null and empty when it sent none); `sos_ack`: `{"event", "id", "handset", "from", "by", "time_ms"}`; `transcript`: `{"event", "job", "id" (the recording), "language", "model", "state", "progress", "error", "by", "time_ms"}` when a job is queued, starts, every 2 s or so while it runs, and when it ends |
 
 These are Voice's own topics, to read: `idn/site/…` is the Site Manager's subtree and no
 client publishes there. Voice takes no commands over MQTT — a program posts a message,
@@ -649,8 +667,8 @@ assigns a driver, signs a person in or acknowledges an SOS over the HTTP API abo
 has no broker its application reads: there the same publications come on its event
 stream (`GET /api/stream`, the binding's `stream()`) as live notices, beside the inbox's
 items and the journal's events: `{"msg": "voice", "type", "body"}`, `type` one of
-`voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`, `voice.talk_end`
-(an `events` publication: `voice.` and its `event`), `voice.message` (`messages/CHANNEL`)
+`voice.sos`, `voice.sos_realert`, `voice.sos_ack`, `voice.talk_start`, `voice.talk_end`,
+`voice.transcript` (an `events` publication: `voice.` and its `event`), `voice.message` (`messages/CHANNEL`)
 and `voice.presence` (`presence`, sent when it changes), and `body` exactly what the
 broker gets. They are not journaled and nothing acknowledges them; a stream that connects
 later gets none of those before it, so at its start read the state with `GET
@@ -661,12 +679,174 @@ oldest, never holding Voice up: the endpoint's `GET /api/health` counts them in
 
 **Recordings and backups.** Each recording is two things: its entry in Voice's store (the
 `transmissions` table of `voice/voice.redb` in the Site Manager's folder, or with a
-database store the schema `<schema>__voice`) and its sound, a file
-`<data>/voice/rec/ID.vfr`. A backup needs both. The Site Manager's own backup file
-(§SM.8) leaves `voice/rec/` out (it is large and written while talks are recorded): copy
-that folder beside it, or back the data folder up whole; an endpoint's snapshot
-(`POST /api/snapshot`) copies it with the rest. They are kept for the site's `keep_days`
-(§11), then the entry and the file go together.
+database store the schema `<schema>__voice`) and its sound. They are kept for the site's
+`keep_days` (§11), then the entry and the sound go together (the file, and the object in
+the bucket). Where the sound is kept is the host's setting, one of four:
+
+| Store | Where the sound is | In the database's copy of the folder |
+|---|---|---|
+| `database` (the default) | a file `<data>/voice/rec/ID.vfr` | yes, with the other state files (with a database store; else the folder is the store) |
+| `folder` | the same file | no: `voice/rec/` is left out, and what the database held of it is taken out at its next pass |
+| `s3` | an S3-compatible bucket (Garage, MinIO, AWS S3) | no, as `folder` |
+| `remote` | a Google Drive, an SMB share or a folder, which rclone serves as a bucket on this machine only; the recordings lie there as plain `.opus` files | no, as `folder` |
+
+With `s3` or `remote`, a talk still records to `voice/rec/ID.vfr`; once it has ended and its entry is
+written, the file is made into an Ogg Opus file and sent to the bucket, and the file is
+removed only once the bucket has confirmed it. The entry then carries `object`, the key:
+`<prefix>/<site>/<yyyy-mm-dd>/<channel name or "direct">/<HHMMSS>-<who>-<id>.opus` (the
+date and time UTC, from the talk's start; `who` the talker's stable id, never the name
+shown: its `from_id` (`person:ab12` → `person-ab12`, `driver:…`, `handset:…`), a site
+user's name where there is none; `site` the host's name for it, by default the
+first 16 hex digits of the site CA's fingerprint; each part lower case letters, digits,
+`-`, `_` and `.`, anything else `-`, at most 64 characters). While the bucket can't be
+reached, recordings wait in `voice/rec/` and are tried again (5 s at first, twice as long
+each time up to 5 minutes; also after a restart); `GET /api/status` says how it goes:
+`recordings` is `{"store", "waiting", "waiting_bytes", "last_error", "uploaded",
+"delete_failed"}` (`waiting`: recordings in the folder not yet sent, `waiting_bytes` their
+files' size; `last_error`: the bucket's last failure, until a call works again;
+`uploaded`: sent since the start; `delete_failed`: objects left in the bucket, below),
+and the Site Manager's `GET /api/health` gives the same as `voice_recordings`. Removing a
+recording (`DELETE`, `keep_days`) removes its entry and file at once; its object is
+removed from the bucket too, but a bucket with versioning or an object lock may refuse
+that (or only hide it): a removal that fails is tried a few times (the host's setting,
+default 3, after the same waits) and then the object is left there for good, counted in
+`delete_failed` and said once in the log. Playing a recording (`/sound`, `format=raw`, a message's
+replay) reads its file while there is one, else its object; an object's sound has no gaps
+where the talk paused (its packets play one after another). Changing the store later
+leaves recordings where they were put: those in the folder stay there, those in the
+bucket are still read from it while it is set.
+
+Backups: the Site Manager's own backup file (§SM.8) leaves `voice/rec/` out (it is large
+and written while talks are recorded): copy that folder beside it, or back the data folder
+up whole; an endpoint's snapshot (`POST /api/snapshot`) copies it with the rest. With
+`s3` the bucket is the recordings' backup: the folder only holds those still waiting.
+
+**Who talked.** A recording's `from` is the name shown when the talk started (a handset's
+driver's then, or `Handset NAME`), `from_id` who talked for good (`driver:…`,
+`handset:…`, `person:…`; none for a site user, whose name is `from`), `handset` the
+handset's name then and `handset_id` its id. A driver changing on a handset ends its talk,
+so one recording is never two people's. Filter by person (`from_id`), by handset
+(`handset`: its id, its name, or its key) and by channel independently; messages carry the
+same four fields.
+
+**Waveforms and loudness.** Once a talk's recording is written, the server decodes it
+(48 kHz mono) on a thread of its own and keeps two things in its entry: `peaks`
+`{"per_s", "pairs"}`, `pairs` base64 of signed bytes, a (lowest, highest) pair for every
+`48000 / per_s` samples (full scale ±127, low values rounded down and high ones up, so a
+quiet talk still shows), `per_s` the site's `peaks_per_s` (50) or fewer for a long talk so
+that one waveform stays under 200 kB (a 30-minute talk: 41 a second); and `loudness_db`,
+its integrated loudness (EBU R128, gated), LUFS to one decimal, `null` for silence or a
+talk under 400 ms. `analysed` is true once both were worked out. A recording from before
+(or one the thread missed: it keeps 1024 waiting at most) gets them with `POST
+…/{id}/analyse`. A server built without Opus decodes nothing: recordings carry neither,
+and `analyse` and `export` answer 501.
+
+**Protecting a recording.** `POST …/{id}/protect` keeps it whatever the retention
+(`keep_days` passes it by) and refuses its removal (409) until `DELETE …/protect`. Both are
+audited (`voice.recording.protect`, `voice.recording.unprotect`); `?protected=1` lists the
+protected ones.
+
+**Who listened.** The site's program says who listened to a recording (`POST
+…/{id}/listened`, now; `ms` how much of it was played) and reads it back newest first.
+These records are kept for the site's `listened_keep_days` (365; 0: until deleted), also
+after the recording itself is gone.
+
+**The timeline's markers.** `GET /api/markers` gives what happened beside the recordings,
+by time (`at_ms`, then `id`): each MARKER is `{"id", "kind", "at_ms", "end_ms"}` and what
+its kind has (`null` where it has none):
+
+| `kind` | `id` | What it has |
+|---|---|---|
+| `sos` | `sos:N` | `at_ms` its first press, `end_ms` when it was acknowledged (`null` while open), `by`, `from`, `from_id`, `handset` (its name), `handset_id`, `driver`, `last_ms`, `count`, `position`, `text` |
+| `message` | `msg:N` | `at_ms`, `text`, `from`, `from_id`, `handset`, `handset_id`, `channel` (its id), `to` (the two people of a direct message) |
+| `note` or the program's own word | `note:N` | `at_ms`, `end_ms`, `text`, `channel` (or `null`: the whole site), `by`, `made_ms` |
+
+A marker is listed when any part of it is in `[since_ms, until_ms)`. `channel` keeps that
+channel's markers and those of no channel (SOS alerts, notes for the whole site);
+`handset` keeps that handset's SOS alerts and messages only; `kind` lists the kinds to
+keep (`note` matches notes of kind `note` only). SOS alerts are kept for `keep_days`;
+messages as long as the retention keeps them; notes for `keep_days` from their end. A
+note's `kind` is `note` or a word of `a`–`z`, `0`–`9`, `-` and `_` (32 at most; not `sos`
+or `message`); its text 1 to 2000 characters. Adding and removing notes are audited
+(`voice.marker.add`, `voice.marker.remove`).
+
+**Exporting a time range.** `POST /api/recordings/export` makes one file of the talks
+that started in `[since_ms, until_ms)` (one channel's, talker's or handset's when asked;
+with no `channel`, a talk recorded into several channels at once is taken once): decoded
+and mixed on one 48 kHz mono timeline from the first talk's start, `real` keeping the time
+between talks, `packed` shortening each gap longer than `packed_gap_ms` to it (talks over
+each other stay so). With `level_match` (the default) each talk is brought toward the
+site's `export_target_db` (−20 LUFS) from its `loudness_db`, by `export_range_db` (12 dB)
+at most either way (a talk without one as it is); a limiter holds the mix under
+`export_ceiling_db` (−1 dBFS). A chapter marks each talk, named `WHO · CHANNEL` (the
+channel as it is called now; `to A, B` for a talk to people): in a WAV (16-bit) as a
+`cue ` chunk and `LIST`/`adtl` labels, in Ogg Opus as `CHAPTER001=HH:MM:SS.mmm` and
+`CHAPTER001NAME=…` comments. A talk whose sound can't be read is silence in its place
+(`X-Voice-Export-Missing` counts them). Limits, the host's (not site settings): a range of
+4 hours at most and 2 hours of sound at most (413 with the limit in its message; ask a
+shorter range, one channel, or `packed`); one export at a time per site (429 while one is
+made and sent). The file is written in Voice's folder as `export-….tmp` while it is made
+and sent, and removed after (one left by a stop is removed at the next start). Audited
+(`voice.recording.export`).
+
+**Transcripts.** A recording's speech written out, made only when asked (nothing is
+transcribed by itself), by the transcriber the host program gives Voice: whisper, run in
+a worker process at the lowest priority so it never takes the machine from the sound, one
+job at a time by default. Once made a transcript is kept with its recording, so asking
+again answers at once; it goes with the recording (`DELETE`, `keep_days`), stays while
+the recording is protected, and may be removed by itself (`DELETE …/transcript`). A
+recording may have one in each of several languages; its entry lists them
+(`transcripts`).
+
+A TRANSCRIPT is `{"language", "model", "made_ms", "duration_ms", "text", "segments":
+[{"start_ms", "end_ms", "text"}]}`: `language` the one it was made in (for `auto`, the one
+whisper heard), `made_ms` when, `duration_ms` the recording's length, `text` the whole of
+it, and each segment's times from the recording's start (add its `start_ms` for the
+clock). Lines whisper is known to make up over silence or noise are left out.
+
+A JOB is `{"job", "clip" (the recording), "language", "model", "state", "progress",
+"text", "error", "by", "queued_ms", "started_ms", "ended_ms"}`: `state` `queued`
+(waiting its turn), `running`, `done`, `failed` (`error` says why: the worker process
+ended, the sound can't be read, the recording was removed meanwhile, …) or `cancelled`;
+`progress` 0 to 1; `text` what is made so far (its last 4000 characters). A job runs to
+its end whoever asked it and whether they wait: poll `GET …/transcript` or the jobs, or
+follow the `transcript` events (§10's MQTT, or `voice.transcript` on an endpoint's
+stream). Asking for one already under way gives that job, not another; a job for `auto`
+counts for any language until it ends. Voice keeps its own queue (`transcript_queue`, 200
+jobs; past it 429) and hands the transcriber `transcript_jobs` (1) at a time; a worker
+that dies fails that job with the reason, and the next one runs. Cancelling a job, or
+removing a recording or its transcript, stops it within a few seconds. Jobs are not kept
+over a restart: ask again (those finished are kept). Making, removing and cancelling are
+audited (`voice.recording.transcript`, `voice.recording.transcripts`,
+`voice.recording.transcript.remove`, `voice.recording.transcript.cancel`).
+
+The language is whisper's code (`en`, `es`, `fr`, `de`, …) or `auto`; the model one of
+`tiny`, `base`, `small`, `medium`, `large-v3-turbo` (every language) or `tiny.en`,
+`base.en`, `small.en`, `medium.en` (English only, better at it), as the host installed
+them. With none named the host's transcriber picks one it has that hears the language
+(English: an English-only one first; `auto`: one of every language). A language or model
+it hasn't is refused (400) with the models it has in the reason.
+
+Many at once: `POST /api/recordings/transcripts` with `ids`, or a range (`since_ms`,
+`until_ms`, and the list's filters). For a range only those with none kept in the
+language (`auto`: none at all) and none under way are taken, the newest `limit` of them,
+queued oldest first; `more` true says others were left: ask again (those queued now are
+passed by). By `ids` each is said for: `queued`, `kept` (one is kept: none made), `already`
+(under way) or `missing`. `full`: the queue filled before all were queued.
+
+Searching: `GET /api/recordings/search?text=…` looks through the transcripts kept, any
+case (`whole_word=1`: as whole words, no letter or digit just before or after), filtered
+and paged as the list is (`limit` counts recordings). Each hit is a recording and one of
+its languages: its entry (`recording`), and the segments that have the text (two side by
+side where it runs from one into the next), each with `at_ms`, its time on the clock.
+
+Where the models are is the host's: IDN's hosts keep them in the `models` folder of the
+state directory, one file each, `ggml-NAME.bin`, the same files live captions use. Nothing
+is downloaded for a transcript: install a model first (`idn captions … --model NAME`
+fetches it once, or copy the file in; each is checked against its known size and hash
+before its first use). A server whose host gave no transcriber, or one built without
+Opus, answers 501 to the calls that make transcripts and to the jobs' list, saying why;
+those kept can still be read, searched and removed.
 
 ## 11. Settings
 
@@ -705,9 +885,22 @@ range or for a name that isn't a setting); `GET` gives `{"settings", "users", "q
 | `link_connect_ms` | 3000 | 500–30000 | give QUIC this long to connect, then use the WebSocket |
 | `link_retry_s` | 60 | 5–3600 | on the WebSocket, try QUIC again this often |
 | `link_keepalive_ms` | 5000 | 1000–60000, below the idle timeout | QUIC keep-alive (its idle timeout is `idle_timeout_s`) |
+| `peaks_per_s` | 50 | 1–200 | each recording's waveform: pairs a second (a long one's fewer, §10) |
+| `listened_keep_days` | 365 | 0–3650 | who listened to which recording kept (0: until deleted) |
+| `export_target_db` | −20 | −40 to −10 | an export's talks brought toward this loudness each (`level_match`), LUFS |
+| `export_range_db` | 12 | 0–24 | ... by this much at most either way, dB |
+| `export_ceiling_db` | −1 | −12 to 0 | an export's peaks held under this, dBFS |
+| `transcript_language` | `en` | `auto` or a language's code | a transcript's language when the request names none |
+| `transcript_model` | empty | a model's name | ... and its model (empty: the host's choice) |
+| `transcript_queue` | 200 | 1–10000 | transcript jobs waiting or under way at most; past it a request gets 429 |
+| `transcript_jobs` | 1 | 1–8 | transcript jobs handed to the host's transcriber at once |
+| `transcript_bulk_max` | 100 | 1–1000 | recordings one `POST /api/recordings/transcripts` queues at most |
 
 Clients take `ping_s`, `idle_timeout_s`, `resume_s`, the jitter values and the `link_*`
 values from `hello` (`link`, and each channel's own), not from constants.
+
+The host program sets an export's limits, not the site (`VoiceConfig`):
+`export_max_range` (4 hours) and `export_max_sound` (2 hours).
 
 ## 12. IDN's link (QUIC): the handsets' first choice
 

@@ -19,6 +19,11 @@ odbc = ["dep:odbc-api"]
 # The Postgres store test (tests/link/postgres.rs, `IDN_TEST_POSTGRES`): the Site Manager's
 # store in Postgres, which needs idn-site-manager built with its own Postgres support.
 postgres = ["idn-site-manager/postgres"]
+# Transcripts of the media library's sound items and desk recordings, made on request
+# (whisper.cpp through idn-captions, a C++ build): the Node hands its library a
+# transcriber whose models are in `models` in its state folder. Off by default: without it
+# the library makes none (those kept are still read, searched and removed).
+transcripts = ["dep:idn-captions"]
 
 [[test]]
 name = "link"
@@ -34,6 +39,7 @@ idn-input = { path = "../../core/idn-input" }
 # http-client: updates fetched from the Site Manager (idn-site-manager.md §SM.9).
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-library = { path = "../../core/idn-library" }
+idn-captions = { path = "../idn-captions", default-features = false, features = ["library"], optional = true }
 idn-cloud = { path = "../../core/idn-cloud" }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal", "fs"] }

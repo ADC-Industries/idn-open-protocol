@@ -391,6 +391,17 @@ pub struct Hub {
     pub store: Store,
     /// The one thread writing every recording's file (§V.7), made with the hub.
     recorder: record::Writer,
+    /// The sender of recordings to the site's bucket, when they go to one.
+    clips: Option<crate::clips::Clips>,
+    /// Where recordings are kept, as the status names it.
+    recordings_store: &'static str,
+    /// The thread making each recording's waveform and loudness once its talk ended.
+    #[cfg(feature = "opus")]
+    analyser: crate::analyse::Analyser,
+    /// An export of recordings is being made (one at a time, [`Hub::export_slot`]).
+    exporting: AtomicBool,
+    /// Transcript jobs and the host's transcriber (§V.7).
+    pub(crate) transcripts: Arc<crate::transcripts::Transcripts>,
     /// Held while a message is given its number, handed to the store, to its listeners
     /// and to the site's broker, so what a client and the broker see is in the order the
     /// numbers were given. (The store's write itself doesn't wait here: the store hands it
@@ -444,6 +455,15 @@ pub const MAX_DATAGRAMS_PER_S: u32 = 200;
 /// takes the hub's lock. A handset's backlog after a dead zone goes at 4× real time, 400
 /// a second in 10 ms frames: room for that and a burst, not for a flood.
 pub const MAX_STREAM_SOUND_PER_S: u32 = 500;
+
+/// [`Hub::export_slot`] held: let go when dropped.
+pub struct ExportSlot(Arc<Hub>);
+
+impl Drop for ExportSlot {
+    fn drop(&mut self) {
+        self.0.exporting.store(false, Ordering::Release);
+    }
+}
 
 /// Milliseconds since 1970.
 pub(crate) fn now_ms() -> i64 {
@@ -532,19 +552,58 @@ impl Hub {
         host: Arc<dyn Host>,
         log_name: Option<String>,
     ) -> std::io::Result<Arc<Hub>> {
+        Hub::with_recordings(store, dir, host, log_name, crate::Recordings::Database)
+    }
+
+    /// [`new`](Self::new) with its recordings kept as `recordings` says: sent to a bucket
+    /// once each talk has ended, those not sent before a stop sent now.
+    pub fn with_recordings(
+        store: Store,
+        dir: PathBuf,
+        host: Arc<dyn Host>,
+        log_name: Option<String>,
+        recordings: crate::Recordings,
+    ) -> std::io::Result<Arc<Hub>> {
         // Recordings of talks cut short by a stop (never indexed, never removed by the
-        // retention): removed now.
+        // retention), and those whose sound is in the bucket already (a stop came between
+        // the upload and the file's removal): removed now.
         if let Ok(rd) = std::fs::read_dir(dir.join("rec")) {
             for e in rd.filter_map(Result::ok) {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if let Some(id) = name
                     .strip_suffix(".vfr")
                     .and_then(|n| n.parse::<u64>().ok())
-                    && matches!(store.transmission(id), Ok(None))
+                    && match store.transmission(id) {
+                        Ok(None) => true,
+                        Ok(Some(t)) => t.object.is_some(),
+                        Err(_) => false,
+                    }
                 {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
+        }
+        // Exports cut short by a stop: their files removed.
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.filter_map(Result::ok) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("export-") && name.ends_with(".tmp") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let recordings_store = recordings.name();
+        let clips = match recordings {
+            crate::Recordings::Bucket(cfg) => Some(crate::clips::Clips::start(
+                cfg,
+                dir.clone(),
+                log_name.clone(),
+            )?),
+            crate::Recordings::Database | crate::Recordings::Folder => None,
+        };
+        // Each recording indexed from now on is marked and queued to be sent.
+        if let Some(c) = &clips {
+            store.on_recorded(c.uploader());
         }
         let channels: BTreeMap<u32, Channel> =
             store.channels()?.into_iter().map(|c| (c.id, c)).collect();
@@ -564,7 +623,12 @@ impl Hub {
             .map(|p| (p.assigned.id.clone(), p))
             .collect();
         let recorder = record::Writer::start(&dir)?;
-        Ok(Arc::new(Hub {
+        // Each recording indexed from now on is analysed once written.
+        #[cfg(feature = "opus")]
+        let analyser = crate::analyse::Analyser::start(log_name.clone())?;
+        #[cfg(feature = "opus")]
+        store.on_indexed(analyser.queue());
+        let hub = Arc::new(Hub {
             st: Mutex::new(State {
                 channels,
                 settings,
@@ -580,6 +644,12 @@ impl Hub {
             enrols: Mutex::default(),
             store,
             recorder,
+            clips,
+            recordings_store,
+            #[cfg(feature = "opus")]
+            analyser,
+            exporting: AtomicBool::new(false),
+            transcripts: crate::transcripts::Transcripts::new(),
             messages: Mutex::default(),
             admin: Mutex::default(),
             edits: Mutex::default(),
@@ -593,7 +663,62 @@ impl Hub {
             datagrams_used,
             datagrams_dropped: AtomicU64::new(0),
             stream_sound_dropped: AtomicU64::new(0),
-        }))
+        });
+        // What the store has marked to send or remove is taken up now.
+        if let Some(c) = &hub.clips {
+            c.attach(Arc::downgrade(&hub));
+        }
+        #[cfg(feature = "opus")]
+        hub.analyser.attach(Arc::downgrade(&hub));
+        hub.transcripts.attach(Arc::downgrade(&hub));
+        Ok(hub)
+    }
+
+    /// The one export of recordings at a time: held by an export from its start until its
+    /// file is sent and removed; none while another holds it. A host may hold it to keep
+    /// exports off for a while (they answer 429 meanwhile).
+    pub fn export_slot(self: &Arc<Hub>) -> Option<ExportSlot> {
+        self.exporting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ExportSlot(self.clone()))
+    }
+
+    /// The sender of recordings to the site's bucket, when they go to one.
+    pub(crate) fn clips(&self) -> Option<&crate::clips::Clips> {
+        self.clips.as_ref()
+    }
+
+    /// How the recordings' store is doing: where they are kept and, with a bucket, those
+    /// waiting to be sent, its last failure and those sent since the start.
+    pub fn recordings_status(&self) -> crate::ClipStatus {
+        match &self.clips {
+            Some(c) => c.status(),
+            None => crate::ClipStatus {
+                store: self.recordings_store,
+                waiting: 0,
+                waiting_bytes: 0,
+                last_error: None,
+                uploaded: 0,
+                delete_failed: 0,
+            },
+        }
+    }
+
+    /// A recording's frames from its object in the bucket (on a thread that may wait):
+    /// each packet timed from the samples before it.
+    pub(crate) fn bucket_frames(&self, key: &str) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        let c = self
+            .clips
+            .as_ref()
+            .ok_or("its sound is in the site's bucket, and no bucket is set")?;
+        match c.fetch_blocking(key) {
+            Ok(Some(file)) => crate::ogg::packets(&file)
+                .map(crate::ogg::timed)
+                .map_err(|e| format!("the bucket's copy: {e}")),
+            Ok(None) => Err("its sound is gone from the site's bucket".into()),
+            Err(e) => Err(format!("the site's bucket: {e}")),
+        }
     }
 
     /// A client's sound datagram not taken: counted (no lock).

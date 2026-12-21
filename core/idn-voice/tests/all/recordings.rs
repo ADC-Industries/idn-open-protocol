@@ -292,3 +292,135 @@ async fn recordings_are_listed_filtered_and_played() {
     let last = listed(addr, &ann, "?from_id=ann").await;
     assert!(last[0].get("bytes").is_none());
 }
+
+/// A Voice whose recordings go to `bucket`, keys under `voice/site1/`, tried again quickly.
+async fn server_with_bucket(bucket: Arc<idn_voice::MemoryClips>) -> (SocketAddr, Voice) {
+    let dir = idn_common::testing::TempDir::new("voice-test-rec-bucket");
+    let mut cfg = VoiceConfig::new(dir.to_path_buf());
+    cfg.recordings = idn_voice::Recordings::Bucket(idn_voice::ClipsConfig {
+        store: bucket,
+        settings: idn_voice::ClipSettings {
+            prefix: "voice".into(),
+            site: "site1".into(),
+            retry_first: Duration::from_millis(20),
+            retry_max: Duration::from_millis(100),
+            ..Default::default()
+        },
+    });
+    let v = Voice::start(cfg, Arc::new(RecHost)).unwrap();
+    let app = axum::Router::new().nest("/voice", v.router());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _dir = dir;
+        axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+    (addr, v)
+}
+
+/// Waits (5 s at most) until `done` holds.
+async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !done().await {
+        assert!(std::time::Instant::now() < end, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// With a bucket: a recording goes there once its talk ended and its file goes; it is
+/// listed with its key and size, played from the bucket (as Ogg and as packets), waits on
+/// disk while the bucket is down, and its object goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn recordings_go_to_the_bucket_and_are_played_from_it() {
+    let bucket = idn_voice::MemoryClips::new();
+    let (addr, v) = server_with_bucket(bucket.clone()).await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let crew = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Crew One", "kind": "walkie", "access": "open"}),
+    )
+    .await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    b.send(json!({"t": "join", "channel": crew})).await;
+    b.wait("joined").await;
+    let small: [&[u8]; 3] = [&[0xF8, 1, 1], &[0xF8, 2, 2], &[0xF8, 3, 3]];
+    talk(&mut b, crew, &small).await;
+
+    // Sent, its key in the entry, its file gone.
+    until("sent to the bucket", async || {
+        listed(addr, &ann, "").await[0].get("object").is_some()
+    })
+    .await;
+    let t = listed(addr, &ann, "").await.remove(0);
+    let id = t["id"].as_u64().unwrap();
+    let key = t["object"].as_str().unwrap().to_owned();
+    assert!(key.starts_with("voice/site1/"), "{key}");
+    assert!(key.contains("/crew-one/"), "{key}");
+    assert!(key.ends_with(&format!("-bob-{id}.opus")), "{key}");
+    assert_eq!(bucket.keys(), std::slice::from_ref(&key));
+    let (object, ctype) = bucket.object(&key).unwrap();
+    assert_eq!(ctype, "audio/ogg; codecs=opus");
+    assert_eq!(t["bytes"], object.len());
+    until("its file removed", async || {
+        !idn_voice::record::path(&v.hub.dir, id).exists()
+    })
+    .await;
+
+    // Played from the bucket: the object itself, and its packets.
+    let path = |q: &str| format!("/voice/api/recordings/{id}/sound{q}");
+    let (st, h, body) = get_bytes(addr, &path(""), &ann).await;
+    assert_eq!(st, 200);
+    assert_eq!(header(&h, "content-type"), "audio/ogg; codecs=opus");
+    assert_eq!(body, object);
+    let (st, _, body) = get_bytes(addr, &path("?format=raw"), &ann).await;
+    assert_eq!(st, 200);
+    assert_eq!(body, [3, 0, 0xF8, 1, 1, 3, 0, 0xF8, 2, 2, 3, 0, 0xF8, 3, 3]);
+    // The bucket unreachable: 502, not "gone".
+    bucket.set_down(true);
+    let (st, _, _) = get_bytes(addr, &path(""), &ann).await;
+    assert_eq!(st, 502);
+
+    // While the bucket is down a recording waits on disk, is played from there, and the
+    // status says so; once it is back, it is sent.
+    talk(&mut b, crew, &small[..1]).await;
+    until("waiting", async || {
+        let (_, _, s) = http(addr, "GET", "/voice/api/status", &ann, &json!({})).await;
+        s["recordings"]["waiting"] == 1 && s["recordings"]["last_error"].is_string()
+    })
+    .await;
+    let waiting = listed(addr, &ann, "?order=desc&limit=1").await.remove(0);
+    let second = waiting["id"].as_u64().unwrap();
+    assert!(waiting.get("object").is_none());
+    assert!(idn_voice::record::path(&v.hub.dir, second).exists());
+    let (st, _, _) = get_bytes(addr, &format!("/voice/api/recordings/{second}/sound"), &ann).await;
+    assert_eq!(st, 200, "from its file");
+    bucket.set_down(false);
+    until("sent once the bucket is back", async || {
+        bucket.keys().len() == 2
+    })
+    .await;
+    // (Counted just after the bucket has it.)
+    until("both counted", async || {
+        let (_, _, s) = http(addr, "GET", "/voice/api/status", &ann, &json!({})).await;
+        s["recordings"]["store"] == "s3" && s["recordings"]["uploaded"] == 2
+    })
+    .await;
+
+    // Removed: its entry at once, its object too.
+    let (st, _, _) = http(
+        addr,
+        "DELETE",
+        &format!("/voice/api/recordings/{id}"),
+        &ann,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    until("its object removed", async || !bucket.keys().contains(&key)).await;
+    let (st, _, _) = get_bytes(addr, &path(""), &ann).await;
+    assert_eq!(st, 404);
+}

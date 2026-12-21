@@ -14,6 +14,18 @@ idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
 # (Site tokens: who may change the library's folders and settings.)
 idn-web = { path = "../idn-web" }
+# (The archive tier: items' bytes kept in an S3-compatible bucket.)
+idn-s3 = { path = "../idn-s3" }
+# (The archive tier's bucket in a Google Drive, on an SMB share or in a folder: served as
+# an S3 store by rclone on this machine.)
+idn-rclone = { path = "../idn-rclone" }
+# (A recording played in a browser: its tracks coded as Opus a segment at a time, each an
+# Ogg stream of its own. libopus, a C build the programs that serve a library build
+# already, for IDN Voice and the in-ear mixes.)
+idn-voice-audio = { path = "../idn-voice-audio" }
+# (The same recording's waveform data reduced to a player's density: the desk's own
+# pairs, plain Rust without the noise suppression.)
+idn-dsp = { path = "../idn-dsp", default-features = false }
 serde = "1"
 serde_json = "1"
 sha2 = "0.11"

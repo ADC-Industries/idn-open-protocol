@@ -3,7 +3,8 @@
 //! Node gives for its library: `BASE/lib/TOKEN/NAME`, the token 128 random bits good for
 //! [`LINK_LIFE`](crate::LINK_LIFE), answered with byte ranges
 //! ([`crate::proxy::file_answer`], at most [`crate::proxy::CHUNK`] an answer; players ask
-//! for the rest) so any player opens it and seeks in it. Plain HTTP on the listener the
+//! for the rest) so any player opens it and seeks in it, and whole when no range is asked
+//! for (a download). Plain HTTP on the listener the
 //! program gives, by IDN's web server (its caps on connections at once, from one address
 //! too, and on how long a request may take to arrive): the token is the key, the file
 //! isn't encrypted.
@@ -22,7 +23,14 @@ pub(crate) struct Links {
     /// The path in `base` (`/media` of `https://host/media`; "" none): a request's path
     /// may come with it or without it (a proxy in front that keeps it or not).
     prefix: String,
-    tokens: Mutex<BTreeMap<String, (PathBuf, u64)>>,
+    tokens: Mutex<BTreeMap<String, (Target, u64)>>,
+}
+
+/// What a link plays: a file, or an archived item read from the library's bucket.
+#[derive(Clone, Debug)]
+pub(crate) enum Target {
+    File(PathBuf),
+    Archived(crate::archive::ArchivedSource),
 }
 
 impl Links {
@@ -42,17 +50,32 @@ impl Links {
         }
     }
 
+    /// What clients are told a link starts with (no `/` at its end).
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// A request's path with the base's own path taken off (when it came with it).
+    pub(crate) fn local<'a>(&self, path: &'a str) -> &'a str {
+        path.strip_prefix(self.prefix.as_str()).unwrap_or(path)
+    }
+
     /// A link to the file at `path`, named `name` (its last part, what a player shows),
     /// good for [`LINK_LIFE`](crate::LINK_LIFE): `{"url", "expires"}`. Links that have
     /// ended are forgotten.
     pub(crate) fn make(&self, name: &str, path: PathBuf) -> Value {
+        self.make_target(name, Target::File(path))
+    }
+
+    /// [`make`](Self::make) for any [`Target`].
+    pub(crate) fn make_target(&self, name: &str, target: Target) -> Value {
         let token = idn_open_protocol::random::token_hex(16);
         let now = idn_common::epoch::secs();
         let expires = now + crate::LINK_LIFE.as_secs();
         {
             let mut t = self.tokens.lock_ok();
             t.retain(|_, (_, until)| *until > now);
-            t.insert(token.clone(), (path, expires));
+            t.insert(token.clone(), (target, expires));
         }
         json!({"url": format!("{}/lib/{token}/{}", self.base, url_name(name)),
                "expires": expires})
@@ -67,7 +90,7 @@ impl Links {
         if r.method != "GET" && r.method != "HEAD" {
             return not_found();
         }
-        let path = r.path.strip_prefix(self.prefix.as_str()).unwrap_or(&r.path);
+        let path = self.local(&r.path);
         let Some(token) = path.strip_prefix("/lib/").and_then(|p| p.split('/').next()) else {
             return not_found();
         };
@@ -76,18 +99,22 @@ impl Links {
             Some(_) => return Response::json_err("403 Forbidden", "the link has ended"),
             None => return not_found(),
         };
-        crate::proxy::file_answer(
-            &r.method,
-            r.header("range"),
-            &file,
-            content_type(&file),
-            crate::proxy::CHUNK,
-        )
+        match file {
+            Target::File(file) => crate::proxy::file_answer(
+                &r.method,
+                r.header("range"),
+                &file,
+                content_type(&file),
+                crate::proxy::CHUNK,
+            ),
+            Target::Archived(src) => src.answer(&r.method, r.header("range"), crate::proxy::CHUNK),
+        }
     }
 }
 
-/// The content type a link to the file at `path` is answered with, by its ending: a
-/// recording's tracks (WAV) and its own files (JSON), a picture, a sound, else a video.
+/// The content type a link to the file at `path` is answered with, by its ending: the
+/// endings with a type of their own (WAV, Ogg Opus, FLAC, PNG, WebM and such, a
+/// recording's JSON files), else a picture as JPEG, a sound as MP3, the rest as MP4.
 pub fn content_type(path: &Path) -> &'static str {
     let ext = path
         .extension()
@@ -95,6 +122,15 @@ pub fn content_type(path: &Path) -> &'static str {
     match (ext.as_deref(), crate::kind_of(&path.to_string_lossy())) {
         (Some("wav"), _) => "audio/wav",
         (Some("json"), _) => "application/json",
+        (Some("opus" | "ogg" | "oga"), _) => "audio/ogg",
+        (Some("flac"), _) => "audio/flac",
+        (Some("m4a" | "aac"), _) => "audio/mp4",
+        (Some("png"), _) => "image/png",
+        (Some("gif"), _) => "image/gif",
+        (Some("webp"), _) => "image/webp",
+        (Some("webm"), _) => "video/webm",
+        (Some("mov"), _) => "video/quicktime",
+        (Some("mkv"), _) => "video/x-matroska",
         (_, Some("picture")) => "image/jpeg",
         (_, Some("sound")) => "audio/mpeg",
         _ => "video/mp4",
@@ -130,7 +166,10 @@ mod tests {
         assert_eq!(url_name("a-b_c.~d"), "a-b_c.~d");
         assert_eq!(content_type(Path::new("/x/Talk.MP4")), "video/mp4");
         assert_eq!(content_type(Path::new("/x/song.mp3")), "audio/mpeg");
-        assert_eq!(content_type(Path::new("/x/slide.png")), "image/jpeg");
+        assert_eq!(content_type(Path::new("/x/slide.png")), "image/png");
+        assert_eq!(content_type(Path::new("/x/slide.JPG")), "image/jpeg");
+        assert_eq!(content_type(Path::new("/x/clip.opus")), "audio/ogg");
+        assert_eq!(content_type(Path::new("/x/take.flac")), "audio/flac");
         assert_eq!(content_type(Path::new("/x/rec/track-1.wav")), "audio/wav");
         assert_eq!(
             content_type(Path::new("/x/rec/session.json")),

@@ -436,7 +436,7 @@ impl Backend {
 enum Kept {
     Redb(::redb::Database),
     #[cfg(feature = "postgres")]
-    Pg(pg::Pg),
+    Pg(Box<pg::Pg>),
 }
 
 /// The store. Cheap to clone; every clone is the same store.
@@ -498,7 +498,7 @@ impl Store {
     /// the start.
     #[cfg(feature = "postgres")]
     pub fn open_postgres(cfg: &PgConfig) -> io::Result<Store> {
-        Ok(Store(Arc::new(Kept::Pg(pg::Pg::open(cfg)?))))
+        Ok(Store(Arc::new(Kept::Pg(Box::new(pg::Pg::open(cfg)?)))))
     }
 
     /// The store `b` opened beside the program that owns it, running or not: for that
@@ -516,7 +516,9 @@ impl Store {
                 "store: only a Postgres store is opened beside its program",
             )),
             #[cfg(feature = "postgres")]
-            Backend::Postgres(cfg) => Ok(Store(Arc::new(Kept::Pg(pg::Pg::open_beside(cfg)?)))),
+            Backend::Postgres(cfg) => Ok(Store(Arc::new(Kept::Pg(Box::new(pg::Pg::open_beside(
+                cfg,
+            )?))))),
         }
     }
 
@@ -693,6 +695,30 @@ impl Store {
             Kept::Pg(p) => p
                 .files_cap
                 .store(bytes, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Folders of the state folder whose files the store keeps no copy of, by their
+    /// `/`-separated path under it (`voice/rec`; a slash at either end is ignored, an empty
+    /// path is). Their files are never sent, never written from the database or removed at
+    /// a restore, and rows the database already holds under them are taken out at the next
+    /// sync. Replaces the list given before; set it before
+    /// [`files_start`](Self::files_start). Nothing on redb, where the files are the
+    /// folder's.
+    pub fn files_skip(&self, rel_prefixes: Vec<String>) {
+        match &*self.0 {
+            Kept::Redb(_) => {
+                let _ = rel_prefixes;
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => {
+                use idn_common::sync::LockOk as _;
+                *p.files_skip.lock_ok() = rel_prefixes
+                    .iter()
+                    .map(|r| r.trim_matches('/').to_owned())
+                    .filter(|r| !r.is_empty())
+                    .collect();
+            }
         }
     }
 

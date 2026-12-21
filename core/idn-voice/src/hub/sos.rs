@@ -2,6 +2,7 @@
 //! it.
 
 use super::{Hub, Sid, State, is_dispatch, now_ms, send};
+use crate::store::SosRecord;
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -9,9 +10,13 @@ use std::time::{Duration, Instant};
 /// An SOS alert not yet acknowledged.
 pub(crate) struct Alert {
     id: u64,
+    /// Its number in the store's SOS log, which keeps it after it is acknowledged.
+    log: u64,
     handset_id: String,
     handset: String,
     from: String,
+    /// Who pressed it, for good (`driver:…` or `handset:…`).
+    from_id: Option<String>,
     driver: Option<String>,
     first_ms: i64,
     time_ms: i64,
@@ -37,6 +42,26 @@ impl Alert {
             "text": self.text,
             "count": self.count,
         })
+    }
+
+    /// As the store's SOS log keeps it, acknowledged (`ack`: when, by whom) or not.
+    fn record(&self, ack: Option<(i64, &str)>) -> SosRecord {
+        SosRecord {
+            key: self.log,
+            alert: self.id,
+            handset_id: self.handset_id.clone(),
+            handset: self.handset.clone(),
+            from: self.from.clone(),
+            from_id: self.from_id.clone(),
+            driver: self.driver.clone(),
+            first_ms: self.first_ms,
+            time_ms: self.time_ms,
+            count: self.count,
+            position: self.position.clone(),
+            text: self.text.clone(),
+            ack_ms: ack.map(|(ms, _)| ms),
+            by: ack.map(|(_, by)| by.to_owned()),
+        }
     }
 }
 
@@ -71,6 +96,7 @@ impl Hub {
             return Err("SOS is for handsets".into());
         };
         let from = s.who.name.clone();
+        let from_id = s.who.ident.clone();
         let now = now_ms();
         let merge = Duration::from_secs(st.settings.sos_merge_s as u64);
         let id = if let Some(a) = st.alerts.values_mut().find(|a| a.handset_id == tag.id) {
@@ -87,9 +113,13 @@ impl Hub {
             a.count += 1;
             a.time_ms = now;
             if quiet {
-                return Ok(a.id);
+                let (id, rec) = (a.id, a.record(None));
+                drop(st);
+                self.store.put_sos(&rec);
+                return Ok(id);
             }
             a.from = from.clone();
+            a.from_id = from_id;
             a.sent = Instant::now();
             a.id
         } else {
@@ -99,9 +129,11 @@ impl Hub {
                 id,
                 Alert {
                     id,
+                    log: self.store.next_sos(),
                     handset_id: tag.id.clone(),
                     handset: tag.name.clone(),
                     from: from.clone(),
+                    from_id,
                     driver: tag.driver.clone(),
                     first_ms: now,
                     time_ms: now,
@@ -114,6 +146,7 @@ impl Hub {
             );
             id
         };
+        let rec = st.alerts[&id].record(None);
         let a = st.alerts[&id].json();
         for s in st
             .sessions
@@ -123,6 +156,7 @@ impl Hub {
             send(s, json!({"t": "sos", "sos": a}));
         }
         drop(st);
+        self.store.put_sos(&rec);
         let mut ev = a.clone();
         ev["event"] = json!("sos");
         self.host.publish("events", &ev, false);
@@ -160,6 +194,7 @@ impl Hub {
             send(s, m.clone());
         }
         drop(st);
+        self.store.put_sos(&a.record(Some((now, by))));
         let detail = json!({
             "id": id, "handset": {"id": a.handset_id, "name": a.handset}, "from": a.from,
             "by": by, "time_ms": now,

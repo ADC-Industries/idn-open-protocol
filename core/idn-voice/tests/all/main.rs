@@ -7,4 +7,6 @@ mod handsets;
 mod link;
 mod people;
 mod recordings;
+mod timeline;
+mod transcripts;
 mod voice;

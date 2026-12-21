@@ -12,6 +12,8 @@ publish = false
 idn-common = { path = "../idn-common" }
 idn-library = { path = "../idn-library" }
 idn-open-protocol = { path = "../idn-open-protocol" }
+# (rclone itself: the program, its API, destinations.)
+idn-rclone = { path = "../idn-rclone" }
 # (rclone's remote-control API over HTTP on this machine.)
 idn-web = { path = "../idn-web", features = ["http-client"] }
 # (Sign-ins sealed with this machine's key.)

@@ -78,12 +78,25 @@
 //! captions`) compete by their `CPUWeight`, whatever the worker's nice value: a worker
 //! started by the application itself ranks below the application's frames, one started
 //! by the Node only below the Node's own work.
+//!
+//! # Transcripts on request
+//!
+//! [`transcribe`]: a recording's speech written out with its times, made only when asked,
+//! one job at a time by default, in the same worker process (at the lowest priority by
+//! default). One [`Transcriber`] serves every caller of a process (Voice's recordings, the
+//! library's files, the desk's recordings); each hands it its sound as a
+//! [`transcribe::PcmSource`] and keeps the result it is given.
 
 mod engine;
 mod filter;
 mod gpu;
+#[cfg(feature = "library")]
+pub mod library;
 mod models;
 pub mod program;
+pub mod transcribe;
+#[cfg(feature = "voice")]
+pub mod voice;
 mod whisper;
 pub mod worker;
 
@@ -91,6 +104,7 @@ pub use engine::*;
 pub use filter::*;
 pub use gpu::*;
 pub use models::*;
+pub use transcribe::{TranscribeConfig, Transcriber};
 
 /// whisper.cpp's sample rate.
 pub const RATE: u32 = 16_000;

@@ -29,6 +29,9 @@ pub enum App {
     Voip,
     /// The CELT layer alone: 2.5 ms look-ahead.
     LowDelay,
+    /// Music and anything else heard closely (libopus's general audio): the best sound
+    /// for its bits, with a longer look-ahead (6.5 ms), for sound coded ahead of time.
+    Audio,
 }
 
 /// An encoder's settings.
@@ -88,6 +91,24 @@ impl EncoderConfig {
     }
 }
 
+impl EncoderConfig {
+    /// A recording's sound coded ahead of time to be heard closely (a media library's
+    /// recording played in a browser): 48 kHz, general audio, plain VBR at `kbps` kbit/s
+    /// for the stream (6 to 510), libopus's highest complexity.
+    pub fn music(stereo: bool, kbps: u32) -> EncoderConfig {
+        EncoderConfig {
+            stereo,
+            rate: 48_000,
+            app: App::Audio,
+            bitrate: kbps.clamp(6, 510) * 1000,
+            constrained_vbr: false,
+            voice_signal: false,
+            fec_loss_pct: 0,
+            middle_complexity: false,
+        }
+    }
+}
+
 /// Encodes one stream, one frame at a time.
 pub struct Encoder {
     enc: opusic_c::Encoder,
@@ -118,6 +139,7 @@ impl Encoder {
         let app = match cfg.app {
             App::Voip => Application::Voip,
             App::LowDelay => Application::LowDelay,
+            App::Audio => Application::Audio,
         };
         let mut enc = opusic_c::Encoder::new(ch, sr, app).map_err(|e| bad("encoder", e))?;
         let set = |r: Result<(), opusic_c::ErrorCode>| r.map_err(|e| bad("setting", e));
@@ -294,7 +316,8 @@ impl Decoder {
         fec: bool,
         samples: usize,
     ) -> io::Result<&[f32]> {
-        self.decode_coded(packet, fec, samples).map_err(|e| bad("decode", e))
+        self.decode_coded(packet, fec, samples)
+            .map_err(|e| bad("decode", e))
     }
 
     /// [`decode`](Self::decode) for an audio thread: a packet it can't decode is `None`,
@@ -321,7 +344,9 @@ impl Decoder {
             Some(_) if !fec => self.pcm.len(),
             _ => (samples * ch).min(self.pcm.len()),
         };
-        let n = self.dec.decode_float_to_slice(packet.unwrap_or(&[]), &mut self.pcm[..room], fec)?;
+        let n =
+            self.dec
+                .decode_float_to_slice(packet.unwrap_or(&[]), &mut self.pcm[..room], fec)?;
         Ok(&self.pcm[..(n * ch).min(room)])
     }
 
@@ -514,7 +539,10 @@ mod tests {
         // Code 3 with 0 frames: not a packet.
         assert!(dec.decode(Some(&[0x03, 0x00]), false, 480).is_err());
         assert!(dec.decode_quiet(Some(&[0x03, 0x00]), false, 480).is_none());
-        assert_eq!(dec.decode_quiet(Some(&p), false, 480).map(<[f32]>::len), Some(480));
+        assert_eq!(
+            dec.decode_quiet(Some(&p), false, 480).map(<[f32]>::len),
+            Some(480)
+        );
     }
 
     /// The feed's encoder changes its packet length mid-stream without a new stream: one

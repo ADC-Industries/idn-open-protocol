@@ -89,6 +89,7 @@ fn each_job_of_each_machine_in_its_own_folder() {
     let plan = Plan {
         remote: Remote::Folder {
             path: "/mnt/nas".into(),
+            mount: None,
         },
         folder: "IDN/".into(),
         machine: "Stage PC (3fa9c1)".into(),
@@ -117,6 +118,7 @@ fn a_plan_names_its_machine() {
     let plan = Plan {
         remote: Remote::Folder {
             path: "/mnt/nas".into(),
+            mount: None,
         },
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
@@ -136,6 +138,7 @@ fn a_new_speed_doesnt_start_the_copy_again() {
     let plan = Plan {
         remote: Remote::Folder {
             path: "/mnt/nas".into(),
+            mount: None,
         },
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
@@ -166,6 +169,7 @@ fn a_new_speed_doesnt_start_the_copy_again() {
     let elsewhere = Plan {
         remote: Remote::Folder {
             path: "/mnt/other".into(),
+            mount: None,
         },
         ..plan
     };

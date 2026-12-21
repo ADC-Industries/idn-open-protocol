@@ -6,6 +6,14 @@
 //! end of stream. Each page's granule position is the samples (48 kHz) of every packet
 //! ended on it or before, read from each packet's own TOC byte (10 and 20 ms packets may
 //! be mixed), the pre-skip included as RFC 7845 counts it.
+//!
+//! A whole stream is made at once by [`encode`] (a recording sent to the site's bucket)
+//! and read back into its packets by [`packets`].
+
+use std::io;
+
+/// The vendor string of the streams Voice writes (`OpusTags`).
+pub const VENDOR: &str = "idn-voice";
 
 /// The rate granule positions count in (Opus always decodes at 48 kHz here).
 pub const RATE: u32 = 48_000;
@@ -20,8 +28,10 @@ const MAX_SEGMENTS: usize = 255;
 /// The most samples one Opus packet holds (120 ms).
 const MAX_PACKET_SAMPLES: u32 = 5760;
 
-/// Header type flags: beginning and end of stream. (No packet goes on to a next page:
-/// one Opus packet always fits a page.)
+/// Header type flags: a packet going on from the page before, beginning and end of
+/// stream. (Only an `OpusTags` packet too long for one page goes on to a next: one Opus
+/// sound packet always fits a page.)
+const GOES_ON: u8 = 0x01;
 const FIRST: u8 = 0x02;
 const LAST: u8 = 0x04;
 
@@ -98,12 +108,49 @@ pub fn opus_head(channels: u8) -> Vec<u8> {
 
 /// The `OpusTags` packet (RFC 7845 §5.2): `vendor` and no comments.
 pub fn opus_tags(vendor: &str) -> Vec<u8> {
-    let mut t = Vec::with_capacity(16 + vendor.len());
+    opus_tags_with(vendor, &[])
+}
+
+/// The `OpusTags` packet with `comments` (each `NAME=value`, such as chapters).
+pub fn opus_tags_with(vendor: &str, comments: &[String]) -> Vec<u8> {
+    let size: usize = comments.iter().map(|c| 4 + c.len()).sum();
+    let mut t = Vec::with_capacity(16 + vendor.len() + size);
     t.extend_from_slice(b"OpusTags");
     t.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
     t.extend_from_slice(vendor.as_bytes());
-    t.extend_from_slice(&0u32.to_le_bytes());
+    t.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+    for c in comments {
+        t.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        t.extend_from_slice(c.as_bytes());
+    }
     t
+}
+
+/// The comments of an `OpusTags` packet (`NAME=value` each); `None` for one that isn't.
+pub fn tag_comments(packet: &[u8]) -> Option<Vec<String>> {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let all: &'a [u8] = b;
+        if all.len() < n {
+            return None;
+        }
+        let (a, rest) = all.split_at(n);
+        *b = rest;
+        Some(a)
+    }
+    fn len(b: &mut &[u8]) -> Option<usize> {
+        let v = take(b, 4)?;
+        Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize)
+    }
+    let mut b = packet.strip_prefix(b"OpusTags")?;
+    let vendor = len(&mut b)?;
+    take(&mut b, vendor)?;
+    let n = len(&mut b)?;
+    let mut out = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        let l = len(&mut b)?;
+        out.push(String::from_utf8_lossy(take(&mut b, l)?).into_owned());
+    }
+    Some(out)
 }
 
 /// The lacing values of a packet of `len` bytes: 255 for each whole 255 bytes, then the
@@ -118,8 +165,12 @@ fn lacing(len: usize) -> impl Iterator<Item = u8> {
 pub fn page(flags: u8, granule: u64, serial: u32, seq: u32, packets: &[&[u8]]) -> Vec<u8> {
     let table: Vec<u8> = packets.iter().flat_map(|p| lacing(p.len())).collect();
     debug_assert!(table.len() <= MAX_SEGMENTS);
-    let body: usize = packets.iter().map(|p| p.len()).sum();
-    let mut out = Vec::with_capacity(27 + table.len() + body);
+    raw_page(flags, granule, serial, seq, &table, &packets.concat())
+}
+
+/// One page of lacing values `table` (255 at most) over `body`, its CRC computed.
+fn raw_page(flags: u8, granule: u64, serial: u32, seq: u32, table: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(27 + table.len() + body.len());
     out.extend_from_slice(b"OggS");
     out.push(0);
     out.push(flags);
@@ -128,10 +179,8 @@ pub fn page(flags: u8, granule: u64, serial: u32, seq: u32, packets: &[&[u8]]) -
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
     out.push(table.len() as u8);
-    out.extend_from_slice(&table);
-    for p in packets {
-        out.extend_from_slice(p);
-    }
+    out.extend_from_slice(table);
+    out.extend_from_slice(body);
     let crc = crc32(&out);
     out[22..26].copy_from_slice(&crc.to_le_bytes());
     out
@@ -152,14 +201,54 @@ pub struct Writer {
     samples: u64,
 }
 
+/// The pages of a header packet of any length from sequence number `seq`: 255 lacing
+/// values a page, each page after the first flagged as going on with it (RFC 3533); a page
+/// it doesn't end on carries no granule position (all ones). How many pages.
+fn header_pages(serial: u32, seq: u32, packet: &[u8], out: &mut Vec<u8>) -> u32 {
+    let table: Vec<u8> = lacing(packet.len()).collect();
+    let (mut t, mut b, mut n) = (0usize, 0usize, 0u32);
+    loop {
+        let part = &table[t..(t + MAX_SEGMENTS).min(table.len())];
+        let bytes: usize = part.iter().map(|&v| v as usize).sum();
+        let ends = t + part.len() == table.len();
+        let flags = if t > 0 { GOES_ON } else { 0 };
+        let granule = if ends { 0 } else { u64::MAX };
+        out.extend(raw_page(
+            flags,
+            granule,
+            serial,
+            seq + n,
+            part,
+            &packet[b..b + bytes],
+        ));
+        t += part.len();
+        b += bytes;
+        n += 1;
+        if ends {
+            return n;
+        }
+    }
+}
+
 impl Writer {
     /// A stream with serial number `serial` of `channels` (1 or 2), and its header pages.
     pub fn new(serial: u32, channels: u8, vendor: &str) -> (Writer, Vec<u8>) {
+        Writer::with_tags(serial, channels, vendor, &[])
+    }
+
+    /// [`new`](Self::new) with `comments` in its `OpusTags` (chapters: any length, the
+    /// packet over as many pages as it takes).
+    pub fn with_tags(
+        serial: u32,
+        channels: u8,
+        vendor: &str,
+        comments: &[String],
+    ) -> (Writer, Vec<u8>) {
         let mut head = page(FIRST, 0, serial, 0, &[&opus_head(channels)]);
-        head.extend(page(0, 0, serial, 1, &[&opus_tags(vendor)]));
+        let pages = header_pages(serial, 1, &opus_tags_with(vendor, comments), &mut head);
         let w = Writer {
             serial,
-            seq: 2,
+            seq: 1 + pages,
             granule: 0,
             waiting: Vec::new(),
             segments: 0,
@@ -203,6 +292,104 @@ impl Writer {
         (self.segments, self.bytes, self.samples) = (0, 0, 0);
         p
     }
+}
+
+/// Whether [`Writer::push`] takes `packet`: an Opus packet whose lacing fits a page.
+fn takes(packet: &[u8]) -> bool {
+    packet_samples(packet).is_some() && packet.len() / 255 < MAX_SEGMENTS
+}
+
+/// A whole Ogg Opus stream of `packets`, as [`Writer`] writes it page by page (serial
+/// `serial`, `channels` 1 or 2), and how many packets it holds: those that aren't Opus
+/// are left out, as the writer leaves them out.
+pub fn encode<'a>(
+    serial: u32,
+    channels: u8,
+    packets: impl IntoIterator<Item = &'a [u8]>,
+) -> (Vec<u8>, usize) {
+    let (mut w, mut out) = Writer::new(serial, channels, VENDOR);
+    let mut n = 0;
+    for p in packets {
+        if !takes(p) {
+            continue;
+        }
+        n += 1;
+        if let Some(page) = w.push(p) {
+            out.extend(page);
+        }
+    }
+    out.extend(w.finish());
+    (out, n)
+}
+
+/// The sound packets of an Ogg Opus stream, in order: its `OpusHead` and `OpusTags`
+/// packets checked and left out, a packet carried on to the next page joined. A page
+/// that isn't one, cut short or whose CRC doesn't match, a second stream in it, or no
+/// Opus headers is `InvalidData`.
+pub fn packets(mut b: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("ogg: {what}"));
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    // A packet the last page carried on to this one.
+    let mut part: Vec<u8> = Vec::new();
+    let mut serial: Option<u32> = None;
+    while !b.is_empty() {
+        if b.len() < 27 || &b[..4] != b"OggS" || b[4] != 0 {
+            return Err(bad("not an Ogg page"));
+        }
+        let n = b[26] as usize;
+        if b.len() < 27 + n {
+            return Err(bad("a page cut short"));
+        }
+        let table = &b[27..27 + n];
+        let len = 27 + n + table.iter().map(|&v| v as usize).sum::<usize>();
+        if b.len() < len {
+            return Err(bad("a page cut short"));
+        }
+        let page = &b[..len];
+        let mut zeroed = page.to_vec();
+        zeroed[22..26].fill(0);
+        let crc = u32::from_le_bytes([page[22], page[23], page[24], page[25]]);
+        if crc32(&zeroed) != crc {
+            return Err(bad("a page's CRC doesn't match"));
+        }
+        let s = u32::from_le_bytes([page[14], page[15], page[16], page[17]]);
+        if *serial.get_or_insert(s) != s {
+            return Err(bad("more than one stream"));
+        }
+        // (A page not flagged as going on with a packet: what the last left is lost.)
+        if page[5] & 0x01 == 0 {
+            part.clear();
+        }
+        let mut at = 27 + n;
+        for &v in table {
+            part.extend_from_slice(&page[at..at + v as usize]);
+            at += v as usize;
+            if v < 255 {
+                all.push(std::mem::take(&mut part));
+            }
+        }
+        b = &b[len..];
+    }
+    if all.len() < 2 || !all[0].starts_with(b"OpusHead") || !all[1].starts_with(b"OpusTags") {
+        return Err(bad("no OpusHead and OpusTags: not Ogg Opus"));
+    }
+    all.drain(..2);
+    Ok(all)
+}
+
+/// Packets as a recording's frames: each its time from the start (ms), counted from the
+/// samples of the packets before it (an Ogg stream keeps no pauses: they play back to
+/// back), and the packet.
+pub fn timed(packets: Vec<Vec<u8>>) -> Vec<(u32, Vec<u8>)> {
+    let mut samples = 0u64;
+    packets
+        .into_iter()
+        .map(|p| {
+            let ms = (samples / u64::from(RATE / 1000)).min(u64::from(u32::MAX)) as u32;
+            samples += u64::from(packet_samples(&p).unwrap_or(0));
+            (ms, p)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -430,5 +617,79 @@ mod tests {
         let (w, _) = Writer::new(1, 1, "v");
         let (flags, granule, _, seq, table, _) = parse(&w.finish());
         assert_eq!((flags, granule, seq, table.len()), (LAST, 0, 2, 0));
+    }
+
+    /// Comments in `OpusTags`, many enough to go over several pages, read back; the
+    /// sound's pages are numbered on after them.
+    #[test]
+    fn tags_go_over_pages() {
+        let comments: Vec<String> = (1..=2000)
+            .map(|i| format!("CHAPTER{i:03}NAME=someone talking in a channel {i}"))
+            .collect();
+        let (mut w, head) = Writer::with_tags(5, 1, "v", &comments);
+        let ps = pages(&head);
+        assert!(ps.len() > 2, "{}", ps.len());
+        assert_eq!(ps[1].0, 0);
+        assert!(ps[2..].iter().all(|p| p.0 & GOES_ON != 0));
+        assert_eq!(ps[1].1, u64::MAX);
+        assert_eq!(ps.last().unwrap().1, 0);
+        let mut out = head;
+        w.push(&celt(20, 30));
+        out.extend(w.finish());
+        let all = pages(&out);
+        for (i, p) in all.iter().enumerate() {
+            assert_eq!(p.3 as usize, i);
+        }
+        assert_eq!(packets(&out).unwrap().len(), 1);
+        // The tags' pages hold that packet alone: the comments as written.
+        let tags: Vec<u8> = ps[1..].iter().flat_map(|p| p.5.clone()).collect();
+        assert_eq!(tag_comments(&tags).unwrap(), comments);
+        assert_eq!(tag_comments(&opus_tags("v")).unwrap(), Vec::<String>::new());
+        assert!(tag_comments(b"OpusHead").is_none());
+    }
+
+    /// A stream made whole reads back to the same packets: headers left out, a packet of
+    /// several pages' lacing joined, packets that aren't Opus never in it; damage is
+    /// refused.
+    #[test]
+    fn a_stream_reads_back_to_its_packets() {
+        let mut list: Vec<Vec<u8>> = Vec::new();
+        for i in 0..150u8 {
+            let mut p = celt(20, 40 + usize::from(i));
+            p[1] = i;
+            list.push(p);
+        }
+        list.push(celt(10, 600));
+        let with_junk: Vec<&[u8]> = list
+            .iter()
+            .map(Vec::as_slice)
+            .chain([&b""[..], &[(31 << 3) | 3][..]])
+            .collect();
+        let (file, n) = encode(7, 1, with_junk);
+        assert_eq!(n, list.len());
+        assert!(pages(&file).len() > 3);
+        assert_eq!(packets(&file).unwrap(), list);
+        // Their times: 20 ms each, from 0.
+        let t = timed(packets(&file).unwrap());
+        assert_eq!((t[0].0, t[1].0, t[149].0, t[150].0), (0, 20, 2980, 3000));
+        // No packet: the headers alone.
+        let (empty, n) = encode(1, 2, std::iter::empty::<&[u8]>());
+        assert_eq!(n, 0);
+        assert!(packets(&empty).unwrap().is_empty());
+        // A byte changed, a stream cut short, not Ogg: refused.
+        let mut bent = file.clone();
+        let last = bent.len() - 1;
+        bent[last] ^= 1;
+        assert_eq!(
+            packets(&bent).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(packets(&file[..file.len() - 3]).is_err());
+        assert!(packets(b"RIFF....WAVE").is_err());
+        // Two streams one after the other: refused.
+        let (other, _) = encode(8, 1, [celt(20, 10).as_slice()]);
+        let mut two = file.clone();
+        two.extend(other);
+        assert!(packets(&two).is_err());
     }
 }

@@ -77,7 +77,15 @@ pub(super) fn f32_of(v: &Value) -> f32 {
 }
 
 pub(super) fn segment_json(s: &Segment) -> Value {
-    json!({"text": s.text, "no_speech": s.no_speech, "probs": s.probs})
+    let mut v = json!({"text": s.text, "no_speech": s.no_speech, "probs": s.probs});
+    if s.start_ms != 0 || s.end_ms != 0 {
+        v["t0"] = json!(s.start_ms);
+        v["t1"] = json!(s.end_ms);
+    }
+    if !s.lang.is_empty() {
+        v["lang"] = json!(s.lang);
+    }
+    v
 }
 
 pub(super) fn segment_of(v: &Value) -> Result<Segment, String> {
@@ -91,6 +99,9 @@ pub(super) fn segment_of(v: &Value) -> Result<Segment, String> {
             .as_array()
             .map(|a| a.iter().map(f32_of).collect())
             .unwrap_or_default(),
+        start_ms: v["t0"].as_i64().unwrap_or(0),
+        end_ms: v["t1"].as_i64().unwrap_or(0),
+        lang: v["lang"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
@@ -156,6 +167,9 @@ pub(super) fn pass_header(p: &PassParams) -> Value {
     if let Some(t) = p.temperature_inc {
         h["temperature_inc"] = json!(t);
     }
+    if p.timestamps {
+        h["timestamps"] = json!(true);
+    }
     h
 }
 
@@ -166,6 +180,7 @@ pub(super) fn pass_params_of(h: &Value) -> PassParams {
         prompt: h["prompt"].as_str().unwrap_or_default().to_owned(),
         max_tokens: h["max_tokens"].as_i64().map(|n| n as i32),
         temperature_inc: h["temperature_inc"].as_f64().map(|x| x as f32),
+        timestamps: h["timestamps"].as_bool().unwrap_or(false),
     }
 }
 

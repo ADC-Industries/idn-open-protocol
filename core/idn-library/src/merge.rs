@@ -530,6 +530,12 @@ impl Index {
         if d.kind == crate::recording::KIND || k.kind == crate::recording::KIND {
             return Some("a recording isn't merged".into());
         }
+        if let Err(why) = index::protected_refusal(d) {
+            return Some(why);
+        }
+        if d.archived.is_some() {
+            return Some(crate::archive::archived_refusal());
+        }
         let (Some(a), Some(b)) = (&k.sha256, &d.sha256) else {
             return Some("its SHA-256 isn't worked out yet: try again shortly".into());
         };

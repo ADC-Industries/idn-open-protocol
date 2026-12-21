@@ -1,0 +1,1096 @@
+use super::*;
+use crate::kinds;
+use idn_open_protocol::channel::Reply;
+use std::sync::atomic::AtomicU64;
+
+/// A bucket in memory: told to be down (no answer), or to refuse deletes (as a bucket
+/// that keeps versions or locks its objects does).
+#[derive(Default)]
+struct Mem {
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    down: AtomicBool,
+    refuse_deletes: AtomicBool,
+    /// Bytes given out by `get_to_file` (what a resumed fetch didn't ask again).
+    fetched: AtomicU64,
+    /// The type each object was sent with.
+    types: Mutex<BTreeMap<String, String>>,
+}
+
+impl Mem {
+    fn check(&self) -> io::Result<()> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "object store: connection refused",
+            ));
+        }
+        Ok(())
+    }
+    fn has(&self, key: &str) -> bool {
+        self.objects.lock_ok().contains_key(key)
+    }
+}
+
+impl Bucket for Mem {
+    fn put_file(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        self.check()?;
+        let b = std::fs::read(path)?;
+        let n = b.len() as u64;
+        if !progress(n, n) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        self.objects.lock_ok().insert(key.to_owned(), b);
+        self.types
+            .lock_ok()
+            .insert(key.to_owned(), content_type.to_owned());
+        Ok(())
+    }
+    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+        self.check()?;
+        Ok(self.objects.lock_ok().get(key).map(|b| {
+            let from = (start as usize).min(b.len());
+            let to = (start.saturating_add(len) as usize).min(b.len());
+            (b[from..to].to_vec(), b.len() as u64)
+        }))
+    }
+    fn get_to_file(
+        &self,
+        key: &str,
+        path: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<bool> {
+        self.check()?;
+        let Some(b) = self.objects.lock_ok().get(key).cloned() else {
+            return Ok(false);
+        };
+        // (As the store's client: carried on after what `PATH.part` holds.)
+        let mut name = path.file_name().unwrap().to_os_string();
+        name.push(".part");
+        let part = path.with_file_name(name);
+        let mut have = std::fs::read(&part).unwrap_or_default();
+        if have.len() > b.len() {
+            have.clear();
+        }
+        let rest = &b[have.len()..];
+        self.fetched.fetch_add(rest.len() as u64, Ordering::Relaxed);
+        have.extend_from_slice(rest);
+        std::fs::write(&part, &have)?;
+        progress(b.len() as u64, b.len() as u64);
+        std::fs::rename(&part, path)?;
+        Ok(true)
+    }
+    fn head(&self, key: &str) -> io::Result<Option<u64>> {
+        self.check()?;
+        Ok(self.objects.lock_ok().get(key).map(|b| b.len() as u64))
+    }
+    fn delete(&self, key: &str) -> io::Result<()> {
+        self.check()?;
+        if self.refuse_deletes.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                idn_s3::Refusal {
+                    status: 403,
+                    code: Some("AccessDenied".into()),
+                },
+            ));
+        }
+        self.objects.lock_ok().remove(key);
+        Ok(())
+    }
+}
+
+const SECRET: &str = "never-shown-secret-0123456789";
+
+/// An S3 store at `endpoint` with bucket `bucket`, signed in with [`SECRET`].
+fn s3(endpoint: &str, bucket: &str) -> ArchiveStore {
+    ArchiveStore::S3 {
+        endpoint: endpoint.into(),
+        region: "us-east-1".into(),
+        bucket: bucket.into(),
+        access_key: "AKIDTEST".into(),
+        secret_key: SECRET.into(),
+        path_style: true,
+        ca: None,
+    }
+}
+
+fn settings() -> ArchiveSettings {
+    ArchiveSettings {
+        store: s3("http://127.0.0.1:9", "media"),
+        retry_min: Duration::from_secs(1),
+        retry_max: Duration::from_secs(2),
+        ..Default::default()
+    }
+}
+
+/// A library with one item of `n` bytes at `Sunday/clip.mp4` (its time `mtime` when
+/// given), served with the bucket `mem`: the server, the item's id and its bytes.
+fn library(
+    name: &str,
+    mem: &Arc<Mem>,
+    n: usize,
+    mtime: Option<u64>,
+) -> (
+    idn_common::testing::TempDir,
+    Arc<LibraryServer>,
+    String,
+    Vec<u8>,
+) {
+    let base = idn_common::testing::TempDir::new(name);
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    let id = add(&base, &s, "clip.mp4", n, mtime);
+    let bytes = std::fs::read(s.path_of(&id).unwrap()).unwrap();
+    s.set_archive_bucket(settings(), mem.clone()).unwrap();
+    (base, s, id, bytes)
+}
+
+/// A file of `n` bytes named `name` taken into `Sunday/` (moved in: its time kept). Its
+/// bytes start with its name: files of other names are other items (the library takes a
+/// file it holds already as that item).
+fn add(base: &Path, s: &LibraryServer, name: &str, n: usize, mtime: Option<u64>) -> String {
+    let src = base.join(name);
+    let mut bytes: Vec<u8> = name.bytes().take(n).collect();
+    bytes.extend((bytes.len()..n).map(|i| (i * 7 % 251) as u8));
+    std::fs::write(&src, &bytes).unwrap();
+    if let Some(t) = mtime {
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(t))
+            .unwrap();
+    }
+    s.import(&src, "Sunday", false).unwrap().id
+}
+
+fn peer() -> Peer {
+    Peer {
+        fingerprint: "cd".repeat(32),
+        name: "BOOTH".into(),
+        kind: "app".into(),
+    }
+}
+
+/// Archived: the object in the bucket under its plain name, the file gone from the
+/// folder, the entry kept (size, SHA-256) and marked, its small files beside it kept, the
+/// feed told; a look at the folder keeps it.
+#[test]
+fn an_archived_item_keeps_its_entry_and_side_files() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-one", &mem, 3000, None);
+    let thumb = crate::thumb_file(s.dir(), &id);
+    std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    std::fs::write(&thumb, b"jpeg").unwrap();
+    let before = s.item(&id).unwrap();
+    let (_, seq, _) = s.changes(0, Duration::ZERO);
+
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    assert!(mem.has("Lib/Sunday/clip.mp4"));
+    assert_eq!(mem.objects.lock_ok()["Lib/Sunday/clip.mp4"], bytes);
+    assert_eq!(mem.types.lock_ok()["Lib/Sunday/clip.mp4"], "video/mp4");
+    assert!(
+        !s.dir().join("Sunday/clip.mp4").exists(),
+        "gone from the folder"
+    );
+    assert!(thumb.exists(), "its thumbnail kept");
+    let it = s.item(&id).unwrap();
+    assert!(it.archived && it.archived_at > 0);
+    assert_eq!((it.size, &it.sha256), (before.size, &before.sha256));
+    assert!(it.rev > before.rev);
+    let (c, _, _) = s.changes(seq, Duration::ZERO);
+    assert!(c.iter().any(|c| c.kind == "archived" && c.id == id));
+
+    // A look at the folder keeps it; the catalog lists it so, and filters by it.
+    s.rescan();
+    assert!(s.item(&id).unwrap().archived);
+    let only = |filter: Value| -> usize {
+        match s.request(&peer(), kinds::CATALOG, filter.to_string().as_bytes()) {
+            Some(Reply::Ok(b)) => crate::Catalog::from_json(&serde_json::from_slice(&b).unwrap())
+                .unwrap()
+                .items
+                .len(),
+            _ => panic!("no catalog"),
+        }
+    };
+    assert_eq!(only(json!({"archived": true})), 1);
+    assert_eq!(only(json!({"archived": false})), 0);
+    assert_eq!(only(json!({"pinned": true})), 0);
+
+    // What needs the file here is refused with `archived`.
+    assert!(s.local_path(&id).unwrap_err().starts_with(ARCHIVED));
+    let other = s.dir().join("new.mp4");
+    std::fs::write(&other, b"new bytes").unwrap();
+    let e = s
+        .replace_from(&id, &other, crate::merge::Rev::default(), "test")
+        .unwrap_err();
+    assert!(e.starts_with(ARCHIVED), "{e}");
+    // A move changes its place, not its object.
+    let path = s.move_item(&id, "Archive", None).unwrap().path;
+    assert_eq!(path, "Archive/clip.mp4");
+    assert!(mem.has("Lib/Sunday/clip.mp4"));
+}
+
+/// An archived item plays from the bucket through the library (ranges as asked; a link
+/// as any other), and with bringing back on open off a fetch over the file channel gets
+/// it whole from a copy.
+#[test]
+fn an_archived_item_plays_and_fetches_from_the_bucket() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-read", &mem, 5000, None);
+    let off = ArchiveSettings {
+        restore_on_open: false,
+        ..settings()
+    };
+    s.set_archive_bucket(off, mem.clone()).unwrap();
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+
+    let src = s.archived_source(&id).unwrap();
+    assert_eq!(src.size(), bytes.len() as u64);
+    assert_eq!(src.read(100, 50).unwrap(), &bytes[100..150]);
+    let r = src.answer("GET", Some("bytes=10-19"), crate::proxy::CHUNK);
+    assert_eq!(r.status, "206 Partial Content");
+    assert_eq!(r.body, &bytes[10..20]);
+
+    // A play link of the library's own links.
+    let l = crate::links::Links::new("http://127.0.0.1:1");
+    let v = l.make_target("clip.mp4", crate::links::Target::Archived(src));
+    let url = v["url"].as_str().unwrap();
+    let path = url.strip_prefix("http://127.0.0.1:1").unwrap();
+    let r = l.answer(&idn_web::Request {
+        method: "GET".into(),
+        path: path.into(),
+        query: String::new(),
+        headers: Default::default(),
+        body: Vec::new(),
+        peer: std::net::Ipv4Addr::LOCALHOST.into(),
+        tls: false,
+    });
+    // (No range asked for: the whole item.)
+    assert_eq!(r.status, "200 OK");
+    assert_eq!(r.body, bytes);
+
+    // A fetch: a copy fetched first, then served (and checked) as a file.
+    let p = s
+        .file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX))
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), bytes);
+    assert_eq!(p.file_name().unwrap(), "clip.mp4");
+    assert!(s.is_archived(&id), "still archived");
+}
+
+/// Restored: the file back at its place with its bytes and time, the entry no longer
+/// archived, the object deleted; a restore that stopped part way goes on after what it
+/// had.
+#[test]
+fn a_restore_brings_the_file_back_and_goes_on_after_a_stop() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-restore", &mem, 4000, Some(1_600_000_000));
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    // What an earlier try left.
+    let tmp = s
+        .dir()
+        .join(META_DIR)
+        .join(ARCHIVE_DIR)
+        .join("restore")
+        .join(&id);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("clip.mp4.part"), &bytes[..1000]).unwrap();
+
+    s.restore_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        mem.fetched.load(Ordering::Relaxed),
+        3000,
+        "only the rest fetched"
+    );
+    let file = s.dir().join("Sunday/clip.mp4");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(
+        index::mtime_of(&std::fs::metadata(&file).unwrap()),
+        1_600_000_000
+    );
+    assert!(!s.item(&id).unwrap().archived);
+    assert!(!mem.has("Lib/Sunday/clip.mp4"), "the object deleted");
+    // A look at the folder finds it as kept: no change, its SHA-256 kept.
+    assert!(!s.rescan());
+    assert!(s.item(&id).unwrap().sha256.is_some());
+    // Queued by the request: refused when not archived.
+    let v = s.archive_restore(Some(&id), None).unwrap();
+    assert_eq!(v["skipped"][0]["why"], "not archived");
+}
+
+/// The rule: old, big, unpinned items not held in use; never a pinned one, a small one, a
+/// new one, one whose new bytes are coming in or a recording. Asked by hand, a pinned
+/// item is archived, a recording isn't.
+#[test]
+fn the_rule_archives_only_what_it_may() {
+    let mem = Arc::new(Mem::default());
+    let old = Some(1_500_000_000);
+    let (base, s, id, _) = library("lib-archive-rule", &mem, 2 << 20, old);
+    let pinned = add(&base, &s, "pinned.mp4", 2 << 20, old);
+    let small = add(&base, &s, "small.mp4", 1000, old);
+    let new = add(&base, &s, "new.mp4", 2 << 20, None);
+    let held = add(&base, &s, "held.mp4", 2 << 20, old);
+    let coming = add(&base, &s, "coming.mp4", 2 << 20, old);
+    {
+        let mut ix = s.index.lock_ok();
+        for i in [&id, &pinned, &small, &held, &coming] {
+            ix.items.get_mut(i.as_str()).unwrap().added = 1_500_000_000;
+        }
+    }
+    s.pin(&pinned, true).unwrap();
+    s.marks("show", "add", std::slice::from_ref(&held)).unwrap();
+    // New bytes offered for one (an upload replacing it).
+    let offer = json!({"id": coming, "size": 10});
+    assert!(matches!(
+        s.request(&peer(), kinds::REPLACE, offer.to_string().as_bytes()),
+        Some(Reply::Ok(_))
+    ));
+    let rec = s.dir().join("Recordings/Sunday 1");
+    std::fs::create_dir_all(&rec).unwrap();
+    std::fs::write(rec.join("session.json"), br#"{"rate":48000,"tracks":[]}"#).unwrap();
+    s.rescan();
+    let rec_id = s.id_of("Recordings/Sunday 1").unwrap();
+
+    // The rule off: nothing.
+    assert!(s.archive_rule_now().is_empty());
+    let on = ArchiveSettings {
+        after_days: 30,
+        ..settings()
+    };
+    s.set_archive_bucket(on, mem.clone()).unwrap();
+    let queued = s.archive_rule_now();
+    s.archive_stop();
+    assert_eq!(queued, vec![id.clone()]);
+    let _ = (&small, &new);
+
+    // By hand: a pinned item yes; a recording and one whose bytes are coming in, no.
+    let v = s.archive(Some(&pinned), None).unwrap();
+    assert_eq!(v["queued"], json!([pinned]));
+    let v = s.archive(Some(&rec_id), None).unwrap();
+    assert!(
+        v["skipped"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("recording")
+    );
+    let v = s.archive(Some(&coming), None).unwrap();
+    assert!(
+        v["skipped"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("coming in")
+    );
+    s.archive_stop();
+}
+
+/// Deleted: into the trash with its object kept; once the trash's days are up the object
+/// goes, then the entry. A bucket that refuses the delete is tried its times, counted,
+/// and the object left.
+#[test]
+fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-archive-delete", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    s.delete(&id, "test", None).unwrap();
+    assert!(mem.has("Lib/Sunday/clip.mp4"), "kept for the trash's days");
+    s.delete_due();
+    assert!(mem.has("Lib/Sunday/clip.mp4"));
+    // Restored from the trash: archived still, at its place.
+    let e = s.restore(&id).unwrap();
+    assert!(e.archived.is_some());
+    s.delete(&id, "test", None).unwrap();
+    s.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
+    s.delete_due();
+    assert!(!mem.has("Lib/Sunday/clip.mp4"));
+    assert!(s.index.lock_ok().trash.is_empty());
+
+    // Refused: tried 3 times, then left and counted.
+    let other = add(&base, &s, "other.mp4", 3000, None);
+    s.archive_one(&other, &AtomicBool::new(false)).unwrap();
+    s.delete(&other, "test", None).unwrap();
+    s.index.lock_ok().trash.get_mut(&other).unwrap().at = 1;
+    mem.refuse_deletes.store(true, Ordering::Relaxed);
+    for _ in 0..3 {
+        s.delete_due();
+    }
+    assert!(mem.has("Lib/Sunday/other.mp4"), "left in the bucket");
+    assert_eq!(s.archive_status()["delete_failed"], 1);
+    assert!(s.index.lock_ok().trash.is_empty());
+}
+
+/// The bucket down: a read fails at once, saying so; a job waits and is tried again once
+/// it answers; items in the folder are not touched.
+#[test]
+fn a_bucket_down_is_said_and_waited_for() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-archive-down", &mem, 3000, None);
+    let local = add(&base, &s, "local.mp4", 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    mem.down.store(true, Ordering::Relaxed);
+    let e = s.archived_source(&id).unwrap().read(0, 10).unwrap_err();
+    assert!(e.to_string().starts_with(BUCKET_UNREACHABLE), "{e}");
+    let r = s
+        .archived_source(&id)
+        .unwrap()
+        .answer("GET", None, crate::proxy::CHUNK);
+    assert_eq!(r.status, "503 Service Unavailable");
+    assert!(s.path_of(&local).is_some());
+
+    // A job on the archive's thread: waits, said in the status, then done.
+    assert_eq!(
+        s.archive(Some(&local), None).unwrap()["queued"],
+        json!([local])
+    );
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.archive_status()["waiting_s"].is_null() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let st = s.archive_status();
+    assert!(
+        st["last_error"]
+            .as_str()
+            .unwrap()
+            .starts_with(BUCKET_UNREACHABLE),
+        "{st}"
+    );
+    // (Waiting, or being tried again just now.)
+    assert!(st["queued"] == 1 || !st["running"].is_null(), "{st}");
+    mem.down.store(false, Ordering::Relaxed);
+    let until = Instant::now() + Duration::from_secs(20);
+    while !s.is_archived(&local) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(s.is_archived(&local));
+    // The job went through: the status says no error any more.
+    let until = Instant::now() + Duration::from_secs(5);
+    while !s.archive_status()["last_error"].is_null() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(s.archive_status()["last_error"].is_null());
+}
+
+/// Protected: not deleted (nor in use, nor with its attachments), replaced or merged away
+/// until unprotected; archived all the same. Unprotected by an administrator or by who
+/// protected it.
+#[test]
+fn a_protected_item_is_kept_until_unprotected() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-protect", &mem, 3000, None);
+    let it = s.protect(&id, true, "BOOTH (ann)").unwrap();
+    assert_eq!(it.protected.as_ref().unwrap().by, "BOOTH (ann)");
+    let e = s.delete(&id, "test", None).unwrap_err();
+    assert!(e.starts_with(index::PROTECTED), "{e}");
+    let e = s.delete(&id, "test", Some("clip.mp4")).unwrap_err();
+    assert!(e.starts_with(index::PROTECTED), "{e}");
+    let other = s.dir().join("new.mp4");
+    std::fs::write(&other, b"new bytes").unwrap();
+    let e = s
+        .replace_from(&id, &other, crate::merge::Rev::default(), "test")
+        .unwrap_err();
+    assert!(e.starts_with(index::PROTECTED), "{e}");
+    // A copy of it: the protected one isn't merged away.
+    std::fs::write(s.dir().join("Sunday/copy.mp4"), &bytes).unwrap();
+    s.rescan();
+    let copy = s.id_of("Sunday/copy.mp4").unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items[&copy].clone();
+        let sha = ix.items[&id].sha256.clone().unwrap();
+        ix.set_sha(&copy, (e.size, e.mtime), sha);
+        let who = Caller::local(&Value::Null);
+        let (merged, refused) = ix
+            .merge(&who, &copy, std::slice::from_ref(&id), "test", None, true)
+            .unwrap();
+        assert!(merged.is_empty());
+        assert!(refused[0].1.starts_with(index::PROTECTED), "{refused:?}");
+    }
+    // Archived all the same.
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    // Unprotected: a viewer can't, another operator can't, an administrator can.
+    let ask = |who: &Caller| request(&s, who, kinds::UNPROTECT, &json!({ "id": id }));
+    let viewer = Caller {
+        machine: "BOOTH".into(),
+        user: "ann".into(),
+        role: "viewer".into(),
+    };
+    assert!(ask(&viewer).unwrap().is_err());
+    let other_op = Caller {
+        machine: "FOH".into(),
+        user: String::new(),
+        role: "operator".into(),
+    };
+    assert!(ask(&other_op).unwrap().is_err());
+    let admin = Caller::local(&Value::Null);
+    let v = ask(&admin).unwrap().unwrap();
+    assert!(v["protected"].is_null());
+    s.delete(&id, "test", None).unwrap();
+}
+
+/// The listened-to log: off by default; on, each link and fetch written with who asked;
+/// read per item and per time range, a page at a time; administrators only.
+#[test]
+fn the_listened_log_says_who_played_what() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, _) = library("lib-archive-listened", &mem, 3000, None);
+    let other = add(&base, &s, "other.mp4", 3000, None);
+    s.note_played(&peer(), &id, "link");
+    assert!(
+        s.listened(None, 0, u64::MAX, 0, 10)["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(s.set_listened(true, 0).is_err());
+    s.set_listened(true, 365).unwrap();
+    s.note_played(&peer(), &id, "link");
+    s.note_played(&peer(), &other, "link");
+    s.file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX))
+        .unwrap()
+        .unwrap();
+    let all = s.listened(None, 0, u64::MAX, 0, 2);
+    assert_eq!(all["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(all["entries"][0]["machine"], "BOOTH");
+    assert_eq!(all["entries"][0]["how"], "link");
+    let next = all["next"].as_u64().unwrap();
+    let rest = s.listened(None, 0, u64::MAX, next, 2);
+    assert_eq!(rest["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(rest["entries"][0]["how"], "fetch");
+    assert!(rest["next"].is_null());
+    let mine = s.listened(Some(&id), 0, u64::MAX, 0, 10);
+    assert_eq!(mine["entries"].as_array().unwrap().len(), 2);
+    assert!(
+        s.listened(None, 0, 1, 0, 10)["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let op = Caller {
+        machine: "BOOTH".into(),
+        user: String::new(),
+        role: "operator".into(),
+    };
+    assert!(
+        request(&s, &op, kinds::LISTENED, &json!({}))
+            .unwrap()
+            .is_err()
+    );
+}
+
+/// The settings are checked, each limit in its bounds; the secret key is never shown:
+/// not by `Debug`, the settings as said, the status, a refusal or the space.
+#[test]
+fn settings_are_checked_and_the_secret_never_shown() {
+    assert!(ArchiveSettings::default().check().is_err(), "no address");
+    settings().check().unwrap();
+    for bad in [
+        ArchiveSettings {
+            after_days: 5000,
+            ..settings()
+        },
+        ArchiveSettings {
+            delete_tries: 0,
+            ..settings()
+        },
+        ArchiveSettings {
+            rate: Some(10),
+            ..settings()
+        },
+        ArchiveSettings {
+            store: s3("ftp://x", "media"),
+            ..settings()
+        },
+        ArchiveSettings {
+            store: s3("http://127.0.0.1:9", "Not A Bucket"),
+            ..settings()
+        },
+        ArchiveSettings {
+            recordings_after_days: 5000,
+            ..settings()
+        },
+        ArchiveSettings {
+            restore_on_open_max_mb: u64::MAX,
+            ..settings()
+        },
+    ] {
+        let e = bad.check().unwrap_err();
+        assert!(!e.contains(SECRET), "{e}");
+    }
+    assert!(!format!("{:?}", settings()).contains(SECRET));
+    assert!(!settings().to_json().to_string().contains(SECRET));
+    match ArchiveStore::default() {
+        ArchiveStore::S3 {
+            region, path_style, ..
+        } => assert!(region == "us-east-1" && path_style),
+        ArchiveStore::Remote { .. } => panic!("an S3 store by default"),
+    }
+    assert_eq!(settings().to_json()["store"], "s3");
+    assert_eq!(settings().to_json()["secret_key_set"], true);
+    assert_eq!(settings().min_bytes, 1 << 20);
+    assert!(settings().restore_on_open, "on by default");
+    assert_eq!(settings().restore_on_open_max_mb, 0);
+    assert_eq!(settings().recordings_after_days, 0);
+    assert_eq!(
+        ArchiveSettings {
+            prefix: "/site-a/".into(),
+            ..settings()
+        }
+        .key_for("Main/Lib", "Sunday/a.mp4"),
+        "site-a/Main_Lib/Sunday/a.mp4"
+    );
+
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-secret", &mem, 3000, None);
+    let said = [
+        s.archive_settings().unwrap().to_string(),
+        s.archive_status().to_string(),
+        s.space().to_string(),
+    ];
+    for t in said {
+        assert!(!t.contains(SECRET), "{t}");
+    }
+    // Over the channel: the status and the space.
+    for kind in [kinds::ARCHIVE_STATUS, kinds::SPACE] {
+        match s.request(&peer(), kind, b"{}") {
+            Some(Reply::Ok(b)) => assert!(!String::from_utf8_lossy(&b).contains(SECRET)),
+            _ => panic!("{kind}"),
+        }
+    }
+}
+
+/// A store reached through rclone: only a Google Drive, an SMB share or a folder, its
+/// bucket's name checked; its sign-in never shown (`Debug`, the settings as said, a
+/// refusal, the status). Nothing is started here (a stand-in bucket serves it).
+#[test]
+fn a_remote_store_is_checked_and_its_sign_in_never_shown() {
+    let smb = |host: &str| idn_rclone::Remote::Smb {
+        host: host.into(),
+        port: 0,
+        user: "idn".into(),
+        pass: SECRET.into(),
+        domain: String::new(),
+        share: "media".into(),
+        path: "idn".into(),
+    };
+    let remote = |r: idn_rclone::Remote, bucket: &str| ArchiveSettings {
+        store: ArchiveStore::Remote {
+            remote: r,
+            bucket: bucket.into(),
+        },
+        ..settings()
+    };
+    let good = remote(smb("nas.local"), REMOTE_BUCKET);
+    good.check().unwrap();
+    assert_eq!(good.store.kind(), "remote");
+    assert_eq!(good.store.bucket(), REMOTE_BUCKET);
+    let drive = remote(
+        idn_rclone::Remote::Drive {
+            token: format!("{{\"access_token\":\"{SECRET}\"}}"),
+            client_id: String::new(),
+            client_secret: String::new(),
+            folder: "IDN".into(),
+        },
+        REMOTE_BUCKET,
+    );
+    drive.check().unwrap();
+    let folder = remote(
+        idn_rclone::Remote::Folder {
+            path: "/mnt/archive/idn".into(),
+            mount: Some("/mnt/archive".into()),
+        },
+        REMOTE_BUCKET,
+    );
+    folder.check().unwrap();
+    for s in [&good, &drive] {
+        assert!(!format!("{s:?}").contains(SECRET));
+        let j = s.to_json();
+        assert!(!j.to_string().contains(SECRET), "{j}");
+        assert_eq!(j["store"], "remote");
+        assert_eq!(j["bucket"], REMOTE_BUCKET);
+        assert_eq!(j["recordings_after_days"], 0);
+        assert_eq!(j["restore_on_open"], true);
+    }
+    assert_eq!(good.to_json()["remote"]["kind"], "smb");
+    assert_eq!(good.to_json()["remote"]["host"], "nas.local");
+
+    // Refused: an S3 store or a raw rclone remote through rclone, a remote's settings, a
+    // bucket's name.
+    for (bad, says) in [
+        (
+            remote(
+                idn_rclone::Remote::S3 {
+                    provider: "Other".into(),
+                    endpoint: "http://garage:3900".into(),
+                    region: String::new(),
+                    access_key: "AKIDTEST".into(),
+                    secret_key: SECRET.into(),
+                    bucket: "media".into(),
+                    path: String::new(),
+                },
+                REMOTE_BUCKET,
+            ),
+            "not s3",
+        ),
+        (
+            remote(
+                idn_rclone::Remote::Rclone {
+                    fs: format!(":sftp,host=nas,pass={SECRET}:idn"),
+                },
+                REMOTE_BUCKET,
+            ),
+            "not rclone",
+        ),
+        (remote(smb(""), REMOTE_BUCKET), "host"),
+        (remote(smb("nas.local"), "Not A Bucket"), "bucket"),
+    ] {
+        let e = bad.check().unwrap_err();
+        assert!(e.contains(says), "{e}");
+        assert!(!e.contains(SECRET), "{e}");
+        assert!(!format!("{bad:?}").contains(SECRET));
+    }
+
+    // The library says it: the store's kind, never the sign-in.
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-remote-said", &mem, 3000, None);
+    s.set_archive_bucket(good, mem.clone()).unwrap();
+    let st = s.archive_status();
+    assert_eq!(st["store"], "remote");
+    for t in [s.archive_settings().unwrap().to_string(), st.to_string()] {
+        assert!(!t.contains(SECRET), "{t}");
+    }
+}
+
+/// How far a restore is, read back from its answer; an object's type by its name.
+#[test]
+fn restoring_answers_and_object_types_read() {
+    assert_eq!(
+        restoring_progress("restoring: 10 of 300 bytes back from the library's bucket"),
+        Some((10, 300))
+    );
+    assert_eq!(restoring_progress("archived: restore it first"), None);
+    assert_eq!(restoring_progress("restoring: soon"), None);
+    assert_eq!(object_type("Sunday/Clip.MP4"), "video/mp4");
+    assert_eq!(object_type("01 Vox.wav"), "audio/wav");
+    assert_eq!(object_type("song.flac"), "audio/flac");
+    assert_eq!(object_type("README"), "");
+}
+
+/// Waits (at most 20 s) until item `id` is no longer archived.
+fn until_restored(s: &LibraryServer, id: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while s.is_archived(id) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!s.is_archived(id), "{}", s.archive_status());
+}
+
+/// A fetch of an archived item brings it back by itself: answered `restoring` with how
+/// far it is until it is back, then served from the folder.
+#[test]
+fn an_open_brings_an_archived_item_back() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-open", &mem, 5000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let fetch = format!("{}{id}", crate::FILE_PREFIX);
+    let e = s.file_for(&peer(), &fetch).unwrap_err();
+    assert!(e.starts_with(RESTORING), "{e}");
+    let (done, total) = restoring_progress(&e).unwrap();
+    assert!(done <= total && total == 5000, "{e}");
+    until_restored(&s, &id);
+    let p = s.file_for(&peer(), &fetch).unwrap().unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), bytes);
+    assert!(!mem.has("Lib/Sunday/clip.mp4"), "the object deleted");
+}
+
+/// Bigger than is brought back by itself: refused with `archived` (the application asks
+/// first), nothing queued.
+#[test]
+fn an_open_of_a_big_archived_item_is_refused() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-archive-open-max", &mem, 3 << 20, None);
+    let max = ArchiveSettings {
+        restore_on_open_max_mb: 1,
+        ..settings()
+    };
+    s.set_archive_bucket(max, mem.clone()).unwrap();
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let e = s
+        .file_for(&peer(), &format!("{}{id}", crate::FILE_PREFIX))
+        .unwrap_err();
+    assert!(
+        e.starts_with(ARCHIVED) && e.contains("restore it first"),
+        "{e}"
+    );
+    let st = s.archive_status();
+    assert!(st["queued"] == 0 && st["running"].is_null(), "{st}");
+    assert!(s.is_archived(&id));
+}
+
+/// The bucket down: an open says so (not "no such file"), with bringing back on open or
+/// without.
+#[test]
+fn an_open_while_the_bucket_is_down_says_so() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, _) = library("lib-archive-open-down", &mem, 3000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    mem.down.store(true, Ordering::Relaxed);
+    let fetch = format!("{}{id}", crate::FILE_PREFIX);
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut e = s.file_for(&peer(), &fetch).unwrap_err();
+    // (Answered restoring until its first try found the bucket down.)
+    while !e.starts_with(BUCKET_UNREACHABLE) && Instant::now() < until {
+        assert!(e.starts_with(RESTORING), "{e}");
+        std::thread::sleep(Duration::from_millis(50));
+        e = s.file_for(&peer(), &fetch).unwrap_err();
+    }
+    assert!(e.starts_with(BUCKET_UNREACHABLE), "{e}");
+    assert!(s.is_archived(&id));
+
+    let off = ArchiveSettings {
+        restore_on_open: false,
+        ..settings()
+    };
+    s.set_archive_bucket(off, mem.clone()).unwrap();
+    let e = s.file_for(&peer(), &fetch).unwrap_err();
+    assert!(e.starts_with(BUCKET_UNREACHABLE), "{e}");
+    s.archive_stop();
+}
+
+/// A recording: its sound files into the bucket under its key, its other files kept in
+/// its folder; listed as it was (its length, its markers), its tracks played from the
+/// bucket; a fetch of a track brings it all back.
+#[test]
+fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-recording", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 48_000);
+    std::fs::write(dir.join("01 Vox.peaks"), b"peaks").unwrap();
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    let vox = std::fs::read(dir.join("01 Vox.wav")).unwrap();
+    let before = s.recording(&id).unwrap();
+    let size = s.item(&id).unwrap().size;
+
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    for f in ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"] {
+        let key = format!("Lib/Recordings/Sunday/{f}");
+        assert!(mem.has(&key), "{key}");
+        assert_eq!(mem.types.lock_ok()[&key], "audio/wav");
+        assert!(!dir.join(f).exists(), "{f} gone from the folder");
+    }
+    assert_eq!(
+        mem.objects.lock_ok()["Lib/Recordings/Sunday/01 Vox.wav"],
+        vox
+    );
+    for f in [
+        crate::recording::SESSION,
+        crate::recording::MARKERS,
+        "01 Vox.peaks",
+    ] {
+        assert!(dir.join(f).exists(), "{f} kept");
+    }
+    assert!(!mem.has("Lib/Recordings/Sunday/01 Vox.peaks"));
+    // A look at the folder keeps it as it was.
+    s.rescan();
+    let it = s.item(&id).unwrap();
+    assert!(it.archived);
+    assert_eq!(it.size, size);
+    let st = s.archive_status();
+    let sent = mem
+        .objects
+        .lock_ok()
+        .values()
+        .map(|b| b.len() as u64)
+        .sum::<u64>();
+    assert_eq!(st["archived_bytes"], sent);
+    // Listed as it was, its tracks marked archived.
+    let now = s.recording(&id).unwrap();
+    assert_eq!(now["archived"], true);
+    assert_eq!(now["recording"]["seconds"], before["recording"]["seconds"]);
+    assert_eq!(now["recording"]["marker_count"], 2);
+    assert_eq!(now["recording"]["growing"], false);
+    let vox_listed = now["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"] == "01 Vox.wav")
+        .cloned()
+        .unwrap();
+    assert_eq!(vox_listed["archived"], true);
+    assert_eq!(vox_listed["bytes"], vox.len());
+    // A track read from the bucket; read here, refused (a side file is read here).
+    let src = s.archived_track(&id, "01 Vox.wav").unwrap();
+    assert_eq!(src.read(0, 64).unwrap(), &vox[..64]);
+    assert!(s.archived_source(&id).is_err());
+    let e = s.recording_file(&id, "01 Vox.wav").unwrap_err();
+    assert!(e.starts_with(ARCHIVED), "{e}");
+    s.recording_file(&id, crate::recording::SESSION).unwrap();
+    // A side file fetched as it is; a track fetched brings the recording back.
+    let fetch = |f: &str| format!("{}{id}/{f}", crate::FILE_PREFIX);
+    assert!(
+        s.file_for(&peer(), &fetch("01 Vox.peaks"))
+            .unwrap()
+            .is_some()
+    );
+    let e = s.file_for(&peer(), &fetch("01 Vox.wav")).unwrap_err();
+    assert!(e.starts_with(RESTORING), "{e}");
+    until_restored(&s, &id);
+    assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
+    assert!(dir.join("02 Keys part 2.wav").exists());
+    assert!(mem.objects.lock_ok().is_empty(), "the objects deleted");
+    let p = s.file_for(&peer(), &fetch("01 Vox.wav")).unwrap().unwrap();
+    assert_eq!(std::fs::read(p).unwrap(), vox);
+    assert_eq!(s.recording(&id).unwrap()["archived"], false);
+}
+
+/// An archived recording plays in a browser from the bucket: its tracks' headers and
+/// sound read a range at a time (nothing fetched whole, nothing brought back), each
+/// segment coded as it was before (another version: its links are others), a track in
+/// two parts across their join; the reads noted, so the archive leaves it a while.
+#[test]
+fn an_archived_recording_plays_in_a_browser_from_the_bucket() {
+    use crate::play::{Pick, make_segment};
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-play", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 96_000);
+    // (Sound in its first track: the fake's tracks are silence.)
+    let mut vox = idn_common::wav::header(idn_common::pcm::Pcm::F32, 1, 48_000, 96_000 * 4);
+    for i in 0..96_000 {
+        let v = 0.2 * (2.0 * std::f64::consts::PI * 700.0 * i as f64 / 48_000.0).sin();
+        vox.extend_from_slice(&(v as f32).to_le_bytes());
+    }
+    std::fs::write(dir.join("01 Vox.wav"), &vox).unwrap();
+    s.set_play_settings(crate::PlaySettings {
+        segment_ms: 1000,
+        ..Default::default()
+    })
+    .unwrap();
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    let (here, _) = s.play_session(&id).unwrap();
+    let before = make_segment(&here, Pick::Track(0), 1).unwrap();
+    // (Its read just now would keep it from the archive.)
+    s.archive.reads.lock_ok().clear();
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    assert!(!dir.join("01 Vox.wav").exists());
+    let (away, fresh) = s.play_session(&id).unwrap();
+    assert!(fresh);
+    assert_ne!(away.ver, here.ver);
+    assert_eq!(away.duration_ms, 2000);
+    let after = make_segment(&away, Pick::Track(0), 1).unwrap();
+    let packets = |b: &[u8]| idn_voice_audio::ogg::read(b).unwrap().packets;
+    assert_eq!(packets(&after), packets(&before));
+    // `02 Keys`: two parts of 0.5 s, its first segment across their join.
+    let keys =
+        idn_voice_audio::ogg::read(&make_segment(&away, Pick::Track(1), 0).unwrap()).unwrap();
+    assert_eq!(keys.end - u64::from(keys.pre_skip), 48_000);
+    // Nothing brought back; the reads noted.
+    assert!(!dir.join("01 Vox.wav").exists());
+    assert!(s.is_archived(&id));
+    assert!(s.archive.read_ago(&id).is_some());
+}
+
+/// A recording in use is not archived, asked by hand or by the rule: being made, an edit
+/// list of it open, its files read lately.
+#[test]
+fn a_recording_in_use_is_left() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-recording-busy", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    let why = || -> String {
+        let v = s.archive(Some(&id), None).unwrap();
+        v["skipped"][0]["why"].as_str().unwrap_or("").to_owned()
+    };
+    crate::recording::mark_growing(&dir).unwrap();
+    assert!(why().contains("being recorded"), "{}", why());
+    crate::recording::clear_growing(&dir).unwrap();
+    // An edit list open on this machine (its lock held).
+    let lock = std::fs::File::create(dir.join("edit.Mix.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(why().contains("open on this machine"), "{}", why());
+    drop(lock);
+    // Its files read (followed by a machine).
+    s.recording_file(&id, "01 Vox.wav").unwrap();
+    assert!(why().contains("read"), "{}", why());
+    assert!(!s.is_archived(&id));
+    s.archive_stop();
+}
+
+/// The rule archives recordings only by their own days; items by theirs.
+#[test]
+fn the_rule_archives_recordings_by_their_own_days() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, clip, _) = library("lib-archive-recording-rule", &mem, 2 << 20, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    crate::recording::age(&dir, Duration::from_secs(400 * 86_400));
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        for i in [&id, &clip] {
+            let e = ix.items.get_mut(i.as_str()).unwrap();
+            e.added = 1_500_000_000;
+            e.used = 0;
+        }
+        // (The item as old as the recording: only the days tell them apart.)
+        ix.items.get_mut(clip.as_str()).unwrap().mtime = 1_500_000_000;
+    }
+    let rule = |after_days: u32, recordings_after_days: u32| ArchiveSettings {
+        after_days,
+        recordings_after_days,
+        min_bytes: 0,
+        ..settings()
+    };
+    // Items only: the recording left.
+    s.set_archive_bucket(rule(30, 0), mem.clone()).unwrap();
+    let queued = s.archive_rule_now();
+    s.archive_stop();
+    assert!(
+        !queued.contains(&id) && queued.contains(&clip),
+        "{queued:?}"
+    );
+    // Recordings only: the recording, not the item.
+    s.set_archive_bucket(rule(0, 30), mem.clone()).unwrap();
+    let queued = s.archive_rule_now();
+    s.archive_stop();
+    assert_eq!(queued, vec![id.clone()]);
+}
+
+/// A deleted archived recording: into the trash with its small files and its objects
+/// kept; restored from there archived still; once the trash's days are up its objects
+/// go, then it does.
+#[test]
+fn a_deleted_archived_recording_goes_from_the_bucket_after_the_trash_days() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, _, _) = library("lib-archive-recording-delete", &mem, 3000, None);
+    let dir = crate::recording::fake(s.dir(), "Sunday", 4800);
+    s.rescan();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let n = mem.objects.lock_ok().len();
+    assert_eq!(n, 3);
+    s.delete(&id, "test", None).unwrap();
+    assert!(!dir.exists(), "its folder into the trash");
+    s.delete_due();
+    assert_eq!(mem.objects.lock_ok().len(), n, "kept for the trash's days");
+    let e = s.restore(&id).unwrap();
+    assert!(e.archived.is_some());
+    assert!(
+        dir.join(crate::recording::SESSION).exists(),
+        "its folder back"
+    );
+    s.delete(&id, "test", None).unwrap();
+    s.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
+    s.delete_due();
+    assert!(mem.objects.lock_ok().is_empty());
+    assert!(s.index.lock_ok().trash.is_empty());
+    assert!(!dir.exists());
+}
