@@ -30,7 +30,7 @@ fn levels(m: &SiteMqtt, machines: Value) -> Vec<(String, String)> {
 #[test]
 fn two_machines_are_never_under_one_topic() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-levels");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     // (Nothing is published while the broker is off.)
     m.set(true, "127.0.0.1:0").unwrap();
     let booth = |name: &str, fp: &str| {
@@ -66,11 +66,11 @@ fn two_machines_are_never_under_one_topic() {
 #[test]
 fn machines_published_with_the_link_and_no_tcp_broker() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-link-only");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     assert!(!m.running() && !m.publishes());
     use std::sync::Arc;
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store).unwrap();
+    let journal = crate::journal::Journal::open(&store, None).unwrap();
     m.set_journal(journal.clone());
     m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
     assert!(m.publishes());
@@ -104,7 +104,7 @@ fn reports(m: &SiteMqtt) -> Vec<String> {
 fn a_report_kept_from_before_a_start_goes_with_its_machine() {
     use std::sync::Arc;
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-restart");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
     let machine = |name: &str, fp: &str| {
         json!({"name": name, "fingerprint": fp, "kind": "node", "online": true,
@@ -114,7 +114,7 @@ fn a_report_kept_from_before_a_start_goes_with_its_machine() {
     m.publish_machines(&json!({ "machines": [machine("Booth", "ab12"), lobby] }));
     assert_eq!(reports(&m), ["idn/booth/report", "idn/lobby/report"]);
     // Started again on the same broker (its store kept), Booth removed meanwhile.
-    let again = SiteMqtt::with_broker(&dir, Some(m.broker().clone())).unwrap();
+    let again = SiteMqtt::with_broker(&dir, Some(m.broker().clone()), None).unwrap();
     again.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
     again.publish_machines(&json!({ "machines": [lobby] }));
     assert_eq!(reports(&again), ["idn/lobby/report"]);
@@ -126,9 +126,9 @@ fn a_report_kept_from_before_a_start_goes_with_its_machine() {
 fn a_renamed_machine_has_not_left() {
     use std::sync::Arc;
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-rename");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store).unwrap();
+    let journal = crate::journal::Journal::open(&store, None).unwrap();
     m.set_journal(journal.clone());
     m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
     let booth = |name: &str| {
@@ -154,7 +154,7 @@ fn the_sites_broker_carries_machines_and_programs_topics() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     m.publish_machines(&json!({"machines": [
@@ -241,10 +241,10 @@ fn the_trust_connection_tells_only_what_the_link_does_not() {
 #[test]
 fn a_linked_machine_gets_no_trust_events() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-linked");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     use std::sync::Arc;
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store).unwrap();
+    let journal = crate::journal::Journal::open(&store, None).unwrap();
     m.set_journal(journal.clone());
     m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
     let machine = |online: bool| {
@@ -269,9 +269,9 @@ fn a_linked_machine_gets_no_trust_events() {
 #[test]
 fn trust_events_without_publishing() {
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-unpublished");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-    let journal = crate::journal::Journal::open(&store).unwrap();
+    let journal = crate::journal::Journal::open(&store, None).unwrap();
     m.set_journal(journal.clone());
     assert!(!m.publishes());
     let machine = |online: bool| {
@@ -298,7 +298,7 @@ fn events_for_a_machine_going_and_coming_back() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-ev");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     let machine = |online: bool| {
@@ -344,7 +344,7 @@ fn off_disconnects_the_connected() {
     use rumqttc::v5::mqttbytes::QoS;
     use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
     let dir = idn_common::testing::TempDir::new("idn-site-mqtt-off");
-    let m = SiteMqtt::new(&dir).unwrap();
+    let m = SiteMqtt::new(&dir, None).unwrap();
     m.set(true, "127.0.0.1:0").unwrap();
     let addr: SocketAddr = m.settings()["listening"].as_str().unwrap().parse().unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();

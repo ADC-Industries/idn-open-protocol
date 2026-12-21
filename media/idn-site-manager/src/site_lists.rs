@@ -30,8 +30,9 @@ impl SiteLists {
     /// The lists on the site's store `store`, for the authority of folder `dir`. The
     /// lists a Site Manager from before 2026-12-09 kept as files there (and the files a
     /// backup from then brings back) are moved in, in one transaction, then removed: a
-    /// part the store already has is the store's, its file left alone and said.
-    pub fn open(store: &Store, dir: &Path) -> io::Result<Arc<SiteLists>> {
+    /// part the store already has is the store's, its file left alone and said (after
+    /// `log_name` when there is one: the link server's `Config::log_name`).
+    pub fn open(store: &Store, dir: &Path, log_name: Option<&str>) -> io::Result<Arc<SiteLists>> {
         store.write(|w| w.create_table(AUTHORITY_LISTS))?;
         let mut files = Vec::new();
         for part in PARTS {
@@ -63,17 +64,23 @@ impl SiteLists {
                     // start, the store then having the part: said below.)
                     let _ = std::fs::remove_file(path);
                 } else {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: {} is not read: the site's store keeps this list now",
-                        path.display()
-                    ));
+                    crate::link::server::log_as(
+                        log_name,
+                        &format!(
+                            "site manager: {} is not read: the site's store keeps this list now",
+                            path.display()
+                        ),
+                    );
                 }
             }
             if !moved.is_empty() {
-                idn_open_protocol::log::log(&format!(
-                    "site manager: the site authority's lists moved into the site's store ({})",
-                    moved.join(", ")
-                ));
+                crate::link::server::log_as(
+                    log_name,
+                    &format!(
+                        "site manager: the site authority's lists moved into the site's store ({})",
+                        moved.join(", ")
+                    ),
+                );
             }
         }
         Ok(Arc::new(SiteLists {
@@ -176,7 +183,7 @@ mod tests {
         let open = || {
             let store = Store::open_redb(&dir.join(STORE_FILE)).unwrap();
             let settings = crate::site_settings::SiteSettings::open(&store).unwrap();
-            let lists = SiteLists::open(&store, &dir).unwrap();
+            let lists = SiteLists::open(&store, &dir, None).unwrap();
             let a = Authority::open_with_stores(
                 AuthorityConfig {
                     state_dir: dir.to_path_buf(),

@@ -45,6 +45,7 @@ impl SiteManager {
             self.data_dir(),
             &self.0.store,
             password,
+            self.0.cfg.log_name.as_deref(),
         )?;
         self.files_changed();
         Ok(())

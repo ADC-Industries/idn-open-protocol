@@ -64,6 +64,9 @@ struct Inner {
     log: LogForward,
     kept: u64,
     page: usize,
+    /// The name its log lines start with (the link server's `Config::log_name`), when it
+    /// has one.
+    log_name: Option<String>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -91,17 +94,24 @@ pub(crate) fn count_setting(name: &str, default: u64, min: u64) -> u64 {
 
 impl Journal {
     /// The journal in `store` (its tables made if missing), its sizes from the
-    /// environment (`IDN_EVENTS_KEPT`, `IDN_EVENTS_PAGE`).
-    pub fn open(store: &idn_store::Store) -> io::Result<Journal> {
+    /// environment (`IDN_EVENTS_KEPT`, `IDN_EVENTS_PAGE`); its log lines start with
+    /// `log_name` when there is one (the link server's `Config::log_name`).
+    pub fn open(store: &idn_store::Store, log_name: Option<String>) -> io::Result<Journal> {
         Journal::open_with(
             store,
             count_setting("IDN_EVENTS_KEPT", KEPT_DEFAULT, 1000),
             count_setting("IDN_EVENTS_PAGE", PAGE_DEFAULT as u64, 1) as usize,
+            log_name,
         )
     }
 
     /// [`open`](Self::open) keeping `kept` events, giving readers `page` at once.
-    pub fn open_with(store: &idn_store::Store, kept: u64, page: usize) -> io::Result<Journal> {
+    pub fn open_with(
+        store: &idn_store::Store,
+        kept: u64,
+        page: usize,
+        log_name: Option<String>,
+    ) -> io::Result<Journal> {
         store.write(|w| {
             w.create_table(STREAM_EVENTS)?;
             w.create_table(STREAM_META)?;
@@ -117,6 +127,7 @@ impl Journal {
             log: LogForward::default(),
             kept,
             page: page.max(1),
+            log_name,
         })))
     }
 
@@ -182,7 +193,10 @@ impl Journal {
         });
         match r {
             Ok(n) => self.told(n),
-            Err(e) => idn_open_protocol::log::log(&format!("site manager: event journal: {e}")),
+            Err(e) => crate::link::server::log_as(
+                self.0.log_name.as_deref(),
+                &format!("site manager: event journal: {e}"),
+            ),
         }
         if let Some(b) = self.0.broker.lock_ok().as_ref() {
             let _ = b.publish(&idn_mqtt::Msg::new(
@@ -387,7 +401,7 @@ mod tests {
     fn journal(kept: u64, page: usize) -> (idn_common::testing::TempDir, Journal) {
         let dir = idn_common::testing::TempDir::new("idn-sm-journal");
         let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
-        (dir, Journal::open_with(&store, kept, page).unwrap())
+        (dir, Journal::open_with(&store, kept, page, None).unwrap())
     }
 
     /// One entry has both readers' fields: the stream's (`msg`, `n`, `id`, `time_ms`) and
@@ -462,11 +476,11 @@ mod tests {
         let path = dir.join("site.redb");
         {
             let store = idn_store::Store::open_redb(&path).unwrap();
-            let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT).unwrap();
+            let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, None).unwrap();
             j.put(json!({"event": "a"}));
         }
         let store = idn_store::Store::open_redb(&path).unwrap();
-        let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT).unwrap();
+        let j = Journal::open_with(&store, KEPT_DEFAULT, PAGE_DEFAULT, None).unwrap();
         assert_eq!(j.last(), 1);
         assert_eq!(j.add(json!({"event": "b"}))["n"], 2);
     }

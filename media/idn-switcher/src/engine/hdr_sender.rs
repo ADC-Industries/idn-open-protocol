@@ -82,8 +82,7 @@ fn sixteen_bit(
 
 impl HdrSender {
     pub(super) fn new(out: Arc<Output>, transfer: idn_open_protocol::color::Transfer) -> HdrSender {
-        let slot: Arc<HdrSlot> =
-            Arc::default();
+        let slot: Arc<HdrSlot> = Arc::default();
         let rx_slot = slot.clone();
         // The jobs as they come, the newest only when one is being made meanwhile.
         let rx = std::iter::from_fn(move || {
@@ -96,7 +95,9 @@ impl HdrSender {
                 if g.1 {
                     return None;
                 }
-                g = cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                g = cv
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         });
         let spawned = std::thread::Builder::new()

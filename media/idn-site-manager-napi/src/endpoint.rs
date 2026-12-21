@@ -89,8 +89,8 @@ pub struct EndpointOptions {
     pub voice: Option<bool>,
     /// The inbox's limits and the dead letters, tokens and downlink retries: an object
     /// with any of `max_items`, `max_mb`, `dead_max_per_machine`, `dead_max_days`,
-    /// `downlink_retry_s`, `downlink_tries`, `tokens_kept_days`; what is left out keeps
-    /// its default. Taken as any value so that a bad key is refused with a message of its
+    /// `downlink_retry_s`, `downlink_tries`, `tokens_kept_days`, `voice_notices` (Voice
+    /// notices kept for a slow reader of the stream); what is left out keeps its default. Taken as any value so that a bad key is refused with a message of its
     /// own.
     pub inbox: Option<serde_json::Value>,
     /// The large files' limits: an object with any of `max_gb`, `store_max_gb`, `rate`

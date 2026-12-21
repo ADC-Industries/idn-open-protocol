@@ -416,6 +416,21 @@ impl Backend {
             Backend::Postgres(cfg) => Backend::Postgres(cfg.program(name)),
         }
     }
+
+    /// The name the store's own log lines start with, as the lines of what opened it do
+    /// (Postgres's [`PgConfig::log_name`]; its [`sibling`](Self::sibling)s and
+    /// [`with_schema`](Self::with_schema) keep it). Nothing on redb, whose store writes
+    /// no lines of its own.
+    pub fn log_name(self, name: Option<&str>) -> Backend {
+        match self {
+            Backend::Redb(p) => {
+                let _ = name;
+                Backend::Redb(p)
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(cfg) => Backend::Postgres(cfg.log_name(name)),
+        }
+    }
 }
 
 enum Kept {
@@ -511,6 +526,16 @@ impl Store {
             Kept::Redb(_) => "redb".to_owned(),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.describe(),
+        }
+    }
+
+    /// One of the store's own lines in the log, after the name it was given
+    /// (`PgConfig::log_name`) when it has one.
+    pub(crate) fn log(&self, msg: &str) {
+        match &*self.0 {
+            Kept::Redb(_) => idn_common::log::log(msg),
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.log(msg),
         }
     }
 
@@ -674,23 +699,38 @@ impl Store {
     /// Runs [`files_sync`](Self::files_sync) every `every` on a thread of its own, until
     /// the store is dropped; failures are logged and tried again. Nothing on redb.
     pub fn files_sync_every(&self, dir: PathBuf, every: std::time::Duration) {
-        if !self.is_postgres() {
-            return;
-        }
-        let weak = Arc::downgrade(&self.0);
-        let _ = std::thread::Builder::new()
-            .name("idn-store-files".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(every);
-                    let Some(s) = weak.upgrade().map(Store) else {
-                        return;
-                    };
-                    if let Err(e) = s.files_sync(&dir) {
-                        idn_common::log::log(&format!("store: files: {e}"));
+        #[cfg(feature = "postgres")]
+        if let Kept::Pg(p) = &*self.0 {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            p.files_stop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(stop);
+            let weak = Arc::downgrade(&self.0);
+            // Taken now: the thread holds the store only weakly.
+            let log_name = p.log_name().map(str::to_owned);
+            let _ = std::thread::Builder::new()
+                .name("idn-store-files".into())
+                .spawn(move || {
+                    // Nothing is ever sent: the wait ends at the time, or at once when
+                    // the store (and the sender with it) is gone.
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        stopped.recv_timeout(every)
+                    {
+                        let Some(s) = weak.upgrade().map(Store) else {
+                            return;
+                        };
+                        if let Err(e) = s.files_sync(&dir) {
+                            idn_common::log::log_as(
+                                log_name.as_deref(),
+                                &format!("store: files: {e}"),
+                            );
+                        }
                     }
-                }
-            });
+                });
+        }
+        #[cfg(not(feature = "postgres"))]
+        let _ = (dir, every);
     }
 
     /// The store's own `meta` value at `key` (Postgres only; `None` on redb).

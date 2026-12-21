@@ -988,7 +988,7 @@ impl SiteManager {
     /// The tags of each machine on the LAN only that was given some (§SM.4.5), by
     /// fingerprint ([`crate::machines::lan_tags`]).
     pub(crate) fn lan_tags(&self) -> crate::machines::LanTags {
-        crate::machines::lan_tags(&self.0.store)
+        crate::machines::lan_tags(&self.0.store, self.0.cfg.log_name.as_deref())
     }
 
     /// Machine `fp`'s record follows its name as its Node reports it on the LAN (a rename

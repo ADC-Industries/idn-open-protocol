@@ -22,13 +22,16 @@ pub struct SimpleMode {
     node: Option<Arc<Node>>,
     local: Mutex<Local>,
     /// The Node's last answer (or why it couldn't be asked), and when it was asked.
-    asked: Mutex<Option<(Instant, Result<Option<NodeLock>, String>)>>,
+    asked: Mutex<Option<AskedNode>>,
     /// Wrong local PINs in a row.
     fails: crate::access::limits::PinLock,
 }
 
 /// The Node's PIN: (one is set, only the site changes it).
 type NodeLock = (bool, bool);
+
+/// When the Node was last asked, and its answer (or why it couldn't be asked).
+type AskedNode = (Instant, Result<Option<NodeLock>, String>);
 
 /// What `simple.json` keeps: on or off, and the PIN's hash when there is no Node.
 #[derive(Default)]

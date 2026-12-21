@@ -603,6 +603,39 @@ fn postgres_does_all_the_store_does() {
     drop_schema(&s);
 }
 
+/// The threads of this process with `name` (Linux; names are cut to 15 bytes there).
+#[cfg(all(feature = "postgres", target_os = "linux"))]
+fn threads_named(name: &str) -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .filter(|n| n.trim_end() == name)
+        .count()
+}
+
+#[cfg(all(feature = "postgres", target_os = "linux"))]
+#[test]
+fn postgres_threads_end_with_the_store() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let d = TempDir::new("kv-pg-threads");
+    // A pass far away: the thread ends for the store being gone, not for the time.
+    s.files_sync_every(d.path().to_path_buf(), std::time::Duration::from_secs(3600));
+    assert_eq!(threads_named("idn-store-files"), 1);
+    assert_eq!(threads_named("idn-store-pg-w"), 1);
+    drop(s);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while threads_named("idn-store-files") + threads_named("idn-store-pg-w") > 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "a store's thread is left"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_keeps_the_state_folders_files() {

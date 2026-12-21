@@ -13,26 +13,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The running Site Managers' folders and their stores, each with the number its
-/// registration was given.
-static STORES: Mutex<Vec<(PathBuf, idn_store::Store, u64)>> = Mutex::new(Vec::new());
+/// A running Site Manager's folder, its store, the number its registration was given, and
+/// the name its log lines start with (the link server's `Config::log_name`), when it has
+/// one.
+type Registered = (PathBuf, idn_store::Store, u64, Option<String>);
+
+/// The running Site Managers' folders and their stores.
+static STORES: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
 
 /// The number the next registration is given.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// `dir`'s store, while its Site Manager runs. Returns the registration's number.
-pub(crate) fn register(dir: &Path, store: &idn_store::Store) -> u64 {
+/// `dir`'s store, while its Site Manager runs; what goes wrong sending the folder's files
+/// to it said after `log_name` when there is one. Returns the registration's number.
+pub(crate) fn register(dir: &Path, store: &idn_store::Store, log_name: Option<String>) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut s = STORES.lock_ok();
-    s.retain(|(d, _, _)| d != dir);
-    s.push((dir.to_owned(), store.clone(), id));
+    s.retain(|(d, ..)| d != dir);
+    s.push((dir.to_owned(), store.clone(), id, log_name));
     id
 }
 
 /// `dir`'s store let go (its Site Manager stopping: the database closes with its last
 /// handle).
 pub(crate) fn unregister(dir: &Path) {
-    STORES.lock_ok().retain(|(d, _, _)| d != dir);
+    STORES.lock_ok().retain(|(d, ..)| d != dir);
 }
 
 /// A store registered for its folder while this is held ([`keep_store`]); dropped, let go.
@@ -47,32 +52,41 @@ impl Drop for StoreKept {
     fn drop(&mut self) {
         STORES
             .lock_ok()
-            .retain(|(d, _, id)| !(d == &self.dir && *id == self.id));
+            .retain(|(d, _, id, _)| !(d == &self.dir && *id == self.id));
     }
 }
 
-/// `dir`'s store registered ([`register`]) until the guard is dropped.
-pub(crate) fn keep_store(dir: &Path, store: &idn_store::Store) -> StoreKept {
+/// `dir`'s store registered ([`register`], with `log_name`) until the guard is dropped.
+pub(crate) fn keep_store(
+    dir: &Path,
+    store: &idn_store::Store,
+    log_name: Option<String>,
+) -> StoreKept {
     StoreKept {
         dir: dir.to_owned(),
-        id: register(dir, store),
+        id: register(dir, store, log_name),
     }
 }
 
 /// `dir`'s store, while its Site Manager runs.
 pub(crate) fn store_of(dir: &Path) -> Option<idn_store::Store> {
+    registered(dir).map(|(s, _)| s)
+}
+
+/// `dir`'s store and the name its log lines start with, while its Site Manager runs.
+fn registered(dir: &Path) -> Option<(idn_store::Store, Option<String>)> {
     STORES
         .lock_ok()
         .iter()
-        .find(|(d, _, _)| d == dir)
-        .map(|(_, s, _)| s.clone())
+        .find(|(d, ..)| d == dir)
+        .map(|(_, s, _, n)| (s.clone(), n.clone()))
 }
 
 /// Whether a Site Manager of this process runs on folder `dir` (its store registered),
 /// however either path is spelled.
 pub(crate) fn runs_in(dir: &Path) -> bool {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
-    let dirs: Vec<PathBuf> = STORES.lock_ok().iter().map(|(d, _, _)| d.clone()).collect();
+    let dirs: Vec<PathBuf> = STORES.lock_ok().iter().map(|(d, ..)| d.clone()).collect();
     let want = canonical(dir);
     dirs.iter().any(|d| canonical(d) == want)
 }
@@ -108,12 +122,13 @@ pub(crate) fn voice_store_of(dir: &Path) -> Option<idn_store::Store> {
 }
 
 /// After a write of the Site Manager's own in `dir`: what changed in the folder sent to
-/// its store. A failure is logged; the sync every 30 seconds tries again. Never inside a
-/// write transaction of that store.
+/// its store. A failure is logged (after the name it was registered with, when it has
+/// one); the sync every 30 seconds tries again. Never inside a write transaction of that
+/// store.
 pub(crate) fn changed(dir: &Path) {
-    if let Some(s) = store_of(dir)
+    if let Some((s, name)) = registered(dir)
         && let Err(e) = s.files_sync(dir)
     {
-        idn_open_protocol::log::log(&format!("site manager: store: files: {e}"));
+        crate::link::server::log_as(name.as_deref(), &format!("site manager: store: files: {e}"));
     }
 }

@@ -297,30 +297,30 @@ fn old_planes(f: &Frame, want: Option<Sampling>) -> Vec<Plane> {
     let (mut cb, mut cr) = (f.cb().to_vec(), f.cr().to_vec());
     let half = h.div_ceil(2);
     match (f.sampling, want) {
-        (Sampling::S422, Sampling::S420) if cw > 0 && h > 0 => {
-            if cb.len() >= cw * h && cr.len() >= cw * h {
-                let down = |c: &[u8]| -> Vec<u8> {
-                    let mut out = Vec::new();
-                    for j in 0..half {
-                        let (r0, r1) = (2 * j, (2 * j + 1).min(h - 1));
-                        for x in 0..cw {
-                            out.push(mean_up(c[r0 * cw + x], c[r1 * cw + x]));
-                        }
+        (Sampling::S422, Sampling::S420)
+            if cw > 0 && h > 0 && cb.len() >= cw * h && cr.len() >= cw * h =>
+        {
+            let down = |c: &[u8]| -> Vec<u8> {
+                let mut out = Vec::new();
+                for j in 0..half {
+                    let (r0, r1) = (2 * j, (2 * j + 1).min(h - 1));
+                    for x in 0..cw {
+                        out.push(mean_up(c[r0 * cw + x], c[r1 * cw + x]));
                     }
-                    out
-                };
-                (cb, cr) = (down(&cb), down(&cr));
-            }
+                }
+                out
+            };
+            (cb, cr) = (down(&cb), down(&cr));
         }
-        (Sampling::S420, Sampling::S422) if cw > 0 && h > 0 => {
-            if cb.len() >= cw * half && cr.len() >= cw * half {
-                let up = |c: &[u8]| -> Vec<u8> {
-                    (0..h)
-                        .flat_map(|r| c[(r / 2) * cw..][..cw].iter().copied())
-                        .collect()
-                };
-                (cb, cr) = (up(&cb), up(&cr));
-            }
+        (Sampling::S420, Sampling::S422)
+            if cw > 0 && h > 0 && cb.len() >= cw * half && cr.len() >= cw * half =>
+        {
+            let up = |c: &[u8]| -> Vec<u8> {
+                (0..h)
+                    .flat_map(|r| c[(r / 2) * cw..][..cw].iter().copied())
+                    .collect()
+            };
+            (cb, cr) = (up(&cb), up(&cr));
         }
         _ => {}
     }

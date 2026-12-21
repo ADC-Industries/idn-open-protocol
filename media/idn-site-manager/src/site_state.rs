@@ -43,21 +43,24 @@ pub(crate) enum Damaged {
 /// [`SITE_STATE`], once: written as it is when `parses` takes it, then removed. Whether it
 /// was moved. A row already there is the store's: the file is not read, left, and said.
 /// A file that can't be read or that `parses` refuses (saying why): as `damaged` says.
-/// Never inside a write transaction.
+/// Never inside a write transaction. Its log lines after `log_name` (the link server's
+/// `Config::log_name`) when there is one.
 pub(crate) fn move_file(
     store: &Store,
     dir: &Path,
     name: &str,
     damaged: Damaged,
     parses: impl Fn(&[u8]) -> Result<(), String>,
+    log_name: Option<&str>,
 ) -> io::Result<bool> {
+    let say = |msg: &str| crate::link::server::log_as(log_name, msg);
     let path = dir.join(name);
     if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return Ok(false);
     }
     store.write(|w| w.create_table(SITE_STATE))?;
     if store.read(|r| r.get(SITE_STATE, name))?.is_some() {
-        idn_open_protocol::log::log(&format!(
+        say(&format!(
             "site manager: {} is not read: the site's store keeps it now",
             path.display()
         ));
@@ -69,7 +72,7 @@ pub(crate) fn move_file(
                 Ok(Some(b)) => b,
                 Ok(None) => return Ok(false),
                 Err(why) => {
-                    idn_open_protocol::log::log(&format!("site manager: {why}"));
+                    say(&format!("site manager: {why}"));
                     return Ok(false);
                 }
             }
@@ -103,9 +106,9 @@ pub(crate) fn move_file(
         // (Left behind by a failure here, it is found again at the next start, the store
         // then having the row: said below.)
         let _ = std::fs::remove_file(&path);
-        idn_open_protocol::log::log(&format!("site manager: {name} moved into the site's store"));
+        say(&format!("site manager: {name} moved into the site's store"));
     } else {
-        idn_open_protocol::log::log(&format!(
+        say(&format!(
             "site manager: {} is not read: the site's store keeps it now",
             path.display()
         ));
@@ -116,11 +119,13 @@ pub(crate) fn move_file(
 /// Row `name` of [`SITE_STATE`] read as `T`; `None` when there is none. A row that doesn't
 /// read as one (damaged, or another build's shape) is copied aside in the Site Manager's
 /// folder `dir` (`NAME.bad-SECS`), taken out and said, and read as none: the rule its file
-/// had ([`Damaged::SetAside`]), never read as none and then saved over unseen.
+/// had ([`Damaged::SetAside`]), never read as none and then saved over unseen. Its log
+/// line after `log_name` (the link server's `Config::log_name`) when there is one.
 pub(crate) fn load<T: DeserializeOwned>(
     store: &Store,
     dir: &Path,
     name: &str,
+    log_name: Option<&str>,
 ) -> io::Result<Option<T>> {
     let Some(b) = store.read(|r| r.get(SITE_STATE, name))? else {
         return Ok(None);
@@ -131,10 +136,13 @@ pub(crate) fn load<T: DeserializeOwned>(
             let aside = dir.join(format!("{name}.bad-{}", idn_common::epoch::secs()));
             idn_common::fsutil::write_private(&aside, &b)?;
             store.write(|w| w.remove(SITE_STATE, name).map(drop))?;
-            idn_open_protocol::log::log(&format!(
-                "site manager: the site's store's {name} can't be read ({e}); copied aside as {} (started without it)",
-                aside.display()
-            ));
+            crate::link::server::log_as(
+                log_name,
+                &format!(
+                    "site manager: the site's store's {name} can't be read ({e}); copied aside as {} (started without it)",
+                    aside.display()
+                ),
+            );
             Ok(None)
         }
     }
@@ -169,20 +177,20 @@ mod tests {
         std::fs::write(dir.join("x.json"), br#"{"a": 1}"#).unwrap();
         {
             let store = open(&dir);
-            assert!(move_file(&store, &dir, "x.json", Damaged::SetAside, json).unwrap());
+            assert!(move_file(&store, &dir, "x.json", Damaged::SetAside, json, None).unwrap());
             assert!(!dir.join("x.json").exists());
-            let v: serde_json::Value = load(&store, &dir, "x.json").unwrap().unwrap();
+            let v: serde_json::Value = load(&store, &dir, "x.json", None).unwrap().unwrap();
             assert_eq!(v["a"], 1);
             save(&store, "x.json", &serde_json::json!({ "a": 2 })).unwrap();
         }
         let store = open(&dir);
-        let v: serde_json::Value = load(&store, &dir, "x.json").unwrap().unwrap();
+        let v: serde_json::Value = load(&store, &dir, "x.json", None).unwrap().unwrap();
         assert_eq!(v["a"], 2, "read back after a restart");
         // An old file again (an old backup's beside a newer store): the store's stands.
         std::fs::write(dir.join("x.json"), br#"{"a": 1}"#).unwrap();
-        assert!(!move_file(&store, &dir, "x.json", Damaged::SetAside, json).unwrap());
+        assert!(!move_file(&store, &dir, "x.json", Damaged::SetAside, json, None).unwrap());
         assert!(dir.join("x.json").exists(), "left, and said");
-        let v: serde_json::Value = load(&store, &dir, "x.json").unwrap().unwrap();
+        let v: serde_json::Value = load(&store, &dir, "x.json", None).unwrap().unwrap();
         assert_eq!(v["a"], 2);
     }
 
@@ -193,15 +201,15 @@ mod tests {
         let dir = idn_common::testing::TempDir::new("idn-sm-site-state-bad");
         let store = open(&dir);
         std::fs::write(dir.join("a.json"), b"{not json").unwrap();
-        assert!(!move_file(&store, &dir, "a.json", Damaged::SetAside, json).unwrap());
+        assert!(!move_file(&store, &dir, "a.json", Damaged::SetAside, json, None).unwrap());
         assert!(!dir.join("a.json").exists(), "set aside");
         assert!(
-            load::<serde_json::Value>(&store, &dir, "a.json")
+            load::<serde_json::Value>(&store, &dir, "a.json", None)
                 .unwrap()
                 .is_none()
         );
         std::fs::write(dir.join("b.json"), b"{not json").unwrap();
-        let e = move_file(&store, &dir, "b.json", Damaged::Error, json).unwrap_err();
+        let e = move_file(&store, &dir, "b.json", Damaged::Error, json, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(dir.join("b.json").exists(), "left in place");
         // A row that doesn't read: copied aside, taken out, none.
@@ -209,7 +217,7 @@ mod tests {
             .write(|w| w.insert(SITE_STATE, "c.json", b"{oops".as_slice()))
             .unwrap();
         assert!(
-            load::<serde_json::Value>(&store, &dir, "c.json")
+            load::<serde_json::Value>(&store, &dir, "c.json", None)
                 .unwrap()
                 .is_none()
         );

@@ -432,6 +432,8 @@ pub(super) struct EventsThread {
     /// The site's store (what the command line leaves there for a Site Manager running
     /// without its panel, [`super::CommandLineFollow`]).
     pub(super) store: idn_store::Store,
+    /// The name its log lines start with ([`super::Config::log_name`]), when it has one.
+    pub(super) log_name: Option<String>,
 }
 
 impl EventsThread {
@@ -454,11 +456,12 @@ impl EventsThread {
             link_rt,
             dir,
             store,
+            log_name,
         } = self;
         // Without the panel (`--no-panel`, or it didn't start), what the command line
         // leaves while it runs is followed here, every 5 s (the panel's own look does it
         // otherwise).
-        let mut follow = super::CommandLineFollow::default();
+        let mut follow = super::CommandLineFollow::new(log_name);
         let mut followed = std::time::Instant::now();
         let mut online = online_now(&a);
         // Machines that typed a join code, until their join is told (its method).

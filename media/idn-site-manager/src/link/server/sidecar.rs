@@ -559,7 +559,7 @@ mod tests {
         {
             // As a start before the reset left it: the hash remembered as seen.
             let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
-            crate::users::remember_site_password(&store, &d);
+            crate::users::remember_site_password(&store, &d, None);
         }
         crate::set_password(&d, "second-password").unwrap();
         let sm = SiteManager::start(Config {

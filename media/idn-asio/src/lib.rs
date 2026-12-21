@@ -249,7 +249,7 @@ impl Position {
                 self.nanos.load(Ordering::Relaxed),
             );
             std::sync::atomic::fence(Ordering::Acquire);
-            if s1 % 2 == 0 && self.seq.load(Ordering::Relaxed) == s1 {
+            if s1.is_multiple_of(2) && self.seq.load(Ordering::Relaxed) == s1 {
                 return read;
             }
             tries += 1;
@@ -836,7 +836,11 @@ impl Driver {
                                     if let Err(e) = tx.try_send((rate, channels, due_mono)) {
                                         // Full or gone: kept for the next buffer.
                                         let (std::sync::mpsc::TrySendError::Full((_, c, _))
-                                        | std::sync::mpsc::TrySendError::Disconnected((_, c, _))) = e;
+                                        | std::sync::mpsc::TrySendError::Disconnected((
+                                            _,
+                                            c,
+                                            _,
+                                        ))) = e;
                                         spare = Some(c);
                                     }
                                 }

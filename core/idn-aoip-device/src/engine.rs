@@ -842,9 +842,9 @@ mod tests {
         let fresh = |t: &BTreeMap<u16, TxRun>| {
             t.len() == 2 && t.values().all(|f| f.last_keepalive > mark)
         };
-        while !fresh(&*sender.tx.lock_ok()) && Instant::now() < deadline {
+        while !fresh(&sender.tx.lock_ok()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(fresh(&*sender.tx.lock_ok()), "no keepalive matched to every flow");
+        assert!(fresh(&sender.tx.lock_ok()), "no keepalive matched to every flow");
     }
 }

@@ -153,7 +153,7 @@ impl NodeCore {
                 // rule (they are the site's, so not in own.toml, and the slot is new).
                 s.site_lock = now.site_lock;
                 s.panel_site_only = now.panel_site_only;
-                s.psk = s.psk.or_else(|| now.psk.clone());
+                s.psk = s.psk.or(now.psk);
                 let mut held = self.settings.lock_ok();
                 match s.save(&self.dir.join(SETTINGS_FILE)) {
                     Ok(()) => {

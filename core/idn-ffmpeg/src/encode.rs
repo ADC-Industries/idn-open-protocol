@@ -892,7 +892,7 @@ pub(super) fn chroma_420_row<T: Sample>(
 
 /// Cb and Cr rows into one interleaved row (Cb Cr Cb Cr …).
 fn interleave<T: Copy>(cb: &[T], cr: &[T], out: &mut [T]) {
-    for ((o, &b), &c) in out.chunks_exact_mut(2).zip(cb).zip(cr) {
+    for ((o, &b), &c) in out.as_chunks_mut::<2>().0.iter_mut().zip(cb).zip(cr) {
         o[0] = b;
         o[1] = c;
     }

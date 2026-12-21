@@ -453,18 +453,22 @@ pub(crate) fn take_password_note(store: &idn_store::Store, dir: &Path) -> io::Re
 /// ([`set_password_choosing`]): the choice beside it, taken away as it is read. Kept only
 /// when it says `keep` for the hash in the folder now ([`choice_text`]): a choice left
 /// from a reset that never wrote its password, or from before another change, keeps
-/// nothing. None there, or one that can't be read (said): not kept.
-pub(crate) fn admin_tokens_kept(dir: &Path) -> bool {
+/// nothing. None there, or one that can't be read (said, after `log_name` when there is
+/// one): not kept.
+pub(crate) fn admin_tokens_kept(dir: &Path, log_name: Option<&str>) -> bool {
     let path = dir.join(ADMIN_TOKENS_CHOICE);
     let keep = match std::fs::read_to_string(&path) {
         Ok(c) => site_password_hash(dir).is_some_and(|h| c.trim() == choice_text(&h, true)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => {
-            idn_open_protocol::log::log(&format!(
-                "site manager: {}: can't be read ({e}; written by another user, such as \
-                 root?): the administrator's tokens not kept",
-                path.display()
-            ));
+            link::server::log_as(
+                log_name,
+                &format!(
+                    "site manager: {}: can't be read ({e}; written by another user, such as \
+                     root?): the administrator's tokens not kept",
+                    path.display()
+                ),
+            );
             false
         }
     };
@@ -565,16 +569,17 @@ impl SiteManagerPanel {
     /// Serves the panel for `authority` (whose files are in `dir`, and whose Discovery
     /// Server listens on `ds_port`) on all interfaces at `port`. (IDN Voice is the Site
     /// Manager's, [`crate::host::start`]: not started here.) Its event log is the store's
-    /// in `dir` (`site.redb`).
+    /// in `dir` (`site.redb`). Its log lines carry no name: it serves no link.
     pub fn start(authority: Authority, dir: &Path, ds_port: u16, port: u16) -> io::Result<Self> {
         let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
         // The site's options in the site's one settings store (E6, §SM.5.4).
         let settings = site_settings::SiteSettings::open(&store)?;
         authority.keep_options_in(Arc::new(settings.clone()))?;
         let parts = SiteParts {
-            journal: journal::Journal::open(&store)?,
-            updates: updates::Updates::new(dir, authority.clone(), store),
+            journal: journal::Journal::open(&store, None)?,
+            updates: updates::Updates::new(dir, authority.clone(), store, None),
             settings,
+            log_name: None,
         };
         Self::start_on(authority, dir, ds_port, port, None, None, parts)
     }
@@ -584,7 +589,7 @@ impl SiteManagerPanel {
     /// the site's users `users` when given (shared with the link component and Voice),
     /// else its own on `dir`; the site's parts it shares with the link and the host
     /// ([`SiteParts`]: the one event log and the one update manager, whose LAN way it
-    /// becomes).
+    /// becomes; the name its log lines start with).
     pub(crate) fn start_on(
         authority: Authority,
         dir: &Path,
@@ -598,17 +603,23 @@ impl SiteManagerPanel {
             journal,
             updates,
             settings,
+            log_name,
         } = parts;
         // Before the API answers: a key the list calls revoked is stopped (a backup or a
         // store from between a revoke's two writes put back).
         match tokens::mend_revoked_keys(&authority, dir) {
             Ok(0) => {}
-            Ok(n) => idn_open_protocol::log::log(&format!(
-                "site manager: {n} revoked API key(s) were not stopped in the store: stopped now"
-            )),
-            Err(e) => idn_open_protocol::log::log(&format!(
-                "site manager: the revoked API keys could not be checked: {e}"
-            )),
+            Ok(n) => link::server::log_as(
+                log_name.as_deref(),
+                &format!(
+                    "site manager: {n} revoked API key(s) were not stopped in the store: \
+                     stopped now"
+                ),
+            ),
+            Err(e) => link::server::log_as(
+                log_name.as_deref(),
+                &format!("site manager: the revoked API keys could not be checked: {e}"),
+            ),
         }
         let (tls, fingerprint) = web::self_signed(dir, "IDN Site Manager")?;
         let l = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
@@ -629,9 +640,9 @@ impl SiteManagerPanel {
             sources: Arc::default(),
             updates,
             settings,
-            watch: watch::Watch::start(ds_port, journal.clone()),
-            users: users.unwrap_or_else(|| Arc::new(users::Users::new(dir))),
-            mqtt: site_mqtt(dir, broker, &journal),
+            watch: watch::Watch::start(ds_port, journal.clone(), log_name.as_deref()),
+            users: users.unwrap_or_else(|| Arc::new(users::Users::new(dir, log_name.clone()))),
+            mqtt: site_mqtt(dir, broker, &journal, log_name.clone()),
             http_seq: Mutex::default(),
             keys_lock: Mutex::default(),
             status_seen: Mutex::new((0, 0, serde_json::Value::Null, std::time::Instant::now())),
@@ -640,6 +651,7 @@ impl SiteManagerPanel {
             revoker: Mutex::new(None),
             link_side: Mutex::new(None),
             cloud: Mutex::default(),
+            log_name,
         });
         // The Site Manager's own typed events (§N.41) into the site's log, with the
         // machines' alerts (a minute apart at most per event and subject).
@@ -708,10 +720,11 @@ impl SiteManagerPanel {
         // kept in line.
         {
             let (s5, stop) = (Arc::downgrade(&state), stop.clone());
+            let name = state.log_name.clone();
             std::thread::Builder::new()
                 .name("idn-site-sync".into())
                 .spawn(move || {
-                    let mut sync = sync::Sync::default();
+                    let mut sync = sync::Sync::new(name);
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_secs(2));
                         let Some(s) = s5.upgrade() else { return };
@@ -757,7 +770,12 @@ impl SiteManagerPanel {
                                 })
                                 .flat_map(|rx| presets::saved_routes(&rx).into_values())
                                 .collect();
-                            netaudio_pool::sweep_later(&s.authority, &s.dir, held);
+                            netaudio_pool::sweep_later(
+                                &s.authority,
+                                &s.dir,
+                                held,
+                                s.log_name.clone(),
+                            );
                         }
                         // The site's machines on its MQTT broker (idn-site-manager.md §SM.6), where they changed
                         // (while the broker listens, or the link component takes them),
@@ -843,6 +861,9 @@ struct State {
     link_side: Mutex<Option<Arc<dyn machine_ops::LinkSide>>>,
     /// Backup to the cloud: what runs ([`cloud`]).
     cloud: Mutex<cloud::Running>,
+    /// The name its lines in the process's log start with (the link server's
+    /// `Config::log_name`, [`SiteParts::log_name`]), when it has one.
+    log_name: Option<String>,
 }
 
 fn ok() -> Response {
@@ -850,25 +871,29 @@ fn ok() -> Response {
 }
 
 /// What the Site Manager's parts share, made once as it starts: the site's one event log,
-/// its one update manager and its one settings store.
+/// its one update manager and its one settings store; and the name their log lines start
+/// with (the link server's `Config::log_name`), when it has one.
 #[derive(Clone)]
 pub(crate) struct SiteParts {
     pub(crate) journal: journal::Journal,
     pub(crate) updates: Arc<updates::Updates>,
     pub(crate) settings: site_settings::SiteSettings,
+    pub(crate) log_name: Option<String>,
 }
 
 /// The site's broker (`broker`, the link component's, else its own in `dir`), its events
 /// into the site's journal; a broker of its own is where the journal publishes. `None`
-/// (said) when its store can't be opened.
+/// (said, after `log_name` when there is one) when its store can't be opened.
 fn site_mqtt(
     dir: &Path,
     broker: Option<idn_mqtt::Broker>,
     journal: &journal::Journal,
+    log_name: Option<String>,
 ) -> Option<mqtt_site::SiteMqtt> {
     let own = broker.is_none();
-    let m = mqtt_site::SiteMqtt::with_broker(dir, broker)
-        .map_err(|e| idn_open_protocol::log::log(&format!("site MQTT: {e}")))
+    let said = log_name.clone();
+    let m = mqtt_site::SiteMqtt::with_broker(dir, broker, log_name)
+        .map_err(|e| link::server::log_as(said.as_deref(), &format!("site MQTT: {e}")))
         .ok()?;
     m.set_journal(journal.clone());
     if own {
@@ -899,6 +924,12 @@ fn field_bool(body: &[u8], k: &str) -> Option<bool> {
 }
 
 impl State {
+    /// One line in the process's log, after its name when it has one. (`log` is the
+    /// panel's own list of lines.)
+    fn log_named(&self, msg: &str) {
+        link::server::log_as(self.log_name.as_deref(), msg);
+    }
+
     fn log(&self, line: &str) {
         // One line (names read from the network are in some).
         let line: String = line
@@ -923,8 +954,12 @@ impl State {
             // A reset from the command line that keeps the administrator's tokens
             // (`set_password_choosing`): nobody signed out, nothing withdrawn; the new
             // hash remembered, so the next start doesn't take it for a change.
-            if admin_tokens_kept(&self.dir) {
-                users::remember_site_password(self.settings.store(), &self.dir);
+            if admin_tokens_kept(&self.dir, self.log_name.as_deref()) {
+                users::remember_site_password(
+                    self.settings.store(),
+                    &self.dir,
+                    self.log_name.as_deref(),
+                );
                 return;
             }
             self.sessions.end_all();
@@ -933,7 +968,11 @@ impl State {
             // (Not written: said in the log.) Withdrawn, the hash is remembered as seen: the
             // next start doesn't withdraw them again (`users::follow_site_password`).
             if self.withdraw_tokens(users::ADMIN).is_ok() {
-                users::remember_site_password(self.settings.store(), &self.dir);
+                users::remember_site_password(
+                    self.settings.store(),
+                    &self.dir,
+                    self.log_name.as_deref(),
+                );
             }
         }
     }
@@ -967,7 +1006,7 @@ impl State {
             wrong.push(e.to_string());
         }
         self.sessions_follow_password();
-        let say = |line: String| idn_open_protocol::log::log(&format!("site manager: {line}"));
+        let say = |line: String| self.log_named(&format!("site manager: {line}"));
         if notes
             .iter()
             .any(|(k, _)| k.starts_with(tokens::REVOKE_NOTE))
@@ -1171,16 +1210,16 @@ mod tests {
     fn a_keep_choice_holds_for_its_own_password_only() {
         let d = idn_common::testing::TempDir::new("idn-sm-choice-once");
         password_chosen(&d, None, "password-one", true).unwrap();
-        assert!(admin_tokens_kept(&d), "kept for its own change");
+        assert!(admin_tokens_kept(&d, None), "kept for its own change");
         assert!(!d.join(ADMIN_TOKENS_CHOICE).exists(), "taken as it is read");
-        assert!(!admin_tokens_kept(&d), "once");
+        assert!(!admin_tokens_kept(&d, None), "once");
         // A choice left behind, then the password changed another way.
         password_chosen(&d, None, "password-two", true).unwrap();
         set_password(&d, "password-three").unwrap();
-        assert!(!admin_tokens_kept(&d), "not for another change");
+        assert!(!admin_tokens_kept(&d, None), "not for another change");
         // One without the hash it is for (as written before): keeps nothing.
         std::fs::write(d.join(ADMIN_TOKENS_CHOICE), "keep").unwrap();
-        assert!(!admin_tokens_kept(&d));
+        assert!(!admin_tokens_kept(&d, None));
         assert!(
             BACKUP_SKIP.contains(&ADMIN_TOKENS_CHOICE),
             "never in a backup"

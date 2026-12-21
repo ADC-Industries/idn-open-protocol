@@ -53,8 +53,9 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 - `http: SocketAddr`: the HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`,
   `/voice`). This is what a tunnel points at. The program's default is `0.0.0.0:8080`.
 - `api_key: String`: the application's key for `/api/…` (`Authorization: Bearer …`).
-  `idn_site_manager::link::api_key(dir)` gives `IDN_API_KEY`, or else the key kept in
-  `<dir>/api.key` (made the first time).
+  `idn_site_manager::link::api_key(dir, log_name)` gives `IDN_API_KEY`, or else the key
+  kept in `<dir>/api.key` (made the first time; that line in the log after `log_name`,
+  the link server's `Config::log_name`, when there is one).
 - `server: idn_site_manager::link::server::Config`: the settings of the link part, in
   groups (each has its own `Default`, so `Config { door, ..Default::default() }` is a
   whole one):
@@ -120,7 +121,7 @@ use idn_site_manager::link::server::{Listen, OffSite};
 let http: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
 let link = LinkComponent {
     http,
-    api_key: idn_site_manager::link::api_key(&dir)?,
+    api_key: idn_site_manager::link::api_key(&dir, None)?,
     server: idn_site_manager::link::server::Config {
         listen: Listen {
             http: Some(http), // a quick tunnel reaches this address

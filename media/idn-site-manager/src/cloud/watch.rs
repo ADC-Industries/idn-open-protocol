@@ -138,23 +138,27 @@ impl Record {
     }
 }
 
-/// The record kept in `dir` (none: empty).
-pub(super) fn load_record(dir: &Path) -> Record {
+/// The record kept in `dir` (none: empty); a file that can't be read said after
+/// `log_name` when there is one.
+pub(super) fn load_record(dir: &Path, log_name: Option<&str>) -> Record {
     let v: Option<Value> =
         idn_common::fsutil::load_json(&dir.join(WATCH_FILE)).unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+            crate::link::server::log_as(log_name, &format!("cloud backup: {e}"));
             None
         });
     v.map(|v| Record::from_json(&v)).unwrap_or_default()
 }
 
-fn store_record(dir: &Path, v: &Value) {
+/// The record `v` kept in `dir`; a failure said after `log_name` when there is one.
+fn store_record(dir: &Path, v: &Value, log_name: Option<&str>) {
     let r = serde_json::to_vec_pretty(v)
         .map_err(io::Error::other)
         .and_then(|b| idn_common::fsutil::write_private(&dir.join(WATCH_FILE), &b));
     match r {
         Ok(()) => crate::files::changed(dir),
-        Err(e) => idn_open_protocol::log::log(&format!("cloud backup: {WATCH_FILE}: {e}")),
+        Err(e) => {
+            crate::link::server::log_as(log_name, &format!("cloud backup: {WATCH_FILE}: {e}"))
+        }
     }
 }
 
@@ -390,7 +394,7 @@ impl State {
     /// Every few seconds ([`State::cloud_poll`]): what the copies say now, here and on
     /// each machine, looked at ([`step`]); what changed is kept and said as events.
     pub(super) fn cloud_watch(&self) {
-        let s = load(&self.dir);
+        let s = load(&self.dir, self.log_name.as_deref());
         let now = idn_common::epoch::secs();
         let own = self.authority.ca_fingerprint();
         let devices: Vec<(String, String)> = self
@@ -436,14 +440,16 @@ impl State {
                     .unwrap_or_else(|| fp.clone());
                 known.push((fp.clone(), observed(b, fp, &name, now)));
             }
-            let rec = c.record.get_or_insert_with(|| load_record(&self.dir));
+            let rec = c
+                .record
+                .get_or_insert_with(|| load_record(&self.dir, self.log_name.as_deref()));
             let before = rec.clone();
             let said = step(rec, &known, &members, s.on, now, s.overdue_days);
             let changed = (*rec != before).then(|| rec.to_json());
             (said, changed)
         };
         if let Some(v) = changed {
-            store_record(&self.dir, &v);
+            store_record(&self.dir, &v, self.log_name.as_deref());
         }
         for x in said {
             self.watch.events.emit(x.name, x.level, &x.text, x.fields);

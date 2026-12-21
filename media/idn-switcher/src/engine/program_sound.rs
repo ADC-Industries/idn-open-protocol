@@ -442,14 +442,36 @@ mod tests {
     /// The state's lane is the sender's on the program's left.
     #[test]
     fn a_route_to_the_program_s_pair_is_taken_only_when_chosen() {
-        let program = [route(1, "A (Desk)"), route(0, "A (Desk)"), route(2, "B (Desk)")];
+        let program = [
+            route(1, "A (Desk)"),
+            route(0, "A (Desk)"),
+            route(2, "B (Desk)"),
+        ];
         let mix_only = [route(2, "B (Desk)"), route(3, "B (Desk)")];
-        assert!(!program_takes_routed(&state(AudioSource::FollowProgram, false), &program));
-        assert!(!program_takes_routed(&state(AudioSource::Input(3), false), &program));
-        assert!(program_takes_routed(&state(AudioSource::Routed, false), &program));
-        assert!(program_takes_routed(&state(AudioSource::Routed, false), &[]));
-        assert!(program_takes_routed(&state(AudioSource::FollowProgram, true), &program));
-        assert!(!program_takes_routed(&state(AudioSource::FollowProgram, true), &mix_only));
+        assert!(!program_takes_routed(
+            &state(AudioSource::FollowProgram, false),
+            &program
+        ));
+        assert!(!program_takes_routed(
+            &state(AudioSource::Input(3), false),
+            &program
+        ));
+        assert!(program_takes_routed(
+            &state(AudioSource::Routed, false),
+            &program
+        ));
+        assert!(program_takes_routed(
+            &state(AudioSource::Routed, false),
+            &[]
+        ));
+        assert!(program_takes_routed(
+            &state(AudioSource::FollowProgram, true),
+            &program
+        ));
+        assert!(!program_takes_routed(
+            &state(AudioSource::FollowProgram, true),
+            &mix_only
+        ));
         assert_eq!(program_sender(&program), Some("A (Desk)"));
         assert_eq!(program_sender(&[route(1, "C (Desk)")]), Some("C (Desk)"));
         assert_eq!(program_sender(&mix_only), None);

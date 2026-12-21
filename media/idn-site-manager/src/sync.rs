@@ -17,9 +17,20 @@ pub struct Sync {
     /// (machine, receiver) → (the largest lower floor wanted since the fall began, since
     /// when).
     falling: BTreeMap<(String, String), (Option<u32>, Instant)>,
+    /// The name its log lines start with (the link server's `Config::log_name`), when it
+    /// has one.
+    log_name: Option<String>,
 }
 
 impl Sync {
+    /// Nothing told yet; its log lines after `log_name` when there is one.
+    pub fn new(log_name: Option<String>) -> Sync {
+        Sync {
+            log_name,
+            ..Default::default()
+        }
+    }
+
     /// One round: the floors to send, then sent (each answer waited for, briefly).
     pub fn tick(&mut self, a: &Authority) {
         let reports = a.node_reports();
@@ -62,10 +73,13 @@ impl Sync {
                     a.floor_node(&m.fingerprint, &m.receiver, want, Duration::from_secs(2))
                 {
                     stalled.insert(m.fingerprint.clone());
-                    idn_open_protocol::log::log(&format!(
-                        "sync: {} on {}: floor not set ({e})",
-                        m.receiver, m.fingerprint
-                    ));
+                    crate::link::server::log_as(
+                        self.log_name.as_deref(),
+                        &format!(
+                            "sync: {} on {}: floor not set ({e})",
+                            m.receiver, m.fingerprint
+                        ),
+                    );
                 }
             }
         }

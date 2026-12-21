@@ -29,7 +29,7 @@ impl SiteManager {
         // start fails (the guard dropped) or when it stops (`shutdown`).
         let store_kept = opened_here.then(|| {
             store.files_sync_every(cfg.data_dir.clone(), Duration::from_secs(30));
-            crate::files::keep_store(&cfg.data_dir, &store)
+            crate::files::keep_store(&cfg.data_dir, &store, cfg.log_name.clone())
         });
         // The site's one settings store (E6, §SM.5.4), and the authority's options in it:
         // one opened here from its first moment; one given (the Site Manager's, already
@@ -50,12 +50,20 @@ impl SiteManager {
         let (events, _) = broadcast::channel(1024);
         let (broker, hooks, journal) = broker_at_start(&cfg, parts.journal, &store, &backend)?;
         let updates = parts.updates.unwrap_or_else(|| {
-            crate::updates::Updates::new(&cfg.data_dir, authority.clone(), store.clone())
+            crate::updates::Updates::new(
+                &cfg.data_dir,
+                authority.clone(),
+                store.clone(),
+                cfg.log_name.clone(),
+            )
         });
         let reach = reach_at_start(&cfg, &saved);
-        let users = parts
-            .users
-            .unwrap_or_else(|| Arc::new(crate::users::Users::new(&cfg.data_dir)));
+        let users = parts.users.unwrap_or_else(|| {
+            Arc::new(crate::users::Users::new(
+                &cfg.data_dir,
+                cfg.log_name.clone(),
+            ))
+        });
         let audit_writer = users_audit::AuditWriter::new(users.audit_file(), cfg.log_name.clone());
         let sm = SiteManager(Arc::new(Shared {
             cfg: cfg.clone(),
@@ -304,7 +312,8 @@ impl SiteManager {
     fn keep_following_command_line(&self) {
         let me = self.clone();
         self.keep_task(tokio::spawn(async move {
-            let mut follow = crate::host::CommandLineFollow::default();
+            let name = me.log_name();
+            let mut follow = crate::host::CommandLineFollow::new(name.clone());
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let m2 = me.clone();
@@ -313,7 +322,7 @@ impl SiteManager {
                     follow
                 })
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|_| crate::host::CommandLineFollow::new(name.clone()));
             }
         }));
     }
@@ -350,6 +359,7 @@ impl SiteManager {
             l,
             self.0.broker.clone(),
             false,
+            self.log_name(),
         )));
         Ok(())
     }
@@ -371,7 +381,8 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
                 Some(b) => b.clone(),
                 None => Backend::from_env(&cfg.data_dir.join("site.redb"))?,
             }
-            .program("idn-site-manager");
+            .program("idn-site-manager")
+            .log_name(cfg.log_name.as_deref());
             if let Some(schema) = &cfg.store.schema {
                 backend = backend.with_schema(schema)?;
             }
@@ -407,7 +418,7 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
     // tokens voided; idn-store.md §ST.10.3). The mark is cleared only once
     // that is done: a renewal that fails is done again at the next start.
     if store.restored()? {
-        sidecar::renew_after_restore_store(&store)?;
+        sidecar::renew_after_restore_store(&store, cfg.log_name.as_deref())?;
         store.clear_restored()?;
     }
     Ok((store, backend, opened_here))
@@ -430,7 +441,7 @@ fn authority_at_start(
             let dir = cfg.data_dir.join("authority");
             std::fs::create_dir_all(&dir)?;
             // Its lists in the store too.
-            let lists = crate::site_lists::SiteLists::open(store, &dir)?;
+            let lists = crate::site_lists::SiteLists::open(store, &dir, cfg.log_name.as_deref())?;
             Authority::open_with_stores(
                 AuthorityConfig {
                     state_dir: dir,
@@ -450,7 +461,13 @@ fn take_command_line_at_start(cfg: &Config, authority: &Authority, store: &Store
     let say = |line: String| log_as(cfg.log_name.as_deref(), &format!("site manager: {line}"));
     // (With the state in Postgres, a reset's note put in the folder first.)
     crate::host::take_password_note(store, &cfg.data_dir, &say);
-    crate::host::follow_password(authority, &cfg.data_dir, store, &say);
+    crate::host::follow_password(
+        authority,
+        &cfg.data_dir,
+        store,
+        &say,
+        cfg.log_name.as_deref(),
+    );
     // A restore (`restore`, `restore-snapshot`) that didn't keep the backup's login
     // tokens: every person's withdrawn now, before anything is served (§SM.8), as
     // `host::start` does (a sidecar or tenant never did).
@@ -469,9 +486,9 @@ fn link_state_at_start(
     // The link's own state in the store: its settings, the
     // releases offered over it, the DDNS updater's last address; the files a Site
     // Manager from before kept for them moved in once.
-    let saved = load_settings(store, &cfg.data_dir)?;
+    let saved = load_settings(store, &cfg.data_dir, cfg.log_name.as_deref())?;
     let offers = updates::load_offers(store, &cfg.data_dir, cfg.log_name.as_deref())?;
-    crate::link::ddns::move_state_in(store, &cfg.data_dir)?;
+    crate::link::ddns::move_state_in(store, &cfg.data_dir, cfg.log_name.as_deref())?;
     // A site CA made at this start, sent at once (and the files just moved in gone
     // from the store's copy of the folder).
     if let Err(e) = store.files_sync(&cfg.data_dir) {
@@ -513,7 +530,7 @@ fn broker_at_start(
     // The site's one event log, published on this broker (§SM.6.2).
     let journal = match journal {
         Some(j) => j,
-        None => crate::journal::Journal::open(store)?,
+        None => crate::journal::Journal::open(store, cfg.log_name.clone())?,
     };
     journal.set_broker(broker.clone());
     Ok((broker, hooks, journal))

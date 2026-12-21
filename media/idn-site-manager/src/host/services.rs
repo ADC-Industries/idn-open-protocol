@@ -308,6 +308,7 @@ pub(super) fn serve_link(
     voice: Option<axum::Router>,
 ) -> io::Result<std::net::SocketAddr> {
     let (sm, key) = (l.sm.clone(), lc.api_key.clone());
+    let name = sm.log_name();
     let (at, go) = l.rt.block_on(async {
         // (The router is built on the runtime.)
         let router = crate::link::http::router_opts(
@@ -324,7 +325,10 @@ pub(super) fn serve_link(
         let (go, served) = crate::link::http::serve(listener, router);
         tokio::spawn(async move {
             if let Ok(Err(e)) = served.await {
-                idn_open_protocol::log::log(&format!("site manager: link HTTP: {e}"));
+                crate::link::server::log_as(
+                    name.as_deref(),
+                    &format!("site manager: link HTTP: {e}"),
+                );
             }
         });
         Ok::<_, io::Error>((at, go))

@@ -129,9 +129,13 @@ impl SiteManager {
         // Voice writes it (a torn copy).
         let voice = crate::backups::voice_store_copy(&self.data_dir().join(VOICE_DIR))?;
         let voice_open = voice.is_some();
-        let (mut files, mut bytes) = snap::copy_dir(data, out, &|n: &str, depth: usize| {
-            skipped(n, depth, voice_open)
-        })?;
+        let log_name = self.log_name();
+        let (mut files, mut bytes) = snap::copy_dir(
+            data,
+            out,
+            &|n: &str, depth: usize| skipped(n, depth, voice_open),
+            log_name.as_deref(),
+        )?;
         if let Some(v) = voice {
             let vdir = out.join(VOICE_DIR);
             std::fs::create_dir_all(&vdir)?;
@@ -280,14 +284,19 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
     }
     // The database too at the top (the snapshot's own copy, made by the snapshot), not the
     // manifest; below, what a snapshot never copies.
-    let (files, _) = snap::copy_dir(from, data, &|n: &str, depth: usize| {
-        // (Voice's database in a snapshot is its consistent copy: put back.)
-        if depth == 0 {
-            n == MANIFEST
-        } else {
-            skipped(n, depth, false)
-        }
-    })?;
+    let (files, _) = snap::copy_dir(
+        from,
+        data,
+        &|n: &str, depth: usize| {
+            // (Voice's database in a snapshot is its consistent copy: put back.)
+            if depth == 0 {
+                n == MANIFEST
+            } else {
+                skipped(n, depth, false)
+            }
+        },
+        None,
+    )?;
     renew_after_restore(data)?;
     Ok(files)
 }
@@ -320,7 +329,8 @@ pub fn renew_after_restore(data: &Path) -> io::Result<usize> {
         return Ok(0);
     }
     let store = idn_store::Store::open_redb(&path)?;
-    renew_after_restore_store(&store)
+    // (A stopped Site Manager's folder: no server to name its line.)
+    renew_after_restore_store(&store, None)
 }
 
 /// After any restore of the Site Manager's store (its `site.redb` put back, or an
@@ -334,7 +344,13 @@ pub fn renew_after_restore(data: &Path) -> io::Result<usize> {
 ///   (§SC.3.4); a fresh one each time, so restoring the same snapshot twice is two streams.
 /// - The tokens: one used after the snapshot comes back unused, and could enrol a second
 ///   machine. The application mints new ones (§SC.4.2).
-pub fn renew_after_restore_store(store: &idn_store::Store) -> io::Result<usize> {
+///
+/// What was voided said after `log_name` when there is one (the link server's
+/// `Config::log_name`).
+pub fn renew_after_restore_store(
+    store: &idn_store::Store,
+    log_name: Option<&str>,
+) -> io::Result<usize> {
     let voided = store.write(|w| {
         // (Made here too: a Site Manager without the link component renews its store.)
         w.create_table(TOKENS)?;
@@ -350,10 +366,13 @@ pub fn renew_after_restore_store(store: &idn_store::Store) -> io::Result<usize> 
         Ok(voided as usize)
     })?;
     if voided > 0 {
-        idn_open_protocol::log::log(&format!(
-            "site manager: restored; {voided} enrolment tokens unused at the restored moment \
-             voided (mint new ones)"
-        ));
+        crate::link::server::log_as(
+            log_name,
+            &format!(
+                "site manager: restored; {voided} enrolment tokens unused at the restored \
+                 moment voided (mint new ones)"
+            ),
+        );
     }
     Ok(voided)
 }

@@ -81,6 +81,9 @@ pub struct SiteMqtt {
     /// The site's journal (the one event log, which publishes on `idn/site/events`);
     /// `None` (a broker on its own): events published straight.
     journal: Mutex<Option<crate::journal::Journal>>,
+    /// The name its log lines start with (the link server's `Config::log_name`), when it
+    /// has one.
+    log_name: Option<String>,
 }
 
 /// A machine's topic by fingerprint, from the link component's record.
@@ -92,16 +95,21 @@ struct LinkHooks {
 }
 
 impl SiteMqtt {
-    /// Opens the broker's store; listens if the settings say so.
-    pub fn new(dir: &Path) -> io::Result<SiteMqtt> {
-        Self::with_broker(dir, None)
+    /// Opens the broker's store; listens if the settings say so. Its log lines start with
+    /// `log_name` when there is one (the link server's `Config::log_name`).
+    pub fn new(dir: &Path, log_name: Option<String>) -> io::Result<SiteMqtt> {
+        Self::with_broker(dir, None, log_name)
     }
 
     /// [`new`](Self::new), on `broker` when given: the one the Site Manager's link
     /// component opened in the same folder (`mqtt.redb`, or its schema on Postgres), so
     /// the site has one broker (§SM.6). This listens on TCP as its settings say; the link
     /// component serves the same broker at `/mqtt` on its HTTP port.
-    pub fn with_broker(dir: &Path, broker: Option<Broker>) -> io::Result<SiteMqtt> {
+    pub fn with_broker(
+        dir: &Path,
+        broker: Option<Broker>,
+        log_name: Option<String>,
+    ) -> io::Result<SiteMqtt> {
         let rt = idn_common::runtime::build("idn-site-mqtt", Some(MQTT_WORKERS))?;
         let broker = match broker {
             Some(b) => b,
@@ -123,14 +131,20 @@ impl SiteMqtt {
             levels: Mutex::new(BTreeMap::new()),
             link: Mutex::new(None),
             journal: Mutex::new(None),
+            log_name,
         };
         let s = m.settings();
         if s["on"].as_bool() == Some(true)
             && let Err(e) = m.listen(s["listen"].as_str().unwrap_or(DEFAULT_LISTEN))
         {
-            idn_open_protocol::log::log(&format!("site MQTT: {e}"));
+            m.log(&format!("site MQTT: {e}"));
         }
         Ok(m)
+    }
+
+    /// One line in the log, after its name when it has one ([`SiteMqtt::new`]).
+    fn log(&self, msg: &str) {
+        crate::link::server::log_as(self.log_name.as_deref(), msg);
     }
 
     /// `{"on", "listen", "users", "clients", "listening"}`.
@@ -138,7 +152,7 @@ impl SiteMqtt {
         // (A damaged file is set aside and said, not read as "off" and saved over.)
         let saved = idn_common::fsutil::load_json::<Value>(&settings_path(&self.dir))
             .unwrap_or_else(|e| {
-                idn_open_protocol::log::log(&format!("site MQTT: {e}"));
+                self.log(&format!("site MQTT: {e}"));
                 None
             });
         let mut v = saved.unwrap_or_else(|| json!({ "on": false, "listen": DEFAULT_LISTEN }));
@@ -201,11 +215,13 @@ impl SiteMqtt {
         };
         let listen = l.local_addr()?;
         // Programs on this machine without a login; everyone else with one.
-        let accept = self.rt.spawn(accept(l, self.broker.clone(), true));
+        let accept = self
+            .rt
+            .spawn(accept(l, self.broker.clone(), true, self.log_name.clone()));
         if let Some(old) = self.running.lock_ok().replace(Running { listen, accept }) {
             old.accept.abort();
         }
-        idn_open_protocol::log::log(&format!("site MQTT: listening on {listen}"));
+        self.log(&format!("site MQTT: listening on {listen}"));
         Ok(())
     }
 
@@ -450,7 +466,7 @@ impl SiteMqtt {
         for ev in events {
             // The log's line too, as the link logs its own (the roll-up's `offline` was it).
             if ev["transport"] == "trust" {
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: {} is {} on the LAN",
                     ev["name"].as_str().unwrap_or_else(|| fp_of(&ev)),
                     ev["event"].as_str().unwrap_or("")
@@ -488,15 +504,24 @@ fn name_of(m: &Value) -> &str {
 
 /// Serves MQTT clients connecting on `l` with broker `b` until aborted: with a login, or
 /// (`open_loopback`) without one from this machine. The one accept loop of the site's
-/// broker (the panel's setting and `IDN_MQTT`).
-pub(crate) async fn accept(l: tokio::net::TcpListener, b: Broker, open_loopback: bool) {
+/// broker (the panel's setting and `IDN_MQTT`). Its log lines start with `log_name` when
+/// there is one.
+pub(crate) async fn accept(
+    l: tokio::net::TcpListener,
+    b: Broker,
+    open_loopback: bool,
+    log_name: Option<String>,
+) {
     // One failed accept (a client reset before it was taken, too many open files) isn't
     // the end of the broker: it stopped for good, the panel still saying it listened.
     loop {
         let (s, from) = match l.accept().await {
             Ok(x) => x,
             Err(e) => {
-                idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
+                crate::link::server::log_as(
+                    log_name.as_deref(),
+                    &format!("mqtt: a connection not taken: {e}"),
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;
             }

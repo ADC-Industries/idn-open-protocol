@@ -14,6 +14,8 @@ pub(super) enum Watching {
 /// The folder's names and what they count, kept between asks.
 pub(super) struct Index {
     pub(super) s: IndexSettings,
+    /// The Site Manager's name in its log lines ([`Config::log_name`]).
+    pub(super) log_name: Option<String>,
     pub(super) names: HashMap<OsString, Entry>,
     /// The folder's modified time when it was last listed (none: no folder there).
     pub(super) stamp: Option<SystemTime>,
@@ -40,9 +42,10 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn new(s: IndexSettings) -> Index {
+    pub(super) fn new(s: IndexSettings, log_name: Option<String>) -> Index {
         Index {
             s,
+            log_name,
             names: HashMap::new(),
             stamp: None,
             relist: true,
@@ -88,11 +91,14 @@ impl Index {
                     } else {
                         ""
                     };
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: {on}the file store's folder can't be watched: {e}; \
-                         changes are seen from its time and a full walk every {} s",
-                        self.s.rewalk.as_secs()
-                    ));
+                    log_as(
+                        self.log_name.as_deref(),
+                        &format!(
+                            "site manager: {on}the file store's folder can't be watched: {e}; \
+                             changes are seen from its time and a full walk every {} s",
+                            self.s.rewalk.as_secs()
+                        ),
+                    );
                 }
             }
         }
@@ -170,10 +176,13 @@ impl Index {
             // restarted). Said once until a listing works again.
             Err(e) => {
                 if !self.list_failed {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: the file store's folder can't be listed: {e}; its \
-                         room and offers are counted as last listed until it can be"
-                    ));
+                    log_as(
+                        self.log_name.as_deref(),
+                        &format!(
+                            "site manager: the file store's folder can't be listed: {e}; its \
+                             room and offers are counted as last listed until it can be"
+                        ),
+                    );
                 }
                 self.list_failed = true;
                 self.relist = true;
@@ -349,7 +358,7 @@ impl Index {
 pub(super) enum Kept {
     /// Not made yet: made at the first ask.
     NotYet,
-    Made(Index),
+    Made(Box<Index>),
     /// The folder had more than the limit's names then: walked at every ask until
     /// [`IndexSettings::rewalk`] later, then indexed again.
     TooMany(Instant),
@@ -378,16 +387,19 @@ pub(super) enum Kept {
 pub(in crate::link::server) struct FolderIndex {
     pub(super) folder: Folder,
     pub(super) s: IndexSettings,
+    /// The Site Manager's name in its log lines ([`Config::log_name`]).
+    pub(super) log_name: Option<String>,
     pub(super) kept: Mutex<Kept>,
     /// Said already that the folder can't be watched.
     pub(super) said: AtomicBool,
 }
 
 impl FolderIndex {
-    pub(super) fn new(folder: Folder, s: IndexSettings) -> FolderIndex {
+    pub(super) fn new(folder: Folder, s: IndexSettings, log_name: Option<String>) -> FolderIndex {
         FolderIndex {
             folder,
             s,
+            log_name,
             kept: Mutex::new(Kept::NotYet),
             said: AtomicBool::new(false),
         }
@@ -408,9 +420,9 @@ impl FolderIndex {
         }
         let mut made_now = false;
         if !matches!(*kept, Kept::Made(_)) {
-            let mut ix = Index::new(self.s);
+            let mut ix = Index::new(self.s, self.log_name.clone());
             if ix.list(dir, true, &self.said) {
-                *kept = Kept::Made(ix);
+                *kept = Kept::Made(Box::new(ix));
                 made_now = true;
             }
         }
@@ -420,11 +432,14 @@ impl FolderIndex {
             return Some(f(ix, dir));
         }
         if many.is_none() {
-            idn_open_protocol::log::log(&format!(
-                "site manager: the file store's folder has over {} names \
-                 (IDN_FILE_INDEX_NAMES): walked at every check of its room and offers",
-                self.s.names
-            ));
+            log_as(
+                self.log_name.as_deref(),
+                &format!(
+                    "site manager: the file store's folder has over {} names \
+                     (IDN_FILE_INDEX_NAMES): walked at every check of its room and offers",
+                    self.s.names
+                ),
+            );
         }
         // (The index dropped, its watch with it.)
         *kept = Kept::TooMany(Instant::now());

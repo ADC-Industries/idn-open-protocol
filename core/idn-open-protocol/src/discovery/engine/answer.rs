@@ -644,13 +644,16 @@ fn plain(a: &[Record], d: &[Record]) -> Vec<u8> {
     dns::encode_response(0, a, d)
 }
 
+/// Records grouped per instance: each group's answers and additional records.
+type InstanceGroups = Vec<(Vec<Record>, Vec<Record>)>;
+
 /// Flat answers and additional records grouped per instance (a PTR's target, else the
 /// record's name), as the NDI responder packed them; the address records (the host's) go
 /// apart, for every datagram: (groups, address answers, address additional records).
 fn by_instance(
     answers: &[Record],
     additional: &[Record],
-) -> (Vec<(Vec<Record>, Vec<Record>)>, Vec<Record>, Vec<Record>) {
+) -> (InstanceGroups, Vec<Record>, Vec<Record>) {
     let key = |r: &Record| match &r.data {
         RData::Ptr(t) => Some(t.join(".").to_lowercase()),
         RData::A(_) => None,
@@ -1018,10 +1021,9 @@ pub fn reply(
                         .flat_map(|(x, _)| x.iter())
                         .map(|r| Sent::key(r, iface))
                         .collect(),
-                    Records::Flat { answers, .. } => answers
-                        .iter()
-                        .map(|r| Sent::key(r, iface))
-                        .collect(),
+                    Records::Flat { answers, .. } => {
+                        answers.iter().map(|r| Sent::key(r, iface)).collect()
+                    }
                 };
                 for k in keys {
                     sent.multicast.insert(k, now);

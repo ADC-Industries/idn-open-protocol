@@ -558,6 +558,7 @@ impl State {
                     &self.dir,
                     self.settings.store(),
                     &s("password"),
+                    self.log_name.as_deref(),
                 );
                 if r.is_ok() {
                     self.sessions.end_all();

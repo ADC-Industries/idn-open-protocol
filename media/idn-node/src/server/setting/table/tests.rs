@@ -30,12 +30,30 @@ fn the_panels_clock_numbers_are_0_to_255() {
     }
 }
 
+/// A setting as pinned: (attribute, command-line names, JSON, TOML, gate).
+type Row<'a> = (
+    &'a str,
+    Vec<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a str,
+);
+
+/// As [`Row`], with the command-line names borrowed.
+type WantRow<'a> = (
+    &'a str,
+    &'a [&'a str],
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a str,
+);
+
 /// Every row's names in each notation and who may change it, pinned: a rename or a
 /// gate changed shows up here.
 #[test]
 fn every_setting_keeps_its_names_and_gate() {
     // (attribute, command-line names, JSON, TOML, gate)
-    let want: &[(&str, &[&str], Option<&str>, Option<&str>, &str)] = &[
+    let want: &[WantRow<'_>] = &[
         ("name", &["name"], Some("name"), Some("name"), "anyone"),
         (
             "server",
@@ -302,7 +320,7 @@ fn every_setting_keeps_its_names_and_gate() {
             "anyone",
         ),
     ];
-    let have: Vec<(&str, Vec<&str>, Option<&str>, Option<&str>, &str)> = ROWS
+    let have: Vec<Row<'_>> = ROWS
         .iter()
         .map(|r| {
             (
@@ -314,7 +332,7 @@ fn every_setting_keeps_its_names_and_gate() {
             )
         })
         .collect();
-    let want: Vec<(&str, Vec<&str>, Option<&str>, Option<&str>, &str)> = want
+    let want: Vec<Row<'_>> = want
         .iter()
         .map(|(a, c, j, t, g)| (*a, c.to_vec(), *j, *t, *g))
         .collect();

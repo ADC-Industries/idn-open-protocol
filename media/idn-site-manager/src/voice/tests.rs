@@ -63,7 +63,7 @@ fn site_tokens_sign_in_the_site_user() {
         passphrase: Some("voice".into()),
     })
     .unwrap();
-    let users = Users::new(&dir);
+    let users = Users::new(&dir, None);
     users
         .set("ann", Some("a long password"), Some(Role::Viewer))
         .unwrap();
@@ -232,7 +232,7 @@ fn phones_are_told_where_a_running_voice_is() {
     let parts = super::Parts {
         public_urls: None,
         dir: dir.join("sm"),
-        users: Arc::new(crate::users::Users::new(&dir)),
+        users: Arc::new(crate::users::Users::new(&dir, None)),
         authority: a,
         logins: Default::default(),
         broker: None,
@@ -364,7 +364,7 @@ fn a_voice_token_reads_where_voice_is() {
         passphrase: Some("voice".into()),
     })
     .unwrap();
-    let users = Users::new(&dir);
+    let users = Users::new(&dir, None);
     users
         .set("ann", Some("a long password"), Some(Role::Operator))
         .unwrap();
@@ -466,7 +466,7 @@ fn the_link_is_served_on_the_door_without_https() {
             ]
         })),
         dir: dir.join("sm"),
-        users: Arc::new(crate::users::Users::new(&dir)),
+        users: Arc::new(crate::users::Users::new(&dir, None)),
         authority: a,
         logins: Default::default(),
         broker: None,
@@ -697,7 +697,7 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
             public_urls: None,
             door_addrs: None,
             dir: dir.join(n).join("sm"),
-            users: Arc::new(crate::users::Users::new(&dir.join(n))),
+            users: Arc::new(crate::users::Users::new(&dir.join(n), None)),
             authority: a,
             logins: Default::default(),
             broker: None,

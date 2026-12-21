@@ -307,7 +307,7 @@ impl SmConfig {
         .link_from_env()?;
         Ok(crate::host::LinkComponent {
             http: self.http.value,
-            api_key: crate::link::api_key(&self.dir)?,
+            api_key: crate::link::api_key(&self.dir, server.log_name.as_deref())?,
             server,
         })
     }

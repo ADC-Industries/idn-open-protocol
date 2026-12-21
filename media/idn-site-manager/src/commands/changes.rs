@@ -31,6 +31,7 @@ impl State {
             // thread kept the site's database open for 10 s after a stop when
             // the machine has no Node to name, and a start right after failed.)
             let a2 = a.downgrade();
+            let log_name = self.log_name.clone();
             let naming = move || {
                 // (It joins first: a few tries while it connects.)
                 let mut no_node = 0;
@@ -53,10 +54,13 @@ impl State {
                         a2.set_node(&fp, &[("name", name.as_str())], Duration::from_secs(5))
                         && r.attr("ok") == Some("true")
                     {
-                        idn_open_protocol::log::log(&format!(
-                            "site manager: {} named {name:?}",
-                            fp.get(..16).unwrap_or(&fp)
-                        ));
+                        crate::link::server::log_as(
+                            log_name.as_deref(),
+                            &format!(
+                                "site manager: {} named {name:?}",
+                                fp.get(..16).unwrap_or(&fp)
+                            ),
+                        );
                         return;
                     }
                 }

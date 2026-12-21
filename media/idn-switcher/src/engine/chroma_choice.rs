@@ -116,10 +116,10 @@ pub(super) fn feed_420(sh: &Shared, mode: Sampling) -> bool {
 fn orphans(sh: &Shared) -> usize {
     let now = Instant::now();
     let kept = sh.comp.chroma.lock_ok().orphans;
-    if let Some((at, n)) = kept {
-        if now.duration_since(at) < sh.cfg.multicast_check {
-            return n;
-        }
+    if let Some((at, n)) = kept
+        && now.duration_since(at) < sh.cfg.multicast_check
+    {
+        return n;
     }
     let out = &sh.outs.program_out;
     let count = || out.stats().mc_receivers.saturating_sub(out.receivers());

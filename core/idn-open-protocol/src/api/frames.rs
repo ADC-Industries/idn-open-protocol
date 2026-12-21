@@ -300,7 +300,7 @@ pub(super) fn planes16(
         Vec::with_capacity(c.len() / 2),
         Vec::with_capacity(c.len() / 2),
     );
-    for pair in c.chunks_exact(2) {
+    for pair in c.as_chunks::<2>().0 {
         cb.push(pair[0]);
         cr.push(pair[1]);
     }

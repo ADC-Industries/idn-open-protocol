@@ -47,7 +47,7 @@ impl Updates {
             facts.iter().find(|(f, _)| f == fp).map(|(_, x)| x.clone())
         };
         // A machine with no link record has the tags it was given on the LAN (§SM.4.5).
-        let lan_tags = crate::machines::lan_tags(&self.store);
+        let lan_tags = crate::machines::lan_tags(&self.store, self.log_name.as_deref());
         crate::reach::presence_of(&trust, &seen)
             .into_iter()
             .filter_map(|r| {

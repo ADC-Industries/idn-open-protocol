@@ -421,12 +421,14 @@ pub(crate) struct TokenCaller<'a> {
 /// ([`crate::tokens::allowed`]). Asked with a token: never one for this API itself (it
 /// would outlive the one presented), never living past it, and none once it is at its
 /// end. A wrong ask: 400; refused: 403. Recorded in the site's `store` (the live tokens
-/// the command line lists, [`crate::tokens::record_issue`]).
+/// the command line lists, [`crate::tokens::record_issue`]); its log lines after `log_name`
+/// when there is one.
 pub(crate) fn engine_token(
     authority: &Authority,
     store: &idn_store::Store,
     who: &TokenCaller,
     ask: &serde_json::Value,
+    log_name: Option<&str>,
 ) -> Result<serde_json::Value, ApiError> {
     let mut a = crate::tokens::Ask::parse(ask).map_err(ApiError::BadRequest)?;
     if let Some(left) = who.token_left {
@@ -447,7 +449,7 @@ pub(crate) fn engine_token(
     if let Some(why) = crate::tokens::refusal(who.role, &a) {
         return Err(ApiError::Forbidden(why));
     }
-    crate::tokens::issue_on(authority, store, who.sub, &a).map_err(ApiError::BadRequest)
+    crate::tokens::issue_on(authority, store, who.sub, &a, log_name).map_err(ApiError::BadRequest)
 }
 
 #[cfg(test)]

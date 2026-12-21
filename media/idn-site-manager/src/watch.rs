@@ -66,12 +66,17 @@ struct WatchState {
 
 impl Watch {
     /// Watches the Discovery Server at `ds_port` on this machine (the Site Manager's own);
-    /// what it tells goes into `events`, the site's journal.
-    pub fn start(ds_port: u16, events: crate::journal::Journal) -> Arc<Watch> {
+    /// what it tells goes into `events`, the site's journal. A monitor that can't start is
+    /// said, after `log_name` when there is one (the link server's `Config::log_name`).
+    pub fn start(
+        ds_port: u16,
+        events: crate::journal::Journal,
+        log_name: Option<&str>,
+    ) -> Arc<Watch> {
         let monitor = match Monitor::start(&format!("127.0.0.1:{ds_port}")) {
             Ok(m) => Some(m),
             Err(e) => {
-                idn_open_protocol::log::log(&format!("site monitoring: {e}"));
+                crate::link::server::log_as(log_name, &format!("site monitoring: {e}"));
                 None
             }
         };

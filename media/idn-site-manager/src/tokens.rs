@@ -182,6 +182,8 @@ impl std::fmt::Display for Refused {
 ///   `read`, an operator for `control`, never an administrator; not a name no host may
 ///   issue tokens for ([`host_name_error`]: one of Voice's own principals', a guest's, a
 ///   handset's), which is refused.
+///
+/// Its log line after the users' name ([`users::Users::log_name`]) when they have one.
 pub(crate) fn verify_site_token(
     a: &idn_authority::Authority,
     users: &users::Users,
@@ -228,10 +230,13 @@ pub(crate) fn verify_site_token(
                 }
             }
             Err(e) => {
-                idn_open_protocol::log::log(&format!(
-                    "site manager: a token for {:?} not checked now: {e}",
-                    claims.sub
-                ));
+                crate::link::server::log_as(
+                    users.log_name(),
+                    &format!(
+                        "site manager: a token for {:?} not checked now: {e}",
+                        claims.sub
+                    ),
+                );
                 return Err(Refused::Unreadable(e.to_string()));
             }
         }
@@ -381,12 +386,13 @@ impl Ask {
 /// Signs a token on `authority` for `user` as asked (the role already checked): its
 /// answer. A named machine must be one of the site's (not revoked). Recorded in the site's
 /// `store` ([`record_issue`]: what the command line lists to revoke one by one); one that
-/// can't be recorded isn't given out.
+/// can't be recorded isn't given out. Its log lines after `log_name` when there is one.
 pub(crate) fn issue_on(
     authority: &idn_authority::Authority,
     store: &idn_store::Store,
     user: &str,
     ask: &Ask,
+    log_name: Option<&str>,
 ) -> Result<Value, String> {
     if ask.machine != "*"
         && !authority
@@ -406,7 +412,7 @@ pub(crate) fn issue_on(
             ask.ttl,
         )
         .map_err(|e| e.to_string())?;
-    record_issue(store, &c).map_err(|e| format!("the token wasn't recorded: {e}"))?;
+    record_issue(store, &c, log_name).map_err(|e| format!("the token wasn't recorded: {e}"))?;
     Ok(answer(&tok, &c))
 }
 
@@ -451,7 +457,13 @@ impl State {
             role,
             token_left: None,
         };
-        match crate::site_api::engine_token(&self.authority, self.settings.store(), &who, &v) {
+        match crate::site_api::engine_token(
+            &self.authority,
+            self.settings.store(),
+            &who,
+            &v,
+            self.log_name.as_deref(),
+        ) {
             Ok(v) => Response::json(v.to_string()),
             Err(e) => e.lan(),
         }
@@ -459,7 +471,13 @@ impl State {
 
     /// Signs a token for `user` as asked (the role already checked): its answer.
     pub(super) fn issue(&self, user: &str, ask: &Ask) -> Result<Value, String> {
-        issue_on(&self.authority, self.settings.store(), user, ask)
+        issue_on(
+            &self.authority,
+            self.settings.store(),
+            user,
+            ask,
+            self.log_name.as_deref(),
+        )
     }
 
     /// Withdraws `user`'s tokens issued until now ([`withdraw_on`]). `Err` (also logged):

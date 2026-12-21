@@ -161,6 +161,9 @@ fn worth_it(_steps: &[GpuStep], f: &Frame) -> bool {
     f.coefs.is_some()
 }
 
+/// Tables on the device, each with the chain's table it was made from.
+type TablesUp = Vec<(Arc<Vec<u32>>, wgpu::Buffer)>;
+
 /// The filter pipeline and its buffers on the compositor's device.
 pub struct FilterGpu {
     device: wgpu::Device,
@@ -180,7 +183,7 @@ pub struct FilterGpu {
     )>,
     /// Tables up, by the address of the chain's table (a chain keeps its tables); one
     /// list for a runner and the others made from it, each table up once.
-    tables: Arc<Mutex<Vec<(Arc<Vec<u32>>, wgpu::Buffer)>>>,
+    tables: Arc<Mutex<TablesUp>>,
     /// Each step's parameters (a uniform buffer a step, kept).
     params: Vec<wgpu::Buffer>,
     words: Vec<u32>,

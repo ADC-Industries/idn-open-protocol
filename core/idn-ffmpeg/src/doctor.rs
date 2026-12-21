@@ -95,6 +95,16 @@ fn decoding_words(hw: Option<&str>, choice: crate::DecoderChoice) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn gpu_name() -> Option<String> {
+    crate::choose::gpu_name()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_name() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::decoding_words;
@@ -111,14 +121,4 @@ mod tests {
         assert!(sw.contains("set to software decoding"), "{sw}");
         assert!(decoding_words(None, DecoderChoice::Auto).contains("no GPU decoder opened"));
     }
-}
-
-#[cfg(target_os = "linux")]
-fn gpu_name() -> Option<String> {
-    crate::choose::gpu_name()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn gpu_name() -> Option<String> {
-    None
 }

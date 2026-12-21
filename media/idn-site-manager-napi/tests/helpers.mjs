@@ -17,18 +17,25 @@ export const idn = require('../index.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkg = path.resolve(here, '..');
 
-/** The fake machine program: IDN_FAKE_MACHINE, else the package's bin/, else the workspace's build. */
+/**
+ * The fake machine program: IDN_FAKE_MACHINE, else the package's bin/, else the workspace's
+ * build, the newer of its release and debug ones (an old build left in one of them speaks
+ * an older protocol and fails tests in ways that look like bugs).
+ */
 export function fakeMachinePath() {
   const name = 'idn-fake-machine';
+  const built = ['release', 'debug']
+    .map((kind) => path.resolve(pkg, '../../target', kind, name))
+    .filter((p) => fs.existsSync(p))
+    .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
   const candidates = [
     process.env.IDN_FAKE_MACHINE,
     path.join(pkg, 'bin', idn.platformTag(), name),
-    path.resolve(pkg, '../../target/release', name),
-    path.resolve(pkg, '../../target/debug', name),
+    ...built,
   ].filter(Boolean);
   const found = candidates.find((p) => fs.existsSync(p));
   if (!found) {
-    throw new Error(`no ${name} (looked in ${candidates.join(', ')}); set IDN_FAKE_MACHINE`);
+    throw new Error(`no ${name} (looked in ${candidates.join(', ')} and target/); set IDN_FAKE_MACHINE`);
   }
   return found;
 }

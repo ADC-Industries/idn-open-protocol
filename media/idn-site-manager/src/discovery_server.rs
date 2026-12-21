@@ -170,7 +170,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // The program on its own is always a Site Manager: its service's folder unless named.
     if standalone && trust_dir.is_none() {
         let d = crate::link::default_data_dir();
-        crate::link::private_volume(&d)?;
+        crate::link::private_volume(&d, None)?;
         trust_dir = Some(d.to_string_lossy().into_owned());
     }
     let passphrase = passphrase
@@ -432,13 +432,19 @@ fn set_up(
     }
     let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
     let settings = crate::site_settings::SiteSettings::open(&store)?;
-    let a = crate::host::open_authority(dir, passphrase, restored, None, &settings, &|line| {
-        println!("{line}")
-    })?;
+    let a = crate::host::open_authority(
+        dir,
+        passphrase,
+        restored,
+        None,
+        &settings,
+        &|line| println!("{line}"),
+        None,
+    )?;
     // The one way (§SM.3.5): a changed password withdraws the administrator's tokens
     // (a restored site's included), the same one nothing.
     if let Some(p) = crate::env_site_password() {
-        crate::users::set_site_password(&a, dir, &store, &p)?;
+        crate::users::set_site_password(&a, dir, &store, &p, None)?;
         println!("site password set");
     }
     println!("site set up in {d}");

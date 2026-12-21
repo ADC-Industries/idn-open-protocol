@@ -173,8 +173,10 @@ pub(crate) fn whole_frames(
     let whole = filled / frame * frame;
     out.extend(
         buf[..whole]
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b)),
     );
     buf.copy_within(whole..filled, 0);
     filled - whole
@@ -187,11 +189,7 @@ fn reopen_waits() -> idn_common::backoff::Backoff {
 
 /// The wait before the next start, after a run that lasted `ran` and brought sound
 /// (`sound`) or not: one that ran well starts the waits again from the first.
-fn reopen_wait(
-    waits: &mut idn_common::backoff::Backoff,
-    ran: Duration,
-    sound: bool,
-) -> Duration {
+fn reopen_wait(waits: &mut idn_common::backoff::Backoff, ran: Duration, sound: bool) -> Duration {
     if sound && ran >= RAN_WELL {
         waits.reset();
     }
@@ -674,8 +672,7 @@ fn module_args(
             vec![m]
         }
         (VirtualKind::Microphone, false) => {
-            let mut hidden =
-                null_sink(&format!("{node}_in"), &format!("{description} (input)"));
+            let mut hidden = null_sink(&format!("{node}_in"), &format!("{description} (input)"));
             hidden.push(map.clone());
             let source = vec![
                 "module-remap-source".to_owned(),

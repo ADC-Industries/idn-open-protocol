@@ -92,21 +92,27 @@ pub(super) fn issued_key(exp: u64, jti: &str) -> String {
 /// ones expired, and past the user's share or [`MAX_ISSUED`] the ones that end soonest
 /// ([`record_issue_within`], the share `IDN_TOKENS_PER_USER`). `Err`: not recorded (the
 /// token is then not given out: one that can't be listed can't be revoked by its id).
-pub(crate) fn record_issue(store: &idn_store::Store, c: &token::Claims) -> std::io::Result<()> {
+/// Its log lines after `log_name` when there is one.
+pub(crate) fn record_issue(
+    store: &idn_store::Store,
+    c: &token::Claims,
+    log_name: Option<&str>,
+) -> std::io::Result<()> {
     // (Refused at the start when out of range: the default then is never reached.)
     let per_user = per_user_from_env().unwrap_or(PER_USER);
-    record_issue_within(store, c, per_user, MAX_ISSUED)
+    record_issue_within(store, c, per_user, MAX_ISSUED, log_name)
 }
 
 /// [`record_issue`] keeping at most `per_user` rows of one user and `max` in all: past
 /// either, `c`'s user's own that end soonest go first (never the one just recorded); only
 /// when that user has no other row left, and the record is still past `max`, the ones that
-/// end soonest of anyone's.
+/// end soonest of anyone's. Its log lines after `log_name` when there is one.
 pub(super) fn record_issue_within(
     store: &idn_store::Store,
     c: &token::Claims,
     per_user: u64,
     max: u64,
+    log_name: Option<&str>,
 ) -> std::io::Result<()> {
     /// A row's user alone (the rest of it not read).
     #[derive(serde::Deserialize)]
@@ -147,18 +153,24 @@ pub(super) fn record_issue_within(
         Ok((own_over, others_over))
     })?;
     if own_out > 0 {
-        idn_open_protocol::log::log(&format!(
-            "site manager: the record of login tokens holds at most {per_user} of one user's \
+        crate::link::server::log_as(
+            log_name,
+            &format!(
+                "site manager: the record of login tokens holds at most {per_user} of one user's \
              (IDN_TOKENS_PER_USER) and {max} in all: {own_out} of {}'s ending soonest left \
              out of it (they can't be revoked one by one)",
-            c.sub
-        ));
+                c.sub
+            ),
+        );
     }
     if others_out > 0 {
-        idn_open_protocol::log::log(&format!(
-            "site manager: the record of login tokens is full ({max}): the {others_out} \
-             ending soonest left out of it (they can't be revoked one by one)"
-        ));
+        crate::link::server::log_as(
+            log_name,
+            &format!(
+                "site manager: the record of login tokens is full ({max}): the {others_out} \
+                 ending soonest left out of it (they can't be revoked one by one)"
+            ),
+        );
     }
     Ok(())
 }

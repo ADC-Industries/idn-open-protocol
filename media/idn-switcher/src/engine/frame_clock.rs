@@ -233,8 +233,7 @@ impl Clock {
         // the moment this thread got to it (a late start read as the
         // lanes' sound arriving early, and they never stayed locked).
         idn_open_protocol::audio::block_due(Some(
-            idn_open_protocol::ptp::mono_ns()
-                - t0.saturating_duration_since(due).as_nanos() as i64,
+            idn_open_protocol::ptp::mono_ns() - t0.saturating_duration_since(due).as_nanos() as i64,
         ));
         let s = advance_state(sh, self.dt);
         let inputs = sh.inputs.lock_ok().clone();

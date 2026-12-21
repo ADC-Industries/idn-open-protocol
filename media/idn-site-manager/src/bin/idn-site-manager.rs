@@ -475,8 +475,8 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     if public_urls.is_empty() {
         say("IDN_PUBLIC_URLS is empty: tokens won't tell machines where to connect");
     }
-    idn_site_manager::link::private_volume(&data)?;
-    let api_key = idn_site_manager::link::api_key(&data)?;
+    idn_site_manager::link::private_volume(&data, None)?;
+    let api_key = idn_site_manager::link::api_key(&data, None)?;
     let sidecar_options = SidecarOptions {
         revocations_first: on_off("IDN_REVOCATIONS_FIRST", true),
         voice: config.voice.value,
@@ -905,7 +905,7 @@ mod tenants {
         env_trust: &TrustedProxies,
         door: Option<&Arc<SharedDoor>>,
     ) -> io::Result<()> {
-        private_volume(&e.data)?;
+        private_volume(&e.data, None)?;
         let api_key = match (&e.api_key, &e.api_key_file) {
             (Some(k), _) if !k.trim().is_empty() => k.trim().to_owned(),
             (_, Some(f)) => {
@@ -920,7 +920,7 @@ mod tenants {
                 }
                 k.trim().to_owned()
             }
-            _ => kept_api_key(&e.data)?,
+            _ => kept_api_key(&e.data, None)?,
         };
         let quic_public = idn_nat::punch::public_list(&e.quic_public).map_err(|why| {
             idn_common::err::invalid_input(format!("tenant {}: quic_public: {why}", e.host))

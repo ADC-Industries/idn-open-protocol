@@ -11,6 +11,7 @@
 //! HTTP APIs (`/api/v1/release…`, `/api/v1/update`, `/api/releases`, `/api/updates`,
 //! `/api/machines/{fp}/rollback|pin`) and a host call this one manager.
 
+use crate::link::server::log_as;
 pub use crate::reach::Tried;
 use idn_authority::Authority;
 use idn_common::sync::LockOk as _;
@@ -52,13 +53,20 @@ type WayFacts<'a> = (Arc<dyn UpdateWay>, &'a [(String, UpdateFacts)]);
 
 /// The pins' file a Site Manager from before kept in its folder `dir`, moved into the
 /// store ([`crate::site_state::move_file`]); whether it was. Its old rule kept: one that
-/// can't be read is an error, left in place.
-fn move_pins(store: &idn_store::Store, dir: &Path) -> io::Result<bool> {
-    crate::site_state::move_file(store, dir, PINS, crate::site_state::Damaged::Error, |b| {
-        serde_json::from_slice::<Value>(b)
-            .map(drop)
-            .map_err(|e| e.to_string())
-    })
+/// can't be read is an error, left in place. Its lines after `log_name` when there is one.
+fn move_pins(store: &idn_store::Store, dir: &Path, log_name: Option<&str>) -> io::Result<bool> {
+    crate::site_state::move_file(
+        store,
+        dir,
+        PINS,
+        crate::site_state::Damaged::Error,
+        |b| {
+            serde_json::from_slice::<Value>(b)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        },
+        log_name,
+    )
 }
 /// The rollout under way, kept in the site's store (`job` → its JSON), so a staged one
 /// goes on after a restart.
@@ -222,6 +230,9 @@ pub struct Updates {
     /// Machines sent a release with no answer in time ([`Via::Unanswered`]): its version
     /// and since when, until what they report settles it ([`Updates::tick`]).
     unanswered: Mutex<HashMap<String, (String, Instant)>>,
+    /// The name its log lines start with (the link server's `Config::log_name`), when it
+    /// has one.
+    log_name: Option<String>,
 }
 
 /// What is left at `now_ms` of the pieces' token of a rollout started at `started_ms` (ms
@@ -253,22 +264,32 @@ impl Updates {
     /// pieces' token for the LAN good for what is left of its [`TOKEN_FOR`]). The pins a
     /// Site Manager from before kept in `updates.json` are moved into the store; a file
     /// that can't be read is left and said, and [`pins`](Self::pins) says it again until
-    /// it can be.
-    pub fn new(dir: &Path, authority: Authority, store: idn_store::Store) -> Arc<Updates> {
+    /// it can be. Its log lines start with `log_name` when there is one (the link
+    /// server's `Config::log_name`).
+    pub fn new(
+        dir: &Path,
+        authority: Authority,
+        store: idn_store::Store,
+        log_name: Option<String>,
+    ) -> Arc<Updates> {
         let kept = store
             .write(|w| w.create_table(JOB))
             .and_then(|()| store.read(|r| r.get(JOB, "job")));
         let job = match kept {
             Ok(v) => v.and_then(|b| serde_json::from_slice::<Job>(&b).ok()),
             Err(e) => {
-                idn_open_protocol::log::log(&format!(
-                    "site manager: the rollout under way can't be read: {e}"
-                ));
+                log_as(
+                    log_name.as_deref(),
+                    &format!("site manager: the rollout under way can't be read: {e}"),
+                );
                 None
             }
         };
-        let pins_moved = move_pins(&store, dir).unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("site manager: the pinned machines: {e}"));
+        let pins_moved = move_pins(&store, dir, log_name.as_deref()).unwrap_or_else(|e| {
+            log_as(
+                log_name.as_deref(),
+                &format!("site manager: the pinned machines: {e}"),
+            );
             false
         });
         let tokens = job
@@ -295,6 +316,7 @@ impl Updates {
             pins_lock: Mutex::default(),
             made: Instant::now(),
             unanswered: Mutex::default(),
+            log_name,
         });
         // (The file gone from the folder's copy in the store at once.)
         if pins_moved {
@@ -315,7 +337,7 @@ impl Updates {
             None => w.remove(JOB, "job").map(drop),
         });
         if let Err(e) = r {
-            idn_open_protocol::log::log(&format!(
+            self.log(&format!(
                 "site manager: the rollout under way not kept: {e}"
             ));
         }
@@ -357,8 +379,13 @@ impl Updates {
     /// The folder's files changed: sent to the store at once.
     fn changed(&self) {
         if let Err(e) = self.store.files_sync(&self.dir) {
-            idn_open_protocol::log::log(&format!("site manager: store: files: {e}"));
+            self.log(&format!("site manager: store: files: {e}"));
         }
+    }
+
+    /// One line in the log, after its name when it has one ([`Updates::new`]).
+    fn log(&self, msg: &str) {
+        log_as(self.log_name.as_deref(), msg);
     }
 }
 

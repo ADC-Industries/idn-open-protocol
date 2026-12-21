@@ -217,10 +217,12 @@ impl Settings {
     }
 }
 
-fn load(dir: &Path) -> Settings {
+/// The settings kept in `dir`; a file that can't be read said after `log_name` when there
+/// is one.
+fn load(dir: &Path, log_name: Option<&str>) -> Settings {
     let v: Option<Value> =
         idn_common::fsutil::load_json(&dir.join(CLOUD_FILE)).unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+            crate::link::server::log_as(log_name, &format!("cloud backup: {e}"));
             None
         });
     Settings::from_json(&v.unwrap_or_else(|| json!({})))
@@ -338,7 +340,7 @@ impl State {
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
         let s = {
             let _one = EDIT.lock_ok();
-            let mut s = load(&self.dir);
+            let mut s = load(&self.dir, self.log_name.as_deref());
             self.cloud_change(&mut s, v)?;
             store(&self.dir, &s).map_err(|e| e.to_string())?;
             s
@@ -443,7 +445,7 @@ impl State {
     /// Copies now, outside the hours too: here, and on every machine (each sent the plan
     /// with it, within seconds; a machine coming online within [`NOW_LATE`] too).
     pub(super) fn cloud_backup_now(&self) -> Result<(), String> {
-        let s = load(&self.dir);
+        let s = load(&self.dir, self.log_name.as_deref());
         if !s.on {
             return Err("cloud backup is off".into());
         }
@@ -564,13 +566,13 @@ impl State {
         }
         let s = {
             let _one = EDIT.lock_ok();
-            let mut s = load(&self.dir);
+            let mut s = load(&self.dir, self.log_name.as_deref());
             // (This Site Manager's folder kept, as each machine's is.)
             if s.on {
                 let fp = self.authority.ca_fingerprint();
                 let (_, made) = folder_for(&mut s, &fp, &idn_open_protocol::discovery::hostname());
                 if made && let Err(e) = store(&self.dir, &s) {
-                    idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+                    self.log_named(&format!("cloud backup: {e}"));
                 }
             }
             s
@@ -652,14 +654,14 @@ impl State {
         if let Some(v) = verifying
             && !v.wait_for(STOP_WAIT)
         {
-            idn_open_protocol::log::log(&format!(
+            self.log_named(&format!(
                 "cloud backup: the check still ending {} s after the stop; it ends by itself",
                 STOP_WAIT.as_secs()
             ));
         }
         let stopping = backup.map(|(_, b)| b.stop_soon()).or(ending);
         if stopping.and_then(|s| s.wait_for(STOP_WAIT)).is_some() {
-            idn_open_protocol::log::log(&format!(
+            self.log_named(&format!(
                 "cloud backup: the copy still ending {} s after the stop; it ends by itself",
                 STOP_WAIT.as_secs()
             ));
@@ -716,14 +718,14 @@ impl State {
         // Each machine's folder, given once and kept.
         let s = {
             let _one = EDIT.lock_ok();
-            let mut s = load(&self.dir);
+            let mut s = load(&self.dir, self.log_name.as_deref());
             if s.on {
                 let mut made = false;
                 for (fp, name) in &online {
                     made |= folder_for(&mut s, fp, name).1;
                 }
                 if made && let Err(e) = store(&self.dir, &s) {
-                    idn_open_protocol::log::log(&format!("cloud backup: {e}"));
+                    self.log_named(&format!("cloud backup: {e}"));
                 }
             }
             s
@@ -843,7 +845,7 @@ impl State {
 
     /// For the status: the settings (never the sign-in), the copy here, each machine's.
     pub(super) fn cloud_state(&self) -> Value {
-        let s = load(&self.dir);
+        let s = load(&self.dir, self.log_name.as_deref());
         let remote = self
             .remote_of(&s)
             .map(|r| r.map(|r| r.public_json()))
@@ -869,7 +871,7 @@ impl State {
         let verify = self.verify_state(&mut c.verify);
         let copies = match &c.record {
             Some(r) => r.copies_json(),
-            None => watch::load_record(&self.dir).copies_json(),
+            None => watch::load_record(&self.dir, self.log_name.as_deref()).copies_json(),
         };
         let mut here = c.backup.as_ref().map(|(_, b)| b.status());
         if let Some(note) = site_note {

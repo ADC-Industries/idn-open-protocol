@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Where captured blocks go: the block, its timecode and the time since the last one.
+type BlockSink = Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>;
+
 /// How to capture.
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
@@ -412,11 +415,7 @@ impl Capture {
 
     /// One program's sound (Windows process loopback): 48 kHz stereo float from Windows,
     /// through the same rate conversion, drift correction and timecodes as a card's.
-    fn start_app(
-        cfg: &CaptureConfig,
-        app: &str,
-        sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
-    ) -> io::Result<Capture> {
+    fn start_app(cfg: &CaptureConfig, app: &str, sink: BlockSink) -> io::Result<Capture> {
         #[cfg(not(windows))]
         {
             let _ = (cfg, app, sink);
@@ -482,10 +481,7 @@ impl Capture {
     /// rate and channels sent, through the same drift correction, site clock fitting and
     /// timecodes as a card's, in blocks as a card's.
     #[cfg(target_os = "linux")]
-    fn start_desktop(
-        cfg: &CaptureConfig,
-        sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
-    ) -> io::Result<Capture> {
+    fn start_desktop(cfg: &CaptureConfig, sink: BlockSink) -> io::Result<Capture> {
         let out_rate = if cfg.sample_rate == 0 {
             48000
         } else {
@@ -631,7 +627,7 @@ pub(crate) struct Work {
     /// allocates: the buffers come back when the last receiver has sent them.
     block: AudioBlock,
     pool: idn_open_protocol::api::SamplePool,
-    sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
+    sink: BlockSink,
     state: Arc<State>,
     /// Whether the device delivers faster than its rate, and the waits holding it there.
     pacer: Pacer,
@@ -644,7 +640,7 @@ impl Work {
         dev_ch: usize,
         send_ch: usize,
         out_rate: u32,
-        sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
+        sink: BlockSink,
         state: Arc<State>,
     ) -> Self {
         // (The device's rate as its opener set it; 0 in tests: nothing paced.)
@@ -761,9 +757,7 @@ impl Work {
         let r = self.rate.pull(|planar, n| {
             let tc = base_tc + ((sent + produced) as i128 * 10_000_000 / out_rate as i128) as i64;
             let age = match baseline {
-                Some(base) => {
-                    elapsed + base / 1000.0 - (sent + produced) as f64 / out_rate as f64
-                }
+                Some(base) => elapsed + base / 1000.0 - (sent + produced) as f64 / out_rate as f64,
                 None => n as f64 / out_rate as f64,
             };
             let age = Duration::from_secs_f64(age.clamp(0.0, 1.0));

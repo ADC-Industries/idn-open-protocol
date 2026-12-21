@@ -84,7 +84,7 @@ pub fn move_from_redb(
         Some("done") => {
             // Said, not silent: a file there again after its move (put
             // back from a backup, or its rename failed) is left alone, every start.
-            idn_common::log::log(&not_moved_line(
+            to.log(&not_moved_line(
                 file,
                 "the database already holds what was moved from it before",
             ));
@@ -111,7 +111,7 @@ pub fn move_from_redb(
     if used {
         // Said, not silent: a file left beside a database with rows of its own is either
         // an old one or a move that came too late.
-        idn_common::log::log(&not_moved_line(
+        to.log(&not_moved_line(
             file,
             "the database already holds rows of its own (a site or a service already there)",
         ));
@@ -130,12 +130,12 @@ pub fn move_from_redb(
     moved.push(".moved");
     let moved = std::path::PathBuf::from(moved);
     match std::fs::rename(file, &moved) {
-        Ok(()) => idn_common::log::log(&format!(
+        Ok(()) => to.log(&format!(
             "store: {} moved into Postgres ({rows} rows); the file is now {}",
             file.display(),
             moved.display()
         )),
-        Err(e) => idn_common::log::log(&format!(
+        Err(e) => to.log(&format!(
             "store: {} moved into Postgres ({rows} rows); renaming it to {} failed ({e}), \
              left as it was",
             file.display(),
@@ -289,7 +289,8 @@ pub fn write_new_dir<T>(
 }
 
 /// Copies every file under `from` into `to` (which exists), folders made as found, each
-/// file and folder synced to the disk; links not followed (each logged as left out);
+/// file and folder synced to the disk; links not followed (each logged as left out, after
+/// `log_name` when there is one, the name of what the copy is for);
 /// `skip(name, depth)` leaves a name out (`depth` 0 for `from`'s own entries, 1 inside
 /// its folders, …). A name that isn't UTF-8 fails the copy (it can't be shown to `skip`,
 /// and a copy never leaves a file out unseen). Returns the files and bytes copied.
@@ -297,9 +298,10 @@ pub fn copy_dir(
     from: &Path,
     to: &Path,
     skip: &dyn Fn(&str, usize) -> bool,
+    log_name: Option<&str>,
 ) -> io::Result<(u64, u64)> {
     let (mut files, mut bytes) = (0u64, 0u64);
-    copy_dir_at(from, to, skip, 0, &mut files, &mut bytes)?;
+    copy_dir_at(from, to, skip, log_name, 0, &mut files, &mut bytes)?;
     Ok((files, bytes))
 }
 
@@ -307,6 +309,7 @@ fn copy_dir_at(
     from: &Path,
     to: &Path,
     skip: &dyn Fn(&str, usize) -> bool,
+    log_name: Option<&str>,
     depth: usize,
     files: &mut u64,
     bytes: &mut u64,
@@ -330,16 +333,19 @@ fn copy_dir_at(
         let dest = to.join(&name);
         if t.is_dir() {
             std::fs::create_dir(&dest)?;
-            copy_dir_at(&e.path(), &dest, skip, depth + 1, files, bytes)?;
+            copy_dir_at(&e.path(), &dest, skip, log_name, depth + 1, files, bytes)?;
         } else if t.is_file() {
             *bytes += std::fs::copy(e.path(), &dest)?;
             sync_file(&dest)?;
             *files += 1;
         } else {
-            idn_common::log::log(&format!(
-                "store: {} left out of the copy (a link, or not a file)",
-                e.path().display()
-            ));
+            idn_common::log::log_as(
+                log_name,
+                &format!(
+                    "store: {} left out of the copy (a link, or not a file)",
+                    e.path().display()
+                ),
+            );
         }
     }
     sync_dir(to)
@@ -559,9 +565,12 @@ mod tests {
         let to = d.join("to");
         std::fs::create_dir(&to).unwrap();
         assert!(is_empty_dir(&to).unwrap());
-        let (files, bytes) = copy_dir(&from, &to, &|n: &str, depth: usize| {
-            n == "skip.me" || (depth > 0 && n == "a")
-        })
+        let (files, bytes) = copy_dir(
+            &from,
+            &to,
+            &|n: &str, depth: usize| n == "skip.me" || (depth > 0 && n == "a"),
+            None,
+        )
         .unwrap();
         assert_eq!((files, bytes), (2, 5));
         assert!(to.join("sub/b").exists() && !to.join("sub/a").exists());
@@ -583,7 +592,7 @@ mod tests {
         std::fs::write(from.join(odd), b"x").unwrap();
         let to = d.join("to");
         std::fs::create_dir(&to).unwrap();
-        let e = copy_dir(&from, &to, &|_: &str, _: usize| false).unwrap_err();
+        let e = copy_dir(&from, &to, &|_: &str, _: usize| false, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("isn't UTF-8"), "{e}");
     }

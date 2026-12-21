@@ -50,6 +50,9 @@ pub struct Users {
     /// The audit (`web::audit`: the same lines as the engines'); into the store while the
     /// link component runs (its sink).
     log: std::sync::Arc<idn_web::audit::Audit>,
+    /// The name its log lines start with (the link server's `Config::log_name`), when it
+    /// has one.
+    log_name: Option<String>,
 }
 
 impl std::fmt::Debug for Users {
@@ -59,14 +62,21 @@ impl std::fmt::Debug for Users {
 }
 
 impl Users {
-    /// The users and audit kept in the Site Manager's folder `dir`.
-    pub fn new(dir: &Path) -> Users {
+    /// The users and audit kept in the Site Manager's folder `dir`; its log lines start
+    /// with `log_name` when there is one (the link server's `Config::log_name`).
+    pub fn new(dir: &Path, log_name: Option<String>) -> Users {
         Users {
             dir: dir.to_owned(),
             lock: Mutex::new(()),
             cache: Mutex::new(None),
             log: idn_web::audit::Audit::new(Some(dir)),
+            log_name,
         }
+    }
+
+    /// The name its log lines start with ([`Users::new`]), when it has one.
+    pub(crate) fn log_name(&self) -> Option<&str> {
+        self.log_name.as_deref()
     }
 
     /// The users in the file (none when there is no file yet). A file that can't be read
@@ -100,7 +110,10 @@ impl Users {
                 Ok(m)
             }
             Err(why) => {
-                idn_open_protocol::log::log(&format!("site manager: users: {why}"));
+                crate::link::server::log_as(
+                    self.log_name(),
+                    &format!("site manager: users: {why}"),
+                );
                 Err(io::Error::other(format!("the users can't be read: {why}")))
             }
         }
@@ -509,12 +522,14 @@ pub(crate) fn remove_user(
 /// new hash remembered as seen in the site's store `store` ([`follow_site_password`]).
 /// The same password as stored: nothing written, nothing withdrawn. The withdrawal not
 /// written: an error (the password is changed; the old tokens still hold until the next
-/// start withdraws them). Ending the sessions is the caller's.
+/// start withdraws them). Ending the sessions is the caller's. Its log line after
+/// `log_name` when there is one.
 pub(crate) fn set_site_password(
     a: &idn_authority::Authority,
     dir: &Path,
     store: &idn_store::Store,
     password: &str,
+    log_name: Option<&str>,
 ) -> io::Result<()> {
     // The tokens end exactly when the password changed: IDN_SITE_PASSWORD given again at
     // each start isn't a change. (The hash is salted: the password is checked against the
@@ -529,7 +544,7 @@ pub(crate) fn set_site_password(
         ))
     })?;
     // (Remembered only once withdrawn: the next start doesn't withdraw them again.)
-    remember_site_password(store, dir);
+    remember_site_password(store, dir, log_name);
     Ok(())
 }
 
@@ -569,12 +584,14 @@ fn password_stamp(dir: &Path) -> String {
 
 /// The site password's hash in `dir` remembered in the site's store `store` as the one
 /// last seen ([`follow_site_password`]). Not written: said in the log (the next start then
-/// withdraws the administrator's tokens once more, nothing worse).
-pub(crate) fn remember_site_password(store: &idn_store::Store, dir: &Path) {
+/// withdraws the administrator's tokens once more, nothing worse), after `log_name` when
+/// there is one.
+pub(crate) fn remember_site_password(store: &idn_store::Store, dir: &Path, log_name: Option<&str>) {
     if let Err(e) = crate::site_state::save(store, PASSWORD_SEEN, &password_stamp(dir)) {
-        idn_open_protocol::log::log(&format!(
-            "site manager: the site password's hash not remembered: {e}"
-        ));
+        crate::link::server::log_as(
+            log_name,
+            &format!("site manager: the site password's hash not remembered: {e}"),
+        );
     }
 }
 
@@ -585,24 +602,27 @@ pub(crate) fn remember_site_password(store: &idn_store::Store, dir: &Path) {
 /// ([`set_site_password`]), then the new one remembered. None remembered yet (the first
 /// start with this check, or a backup from before it put back): remembered only.
 /// `Ok(true)`: withdrawn. `Err`: nothing remembered, so the next start tries again (bug
-/// run 2026-12: a reset from the command line left the old tokens working).
+/// run 2026-12: a reset from the command line left the old tokens working). Its log
+/// lines after `log_name` when there is one.
 pub(crate) fn follow_site_password(
     a: &idn_authority::Authority,
     dir: &Path,
     store: &idn_store::Store,
+    log_name: Option<&str>,
 ) -> io::Result<bool> {
     let now = password_stamp(dir);
-    let seen: Option<String> = crate::site_state::load(store, dir, PASSWORD_SEEN)?;
+    let seen: Option<String> = crate::site_state::load(store, dir, PASSWORD_SEEN, log_name)?;
     if seen.as_deref() == Some(now.as_str()) {
         return Ok(false);
     }
     let changed = seen.is_some();
     // (The choice is read, and so taken away, at a first start too: it must not wait for
     // a later change made another way.)
-    let kept = crate::admin_tokens_kept(dir);
+    let kept = crate::admin_tokens_kept(dir, log_name);
     if changed && kept {
         // (Said too: a change that keeps the tokens otherwise leaves no line.)
-        idn_open_protocol::log::log(
+        crate::link::server::log_as(
+            log_name,
             "site manager: the site password was changed at the command line: the \
              administrator's tokens kept, as chosen there",
         );

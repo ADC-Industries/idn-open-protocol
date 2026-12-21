@@ -30,6 +30,8 @@ pub struct Handle {
     pub(super) link_error: Option<String>,
     /// IDN Voice, when it runs ([`Config::voice`]).
     pub(super) voice: Option<crate::voice::Running>,
+    /// The name its log lines start with ([`Config::log_name`]), when it has one.
+    pub(super) log_name: Option<String>,
 }
 
 impl Handle {
@@ -117,6 +119,7 @@ impl Handle {
             &self.dir,
             self.settings.store(),
             password,
+            self.log_name.as_deref(),
         )?;
         if let Some(p) = &self.api {
             p.logout_all();
@@ -234,7 +237,13 @@ impl Handle {
             Some(p) => p.issue_token_for(user, caller, &ask),
             None => {
                 let a = crate::tokens::Ask::parse(&ask)?;
-                crate::tokens::issue_on(&self.authority, self.settings.store(), user, &a)
+                crate::tokens::issue_on(
+                    &self.authority,
+                    self.settings.store(),
+                    user,
+                    &a,
+                    self.log_name.as_deref(),
+                )
             }
         }
     }
@@ -531,15 +540,16 @@ impl Handle {
     /// without that wait.
     pub fn stop(self) {
         let dir = self.dir.clone();
+        let name = self.log_name.clone();
         let redb = crate::files::store_of(&dir).is_some_and(|s| s.redb().is_some());
         drop(self);
         if redb {
-            wait_closed(&dir.join(crate::site_lists::STORE_FILE));
+            wait_closed(&dir.join(crate::site_lists::STORE_FILE), name.as_deref());
             // Voice's own beside it, where there is one (its tick may hold it a moment
             // longer).
             let voice = dir.join("voice").join("voice.redb");
             if voice.exists() {
-                wait_closed(&voice);
+                wait_closed(&voice, name.as_deref());
             }
         }
     }
@@ -573,8 +583,10 @@ pub const STORE_CLOSE_MOST: Duration = Duration::from_secs(15);
 
 /// Waits until the stopped Site Manager's database `file` can be opened again (every
 /// part that held it has ended), [`STORE_CLOSE_MOST`] at most. Said in the log when it
-/// took over a second, with the process's threads then (their names say which part).
-pub(super) fn wait_closed(file: &std::path::Path) {
+/// took over a second, with the process's threads then (their names say which part),
+/// after `log_name` when there is one.
+pub(super) fn wait_closed(file: &std::path::Path, log_name: Option<&str>) {
+    let say = |msg: &str| crate::link::server::log_as(log_name, msg);
     let from = std::time::Instant::now();
     let mut said = false;
     loop {
@@ -586,13 +598,13 @@ pub(super) fn wait_closed(file: &std::path::Path) {
         let waited = from.elapsed();
         if waited >= Duration::from_secs(1) && !said {
             said = true;
-            idn_open_protocol::log::log(&format!(
+            say(&format!(
                 "site manager: stopped, its database still held after 1 s; waiting (threads: {})",
                 thread_names().join(", ")
             ));
         }
         if waited >= STORE_CLOSE_MOST {
-            idn_open_protocol::log::log(&format!(
+            say(&format!(
                 "site manager: its database still held {} s after the stop; going on",
                 STORE_CLOSE_MOST.as_secs()
             ));
@@ -601,7 +613,7 @@ pub(super) fn wait_closed(file: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(50));
     }
     if said {
-        idn_open_protocol::log::log(&format!(
+        say(&format!(
             "site manager: its database closed {:.1} s after the stop",
             from.elapsed().as_secs_f64()
         ));

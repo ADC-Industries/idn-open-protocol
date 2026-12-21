@@ -361,7 +361,7 @@ const RENEW_PENDING: &str = "restore-pending.renew";
 /// A note of the application's kept with the restore staged in `dir` (a choice made when
 /// it was staged): given back by [`renew_pending`] once the restore is in place.
 pub fn stage_note(dir: &Path, note: &str) -> io::Result<()> {
-    idn_common::fsutil::write(&dir.join(STAGED_NOTE), note)
+    idn_common::fsutil::write(dir.join(STAGED_NOTE), note)
 }
 
 /// Marks `dir` as restored, with what follows a restore still to do by its application
@@ -369,7 +369,7 @@ pub fn stage_note(dir: &Path, note: &str) -> io::Result<()> {
 /// stays until [`renewed`], over restarts: kept only in memory, a renewal that failed or
 /// was cut short was never tried again.
 pub fn mark_renew(dir: &Path, note: &str) -> io::Result<()> {
-    idn_common::fsutil::write(&dir.join(RENEW_PENDING), note)
+    idn_common::fsutil::write(dir.join(RENEW_PENDING), note)
 }
 
 /// Whether `dir` was restored and not yet renewed ([`mark_renew`]): the note.
@@ -487,7 +487,13 @@ mod tests {
             make(&from, "site-manager", &[], "short").is_err(),
             "a short passphrase"
         );
-        let b = make(&from, "site-manager", &["reports", "sub/rec"], "volunteers!").unwrap();
+        let b = make(
+            &from,
+            "site-manager",
+            &["reports", "sub/rec"],
+            "volunteers!",
+        )
+        .unwrap();
         assert!(b.starts_with(MAGIC));
         assert!(
             !b.windows(16).any(|w| w == b"secret key bytes"),

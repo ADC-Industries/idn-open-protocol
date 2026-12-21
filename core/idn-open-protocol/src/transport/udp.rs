@@ -245,7 +245,9 @@ impl Packets {
                     })
                     .collect();
                 let mut msgs: Vec<libc::mmsghdr> = iov
-                    .chunks_exact_mut(2)
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
                     .map(|v| {
                         // SAFETY: a zeroed msghdr is valid; the fields set below point
                         // into `addr` and `iov`, which outlive the call.

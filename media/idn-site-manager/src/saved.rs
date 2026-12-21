@@ -7,15 +7,16 @@ use super::*;
 /// second's write lost the first's change.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The list `key` of a saved file (none when there is no file yet).
-fn read_list(path: &std::path::Path, key: &str) -> Vec<serde_json::Value> {
+/// The list `key` of a saved file (none when there is no file yet); a file that can't be
+/// read said after `log_name` when there is one.
+fn read_list(path: &std::path::Path, key: &str, log_name: Option<&str>) -> Vec<serde_json::Value> {
     idn_common::fsutil::load_saved(path, |b| {
         serde_json::from_slice::<serde_json::Value>(b)
             .ok()
             .and_then(|v| v[key].as_array().cloned())
     })
     .unwrap_or_else(|e| {
-        idn_open_protocol::log::log(&format!("site manager: {e}"));
+        crate::link::server::log_as(log_name, &format!("site manager: {e}"));
         None
     })
     .unwrap_or_default()
@@ -28,7 +29,11 @@ impl State {
     /// (A file that can't be read is set aside and said, not taken as none and written
     /// over by the next save.)
     pub(super) fn presets(&self) -> Vec<serde_json::Value> {
-        read_list(&self.dir.join(presets::FILE), "presets")
+        read_list(
+            &self.dir.join(presets::FILE),
+            "presets",
+            self.log_name.as_deref(),
+        )
     }
 
     pub(super) fn write_presets(&self, list: &[serde_json::Value]) -> Result<(), String> {
@@ -148,7 +153,7 @@ impl State {
             .settings
             .of_kind(crate::site_settings::Kind::Template)
             .unwrap_or_else(|e| {
-                idn_open_protocol::log::log(&format!("site manager: templates: {e}"));
+                self.log_named(&format!("site manager: templates: {e}"));
                 Vec::new()
             });
         kept.into_iter()
@@ -156,10 +161,7 @@ impl State {
                 |e| match serde_json::from_str::<serde_json::Value>(&e.value) {
                     Ok(settings) => Some(serde_json::json!({"name": e.name, "settings": settings})),
                     Err(err) => {
-                        idn_open_protocol::log::log(&format!(
-                            "site manager: template {:?}: {err}",
-                            e.name
-                        ));
+                        self.log_named(&format!("site manager: template {:?}: {err}", e.name));
                         None
                     }
                 },

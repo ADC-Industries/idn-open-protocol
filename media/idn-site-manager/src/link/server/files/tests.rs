@@ -340,6 +340,7 @@ fn a_folder_with_too_many_names_is_walked() {
             names: 4,
             ..IndexSettings::of(&Config::default())
         },
+        None,
     );
     let make = |i: usize| {
         std::fs::write(folder.dir().join(format!("t{i}")), vec![0u8; 10 * (i + 1)]).unwrap()

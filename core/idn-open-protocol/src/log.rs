@@ -4,17 +4,7 @@
 //! is `idn_common::log`'s one logger, so the shared pieces below the library log to the
 //! same place.
 
-pub use idn_common::log::{log, set_logger};
-
-/// A log line `msg` after `name` (`[name] msg`); as it is without a name (or a blank one).
-/// For a part of an application that runs more than once in one process, each under its
-/// own name.
-pub fn named_line(name: Option<&str>, msg: &str) -> String {
-    match name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => format!("[{n}] {msg}"),
-        None => msg.to_owned(),
-    }
-}
+pub use idn_common::log::{log, log_as, named_line, set_logger};
 
 /// A logger that prints to stdout (used by the command-line tools).
 pub fn print_logger(msg: &str) {
@@ -176,13 +166,6 @@ impl Throttle {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_goes_before_the_line() {
-        assert_eq!(named_line(Some("acme"), "voice: x"), "[acme] voice: x");
-        assert_eq!(named_line(Some(" "), "voice: x"), "voice: x");
-        assert_eq!(named_line(None, "voice: x"), "voice: x");
-    }
 
     #[test]
     fn levels_come_from_the_words() {

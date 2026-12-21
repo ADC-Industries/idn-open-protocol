@@ -95,6 +95,14 @@ pub struct Config {
     pub link: Option<LinkComponent>,
 }
 
+impl Config {
+    /// The name the Site Manager's log lines start with: its link component's
+    /// ([`crate::link::server::Config::log_name`]), when it runs and has one.
+    pub(crate) fn log_name(&self) -> Option<String> {
+        self.link.as_ref().and_then(|l| l.server.log_name.clone())
+    }
+}
+
 /// How the link component runs inside the Site Manager ([`Config::link`]).
 #[derive(Debug, Clone)]
 pub struct LinkComponent {
@@ -136,6 +144,7 @@ impl LinkRunning {
     /// longer.
     fn stop(mut self) {
         let sm = self.sm.clone();
+        let name = sm.log_name();
         let http_stop = self.http_stop.take();
         let stopping = async move {
             let _ = tokio::time::timeout(LINK_SHUTDOWN_MOST, sm.shutdown()).await;
@@ -169,15 +178,19 @@ impl LinkRunning {
                     + Duration::from_secs(1);
                 if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(most)
                 {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: the link's stop took longer than {} s; going on",
-                        most.as_secs()
-                    ));
+                    crate::link::server::log_as(
+                        name.as_deref(),
+                        &format!(
+                            "site manager: the link's stop took longer than {} s; going on",
+                            most.as_secs()
+                        ),
+                    );
                 }
             }
-            Err(e) => idn_open_protocol::log::log(&format!(
-                "site manager: the link's stop thread didn't start: {e}"
-            )),
+            Err(e) => crate::link::server::log_as(
+                name.as_deref(),
+                &format!("site manager: the link's stop thread didn't start: {e}"),
+            ),
         }
     }
 }

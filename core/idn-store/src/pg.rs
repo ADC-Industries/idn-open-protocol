@@ -92,7 +92,7 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The writer's statement timeout: `IDN_STORE_STATEMENT_TIMEOUT` in seconds (0: none),
 /// else [`STATEMENT_TIMEOUT`].
-fn statement_timeout() -> Option<Duration> {
+fn statement_timeout(log_name: Option<&str>) -> Option<Duration> {
     let Some(v) = idn_common::switches::value("IDN_STORE_STATEMENT_TIMEOUT") else {
         return Some(STATEMENT_TIMEOUT);
     };
@@ -100,10 +100,13 @@ fn statement_timeout() -> Option<Duration> {
         Ok(0) => None,
         Ok(n) => Some(Duration::from_secs(n)),
         Err(_) => {
-            idn_common::log::log(&format!(
-                "store: IDN_STORE_STATEMENT_TIMEOUT {v:?} is not a number of seconds: using {}",
-                STATEMENT_TIMEOUT.as_secs()
-            ));
+            idn_common::log::log_as(
+                log_name,
+                &format!(
+                    "store: IDN_STORE_STATEMENT_TIMEOUT {v:?} is not a number of seconds: using {}",
+                    STATEMENT_TIMEOUT.as_secs()
+                ),
+            );
             Some(STATEMENT_TIMEOUT)
         }
     }
@@ -133,9 +136,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The program's name to the database when it gives none ([`PgConfig::program`]).
 const PROGRAM: &str = "idn-store";
 
-/// The note that `sslmode` doesn't apply to a Unix socket has been logged (once a run).
+/// The note that `sslmode` doesn't apply to a Unix socket has been logged (once a run,
+/// after the name of the first store that found it).
 static SOCKET_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The warning about a database reached over the network unchecked, logged once.
+/// The warning about a database reached over the network unchecked, logged once (after
+/// the name of the first store that found it).
 static UNCHECKED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Where the store is, in Postgres.
@@ -152,6 +157,8 @@ pub struct PgConfig {
     /// they were sealed under before ([`PgConfig::files_key`]).
     files_key: Option<[u8; 32]>,
     files_key_old: Option<[u8; 32]>,
+    /// The name the store's own log lines start with ([`PgConfig::log_name`]).
+    log_name: Option<String>,
 }
 
 impl std::fmt::Debug for PgConfig {
@@ -163,6 +170,7 @@ impl std::fmt::Debug for PgConfig {
             .field("program", &self.program)
             .field("ca", &self.ca)
             .field("files_key", &self.files_key.is_some())
+            .field("log_name", &self.log_name)
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +200,7 @@ impl PgConfig {
             ca: None,
             files_key: None,
             files_key_old: None,
+            log_name: None,
         }
     }
 
@@ -200,6 +209,19 @@ impl PgConfig {
     pub fn program(mut self, name: &str) -> PgConfig {
         self.program = name.to_owned();
         self
+    }
+
+    /// The name the store's own log lines start with (`[name] store: …`), as the lines of
+    /// what opened it do: for a process that runs several stores, each under its own name.
+    /// `None` (the default) or a blank name: the lines as they are.
+    pub fn log_name(mut self, name: Option<&str>) -> PgConfig {
+        self.log_name = name.map(str::to_owned);
+        self
+    }
+
+    /// One of the store's own lines in the log, after its [`log_name`](Self::log_name).
+    pub(crate) fn log(&self, msg: &str) {
+        idn_common::log::log_as(self.log_name.as_deref(), msg);
     }
 
     /// The same database, in the schema `SCHEMA__PART` beside this one: another part of
@@ -220,6 +242,7 @@ impl PgConfig {
         c.ca = self.ca.clone();
         c.files_key = self.files_key;
         c.files_key_old = self.files_key_old;
+        c.log_name = self.log_name.clone();
         Ok(c)
     }
 
@@ -231,6 +254,7 @@ impl PgConfig {
         c.ca = self.ca.clone();
         c.files_key = self.files_key;
         c.files_key_old = self.files_key_old;
+        c.log_name = self.log_name.clone();
         Ok(c)
     }
 
@@ -439,7 +463,7 @@ impl Worker {
             && tls.mode != pgtls::Mode::Prefer
             && !SOCKET_SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            idn_common::log::log(&format!(
+            self.cfg.log(&format!(
                 "store: sslmode {} doesn't apply to a Unix socket: connecting without TLS, as libpq does",
                 tls.mode.word()
             ));
@@ -447,7 +471,7 @@ impl Worker {
         if let Some(host) = pgtls::unchecked_remote(tls.mode, plan, &c)
             && !UNCHECKED_SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            idn_common::log::log(&format!(
+            self.cfg.log(&format!(
                 "store: WARNING: the database at {host} is reached over the network without \
                  checking who it is (sslmode {}): it holds the site's keys, so anyone between \
                  here and it could read them. Set sslmode=verify-full in IDN_STORE (and \
@@ -488,7 +512,7 @@ impl Worker {
             KEEPALIVE_INTERVAL.as_secs(),
             KEEPALIVE_RETRIES
         ));
-        if !own_timeout && let Some(t) = statement_timeout() {
+        if !own_timeout && let Some(t) = statement_timeout(self.cfg.log_name.as_deref()) {
             c.batch_execute(&format!("SET statement_timeout = {}", t.as_millis()))
                 .map_err(pg_err)?;
         }
@@ -532,7 +556,7 @@ impl Worker {
             if let Some(old) = again {
                 if !said {
                     said = true;
-                    idn_common::log::log(&format!(
+                    self.cfg.log(&format!(
                         "store: connected again; the schema {:?}'s lock is still held \
                          (the lost session, process {old}): waiting up to {} s",
                         self.cfg.schema,
@@ -545,7 +569,7 @@ impl Worker {
             std::thread::sleep(pause);
         };
         if got && said {
-            idn_common::log::log(&format!(
+            self.cfg.log(&format!(
                 "store: the schema {:?}'s lock taken again after {} s",
                 self.cfg.schema,
                 start.elapsed().as_secs()
@@ -614,7 +638,7 @@ impl Worker {
             let _ = c.batch_execute("ROLLBACK");
             return Err(pg_err(e));
         }
-        idn_common::log::log(&format!(
+        self.cfg.log(&format!(
             "store: Postgres schema {:?} made (version {SCHEMA_VERSION})",
             self.cfg.schema
         ));
@@ -634,12 +658,12 @@ impl Worker {
             &[&pid, &LOCK_CLASS, &self.cfg.schema],
         );
         match r.and_then(|r| r.try_get::<_, bool>(0)) {
-            Ok(true) => idn_common::log::log(&format!(
+            Ok(true) => self.cfg.log(&format!(
                 "store: ended the lost session (process {pid}) holding the schema {:?}'s lock",
                 self.cfg.schema
             )),
             Ok(false) => {}
-            Err(e) => idn_common::log::log(&format!(
+            Err(e) => self.cfg.log(&format!(
                 "store: couldn't end the lost session (process {pid}): {}",
                 pg_err(e)
             )),
@@ -1035,6 +1059,9 @@ pub(crate) struct Pg {
     pub(super) files_seen: Mutex<HashMap<String, FileSeen>>,
     /// The largest file the database holds a copy of (files.rs), in bytes.
     pub(super) files_cap: std::sync::atomic::AtomicU64,
+    /// Held for the threads that send the files now and then: gone with the store, which
+    /// wakes them to end at once and not at their next pass.
+    pub(super) files_stop: Mutex<Vec<mpsc::Sender<()>>>,
     /// The keys the files are sealed under: the one given and the one before it.
     /// (Boxed: two keys' state would make this by far the larger kind of store.)
     files_keys: Box<(Option<crate::files::Sealer>, Option<crate::files::Sealer>)>,
@@ -1068,6 +1095,7 @@ impl Pg {
             in_write,
             files_seen: Mutex::new(HashMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
+            files_stop: Mutex::new(Vec::new()),
             files_keys,
         })
     }
@@ -1136,6 +1164,7 @@ impl Pg {
             in_write,
             files_seen: Mutex::new(HashMap::new()),
             files_cap: crate::files::MAX_FILE.into(),
+            files_stop: Mutex::new(Vec::new()),
             files_keys,
         })
     }
@@ -1149,6 +1178,17 @@ impl Pg {
 
     pub(super) fn describe(&self) -> String {
         format!("postgres (schema {})", self.cfg.schema)
+    }
+
+    /// One of the store's own lines in the log, after its config's
+    /// [`log_name`](PgConfig::log_name).
+    pub(crate) fn log(&self, msg: &str) {
+        self.cfg.log(msg);
+    }
+
+    /// The name the store's own log lines start with ([`PgConfig::log_name`]).
+    pub(crate) fn log_name(&self) -> Option<&str> {
+        self.cfg.log_name.as_deref()
     }
 
     pub(super) fn read<T>(&self, f: impl FnOnce(&Session) -> io::Result<T>) -> io::Result<T> {
@@ -1201,7 +1241,7 @@ impl Pg {
         // rollback that fails doesn't take the place of what `f` read.
         guard.done = true;
         if let Err(e) = conn.call(|w| w.end(false)) {
-            idn_common::log::log(&format!("store: ending a read: {e}"));
+            self.cfg.log(&format!("store: ending a read: {e}"));
         }
         out
     }
@@ -1382,13 +1422,17 @@ mod tests {
         let c = PgConfig::new("postgres://u:secret@db/x", "tenant_a")
             .unwrap()
             .migrate(true)
-            .program("idn-site-manager");
+            .program("idn-site-manager")
+            .log_name(Some("acme"));
         let v = c.sibling("voice").unwrap();
         assert_eq!(v.schema(), "tenant_a__voice");
         // Another tenant can't be named as a sibling is.
         assert!(PgConfig::new("postgres://db/x", "tenant_a__voice").is_err());
         assert!(c.sibling("").is_err());
         assert!(v.migrate && v.program == "idn-site-manager" && v.url == c.url);
+        assert_eq!(v.log_name.as_deref(), Some("acme"));
+        let t = c.with_schema("tenant_b").unwrap();
+        assert_eq!(t.log_name.as_deref(), Some("acme"));
         assert!(c.sibling("Voice").is_err());
         let long = PgConfig::new("postgres://db/x", &"a".repeat(60)).unwrap();
         assert!(long.sibling("voice").is_err());

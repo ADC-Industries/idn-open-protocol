@@ -150,7 +150,7 @@ impl State {
     /// fingerprint), on a thread of its own: `{"ok": true, "started"}`. Refused while one
     /// runs, or with no remote set.
     pub(crate) fn cloud_backup_verify(&self, v: &Value) -> Result<Value, String> {
-        let s = load(&self.dir);
+        let s = load(&self.dir, self.log_name.as_deref());
         let remote = self
             .remote_of(&s)?
             .ok_or("no remote set (cloud_backup's remote, or a Google Drive sign-in)")?;
@@ -178,6 +178,7 @@ impl State {
         let thread = {
             let (stop, progress, done) = (stop.clone(), progress.clone(), done.clone());
             let dir = self.dir.clone();
+            let log_name = self.log_name.clone();
             let events = self.watch.events.clone();
             let (folder, limit, only) = (s.folder.clone(), s.limit.clone(), only.clone());
             std::thread::Builder::new()
@@ -202,9 +203,10 @@ impl State {
                             });
                         match r {
                             Ok(()) => crate::files::changed(&dir),
-                            Err(e) => idn_open_protocol::log::log(&format!(
-                                "cloud backup: {VERIFY_FILE}: {e}"
-                            )),
+                            Err(e) => crate::link::server::log_as(
+                                log_name.as_deref(),
+                                &format!("cloud backup: {VERIFY_FILE}: {e}"),
+                            ),
                         }
                         let (name, level, text, fields) = event_of(&rep, &only);
                         events.emit(name, level, &text, fields);

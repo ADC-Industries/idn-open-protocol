@@ -357,7 +357,7 @@ impl Updates {
             // the job stopped (they were never sent, and the job said "sent").
             Err(e) => {
                 let why = format!("the release can't be opened: {e}");
-                idn_open_protocol::log::log(&format!(
+                self.log(&format!(
                     "site manager: the rollout of {product} {version}: {why}; the rest \
                      not sent"
                 ));

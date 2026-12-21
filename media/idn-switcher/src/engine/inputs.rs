@@ -219,7 +219,9 @@ impl FrameSync {
         let due = |n: i128| (n * d).div_euclid(num);
         let nearest = |x: i128| (2 * x * num + d).div_euclid(2 * d);
         let period = d / num;
-        let centre = *self.centre.get_or_insert_with(|| t - due((t * num).div_euclid(d)));
+        let centre = *self
+            .centre
+            .get_or_insert_with(|| t - due((t * num).div_euclid(d)));
         let mut n = nearest(t - centre);
         // Its times moved away from where they sat (a file's loop a little longer than
         // whole frames, each time round): centred again once that has lasted.
@@ -237,7 +239,11 @@ impl FrameSync {
         let need = came - due(n) + period / 4;
         let was = self.lag;
         let mut lag = was.unwrap_or_else(|| frames_up(need)).max(frames_up(need));
-        self.need.0 = if self.seen == 0 { need } else { self.need.0.max(need) };
+        self.need.0 = if self.seen == 0 {
+            need
+        } else {
+            self.need.0.max(need)
+        };
         self.seen += 1;
         if self.seen >= SYNC_STRETCH {
             // (Not from the first stretch alone: a start's pictures come as they can.)
@@ -849,7 +855,15 @@ pub(super) fn store(slot: &Slot, mut f: Arc<Frame>, ts: Option<i64>) {
     release(slot, &mut held, now, over);
     drop(held);
     if over > 0 && early {
-        cut_short(slot, now, if by_count { CutBy::Pictures } else { CutBy::Memory });
+        cut_short(
+            slot,
+            now,
+            if by_count {
+                CutBy::Pictures
+            } else {
+                CutBy::Memory
+            },
+        );
     }
 }
 
@@ -1045,12 +1059,16 @@ fn release(
         .take_while(|h| h.not_before.unwrap_or(h.came + wait) <= now)
         .count()
         .max(at_least);
-    if let Some(h) = held.drain(..due.min(held.len())).last() {
+    if let Some(h) = held.drain(..due.min(held.len())).next_back() {
         // (One sent on early has waited less than the hold: stamped by what it waited.
         // One the frame synchroniser placed: by all it waited; of its delay as the
         // state says it reached, no more than the hold.)
         let all = now.saturating_duration_since(h.came);
-        let waited = if h.not_before.is_some() { all } else { all.min(wait) };
+        let waited = if h.not_before.is_some() {
+            all
+        } else {
+            all.min(wait)
+        };
         slot.pics
             .reached_ms
             .store(all.min(wait).as_millis() as u32, Ordering::Relaxed);

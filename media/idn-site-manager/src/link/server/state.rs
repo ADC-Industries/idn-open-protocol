@@ -168,7 +168,7 @@ impl SiteManager {
 
 /// `msg` in the log after `name` when there is one ([`Config::log_name`]).
 pub(crate) fn log_as(name: Option<&str>, msg: &str) {
-    idn_open_protocol::log::log(&named_line(name, msg));
+    idn_open_protocol::log::log_as(name, msg);
 }
 
 pub(crate) use idn_open_protocol::log::named_line;
@@ -304,7 +304,11 @@ pub(super) const SETTINGS_ROW: &str = "settings.json";
 /// old rule kept: a damaged file (or row) is set aside (`settings.json.bad-…`) and
 /// logged, not read as none and then saved over. Read once, at the start: from then on
 /// the Site Manager's copy ([`SiteManager::saved_settings`]).
-pub(super) fn load_settings(store: &Store, dir: &std::path::Path) -> io::Result<SavedSettings> {
+pub(super) fn load_settings(
+    store: &Store,
+    dir: &std::path::Path,
+    log_name: Option<&str>,
+) -> io::Result<SavedSettings> {
     crate::site_state::move_file(
         store,
         dir,
@@ -315,6 +319,7 @@ pub(super) fn load_settings(store: &Store, dir: &std::path::Path) -> io::Result<
                 .map(drop)
                 .map_err(|e| e.to_string())
         },
+        log_name,
     )?;
-    Ok(crate::site_state::load(store, dir, SETTINGS_ROW)?.unwrap_or_default())
+    Ok(crate::site_state::load(store, dir, SETTINGS_ROW, log_name)?.unwrap_or_default())
 }

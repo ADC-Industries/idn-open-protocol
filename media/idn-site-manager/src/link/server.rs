@@ -543,7 +543,7 @@ mod tests {
         let open = || Store::open_redb(&dir.join("site.redb")).unwrap();
         {
             let store = open();
-            let s = load_settings(&store, &dir).unwrap();
+            let s = load_settings(&store, &dir, None).unwrap();
             assert_eq!(s.hold_days, 3);
             assert_eq!(
                 s.stun.as_deref(),
@@ -557,7 +557,7 @@ mod tests {
             crate::site_state::save(&store, SETTINGS_ROW, &s).unwrap();
         }
         let store = open();
-        let s = load_settings(&store, &dir).unwrap();
+        let s = load_settings(&store, &dir, None).unwrap();
         assert_eq!(
             (s.hold_days, s.portmap),
             (5, Some(true)),
@@ -569,7 +569,7 @@ mod tests {
         let other = idn_common::testing::TempDir::new("idn-sm-link-settings-bad");
         std::fs::write(other.join(SETTINGS_ROW), b"{not json").unwrap();
         let store = Store::open_redb(&other.join("site.redb")).unwrap();
-        let s = load_settings(&store, &other).unwrap();
+        let s = load_settings(&store, &other, None).unwrap();
         assert_eq!(s.hold_days, HOLD_DAYS);
         assert!(!other.join(SETTINGS_ROW).exists(), "set aside");
     }
@@ -606,11 +606,11 @@ mod tests {
             &serde_json::json!({"hold_days": 7, "quic_public": "203.0.113.5:29206"}),
         )
         .unwrap();
-        let mut s = load_settings(&store, &dir).unwrap();
+        let mut s = load_settings(&store, &dir, None).unwrap();
         assert_eq!(s.quic_public, Some(one));
         s.quic_public = Some(two.clone());
         crate::site_state::save(&store, SETTINGS_ROW, &s).unwrap();
-        let v: serde_json::Value = crate::site_state::load(&store, &dir, SETTINGS_ROW)
+        let v: serde_json::Value = crate::site_state::load(&store, &dir, SETTINGS_ROW, None)
             .unwrap()
             .unwrap();
         assert_eq!(

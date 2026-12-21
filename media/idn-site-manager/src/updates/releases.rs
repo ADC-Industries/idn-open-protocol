@@ -203,7 +203,7 @@ impl Updates {
                 .read(|r| r.get(crate::site_state::SITE_STATE, PINS))
         };
         let mut b = row()?;
-        if b.is_none() && move_pins(&self.store, &self.dir)? {
+        if b.is_none() && move_pins(&self.store, &self.dir, self.log_name.as_deref())? {
             self.changed();
             b = row()?;
         }

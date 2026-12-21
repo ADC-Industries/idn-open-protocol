@@ -657,11 +657,14 @@ fn apply_site(args: &Args, cfg: &mut InputConfig) -> Option<SiteSeen> {
     Some((e, o.version))
 }
 
+/// The `--max-size-cycle` state: the sizes, the period, the next step and its number.
+type CycleState = (Vec<Option<(u32, u32)>>, Duration, Instant, usize);
+
 /// What a run does on its own clock between events: the `--max-size-cycle` and
 /// `--low-cycle` steps, a newer site document shown, the sync figures printed.
 struct Timers {
     /// `--max-size-cycle`: the sizes, the period, the next step and its number.
-    cycle: Option<(Vec<Option<(u32, u32)>>, Duration, Instant, usize)>,
+    cycle: Option<CycleState>,
     /// `--low-cycle`: the period, the next step and whether it asks for the small stream.
     low_cycle: Option<(Duration, Instant, bool)>,
     /// `--site`: the enrolment and the document's version shown.

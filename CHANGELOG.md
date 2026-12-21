@@ -35,6 +35,36 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.42-Beta77] — 2026-12-20 (pre-release)
+
+### Fixed
+
+- **A closed endpoint on Postgres leaves no thread behind.** The thread that copies the
+  state folder's files to the database now ends at once with its store, not at its next
+  30 s pass (`close()` in the Node.js binding).
+- **More of a named Site Manager's log lines carry its name**: the dynamic DNS state, the
+  files index, the moved state files and a site token that can't be checked now.
+
+### Changed
+
+- The Node.js binding's tests take the newer of the workspace's release and debug builds
+  of the fake machine (an old build in one of them failed tests misleadingly).
+- Lint cleanup across the workspace; no behaviour change.
+- **Every log line a Site Manager writes for one link server carries that server's name**
+  (`link::server::Config::log_name`), so these public calls take it, `None` for none:
+  `users::Users::new(dir, log_name)`, `journal::Journal::open(store, log_name)` and
+  `Journal::open_with(store, kept, page, log_name)`, `updates::Updates::new(dir,
+  authority, store, log_name)`, `mqtt_site::SiteMqtt::new(dir, log_name)` and
+  `SiteMqtt::with_broker(dir, broker, log_name)`, `site_lists::SiteLists::open(store,
+  dir, log_name)`, `watch::Watch::start(ds_port, events, log_name)`,
+  `site_settings::SiteSettings::modules_for(fp, tags, log_name)`, `link::api_key(dir,
+  log_name)`, `link::kept_api_key(dir, log_name)`, `link::private_volume(data,
+  log_name)` and `link::server::sidecar::renew_after_restore_store(store, log_name)`. A
+  full Site Manager (`host::start`) names its own lines after its link component's
+  `log_name`. The store's own lines on Postgres carry it too (`PgConfig::log_name`,
+  `Backend::log_name`; `idn_store::snapshot::copy_dir(from, to, skip, log_name)` takes it
+  for the files a copy leaves out).
+
 ## [v0.4.41-Beta76] — 2026-12-20 (pre-release)
 
 ### Changed

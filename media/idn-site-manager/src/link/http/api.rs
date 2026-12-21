@@ -88,7 +88,14 @@ fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]
         role,
         token_left: Some(left),
     };
-    let answer = crate::site_api::engine_token(app.sm.authority(), app.sm.site_store(), &who, &ask);
+    let name = app.sm.log_name();
+    let answer = crate::site_api::engine_token(
+        app.sm.authority(),
+        app.sm.site_store(),
+        &who,
+        &ask,
+        name.as_deref(),
+    );
     app.sm.site_users().audit_store().write(
         &sub,
         peer,

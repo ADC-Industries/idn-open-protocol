@@ -628,7 +628,7 @@ fn a_new_global_layer_after_the_highest_id_can_be_named_again() {
     let id = sw
         .set_global_layer(crate::scene::Item::default(), false)
         .unwrap();
-    assert!(id >= 1 && id < crate::scene::MAX_LAYER_ID, "{id}");
+    assert!((1..crate::scene::MAX_LAYER_ID).contains(&id), "{id}");
     let again = crate::scene::Item {
         id,
         ..Default::default()
@@ -926,7 +926,10 @@ fn a_hold_cut_short_is_said() {
     };
     sw.input_delays(id, 2000, 0).unwrap();
     let d = delay();
-    assert_eq!((d["hold_ms"].as_u64(), d["cut_short"].is_null()), (Some(2000), true));
+    assert_eq!(
+        (d["hold_ms"].as_u64(), d["cut_short"].is_null()),
+        (Some(2000), true)
+    );
     assert!(d["held_mb_most"].as_f64().unwrap() >= 64.0);
     // 300 pictures fit (within a second: none due yet); the 301st sends the first on.
     let t0 = Instant::now();
@@ -998,7 +1001,11 @@ fn pictures_are_placed_by_their_time_not_by_when_they_came() {
         let t = frame(n) + 5 * MS + (n % 3 - 1) * MS / 2;
         let came = t + (20 + (n * 7919 % 21)) * MS;
         let (at, changed) = s.place(t, came);
-        assert_eq!(changed.is_some(), n == 100 || changed == Some(2), "picture {n}");
+        assert_eq!(
+            changed.is_some(),
+            n == 100 || changed == Some(2),
+            "picture {n}"
+        );
         assert!(at >= came, "picture {n}: shown before it came");
         shown.push(at);
     }
@@ -1090,7 +1097,11 @@ fn placed_by_their_times_every_frame_has_the_next_picture() {
         until(frame);
         release_held(&inputs);
         let latest = slot.pics.latest.lock_ok().clone();
-        seen.push(pictures.iter().position(|q| latest.as_ref().is_some_and(|l| Arc::ptr_eq(l, q))));
+        seen.push(
+            pictures
+                .iter()
+                .position(|q| latest.as_ref().is_some_and(|l| Arc::ptr_eq(l, q))),
+        );
         if i % 2 == 1 {
             until(frame + jitter);
             store(&slot, p.clone(), Some(stamp));

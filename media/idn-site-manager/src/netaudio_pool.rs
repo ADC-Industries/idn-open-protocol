@@ -224,14 +224,15 @@ const REMEMBER_S: u64 = 90 * 24 * 3600;
 const ROUTES_FILE: &str = "pool-routes.json";
 
 /// (One that can't be read is set aside and said: read as none, the next sweep wrote it
-/// over and released the pool channels of machines briefly away.)
-fn load_remembered(dir: &std::path::Path) -> Remembered {
+/// over and released the pool channels of machines briefly away.) Said after `log_name`
+/// when there is one.
+fn load_remembered(dir: &std::path::Path, log_name: Option<&str>) -> Remembered {
     match idn_common::fsutil::load_saved(&dir.join(ROUTES_FILE), |b| {
         serde_json::from_slice::<Remembered>(b).ok()
     }) {
         Ok(r) => r.unwrap_or_default(),
         Err(why) => {
-            idn_open_protocol::log::log(&format!("network audio pools: {why}"));
+            crate::link::server::log_as(log_name, &format!("network audio pools: {why}"));
             Remembered::new()
         }
     }
@@ -243,8 +244,14 @@ static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// [`sweep`] on a thread of its own, one at a time (a Node that didn't answer
 /// held the watch thread up to 8 s a machine).
 /// `dir`: the Site Manager's folder (routes remembered there); `held`: the saved routing
-/// presets' routes (source, channel from 0), which count as in use.
-pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(String, u16)>) {
+/// presets' routes (source, channel from 0), which count as in use; `log_name`: the name
+/// its log lines start with, when there is one.
+pub(super) fn sweep_later(
+    a: &Authority,
+    dir: &std::path::Path,
+    held: Vec<(String, u16)>,
+    log_name: Option<String>,
+) {
     use std::sync::atomic::Ordering;
     // (Counted from this Site Manager's start, not the program's: one started again in
     // the same program swept at once, before its machines were back.)
@@ -264,7 +271,7 @@ pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(Strin
                 }
             }
             let _done = Done;
-            sweep(&a, &dir, &held);
+            sweep(&a, &dir, &held, log_name.as_deref());
         });
     if spawned.is_err() {
         SWEEPING.store(false, Ordering::Relaxed);
@@ -272,8 +279,14 @@ pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(Strin
 }
 
 /// Each pool's channels some IDN route still takes, told to its Node, which lets the
-/// others go (a minute after they were taken at the soonest).
-pub(super) fn sweep(a: &Authority, dir: &std::path::Path, held_by_presets: &[(String, u16)]) {
+/// others go (a minute after they were taken at the soonest). Its log lines after
+/// `log_name` when there is one.
+pub(super) fn sweep(
+    a: &Authority,
+    dir: &std::path::Path,
+    held_by_presets: &[(String, u16)],
+    log_name: Option<&str>,
+) {
     let reports = a.node_reports();
     // Not on a read-only site (K.5).
     if netaudio::read_only(&reports) {
@@ -284,7 +297,7 @@ pub(super) fn sweep(a: &Authority, dir: &std::path::Path, held_by_presets: &[(St
         let mut held = REMEMBERED.lock_ok();
         let held = held
             .entry(dir.to_owned())
-            .or_insert_with(|| load_remembered(dir));
+            .or_insert_with(|| load_remembered(dir, log_name));
         let before = held.clone();
         let now = idn_common::epoch::secs();
         for r in &reports {
@@ -301,7 +314,7 @@ pub(super) fn sweep(a: &Authority, dir: &std::path::Path, held_by_presets: &[(St
             && let Err(e) =
                 idn_common::fsutil::write_atomic(&dir.join(ROUTES_FILE), text.as_bytes())
         {
-            idn_open_protocol::log::log(&format!("site manager: {ROUTES_FILE}: {e}"));
+            crate::link::server::log_as(log_name, &format!("site manager: {ROUTES_FILE}: {e}"));
         } else if changed {
             crate::files::changed(dir);
         }
@@ -334,10 +347,13 @@ pub(super) fn sweep(a: &Authority, dir: &std::path::Path, held_by_presets: &[(St
             );
         // Said when it fails (otherwise a pool whose sweeps fail never lets a channel go).
         if let Err(Failed(e, _)) = ask(a, &r.fingerprint, e) {
-            idn_open_protocol::log::log(&format!(
-                "site manager: network audio pool on {}: {e}",
-                r.report.attr("name").unwrap_or(&r.fingerprint)
-            ));
+            crate::link::server::log_as(
+                log_name,
+                &format!(
+                    "site manager: network audio pool on {}: {e}",
+                    r.report.attr("name").unwrap_or(&r.fingerprint)
+                ),
+            );
         }
     }
 }

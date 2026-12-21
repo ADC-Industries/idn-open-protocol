@@ -40,8 +40,8 @@ pub type LinkSides = BTreeMap<String, LinkSide>;
 pub type LanTags = BTreeMap<String, BTreeMap<String, String>>;
 
 /// The tags of each machine on the LAN only (the link's table `lan_tags`), from the
-/// site's store; none when it can't be read (said).
-pub(crate) fn lan_tags(store: &idn_store::Store) -> LanTags {
+/// site's store; none when it can't be read (said, after `log_name` when there is one).
+pub(crate) fn lan_tags(store: &idn_store::Store, log_name: Option<&str>) -> LanTags {
     let mut out = LanTags::new();
     let read = store.read(|r| {
         r.scan(crate::link::server::LAN_TAGS, .., false, |fp, b| {
@@ -52,7 +52,10 @@ pub(crate) fn lan_tags(store: &idn_store::Store) -> LanTags {
         })
     });
     if let Err(e) = read {
-        idn_open_protocol::log::log(&format!("site manager: the LAN machines' tags: {e}"));
+        crate::link::server::log_as(
+            log_name,
+            &format!("site manager: the LAN machines' tags: {e}"),
+        );
     }
     out
 }

@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-mod frame_clock;
 mod chroma_choice;
+mod frame_clock;
 mod hdr_sender;
 mod inputs;
 mod mixes;
@@ -249,6 +249,9 @@ pub struct InputTap {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Sound held back for a writer: its tracks, and the stamps of its start (timecode, timestamp).
+type Carried = (Vec<Vec<f32>>, (i64, i64));
+
 /// One sound-track recording's registration: a mixer per chosen input (its own sound
 /// through a lane at the program sound's latency) and the channel to its worker.
 struct TracksReg {
@@ -257,7 +260,7 @@ struct TracksReg {
     tx: std::sync::mpsc::SyncSender<idn_open_protocol::api::TappedFrame>,
     /// The sound its writer couldn't take yet (its queue was full) and the stamps of its
     /// start (timecode, timestamp): sent before the next frame's.
-    carry: Option<(Vec<Vec<f32>>, (i64, i64))>,
+    carry: Option<Carried>,
     /// Samples of each track dropped, its writer over 2 s behind, and the log's throttle
     /// for saying so.
     dropped: u64,

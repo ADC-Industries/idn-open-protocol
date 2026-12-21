@@ -1770,7 +1770,7 @@ fn host_tokens_without_the_lan_api() {
         .as_str()
         .unwrap()
         .to_owned();
-    let users = crate::users::Users::new(&none);
+    let users = crate::users::Users::new(&none, None);
     assert!(crate::voice::voice_token_ok(site.authority(), &users, &tok));
     site.withdraw_tokens("phone:alice").unwrap();
     // A token issued at once after the withdrawal holds (the withdrawn one still doesn't).
@@ -2156,11 +2156,11 @@ fn a_site_a_node_made_takes_join_codes() {
     assert!(dir.join("ca.key").exists());
     let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
     let settings = crate::site_settings::SiteSettings::open(&store).unwrap();
-    let a = open_authority(&dir, None, false, None, &settings, &|_| {}).unwrap();
+    let a = open_authority(&dir, None, false, None, &settings, &|_| {}, None).unwrap();
     assert_eq!(a.join_mode(), JoinMode::CodeOrApproval);
     a.set_join_mode(JoinMode::Approval).unwrap();
     drop(a);
-    let a = open_authority(&dir, None, false, None, &settings, &|_| {}).unwrap();
+    let a = open_authority(&dir, None, false, None, &settings, &|_| {}, None).unwrap();
     assert_eq!(a.join_mode(), JoinMode::Approval);
 }
 
@@ -2324,7 +2324,7 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
         machine: None,
     };
     let admin = crate::users::ADMIN;
-    let users = crate::users::Users::new(&dir);
+    let users = crate::users::Users::new(&dir, None);
     let issue = |site: &Handle| {
         site.issue_token(admin, &aud, "control", Some(Duration::from_secs(600)))
             .unwrap()["token"]

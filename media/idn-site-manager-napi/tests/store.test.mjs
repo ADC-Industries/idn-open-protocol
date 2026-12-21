@@ -161,3 +161,32 @@ test("the database's own words come with a failed start, never the URL", { skip,
       (!other.password || !e.message.includes(other.password)),
   );
 });
+
+/** This process's threads whose name starts with `prefix` (Linux). */
+function threads(prefix) {
+  return fs
+    .readdirSync('/proc/self/task')
+    .map((id) => {
+      try {
+        return fs.readFileSync(`/proc/self/task/${id}/comm`, 'utf8').trim();
+      } catch {
+        return '';
+      }
+    })
+    .filter((name) => name.startsWith(prefix));
+}
+
+test(
+  'a closed endpoint leaves none of its store threads',
+  { skip: skip || (process.platform !== 'linux' ? 'thread names are read from /proc' : false), timeout: 120000 },
+  async (t) => {
+    const ep = await open(t, path.join(tempDir(t), 'd'), { schema: schema('thr') });
+    assert.ok(threads('idn-store').length > 0);
+    await ep.close();
+    const until = Date.now() + 5000;
+    while (threads('idn-store').length > 0) {
+      assert.ok(Date.now() < until, `left after close: ${threads('idn-store').join(', ')}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  },
+);

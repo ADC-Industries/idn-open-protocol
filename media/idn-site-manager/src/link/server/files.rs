@@ -193,7 +193,7 @@ impl State {
             );
         }
         // (Made at the first ask, from the disk.)
-        let index = Arc::new(FolderIndex::new(folder.clone(), s));
+        let index = Arc::new(FolderIndex::new(folder.clone(), s, cfg.log_name.clone()));
         let ix = index.clone();
         State {
             budget: Budget::new(move || cap.saturating_sub(ix.committed())),

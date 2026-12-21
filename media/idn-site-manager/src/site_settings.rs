@@ -305,14 +305,15 @@ impl SiteSettings {
     }
 
     /// The module files for machine `fp` with `tags` ([`resolve`](Self::resolve)); none
-    /// (said) when the store can't be read.
+    /// (said, after `log_name` when there is one) when the store can't be read.
     pub fn modules_for(
         &self,
         fp: &str,
         tags: &BTreeMap<String, String>,
+        log_name: Option<&str>,
     ) -> BTreeMap<String, String> {
         self.resolve(Kind::Module, fp, tags).unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("site manager: settings: {e}"));
+            crate::link::server::log_as(log_name, &format!("site manager: settings: {e}"));
             BTreeMap::new()
         })
     }
@@ -440,7 +441,7 @@ mod tests {
             .unwrap();
         s.put(Kind::Module, &other, "pumps", "p = 'other machine'")
             .unwrap();
-        let got = s.modules_for("fp1", &tags(&[("plant", "PD")]));
+        let got = s.modules_for("fp1", &tags(&[("plant", "PD")]), None);
         assert_eq!(
             got["silo"], "level = 'machine'",
             "machine over tag over site"
@@ -448,13 +449,13 @@ mod tests {
         assert_eq!(got["pumps"], "p = 'tag'", "tag over site");
         assert_eq!(got["doors"], "d = 'site'", "only the machine's tags");
         // Without the tag: the site's and its own.
-        let bare = s.modules_for("fp1", &BTreeMap::new());
+        let bare = s.modules_for("fp1", &BTreeMap::new(), None);
         assert_eq!(bare["silo"], "level = 'machine'");
         assert_eq!(bare["pumps"], "p = 'site'");
         // Removed: the next scope's shows again.
         assert!(s.remove(Kind::Module, &me, "silo").unwrap());
         assert!(!s.remove(Kind::Module, &me, "silo").unwrap());
-        let got = s.modules_for("fp1", &tags(&[("plant", "PD")]));
+        let got = s.modules_for("fp1", &tags(&[("plant", "PD")]), None);
         assert_eq!(got["silo"], "level = 'tag'");
     }
 

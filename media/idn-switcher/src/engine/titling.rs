@@ -120,7 +120,8 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
             .iter()
             .filter(|(_, d)| {
                 d.source.feed.is_empty()
-                    && d.read_at.is_none_or(|t| t.elapsed() >= secs(d.source.every))
+                    && d.read_at
+                        .is_none_or(|t| t.elapsed() >= secs(d.source.every))
             })
             .map(|(id, d)| (*id, d.source.clone()))
             .collect();
@@ -228,7 +229,9 @@ pub(super) fn draw_title(
     title: &crate::title::Title,
 ) -> Result<(), String> {
     let drawn = render_title(sh, slot, title)?;
-    show_title(sh, slot, drawn, |titles| titles.get(&slot.id) == Some(title));
+    show_title(sh, slot, drawn, |titles| {
+        titles.get(&slot.id) == Some(title)
+    });
     Ok(())
 }
 
@@ -642,11 +645,15 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 })
                 .collect();
             // Both channels again when tried again (one may have been routed).
-            let tried = changes.iter().try_for_each(|c| match node.request(c.to_element()) {
-                Ok(r) if r.name == "error" => Err(r.attr("text").unwrap_or("refused").to_owned()),
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.to_string()),
-            });
+            let tried = changes
+                .iter()
+                .try_for_each(|c| match node.request(c.to_element()) {
+                    Ok(r) if r.name == "error" => {
+                        Err(r.attr("text").unwrap_or("refused").to_owned())
+                    }
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                });
             if let Err(e) = tried {
                 due.failed(Instant::now());
                 refused.log(

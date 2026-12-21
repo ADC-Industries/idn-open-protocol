@@ -106,7 +106,7 @@ fn gpu(w: usize, h: usize, a: &Frame, b: &Frame, key: &Frame, hdr: bool) {
             let _ = c.planes_mut();
             Arc::new(c)
         };
-        let (a, b, key) = (fresh(&a), fresh(&b), fresh(&key));
+        let (a, b, key) = (fresh(a), fresh(b), fresh(key));
         let bus = |p: &Arc<Frame>| Layer::fitted(p.clone(), w, h);
         // (Global layers are drawn into the scenes: the compositor keys a stinger's clip.)
         let scene = Scene {

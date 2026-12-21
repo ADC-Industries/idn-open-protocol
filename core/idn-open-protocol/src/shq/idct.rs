@@ -127,17 +127,18 @@ pub fn basis_table() -> [f64; 128] {
 
 /// Transforms dequantised coefficients `f` (raster, `8·v + u`) to 8-bit samples (raster,
 /// `8·y + x`).
+#[cfg(test)]
 pub fn idct_8x8(f: &[i32; 64], out: &mut [u8; 64]) {
     idct_8x8_in(f, out, idct_precision());
 }
 
-/// As [`idct_8x8`], in `p` as the caller looked it up once for many blocks (not for each
+/// As `idct_8x8`, in `p` as the caller looked it up once for many blocks (not for each
 /// block: three atomic loads for every one of a 4K picture's 260 000).
 pub(super) fn idct_8x8_in(f: &[i32; 64], out: &mut [u8; 64], p: Precision) {
     dispatch(f, out, None, p);
 }
 
-/// As [`idct_8x8`], also giving each sample with 3 fraction bits, `round(8·s)` clamped to
+/// As `idct_8x8`, also giving each sample with 3 fraction bits, `round(8·s)` clamped to
 /// 0..2047 and shifted left by 5 (P216 convention, §3.9.5).
 pub fn idct_8x8_hi(f: &[i32; 64], out: &mut [u8; 64], hi: &mut [u16; 64]) {
     // (Always f64: the 3-fraction-bit samples are for precision.)

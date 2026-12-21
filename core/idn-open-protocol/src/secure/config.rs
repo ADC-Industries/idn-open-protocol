@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The trusted devices as (key id, name) pairs, and how often they changed.
+type SeenDevices = (BTreeSet<(String, String)>, u64);
+
 /// Devices this one has encrypted with before ("trusted devices").
 ///
 /// Once two devices have encrypted, each refuses an unencrypted connection to the other
@@ -14,7 +17,7 @@ use super::*;
 #[derive(Debug, Default)]
 pub struct StickyStore {
     /// The devices, and how often they changed (what a save has caught up with).
-    seen: Arc<Mutex<(BTreeSet<(String, String)>, u64)>>,
+    seen: Arc<Mutex<SeenDevices>>,
     /// The change count the file holds; held while the file is written or deleted.
     saved: Arc<Mutex<u64>>,
     path: Option<PathBuf>,

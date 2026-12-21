@@ -232,12 +232,12 @@ fn seal_as_asked(p: &Pg) -> io::Result<()> {
             c.execute("DELETE FROM meta WHERE key = $1", &[&SEAL_META])
                 .map(drop)
         })?;
-        idn_common::log::log(&format!(
+        p.log(&format!(
             "store: the state folder's files in Postgres are no longer sealed ({n})"
         ));
     } else {
         p.meta_set(SEAL_META, want)?;
-        idn_common::log::log(&format!(
+        p.log(&format!(
             "store: the state folder's files in Postgres sealed under the key given ({n})"
         ));
     }
@@ -435,7 +435,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
             )
             .map(drop)
         })?;
-        idn_common::log::log(&format!(
+        p.log(&format!(
             "store: the state folder's files sent to Postgres ({n})"
         ));
         return Ok(n);
@@ -456,7 +456,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
             n += 1;
         }
         if n > 0 {
-            idn_common::log::log(&format!(
+            p.log(&format!(
                 "store: {n} files missing from the state folder written from Postgres"
             ));
         }
@@ -468,7 +468,7 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
     let mut n = 0u64;
     for (rel, sha) in &db {
         if !rel_ok(rel) {
-            idn_common::log::log(&format!(
+            p.log(&format!(
                 "store: files: {rel:?} in the database isn't a path in the state folder; left out"
             ));
             continue;
@@ -503,12 +503,12 @@ pub(super) fn start(p: &Pg, dir: &Path) -> io::Result<u64> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         }
-        idn_common::log::log(&format!(
+        p.log(&format!(
             "store: files: {rel} removed (not in the restored database)"
         ));
         n += 1;
     }
-    idn_common::log::log(&format!(
+    p.log(&format!(
         "store: {n} files of the state folder written from Postgres (restored)"
     ));
     Ok(n)
@@ -556,7 +556,7 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
             // one that grew past the cap is the case that matters, and it was already
             // in `seen` from when it was small. An empty sha marks it as over.
             if seen.get(rel).is_none_or(|s| !s.sha.is_empty()) {
-                idn_common::log::log(&format!(
+                p.log(&format!(
                     "store: files: {rel} is over {}; kept in the state folder only",
                     size_text(cap)
                 ));

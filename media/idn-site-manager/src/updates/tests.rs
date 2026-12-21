@@ -96,7 +96,7 @@ fn with_release(dir: &Path, product: &str, version: &str) -> Arc<Updates> {
         passphrase: None,
     })
     .unwrap();
-    let u = Updates::new(dir, a, test_store(dir));
+    let u = Updates::new(dir, a, test_store(dir), None);
     u.add_release(&out, "test").unwrap();
     u
 }
@@ -389,7 +389,7 @@ fn versions_as_names_and_pieces_by_token() {
         passphrase: None,
     })
     .unwrap();
-    let u = Updates::new(&dir, a, test_store(&dir));
+    let u = Updates::new(&dir, a, test_store(&dir), None);
     // Uploads in order only.
     u.upload_piece(0, b"abc").unwrap();
     assert!(u.upload_piece(10, b"x").is_err());
@@ -488,13 +488,13 @@ fn a_rollout_goes_on_after_a_restart() {
             ("cc", "Booth", "example-player"),
         ],
     );
-    let u = Updates::new(&dir, made.authority.clone(), store.clone());
+    let u = Updates::new(&dir, made.authority.clone(), store.clone(), None);
     u.set_lan(lan.clone());
     let to = vec!["aa".to_owned(), "cc".to_owned()];
     u.start("example-player", "2.0.0", to, "now", true, "test")
         .unwrap();
     drop(u);
-    let again = Updates::new(&dir, made.authority.clone(), store);
+    let again = Updates::new(&dir, made.authority.clone(), store, None);
     again.set_lan(lan.clone());
     assert_eq!(again.job()["state"], "first");
     assert_eq!(again.job()["waiting"], json!(["cc"]));
@@ -612,7 +612,7 @@ fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
     u.store
         .write(|w| w.insert(JOB, "job", kept.as_slice()))
         .unwrap();
-    let again = Updates::new(&dir, u.authority.clone(), u.store.clone());
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone(), None);
     let lan = fake("lan", &machines);
     again.set_lan(lan.clone());
     assert_eq!(again.job()["waiting"], json!(["cc"]));
@@ -652,7 +652,7 @@ fn a_rollout_after_a_restart_waits_for_machines_not_listed_yet() {
         j.state = SENDING.into();
         u.keep_job(Some(&*j));
     }
-    let again = Updates::new(&dir, u.authority.clone(), u.store.clone());
+    let again = Updates::new(&dir, u.authority.clone(), u.store.clone(), None);
     // Only aa has reported since the restart.
     let lan = fake("lan", &[("aa", "Stage PC", "example-player")]);
     again.set_lan(lan.clone());
@@ -688,7 +688,7 @@ fn the_pins_move_into_the_store() {
     std::fs::write(dir.join(PINS), br#"{"pinned": ["dd"]}"#).unwrap();
     let open = || idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
     {
-        let u = Updates::new(&dir, a.clone(), open());
+        let u = Updates::new(&dir, a.clone(), open(), None);
         assert!(!dir.join(PINS).exists(), "moved, the file gone");
         assert_eq!(u.pins().unwrap(), ["dd"]);
         u.set_link(fake("link", &[("ee", "Booth", "example-player")]));
@@ -696,13 +696,13 @@ fn the_pins_move_into_the_store() {
         u.set_pin("dd", false, "test").unwrap();
         assert!(!dir.join(PINS).exists(), "never a file again");
     }
-    let u = Updates::new(&dir, a.clone(), open());
+    let u = Updates::new(&dir, a.clone(), open(), None);
     assert_eq!(u.pins().unwrap(), ["ee"], "read back after a restart");
     drop(u);
     // A damaged file where the store has none: an error, left in place.
     let other = idn_common::testing::TempDir::new("idn-site-updates-pins-bad");
     std::fs::write(other.join(PINS), b"{not json").unwrap();
-    let u = Updates::new(&other, a, test_store(&other));
+    let u = Updates::new(&other, a, test_store(&other), None);
     let e = u.pins().unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     assert!(other.join(PINS).exists());

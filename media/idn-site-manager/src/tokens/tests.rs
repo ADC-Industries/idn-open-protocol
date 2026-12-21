@@ -33,12 +33,12 @@ fn the_record_lists_what_was_issued_and_drops_the_expired() {
     let dir = idn_common::testing::TempDir::new("sm-issued-record");
     let (a, store) = site_in(&dir);
     let old = claims_of(&a, "ann", 20_000, 3600);
-    record_issue(&store, &old).unwrap();
+    record_issue(&store, &old, None).unwrap();
     assert_eq!(issued_in(&store).unwrap().len(), 1);
     // Through the one issue: recorded with its answer's id.
     let ask =
         Ask::parse(&json!({"aud": {"engine": "desk"}, "scope": "read", "ttl_s": 600})).unwrap();
-    let got = issue_on(&a, &store, "bob", &ask).unwrap();
+    let got = issue_on(&a, &store, "bob", &ask, None).unwrap();
     let all = issued_in(&store).unwrap();
     assert_eq!(all.len(), 1, "the expired one dropped at this issue");
     let t = &all[0];
@@ -65,8 +65,8 @@ fn the_record_lists_what_was_issued_and_drops_the_expired() {
     );
     // One that ends now (within the skew) is still live, and kept.
     let edge = claims_of(&a, "cy", 3600, 3600);
-    record_issue(&store, &edge).unwrap();
-    record_issue(&store, &claims_of(&a, "dee", 0, 60)).unwrap();
+    record_issue(&store, &edge, None).unwrap();
+    record_issue(&store, &claims_of(&a, "dee", 0, 60), None).unwrap();
     assert!(issued_in(&store).unwrap().iter().any(|t| t.jti == edge.jti));
 }
 
@@ -89,13 +89,13 @@ fn one_user_cannot_push_others_out_of_the_record() {
     // Ann's and Bob's, ending soon.
     let ann = claims_of(&a, "ann", 0, 100);
     let bob = claims_of(&a, "bob", 0, 110);
-    record_issue_within(&store, &ann, 3, 6).unwrap();
-    record_issue_within(&store, &bob, 3, 6).unwrap();
+    record_issue_within(&store, &ann, 3, 6, None).unwrap();
+    record_issue_within(&store, &bob, 3, 6, None).unwrap();
     // Mallory issues many that end later: past her share of 3, her own soonest go.
     let mut hers = Vec::new();
     for i in 0..10 {
         let m = claims_of(&a, "mallory", 0, 1000 + i);
-        record_issue_within(&store, &m, 3, 6).unwrap();
+        record_issue_within(&store, &m, 3, 6, None).unwrap();
         assert!(
             subs("mallory").contains(&m.exp),
             "the one just issued is kept"
@@ -106,13 +106,13 @@ fn one_user_cannot_push_others_out_of_the_record() {
     assert_eq!(subs("ann").len() + subs("bob").len(), 2, "the others kept");
     // The record full of other people's (each within their share): the newcomer's own
     // go first, and only one with none other there pushes out the soonest of anyone's.
-    record_issue_within(&store, &claims_of(&a, "cy", 0, 500), 3, 6).unwrap();
+    record_issue_within(&store, &claims_of(&a, "cy", 0, 500), 3, 6, None).unwrap();
     assert_eq!(issued_in(&store).unwrap().len(), 6);
     let cy = claims_of(&a, "cy", 0, 600);
-    record_issue_within(&store, &cy, 3, 6).unwrap();
+    record_issue_within(&store, &cy, 3, 6, None).unwrap();
     assert_eq!(subs("cy"), vec![cy.exp], "cy's own went first");
     assert_eq!(subs("ann").len(), 1, "ann's kept");
-    record_issue_within(&store, &claims_of(&a, "dee", 0, 700), 3, 6).unwrap();
+    record_issue_within(&store, &claims_of(&a, "dee", 0, 700), 3, 6, None).unwrap();
     assert!(
         subs("ann").is_empty(),
         "the soonest ending of anyone's, dee having no other"
@@ -179,11 +179,11 @@ fn the_listing_leaves_out_withdrawn_and_revoked_tokens() {
 fn chosen_tokens_are_revoked_once_at_the_start() {
     let dir = idn_common::testing::TempDir::new("sm-revoke-pending");
     let (a, store) = site_in(&dir);
-    let users = crate::users::Users::new(&dir);
+    let users = crate::users::Users::new(&dir, None);
     let ask = Ask::parse(&json!({"aud": {"engine": SITE_API}, "scope": "read"})).unwrap();
-    let one = issue_on(&a, &store, "ann", &ask).unwrap();
-    let two = issue_on(&a, &store, "ann", &ask).unwrap();
-    let admins = issue_on(&a, &store, crate::users::ADMIN, &ask).unwrap();
+    let one = issue_on(&a, &store, "ann", &ask, None).unwrap();
+    let two = issue_on(&a, &store, "ann", &ask, None).unwrap();
+    let admins = issue_on(&a, &store, crate::users::ADMIN, &ask, None).unwrap();
     let old = claims_of(&a, "ann", 20_000, 3600);
     // (Recorded by hand, after the issues: kept until the next one.)
     store
@@ -532,9 +532,14 @@ fn beside_a_postgres_store_the_marks_reach_the_site_manager() {
     })
     .unwrap();
     let c = claims_of(&a, crate::users::ADMIN, 10, 3600);
-    record_issue(&owner, &c).unwrap();
+    record_issue(&owner, &c, None).unwrap();
     let beside = idn_store::Store::open_beside(&idn_store::Backend::Postgres(cfg.clone())).unwrap();
-    let picks = chosen_in(&beside, &[c.jti.clone()], Some(crate::users::ADMIN)).unwrap();
+    let picks = chosen_in(
+        &beside,
+        std::slice::from_ref(&c.jti),
+        Some(crate::users::ADMIN),
+    )
+    .unwrap();
     mark_pending(Some(&beside), &dir, &picks).unwrap();
     assert!(
         !dir.join(REVOKE_PENDING_FILE).exists(),
@@ -557,7 +562,7 @@ fn beside_a_postgres_store_the_marks_reach_the_site_manager() {
             .is_some_and(|h| idn_web::verify_password(&h, "a-new-password"))
     );
     assert!(dir.join(crate::ADMIN_TOKENS_CHOICE).exists());
-    assert!(!crate::admin_tokens_kept(&dir), "the choice: remove");
+    assert!(!crate::admin_tokens_kept(&dir, None), "the choice: remove");
     assert_eq!(
         crate::site_password_hash(&dir),
         crate::site_password_hash(&cli),

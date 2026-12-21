@@ -71,16 +71,17 @@ pub fn public_urls() -> Vec<String> {
 }
 
 /// The application's API key for `/api/…`: `IDN_API_KEY`, else the one kept in
-/// `<dir>/api.key`, made the first time.
-pub fn api_key(dir: &Path) -> io::Result<String> {
+/// `<dir>/api.key`, made the first time ([`kept_api_key`], its line after `log_name`).
+pub fn api_key(dir: &Path, log_name: Option<&str>) -> io::Result<String> {
     match switches::value("IDN_API_KEY").filter(|k| !k.trim().is_empty()) {
         Some(k) => Ok(k.trim().to_owned()),
-        None => kept_api_key(dir),
+        None => kept_api_key(dir, log_name),
     }
 }
 
-/// The API key kept in `<dir>/api.key`, made the first time.
-pub fn kept_api_key(dir: &Path) -> io::Result<String> {
+/// The API key kept in `<dir>/api.key`, made the first time (said, after `log_name` when
+/// there is one: the link server's `Config::log_name`).
+pub fn kept_api_key(dir: &Path, log_name: Option<&str>) -> io::Result<String> {
     let path = dir.join("api.key");
     match std::fs::read_to_string(&path) {
         Ok(k) if !k.trim().is_empty() => Ok(k.trim().to_owned()),
@@ -94,10 +95,10 @@ pub fn kept_api_key(dir: &Path) -> io::Result<String> {
             std::fs::create_dir_all(dir)?;
             let k = idn_open_protocol::random::token_hex(32);
             idn_common::fsutil::write_private(&path, k.as_bytes())?;
-            idn_open_protocol::log::log(&format!(
-                "site manager: API key made and kept in {}",
-                path.display()
-            ));
+            server::log_as(
+                log_name,
+                &format!("site manager: API key made and kept in {}", path.display()),
+            );
             Ok(k)
         }
     }
@@ -107,19 +108,23 @@ pub fn kept_api_key(dir: &Path) -> io::Result<String> {
 /// `fsutil::lock_down_dir`, the service's at each start). A link there is followed
 /// (systemd's `DynamicUser` + `StateDirectory` make the folder a link into
 /// /var/lib/private, owned by the service's user: narrowed, no line). A folder another
-/// account owns: used as it is, and said so.
-pub fn private_volume(data: &Path) -> io::Result<()> {
+/// account owns: used as it is, and said so (after `log_name` when there is one: the link
+/// server's `Config::log_name`).
+pub fn private_volume(data: &Path, log_name: Option<&str>) -> io::Result<()> {
     match idn_common::fsutil::private_dir(data) {
         Ok(true) => {}
-        Ok(false) => idn_open_protocol::log::log(&format!(
-            "site manager: {}: another account's folder: its access left as it is",
-            data.display()
-        )),
-        Err(e) => {
-            idn_open_protocol::log::log(&format!(
-                "site manager: {}: not made private: {e}",
+        Ok(false) => server::log_as(
+            log_name,
+            &format!(
+                "site manager: {}: another account's folder: its access left as it is",
                 data.display()
-            ));
+            ),
+        ),
+        Err(e) => {
+            server::log_as(
+                log_name,
+                &format!("site manager: {}: not made private: {e}", data.display()),
+            );
             std::fs::create_dir_all(data)?;
         }
     }

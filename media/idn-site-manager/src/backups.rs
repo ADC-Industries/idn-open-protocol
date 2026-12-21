@@ -252,11 +252,11 @@ impl Default for Schedule {
 }
 
 /// The schedule saved, or the default (a damaged file set aside and said, not read as
-/// "no backups" and saved over).
-fn load(dir: &Path) -> Schedule {
+/// "no backups" and saved over), after `log_name` when there is one.
+fn load(dir: &Path, log_name: Option<&str>) -> Schedule {
     idn_common::fsutil::load_json(&dir.join(SCHEDULE_FILE))
         .unwrap_or_else(|e| {
-            idn_open_protocol::log::log(&format!("backups: {e}"));
+            crate::link::server::log_as(log_name, &format!("backups: {e}"));
             None
         })
         .unwrap_or_default()
@@ -371,7 +371,7 @@ impl State {
     /// `backup_schedule {on?, every_hours?, keep?, folder?, passphrase?}` (admins): the
     /// fields given; a passphrase is needed (at least 8 characters) to turn it on.
     pub(super) fn backup_schedule(&self, v: &serde_json::Value) -> Result<(), String> {
-        let mut s = load(&self.dir);
+        let mut s = load(&self.dir, self.log_name.as_deref());
         if let Some(h) = v["every_hours"].as_u64() {
             if !(1..=168).contains(&h) {
                 return Err("every_hours: 1 to 168".into());
@@ -443,7 +443,7 @@ impl State {
         // One at a time (the tick and the API at once wrote over each other).
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock_ok();
-        let s = load(&self.dir);
+        let s = load(&self.dir, self.log_name.as_deref());
         if s.passphrase.is_empty() {
             return Err("no passphrase set for the backups (backup_schedule)".into());
         }
@@ -483,7 +483,7 @@ impl State {
         })();
         // The schedule as it is now (changed meanwhile, perhaps: turned off, another
         // folder): only what this backup says is written back.
-        let mut s = load(&self.dir);
+        let mut s = load(&self.dir, self.log_name.as_deref());
         s.last_at = idn_common::epoch::secs();
         match &made {
             Ok(name) => {
@@ -502,7 +502,7 @@ impl State {
 
     /// The folder the scheduled backups go to.
     pub(super) fn backups_folder(&self) -> PathBuf {
-        folder_of(&self.dir, &load(&self.dir))
+        folder_of(&self.dir, &load(&self.dir, self.log_name.as_deref()))
     }
 
     /// Once a minute: a backup when one is due.
@@ -511,14 +511,17 @@ impl State {
         if on_postgres(&self.dir) {
             return;
         }
-        if is_due(&load(&self.dir), idn_common::epoch::secs()) {
+        if is_due(
+            &load(&self.dir, self.log_name.as_deref()),
+            idn_common::epoch::secs(),
+        ) {
             let _ = self.backup_now();
         }
     }
 
     /// The schedule for the status (never its passphrase) with the files there.
     pub(super) fn backups_state(&self) -> serde_json::Value {
-        let s = load(&self.dir);
+        let s = load(&self.dir, self.log_name.as_deref());
         let folder = folder_of(&self.dir, &s);
         serde_json::json!({
             "on": s.on,
@@ -660,7 +663,7 @@ mod tests {
     fn a_damaged_schedule_is_set_aside_not_saved_over() {
         let d = idn_common::testing::TempDir::new("idn-sm-schedule");
         std::fs::write(d.join(SCHEDULE_FILE), b"{\"on\": tru").unwrap();
-        assert_eq!(load(&d), Schedule::default());
+        assert_eq!(load(&d, None), Schedule::default());
         assert!(!d.join(SCHEDULE_FILE).exists());
         let aside = std::fs::read_dir(d.path())
             .unwrap()

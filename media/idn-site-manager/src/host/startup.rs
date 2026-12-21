@@ -6,6 +6,7 @@ use super::*;
 /// authority's events: join requests, approvals, refusals), as the program prints them.
 pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::Result<Handle> {
     let say: Arc<dyn Fn(String) + Send + Sync> = Arc::new(say);
+    let log_name = cfg.log_name();
     // A share of the record of login tokens out of range: refused here, where the host
     // sees it.
     crate::tokens::per_user_from_env()?;
@@ -32,12 +33,13 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // the site authority opens them, so a new container on the same database is the same
     // site, not a new CA. What the Site Manager writes there is sent at once
     // (`crate::files::changed`), what libraries write within 30 s.
-    let backend =
-        idn_store::Backend::from_env(&cfg.dir.join("site.redb"))?.program("idn-site-manager");
+    let backend = idn_store::Backend::from_env(&cfg.dir.join("site.redb"))?
+        .program("idn-site-manager")
+        .log_name(log_name.as_deref());
     let store = idn_store::Store::open(&backend)?;
     store.files_start(&cfg.dir)?;
     store.files_sync_every(cfg.dir.clone(), Duration::from_secs(30));
-    crate::files::register(&cfg.dir, &store);
+    crate::files::register(&cfg.dir, &store, log_name.clone());
     // A site moving from the built-in database to Postgres: its `site.redb` copied in now,
     // before the settings and the site authority below write their first rows there. The
     // move only happens into a store with no rows, so done later (by the link component)
@@ -67,7 +69,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     };
     let mut renewed = true;
     if (restored && store.redb().is_some()) || db_restored {
-        match crate::link::server::sidecar::renew_after_restore_store(&store) {
+        match crate::link::server::sidecar::renew_after_restore_store(&store, log_name.as_deref()) {
             Ok(_) => {
                 if db_restored && let Err(e) = store.clear_restored() {
                     say(format!("the database's restore mark not cleared: {e}"));
@@ -130,6 +132,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
         cfg.host.as_ref(),
         &settings,
         &*say,
+        log_name.as_deref(),
     ) {
         Ok(a) => a,
         Err(e) => {
@@ -144,7 +147,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // first): the administrator's tokens withdrawn now, before anything is served, as
     // after any change (§SM.3.5).
     take_password_note(&store, &cfg.dir, &*say);
-    follow_password(&a, &cfg.dir, &store, &*say);
+    follow_password(&a, &cfg.dir, &store, &*say, log_name.as_deref());
     // A restore that didn't keep the backup's login tokens: every person's withdrawn now,
     // before anything is served (§SM.8).
     crate::tokens::switch_off_logins_at_start(&a, &cfg.dir, &*say);
@@ -153,7 +156,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // served (§SM.3.5).
     crate::tokens::revoke_pending_at_start(&a, &cfg.dir, &store, &*say);
     // The site's one list of users (§SM.3.1), shared by the API, the link and Voice.
-    let users = Arc::new(crate::users::Users::new(&cfg.dir));
+    let users = Arc::new(crate::users::Users::new(&cfg.dir, log_name));
     let dir = cfg.dir.clone();
     let r = start_with(cfg, say, a, (store, backend, settings), users);
     if r.is_err() {
@@ -180,7 +183,8 @@ pub(super) fn start_with(
     users: Arc<crate::users::Users>,
 ) -> io::Result<Handle> {
     let server = a.discovery_server(cfg.discovery_port)?;
-    let parts = wire_parts(&cfg.dir, &a, &store, &settings, &users)?;
+    let log_name = cfg.log_name();
+    let parts = wire_parts(&cfg.dir, &a, &store, &settings, &users, log_name.clone())?;
     say(format!(
         "discovery server listening on port {}",
         server.port()
@@ -263,6 +267,7 @@ pub(super) fn start_with(
         link_rt: link.as_ref().map(|l| l.rt.handle().clone()),
         dir: cfg.dir.clone(),
         store: store.clone(),
+        log_name: log_name.clone(),
     }
     .spawn()?;
     Ok(Handle {
@@ -282,21 +287,24 @@ pub(super) fn start_with(
         link,
         link_error,
         voice,
+        log_name,
     })
 }
 
 /// The parts the API and the link share: the site's one event log, on its one store
 /// (§SM.6.2), and its one update manager (§SM.9; its audit the site's until the link
-/// takes it over), with the settings store.
+/// takes it over), with the settings store; their log lines after `log_name` when there
+/// is one.
 pub(super) fn wire_parts(
     dir: &std::path::Path,
     a: &Authority,
     store: &idn_store::Store,
     settings: &crate::site_settings::SiteSettings,
     users: &Arc<crate::users::Users>,
+    log_name: Option<String>,
 ) -> io::Result<crate::SiteParts> {
-    let journal = crate::journal::Journal::open(store)?;
-    let updates = crate::updates::Updates::new(dir, a.clone(), store.clone());
+    let journal = crate::journal::Journal::open(store, log_name.clone())?;
+    let updates = crate::updates::Updates::new(dir, a.clone(), store.clone(), log_name.clone());
     {
         let u = users.clone();
         updates.set_audit(Arc::new(
@@ -313,6 +321,7 @@ pub(super) fn wire_parts(
         journal,
         updates,
         settings: settings.clone(),
+        log_name,
     })
 }
 
@@ -333,14 +342,16 @@ pub(crate) fn take_password_note(
 
 /// The site password's hash checked at the start against the one the site's store last
 /// saw ([`crate::users::follow_site_password`]); what was done said. Not checked (the
-/// store can't be read or written): said, and tried again at the next start.
+/// store can't be read or written): said, and tried again at the next start. Its own log
+/// lines after `log_name` when there is one.
 pub(crate) fn follow_password(
     a: &Authority,
     dir: &std::path::Path,
     store: &idn_store::Store,
     say: &(dyn Fn(String) + Send + Sync),
+    log_name: Option<&str>,
 ) {
-    match crate::users::follow_site_password(a, dir, store) {
+    match crate::users::follow_site_password(a, dir, store, log_name) {
         Ok(true) => say(
             "the site password was changed while stopped: the administrator's tokens withdrawn"
                 .into(),
@@ -367,13 +378,27 @@ pub(crate) struct CommandLineFollow {
     pub(super) password: Option<Option<Vec<u8>>>,
     /// What went wrong at the last look, as said (said again only when it changes).
     pub(super) said: String,
+    /// The name its log lines start with (the link server's `Config::log_name`), when it
+    /// has one.
+    pub(super) log_name: Option<String>,
 }
 
 impl CommandLineFollow {
+    /// Nothing followed yet; its lines after `log_name` when there is one.
+    pub(crate) fn new(log_name: Option<String>) -> CommandLineFollow {
+        CommandLineFollow {
+            log_name,
+            ..Default::default()
+        }
+    }
+
     /// One look: the password file read, the file of tokens to revoke looked for, and in
     /// Postgres the notes read once. What was done said; what went wrong said once.
     pub(crate) fn look(&mut self, a: &Authority, dir: &std::path::Path, store: &idn_store::Store) {
-        let say = |line: String| idn_open_protocol::log::log(&format!("site manager: {line}"));
+        let name = self.log_name.clone();
+        let say = |line: String| {
+            crate::link::server::log_as(name.as_deref(), &format!("site manager: {line}"))
+        };
         let mut wrong = Vec::new();
         let notes = if store.is_postgres() {
             match store.notes("") {
@@ -395,7 +420,7 @@ impl CommandLineFollow {
         }
         let now = std::fs::read(dir.join(crate::PASSWORD_FILE)).ok();
         if self.password.as_ref() != Some(&now) {
-            match crate::users::follow_site_password(a, dir, store) {
+            match crate::users::follow_site_password(a, dir, store, name.as_deref()) {
                 Ok(changed) => {
                     if changed {
                         say("the site password was changed: the administrator's tokens \
@@ -468,7 +493,7 @@ pub(super) fn start_settings(
     // again nothing (§SM.3.5).
     if let Some(p) = &cfg.password {
         let replaced = crate::users::replaces_another(&cfg.dir, p);
-        match crate::users::set_site_password(a, &cfg.dir, store, p) {
+        match crate::users::set_site_password(a, &cfg.dir, store, p, cfg.log_name().as_deref()) {
             Ok(()) => say(crate::users::env_password_set_line(replaced).into()),
             Err(e) => say(format!("site password not taken: {e}")),
         }
@@ -486,6 +511,7 @@ pub(crate) fn open_authority(
     host: Option<&(String, String)>,
     settings: &crate::site_settings::SiteSettings,
     say: &(dyn Fn(String) + Send + Sync),
+    log_name: Option<&str>,
 ) -> io::Result<Authority> {
     // (Already done by `start`, before the store opened: here for `--setup`.)
     let mut restored = restored;
@@ -499,7 +525,7 @@ pub(crate) fn open_authority(
     let new_site = idn_open_protocol::trust::OptionsStore::load(settings)?.is_none();
     // Its options in the site's one settings store (E6, §SM.5.4), never a file of its own.
     // Its lists there too, each change one transaction.
-    let lists = crate::site_lists::SiteLists::open(settings.store(), dir)?;
+    let lists = crate::site_lists::SiteLists::open(settings.store(), dir, log_name)?;
     let a = Authority::open_with_stores(
         AuthorityConfig {
             state_dir: dir.to_owned(),

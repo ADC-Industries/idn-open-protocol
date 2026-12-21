@@ -191,7 +191,9 @@ impl SiteManager {
     /// The module files for machine `fp` with `tags`: the site's, its tags', its own (the
     /// most specific wins a name; `crate::site_settings`).
     fn modules_of(&self, fp: &str, tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        self.0.settings.modules_for(fp, tags)
+        self.0
+            .settings
+            .modules_for(fp, tags, self.0.cfg.log_name.as_deref())
     }
 
     /// What a machine is told at hello and on a change: the CRL, its modules, the site's

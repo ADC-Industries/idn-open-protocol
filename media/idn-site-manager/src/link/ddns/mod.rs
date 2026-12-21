@@ -446,7 +446,11 @@ async fn dns_now(hosts: &[String]) -> (Option<Vec<Ipv4Addr>>, Option<Vec<Ipv6Add
 /// The state file a Site Manager from before kept in its folder `dir`, moved into the
 /// site's store `store` ([`crate::site_state::move_file`]). Its old rule kept: one that
 /// can't be read is set aside and the updater starts afresh (it sends the names again).
-pub(crate) fn move_state_in(store: &idn_store::Store, dir: &Path) -> io::Result<()> {
+pub(crate) fn move_state_in(
+    store: &idn_store::Store,
+    dir: &Path,
+    log_name: Option<&str>,
+) -> io::Result<()> {
     crate::site_state::move_file(
         store,
         dir,
@@ -457,6 +461,7 @@ pub(crate) fn move_state_in(store: &idn_store::Store, dir: &Path) -> io::Result<
                 .map(drop)
                 .map_err(|e| e.to_string())
         },
+        log_name,
     )
     .map(drop)
 }
@@ -464,9 +469,9 @@ pub(crate) fn move_state_in(store: &idn_store::Store, dir: &Path) -> io::Result<
 /// What was last sent for settings `s`, from the store (`dir`: where a row that can't be
 /// read is copied aside); afresh when nothing is kept for these names and settings, or
 /// it can't be read.
-fn load(store: &idn_store::Store, dir: &Path, s: &Settings) -> Rules {
-    let saved = crate::site_state::load::<Saved>(store, dir, STATE_FILE)
-        .inspect_err(|e| idn_open_protocol::log::log(&format!("ddns: {e}")))
+fn load(store: &idn_store::Store, dir: &Path, s: &Settings, log_name: Option<&str>) -> Rules {
+    let saved = crate::site_state::load::<Saved>(store, dir, STATE_FILE, log_name)
+        .inspect_err(|e| crate::link::server::log_as(log_name, &format!("ddns: {e}")))
         .ok()
         .flatten()
         .filter(|v| {
@@ -502,9 +507,9 @@ fn saved(s: &Settings, r: &Rules) -> Saved {
 
 /// `v` kept in the site's store; a failure is logged (the next update writes it again).
 /// A commit: never on the runtime's worker threads.
-fn save(store: &idn_store::Store, v: &Saved) {
+fn save(store: &idn_store::Store, v: &Saved, log_name: Option<&str>) {
     if let Err(e) = crate::site_state::save(store, STATE_FILE, v) {
-        idn_open_protocol::log::log(&format!("ddns: {STATE_FILE}: {e}"));
+        crate::link::server::log_as(log_name, &format!("ddns: {STATE_FILE}: {e}"));
     }
 }
 
@@ -529,7 +534,8 @@ pub(crate) async fn run(
     // (The store read off the runtime's workers.)
     let mut rules = {
         let (store, dir, s) = (store.clone(), dir.clone(), s.clone());
-        tokio::task::spawn_blocking(move || load(&store, &dir, &s))
+        let name = log_name.clone();
+        tokio::task::spawn_blocking(move || load(&store, &dir, &s, name.as_deref()))
             .await
             .unwrap_or_default()
     };
@@ -612,7 +618,8 @@ pub(crate) async fn run(
         };
         if let Some(v) = keep {
             let store = store.clone();
-            let _ = tokio::task::spawn_blocking(move || save(&store, &v)).await;
+            let name = log_name.clone();
+            let _ = tokio::task::spawn_blocking(move || save(&store, &v, name.as_deref())).await;
         }
         tokio::time::sleep(wait).await;
     }
@@ -747,20 +754,20 @@ mod tests {
         let s = parse("duckdns", "a", None, Some("tok")).unwrap().unwrap();
         let mut r = Rules::default();
         r.sent(77, Some(Ipv4Addr::new(198, 51, 100, 9)), None);
-        save(&store, &saved(&s, &r));
+        save(&store, &saved(&s, &r), None);
         assert!(!kept_text(&store).contains("tok"), "no token kept");
-        let back = load(&store, &d, &s);
+        let back = load(&store, &d, &s, None);
         assert_eq!((back.last, back.last_ms), (r.last, 77));
         let other = parse("duckdns", "b", None, Some("tok")).unwrap().unwrap();
         assert_eq!(
-            load(&store, &d, &other).last_ms,
+            load(&store, &d, &other, None).last_ms,
             0,
             "other names start afresh"
         );
         // Another token (another account): afresh too, so the names are sent again.
         let other = parse("duckdns", "a", None, Some("tok2")).unwrap().unwrap();
         assert_eq!(
-            load(&store, &d, &other).last_ms,
+            load(&store, &d, &other, None).last_ms,
             0,
             "another token starts afresh"
         );
@@ -777,11 +784,20 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        save(&store, &saved(&dy("dyn.example.net", "me"), &r));
+        save(&store, &saved(&dy("dyn.example.net", "me"), &r), None);
         assert!(!kept_text(&store).contains("\"pw\""), "no password kept");
-        assert_eq!(load(&store, &d, &dy("dyn.example.net", "me")).last_ms, 77);
-        assert_eq!(load(&store, &d, &dy("dyn.example.net", "you")).last_ms, 0);
-        assert_eq!(load(&store, &d, &dy("other.example.net", "me")).last_ms, 0);
+        assert_eq!(
+            load(&store, &d, &dy("dyn.example.net", "me"), None).last_ms,
+            77
+        );
+        assert_eq!(
+            load(&store, &d, &dy("dyn.example.net", "you"), None).last_ms,
+            0
+        );
+        assert_eq!(
+            load(&store, &d, &dy("other.example.net", "me"), None).last_ms,
+            0
+        );
     }
 
     /// The state a Site Manager from before kept in `ddns.json` is moved into the store
@@ -797,15 +813,15 @@ mod tests {
         let open = || idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
         {
             let store = open();
-            move_state_in(&store, &d).unwrap();
+            move_state_in(&store, &d, None).unwrap();
             assert!(!d.join(STATE_FILE).exists());
             assert_eq!(kept_text(&store).as_bytes(), text.as_slice());
             r.sent(99, Some(Ipv4Addr::new(198, 51, 100, 10)), None);
-            save(&store, &saved(&s, &r));
+            save(&store, &saved(&s, &r), None);
         }
         let store = open();
-        move_state_in(&store, &d).unwrap();
-        let back = load(&store, &d, &s);
+        move_state_in(&store, &d, None).unwrap();
+        let back = load(&store, &d, &s, None);
         assert_eq!(
             (back.last_ms, back.last),
             (99, r.last),

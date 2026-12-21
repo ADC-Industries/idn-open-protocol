@@ -9,7 +9,7 @@ fn dir(name: &str) -> idn_common::testing::TempDir {
 #[test]
 fn an_unknown_name_takes_as_long_as_a_wrong_password() {
     let d = dir("timing");
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     u.set("sam", Some("password1"), Some(Role::Operator))
         .unwrap();
     // (The first unknown name makes the hash it is checked against.)
@@ -31,7 +31,7 @@ fn an_unknown_name_takes_as_long_as_a_wrong_password() {
 #[test]
 fn users_log_in_with_their_role_and_the_site_password_is_the_admin() {
     let d = dir("login");
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     let site = web::hash_password("site-pass").unwrap();
     u.set("sam", Some("password1"), Some(Role::Operator))
         .unwrap();
@@ -80,7 +80,7 @@ fn users_log_in_with_their_role_and_the_site_password_is_the_admin() {
 #[test]
 fn unreadable_users_fail_the_change() {
     let d = dir("unreadable");
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     // Can't be read at all (a folder where the file goes).
     std::fs::create_dir(d.join(USERS_FILE)).unwrap();
     assert!(u.set("sam", Some("password1"), None).is_err());
@@ -98,7 +98,7 @@ fn unreadable_users_fail_the_change() {
 #[test]
 fn names_and_the_site_password_are_checked() {
     let d = dir("names");
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     for bad in ["a b", "a/b", "a b/c", "x\\y", "who?"] {
         assert!(u.set(bad, Some("password1"), None).is_err(), "{bad:?}");
     }
@@ -122,7 +122,7 @@ fn a_refused_user_change_withdraws_no_tokens() {
         passphrase: Some("refused".into()),
     })
     .unwrap();
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     u.set("sam", Some("password1"), Some(Role::Operator))
         .unwrap();
     let nb = |name: &str| token::not_before(&a.options(), "", name);
@@ -153,19 +153,19 @@ fn the_same_site_password_again_withdraws_nothing() {
     .unwrap();
     let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
     let nb = || token::not_before(&a.options(), "", ADMIN);
-    set_site_password(&a, &d, &store, "password-one").unwrap();
+    set_site_password(&a, &d, &store, "password-one", None).unwrap();
     assert!(nb().is_some(), "the first one set");
     a.unset_option(&OptionScope::Site, &token::not_before_key(ADMIN))
         .unwrap();
     let before = std::fs::read(d.join(crate::PASSWORD_FILE)).unwrap();
-    set_site_password(&a, &d, &store, "password-one").unwrap();
+    set_site_password(&a, &d, &store, "password-one", None).unwrap();
     assert_eq!(nb(), None, "unchanged: nothing withdrawn");
     assert_eq!(
         std::fs::read(d.join(crate::PASSWORD_FILE)).unwrap(),
         before,
         "nothing written"
     );
-    set_site_password(&a, &d, &store, "password-two").unwrap();
+    set_site_password(&a, &d, &store, "password-two", None).unwrap();
     assert!(nb().is_some(), "changed: withdrawn");
 }
 
@@ -191,43 +191,46 @@ fn a_site_password_set_while_stopped_withdraws_the_admins_tokens_at_the_start() 
     };
     // The first start, nothing remembered yet: remembered, nothing withdrawn.
     crate::set_password(&d, "password-one").unwrap();
-    assert!(!follow_site_password(&a, &d, &store).unwrap());
+    assert!(!follow_site_password(&a, &d, &store, None).unwrap());
     assert_eq!(nb(), None, "nothing remembered yet: nothing withdrawn");
-    assert!(!follow_site_password(&a, &d, &store).unwrap(), "unchanged");
+    assert!(
+        !follow_site_password(&a, &d, &store, None).unwrap(),
+        "unchanged"
+    );
     assert_eq!(nb(), None);
     // Reset as the command does, then a start: withdrawn; the start after: not again.
     crate::set_password(&d, "password-two").unwrap();
-    assert!(follow_site_password(&a, &d, &store).unwrap());
+    assert!(follow_site_password(&a, &d, &store, None).unwrap());
     assert!(nb().is_some(), "reset while stopped: withdrawn");
     clear();
-    assert!(!follow_site_password(&a, &d, &store).unwrap());
+    assert!(!follow_site_password(&a, &d, &store, None).unwrap());
     assert_eq!(nb(), None, "not withdrawn a second time");
     // Changed the one way: withdrawn there, and not again at the next start.
-    set_site_password(&a, &d, &store, "password-three").unwrap();
+    set_site_password(&a, &d, &store, "password-three", None).unwrap();
     assert!(nb().is_some());
     clear();
-    assert!(!follow_site_password(&a, &d, &store).unwrap());
+    assert!(!follow_site_password(&a, &d, &store, None).unwrap());
     assert_eq!(nb(), None, "the one way's change isn't withdrawn twice");
     // Reset from the command line keeping the tokens: nothing withdrawn, at this start
     // or the next; the choice is used once.
     crate::set_password_choosing(&d, "password-four", true).unwrap();
-    assert!(!follow_site_password(&a, &d, &store).unwrap());
+    assert!(!follow_site_password(&a, &d, &store, None).unwrap());
     assert_eq!(nb(), None, "kept");
     assert!(!d.join(crate::ADMIN_TOKENS_CHOICE).exists(), "used once");
-    assert!(!follow_site_password(&a, &d, &store).unwrap());
+    assert!(!follow_site_password(&a, &d, &store, None).unwrap());
     // Reset saying to remove them: withdrawn.
     crate::set_password_choosing(&d, "password-five", false).unwrap();
-    assert!(follow_site_password(&a, &d, &store).unwrap());
+    assert!(follow_site_password(&a, &d, &store, None).unwrap());
     assert!(nb().is_some(), "removed");
     clear();
     // The password file gone while stopped is a change too.
     std::fs::remove_file(d.join(crate::PASSWORD_FILE)).unwrap();
-    assert!(follow_site_password(&a, &d, &store).unwrap());
+    assert!(follow_site_password(&a, &d, &store, None).unwrap());
     // What is kept: the hash's digest, never the hash.
     crate::set_password(&d, "password-four").unwrap();
-    follow_site_password(&a, &d, &store).unwrap();
+    follow_site_password(&a, &d, &store, None).unwrap();
     let hash = crate::site_password_hash(&d).unwrap();
-    let kept: String = crate::site_state::load(&store, &d, PASSWORD_SEEN)
+    let kept: String = crate::site_state::load(&store, &d, PASSWORD_SEEN, None)
         .unwrap()
         .unwrap();
     assert_eq!(kept, idn_open_protocol::hash::sha256_hex(hash.as_bytes()));
@@ -237,7 +240,7 @@ fn a_site_password_set_while_stopped_withdraws_the_admins_tokens_at_the_start() 
 #[test]
 fn the_audit_keeps_who_did_what_without_secrets_newest_first() {
     let d = dir("audit");
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     u.audit(
         "sam",
         "10.0.0.5",
@@ -324,7 +327,7 @@ fn what_each_role_may_change() {
 #[ignore = "a profile"]
 fn request_costs() {
     let d = dir("bench");
-    let u = Users::new(&d);
+    let u = Users::new(&d, None);
     u.set("sam", Some("password1"), Some(Role::Operator))
         .unwrap();
     let t = std::time::Instant::now();
