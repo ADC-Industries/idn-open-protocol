@@ -40,7 +40,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // Voice's recordings kept in the folder alone or in a bucket: the store's copy of the
     // folder leaves them out (and takes out what it holds of them).
     let recordings = voice_recordings(&cfg)?;
-    store.files_skip(recordings.store.folders_left_out());
+    store.files_skip(recordings.folders_left_out(&cfg.dir));
     store.files_start(&cfg.dir)?;
     store.files_sync_every(cfg.dir.clone(), Duration::from_secs(30));
     crate::files::register(&cfg.dir, &store, log_name.clone());

@@ -119,7 +119,10 @@ export interface VoiceRecordingsOptions {
 
 /** How Voice's transcripts are made (`VoiceRecordingsOptions.transcripts`). */
 export interface VoiceTranscriptsOptions {
-  /** The folder the models are read from. Unset: `models` in the state folder. */
+  /**
+   * The folder the models are read from. Unset: `models` in the state folder. The
+   * store's copy of the state folder leaves the models' folder out.
+   */
   modelsDir?: string;
   /**
    * The program whisper runs in, at the lowest priority, so a transcript never takes
@@ -133,6 +136,11 @@ export interface VoiceTranscriptsOptions {
    * with no worker program. Default `false`.
    */
   inProcess?: boolean;
+  /**
+   * The CPU threads one transcript job uses, in the worker or in this process.
+   * Default `0`: all but two.
+   */
+  threads?: number;
 }
 
 /** A destination rclone serves for Voice's recordings (`VoiceRecordingsOptions.remote`). */

@@ -602,9 +602,13 @@ fn transcriber(
     set: &crate::link::server::VoiceTranscripts,
     dir: &std::path::Path,
 ) -> Result<Arc<dyn idn_voice::Transcriber>, String> {
-    let models = set.models_dir.clone().unwrap_or_else(|| dir.join("models"));
+    let models = set
+        .models_dir
+        .clone()
+        .unwrap_or_else(|| dir.join(crate::link::server::MODELS_FOLDER));
     let mut cfg = idn_captions::TranscribeConfig::new(models);
     cfg.engine.worker = set.worker.clone();
+    cfg.engine.threads = set.threads;
     if set.in_process {
         cfg.engine.priority = idn_captions::Priority::Normal;
     }

@@ -35,6 +35,25 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.44-Beta79] — 2026-12-21 (pre-release)
+
+### Added
+
+- **A thread count for transcripts of Voice's recordings**:
+  `voice_recordings.transcripts.threads` (the binding's
+  `voiceRecordings.transcripts.threads`; `IDN_VOICE_TRANSCRIPT_THREADS` for a Site
+  Manager program, the binding takes its options only): the CPU threads one job uses, in
+  the worker or in this process. Default 0: all but two of the CPUs the process may use
+  (a container's CPU limit counts), as before.
+
+### Fixed
+
+- With the Postgres store, the transcripts' models folder (`models` in the state folder,
+  or one set inside it) is left out of the store's copy of the state folder: a model
+  under 256 MB was copied into the database.
+- A channel test looked for a TCP listener by a port number another program could hold
+  at that moment, and failed by chance.
+
 ## [v0.4.43-Beta78] — 2026-12-21 (pre-release)
 
 ### Added

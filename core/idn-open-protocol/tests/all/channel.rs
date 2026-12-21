@@ -864,15 +864,9 @@ fn tcp_off_means_no_listener_and_no_fallback() {
         app(&site, "nb"),
     )
     .unwrap();
+    // No listener of B's own. (Not looked for by connecting to B's UDP port number over
+    // TCP: another program on this machine may listen on that number by chance.)
     assert_eq!(b.tcp_port(), None);
-    assert!(
-        std::net::TcpStream::connect_timeout(
-            &([127, 0, 0, 1], b.port()).into(),
-            Duration::from_secs(1)
-        )
-        .is_err(),
-        "no TCP listener"
-    );
     let (fa, fb) = (ea.fingerprint(), eb.fingerprint());
     sees(&a, &fb);
     sees(&b, &fa);

@@ -1264,6 +1264,11 @@ pub const ALL: &[Switch] = &[
         "IDN Voice at the Site Manager: the folder whisper's models for transcripts are read from (default: models in the state folder)",
     ),
     s(
+        "IDN_VOICE_TRANSCRIPT_THREADS",
+        Value,
+        "IDN Voice at the Site Manager: the CPU threads one transcript job uses (default 0: all but two)",
+    ),
+    s(
         "IDN_VOICE_TRANSCRIPT_WORKER",
         Value,
         "IDN Voice at the Site Manager: the program whisper runs in for transcripts (default: looked for beside this one)",

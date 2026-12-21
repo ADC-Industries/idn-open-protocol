@@ -389,7 +389,7 @@ fn open_store(cfg: &Config, given: Option<(Store, Backend)>) -> io::Result<(Stor
             let store = Store::open(&backend)?;
             // Voice's recordings kept in the folder alone or in a bucket: the store's copy
             // of the folder leaves them out (and takes out what it holds of them).
-            store.files_skip(cfg.voice_recordings.store.folders_left_out());
+            store.files_skip(cfg.voice_recordings.folders_left_out(&cfg.data_dir));
             store.files_start(&cfg.data_dir)?;
             (store, backend, true)
         }

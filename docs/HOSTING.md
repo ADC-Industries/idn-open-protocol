@@ -147,8 +147,10 @@ component reads the same variables. The Node.js binding takes the same as
 `voiceRecordings` (`{ store, s3: { endpoint, region, bucket, prefix, site, accessKey,
 secretKey, pathStyle, ca, uploads, retryMinS, retryMaxS, timeoutS, deleteTries } }`, or
 `{ store: 'remote', remote: { to, bucket, prefix, site, … } }`; and `transcripts:
-{ modelsDir, worker, inProcess }` for transcripts on request, whose environment variables
-are `IDN_VOICE_TRANSCRIPT_MODELS`, `_WORKER` and `_IN_PROCESS`),
+{ modelsDir, worker, inProcess, threads }` for transcripts on request; a Site Manager
+program reads the same from `IDN_VOICE_TRANSCRIPT_MODELS`, `_WORKER`, `_IN_PROCESS` and
+`_THREADS`, which the binding does not read; the
+models' folder is left out of a Postgres store's copy of the state folder),
 checked by its
 constructor.
 

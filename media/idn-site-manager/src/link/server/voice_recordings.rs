@@ -15,6 +15,9 @@ pub const VOICE_REC_FOLDER: &str = "voice/rec";
 /// rclone's work files for a destination it serves ([`RecordingsStore::Remote`]), under
 /// the state folder.
 pub const VOICE_REC_WORK: &str = "voice/rec-store";
+/// The folder under the state folder the transcripts' models are read from unless one is
+/// set ([`VoiceTranscripts::models_dir`]).
+pub const MODELS_FOLDER: &str = "models";
 
 /// Where Voice's recordings are kept ([`Config::voice_recordings`](super::Config)).
 #[derive(Debug, Clone, Default)]
@@ -24,6 +27,17 @@ pub struct VoiceRecordings {
     pub store: RecordingsStore,
     /// How transcripts of them are made on request.
     pub transcripts: VoiceTranscripts,
+}
+
+impl VoiceRecordings {
+    /// The folders under the state folder `dir` the store's copy of it leaves out: the
+    /// store's own ([`RecordingsStore::folders_left_out`]) and the models' folder
+    /// ([`VoiceTranscripts::folder_left_out`]).
+    pub fn folders_left_out(&self, dir: &std::path::Path) -> Vec<String> {
+        let mut out = self.store.folders_left_out();
+        out.extend(self.transcripts.folder_left_out(dir));
+        out
+    }
 }
 
 /// How transcripts of Voice's recordings are made on request (§V.7): by whisper on this
@@ -38,12 +52,16 @@ pub struct VoiceTranscripts {
     pub worker: Option<std::path::PathBuf>,
     /// whisper runs in this process, at normal priority, with no worker program.
     pub in_process: bool,
+    /// The CPU threads one transcript job uses, in the worker or in this process; 0 (the
+    /// default): all but two.
+    pub threads: usize,
 }
 
 impl VoiceTranscripts {
     /// These settings from the environment: `IDN_VOICE_TRANSCRIPT_MODELS` (the models'
-    /// folder), `IDN_VOICE_TRANSCRIPT_WORKER` (the worker program) and
-    /// `IDN_VOICE_TRANSCRIPT_IN_PROCESS` (`on`: no worker).
+    /// folder), `IDN_VOICE_TRANSCRIPT_WORKER` (the worker program),
+    /// `IDN_VOICE_TRANSCRIPT_IN_PROCESS` (`on`: no worker) and
+    /// `IDN_VOICE_TRANSCRIPT_THREADS` (a job's CPU threads; not a number: the default).
     pub fn from_env() -> VoiceTranscripts {
         let var = idn_common::switches::value;
         let path = |name: &str| {
@@ -57,6 +75,22 @@ impl VoiceTranscripts {
             worker: path("IDN_VOICE_TRANSCRIPT_WORKER"),
             in_process: var("IDN_VOICE_TRANSCRIPT_IN_PROCESS")
                 .is_some_and(|v| idn_common::text::parse_on_off(&v) == Some(true)),
+            threads: var("IDN_VOICE_TRANSCRIPT_THREADS")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0),
+        }
+    }
+
+    /// The folder under the state folder the store's copy of it leaves out for the
+    /// models: the default one ([`MODELS_FOLDER`]), or the one set when it is inside
+    /// `dir`. Models are large files put there by hand, never the store's to keep.
+    pub fn folder_left_out(&self, dir: &std::path::Path) -> Option<String> {
+        match &self.models_dir {
+            None => Some(MODELS_FOLDER.to_owned()),
+            Some(set) => {
+                let rel = set.strip_prefix(dir).ok()?.to_str()?.replace('\\', "/");
+                (!rel.is_empty()).then_some(rel)
+            }
         }
     }
 }
@@ -502,6 +536,8 @@ pub struct TranscriptsSet {
     /// [`VoiceTranscripts::in_process`].
     #[serde(alias = "inProcess")]
     pub in_process: Option<bool>,
+    /// [`VoiceTranscripts::threads`].
+    pub threads: Option<usize>,
 }
 
 /// [`RemoteSettings`] as JSON: `to` the destination (`{"kind": "drive" | "smb" |
@@ -662,6 +698,9 @@ impl VoiceRecordingsSet {
             }
             if let Some(v) = t.in_process {
                 to.transcripts.in_process = v;
+            }
+            if let Some(v) = t.threads {
+                to.transcripts.threads = v;
             }
         }
         match (self.store, &self.remote) {
@@ -948,6 +987,37 @@ mod tests {
 
     /// The JSON form: both spellings, the defaults kept for what is left out, an unknown
     /// store or key refused as read.
+    #[test]
+    fn the_models_folder_is_left_out_of_the_stores_copy() {
+        let dir = std::path::Path::new("/state");
+        let mut v = VoiceRecordings::default();
+        assert!(v.folders_left_out(dir).contains(&"models".to_owned()));
+        // One set inside the state folder is left out by its own name; one outside it
+        // was never in the copy.
+        v.transcripts.models_dir = Some(dir.join("speech").join("m"));
+        let out = v.folders_left_out(dir);
+        assert!(out.contains(&"speech/m".to_owned()), "{out:?}");
+        assert!(!out.contains(&"models".to_owned()), "{out:?}");
+        v.transcripts.models_dir = Some("/elsewhere/models".into());
+        assert_eq!(v.folders_left_out(dir), v.store.folders_left_out());
+        v.transcripts.models_dir = Some(dir.to_owned());
+        assert_eq!(v.folders_left_out(dir), v.store.folders_left_out());
+    }
+
+    #[test]
+    fn a_jobs_threads_are_set_and_kept() {
+        let mut v = VoiceRecordings::default();
+        assert_eq!(v.transcripts.threads, 0);
+        let set: VoiceRecordingsSet =
+            serde_json::from_str(r#"{"transcripts": {"threads": 4}}"#).unwrap();
+        set.apply(&mut v).unwrap();
+        assert_eq!(v.transcripts.threads, 4);
+        let set: VoiceRecordingsSet =
+            serde_json::from_str(r#"{"transcripts": {"inProcess": true}}"#).unwrap();
+        set.apply(&mut v).unwrap();
+        assert_eq!((v.transcripts.threads, v.transcripts.in_process), (4, true));
+    }
+
     #[test]
     fn the_json_form_sets_the_store() {
         let set: VoiceRecordingsSet = serde_json::from_value(serde_json::json!({
