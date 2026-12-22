@@ -438,3 +438,79 @@ fn rclones_answers_read() {
     compare(&mut cc, &got, None, &sums, false);
     assert!(cc.ok());
 }
+
+/// [`verify`] of the folder `root`: by this crate's own code, with no rclone.
+fn run_own(d: &Path, root: &Path, only: &Only, stop: &AtomicBool) -> Report {
+    verify(
+        &d.join("work"),
+        &remote(root),
+        "IDN",
+        "",
+        only,
+        stop,
+        &mut |_, _, _| {},
+    )
+}
+
+#[test]
+fn a_folder_is_checked_without_rclone() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-own");
+    let root = d.join("remote");
+    let lib = two_copies(&root);
+    // (A file a copy cut short left half written: no file of the copy.)
+    put(&root, &format!("{lib}/big.mov.partial"), b"ha");
+    let stop = AtomicBool::new(false);
+    let rep = run_own(&d, &root, &Only::default(), &stop);
+    assert!(rep.ok(), "{}", rep.to_json());
+    assert_eq!(rep.copies.len(), 2);
+    let c = rep.copies.iter().find(|c| c.job == "library").unwrap();
+    assert!(c.index);
+    assert_eq!(c.folder, "IDN/library/Stage PC (3fa9c1)");
+    assert_eq!((c.files, c.listed, c.checked), (3, 2, 3));
+    let site = rep.copies.iter().find(|c| c.job == "site").unwrap();
+    assert_eq!((site.index, site.files, site.checked), (false, 1, 1));
+    // Only one job's, one machine's.
+    let only = Only {
+        job: "site".into(),
+        machine: "Site Manager (aaaaaa)".into(),
+    };
+    assert_eq!(run_own(&d, &root, &only, &stop).copies.len(), 1);
+    let only = Only {
+        job: "site".into(),
+        machine: "Other".into(),
+    };
+    let rep = run_own(&d, &root, &only, &stop);
+    assert!(rep.error.contains("no copy found"), "{}", rep.error);
+}
+
+#[test]
+fn a_folders_missing_and_changed_files_are_named_without_rclone() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-own-bad");
+    let root = d.join("remote");
+    let lib = two_copies(&root);
+    std::fs::remove_file(root.join(&lib).join("songs/a.wav")).unwrap();
+    // (The same size, other bytes: only the hash tells.)
+    put(&root, &format!("{lib}/intro.mp4"), b"other bytes");
+    let stop = AtomicBool::new(false);
+    let rep = run_own(&d, &root, &Only::default(), &stop);
+    assert!(!rep.ok());
+    let c = rep.copies.iter().find(|c| c.job == "library").unwrap();
+    assert_eq!(c.missing, ["songs/a.wav"]);
+    assert_eq!(c.mismatched, ["intro.mp4"]);
+    assert!(c.unreadable.is_empty());
+    // An index that can't be read fails its copy; its files are still read back.
+    put(&root, &format!("{lib}/{READABLE_INDEX}"), b"{not json");
+    let rep = run_own(&d, &root, &Only::default(), &stop);
+    let c = rep.copies.iter().find(|c| c.job == "library").unwrap();
+    assert!(c.error.contains("index"), "{}", c.error);
+    assert_eq!(c.checked, 2);
+    // Stopped: nothing checked.
+    stop.store(true, Ordering::Relaxed);
+    let rep = run_own(&d, &root, &Only::default(), &stop);
+    assert!(rep.stopped && rep.copies.is_empty());
+    // A folder that isn't there: no copy found, nothing made.
+    stop.store(false, Ordering::Relaxed);
+    let rep = run_own(&d, &d.join("nowhere"), &Only::default(), &stop);
+    assert!(!rep.ok() && !rep.error.is_empty(), "{}", rep.to_json());
+    assert!(!d.join("nowhere").exists());
+}

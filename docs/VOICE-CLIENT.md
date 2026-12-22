@@ -688,7 +688,7 @@ the bucket). Where the sound is kept is the host's setting, one of four:
 | `database` (the default) | a file `<data>/voice/rec/ID.vfr` | yes, with the other state files (with a database store; else the folder is the store) |
 | `folder` | the same file | no: `voice/rec/` is left out, and what the database held of it is taken out at its next pass |
 | `s3` | an S3-compatible bucket (Garage, MinIO, AWS S3) | no, as `folder` |
-| `remote` | a Google Drive, an SMB share or a folder, which rclone serves as a bucket on this machine only; the recordings lie there as plain `.opus` files | no, as `folder` |
+| `remote` | a Google Drive (its own or a shared drive) or an SMB share, which rclone serves as a bucket on this machine only, or a folder, written directly with no rclone program; the recordings lie there as plain `.opus` files | no, as `folder` |
 
 With `s3` or `remote`, a talk still records to `voice/rec/ID.vfr`; once it has ended and its entry is
 written, the file is made into an Ogg Opus file and sent to the bucket, and the file is

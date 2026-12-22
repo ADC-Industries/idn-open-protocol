@@ -1,6 +1,7 @@
 //! A small client for S3-compatible object stores (AWS S3, Garage, MinIO, Backblaze B2,
-//! Cloudflare R2): objects put, read whole or in ranges, deleted and listed, and large
-//! files sent in parts and fetched in ranges, so nothing large is ever held in memory.
+//! Cloudflare R2): objects put, read whole, in ranges or as they come, copied, deleted
+//! and listed, and large files sent in parts and fetched as they come, so nothing large
+//! is ever held in memory.
 //!
 //! Requests are signed with AWS Signature Version 4 and carry the payload's SHA-256;
 //! none of the newer checksum headers are sent (some stores refuse them). Blocking: one
@@ -23,6 +24,7 @@
 //! ```
 
 mod sign;
+mod wire;
 
 use std::fmt;
 use std::fs::File;
@@ -47,7 +49,8 @@ pub struct Settings {
     pub path_style: bool,
     /// A PEM file of an authority to trust for the endpoint beside the web's own.
     pub ca: Option<PathBuf>,
-    /// How long one request may take.
+    /// How long one request may take; for a large object sent or read as it comes, how
+    /// long it may go with nothing moving.
     pub timeout: Duration,
     /// The size of a part when a file is sent in parts, in MiB (5 at least, a store's
     /// rule; at most 64).
@@ -92,6 +95,23 @@ impl fmt::Debug for Settings {
 pub struct Object {
     pub key: String,
     pub size: u64,
+    /// When it was last written, in seconds since 1970 (UTC); `None` when the store
+    /// didn't say, or said it in a form not understood.
+    pub modified: Option<u64>,
+    /// Its entity tag as the store says it, without quotes (for an object put in one
+    /// request, most stores give its MD5 in hex); empty when the store said none.
+    pub etag: String,
+}
+
+/// An object's size, time and tag, as asked of the store ([`Client::head_object`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    pub size: u64,
+    /// When it was last written, in seconds since 1970 (UTC); `None` when the store
+    /// didn't say, or said it in a form not understood.
+    pub modified: Option<u64>,
+    /// Its entity tag, without quotes; empty when the store said none.
+    pub etag: String,
 }
 
 /// A store's refusal: its HTTP status and, when it said one, its error code
@@ -129,8 +149,9 @@ fn bad(m: impl fmt::Display) -> io::Error {
 /// ranges ([`Client::get_range`], [`Client::get_to_file`]).
 pub const GET_MAX: usize = 64 << 20;
 
-/// The size of a range when a file is fetched in ranges.
-const RANGE: u64 = 8 << 20;
+/// The largest object copied in one request ([`Client::copy`]); a larger one is copied in
+/// parts.
+const COPY_MAX: u64 = 5 << 30;
 
 /// A client for one bucket.
 #[derive(Clone)]
@@ -142,6 +163,7 @@ pub struct Client {
     host: String,
     /// The path before a key: `/bucket/` (path-style) or `/`.
     root: String,
+    /// The TLS settings for an `https` endpoint; `None`: `http`.
     tls: Option<Arc<rustls::ClientConfig>>,
 }
 
@@ -197,7 +219,8 @@ impl Client {
             return Err(bad("timeout: a second at least"));
         }
         let tls = match &set.ca {
-            Some(file) if scheme == "https" => {
+            _ if scheme != "https" => None,
+            Some(file) => {
                 let pem = std::fs::read(file).map_err(|e| {
                     io::Error::new(
                         e.kind(),
@@ -206,7 +229,7 @@ impl Client {
                 })?;
                 Some(Arc::new(idn_web::httpc::client_config_with_ca(&pem)?))
             }
-            _ => None,
+            None => Some(Arc::new(idn_web::httpc::client_config(false)?)),
         };
         let (host, root) = if set.path_style {
             (authority.to_owned(), format!("/{}/", set.bucket))
@@ -248,6 +271,50 @@ impl Client {
             .map_or(0, |d| d.as_secs())
     }
 
+    /// A request signed: its path and query as sent (`/bucket/key?a=b`), and the headers
+    /// to send with it (`Host` left out: the connection's own to send, as the address
+    /// says it).
+    fn signed(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(&str, &str)],
+        payload_hash: &str,
+    ) -> io::Result<(String, Vec<(String, String)>)> {
+        if key.chars().any(char::is_control) {
+            return Err(bad("a key can't hold control characters"));
+        }
+        let path = format!("{}{}", self.root, sign::encode(key, true));
+        let query = sign::query(query);
+        let unix = Self::now();
+        let (_, time) = sign::stamps(unix);
+        let mut signed: Vec<(&str, &str)> = vec![
+            ("host", self.host.as_str()),
+            ("x-amz-content-sha256", payload_hash),
+            ("x-amz-date", time.as_str()),
+        ];
+        signed.extend_from_slice(extra);
+        let authorization = sign::Signer {
+            access_key: self.set.access_key.trim(),
+            secret_key: &self.set.secret_key,
+            region: self.set.region.trim(),
+        }
+        .authorization(method, &path, &query, &signed, payload_hash, unix);
+        let mut headers: Vec<(String, String)> = signed
+            .iter()
+            .filter(|(k, _)| *k != "host")
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        headers.push(("Authorization".into(), authorization));
+        let target = if query.is_empty() {
+            path
+        } else {
+            format!("{path}?{query}")
+        };
+        Ok((target, headers))
+    }
+
     /// One signed request: the answer, whatever its status.
     fn send(
         &self,
@@ -258,38 +325,9 @@ impl Client {
         body: Option<&[u8]>,
         limit: usize,
     ) -> io::Result<idn_web::httpc::Answer> {
-        if key.chars().any(char::is_control) {
-            return Err(bad("a key can't hold control characters"));
-        }
-        let path = format!("{}{}", self.root, sign::encode(key, true));
-        let query = sign::query(query);
         let payload_hash = sign::sha256_hex(body.unwrap_or_default());
-        let unix = Self::now();
-        let (_, time) = sign::stamps(unix);
-        let mut signed: Vec<(&str, &str)> = vec![
-            ("host", &self.host),
-            ("x-amz-content-sha256", &payload_hash),
-            ("x-amz-date", &time),
-        ];
-        signed.extend_from_slice(extra);
-        let authorization = sign::Signer {
-            access_key: self.set.access_key.trim(),
-            secret_key: &self.set.secret_key,
-            region: self.set.region.trim(),
-        }
-        .authorization(method, &path, &query, &signed, &payload_hash, unix);
-        // (`Host` is the client's own to send: it is the address's.)
-        let mut headers: Vec<(String, String)> = signed
-            .iter()
-            .filter(|(k, _)| *k != "host")
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        headers.push(("Authorization".into(), authorization));
-        let url = if query.is_empty() {
-            format!("{}{path}", self.base)
-        } else {
-            format!("{}{path}?{query}", self.base)
-        };
+        let (target, headers) = self.signed(method, key, query, extra, &payload_hash)?;
+        let url = format!("{}{target}", self.base);
         idn_web::httpc::request_full(
             method,
             &url,
@@ -300,6 +338,38 @@ impl Client {
             limit,
         )
         .map_err(|e| io::Error::new(e.kind(), format!("object store: {e}")))
+    }
+
+    /// One signed request whose body is sent a slice at a time (`sent` told each slice's
+    /// bytes as it goes, its error ending the request) and whose answer's body is left to
+    /// be read as it comes.
+    fn open(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+        sent: &mut dyn FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<wire::Answer> {
+        let payload_hash = sign::sha256_hex(body.unwrap_or_default());
+        let (target, headers) = self.signed(method, key, query, extra, &payload_hash)?;
+        let mut head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: idn-open-protocol\r\nConnection: close\r\n",
+            self.host
+        );
+        for (k, v) in &headers {
+            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+                return Err(bad("a header can't hold a line break"));
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let to = wire::To {
+            authority: &self.host,
+            tls: self.tls.as_ref(),
+            timeout: self.set.timeout,
+        };
+        wire::exchange(&to, &head, body, sent)
     }
 
     /// The error for an answer that isn't a success.
@@ -390,17 +460,60 @@ impl Client {
         }
     }
 
+    /// Reads the object at `key` as it comes, each piece handed to `sink` in turn (up to
+    /// 64 KiB at a time; the object is never held whole, whatever its size): the bytes
+    /// read, or `None` when there is no such object (`sink` never called). An error from
+    /// `sink` stops the read there and is returned as it is; a read cut short is an error
+    /// (of kind `UnexpectedEof` when the connection ended early), after `sink` has had
+    /// what came.
+    pub fn get_stream(
+        &self,
+        key: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        let a = self.open("GET", key, &[], &[], None, &mut |_| Ok(()))?;
+        if a.status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&a.status) {
+            return Err(Self::refused(&a.small(1 << 16)?));
+        }
+        let mut body = a.body;
+        let mut buf = vec![0u8; wire::STEP];
+        let mut got = 0u64;
+        loop {
+            let n = match body.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            sink(&buf[..n])?;
+            got += n as u64;
+        }
+        Ok(Some(got))
+    }
+
     /// The size of the object at `key`; `None` when there is none.
     pub fn head(&self, key: &str) -> io::Result<Option<u64>> {
+        Ok(self.head_object(key)?.map(|h| h.size))
+    }
+
+    /// The size, time and tag of the object at `key`; `None` when there is none.
+    pub fn head_object(&self, key: &str) -> io::Result<Option<Head>> {
+        match self.head_answer(key)? {
+            Some(a) => head_of(&a).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The store's answer to a `HEAD` of `key`, when there is such an object.
+    fn head_answer(&self, key: &str) -> io::Result<Option<idn_web::httpc::Answer>> {
         let a = self.send("HEAD", key, &[], &[], None, 1 << 16)?;
         if a.status == 404 {
             return Ok(None);
         }
-        let a = Self::ok(a)?;
-        a.header("content-length")
-            .and_then(|n| n.parse().ok())
-            .map(Some)
-            .ok_or_else(|| bad("the store's answer names no size"))
+        Self::ok(a).map(Some)
     }
 
     /// Deletes the object at `key`; one that isn't there is no error. In a bucket that
@@ -414,6 +527,100 @@ impl Client {
         Self::ok(a).map(|_| ())
     }
 
+    /// Copies the object at `from_key` to `to_key` inside the bucket, by the store itself
+    /// (nothing passes through here), replacing what was at `to_key`; its type and
+    /// metadata go with it. Up to 5 GiB in one request; a larger object in parts of
+    /// [`Settings::part_mb`] (larger when that would need more than 10,000), withdrawn when
+    /// one fails, and each copied only while the source is still the object first
+    /// asked for. No object at `from_key`: an error of kind `NotFound`.
+    pub fn copy(&self, from_key: &str, to_key: &str) -> io::Result<()> {
+        self.copy_with(from_key, to_key, COPY_MAX)
+    }
+
+    /// [`Client::copy`], in parts above `single_max` bytes.
+    fn copy_with(&self, from_key: &str, to_key: &str, single_max: u64) -> io::Result<()> {
+        let Some(a) = self.head_answer(from_key)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "object store: there is no object to copy",
+            ));
+        };
+        let head = head_of(&a)?;
+        if from_key == to_key {
+            return Ok(());
+        }
+        let source = copy_source(&self.set.bucket, from_key);
+        if head.size <= single_max {
+            let a = Self::ok(self.send(
+                "PUT",
+                to_key,
+                &[],
+                &[("x-amz-copy-source", source.as_str())],
+                Some(&[]),
+                1 << 20,
+            )?)?;
+            return Self::no_error_in(&a);
+        }
+        // (A copy in parts takes none of the source's type and metadata by itself.)
+        let carried: Vec<(&str, &str)> = a
+            .headers
+            .iter()
+            .filter(|(k, _)| {
+                k.starts_with("x-amz-meta-")
+                    || [
+                        "content-type",
+                        "content-encoding",
+                        "content-disposition",
+                        "content-language",
+                        "cache-control",
+                    ]
+                    .contains(&k.as_str())
+            })
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let id = self.start_upload(to_key, &carried)?;
+        let part = copy_part_size(self.set.part_mb, head.size);
+        let copied = self.copy_parts(&source, to_key, &id, &head, part);
+        if copied.is_err() {
+            self.abort_upload(to_key, &id);
+        }
+        copied
+    }
+
+    fn copy_parts(
+        &self,
+        source: &str,
+        to_key: &str,
+        id: &str,
+        head: &Head,
+        part: u64,
+    ) -> io::Result<()> {
+        let quoted = format!("\"{}\"", head.etag);
+        let mut tags: Vec<String> = Vec::new();
+        let mut start = 0u64;
+        while start < head.size {
+            let end = (start + part).min(head.size) - 1;
+            let range = format!("bytes={start}-{end}");
+            let number = (tags.len() + 1).to_string();
+            let q = [("partNumber", number.as_str()), ("uploadId", id)];
+            let mut extra = vec![
+                ("x-amz-copy-source", source),
+                ("x-amz-copy-source-range", range.as_str()),
+            ];
+            if !head.etag.is_empty() {
+                extra.push(("x-amz-copy-source-if-match", quoted.as_str()));
+            }
+            let a = Self::ok(self.send("PUT", to_key, &q, &extra, Some(&[]), 1 << 20)?)?;
+            Self::no_error_in(&a)?;
+            let etag = tag(&String::from_utf8_lossy(&a.body), "ETag")
+                .map(unescape)
+                .ok_or_else(|| bad("the store's answer names no tag for a copied part"))?;
+            tags.push(etag);
+            start = end + 1;
+        }
+        self.finish_upload(to_key, id, &tags)
+    }
+
     /// One page of the objects whose keys start with `prefix`, in key order: up to `max`
     /// (1000 at most), and the token for the next page when there is more.
     pub fn list_page(
@@ -422,6 +629,18 @@ impl Client {
         token: Option<&str>,
         max: u32,
     ) -> io::Result<(Vec<Object>, Option<String>)> {
+        let page = self.list_request(prefix, token, max, false)?;
+        Ok((page.objects, page.next))
+    }
+
+    /// One page of a listing, as the store said it; `folders`: with `/` as the delimiter.
+    fn list_request(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+        max: u32,
+        folders: bool,
+    ) -> io::Result<Page> {
         let max = max.clamp(1, 1000).to_string();
         let mut q = vec![("list-type", "2"), ("max-keys", max.as_str())];
         if !prefix.is_empty() {
@@ -430,24 +649,11 @@ impl Client {
         if let Some(t) = token {
             q.push(("continuation-token", t));
         }
-        let a = Self::ok(self.send("GET", "", &q, &[], None, 8 << 20)?)?;
-        let text = String::from_utf8_lossy(&a.body);
-        let mut out = Vec::new();
-        let mut rest: &str = &text;
-        while let Some((item, after)) = block(rest, "Contents") {
-            if let (Some(key), Some(size)) = (tag(item, "Key"), tag(item, "Size")) {
-                out.push(Object {
-                    key: unescape(key),
-                    size: size.trim().parse().unwrap_or(0),
-                });
-            }
-            rest = after;
+        if folders {
+            q.push(("delimiter", "/"));
         }
-        let more = tag(&text, "IsTruncated").is_some_and(|t| t.trim() == "true");
-        let next = more
-            .then(|| tag(&text, "NextContinuationToken").map(unescape))
-            .flatten();
-        Ok((out, next))
+        let a = Self::ok(self.send("GET", "", &q, &[], None, 8 << 20)?)?;
+        Ok(parse_list(&String::from_utf8_lossy(&a.body)))
     }
 
     /// Every object whose key starts with `prefix`, in key order (`limit` at most).
@@ -468,11 +674,54 @@ impl Client {
         }
     }
 
+    /// Every object whose key starts with `prefix`, in key order, each handed to `each`
+    /// as the pages come (none held beyond its page). An error from `each` stops the
+    /// listing there and is returned.
+    pub fn list_all(
+        &self,
+        prefix: &str,
+        each: &mut dyn FnMut(Object) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut token: Option<String> = None;
+        loop {
+            let (page, next) = self.list_page(prefix, token.as_deref(), 1000)?;
+            for o in page {
+                each(o)?;
+            }
+            match next {
+                Some(t) => token = Some(t),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// The names of the folders directly under `prefix`, in key order: the next part of
+    /// every key under it that has a `/` after it (`a/b/c.opus` under `a` gives `b`).
+    /// `prefix` is a folder with or without its trailing `/` (`a/b` and `a/b/` alike);
+    /// empty: the bucket's top. Names come without the prefix and without a trailing `/`.
+    pub fn list_folders(&self, prefix: &str) -> io::Result<Vec<String>> {
+        let under = folder_prefix(prefix);
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let page = self.list_request(&under, token.as_deref(), 1000, true)?;
+            out.extend(page.folders.iter().filter_map(|f| folder_name(&under, f)));
+            match page.next {
+                Some(t) => token = Some(t),
+                None => return Ok(out),
+            }
+        }
+    }
+
     /// Puts the file at `path` at `key`: in one request when it is no larger than a part
     /// ([`Settings::part_mb`]), else in parts, each read and sent in turn (an upload that
-    /// fails is withdrawn, so no parts are left to pay for). `progress` is told the bytes
-    /// sent so far and the file's size; returning `false` stops the upload (an error of
-    /// kind `Interrupted`).
+    /// fails is withdrawn, so no parts are left to pay for).
+    ///
+    /// `progress` is told the bytes sent so far and the file's size, on this thread, as
+    /// the bytes go: after every 64 KiB sent, and once more for an empty file. A caller
+    /// that waits inside it slows the upload down by as much (the bytes since its last
+    /// call, over the time it allows for them, set the pace). Returning `false` stops the
+    /// upload: an error of kind `Interrupted`, and nothing is left at `key` from it.
     pub fn put_file(
         &self,
         key: &str,
@@ -483,31 +732,49 @@ impl Client {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
         let part = u64::from(self.set.part_mb) << 20;
-        if size <= part {
-            let mut body = Vec::with_capacity(size as usize);
-            file.read_to_end(&mut body)?;
-            self.put(key, &body, content_type)?;
-            progress(size, size);
-            return Ok(());
-        }
-        if size.div_ceil(part) > 10_000 {
-            return Err(bad("the file needs more than 10,000 parts: raise part_mb"));
-        }
         let extra: &[(&str, &str)] = if content_type.is_empty() {
             &[]
         } else {
             &[("content-type", content_type)]
         };
-        let a = Self::ok(self.send("POST", key, &[("uploads", "")], extra, Some(&[]), 1 << 20)?)?;
-        let id = tag(&String::from_utf8_lossy(&a.body), "UploadId")
-            .map(unescape)
-            .ok_or_else(|| bad("the store's answer names no upload"))?;
+        if size <= part {
+            let mut body = Vec::with_capacity(size as usize);
+            file.read_to_end(&mut body)?;
+            let size = body.len() as u64;
+            let mut done = 0u64;
+            let a = self.open("PUT", key, &[], extra, Some(&body), &mut |n| {
+                done += n as u64;
+                go_on(progress(done, size), "upload")
+            })?;
+            Self::ok(a.small(1 << 20)?)?;
+            if size == 0 {
+                progress(0, 0);
+            }
+            return Ok(());
+        }
+        if size.div_ceil(part) > 10_000 {
+            return Err(bad("the file needs more than 10,000 parts: raise part_mb"));
+        }
+        let id = self.start_upload(key, extra)?;
         let sent = self.send_parts(key, &id, &mut file, size, part, progress);
         if sent.is_err() {
-            // (Its parts would be kept, and charged for, until withdrawn.)
-            let _ = self.send("DELETE", key, &[("uploadId", &id)], &[], None, 1 << 20);
+            self.abort_upload(key, &id);
         }
         sent
+    }
+
+    /// Starts an upload in parts at `key` (`extra`: its type and metadata): its id.
+    fn start_upload(&self, key: &str, extra: &[(&str, &str)]) -> io::Result<String> {
+        let a = Self::ok(self.send("POST", key, &[("uploads", "")], extra, Some(&[]), 1 << 20)?)?;
+        tag(&String::from_utf8_lossy(&a.body), "UploadId")
+            .map(unescape)
+            .ok_or_else(|| bad("the store's answer names no upload"))
+    }
+
+    /// Withdraws an upload in parts (its parts would be kept, and charged for, until
+    /// then). Best effort: it is already failing.
+    fn abort_upload(&self, key: &str, id: &str) {
+        let _ = self.send("DELETE", key, &[("uploadId", id)], &[], None, 1 << 20);
     }
 
     fn send_parts(
@@ -527,19 +794,23 @@ impl Client {
             file.read_exact(&mut buf[..n])?;
             let number = (tags.len() + 1).to_string();
             let q = [("partNumber", number.as_str()), ("uploadId", id)];
-            let a = Self::ok(self.send("PUT", key, &q, &[], Some(&buf[..n]), 1 << 20)?)?;
+            let mut moved = done;
+            let a = self.open("PUT", key, &q, &[], Some(&buf[..n]), &mut |m| {
+                moved += m as u64;
+                go_on(progress(moved, size), "upload")
+            })?;
+            let a = Self::ok(a.small(1 << 20)?)?;
             let etag = a
                 .header("etag")
                 .ok_or_else(|| bad("the store's answer names no tag for a part"))?;
             tags.push(etag.to_owned());
             done += n as u64;
-            if !progress(done, size) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "object store: the upload was stopped",
-                ));
-            }
         }
+        self.finish_upload(key, id, &tags)
+    }
+
+    /// Ends an upload in parts: the object is whole at `key`.
+    fn finish_upload(&self, key: &str, id: &str, tags: &[String]) -> io::Result<()> {
         let mut xml = String::from("<CompleteMultipartUpload>");
         for (i, t) in tags.iter().enumerate() {
             xml.push_str(&format!(
@@ -557,31 +828,42 @@ impl Client {
             Some(xml.as_bytes()),
             1 << 20,
         )?)?;
-        // (A store may answer 200 and say the failure in the body.)
+        Self::no_error_in(&a)
+    }
+
+    /// A failure a store said in the body of a success (`200`, then `<Error>`), as a
+    /// completed upload's or a copy's answer can.
+    fn no_error_in(a: &idn_web::httpc::Answer) -> io::Result<()> {
         let text = String::from_utf8_lossy(&a.body);
         if text.contains("<Error>") {
             return Err(io::Error::other(Refusal {
                 status: a.status,
-                code: tag(&text, "Code").map(str::to_owned),
+                code: tag(&text, "Code").map(|c| c.chars().take(64).collect()),
             }));
         }
         Ok(())
     }
 
-    /// Fetches the object at `key` into the file at `path`, in ranges: `false` when there
-    /// is no such object (nothing is written). It is written beside `path` as
+    /// Fetches the object at `key` into the file at `path`, as it comes: `false` when
+    /// there is no such object (nothing is written). It is written beside `path` as
     /// `NAME.part` and moved into place when whole, so a reader never sees half of it; a
-    /// `.part` left by an earlier try is carried on from where it stopped. `progress` as
-    /// for [`Client::put_file`].
+    /// `.part` left by an earlier try is carried on from where it stopped. An object
+    /// replaced while it is fetched is an error, and its `.part` is removed.
+    ///
+    /// `progress` is told the bytes in the file so far and the object's size, on this
+    /// thread, as the bytes come: at least once for every 128 KiB (about every 64 KiB).
+    /// A caller that waits inside it slows the fetch down by as much. Returning `false`
+    /// stops the fetch: an error of kind `Interrupted`, the `.part` kept to carry on from.
     pub fn get_to_file(
         &self,
         key: &str,
         path: &Path,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
-        let Some(size) = self.head(key)? else {
+        let Some(head) = self.head_object(key)? else {
             return Ok(false);
         };
+        let size = head.size;
         let mut name = path
             .file_name()
             .ok_or_else(|| bad("the file to write has no name"))?
@@ -599,28 +881,89 @@ impl Client {
             done = 0;
         }
         out.seek(SeekFrom::Start(done))?;
-        while done < size {
-            let Some((bytes, now_size)) = self.get_range(key, done, RANGE)? else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "object store: the object went while it was fetched",
-                ));
-            };
-            if now_size != size || bytes.is_empty() {
-                // (Replaced meanwhile: what was fetched is of another object.)
-                drop(out);
-                let _ = std::fs::remove_file(&part);
-                return Err(io::Error::other(
-                    "object store: the object changed while it was fetched",
-                ));
+        let changed = |out: File| {
+            // (Replaced meanwhile: what was fetched is of another object.)
+            drop(out);
+            let _ = std::fs::remove_file(&part);
+            io::Error::other("object store: the object changed while it was fetched")
+        };
+        if done < size {
+            let range = format!("bytes={done}-");
+            let quoted = format!("\"{}\"", head.etag);
+            let mut extra = vec![("range", range.as_str())];
+            if !head.etag.is_empty() {
+                extra.push(("if-match", quoted.as_str()));
             }
-            out.write_all(&bytes)?;
-            done += bytes.len() as u64;
-            if !progress(done, size) {
-                out.sync_data()?;
+            let mut a = self.open("GET", key, &[], &extra, None, &mut |_| Ok(()))?;
+            match a.status {
+                404 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "object store: the object went while it was fetched",
+                    ));
+                }
+                412 | 416 => return Err(changed(out)),
+                206 => {
+                    let total = a
+                        .header("content-range")
+                        .and_then(|r| r.rsplit('/').next())
+                        .and_then(|n| n.trim().parse::<u64>().ok());
+                    if total != Some(size) {
+                        return Err(changed(out));
+                    }
+                }
+                // (A store that ignores ranges sends the whole object: what is already
+                // here is passed over.)
+                200 => {
+                    let length = a
+                        .header("content-length")
+                        .and_then(|n| n.trim().parse::<u64>().ok());
+                    if length.is_some_and(|l| l != size) {
+                        return Err(changed(out));
+                    }
+                    let skipped = io::copy(&mut Read::take(&mut a.body, done), &mut io::sink())?;
+                    if skipped != done {
+                        return Err(changed(out));
+                    }
+                }
+                _ => return Err(Self::refused(&a.small(1 << 16)?)),
+            }
+            let mut body = a.body;
+            let mut buf = vec![0u8; wire::STEP];
+            let mut unreported = 0usize;
+            loop {
+                let n = match body.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        // (What came is kept, to carry on from.)
+                        let _ = out.sync_data();
+                        return Err(e);
+                    }
+                };
+                if done + n as u64 > size {
+                    return Err(changed(out));
+                }
+                out.write_all(&buf[..n])?;
+                done += n as u64;
+                unreported += n;
+                if unreported >= wire::STEP || done == size {
+                    unreported = 0;
+                    if !progress(done, size) {
+                        out.sync_data()?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "object store: the fetch was stopped",
+                        ));
+                    }
+                }
+            }
+            if done != size {
+                let _ = out.sync_data();
                 return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "object store: the fetch was stopped",
+                    io::ErrorKind::UnexpectedEof,
+                    "object store: the object's bytes ended early",
                 ));
             }
         }
@@ -629,6 +972,198 @@ impl Client {
         std::fs::rename(&part, path)?;
         Ok(true)
     }
+}
+
+/// `Ok` to go on, or the error that stops a transfer its caller stopped (`what`:
+/// `upload`, `fetch`).
+fn go_on(more: bool, what: &str) -> io::Result<()> {
+    if more {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("object store: the {what} was stopped"),
+        ))
+    }
+}
+
+/// An object's size, time and tag from the store's answer to a `HEAD`.
+fn head_of(a: &idn_web::httpc::Answer) -> io::Result<Head> {
+    let size = a
+        .header("content-length")
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| bad("the store's answer names no size"))?;
+    Ok(Head {
+        size,
+        modified: a.header("last-modified").and_then(http_date),
+        etag: a.header("etag").map(bare_etag).unwrap_or_default(),
+    })
+}
+
+/// An entity tag without its quotes (and without the `W/` of a weak one).
+fn bare_etag(s: &str) -> String {
+    let s = s.trim();
+    s.strip_prefix("W/")
+        .unwrap_or(s)
+        .trim_matches('"')
+        .to_owned()
+}
+
+/// The value of `x-amz-copy-source` for `key` in `bucket`: `/bucket/key`, the key
+/// encoded as in a request's path.
+fn copy_source(bucket: &str, key: &str) -> String {
+    format!("/{bucket}/{}", sign::encode(key, true))
+}
+
+/// The size of each part when an object of `size` bytes is copied in parts: `part_mb`
+/// MiB, or more (whole MiB) when that would need more than 10,000 parts.
+fn copy_part_size(part_mb: u32, size: u64) -> u64 {
+    (u64::from(part_mb) << 20).max(size.div_ceil(10_000).next_multiple_of(1 << 20))
+}
+
+/// A page of a listing as the store said it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Page {
+    objects: Vec<Object>,
+    /// The common prefixes (with a delimiter): `a/b/`, whole and unescaped.
+    folders: Vec<String>,
+    /// The token for the next page, when there is more.
+    next: Option<String>,
+}
+
+/// A page of `ListObjectsV2`'s answer.
+fn parse_list(text: &str) -> Page {
+    let mut page = Page::default();
+    let mut rest = text;
+    while let Some((item, after)) = block(rest, "Contents") {
+        if let (Some(key), Some(size)) = (tag(item, "Key"), tag(item, "Size")) {
+            page.objects.push(Object {
+                key: unescape(key),
+                size: size.trim().parse().unwrap_or(0),
+                modified: tag(item, "LastModified").and_then(iso_time),
+                etag: tag(item, "ETag")
+                    .map(|e| bare_etag(&unescape(e)))
+                    .unwrap_or_default(),
+            });
+        }
+        rest = after;
+    }
+    let mut rest = text;
+    while let Some((item, after)) = block(rest, "CommonPrefixes") {
+        let mut inner = item;
+        while let Some((p, next)) = block(inner, "Prefix") {
+            page.folders.push(unescape(p));
+            inner = next;
+        }
+        rest = after;
+    }
+    let more = tag(text, "IsTruncated").is_some_and(|t| t.trim() == "true");
+    page.next = more
+        .then(|| tag(text, "NextContinuationToken").map(unescape))
+        .flatten();
+    page
+}
+
+/// The prefix a folder's listing asks for: `prefix` with a trailing `/` (none for the
+/// bucket's top).
+fn folder_prefix(prefix: &str) -> String {
+    if prefix.is_empty() || prefix.ends_with('/') {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}/")
+    }
+}
+
+/// A folder's name from a common prefix (`a/b/` under `a/` is `b`); `None` for one not
+/// under `under`, or an empty name.
+fn folder_name(under: &str, common: &str) -> Option<String> {
+    let name = common.strip_prefix(under)?;
+    let name = name.strip_suffix('/').unwrap_or(name);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Seconds since 1970 of a time, UTC; `None` for one before 1970 or out of range.
+fn unix_of(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
+    if !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&s)
+        || !(1..=9999).contains(&y)
+    {
+        return None;
+    }
+    // (A civil date to days: the proleptic Gregorian calendar, eras of 400 years from
+    // March, as `sign::stamps` turns them back.)
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + s)
+}
+
+/// `HH:MM:SS`, with any fraction of a second after it dropped.
+fn clock(s: &str) -> Option<(i64, i64, i64)> {
+    let s = s.split('.').next()?;
+    let mut c = s.split(':');
+    let h = c.next()?.parse().ok()?;
+    let m = c.next()?.parse().ok()?;
+    let sec = c.next()?.parse().ok()?;
+    c.next().is_none().then_some((h, m, sec))
+}
+
+/// An ISO 8601 time as a listing gives it (`2026-12-21T10:00:00.000Z`; an offset
+/// `+01:00` in place of `Z` is taken too) in seconds since 1970; `None` when not
+/// understood.
+fn iso_time(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once(['T', 't', ' '])?;
+    let mut d = date.split('-');
+    let y = d.next()?.parse().ok()?;
+    let mo = d.next()?.parse().ok()?;
+    let day = d.next()?.parse().ok()?;
+    if d.next().is_some() {
+        return None;
+    }
+    let (time, offset) = match rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        Some(t) => (t, 0),
+        None => {
+            let at = rest.rfind(['+', '-'])?;
+            let (t, zone) = rest.split_at(at);
+            let sign = if zone.starts_with('-') { -1 } else { 1 };
+            let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let zh: i64 = digits[..2].parse().ok()?;
+            let zm: i64 = digits[2..].parse().ok()?;
+            (t, sign * (zh * 3600 + zm * 60))
+        }
+    };
+    let (h, mi, sec) = clock(time)?;
+    u64::try_from(unix_of(y, mo, day, h, mi, sec)? - offset).ok()
+}
+
+/// An HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`, as `Last-Modified` gives it) in
+/// seconds since 1970; `None` when not understood.
+fn http_date(s: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut w = s.split_whitespace();
+    let _weekday = w.next()?;
+    let d = w.next()?.parse().ok()?;
+    let mon = w.next()?;
+    let mo = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(mon))? as i64 + 1;
+    let y = w.next()?.parse().ok()?;
+    let (h, mi, sec) = clock(w.next()?)?;
+    if !w.next()?.eq_ignore_ascii_case("GMT") || w.next().is_some() {
+        return None;
+    }
+    u64::try_from(unix_of(y, mo, d, h, mi, sec)?).ok()
 }
 
 /// The text of the first `<name>…</name>` in `xml`.

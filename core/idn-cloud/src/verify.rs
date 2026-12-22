@@ -12,16 +12,20 @@
 //!   older version's index marks as not on that machine) must be there, of its size, and
 //!   of its SHA-256 where the index knows it. An index that can't be fetched or read fails
 //!   the copy;
-//! - every file is read back whole by rclone (its hash worked out from its bytes): one
-//!   that can't be read is `unreadable`. Without an index, the hash read is the one the
-//!   remote keeps for its files where it keeps one cheaply, and compared with it.
+//! - every file is read back whole (its hash worked out from its bytes): one that can't
+//!   be read is `unreadable`. Without an index, the hash read through rclone is the one
+//!   the remote keeps for its files where it keeps one cheaply, and compared with it.
+//!
+//! A folder and an S3 store are read by this crate's own code ([`crate::own`]), with no
+//! rclone; the other kinds through an rclone started for the check.
 //!
 //! Nothing is written in the remote: the calls made only list, read and fetch the index
-//! into the working folder here, which is removed at the end. Each long call runs as
-//! rclone's job, looked at every few hundred milliseconds: a stop is seen within a tenth
-//! of a second, and the job running is told to stop.
+//! (through rclone: into the working folder here, which is removed at the end). Each
+//! long call to rclone runs as its job, looked at every few hundred milliseconds: a stop
+//! is seen within a tenth of a second, and the job running is told to stop.
 
 use crate::backup::{READABLE_INDEX, wait_unless_stopped};
+use crate::own::{self, Limiter, Place};
 use crate::{Rclone, Remote};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,10 +176,11 @@ enum Halt {
 }
 
 /// The copies under `folder` of `remote` (the plan's; as [`Only`] narrows them) read
-/// back, through an rclone of its own working in `work` (at most `limit` a second, as
-/// rclone writes it; empty: no limit; its part of it while this machine's other transfers
-/// run, [`crate::Speed`]), `work` removed at the end; `progress` told (copies
-/// done, copies found, the copy now) before each. Ends promptly once `stop` is set.
+/// back: by this crate's own code when it is a folder or an S3 store, else through an
+/// rclone of its own working in `work` (at most `limit` a second, as rclone writes it;
+/// empty: no limit; its part of it while this machine's other transfers run,
+/// [`crate::Speed`]), `work` removed at the end; `progress` told (copies done, copies
+/// found, the copy now) before each. Ends promptly once `stop` is set.
 pub fn verify(
     work: &Path,
     remote: &Remote,
@@ -188,22 +193,43 @@ pub fn verify(
     let began = Instant::now();
     let started = idn_common::epoch::secs();
     let _ = std::fs::remove_dir_all(work);
-    let mut report = match Rclone::start_with(&work.join("rclone"), limit) {
-        Ok(r) => {
-            // (Reading the copies back is a transfer as any other: it takes its part of
-            // the limit beside what this machine sends meanwhile.)
-            let r = std::sync::Arc::new(r);
-            let member = crate::Speed::new(limit).join(&r);
-            let busy = member.busy();
-            let rep = verify_with(&*r, remote, folder, only, &work.join("tmp"), stop, progress);
-            drop(busy);
-            drop(member);
-            r.halt();
-            rep
+    // (Reading the copies back is a transfer as any other: it takes its part of the
+    // limit beside what this machine sends meanwhile.)
+    let speed = crate::Speed::new(limit);
+    let mut report = match own::place(remote) {
+        Ok(Some(place)) => {
+            let limiter = std::sync::Arc::new(Limiter::new(limit));
+            let member = speed.join(&limiter);
+            let _busy = member.busy();
+            verify_own(
+                place.as_ref(),
+                &limiter,
+                remote,
+                folder,
+                only,
+                stop,
+                progress,
+            )
         }
         Err(e) => Report {
-            error: format!("the backup program: {e}"),
+            error: format!("the remote: {e}"),
             ..Default::default()
+        },
+        Ok(None) => match Rclone::start_with(&work.join("rclone"), limit) {
+            Ok(r) => {
+                let r = std::sync::Arc::new(r);
+                let member = speed.join(&r);
+                let busy = member.busy();
+                let rep = verify_with(&*r, remote, folder, only, &work.join("tmp"), stop, progress);
+                drop(busy);
+                drop(member);
+                r.halt();
+                rep
+            }
+            Err(e) => Report {
+                error: format!("the backup program: {e}"),
+                ..Default::default()
+            },
         },
     };
     let _ = std::fs::remove_dir_all(work);
@@ -223,6 +249,57 @@ pub fn verify_with(
     stop: &AtomicBool,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Report {
+    // (The hash the remote keeps for its files, when it keeps one cheaply: asked for
+    // once, when the first copy is checked.)
+    let mut stored: Option<Option<String>> = None;
+    let report = rehearse(
+        remote,
+        folder,
+        stop,
+        progress,
+        &mut |folder| find_copies(r, remote, folder, only, stop),
+        &mut |c| {
+            let stored = stored.get_or_insert_with(|| {
+                r.call("operations/fsinfo", &json!({ "fs": remote.fs(folder) }))
+                    .ok()
+                    .and_then(|i| crate::rc::pick_hash(&i))
+            });
+            check_copy(r, remote, c, stored.as_deref(), temp, stop)
+        },
+    );
+    let _ = std::fs::remove_dir_all(temp);
+    report
+}
+
+/// [`verify`] of a folder or an S3 store, read through `place` at `limit`.
+fn verify_own(
+    place: &dyn Place,
+    limit: &Limiter,
+    remote: &Remote,
+    folder: &str,
+    only: &Only,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Report {
+    rehearse(
+        remote,
+        folder,
+        stop,
+        progress,
+        &mut |folder| find_copies_own(place, folder, only, stop),
+        &mut |c| check_copy_own(place, limit, c, stop),
+    )
+}
+
+/// The copies `find` gives under `folder` of `remote`, each looked at by `check`.
+fn rehearse(
+    remote: &Remote,
+    folder: &str,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize, &str),
+    find: &mut dyn FnMut(&str) -> Result<Vec<Found>, Halt>,
+    check: &mut dyn FnMut(&Found) -> Result<CopyCheck, Halt>,
+) -> Report {
     let began = Instant::now();
     let mut report = Report {
         started: idn_common::epoch::secs(),
@@ -232,7 +309,7 @@ pub fn verify_with(
     // (A folder on a share that dropped: what is under it isn't the copies.)
     let found = match remote.mounted() {
         Err(e) => Err(Halt::Failed(e)),
-        Ok(()) => find_copies(r, remote, folder, only, stop),
+        Ok(()) => find(folder),
     };
     match found {
         Err(Halt::Stopped) => report.stopped = true,
@@ -248,18 +325,13 @@ pub fn verify_with(
             );
         }
         Ok(copies) => {
-            // (The hash the remote keeps for its files, when it keeps one cheaply.)
-            let stored = r
-                .call("operations/fsinfo", &json!({ "fs": remote.fs(folder) }))
-                .ok()
-                .and_then(|i| crate::rc::pick_hash(&i));
             for (n, c) in copies.iter().enumerate() {
                 if stop.load(Ordering::Relaxed) {
                     report.stopped = true;
                     break;
                 }
                 progress(n, copies.len(), &c.folder);
-                match check_copy(r, remote, c, stored.as_deref(), temp, stop) {
+                match check(c) {
                     Ok(cc) => report.copies.push(cc),
                     Err(_) => {
                         report.stopped = true;
@@ -269,7 +341,6 @@ pub fn verify_with(
             }
         }
     }
-    let _ = std::fs::remove_dir_all(temp);
     report.took_ms = began.elapsed().as_millis() as u64;
     report
 }
@@ -377,6 +448,137 @@ fn find_copies(
         }
     }
     Ok(out)
+}
+
+/// [`find_copies`] through `place`.
+fn find_copies_own(
+    place: &dyn Place,
+    folder: &str,
+    only: &Only,
+    stop: &AtomicBool,
+) -> Result<Vec<Found>, Halt> {
+    let dirs = |path: &str| {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Halt::Stopped);
+        }
+        place.folders(path).map_err(Halt::Failed)
+    };
+    let mut out = Vec::new();
+    for job in dirs(folder)? {
+        if job == OLD_SYNC_FOLDER || (!only.job.is_empty() && job != only.job) {
+            continue;
+        }
+        for machine in dirs(&join(&[folder, job.as_str()]))? {
+            if !only.machine.is_empty() && machine != only.machine {
+                continue;
+            }
+            let path = join(&[folder, job.as_str(), machine.as_str()]);
+            if dirs(&path)?.iter().any(|d| d == "current") {
+                out.push(Found {
+                    job: job.clone(),
+                    machine,
+                    folder: path,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The error a read ends with when the check is stopped.
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "stopped")
+}
+
+/// [`check_copy`] through `place`: every file read back whole at `limit`, its SHA-256
+/// worked out here.
+fn check_copy_own(
+    place: &dyn Place,
+    limit: &Limiter,
+    copy: &Found,
+    stop: &AtomicBool,
+) -> Result<CopyCheck, Halt> {
+    let mut cc = CopyCheck {
+        job: copy.job.clone(),
+        machine: copy.machine.clone(),
+        folder: copy.folder.clone(),
+        ..Default::default()
+    };
+    let current = join(&[copy.folder.as_str(), "current"]);
+    let mut listed = BTreeMap::new();
+    let all = place.files(&current, &mut |e| {
+        if stop.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
+        // (A file half written by a copy that was cut short is no file of the copy.)
+        if !e.path.ends_with(own::PARTIAL) {
+            listed.insert(
+                e.path,
+                Listed {
+                    size: e.size,
+                    hash: None,
+                },
+            );
+        }
+        Ok(())
+    });
+    if stop.load(Ordering::Relaxed) {
+        return Err(Halt::Stopped);
+    }
+    if let Err(e) = all {
+        cc.error = format!("its files can't be listed: {e}");
+        return Ok(cc);
+    }
+    cc.files = listed.len() as u64;
+    // Read at the limit, a stop seen within a tenth of a second.
+    let paced = |n: usize| match wait_unless_stopped(limit.owe(n as u64), stop) {
+        true => Ok(()),
+        false => Err(stopped()),
+    };
+    let mut errors = Vec::new();
+    let index = if listed.contains_key(READABLE_INDEX) {
+        cc.index = true;
+        let mut bytes = Vec::new();
+        let got = place
+            .read(&join(&[current.as_str(), READABLE_INDEX]), &mut |b| {
+                bytes.extend_from_slice(b);
+                paced(b.len())
+            })
+            .and_then(|n| match n {
+                Some(_) => index_items(&bytes),
+                None => Err(io::Error::new(io::ErrorKind::NotFound, "not there")),
+            });
+        if stop.load(Ordering::Relaxed) {
+            return Err(Halt::Stopped);
+        }
+        match got {
+            Ok(items) => Some(items),
+            Err(e) => {
+                errors.push(format!("its index ({READABLE_INDEX}) can't be read: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut sums = BTreeMap::new();
+    for (path, l) in &listed {
+        let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+        let read = place.read(&join(&[current.as_str(), path.as_str()]), &mut |b| {
+            sha.update(b);
+            paced(b.len())
+        });
+        if stop.load(Ordering::Relaxed) {
+            return Err(Halt::Stopped);
+        }
+        // (Not there any more, cut short or refused: not read back.)
+        if read.is_ok_and(|n| n == Some(l.size)) {
+            sums.insert(path.clone(), idn_common::hex::hex(sha.finish().as_ref()));
+        }
+    }
+    compare(&mut cc, &listed, index.as_deref(), &sums, false);
+    cc.error = errors.join("; ");
+    Ok(cc)
 }
 
 /// A file in a copy: its size, and the hash the remote keeps for it (of the kind asked

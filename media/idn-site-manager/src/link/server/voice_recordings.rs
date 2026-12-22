@@ -1,7 +1,8 @@
 //! Where Voice's recorded sound is kept ([`Config::voice_recordings`](super::Config)):
 //! with the other state files in the store (the default), in the state folder alone, in
-//! an S3-compatible bucket (Garage, MinIO, AWS S3 and the like), or in a Google Drive, on
-//! an SMB share or in a folder, which rclone serves as a bucket on this machine.
+//! an S3-compatible bucket (Garage, MinIO, AWS S3 and the like), or in a Google Drive or
+//! on an SMB share, which rclone serves as a bucket on this machine, or in a folder,
+//! written directly (no rclone program).
 
 use serde::Deserialize;
 use std::io;
@@ -12,8 +13,8 @@ use std::time::Duration;
 /// of the state folder leaves out unless they are kept there.
 pub const VOICE_REC_FOLDER: &str = "voice/rec";
 
-/// rclone's work files for a destination it serves ([`RecordingsStore::Remote`]), under
-/// the state folder.
+/// rclone's work files for a destination it serves ([`RecordingsStore::Remote`]: a Drive
+/// or a share), under the state folder.
 pub const VOICE_REC_WORK: &str = "voice/rec-store";
 /// The folder under the state folder the transcripts' models are read from unless one is
 /// set ([`VoiceTranscripts::models_dir`]).
@@ -108,14 +109,16 @@ pub enum RecordingsStore {
     /// An S3-compatible bucket: each recording is sent there as an Ogg Opus file once
     /// its talk ended, and its file in the state folder removed once the bucket has it.
     S3(S3Settings),
-    /// A Google Drive, an SMB share or a folder (which may be on a mounted share), as
-    /// rclone serves it on this machine ([`idn_rclone::ServeS3`]): recordings go there
+    /// A Google Drive or an SMB share, as rclone serves it on this machine
+    /// ([`idn_rclone::ServeS3`]), or a folder (which may be on a mounted share), written
+    /// directly with no rclone program ([`idn_rclone::FolderStore`]): recordings go there
     /// as for [`RecordingsStore::S3`], and lie there as plain Ogg Opus files under their
     /// names.
     Remote(RemoteSettings),
 }
 
-/// A destination rclone serves for Voice's recordings ([`RecordingsStore::Remote`]).
+/// A destination for Voice's recordings ([`RecordingsStore::Remote`]): a Drive or a share
+/// rclone serves, or a folder written directly.
 #[derive(Debug, Clone)]
 pub struct RemoteSettings {
     /// The destination, with its sign-in: a Drive, an SMB share or a folder.

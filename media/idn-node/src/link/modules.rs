@@ -372,8 +372,17 @@ impl Supervisor {
     }
 
     /// Starts the modules from the files in `state` (the Node's state folder), restarted when
-    /// they change or the Site Manager pushes others.
+    /// they change or the Site Manager pushes others; a Node of one user
+    /// ([`Supervisor::start_as`]).
     pub fn start(node: LinkClient, state: PathBuf) -> Arc<Supervisor> {
+        Supervisor::start_as(node, state, false)
+    }
+
+    /// [`Supervisor::start`], `service` saying whether the Node runs as the system's
+    /// service: known before the backup to the cloud first looks for the media folder,
+    /// which is another one for the service. (Said only after, a copy begun meanwhile
+    /// would take the other folder, empty, for the library and move its whole copy away.)
+    pub fn start_as(node: LinkClient, state: PathBuf, service: bool) -> Arc<Supervisor> {
         let station = Arc::new(crate::link::remote::LogStation::default());
         let enabled = load(&state).settings.remote.is_some_and(|r| r.enabled);
         let remote = crate::link::remote::Remote::new(
@@ -392,7 +401,7 @@ impl Supervisor {
             station,
             started,
             restart_said: Mutex::new(None),
-            service: AtomicBool::new(false),
+            service: AtomicBool::new(service),
             stopped: AtomicBool::new(false),
             ended: Arc::new(AtomicBool::new(false)),
         });
@@ -401,7 +410,7 @@ impl Supervisor {
         {
             crate::cloud::begin(&s.state);
             let state = s.state.clone();
-            std::thread::spawn(move || crate::cloud::follow(&state));
+            std::thread::spawn(move || crate::cloud::set_service(&state, service));
         }
         // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
         // in the Node's own updates folder.

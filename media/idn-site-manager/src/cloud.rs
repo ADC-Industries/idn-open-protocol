@@ -474,8 +474,10 @@ impl State {
         Ok(json!({ "url": url }))
     }
 
-    /// `cloud_drive_finish {url, folder?, client_id?, client_secret?}`: the address the
-    /// browser went to after agreeing, pasted back: the Drive becomes where copies go.
+    /// `cloud_drive_finish {url, folder?, shared_drive?, client_id?, client_secret?}`: the
+    /// address the browser went to after agreeing, pasted back: the Drive becomes where
+    /// copies go (`shared_drive`: the ID of a shared drive the folder is in; none: the
+    /// person's own Drive).
     pub(super) fn cloud_drive_finish(&self, v: &Value) -> Result<(), String> {
         let si = self
             .cloud
@@ -498,6 +500,7 @@ impl State {
             } else {
                 s("folder")
             },
+            shared_drive: s("shared_drive"),
         };
         self.cloud_backup(&json!({ "remote": r.to_json() }))
     }

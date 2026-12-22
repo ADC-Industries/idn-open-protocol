@@ -3,12 +3,13 @@
 //! and SHA-256 as they were) with its small files beside it (thumbnail, preview copy, the
 //! prober's facts). The folder stays the working store.
 //!
-//! - **The store** ([`ArchiveStore`]): an S3-compatible store reached directly, or a
-//!   Google Drive, an SMB share or a folder (on this machine, or on a share mounted on it)
+//! - **The store** ([`ArchiveStore`]): an S3-compatible store reached directly, a
+//!   folder (on this machine, or on a share mounted on it) written directly
+//!   ([`idn_rclone::FolderStore`], no rclone program), or a Google Drive or an SMB share
 //!   reached through rclone on this machine ([`idn_rclone::ServeS3`]), the files kept there
 //!   as plain files under their paths. rclone is started on the archive's thread, not as
-//!   the library opens; until it answers (and while a folder's share isn't mounted) the
-//!   archive waits as for any bucket that doesn't answer.
+//!   the library opens; until it answers (and while a folder's share isn't mounted, or the
+//!   folder isn't there) the archive waits as for any bucket that doesn't answer.
 //! - **Where**: the object's key is `PREFIX/LIBRARY/PATH` (the item's path in the library
 //!   when it was archived), the file as it is under its own name: the bucket is readable
 //!   without IDN. The key is kept with the item: a move in the library leaves the object
@@ -71,10 +72,10 @@ pub const BUCKET_UNREACHABLE: &str = "bucket unreachable";
 pub const RESTORING: &str = "restoring";
 /// Where the archive keeps its files in the library's [`META_DIR`]: copies being fetched
 /// back (`restore/`), copies fetched to be served over the file channel (`stage/`) and
-/// rclone's work folder for a store reached through it (`rclone/`).
+/// rclone's work folder for a store reached through it (`rclone/`; none for a folder).
 pub const ARCHIVE_DIR: &str = "archive";
-/// The bucket of a store reached through rclone unless the settings name one: the folder
-/// the files go into at the destination.
+/// The bucket of a [`ArchiveStore::Remote`] unless the settings name one: the folder the
+/// files go into at the destination.
 pub const REMOTE_BUCKET: &str = "idn-library";
 
 /// The refusal for a call that needs an archived item's file here.
@@ -157,9 +158,10 @@ pub enum ArchiveStore {
         /// A PEM file of an authority to trust for the endpoint beside the web's own.
         ca: Option<PathBuf>,
     },
-    /// A Google Drive, an SMB share or a folder (on this machine, or on a share mounted on
-    /// it: its `mount` named, so nothing is written while that share is down), reached
-    /// through rclone on this machine ([`idn_rclone::ServeS3`]). The files land in a
+    /// A Google Drive or an SMB share, reached through rclone on this machine
+    /// ([`idn_rclone::ServeS3`]), or a folder (on this machine, or on a share mounted on
+    /// it: its `mount` named, so nothing is written while that share is down), written
+    /// directly with no rclone program ([`idn_rclone::FolderStore`]). The files land in a
     /// folder named `bucket` at the destination, under their keys as plain files.
     Remote {
         remote: idn_rclone::Remote,
@@ -298,7 +300,7 @@ impl ArchiveStore {
                 remote
                     .check()
                     .map_err(|e| self.hide(&format!("archive: remote: {e}")))?;
-                // (The name as a bucket's: rclone serves the folder as one.)
+                // (The name as a bucket's: the same rules for every kind.)
                 idn_s3::Client::new(idn_s3::Settings {
                     endpoint: "http://127.0.0.1:1".into(),
                     bucket: bucket.trim().to_owned(),
@@ -514,7 +516,7 @@ impl ArchiveSettings {
     ///   `_SECRET_KEY`, `_PATH_STYLE` (`off`: the bucket's own host name), `_CA`;
     /// - `remote`: `IDN_LIBRARY_ARCHIVE_REMOTE` (the destination as
     ///   [`idn_rclone::Remote::from_json`] reads it: a Google Drive, an SMB share or a
-    ///   folder) and `IDN_LIBRARY_ARCHIVE_BUCKET` (the folder there; default
+    ///   folder, a folder needing no rclone program) and `IDN_LIBRARY_ARCHIVE_BUCKET` (the folder there; default
     ///   [`REMOTE_BUCKET`]).
     ///
     /// For both: `IDN_LIBRARY_S3_PREFIX`, `_NAME` (the library's part of the keys),
@@ -725,9 +727,27 @@ impl Bucket for idn_s3::Client {
     }
 }
 
+/// A refusal by a store that gives no answer of a server's (a folder the system won't let
+/// IDN read or write): taken as a store's refusal is, not tried again as a store that
+/// doesn't answer. Carried inside the `io::Error` of a failed call.
+#[derive(Debug)]
+pub(crate) struct Refused(pub(crate) String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Whether a bucket call's error is the bucket not answering (no answer at all, or a
-/// store busy or failing: 5xx), to be tried again later, rather than a refusal.
+/// store busy or failing: 5xx; a folder whose share dropped or that isn't there), to be
+/// tried again later, rather than a refusal ([`idn_s3::Refusal`] below 500, [`Refused`]).
 pub(crate) fn unreachable(e: &io::Error) -> bool {
+    if e.get_ref().is_some_and(|inner| inner.is::<Refused>()) {
+        return false;
+    }
     match idn_s3::refusal(e) {
         Some(r) => r.status >= 500,
         None => !matches!(
@@ -1247,7 +1267,7 @@ impl LibraryServer {
     /// The archive's state: `{"bucket", "store", "store_state", "archived_items",
     /// "archived_bytes", "queued", "running", "waiting_s", "last_error",
     /// "delete_failed"}` (`bucket`: one is set; `store`: `s3` or `remote`; `store_state`:
-    /// a store reached through rclone, `{"running", "why"}`; `running`: `{"id", "what",
+    /// a [`ArchiveStore::Remote`], `{"running", "why"}`; `running`: `{"id", "what",
     /// "done", "total"}`; `waiting_s`: the bucket didn't answer, jobs wait this long yet).
     pub fn archive_status(&self) -> Value {
         let ix = self.index.lock_ok();

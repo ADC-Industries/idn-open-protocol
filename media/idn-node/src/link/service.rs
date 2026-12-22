@@ -337,8 +337,7 @@ fn start_now(
     }
     // The modules, restarted when their settings change; their commands taken first, the
     // rest to the local API.
-    let sup = Supervisor::start(node.clone(), state.to_owned());
-    sup.set_service(service);
+    let sup = Supervisor::start_as(node.clone(), state.to_owned(), service);
     sup.remote().set_interactive(interactive(service));
     // Remote support over the trust connection too, for a machine with no link
     // (idn-site-manager.md §SM.10.7).

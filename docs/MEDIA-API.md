@@ -1580,23 +1580,27 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       `us-east-1`), `_BUCKET`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE` (on by
       default), `_CA` (a PEM file).
     - `ArchiveStore::Remote { remote: idn_rclone::Remote, bucket }`: a Google Drive
-      (`Remote::Drive`, its sign-in from `idn_rclone::drive`), an SMB share
-      (`Remote::Smb`: a Windows share or a NAS, nothing mounted on the machine) or a folder
+      (`Remote::Drive`, its sign-in from `idn_rclone::drive`; `shared_drive` the ID of a
+      shared drive, empty for the person's own) or an SMB share (`Remote::Smb`: a Windows
+      share or a NAS, nothing mounted on the machine), reached through rclone on the
+      machine (`idn_rclone::ServeS3`, the pinned rclone IDN ships), or a folder
       (`Remote::Folder { path, mount }`: on this machine, or on a share mounted on it,
-      `mount` naming it so nothing is written while it is down), reached through rclone on
-      the machine (`idn_rclone::ServeS3`, the pinned rclone IDN ships). The files land in
-      the folder `bucket` (default `idn-library`) at the destination as plain files under
-      their keys, readable without IDN. rclone is started on the archive's thread, not as
-      the library opens, kept while the library has this bucket and stopped when it
-      closes or another is set; its work folder is `.library/archive/rclone`. Until it
-      answers (rclone missing, the share not mounted, the Drive refusing) every job waits
-      as for a bucket that doesn't answer, the reason in the status's `last_error` and
-      `store_state`. An S3 store or a raw rclone remote is refused here (an S3 store is
-      reached directly). A Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=remote` (the
-      default when only `IDN_LIBRARY_ARCHIVE_REMOTE` is set), `IDN_LIBRARY_ARCHIVE_REMOTE`
-      (the destination's JSON as `Remote::from_json` reads it: `{"kind": "smb", "host",
-      "user", "pass", "share", "path"}`, `{"kind": "folder", "path", "mount"}`, `{"kind":
-      "drive", "token", "folder"}`) and `IDN_LIBRARY_ARCHIVE_BUCKET`.
+      `mount` naming it so nothing is written while it is down), written directly by IDN's
+      own code (`idn_rclone::FolderStore`: no rclone program). The files land in the
+      folder `bucket` (default `idn-library`) at the destination as plain files under
+      their keys, readable without IDN. For a Drive or a share, rclone is started on the
+      archive's thread, not as the library opens, kept while the library has this bucket
+      and stopped when it closes or another is set; its work folder is
+      `.library/archive/rclone`. Until the store answers (rclone missing, the share not
+      mounted, the folder not there, the Drive refusing) every job waits as for a bucket
+      that doesn't answer, the reason in the status's `last_error` and `store_state`; a
+      folder the system refuses to read or write fails the job as a bucket's refusal does.
+      An S3 store or a raw rclone remote is refused here (an S3 store is reached
+      directly). A Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=remote` (the default
+      when only `IDN_LIBRARY_ARCHIVE_REMOTE` is set), `IDN_LIBRARY_ARCHIVE_REMOTE` (the
+      destination's JSON as `Remote::from_json` reads it: `{"kind": "smb", "host", "user",
+      "pass", "share", "path"}`, `{"kind": "folder", "path", "mount"}`, `{"kind": "drive",
+      "token", "folder", "shared_drive"}`) and `IDN_LIBRARY_ARCHIVE_BUCKET`.
 
     For both: `IDN_LIBRARY_S3_PREFIX`, `_NAME` and `_TIMEOUT_S`. No sign-in is ever shown:
     not by `Debug`, the settings as said (`lib.archive_settings()`: `{"store": "s3", ..,
@@ -1682,7 +1686,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       `archive`): `{"bucket", "store": "s3" | "remote" | null, "store_state",
       "archived_items", "archived_bytes", "queued", "running": {"id", "what", "done",
       "total"} | null, "waiting_s", "last_error", "delete_failed"}` (`store_state`: a
-      store reached through rclone, `{"remote", "bucket", "running", "why"}`;
+      `remote` store (through rclone, or a folder), `{"remote", "bucket", "running", "why"}`;
       `archived_bytes`: a recording's sound files counted; `last_error`: null again once
       a job goes through). Events on the changes feed:
       `archived` (`{"key", "at"}`, a recording's with `"files"`), `restored`, `archive_progress` and
@@ -2356,8 +2360,12 @@ remote, folder, from_hour, to_hour, limit, keep_days, site, library, recordings}
 `cloud_backup_now`, and for Google Drive `cloud_drive_start` → `{url}` then
 `cloud_drive_finish {url}` (the address the browser ends on, pasted back); the status's
 `cloud` (never a sign-in). The site's backups, each machine's media library and its
-recordings are copied each night inside the hours set, through the rclone shipped
-beside the programs. `limit` is shared on each machine by the copies sending there; a
+recordings are copied each night inside the hours set: to a folder or an S3 store by
+IDN's own code (no rclone program needed), to a Google Drive, an SMB share or a raw
+rclone remote through the rclone shipped beside the programs. A folder destination's
+`path` must be there as a folder (it is never made; what is under it is). `limit`
+(written as rclone writes a rate: `5M`, `500k`; no unit: KiB/s) is shared on each
+machine by the copies sending there; a
 change of it holds for transfers under way, without starting a copy again. A machine is sent the plan, and the sign-in with it, only when its
 answer says it holds something to copy (files in its media library, recordings; the
 status's `cloud.machines[fp].answer.has`); one holding
@@ -2371,7 +2379,7 @@ copy (no site backups yet, or the state in Postgres). Each job's `failed_at` is 
 last run failed (0: it didn't; `last_error` says why).
 
 Cloud backup that tells people: the Site Manager watches every copy (its own and each
-machine's) and emits `cloud_backup_failed` (level `error`, with rclone's reason) once
+machine's) and emits `cloud_backup_failed` (level `error`, with the copy's reason) once
 when a copy fails after its last finished run, and `cloud_backup_overdue` (`warning`)
 once when a copy hasn't finished for `overdue_days` (a `cloud_backup` setting: default
 2, 0 turns the check off, at most 365; counted from the copy's last finished run, or from
@@ -2388,12 +2396,14 @@ the remote back without restoring them, on a thread of its own, and answers at o
 (`{"ok": true, "started"}`; refused while one runs or with no remote set). Every copy
 under the plan's folder is checked (or those of one job's folder, `library`, or one
 machine's folder, its name as in the remote or its fingerprint): its files listed, each
-read back whole by rclone (one that can't be read is `unreadable`; without an index, the
-hash read is compared with the one the remote keeps, where it keeps one cheaply), and a
-library's copy checked against the index it carries (`.library/index-readable.json`):
-every item there must be in the copy (`missing`), of its size and SHA-256 (`mismatched`);
-an index that can't be fetched or read fails the copy. Nothing is written in the remote;
-the index is fetched into a temporary folder that is removed after. The status's
+read back whole (one that can't be read is `unreadable`), and a library's copy checked
+against the index it carries (`.library/index-readable.json`): every item there must be
+in the copy (`missing`), of its size and SHA-256 (`mismatched`); an index that can't be
+fetched or read fails the copy. A folder or an S3 store is read by IDN's own code, each
+file's SHA-256 worked out as it comes; any other remote through an rclone started for
+the check, which (without an index) also compares the hash read with the one the remote
+keeps, where it keeps one cheaply, and fetches the index into a temporary folder removed
+after. Nothing is written in the remote. The status's
 `cloud.verify` is `{running: null | {started, job, machine, done, of, copy}, last}`,
 `last` the last report: `{ok, started, took_ms, stopped, error, copies, failed, files,
 checked, bytes, missing, mismatched, unreadable, results: [{job, machine, folder, ok,
@@ -2401,7 +2411,7 @@ index, files, listed, checked, bytes, missing, mismatched, unreadable, missing_p
 mismatched_paths, unreadable_paths, error}]}` (at most 50 paths per list). A finished
 check emits `cloud_backup_verified` (`info`) or `cloud_backup_verify_failed` (`error`).
 It reads every byte of the copies, at the plan's speed cap; the Site Manager's stop ends
-it promptly (a call to rclone under way ends first). A copy being made while it runs may show files changed
+it promptly (a call under way ends first). A copy being made while it runs may show files changed
 under it as `mismatched`. The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept).
 

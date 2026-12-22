@@ -1,6 +1,7 @@
-//! Where copies go: a cloud store or a folder, as rclone reaches it. Each is given to
-//! rclone whole in each call (an rclone "connection string", `:s3,provider=…:bucket/path`),
-//! so no sign-in is ever written to rclone's own config.
+//! Where copies go: a cloud store or a folder, as rclone reaches it (a folder is also
+//! reached without rclone, [`crate::FolderStore`]). Each is given to rclone whole in each
+//! call (an rclone "connection string", `:s3,provider=…:bucket/path`), so no sign-in is
+//! ever written to rclone's own config.
 
 use serde_json::{Value, json};
 use std::io;
@@ -56,6 +57,9 @@ pub enum Remote {
         client_secret: String,
         /// The folder in the Drive copies go to.
         folder: String,
+        /// Empty: the signed-in person's own Drive; else the ID of a shared drive the
+        /// folder is in (rclone's `team_drive`): letters, digits, `-` and `_`.
+        shared_drive: String,
     },
     /// Any rclone remote, as rclone writes it (`sftp,host=…:path`), for what the others
     /// don't cover.
@@ -147,6 +151,15 @@ impl Remote {
                 }
                 if pass.contains(['\n', '\r']) {
                     return bad("pass: one line");
+                }
+                Ok(())
+            }
+            Remote::Drive { shared_drive, .. } => {
+                if !shared_drive
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return bad("shared_drive: a shared drive's ID (letters, digits, - and _)");
                 }
                 Ok(())
             }
@@ -267,6 +280,7 @@ impl Remote {
                 client_id,
                 client_secret,
                 folder,
+                shared_drive,
             } => {
                 let mut o = format!(":drive,scope=drive.file,token={}", quoted(token));
                 if !client_id.is_empty() {
@@ -275,6 +289,9 @@ impl Remote {
                         quoted(client_id),
                         quoted(client_secret)
                     ));
+                }
+                if !shared_drive.is_empty() {
+                    o.push_str(&format!(",team_drive={shared_drive}"));
                 }
                 format!("{o}:{}", join(folder, sub))
             }
@@ -319,9 +336,12 @@ impl Remote {
                 "region": region, "access_key": masked(access_key), "bucket": bucket,
                 "path": path, "signed_in": true}),
             Remote::Drive {
-                client_id, folder, ..
+                client_id,
+                folder,
+                shared_drive,
+                ..
             } => json!({"kind": "drive", "client_id": client_id, "folder": folder,
-                "signed_in": true}),
+                "shared_drive": shared_drive, "signed_in": true}),
             // (Its string may hold a password: only its kind and place shown.)
             Remote::Rclone { fs } => json!({"kind": "rclone",
                 "fs": fs.split(',').next().unwrap_or("")}),
@@ -360,8 +380,10 @@ impl Remote {
                 client_id,
                 client_secret,
                 folder,
+                shared_drive,
             } => json!({"kind": "drive", "token": token, "client_id": client_id,
-                "client_secret": client_secret, "folder": folder}),
+                "client_secret": client_secret, "folder": folder,
+                "shared_drive": shared_drive}),
             Remote::Rclone { fs } => json!({"kind": "rclone", "fs": fs}),
         }
     }
@@ -416,6 +438,7 @@ impl Remote {
                 } else {
                     s("folder")
                 },
+                shared_drive: s("shared_drive"),
             },
             "rclone" => Remote::Rclone { fs: need("fs")? },
             other => return Err(format!("kind {other:?}: folder, smb, s3, drive or rclone")),
@@ -496,6 +519,7 @@ mod tests {
             client_id: String::new(),
             client_secret: String::new(),
             folder: "IDN".into(),
+            shared_drive: String::new(),
         };
         assert_eq!(
             d.fs("library"),
@@ -577,5 +601,32 @@ mod tests {
             .mounted()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn a_shared_drive_is_kept_and_given_to_rclone() {
+        let v = json!({"kind": "drive", "token": "{\"access_token\":\"tok-secret-1\"}",
+            "folder": "Recordings", "shared_drive": "0ABcdEF-gh_IJk9PVA"});
+        let d = Remote::from_json(&v).unwrap();
+        assert_eq!(Remote::from_json(&d.to_json()).unwrap(), d);
+        assert_eq!(d.to_json()["shared_drive"], "0ABcdEF-gh_IJk9PVA");
+        assert_eq!(d.public_json()["shared_drive"], "0ABcdEF-gh_IJk9PVA");
+        assert!(!d.public_json().to_string().contains("tok-secret-1"));
+        assert!(
+            d.fs("library")
+                .ends_with(",team_drive=0ABcdEF-gh_IJk9PVA:Recordings/library"),
+            "{}",
+            d.fs("library")
+        );
+        // Left out: the person's own Drive.
+        let own = Remote::from_json(&json!({"kind": "drive", "token": "t"})).unwrap();
+        assert!(matches!(&own, Remote::Drive { shared_drive, .. } if shared_drive.is_empty()));
+        assert!(!own.fs("").contains("team_drive"));
+        assert_eq!(own.public_json()["shared_drive"], "");
+        // An ID that would break the connection string: refused.
+        for bad in ["a,b", "a:b", "a b", "a'b", "a=b", "a/b"] {
+            let v = json!({"kind": "drive", "token": "t", "shared_drive": bad});
+            assert!(Remote::from_json(&v).is_err(), "{bad}");
+        }
     }
 }

@@ -102,9 +102,10 @@ export interface VoiceRecordingsOptions {
   s3?: VoiceRecordingsS3;
   /**
    * The destination, for `remote` (needed then; refused with another store): a Google
-   * Drive, an SMB share or a folder, which the rclone shipped with IDN serves as a bucket on
-   * this machine only. Recordings go there as for `s3` and lie there as plain `.opus` files
-   * under the same names, in a folder named as `bucket`. rclone is started at the first
+   * Drive or an SMB share, which the rclone shipped with IDN serves as a bucket on this
+   * machine only, or a folder, written directly with no rclone program. Recordings go
+   * there as for `s3` and lie there as plain `.opus` files under the same names, in a
+   * folder named as `bucket`. For a Drive or a share rclone is started at the first
    * recording sent and kept running; while the destination can't be reached recordings
    * wait in the state folder and are tried again (`Health.voice_recordings`).
    */
@@ -143,7 +144,10 @@ export interface VoiceTranscriptsOptions {
   threads?: number;
 }
 
-/** A destination rclone serves for Voice's recordings (`VoiceRecordingsOptions.remote`). */
+/**
+ * A destination for Voice's recordings (`VoiceRecordingsOptions.remote`): a Drive or a
+ * share rclone serves, or a folder written directly.
+ */
 export interface VoiceRecordingsRemote {
   /** The destination, with its sign-in. Never logged, shown in the health or in an error. */
   to: VoiceRecordingsDestination;
@@ -202,6 +206,11 @@ export type VoiceRecordingsDestination =
       client_secret?: string;
       /** The folder in the Drive; default `IDN`. */
       folder?: string;
+      /**
+       * The ID of a shared drive the folder is in (letters, digits, `-` and `_`); default
+       * none: the signed-in person's own Drive.
+       */
+      shared_drive?: string;
     };
 
 /**
@@ -881,6 +890,11 @@ export declare class Endpoint {
    * data dir (its store, its broker's, Voice's) was closed by then. With `closed: true` an
    * endpoint can be opened on the same data dir at once. A start() in progress finishes
    * first (and rejects); a second close() resolves as the first.
+   *
+   * The sockets handed over with handleUpgrade() are closed by the time it resolves:
+   * each is ended, what was still buffered for its client is written (1 s at most), and
+   * it is destroyed, so the application's HTTP server can close at once whatever the
+   * clients do.
    *
    * Memory: by the time it resolves the endpoint's runtime and its threads have ended and
    * what the engine held is freed; on Linux with glibc the allocator is then asked to give

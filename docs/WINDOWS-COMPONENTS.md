@@ -41,7 +41,7 @@ and the file names are what the Node and the programs expect, whoever built them
     idn_asio.dll            the ASIO driver (registered, section 8)
     idn_camera.dll          the virtual camera's media source (registered, section 8)
     dxcompiler.dll          Microsoft's DXC shader compiler, with dxcompiler-LICENSE.txt
-    rclone.exe              rclone v1.76.1 as released (MIT): cloud backup; run only if it
+    rclone.exe              rclone v1.76.1 as released (MIT): Drive and SMB destinations; run only if it
                             is this exact file (checked by its SHA-256)
     drivers\display\        VirtualDrivers' Virtual Display Driver: you fetch its release
                             (MIT, signed by its maker; section 13)
@@ -728,7 +728,8 @@ against FFmpeg 8.1 as in run 3 above (`FFMPEG_DIR` set to it) and shipping FFmpe
 beside it (section 10). When your program is also the service (section 3), the service
 then loads them too: it is the same file. `idn-codec.exe` is built as above either way.
 
-**rclone** (cloud backup) is rclone's own release, not built: version `v1.76.1`,
+**rclone** (Google Drive, SMB shares and other rclone remotes, for cloud backup and for
+the stores on them; a folder or an S3 store needs none) is rclone's own release, not built: version `v1.76.1`,
 `rclone-v1.76.1-windows-amd64.zip`, its zip checked against rclone's signed `SHA256SUMS`
 and the `rclone.exe` inside against the SHA-256 pinned in `core/idn-rclone/src/lib.rs`
 (`RCLONE_VERSION` and `PINNED`, one hash per platform). The programs run no other rclone:

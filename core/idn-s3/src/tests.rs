@@ -1,4 +1,8 @@
 use super::*;
+use std::io::BufRead;
+
+/// The empty payload's hash.
+const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn settings() -> Settings {
     Settings {
@@ -94,6 +98,432 @@ fn a_refusal_says_the_status_and_the_stores_code() {
     assert!(refusal(&io::Error::other("x")).is_none());
 }
 
+#[test]
+fn a_listing_gives_times_tags_and_folders() {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+        <ListBucketResult><Name>clips</Name><Prefix>a/</Prefix><Delimiter>/</Delimiter>\
+        <IsTruncated>false</IsTruncated>\
+        <Contents><Key>a/1.opus</Key><LastModified>2009-10-12T17:50:30.000Z</LastModified>\
+        <ETag>&quot;fba9dede5f27731c9771645a39863328&quot;</ETag><Size>434234</Size>\
+        <StorageClass>STANDARD</StorageClass></Contents>\
+        <Contents><Key>a/2.opus</Key><Size>7</Size></Contents>\
+        <CommonPrefixes><Prefix>a/b c/</Prefix></CommonPrefixes>\
+        <CommonPrefixes><Prefix>a/x &amp; y/</Prefix></CommonPrefixes>\
+        <CommonPrefixes><Prefix>a/é日/</Prefix></CommonPrefixes>\
+        </ListBucketResult>";
+    let page = parse_list(xml);
+    assert_eq!(
+        page.objects,
+        vec![
+            Object {
+                key: "a/1.opus".into(),
+                size: 434_234,
+                modified: Some(1_255_369_830),
+                etag: "fba9dede5f27731c9771645a39863328".into(),
+            },
+            Object {
+                key: "a/2.opus".into(),
+                size: 7,
+                modified: None,
+                etag: String::new(),
+            },
+        ]
+    );
+    assert_eq!(page.folders, vec!["a/b c/", "a/x & y/", "a/é日/"]);
+    assert_eq!(page.next, None);
+    let names: Vec<String> = page
+        .folders
+        .iter()
+        .filter_map(|f| folder_name("a/", f))
+        .collect();
+    assert_eq!(names, vec!["b c", "x & y", "é日"]);
+
+    let more = parse_list(
+        "<ListBucketResult><IsTruncated>true</IsTruncated>\
+         <NextContinuationToken>1/a+b==</NextContinuationToken></ListBucketResult>",
+    );
+    assert_eq!(more.next.as_deref(), Some("1/a+b=="));
+    assert!(more.objects.is_empty() && more.folders.is_empty());
+
+    assert_eq!(folder_prefix(""), "");
+    assert_eq!(folder_prefix("a/b"), "a/b/");
+    assert_eq!(folder_prefix("a/b/"), "a/b/");
+    assert_eq!(folder_name("", "top/").as_deref(), Some("top"));
+    assert_eq!(folder_name("a/", "b/"), None);
+    assert_eq!(folder_name("a/", "a//"), None);
+}
+
+#[test]
+fn times_are_read_as_the_store_writes_them() {
+    assert_eq!(iso_time("2009-10-12T17:50:30.000Z"), Some(1_255_369_830));
+    assert_eq!(iso_time("2009-10-12T17:50:30Z"), Some(1_255_369_830));
+    assert_eq!(iso_time("2009-10-12T19:50:30+02:00"), Some(1_255_369_830));
+    assert_eq!(iso_time("2009-10-12T12:50:30-0500"), Some(1_255_369_830));
+    assert_eq!(iso_time("2000-02-29T23:59:59Z"), Some(951_868_799));
+    assert_eq!(iso_time("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(iso_time("1969-12-31T23:59:59Z"), None);
+    assert_eq!(iso_time("2009-13-12T17:50:30Z"), None);
+    assert_eq!(iso_time("2009-10-12T17:50:30"), None);
+    assert_eq!(iso_time("yesterday"), None);
+    assert_eq!(iso_time(""), None);
+    assert_eq!(
+        http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(784_111_777)
+    );
+    assert_eq!(
+        http_date("Mon, 21 Dec 2026 10:00:00 GMT"),
+        Some(1_797_847_200)
+    );
+    assert_eq!(http_date("Sun, 06 Nov 1994 08:49:37"), None);
+    assert_eq!(http_date("Sun, 06 Foo 1994 08:49:37 GMT"), None);
+    assert_eq!(http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+    // (The same calendar as the signing's dates, turned the other way.)
+    let (date, _) = sign::stamps(1_797_811_200);
+    assert_eq!(date, "20261221");
+    assert_eq!(iso_time("2026-12-21T00:00:00Z"), Some(1_797_811_200));
+}
+
+#[test]
+fn a_heads_answer_gives_size_time_and_tag() {
+    let answer = |headers: &[(&str, &str)]| idn_web::httpc::Answer {
+        status: 200,
+        headers: headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        body: Vec::new(),
+    };
+    assert_eq!(
+        head_of(&answer(&[
+            ("content-length", "10"),
+            ("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ("etag", "\"abc-2\""),
+        ]))
+        .unwrap(),
+        Head {
+            size: 10,
+            modified: Some(784_111_777),
+            etag: "abc-2".into(),
+        }
+    );
+    assert_eq!(
+        head_of(&answer(&[("content-length", "0")])).unwrap(),
+        Head {
+            size: 0,
+            modified: None,
+            etag: String::new(),
+        }
+    );
+    assert!(head_of(&answer(&[("etag", "\"x\"")])).is_err());
+    assert_eq!(bare_etag("W/\"x\""), "x");
+    assert_eq!(bare_etag(" \"x\" "), "x");
+}
+
+#[test]
+fn keys_are_encoded_in_the_path_the_signature_and_a_copys_source() {
+    let c = Client::new(settings()).unwrap();
+    let key = "a b/c+d é日本#?%&=;~_.-x";
+    let enc = "a%20b/c%2Bd%20%C3%A9%E6%97%A5%E6%9C%AC%23%3F%25%26%3D%3B~_.-x";
+    let (target, headers) = c
+        .signed("GET", key, &[("prefix", "x y+é/")], &[], EMPTY)
+        .unwrap();
+    assert_eq!(target, format!("/clips/{enc}?prefix=x%20y%2B%C3%A9%2F"));
+    assert!(headers.iter().any(|(k, v)| k == "Authorization"
+        && v.starts_with("AWS4-HMAC-SHA256 Credential=key/")));
+    assert!(!format!("{headers:?}").contains("hidden-value-1"));
+    let host_style = Client::new(Settings {
+        path_style: false,
+        ..settings()
+    })
+    .unwrap();
+    assert_eq!(
+        host_style.signed("PUT", key, &[], &[], EMPTY).unwrap().0,
+        format!("/{enc}")
+    );
+    // The copy's source names the bucket and the key, encoded as in a path.
+    let source = copy_source("clips", key);
+    assert_eq!(source, format!("/clips/{enc}"));
+    // What is signed is the path as sent, not encoded a second time.
+    let (put, _) = c
+        .signed(
+            "PUT",
+            key,
+            &[],
+            &[("x-amz-copy-source", source.as_str())],
+            EMPTY,
+        )
+        .unwrap();
+    let (request, signed) = sign::canonical(
+        "PUT",
+        &put,
+        "",
+        &[
+            ("host", "s3.example.com"),
+            ("x-amz-copy-source", source.as_str()),
+        ],
+        EMPTY,
+    );
+    assert!(
+        request.starts_with(&format!("PUT\n/clips/{enc}\n\nhost:s3.example.com\n")),
+        "{request}"
+    );
+    assert!(
+        request.contains(&format!("\nx-amz-copy-source:/clips/{enc}\n")),
+        "{request}"
+    );
+    assert_eq!(signed, "host;x-amz-copy-source");
+    assert!(c.signed("GET", "a\nb", &[], &[], EMPTY).is_err());
+}
+
+#[test]
+fn a_large_copy_stays_under_ten_thousand_parts() {
+    assert_eq!(copy_part_size(8, 6 << 30), 8 << 20);
+    let big = 100u64 << 30;
+    assert_eq!(copy_part_size(8, big), 11 << 20);
+    assert!(big.div_ceil(copy_part_size(8, big)) <= 10_000);
+    let most = 5u64 << 40;
+    let p = copy_part_size(64, most);
+    assert!(most.div_ceil(p) <= 10_000 && p.is_multiple_of(1 << 20) && p <= 5 << 30);
+}
+
+fn answer(raw: &[u8], head_only: bool) -> io::Result<wire::Answer> {
+    wire::read_answer(Box::new(io::Cursor::new(raw.to_vec())), head_only)
+}
+
+fn body_of(a: wire::Answer) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut body = a.body;
+    body.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn an_answer_is_read_as_it_comes() {
+    // By its length; header names in lower case.
+    let a = answer(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"x\"\r\n\r\nhello and more",
+        false,
+    )
+    .unwrap();
+    assert_eq!(a.status, 200);
+    assert_eq!(a.header("etag"), Some("\"x\""));
+    assert_eq!(body_of(a).unwrap(), b"hello");
+    // In chunks, after an interim answer, with trailers.
+    let a = answer(
+        b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 206 Partial Content\r\n\
+          Transfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n2\r\nde\r\n0\r\nT: 1\r\n\r\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(a.status, 206);
+    assert_eq!(body_of(a).unwrap(), b"abcde");
+    // A HEAD's answer has no body, whatever its length says.
+    let a = answer(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n", true).unwrap();
+    assert_eq!(body_of(a).unwrap(), b"");
+    // To the connection's end when no length is given.
+    let a = answer(b"HTTP/1.1 200 OK\r\n\r\nall of it", false).unwrap();
+    assert_eq!(body_of(a).unwrap(), b"all of it");
+    // Cut short: an error, never an early end.
+    let a = answer(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", false).unwrap();
+    assert_eq!(body_of(a).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    let a = answer(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+        false,
+    )
+    .unwrap();
+    assert_eq!(body_of(a).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    assert!(answer(b"HTTP/1.1 200 OK\r\nContent-Le", false).is_err());
+    assert!(answer(b"garbage\r\n\r\n", false).is_err());
+    // A refusal cut short still says its code.
+    let a = answer(
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 50\r\n\r\n<Error><Code>AccessDenied</Code></Error>",
+        false,
+    )
+    .unwrap();
+    let e = Client::refused(&a.small(1 << 16).unwrap());
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(refusal(&e).unwrap().code.as_deref(), Some("AccessDenied"));
+}
+
+/// A server on this machine that answers its connections in turn, one each from
+/// `answers`, and hands back each request's head and body.
+fn local_server(answers: Vec<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for answer in answers {
+            let Ok((s, _)) = l.accept() else {
+                return;
+            };
+            let mut r = io::BufReader::new(s);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "\r\n" => break,
+                    Ok(_) => head.push_str(&line),
+                }
+            }
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let mut s = r.into_inner();
+            let _ = s.write_all(&answer);
+            let _ = tx.send((head, body));
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[test]
+fn a_body_goes_in_slices_and_an_answer_is_handed_on_as_it_comes() {
+    let ok = b"HTTP/1.1 200 OK\r\nETag: \"t\"\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n"
+        .to_vec();
+    let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let refused = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 40\r\n\r\n\
+                    <Error><Code>AccessDenied</Code></Error>"
+        .to_vec();
+    let (endpoint, got) = local_server(vec![ok, chunked.clone(), chunked, missing, refused]);
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    // A body is sent a slice at a time, each told as it goes.
+    let body = vec![7u8; 300 << 10];
+    let mut slices = Vec::new();
+    let a = c
+        .open("PUT", "a b/c", &[], &[], Some(&body), &mut |n| {
+            slices.push(n);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(a.status, 200);
+    assert_eq!(a.header("etag"), Some("\"t\""));
+    assert!(slices.iter().all(|&n| n > 0 && n <= wire::STEP));
+    assert_eq!(slices.iter().sum::<usize>(), body.len());
+    let (head, sent) = got.recv().unwrap();
+    assert!(
+        head.starts_with("PUT /clips/a%20b/c HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: AWS4-HMAC-SHA256 "),
+        "{head}"
+    );
+    assert!(!head.contains("hidden-value-1"));
+    assert!(sent == body);
+    // A read is handed on as it comes; an error from the sink stops it.
+    let mut pieces = Vec::new();
+    let n = c
+        .get_stream("k", &mut |p| {
+            pieces.extend_from_slice(p);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((n, pieces.as_slice()), (Some(7), &b"abcdefg"[..]));
+    let mut calls = 0;
+    let e = c
+        .get_stream("k", &mut |_| {
+            calls += 1;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "enough"))
+        })
+        .unwrap_err();
+    assert_eq!((e.kind(), calls), (io::ErrorKind::Interrupted, 1));
+    assert_eq!(c.get_stream("gone", &mut |_| Ok(())).unwrap(), None);
+    let e = c.get_stream("k", &mut |_| Ok(())).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_transfer_tells_its_progress_often_and_stops_when_told() {
+    let size = 200usize << 10;
+    let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let ok = b"HTTP/1.1 200 OK\r\nETag: \"t\"\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: \"e\"\r\n\r\n");
+    let mut range = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{size}\r\n\
+         Content-Length: {size}\r\n\r\n",
+        size - 1
+    )
+    .into_bytes();
+    range.extend_from_slice(&data);
+    let (endpoint, got) = local_server(vec![
+        ok.clone(),
+        ok,
+        head.clone().into_bytes(),
+        range,
+        head.into_bytes(),
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    let tmp = std::env::temp_dir().join(format!("idn-s3-unit-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let from = tmp.join("up.bin");
+    std::fs::write(&from, &data).unwrap();
+    let all = size as u64;
+
+    // Up: told after every slice sent.
+    let mut told = vec![(0, all)];
+    c.put_file("up", &from, "", &mut |done, of| {
+        told.push((done, of));
+        true
+    })
+    .unwrap();
+    assert!(
+        told.windows(2)
+            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 <= wire::STEP as u64)
+    );
+    assert_eq!(told.last(), Some(&(all, all)));
+    assert!(got.recv().unwrap().1 == data);
+    // Stopped: an error of its own kind, nothing more sent.
+    let e = c.put_file("up", &from, "", &mut |_, _| false).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+
+    // Down: told as the bytes come, from a range that asks for the object first seen.
+    let to = tmp.join("down.bin");
+    let mut told = vec![(0, all)];
+    assert!(
+        c.get_to_file("down", &to, &mut |done, of| {
+            told.push((done, of));
+            true
+        })
+        .unwrap()
+    );
+    assert!(
+        told.windows(2)
+            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 < 2 * wire::STEP as u64)
+    );
+    assert_eq!(told.last(), Some(&(all, all)));
+    assert!(std::fs::read(&to).unwrap() == data);
+    let (_, _) = got.recv().unwrap();
+    let (get, _) = got.recv().unwrap();
+    assert!(get.contains("\r\nrange: bytes=0-\r\n"), "{get}");
+    assert!(get.contains("\r\nif-match: \"e\"\r\n"), "{get}");
+    // Already whole here: nothing more is fetched.
+    let _ = std::fs::remove_file(&to);
+    std::fs::write(tmp.join("down.bin.part"), &data).unwrap();
+    assert!(c.get_to_file("down", &to, &mut |_, _| true).unwrap());
+    assert!(std::fs::read(&to).unwrap() == data);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// A store to test in, when `IDN_TEST_S3` names one.
 fn live() -> Option<Client> {
     let v = idn_common::switches::value("IDN_TEST_S3")?;
@@ -151,18 +581,83 @@ fn objects_are_put_read_listed_and_deleted_in_a_real_store() {
     c.put(&format!("{dir}/z"), b"", "").unwrap();
     let listed = c.list(&format!("{dir}/"), 10).unwrap();
     assert_eq!(
-        listed,
-        vec![
-            Object {
-                key: key.clone(),
-                size: 10
-            },
-            Object {
-                key: format!("{dir}/z"),
-                size: 0
-            },
-        ]
+        listed
+            .iter()
+            .map(|o| (o.key.as_str(), o.size))
+            .collect::<Vec<_>>(),
+        vec![(key.as_str(), 10), (format!("{dir}/z").as_str(), 0)]
     );
+    let now = Client::now();
+    for o in &listed {
+        assert!(o.modified.is_some_and(|t| t.abs_diff(now) < 3600), "{o:?}");
+        assert!(!o.etag.is_empty() && !o.etag.contains('"'), "{o:?}");
+    }
+    let head = c.head_object(&key).unwrap().unwrap();
+    assert_eq!(head.size, 10);
+    assert_eq!(head.etag, listed[0].etag);
+    assert!(
+        head.modified.is_some_and(|t| t.abs_diff(now) < 3600),
+        "{head:?}"
+    );
+    assert_eq!(c.head_object(&format!("{dir}/none")).unwrap(), None);
+
+    // Every object, one at a time; an error from the caller stops the listing.
+    let mut all = Vec::new();
+    c.list_all(&format!("{dir}/"), &mut |o| {
+        all.push(o);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(all, listed);
+    let mut calls = 0;
+    let e = c
+        .list_all(&format!("{dir}/"), &mut |_| {
+            calls += 1;
+            Err(io::Error::other("enough"))
+        })
+        .unwrap_err();
+    assert_eq!((calls, e.to_string().as_str()), (1, "enough"));
+
+    // Folders directly under a prefix, with or without its trailing slash.
+    c.put(&format!("{dir}/f1/x"), b"x", "").unwrap();
+    c.put(&format!("{dir}/f2/y/z"), b"z", "").unwrap();
+    let folders = vec!["a b+c~é".to_owned(), "f1".into(), "f2".into()];
+    assert_eq!(c.list_folders(&dir).unwrap(), folders);
+    assert_eq!(c.list_folders(&format!("{dir}/")).unwrap(), folders);
+    assert_eq!(
+        c.list_folders(&format!("{dir}/f2")).unwrap(),
+        vec!["y".to_owned()]
+    );
+    assert!(c.list_folders(&format!("{dir}/f1")).unwrap().is_empty());
+
+    // A copy inside the bucket, its key encoded in the copy's source.
+    let copied = format!("{dir}/copy 2+é#?");
+    c.copy(&key, &copied).unwrap();
+    assert_eq!(c.get(&copied).unwrap().as_deref(), Some(&b"0123456789"[..]));
+    let e = c.copy(&format!("{dir}/none"), &copied).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+
+    // A streamed read; an error from the sink stops it.
+    let mut got = Vec::new();
+    let n = c
+        .get_stream(&copied, &mut |p| {
+            got.extend_from_slice(p);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((n, got.as_slice()), (Some(10), &b"0123456789"[..]));
+    assert_eq!(
+        c.get_stream(&format!("{dir}/none"), &mut |_| Ok(()))
+            .unwrap(),
+        None
+    );
+    let e = c
+        .get_stream(&copied, &mut |_| Err(io::Error::other("enough")))
+        .unwrap_err();
+    assert_eq!(e.to_string(), "enough");
+    for k in [copied, format!("{dir}/f1/x"), format!("{dir}/f2/y/z")] {
+        c.delete(&k).unwrap();
+    }
     let (page, next) = c.list_page(&format!("{dir}/"), None, 1).unwrap();
     assert_eq!(page.len(), 1);
     let (page2, next2) = c.list_page(&format!("{dir}/"), next.as_deref(), 1).unwrap();
@@ -189,19 +684,48 @@ fn a_large_file_goes_in_parts_and_comes_back_in_ranges() {
     let from = tmp.join("from.bin");
     std::fs::write(&from, &data).unwrap();
     let key = unique("large");
-    let mut seen = Vec::new();
+    let mut seen = vec![(0, size as u64)];
     c.put_file(&key, &from, "application/octet-stream", &mut |done, all| {
         seen.push((done, all));
         true
     })
     .unwrap();
-    assert_eq!(seen.len(), 3);
+    // (Told often enough that a caller waiting in it sets the pace.)
+    assert!(
+        seen.windows(2)
+            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 <= 256 << 10)
+    );
     assert_eq!(seen.last(), Some(&(size as u64, size as u64)));
     assert_eq!(c.head(&key).unwrap(), Some(size as u64));
     let to = tmp.join("to.bin");
-    assert!(c.get_to_file(&key, &to, &mut |_, _| true).unwrap());
+    let mut seen = vec![(0, size as u64)];
+    assert!(
+        c.get_to_file(&key, &to, &mut |done, all| {
+            seen.push((done, all));
+            true
+        })
+        .unwrap()
+    );
+    assert!(
+        seen.windows(2)
+            .all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 <= 256 << 10)
+    );
+    assert_eq!(seen.last(), Some(&(size as u64, size as u64)));
     assert!(std::fs::read(&to).unwrap() == data);
     assert!(!tmp.join("to.bin.part").exists());
+    // A copy in parts (forced here for an object under the one-request limit).
+    let key3 = unique("copied");
+    c.copy_with(&key, &key3, 0).unwrap();
+    let head = c.head_object(&key3).unwrap().unwrap();
+    assert_eq!(head.size, size as u64);
+    let mut back = Vec::new();
+    c.get_stream(&key3, &mut |p| {
+        back.extend_from_slice(p);
+        Ok(())
+    })
+    .unwrap();
+    assert!(back == data);
+    c.delete(&key3).unwrap();
     // A fetch stopped part way is carried on.
     let again = tmp.join("again.bin");
     let stopped = c.get_to_file(&key, &again, &mut |_, _| false).unwrap_err();

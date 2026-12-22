@@ -25,7 +25,13 @@
 //! [`RETRY_FIRST`] later, the wait doubling up to [`RETRY_MOST`]; a copy asked for now
 //! ([`Backup::run_now`]) is tried again once. A "now" or [`Backup::wake`] tries at once
 //! what waits (rclone that wouldn't start, a copy to try again).
+//!
+//! A folder and an S3 store are copied to by this crate's own code ([`crate::own`]: no
+//! rclone program is started or needed); every other kind of remote through rclone. What
+//! either leaves in the remote is the same, so a copy begun by one is carried on by the
+//! other.
 
+use crate::own;
 use crate::speed::Member;
 use crate::{Rclone, Remote, Speed};
 use idn_common::sync::LockOk as _;
@@ -563,8 +569,9 @@ fn run(
     stop: &AtomicBool,
     speed: &Arc<Speed>,
 ) {
-    // rclone while a round runs, sharing the plan's speed.
-    let mut rclone: Option<(Arc<Rclone>, Member)> = None;
+    // What copies while a round runs (rclone, or this crate's own code for a folder or
+    // an S3 store), sharing the plan's speed.
+    let mut held: Option<Engine> = None;
     let mut failed_at: Option<Instant> = None;
     // A "now" under way: its own round of the jobs.
     let mut now_round: Option<String> = None;
@@ -636,24 +643,22 @@ fn run(
                 rest(state, d, now_seen, signal_seen);
                 continue;
             }
-            // Nothing to do: the round is over, rclone let go of until the next.
-            let_go(rclone.take());
+            // Nothing to do: the round is over, what copies let go of until the next.
+            let_go(held.take());
             if now_round.take().is_none() {
                 rest(state, REST, now_seen, signal_seen);
             }
             continue;
         };
-        if rclone.is_none() {
+        if held.is_none() {
             if failed_at.is_some_and(|t| t.elapsed() < START_AGAIN) {
                 rest(state, REST, now_seen, signal_seen);
                 continue;
             }
-            match Rclone::start_with(&work.join("rclone"), &speed.limit()) {
-                Ok(r) => {
+            match Engine::start(work, plan, speed) {
+                Ok(e) => {
                     state.0.lock_ok().program.clear();
-                    let r = Arc::new(r);
-                    let member = speed.join(&r);
-                    rclone = Some((r, member));
+                    held = Some(e);
                     failed_at = None;
                 }
                 Err(e) => {
@@ -667,13 +672,13 @@ fn run(
                 }
             }
         }
-        let Some((r, member)) = rclone.as_ref() else {
+        let Some(engine) = held.as_ref() else {
             continue;
         };
         // The remote looked at once a round before any job: a refused sign-in said as
         // rclone says it, not as whatever each copy would make of it.
         if remote_ok.as_deref() != Some(key.as_str()) {
-            if let Err(e) = check_remote(r, plan) {
+            if let Err(e) = engine.check(plan) {
                 let why = format!("the remote: {e}");
                 let still = night(
                     plan.from_hour,
@@ -711,9 +716,8 @@ fn run(
             stamps[i] = s.clone();
             s
         };
-        let result = copy(
-            r,
-            member,
+        let result = engine.copy(
+            work,
             plan,
             job,
             &folders[i],
@@ -767,22 +771,242 @@ fn run(
             }
         }
         drop(st);
-        if r.gave_up() {
+        if engine.gave_up() {
             // (rclone kept stopping: started afresh for the next. One that stopped once is
             // started again by its keeper within seconds, as its log says.)
-            let_go(rclone.take());
+            let_go(held.take());
         } else if ok && !stop.load(Ordering::Relaxed) {
-            prune(r, plan, &folders[i], stop);
+            engine.prune(plan, &folders[i], stop);
         }
     }
-    let_go(rclone.take());
+    let_go(held.take());
 }
 
-/// A round's rclone stopped, no longer sharing the speed.
-fn let_go(rclone: Option<(Arc<Rclone>, Member)>) {
-    if let Some((r, member)) = rclone {
-        drop(member);
-        r.halt();
+/// What copies for a round: rclone, or this crate's own code where the destination is a
+/// folder or an S3 store ([`own`]); with its share of the plan's speed.
+enum Engine {
+    Program(Arc<Rclone>, Member),
+    Own {
+        place: Box<dyn own::Place>,
+        limit: Arc<own::Limiter>,
+        member: Member,
+    },
+}
+
+impl Engine {
+    /// The one `plan`'s destination takes, started (rclone's work files in `work`).
+    fn start(work: &Path, plan: &Plan, speed: &Arc<Speed>) -> io::Result<Engine> {
+        match own::place(&plan.remote)? {
+            Some(place) => {
+                let limit = Arc::new(own::Limiter::new(&speed.limit()));
+                let member = speed.join(&limit);
+                Ok(Engine::Own {
+                    place,
+                    limit,
+                    member,
+                })
+            }
+            None => {
+                let r = Arc::new(Rclone::start_with(&work.join("rclone"), &speed.limit())?);
+                let member = speed.join(&r);
+                Ok(Engine::Program(r, member))
+            }
+        }
+    }
+
+    /// The destination reached and signed in to ([`check_remote`]).
+    fn check(&self, plan: &Plan) -> io::Result<()> {
+        match self {
+            Engine::Program(r, _) => check_remote(r, plan),
+            Engine::Own { place, .. } => {
+                plan.remote.mounted()?;
+                place.reach(plan.folder.trim_matches('/'))
+            }
+        }
+    }
+
+    /// One folder copied ([`copy`], [`copy_own`]).
+    #[allow(clippy::too_many_arguments)]
+    fn copy(
+        &self,
+        work: &Path,
+        plan: &Plan,
+        job: &Job,
+        folder: &str,
+        stamp: &str,
+        state: &Shared,
+        i: usize,
+        stop: &AtomicBool,
+        run_now: bool,
+    ) -> Result<(), Fail> {
+        match self {
+            Engine::Program(r, member) => {
+                copy(r, member, plan, job, folder, stamp, state, i, stop, run_now)
+            }
+            Engine::Own {
+                place,
+                limit,
+                member,
+            } => copy_own(
+                place.as_ref(),
+                limit,
+                member,
+                work,
+                plan,
+                job,
+                folder,
+                stamp,
+                state,
+                i,
+                stop,
+                run_now,
+            ),
+        }
+    }
+
+    /// Whether its program kept stopping and isn't started again (never, for this
+    /// crate's own code).
+    fn gave_up(&self) -> bool {
+        match self {
+            Engine::Program(r, _) => r.gave_up(),
+            Engine::Own { .. } => false,
+        }
+    }
+
+    /// `removed` days older than the plan's days deleted.
+    fn prune(&self, plan: &Plan, folder: &str, stop: &AtomicBool) {
+        match self {
+            Engine::Program(r, _) => prune(r, plan, folder, stop),
+            Engine::Own { place, .. } => own::prune(
+                place.as_ref(),
+                &plan.job_path(folder),
+                plan.keep_days,
+                &|| stop.load(Ordering::Relaxed),
+            ),
+        }
+    }
+}
+
+/// A round's engine let go of: no longer sharing the speed, its rclone stopped.
+fn let_go(engine: Option<Engine>) {
+    match engine {
+        Some(Engine::Program(r, member)) => {
+            drop(member);
+            r.halt();
+        }
+        Some(Engine::Own { .. }) | None => {}
+    }
+}
+
+/// Where what was sent for the copy at `base` of `remote` is remembered between runs
+/// ([`own::Sent`]), in `work`.
+fn sent_file(work: &Path, remote: &Remote, base: &str) -> PathBuf {
+    let id =
+        idn_open_protocol::hash::sha256_hex(format!("{}\n{base}", remote.public_json()).as_bytes());
+    work.join("sent").join(format!("{}.json", &id[..32]))
+}
+
+/// One folder copied by this crate's own code ([`own::sync`]), until done, failed,
+/// stopped or out of its hours; busy (`member`'s share of the speed) meanwhile.
+#[allow(clippy::too_many_arguments)]
+fn copy_own(
+    place: &dyn own::Place,
+    limit: &own::Limiter,
+    member: &Member,
+    work: &Path,
+    plan: &Plan,
+    job: &Job,
+    folder: &str,
+    stamp: &str,
+    state: &Shared,
+    i: usize,
+    stop: &AtomicBool,
+    run_now: bool,
+) -> Result<(), Fail> {
+    if !job.source.is_dir() {
+        return Err(Fail::Failed(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} isn't there", job.source.display()),
+        )));
+    }
+    plan.remote.mounted().map_err(Fail::Failed)?;
+    let _busy = member.busy();
+    {
+        let mut st = state.0.lock_ok();
+        let js = &mut st.jobs[i];
+        js.running = true;
+        js.bytes = 0;
+        js.files = 0;
+        js.retry_at = 0;
+    }
+    let base = plan.job_path(folder);
+    let filter = own::Filter::new(&job.exclude);
+    let mut sent = own::Sent::load(&sent_file(work, &plan.remote, &base));
+    // Why it was ended at a look, and the file on its way then.
+    let mut why: Option<Fail> = None;
+    let mut slow_look = Instant::now();
+    let done = own::sync(
+        place,
+        limit,
+        &job.source,
+        &filter,
+        &base,
+        stamp,
+        &mut sent,
+        &mut |p| {
+            {
+                let mut st = state.0.lock_ok();
+                st.jobs[i].bytes = p.bytes;
+                st.jobs[i].files = p.files;
+            }
+            if stop.load(Ordering::Relaxed) {
+                why = Some(Fail::Stopped);
+                return true;
+            }
+            // (The mount and the hours: asked for now and then, not at every look.)
+            if slow_look.elapsed() < LOOK {
+                return false;
+            }
+            slow_look = Instant::now();
+            // A folder on a share that dropped since the copy began: stopped before
+            // more lands on the disk under it.
+            if let Err(e) = plan.remote.mounted() {
+                why = Some(Fail::Failed(e));
+                return true;
+            }
+            let out_of_hours = !run_now
+                && night(
+                    plan.from_hour,
+                    plan.to_hour,
+                    &idn_open_protocol::localtime::now(),
+                )
+                .is_none();
+            if out_of_hours {
+                why = Some(Fail::Hours(
+                    p.flight
+                        .as_ref()
+                        .map(|(name, size, speed)| {
+                            cut_warning(
+                                &InFlight {
+                                    name: name.clone(),
+                                    size: *size,
+                                    speed: *speed,
+                                },
+                                plan,
+                                &member.limit(),
+                            )
+                        })
+                        .unwrap_or_default(),
+                ));
+                return true;
+            }
+            false
+        },
+    );
+    match done {
+        Ok(()) => Ok(()),
+        Err(own::End::Cut) => Err(why.unwrap_or(Fail::Stopped)),
+        Err(own::End::Failed(e)) => Err(Fail::Failed(e)),
     }
 }
 

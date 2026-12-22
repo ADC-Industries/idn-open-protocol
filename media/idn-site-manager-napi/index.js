@@ -134,6 +134,8 @@ function forwardedProto(req) {
 class Endpoint {
   #native;
   #info = null;
+  // The application's sockets handed over (handleUpgrade) and not yet closed.
+  #handed = new Set();
 
   /** Makes the endpoint; `start()` runs it. `Endpoint.open()` does both. */
   constructor(options) {
@@ -383,6 +385,8 @@ class Endpoint {
       return;
     }
     const upstream = net.connect({ host, port });
+    this.#handed.add(socket);
+    socket.once('close', () => this.#handed.delete(socket));
     // An error cuts both; one side closing ends the other gracefully, so what is still
     // buffered for it (a slow client's last frames) is written first, 10 s at most.
     const end = () => {
@@ -508,10 +512,46 @@ class Endpoint {
     req.pipe(upstream);
   }
 
-  /** Stops cleanly within 10 s (the sidecar's SIGTERM): resolves to { closed }. */
-  close() {
-    return this.#native.close();
+  /**
+   * Stops cleanly within 10 s (the sidecar's SIGTERM): resolves to { closed }. The
+   * sockets handed over (handleUpgrade) are closed by then: each is ended, what was
+   * still buffered for its client written (1 s at most), and destroyed, so the
+   * application's HTTP server can close at once whatever the clients do.
+   */
+  async close() {
+    const answer = await this.#native.close();
+    await Promise.all([...this.#handed].map(endNow));
+    return answer;
   }
+}
+
+/** The most a handed-over socket's last bytes are waited for when the endpoint closes. */
+const CLOSE_FLUSH_MS = 1000;
+
+/** Ends `socket`, and destroys it once what was buffered is written or the wait ran out. */
+function endNow(socket) {
+  return new Promise((done) => {
+    if (socket.destroyed) {
+      done();
+      return;
+    }
+    const cut = () => {
+      clearTimeout(late);
+      socket.destroy();
+      done();
+    };
+    const late = setTimeout(cut, CLOSE_FLUSH_MS);
+    socket.once('close', () => {
+      clearTimeout(late);
+      done();
+    });
+    if (socket.writableFinished) {
+      cut();
+    } else {
+      socket.once('finish', cut);
+      socket.end();
+    }
+  });
 }
 
 /** A snapshot back into a stopped endpoint's state folder (sidecar §SC.4.2). */

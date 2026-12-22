@@ -1,8 +1,8 @@
 //! A remote offered as an S3 store on this machine (`rclone serve s3`), so the parts of
-//! IDN that keep files in a bucket ([`idn_s3`]) can keep them in a Google Drive, on an SMB
-//! share or in a
-//! folder instead: the files land there under their own names, in a folder named as the
-//! bucket, readable without IDN.
+//! IDN that keep files in a bucket ([`idn_s3`]) can keep them in a Google Drive or on an
+//! SMB share instead: the files land there under their own names, in a folder named as
+//! the bucket, readable without IDN. (A folder is reached without rclone:
+//! [`crate::FolderStore`].)
 //!
 //! rclone listens on this machine only (`127.0.0.1`), behind an access key and a secret
 //! made for this run. They, and the remote's sign-in, are given in its environment, not
@@ -29,7 +29,6 @@ pub struct ServeS3 {
     /// `None` once stopped ([`ServeS3::halt`]).
     keeper: Mutex<Option<Keeper>>,
     settings: idn_s3::Settings,
-    remote: Remote,
     /// The store's client with this run's keys, for making the bucket.
     client: idn_s3::Client,
     /// How often rclone had been started again when the bucket was last made (or found).
@@ -42,15 +41,12 @@ pub struct ServeS3 {
 fn in_environment(remote: &Remote) -> io::Result<(Vec<(String, String)>, String)> {
     let var = |k: &str| format!("RCLONE_CONFIG_{NAME}_{k}");
     match remote {
-        Remote::Folder { path, .. } => Ok((
-            vec![(var("TYPE"), "alias".into()), (var("REMOTE"), path.clone())],
-            String::new(),
-        )),
         Remote::Drive {
             token,
             client_id,
             client_secret,
             folder,
+            shared_drive,
         } => {
             let mut env = vec![
                 (var("TYPE"), "drive".to_owned()),
@@ -60,6 +56,9 @@ fn in_environment(remote: &Remote) -> io::Result<(Vec<(String, String)>, String)
             if !client_id.is_empty() {
                 env.push((var("CLIENT_ID"), client_id.clone()));
                 env.push((var("CLIENT_SECRET"), client_secret.clone()));
+            }
+            if !shared_drive.is_empty() {
+                env.push((var("TEAM_DRIVE"), shared_drive.clone()));
             }
             Ok((env, folder.trim_matches('/').to_owned()))
         }
@@ -97,8 +96,11 @@ fn in_environment(remote: &Remote) -> io::Result<(Vec<(String, String)>, String)
         Remote::S3 { .. } => Err(idn_common::err::invalid_input(
             "an S3 store is reached directly, not served again",
         )),
+        Remote::Folder { .. } => Err(idn_common::err::invalid_input(
+            "a folder is reached directly (FolderStore), not served",
+        )),
         Remote::Rclone { .. } => Err(idn_common::err::invalid_input(
-            "served as S3: a Google Drive, an SMB share or a folder",
+            "served as S3: a Google Drive or an SMB share",
         )),
     }
 }
@@ -107,10 +109,9 @@ impl ServeS3 {
     /// `remote` served as an S3 store whose one bucket is `bucket` (a folder of that name
     /// in the destination's place, made if missing), once it answers. rclone is the
     /// pinned one ([`crate::rclone_path`], checked); its cache is in `work` (made if
-    /// missing). A folder whose named mount isn't mounted refuses the start.
+    /// missing). Only a Google Drive or an SMB share is served.
     pub fn start(work: &Path, remote: &Remote, bucket: &str) -> io::Result<ServeS3> {
         remote.check()?;
-        remote.mounted()?;
         let (remote_env, place) = in_environment(remote)?;
         let prog = crate::rclone_path()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, crate::NOT_INSTALLED))?;
@@ -164,7 +165,6 @@ impl ServeS3 {
         let s = ServeS3 {
             keeper: Mutex::new(Some(Keeper::start(spec))),
             settings,
-            remote: remote.clone(),
             client,
             made_at: Mutex::new(0),
         };
@@ -207,15 +207,11 @@ impl ServeS3 {
         &self.settings
     }
 
-    /// To call before each use of the store: an error while the folder's mount (if it
-    /// names one) isn't mounted, so nothing is written to the disk under it and no file
-    /// there is taken for the share's.
-    ///
-    /// The bucket is made again after rclone was started again: rclone learns its
-    /// buckets when it starts, and a share that came back empty (or whose folder was
-    /// deleted) had none for it, so every write was refused from then on.
+    /// To call before each use of the store: the bucket is made again after rclone was
+    /// started again (rclone learns its buckets when it starts, and a share that came
+    /// back empty, or whose folder was deleted, had none for it, so every write was
+    /// refused from then on).
     pub fn ready(&self) -> io::Result<()> {
-        self.remote.mounted()?;
         let now = self.restarts();
         let mut made = self.made_at.lock_ok();
         if *made != now {
@@ -272,12 +268,24 @@ mod tests {
             client_id: String::new(),
             client_secret: String::new(),
             folder: "/IDN/clips/".into(),
+            shared_drive: String::new(),
         };
         let (env, place) = in_environment(&drive).unwrap();
         assert_eq!(place, "IDN/clips");
         assert!(env.contains(&("RCLONE_CONFIG_IDNSTORE_TYPE".into(), "drive".into())));
         assert!(env.contains(&("RCLONE_CONFIG_IDNSTORE_SCOPE".into(), "drive.file".into())));
         assert!(!env.iter().any(|(k, _)| k.ends_with("CLIENT_ID")));
+        assert!(!env.iter().any(|(k, _)| k.ends_with("TEAM_DRIVE")));
+        // A shared drive: its ID as rclone's setting for one.
+        let mut shared = drive.clone();
+        if let Remote::Drive { shared_drive, .. } = &mut shared {
+            *shared_drive = "0ABcd-ef_12".into();
+        }
+        let (env, _) = in_environment(&shared).unwrap();
+        assert!(env.contains(&(
+            "RCLONE_CONFIG_IDNSTORE_TEAM_DRIVE".into(),
+            "0ABcd-ef_12".into()
+        )));
         let smb = Remote::Smb {
             host: "nas.local".into(),
             port: 4450,
@@ -293,13 +301,14 @@ mod tests {
         assert!(env.contains(&("RCLONE_CONFIG_IDNSTORE_DOMAIN".into(), "CHURCH".into())));
         let pass = env.iter().find(|(k, _)| k.ends_with("_PASS")).unwrap();
         assert!(!pass.1.contains("hunter2"));
-        let (env, place) = in_environment(&Remote::Folder {
-            path: "/srv/store".into(),
-            mount: None,
-        })
-        .unwrap();
-        assert_eq!(place, "");
-        assert!(env.contains(&("RCLONE_CONFIG_IDNSTORE_REMOTE".into(), "/srv/store".into())));
+        // A folder is reached without rclone.
+        assert!(
+            in_environment(&Remote::Folder {
+                path: "/srv/store".into(),
+                mount: None,
+            })
+            .is_err()
+        );
         assert!(
             in_environment(&Remote::Rclone {
                 fs: "sftp,host=h,pass=p:".into()

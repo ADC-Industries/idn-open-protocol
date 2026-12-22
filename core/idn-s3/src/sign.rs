@@ -81,6 +81,37 @@ pub(crate) struct Signer<'a> {
     pub region: &'a str,
 }
 
+/// The canonical request that is signed, and the names of the signed headers (`a;b;c`):
+/// `path` and `query` as sent (already encoded, and not encoded again), `headers` every
+/// header to sign, `payload_hash` the body's SHA-256 in hex.
+pub(crate) fn canonical(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(&str, &str)],
+    payload_hash: &str,
+) -> (String, String) {
+    let mut hs: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_ascii_lowercase(),
+                v.split_whitespace().collect::<Vec<_>>().join(" "),
+            )
+        })
+        .collect();
+    hs.sort();
+    let canonical_headers: String = hs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed = hs
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let request =
+        format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{payload_hash}");
+    (request, signed)
+}
+
 impl Signer<'_> {
     /// The `Authorization` header's value for a request: `path` and `query` as sent
     /// (already encoded), `headers` every header to sign (names in lower case; `host`,
@@ -96,24 +127,7 @@ impl Signer<'_> {
         unix: u64,
     ) -> String {
         let (date, time) = stamps(unix);
-        let mut hs: Vec<(String, String)> = headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.to_ascii_lowercase(),
-                    v.split_whitespace().collect::<Vec<_>>().join(" "),
-                )
-            })
-            .collect();
-        hs.sort();
-        let canonical_headers: String = hs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
-        let signed = hs
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect::<Vec<_>>()
-            .join(";");
-        let request =
-            format!("{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{payload_hash}");
+        let (request, signed) = canonical(method, path, query, headers, payload_hash);
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
         let to_sign = format!(
             "AWS4-HMAC-SHA256\n{time}\n{scope}\n{}",

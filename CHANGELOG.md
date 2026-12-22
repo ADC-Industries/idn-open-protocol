@@ -35,6 +35,89 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.46-Beta81] — 2026-12-21 (pre-release)
+
+### Added
+
+- **Google Drive: shared drives.** A Drive destination takes `shared_drive`, the ID of a
+  shared drive its folder is in (empty or left out: the signed-in person's own Drive; only
+  letters, digits, `-` and `_`). It is kept in the destination's JSON, shown in its public
+  form (it is no secret), given to rclone as `team_drive` in the connection string and in
+  the environment of a served store, and taken by `cloud_drive_finish` (and the typed
+  `SiteCommand::CloudDriveFinish`). The Node.js binding's Voice recordings destination has
+  `shared_drive` too.
+- **`idn_rclone::FolderStore`.** A folder destination as an object store, by IDN's own
+  code: the calls of `idn_s3::Client` (`put`, `put_file`, `get`, `get_range`, `head`,
+  `get_to_file`, `delete`), the files at `<path>/<bucket>/<key>` as before, each written
+  under a `.part` name, flushed and renamed when whole, emptied folders removed with the
+  last object in them, and the folder's mount (and the folder itself) asked for before
+  every call.
+- **`idn_s3::Client`: listing, copying and reading as it comes.** `list_all` (every
+  object under a prefix, page after page), `list_folders` (the names of the folders
+  directly under a prefix), `head_object` (an object's size, last-modified time and
+  ETag), `copy` (a copy made by the store itself, in parts above 5 GiB) and `get_stream`
+  (an object handed over piece by piece, never held whole); `Object` carries `modified`
+  and `etag`. `put_file` and `get_to_file` send and fetch in 64 KiB slices and tell a
+  progress callback as they go, which may wait (a speed limit) or stop them;
+  `get_to_file` is one ranged GET with `If-Match`, so an object replaced meanwhile is
+  never mixed with the one before. Keys are percent-encoded once, the same way in every
+  call (spaces, `+`, `#`, `?`, `%`, non-ASCII letters…).
+
+### Changed
+
+- **Cloud backups to a folder or an S3 store need no rclone program.** A folder
+  destination (`{"kind": "folder"}`) and an S3 destination (`{"kind": "s3"}`) are copied
+  to, and read back by a restore rehearsal (`cloud_backup_verify`), by IDN's own code;
+  Google Drive, an SMB share and a raw rclone remote (`{"kind": "rclone"}`) still go
+  through rclone. What is left there is laid out as before
+  (`FOLDER/JOB/MACHINE/current/…`, `…/removed/YYYY-MM-DD/HHMMSS/…`), so a copy begun by
+  rclone is carried on by the new code, and the other way round. A file is sent when the
+  destination has none of its name, or one of another size or time (over 1 s apart); a
+  folder's file is written under `NAME.partial`, flushed, given its time and renamed (a
+  `.partial` left by a run cut short goes at the next). An S3 store keeps no file
+  times: the machine remembers what it sent (`sent/` in the backup's work folder), and a
+  file it doesn't remember counts as sent when the store's copy has its size and was put
+  there no earlier than the file last changed. An S3 destination with no address goes to
+  AWS S3's own for its region (`us-east-1` when none), the bucket in the host name; one
+  with an address goes there as given (`https://` added when it names no scheme), the
+  bucket in the path; `provider` is kept but no longer used. A job's exclude rules keep
+  rclone's meaning; links and special files are not copied. A folder destination's
+  `path` must now be there as a folder and is no longer made (a folder that is gone may
+  be a drive taken out); what is under it is made as needed. The hours, retries, speed
+  limit (shared and changed while a copy runs, as before), `keep_days` and the status are
+  unchanged; with a limit of a few KiB/s a store may close an S3 upload that pauses too
+  long, and that copy fails and is tried again. A file that can't be sent doesn't end
+  the copy: the others are sent, then the job fails with the first error and how many
+  more failed, and that run moves no file deleted here into `removed`. The rehearsal
+  reads each file of a folder or S3 copy whole and works out its SHA-256 here; the
+  comparison with a hash the destination keeps is made only through rclone.
+- **A folder destination needs no rclone program.** The library's archive tier and Voice's
+  `remote` recordings store write a folder destination directly (`FolderStore`) instead
+  of starting rclone as an S3 server on loopback; a Google Drive and an SMB share are still
+  reached through rclone. Files already there are found where they are. A folder whose
+  mount isn't mounted, or whose `path` isn't there, is waited for as a bucket that doesn't
+  answer (nothing is made at `path` itself any more); in the archive, a folder the system
+  refuses to read or write fails the job as a bucket's refusal does. `ServeS3` no longer
+  serves a folder.
+
+### Fixed
+
+- **A Node run as the system's service could move its library's whole cloud copy into
+  `removed` at start-up and send all of it again.** The backup began before the Node had
+  said it runs as the service, so a copy that started in that moment took the one-user
+  media folder (`media` in the state folder, empty on a service) for the library. The
+  backup now starts knowing which it is (`Supervisor::start_as`).
+- **A folder with no files never moves its whole copy away.** A copy to a folder or an S3
+  store whose source has no files of its own (those in a hidden folder at its top, such
+  as a library's index, are not counted), while the destination has some, fails with
+  "has no files while its copy has N" and moves nothing into `removed` (the wrong folder,
+  or a disk that isn't there, far more often than a folder someone emptied). Put a file
+  in the folder if it is meant to be empty.
+- The Node.js binding left a socket handed over with `handleUpgrade()` open for up to
+  10 s after `close()` when its client did not close its own side: the application's HTTP
+  server then waited that long to close. `close()` now ends each such socket, writes what
+  was still buffered for its client (1 s at most) and destroys it before it resolves.
+
 ## [v0.4.45-Beta80] — 2026-12-21 (pre-release)
 
 ### Fixed

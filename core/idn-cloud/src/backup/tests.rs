@@ -287,3 +287,210 @@ fn the_readable_index_beside_the_library() {
     assert!(d.join(READABLE_INDEX).exists());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A whole round to a folder, with no rclone program: asked for now, each job copied
+/// into its own folder, a second round moving what was deleted into `removed`, and a
+/// folder that isn't there said as the job's error with nothing made.
+#[test]
+fn a_round_to_a_folder_runs_without_rclone() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-own");
+    let (src, dest) = (d.join("media"), d.join("dest"));
+    std::fs::create_dir_all(src.join("songs")).unwrap();
+    std::fs::create_dir_all(src.join(".library/trash")).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(src.join("a.txt"), "one").unwrap();
+    std::fs::write(src.join("songs/b.txt"), "two").unwrap();
+    std::fs::write(src.join(".library/trash/old.txt"), "old").unwrap();
+    let plan = |to: &Path| Plan {
+        remote: Remote::Folder {
+            path: to.to_string_lossy().into_owned(),
+            mount: None,
+        },
+        folder: "IDN".into(),
+        machine: "Stage PC (3fa9c1)".into(),
+        jobs: vec![Job {
+            name: "media".into(),
+            source: src.clone(),
+            exclude: vec!["/.library/trash/**".into()],
+        }],
+        ..Default::default()
+    };
+    // A round asked for now, waited for: the job's status after it.
+    let round = |b: &Backup, ok_after: u64| {
+        b.run_now();
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let j = b.status()["jobs"][0].clone();
+            let done = j["running"] == false
+                && (j["last_ok"].as_u64().unwrap_or(0) > ok_after
+                    || j["last_error"].as_str().is_some_and(|e| !e.is_empty()));
+            if done || Instant::now() > end {
+                return j;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let b = Backup::start(d.join("work"), plan(&dest));
+    let j = round(&b, 0);
+    assert_eq!(j["last_error"], "", "{j}");
+    // (Not its counts: where the hours allow, the night's own round follows a "now" at
+    // once, sends nothing, and leaves them at 0.)
+    assert_eq!(b.status()["program"], "");
+    let cur = dest.join("IDN/media/Stage PC (3fa9c1)/current");
+    assert_eq!(std::fs::read_to_string(cur.join("a.txt")).unwrap(), "one");
+    assert_eq!(
+        std::fs::read_to_string(cur.join("songs/b.txt")).unwrap(),
+        "two"
+    );
+    assert!(!cur.join(".library").exists());
+    // Read back whole, with no rclone either.
+    let stop = AtomicBool::new(false);
+    let rep = crate::verify::verify(
+        &d.join("verify"),
+        &plan(&dest).remote,
+        "IDN",
+        "",
+        &Default::default(),
+        &stop,
+        &mut |_, _, _| {},
+    );
+    assert!(rep.ok(), "{}", rep.to_json());
+    // The next round: what was deleted here is kept in the run's `removed`.
+    std::fs::remove_file(src.join("songs/b.txt")).unwrap();
+    let first = j["last_ok"].as_u64().unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let j = round(&b, first);
+    assert_eq!(j["last_error"], "", "{j}");
+    assert!(!cur.join("songs").exists());
+    let removed = dest.join("IDN/media/Stage PC (3fa9c1)/removed");
+    let day = std::fs::read_dir(&removed)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let time = std::fs::read_dir(day.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(time.path().join("songs/b.txt")).unwrap(),
+        "two"
+    );
+    drop(b);
+    // A folder that isn't there: the job's error, and nothing made there.
+    let gone = d.join("gone");
+    let b = Backup::start(d.join("work2"), plan(&gone));
+    let j = round(&b, 0);
+    assert!(j["last_error"].as_str().unwrap().contains("gone"), "{j}");
+    assert!(!gone.exists());
+    drop(b);
+}
+
+/// A copy to a real S3 store stopped mid-file (when `IDN_TEST_S3` names one): what was
+/// sent before is still remembered, and the next round sends only the file cut off.
+#[test]
+fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
+    let Some(v) = idn_common::switches::value("IDN_TEST_S3") else {
+        return;
+    };
+    let p: Vec<String> = v.split(',').map(|s| s.trim().to_owned()).collect();
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-s3-stop");
+    let src = d.join("media");
+    std::fs::create_dir_all(src.join("lab")).unwrap();
+    for name in [
+        "a+b#c.txt",
+        "kill9.bin",
+        "limit.bin",
+        "plain.txt",
+        "with space.txt",
+    ] {
+        std::fs::write(src.join("lab").join(name), vec![7u8; 300_000]).unwrap();
+    }
+    let top = format!("idn-stop-test-{}", idn_common::epoch::millis());
+    let plan = |limit: &str| Plan {
+        remote: Remote::S3 {
+            provider: String::new(),
+            endpoint: p[0].clone(),
+            region: p[1].clone(),
+            access_key: p[3].clone(),
+            secret_key: p[4].clone(),
+            bucket: p[2].clone(),
+            path: top.clone(),
+        },
+        folder: "IDN".into(),
+        machine: "Stage PC (3fa9c1)".into(),
+        jobs: vec![Job {
+            name: "media".into(),
+            source: src.clone(),
+            exclude: Vec::new(),
+        }],
+        limit: limit.into(),
+        ..Default::default()
+    };
+    let job = |b: &Backup| b.status()["jobs"][0].clone();
+    let finished = |b: &Backup, ok_after: u64| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let j = job(b);
+            let done = j["running"] == false
+                && (j["last_ok"].as_u64().unwrap_or(0) > ok_after
+                    || j["last_error"].as_str().is_some_and(|e| !e.is_empty()));
+            if done || Instant::now() > end {
+                return j;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let remembered = || {
+        let dir = d.join("work/sent");
+        let f = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+        v["files"].as_object().unwrap().len()
+    };
+    let b = Backup::start(d.join("work"), plan(""));
+    b.run_now();
+    let j = finished(&b, 0);
+    assert_eq!(j["last_error"], "", "{j}");
+    assert_eq!(remembered(), 5);
+    drop(b);
+    // When the store got each file.
+    let place = own::place(&plan("").remote).unwrap().unwrap();
+    let put_at = || {
+        let mut at = std::collections::BTreeMap::new();
+        place
+            .files("IDN", &mut |e| {
+                at.insert(e.path, e.modified);
+                Ok(())
+            })
+            .unwrap();
+        at
+    };
+    let first = put_at();
+    assert_eq!(first.len(), 5);
+    std::thread::sleep(Duration::from_millis(1100));
+    // A new large file, sent slowly: stopped while it is on its way.
+    std::fs::write(src.join("lab/stopx1.bin"), vec![9u8; 4_000_000]).unwrap();
+    let b = Backup::start(d.join("work"), plan("500k"));
+    b.run_now();
+    let end = Instant::now() + Duration::from_secs(30);
+    while job(&b)["bytes"].as_u64().unwrap_or(0) == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(job(&b)["bytes"].as_u64().unwrap() > 0);
+    drop(b);
+    assert_eq!(remembered(), 5);
+    // The next round: only the file cut off goes.
+    let b = Backup::start(d.join("work"), plan(""));
+    b.run_now();
+    let j = finished(&b, 0);
+    assert_eq!(j["last_error"], "", "{j}");
+    assert_eq!(remembered(), 6);
+    drop(b);
+    let after = put_at();
+    assert_eq!(after.len(), 6);
+    for (path, at) in &first {
+        assert_eq!(after.get(path), Some(at), "{path} was sent again");
+    }
+    place.remove_all("IDN").unwrap();
+}

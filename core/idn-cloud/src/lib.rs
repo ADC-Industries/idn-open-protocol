@@ -1,8 +1,9 @@
 //! Backup to cloud storage (idn-extensions.md §E.12.11, "Backup"): copies of folders (a
 //! site's backups, the media library, recordings) kept in a cloud store, readable without
-//! IDN (files under their real names), through **rclone** ([`idn_rclone`]: the program
-//! IDN ships, started again when it stops, so a hung upload can't stop the program that
-//! uses it).
+//! IDN (files under their real names). A folder and an S3 store are reached by IDN's own
+//! code (no other program needed); Google Drive, an SMB share and any other rclone remote
+//! through **rclone** ([`idn_rclone`]: the program, started again when it stops, so a hung
+//! upload can't stop the program that uses it).
 //!
 //! - [`Backup`]: the nightly copy of some folders to a destination
 //!   ([`idn_rclone::Remote`]: Google Drive, an S3 store, an SMB share, a folder, any
@@ -18,6 +19,7 @@
 
 pub mod backup;
 pub mod machine;
+mod own;
 pub mod sealed;
 pub mod speed;
 pub mod verify;

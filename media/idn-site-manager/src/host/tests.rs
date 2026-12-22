@@ -264,6 +264,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
     let finish = SiteCommand::CloudDriveFinish {
         url: "http://127.0.0.1:53682/?code=x".into(),
         folder: None,
+        shared_drive: None,
         client_id: None,
         client_secret: None,
     };

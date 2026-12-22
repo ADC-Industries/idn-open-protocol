@@ -810,6 +810,66 @@ fn a_bucket_is_made_from_the_s3_settings() {
     );
 }
 
+/// A folder destination is written directly, with no rclone program: recordings lie as
+/// plain files in the bucket's folder, read back and are removed (the emptied folders
+/// with them); a folder whose share isn't mounted is not written to.
+#[test]
+fn a_folder_destination_keeps_recordings_without_rclone() {
+    use crate::link::server::{RecordingsStore, RemoteSettings, S3Settings};
+    let base = idn_common::testing::TempDir::new("sm-voice-folder-store");
+    let dest = base.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let remote = |to: idn_rclone::Remote| {
+        RecordingsStore::Remote(RemoteSettings {
+            to,
+            sending: S3Settings {
+                bucket: "voice".into(),
+                ..S3Settings::default()
+            },
+        })
+    };
+    let set = remote(idn_rclone::Remote::Folder {
+        path: dest.display().to_string(),
+        mount: None,
+    });
+    let store = super::clip_store(&set, &base.join("state"))
+        .unwrap()
+        .expect("a bucket");
+    let rt = runtime();
+    let key = "site/2026-01-02/direct/101500-person-a-1.opus";
+    rt.block_on(store.put(key, b"OggS".to_vec(), idn_voice::clips::CONTENT_TYPE))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dest.join("voice").join(key)).unwrap(),
+        b"OggS"
+    );
+    assert_eq!(rt.block_on(store.get(key)).unwrap().unwrap(), b"OggS");
+    rt.block_on(store.delete(key)).unwrap();
+    assert_eq!(rt.block_on(store.get(key)).unwrap(), None);
+    rt.block_on(store.delete(key)).unwrap();
+    assert!(!dest.join("voice/site").exists());
+    assert!(
+        !base.join("state/rec-store").exists(),
+        "no rclone work folder"
+    );
+
+    // Its share not mounted: refused, nothing written under it.
+    let share = base.join("share");
+    std::fs::create_dir_all(share.join("idn")).unwrap();
+    let set = remote(idn_rclone::Remote::Folder {
+        path: share.join("idn").display().to_string(),
+        mount: Some(share.display().to_string()),
+    });
+    let store = super::clip_store(&set, &base.join("state"))
+        .unwrap()
+        .expect("a bucket");
+    let e = rt
+        .block_on(store.put(key, b"OggS".to_vec(), idn_voice::clips::CONTENT_TYPE))
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
+    assert!(!share.join("idn/voice").exists());
+}
+
 /// The keys' site part: the one set, else the site CA's fingerprint's first 16 hex
 /// digits, lower case; the timings as set.
 #[test]

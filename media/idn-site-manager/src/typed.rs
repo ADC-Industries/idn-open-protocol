@@ -319,12 +319,15 @@ pub enum SiteCommand {
         client_secret: Option<String>,
     },
     /// The address the browser went to after agreeing, pasted back: the Drive becomes
-    /// where copies go (in `folder`; the same `client_id` and `client_secret` as at the
-    /// start).
+    /// where copies go (in `folder`, in the shared drive whose ID is `shared_drive` if
+    /// given, else in the person's own Drive; the same `client_id` and `client_secret` as
+    /// at the start).
     CloudDriveFinish {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_drive: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,10 +469,12 @@ mod tests {
                 SiteCommand::CloudDriveFinish {
                     url: "http://127.0.0.1:53682/?code=x".into(),
                     folder: Some("Copies".into()),
+                    shared_drive: Some("0ABcdEFgh".into()),
                     client_id: None,
                     client_secret: None,
                 },
-                json!({"url": "http://127.0.0.1:53682/?code=x", "folder": "Copies"}),
+                json!({"url": "http://127.0.0.1:53682/?code=x", "folder": "Copies",
+                       "shared_drive": "0ABcdEFgh"}),
             ),
             (
                 SiteCommand::LinkTest {

@@ -664,7 +664,7 @@ fn settings_are_checked_and_the_secret_never_shown() {
     }
 }
 
-/// A store reached through rclone: only a Google Drive, an SMB share or a folder, its
+/// A remote store: only a Google Drive, an SMB share or a folder, its
 /// bucket's name checked; its sign-in never shown (`Debug`, the settings as said, a
 /// refusal, the status). Nothing is started here (a stand-in bucket serves it).
 #[test]
@@ -695,6 +695,7 @@ fn a_remote_store_is_checked_and_its_sign_in_never_shown() {
             client_id: String::new(),
             client_secret: String::new(),
             folder: "IDN".into(),
+            shared_drive: String::new(),
         },
         REMOTE_BUCKET,
     );
@@ -764,6 +765,59 @@ fn a_remote_store_is_checked_and_its_sign_in_never_shown() {
     for t in [s.archive_settings().unwrap().to_string(), st.to_string()] {
         assert!(!t.contains(SECRET), "{t}");
     }
+}
+
+/// A folder destination needs no rclone program: the library's own `set_archive` makes
+/// its bucket; an item archived lies as a plain file in the bucket's folder, plays from
+/// there in ranges, and a restore brings it back and leaves no emptied folder behind.
+#[test]
+fn a_folder_destination_archives_and_restores_without_rclone() {
+    let base = idn_common::testing::TempDir::new("lib-archive-folder");
+    let dest = base.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
+    let id = add(&base, &s, "clip.mp4", 5000, None);
+    let bytes = std::fs::read(s.path_of(&id).unwrap()).unwrap();
+    let set = ArchiveSettings {
+        store: ArchiveStore::Remote {
+            remote: idn_rclone::Remote::Folder {
+                path: dest.display().to_string(),
+                mount: None,
+            },
+            bucket: REMOTE_BUCKET.into(),
+        },
+        ..settings()
+    };
+    s.set_archive(Some(set)).unwrap();
+
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let object = dest.join(REMOTE_BUCKET).join("Lib/Sunday/clip.mp4");
+    assert_eq!(std::fs::read(&object).unwrap(), bytes);
+    assert!(!s.dir().join("Sunday/clip.mp4").exists());
+    assert!(s.item(&id).unwrap().archived);
+    let src = s.archived_source(&id).unwrap();
+    assert_eq!(src.read(100, 50).unwrap(), &bytes[100..150]);
+    let st = s.archive_status();
+    assert_eq!(st["store"], "remote");
+    assert_eq!(st["store_state"]["running"], true, "{st}");
+    assert!(
+        !s.dir()
+            .join(META_DIR)
+            .join(ARCHIVE_DIR)
+            .join("rclone")
+            .exists(),
+        "no rclone work folder"
+    );
+
+    s.restore_one(&id, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        std::fs::read(s.dir().join("Sunday/clip.mp4")).unwrap(),
+        bytes
+    );
+    assert!(!s.item(&id).unwrap().archived);
+    assert!(!object.exists(), "the object deleted");
+    assert!(!dest.join(REMOTE_BUCKET).join("Lib").exists());
+    s.set_archive(None).unwrap();
 }
 
 /// How far a restore is, read back from its answer; an object's type by its name.

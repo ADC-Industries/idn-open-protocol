@@ -21,7 +21,7 @@ are what the programs expect, whoever built them:
   bin/        idn  idn-node  idn-session  idn-codec  idn-switcher  idn-display
               idn-plugin-host  idn-aoip  idn-site-manager
               idn-release (signs your releases, section 6: a build-machine tool)
-              rclone (v1.76.1 as released, MIT: cloud backup; the programs run only
+              rclone (v1.76.1 as released, MIT: Drive and SMB destinations; the programs run only
               this exact file, checked by its SHA-256)
               ffmpeg  ffprobe (FFmpeg 8.1's programs: `idn`'s library probes files and
               makes thumbnails and preview copies with them)
@@ -293,7 +293,8 @@ cargo build --locked --release -p idn-node --features capture --bin idn-session
 (The OBS crates are left out: see section 1.) The programs are in `target/release/`; the
 plug-in and driver libraries are `libidn_audio_plugins.so` and `libidn_asio.so` there.
 
-**rclone** (cloud backup) is rclone's own release, not built: version `v1.76.1`,
+**rclone** (Google Drive, SMB shares and other rclone remotes, for cloud backup and for
+the stores on them; a folder or an S3 store needs none) is rclone's own release, not built: version `v1.76.1`,
 `rclone-v1.76.1-linux-amd64.zip`, its zip checked against rclone's signed `SHA256SUMS` and
 the `rclone` inside against the SHA-256 pinned in `core/idn-rclone/src/lib.rs`
 (`RCLONE_VERSION` and `PINNED`, one hash per platform). The programs run no other rclone.
@@ -352,7 +353,7 @@ are what the programs expect, whoever built them:
   bin/        idn  idn-node  idn-session  idn-codec  idn-switcher  idn-display
               idn-plugin-host  idn-aoip  idn-site-manager
               idn-release (signs your releases, section 6: a build-machine tool)
-              rclone (v1.76.1 as released, MIT: cloud backup; the programs run only
+              rclone (v1.76.1 as released, MIT: Drive and SMB destinations; the programs run only
               this exact file, checked by its SHA-256)
               ffmpeg  ffprobe (FFmpeg 8.1's programs: `idn`'s library probes files and
               makes thumbnails and preview copies with them)

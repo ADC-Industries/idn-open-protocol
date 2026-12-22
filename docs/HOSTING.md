@@ -120,25 +120,30 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
 
   The bucket is reached with IDN's own S3 client (`idn-s3`: signature version 4, no
   newer checksum headers), made in `clip_store()` in the Site Manager's `voice.rs`.
-- `RecordingsStore::Remote(RemoteSettings)`: a Google Drive, an SMB share or a folder,
-  which rclone serves as a bucket on this machine (`idn_rclone::ServeS3`: `127.0.0.1`
-  only, keys made for each run, every sign-in in rclone's environment and never on a
-  command line). `RemoteSettings` has `to` (an `idn_rclone::Remote` of kind `drive`,
+- `RecordingsStore::Remote(RemoteSettings)`: a Google Drive or an SMB share, which
+  rclone serves as a bucket on this machine (`idn_rclone::ServeS3`: `127.0.0.1` only,
+  keys made for each run, every sign-in in rclone's environment and never on a command
+  line), or a folder, written directly by IDN's own code (`idn_rclone::FolderStore`: no
+  rclone program needed). `RemoteSettings` has `to` (an `idn_rclone::Remote` of kind `drive`,
   `smb` or `folder`) and `sending` (an `S3Settings` of which `bucket`, the folder in the
   destination, default `voice`, `prefix`, `site` and the sender's settings are used).
   Recordings go there as for a bucket and lie there as plain `.opus` files under the
-  same names, readable without IDN. A folder may name the mounted share it is on
-  (`Remote::Folder { path, mount }`, an NFS mount for one): while that share isn't
-  mounted nothing is written or read, and recordings wait as for a bucket that can't be
-  reached, instead of landing on the disk under the mount. rclone is the one IDN pins
-  (its SHA-256 is checked): in IDN's programs folder or at `IDN_RCLONE` (below); it is
-  started at the first recording sent, kept running, and its work files
-  (`<dir>/voice/rec-store/`) are left out of the store's copy.
+  same names, readable without IDN (a folder's: `<path>/<bucket>/<key>`, each file
+  written under a `.part` name and renamed when whole). A folder may name the mounted
+  share it is on (`Remote::Folder { path, mount }`, an NFS mount for one): while that
+  share isn't mounted, or while the folder `path` isn't there, nothing is written or
+  read, and recordings wait as for a bucket that can't be reached, instead of landing on
+  the disk under the mount. For a Drive or a share, rclone is the one IDN pins (its
+  SHA-256 is checked): in IDN's programs folder or at `IDN_RCLONE` (below); it is started
+  at the first recording sent, kept running, and its work files
+  (`<dir>/voice/rec-store/`) are left out of the store's copy. A Drive may be a shared
+  drive: `shared_drive` its ID (`{"kind": "drive", "token", "folder", "shared_drive"}`;
+  empty or left out: the person's own Drive).
 
 `Config::check()` refuses an `s3` store without its address, bucket or keys, or with an
 address that isn't `https://` or `http://`, naming the field
 (`voice_recordings.s3.bucket: …`). `link_from_env()` reads `IDN_VOICE_REC_STORE`
-(`database`, `folder`, `s3`, `remote`); for a served destination `IDN_VOICE_REC_REMOTE`
+(`database`, `folder`, `s3`, `remote`); for a `remote` destination `IDN_VOICE_REC_REMOTE`
 (the destination as JSON, `{"kind": "drive" | "smb" | "folder", …}` with its sign-in),
 `IDN_VOICE_REC_REMOTE_BUCKET`, `_PREFIX` and `_SITE`; for a bucket, `IDN_VOICE_REC_S3_ENDPOINT`, `_REGION`,
 `_BUCKET`, `_PREFIX`, `_SITE`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE`, `_CA`,
@@ -237,7 +242,7 @@ HTTP port, `Handle::link_error()` says why.
 | `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since` (0: all still kept), as `SiteEvents { events, next, missed }`. `events_wait` waits up to `timeout` when there is none yet. |
 | `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. A machine on the link alone: its build from its hello, `last_seen` when the link last heard from it, its services as its Node sends them there. |
 | `run(user, &SiteCommand)`, `run_from(user, &Caller, &SiteCommand)` | A change made as `user`: their role is checked and it is audited as theirs. `run_from` adds the caller's address and client to the audit. Needs the API. |
-| `cloud_status()` | The status's `cloud` part, as `GET /api/v1/status` has it (§SM.8.2): the settings (the remote's sign-in masked), `machine` (this machine's folder), `here` (this machine's own copy and its `jobs`; null until it first ran), `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`, `at`), `now_at`, `copies`, `verify`, `signing_in`, `rclone`. Needs the API. Changed with `run`: `SiteCommand::CloudBackup`, `CloudBackupNow`, `CloudBackupVerify`, `CloudDriveStart` (answers `{url}`), `CloudDriveFinish`. |
+| `cloud_status()` | The status's `cloud` part, as `GET /api/v1/status` has it (§SM.8.2): the settings (the remote's sign-in masked), `machine` (this machine's folder), `here` (this machine's own copy and its `jobs`; null until it first ran), `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`, `at`), `now_at`, `copies`, `verify`, `signing_in`, `rclone` (the rclone version IDN pins, as a text: not whether an rclone program is there; one that is needed and missing is said in `here.program`). Needs the API. Changed with `run`: `SiteCommand::CloudBackup`, `CloudBackupNow`, `CloudBackupVerify`, `CloudDriveStart` (answers `{url}`), `CloudDriveFinish`. |
 | `issue_token(user, &TokenAud, scope, ttl)` | An engine token (§SM.3.5) for one of the host's users. No role is checked here. `ttl` at most 12 hours. Works without the API. |
 | `verify_token(token, app)` | Checks a token for the host's own API (audience `app:<app>`): signature, audience, life, withdrawal. Gives `SiteToken` with its claims and the holder's role. |
 | `join_own_site(dir, name, role)` | A service of the host on this machine joins the site, approved at once without a click. Waits up to 15 s. |
@@ -664,15 +669,17 @@ MEDIA-API.md, "Archive tier". Where the bucket is, `ArchiveSettings::store`:
 
 - `ArchiveStore::S3 { .. }`: an S3-compatible store reached directly (Garage, MinIO,
   AWS S3, Wasabi…).
-- `ArchiveStore::Remote { remote, bucket }`: a Google Drive, an SMB share (a Windows
-  share or a NAS, nothing mounted on the machine) or a folder (on the machine, or on a
-  share mounted on it), reached through rclone on the machine: the files land in folder
-  `bucket` (default `idn-library`) there as plain files under their paths, readable
-  without IDN. rclone (the pinned version IDN ships, found as for cloud backup) is
-  started on the archive's thread, not as the library opens, and stopped when the library
-  closes. For a folder on a mounted share, name the mount (`Remote::Folder { path, mount:
-  Some(..) }`): while it isn't mounted nothing is written (the disk under it would fill)
-  and jobs wait, said in `archive_status()`'s `last_error` and `store_state`.
+- `ArchiveStore::Remote { remote, bucket }`: a Google Drive (its own or a shared drive,
+  `shared_drive`) or an SMB share (a Windows share or a NAS, nothing mounted on the
+  machine), reached through rclone on the machine, or a folder (on the machine, or on a
+  share mounted on it), written directly by IDN's own code with no rclone program: the
+  files land in folder `bucket` (default `idn-library`) there as plain files under their
+  paths, readable without IDN. For a Drive or a share, rclone (the pinned version IDN
+  ships, found as for cloud backup) is started on the archive's thread, not as the
+  library opens, and stopped when the library closes. For a folder on a mounted share,
+  name the mount (`Remote::Folder { path, mount: Some(..) }`): while it isn't mounted, or
+  while the folder isn't there, nothing is written (the disk under it would fill) and
+  jobs wait, said in `archive_status()`'s `last_error` and `store_state`.
 
 Recordings go into the tier too: their sound files move to the bucket, their small files
 (manifest, markers, waveforms, edit lists) stay, and a recording in use (being made or
@@ -756,7 +763,7 @@ them before you start the part that reads them. The ones a host most likely meet
 | `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
 | `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
 | `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
-| `IDN_VOICE_REC_STORE`, `IDN_VOICE_REC_S3_*`, `IDN_VOICE_REC_REMOTE*` | Where Voice's recordings are kept (`database`, `folder`, `s3`, `remote`), the bucket and the served destination, through `link_from_env` or read at `start` without the link component; a bucket missing its address, name or keys fails `start`. |
+| `IDN_VOICE_REC_STORE`, `IDN_VOICE_REC_S3_*`, `IDN_VOICE_REC_REMOTE*` | Where Voice's recordings are kept (`database`, `folder`, `s3`, `remote`), the bucket and the `remote` destination, through `link_from_env` or read at `start` without the link component; a bucket missing its address, name or keys fails `start`. |
 | `IDN_API_KEY` | `link::api_key`. |
 | `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
 | `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
@@ -766,10 +773,13 @@ On/off switches take `0`, `off`, `false` or `no` (any case) as off.
 
 **IDN's programs beside yours.** Some parts start one of IDN's own programs rather than
 run in your process: IDN Voice's channels as sources (`voice-out`, phone talkback to the
-desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; cloud backup and
-a served destination (Voice's recordings in a Drive, on an SMB share or in a folder) run
-rclone (`IDN_RCLONE`, else `rclone` in the programs folder; only the version IDN pins is run). `idn-codec` is looked for in IDN's programs folder only (not
-the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
+desk) and its IEM feeds, and the Site Manager's site media, run `idn-codec`; cloud backup
+to a Google Drive, an SMB share or a raw rclone remote, and a served destination (Voice's
+recordings or the library's archive tier in a Drive or on an SMB share) run rclone
+(`IDN_RCLONE`, else `rclone` in the programs folder; only the version IDN pins is run).
+A folder or an S3 store, for a backup, the archive tier or Voice's recordings, is written
+by IDN's own code: no rclone needed. `idn-codec` is looked for in IDN's programs folder
+only (not the `PATH`): the folder set with `idn_common::paths::set_programs_dir(dir)` (the hosted
 Node's `Config::programs_dir` sets it; the Node.js binding's `setProgramsDir(dir)`), else
 the folder of your process's executable.
 Voice looks once, when it starts: set the folder before `host::start`. Build `idn-codec`

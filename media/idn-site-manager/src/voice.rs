@@ -625,15 +625,20 @@ fn transcriber(
 /// authority's PEM file; the tries are Voice's own, [`idn_voice::ClipSettings`]). Only the
 /// settings are checked here: the bucket is first asked at the first upload.
 ///
-/// For [`RecordingsStore::Remote`], the destination as rclone serves it on this machine
-/// ([`Served`]), its work files in `dir`'s `rec-store` folder: rclone is first started
-/// at the first upload, so a Drive that can't be reached holds up no start.
+/// For [`RecordingsStore::Remote`]: a folder written directly ([`InFolder`]), no rclone
+/// program; a Drive or a share as rclone serves it on this machine ([`Served`]), its work
+/// files in `dir`'s `rec-store` folder: rclone is first started at the first upload, so
+/// a Drive that can't be reached holds up no start.
 fn clip_store(
     set: &RecordingsStore,
     dir: &std::path::Path,
 ) -> std::io::Result<Option<Arc<dyn idn_voice::ClipStore>>> {
     match set {
         RecordingsStore::Database | RecordingsStore::Folder => Ok(None),
+        RecordingsStore::Remote(r) if matches!(r.to, idn_rclone::Remote::Folder { .. }) => {
+            let store = idn_rclone::FolderStore::new(&r.to, &r.sending.bucket)?;
+            Ok(Some(Arc::new(InFolder(Arc::new(store)))))
+        }
         RecordingsStore::Remote(r) => Ok(Some(Arc::new(Served(Arc::new(ServedInner {
             work: dir.join("rec-store"),
             to: r.to.clone(),
@@ -694,10 +699,50 @@ impl idn_voice::ClipStore for Bucket {
     }
 }
 
-/// A destination rclone serves on this machine, as Voice's bucket. Started at the first
-/// call and again after it gave up; before every call the folder's mount (if it names
-/// one) is asked for, so nothing lands on the disk under a share that dropped: such a
-/// call fails and Voice tries it again later, as with any bucket that can't be reached.
+/// A folder destination as Voice's bucket, written directly with no rclone program
+/// ([`idn_rclone::FolderStore`]). Before every call the folder's mount (if it names one)
+/// is asked for and the folder must be there, so nothing lands on the disk under a share
+/// that dropped: such a call fails and Voice tries it again later, as with any bucket
+/// that can't be reached. The disk waits, so each call runs where waiting is allowed.
+struct InFolder(Arc<idn_rclone::FolderStore>);
+
+impl InFolder {
+    fn off<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&idn_rclone::FolderStore) -> std::io::Result<T> + Send + 'static,
+    ) -> idn_voice::ClipFuture<'_, T> {
+        let store = self.0.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                call(&store)
+                    .map_err(|e| std::io::Error::new(e.kind(), store.remote().hide(&e.to_string())))
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        })
+    }
+}
+
+impl idn_voice::ClipStore for InFolder {
+    fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let (key, content_type) = (key.to_owned(), content_type.to_owned());
+        self.off(move |f| f.put(&key, &body, &content_type))
+    }
+
+    fn get(&self, key: &str) -> idn_voice::ClipFuture<'_, Option<Vec<u8>>> {
+        let key = key.to_owned();
+        self.off(move |f| f.get(&key))
+    }
+
+    fn delete(&self, key: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let key = key.to_owned();
+        self.off(move |f| f.delete(&key))
+    }
+}
+
+/// A Drive or a share rclone serves on this machine, as Voice's bucket. Started at the
+/// first call and again after it gave up: while it can't be started or reached a call
+/// fails and Voice tries it again later, as with any bucket that can't be reached.
 struct Served(Arc<ServedInner>);
 
 struct ServedInner {
@@ -713,7 +758,6 @@ impl ServedInner {
     /// starts it; the others wait for that start.)
     fn client(&self) -> std::io::Result<Arc<idn_s3::Client>> {
         use idn_common::sync::LockOk as _;
-        self.to.mounted()?;
         let mut up = self.up.lock_ok();
         if up.as_ref().is_some_and(|(s, _)| s.gave_up()) {
             *up = None;

@@ -6,21 +6,25 @@
 //! - [`Remote`]: a destination (Google Drive, an S3 store, an SMB share, a folder, any
 //!   rclone remote), with its sign-in; [`mount`]: whether a share a folder is on is
 //!   mounted now.
+//! - [`FolderStore`]: a folder destination as an object store, by IDN's own code: no
+//!   rclone program is needed for a folder.
 //! - [`Rclone`]: rclone's remote-control API (`rclone rcd`, on this machine only, with a
 //!   password made for each start): copies, listings, reads.
-//! - [`ServeS3`]: a destination offered as an S3 store on this machine, for the parts of
-//!   IDN that keep files in a bucket.
+//! - [`ServeS3`]: a Google Drive or an SMB share offered as an S3 store on this machine,
+//!   for the parts of IDN that keep files in a bucket.
 //! - [`drive`]: a Google Drive sign-in from a page whose browser isn't on this machine
 //!   (the address Google sends the browser to, pasted back).
 //! - [`obscure`]: a password as rclone keeps one in its settings.
 
 pub mod drive;
+pub mod folder_store;
 pub mod mount;
 pub mod obscure;
 pub mod rc;
 pub mod remote;
 pub mod serve_s3;
 
+pub use folder_store::FolderStore;
 pub use rc::Rclone;
 pub use remote::Remote;
 pub use serve_s3::ServeS3;

@@ -30,10 +30,25 @@ struct State {
     members: Vec<Joined>,
 }
 
-/// An rclone sharing the speed.
+/// What takes a part of a shared speed: an rclone, or a copy made by this crate's own
+/// code.
+pub trait Limited: Send + Sync {
+    /// Its part is `part` from now on (as rclone writes a limit; empty: none), for what
+    /// is on its way too.
+    fn limited(&self, part: &str);
+}
+
+impl Limited for Rclone {
+    fn limited(&self, part: &str) {
+        // (One that couldn't be told now is told before its next call.)
+        let _ = self.set_limit(part);
+    }
+}
+
+/// A sender sharing the speed.
 struct Joined {
     id: u64,
-    rc: Weak<Rclone>,
+    rc: Weak<dyn Limited>,
     /// Transfers under way through it ([`Member::busy`]).
     busy: usize,
     /// The part last given to it (`None`: none yet).
@@ -102,14 +117,16 @@ impl Speed {
 
     /// `rc` shares the speed while the [`Member`] is kept, idle until marked busy
     /// ([`Member::busy`]); given its part now.
-    pub fn join(self: &Arc<Self>, rc: &Arc<Rclone>) -> Member {
+    pub fn join<T: Limited + 'static>(self: &Arc<Self>, rc: &Arc<T>) -> Member {
+        let rc: Arc<dyn Limited> = rc.clone();
+        let rc = Arc::downgrade(&rc);
         let id = {
             let mut st = self.state.lock_ok();
             st.next += 1;
             let id = st.next;
             st.members.push(Joined {
                 id,
-                rc: Arc::downgrade(rc),
+                rc,
                 busy: 0,
                 given: None,
             });
@@ -140,7 +157,7 @@ impl Speed {
     /// Each member given its part ([`parts`]) where it changed.
     fn give(&self) {
         let _one = self.giving.lock_ok();
-        let todo: Vec<(u64, Arc<Rclone>, String)> = {
+        let todo: Vec<(u64, Arc<dyn Limited>, String)> = {
             let st = self.state.lock_ok();
             let busy: Vec<bool> = st.members.iter().map(|m| m.busy > 0).collect();
             // (Counted for the other programs only where there is a limit to share.)
@@ -157,8 +174,7 @@ impl Speed {
                 .collect()
         };
         for (id, rc, part) in todo {
-            // (One that couldn't be told now is told before its next call.)
-            let _ = rc.set_limit(&part);
+            rc.limited(&part);
             if let Some(m) = self.state.lock_ok().members.iter_mut().find(|m| m.id == id) {
                 m.given = Some(part);
             }
@@ -307,7 +323,7 @@ mod tests {
         let m = {
             s.state.lock_ok().members.push(Joined {
                 id: 99,
-                rc: Weak::new(),
+                rc: Weak::<Rclone>::new(),
                 busy: 0,
                 given: None,
             });
