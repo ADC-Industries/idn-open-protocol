@@ -160,12 +160,26 @@ impl Index {
         for id in gone_order {
             if let Some(e) = left.remove(&id) {
                 self.note("removed", &id);
-                self.gone.push_back((e, now));
+                self.gone.push_back((e, now, false));
                 changed = true;
             }
         }
-        while self.gone.len() > GONE_KEPT_MAX {
-            self.gone.pop_front();
+        // (The oldest let go first; those expected back from a copy not counted, nor let
+        // go of so: a restore of more files than that still finds each of its items.)
+        let mut over = self
+            .gone
+            .iter()
+            .filter(|(.., back)| !back)
+            .count()
+            .saturating_sub(GONE_KEPT_MAX);
+        if over > 0 {
+            self.gone.retain(|(.., back)| {
+                if over > 0 && !back {
+                    over -= 1;
+                    return false;
+                }
+                true
+            });
         }
         changed
     }
@@ -182,24 +196,33 @@ impl Index {
         } else {
             self.gone_kept_s
         };
-        self.gone.retain(|(_, at)| now.saturating_sub(*at) < keep);
+        // (One expected back from a copy: for as long as a large restore may take.)
+        self.gone.retain(|(_, at, back)| {
+            now.saturating_sub(*at)
+                < if *back {
+                    keep.max(super::EXPECTED_KEPT_S)
+                } else {
+                    keep
+                }
+        });
     }
 
     /// The item kept aside that a file at `path` with `size` and `mtime` is: the same
-    /// size and time at that path first, else anywhere (the latest gone first); taken out
-    /// of those kept aside. Never one whose id is an item now.
+    /// size and time at that path first, else anywhere (the latest gone first; not one
+    /// expected back from a copy, which is that item only at its own place); taken out of
+    /// those kept aside. Never one whose id is an item now.
     pub(super) fn back_from_gone(&mut self, path: &str, size: u64, mtime: u64) -> Option<Entry> {
         let fits = |e: &Entry| (e.size, e.mtime) == (size, mtime);
         let i = self
             .gone
             .iter()
-            .rposition(|(e, _)| fits(e) && e.path == path && !self.items.contains_key(&e.id))
+            .rposition(|(e, ..)| fits(e) && e.path == path && !self.items.contains_key(&e.id))
             .or_else(|| {
                 self.gone
                     .iter()
-                    .rposition(|(e, _)| fits(e) && !self.items.contains_key(&e.id))
+                    .rposition(|(e, _, back)| fits(e) && !back && !self.items.contains_key(&e.id))
             })?;
-        self.gone.remove(i).map(|(e, _)| e)
+        self.gone.remove(i).map(|(e, ..)| e)
     }
 
     /// The library's folders as last looked at ("Sunday", "Backgrounds/Easter"; not the
@@ -240,14 +263,14 @@ impl Index {
             return;
         }
         let back = if self.fresh.remove(id) && self.holders(id).is_empty() {
-            self.gone.iter().rposition(|(g, _)| {
+            self.gone.iter().rposition(|(g, ..)| {
                 g.sha256.as_deref() == Some(sha.as_str()) && !self.items.contains_key(&g.id)
             })
         } else {
             None
         };
         if let Some(i) = back
-            && let Some((mut old, _)) = self.gone.remove(i)
+            && let Some((mut old, ..)) = self.gone.remove(i)
             && let Some(new) = self.take(id)
         {
             (old.path, old.size, old.mtime) = (new.path, new.size, new.mtime);

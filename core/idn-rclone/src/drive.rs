@@ -7,6 +7,8 @@
 //! sign-in ([`SignIn::finish`]).
 //!
 //! The sign-in asks only for `drive.file`: rclone sees only what IDN made in the Drive.
+//! (A service account needs no sign-in: its key is set in the destination itself,
+//! [`crate::Remote::Drive`]'s `service_account`.)
 
 use idn_common::sync::LockOk as _;
 use std::io::{self, BufRead as _};

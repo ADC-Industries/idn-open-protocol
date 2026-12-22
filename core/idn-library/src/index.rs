@@ -33,11 +33,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+mod expected;
 mod forms;
 mod scan;
 mod store;
 mod trash;
 
+pub use expected::ExpectedBack;
 pub use forms::Stamped;
 use forms::*;
 pub use scan::{Look, look, sha256_of, sha256_of_until};
@@ -55,7 +57,11 @@ pub const CHANGES_KEPT: usize = 1000;
 /// How long an item whose file went away is kept aside, to be that item again when its
 /// file comes back (seconds; [`Index::set_gone_kept_s`]).
 pub const GONE_KEPT_S: u64 = 24 * 3600;
-/// At most this many items kept aside so (the oldest let go first).
+/// How long an item expected back from a copy (a restore under way) is kept at least:
+/// a large library over a slow line takes days.
+pub const EXPECTED_KEPT_S: u64 = 30 * 24 * 3600;
+/// At most this many items kept aside so (the oldest let go first; those expected back
+/// from a copy of the library beside them, [`Index::expect_back`]).
 pub const GONE_KEPT_MAX: usize = 10_000;
 /// How long a deleted item stays in the trash, unless the library says otherwise
 /// ([`Index::set_trash_days`], 1–365).
@@ -416,8 +422,11 @@ pub struct Index {
     /// The preview copies' settings (kept in the file only when not the defaults).
     pub(crate) previews: crate::proxy::Previews,
     /// Items whose files a look found gone, with when (Unix seconds), oldest first: one
-    /// whose file comes back is that item again ([`GONE_KEPT_S`]).
-    pub(crate) gone: VecDeque<(Entry, u64)>,
+    /// whose file comes back is that item again ([`GONE_KEPT_S`]). The flag: an item of a
+    /// copy of the library, put here to come back with its file
+    /// ([`Index::expect_back`]): at its own place only, and not counted in
+    /// [`GONE_KEPT_MAX`].
+    pub(crate) gone: VecDeque<(Entry, u64, bool)>,
     /// How long those are kept (0: [`GONE_KEPT_S`]).
     pub(crate) gone_kept_s: u64,
     /// Items a look found new, until their SHA-256 is worked out (not kept in the file):

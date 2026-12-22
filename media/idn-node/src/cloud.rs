@@ -12,6 +12,9 @@
 //! active one ([`site_changed`]) and when its site revokes it (looked at every
 //! [`MEMBERSHIP_LOOK`] on a thread of its own, [`watch_membership`]). The Node stopping
 //! stops them too ([`stop`]).
+//!
+//! The Site Manager may also ask for a restore from the copy ([`restore`]): a look at what
+//! it would do, or the restore itself. While a restore runs, the copy is held.
 
 use idn_cloud::backup::Stopping;
 use idn_cloud::{Backup, Job, Plan, Sealed, Speed};
@@ -20,6 +23,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
+
+mod restore;
 
 /// The plan's file in the Node's state folder.
 pub const PLAN_FILE: &str = "cloud-backup.json";
@@ -72,9 +77,9 @@ pub fn begin(state: &Path) {
     ENDED.lock_ok().retain(|d| d != state);
 }
 
-/// The Node of `state` stops: its copy told to stop (waited for [`STOP_WAIT`] at most),
-/// the look at its membership ended. Nothing is started again for `state` until
-/// [`begin`].
+/// The Node of `state` stops: its copy and a restore told to stop (each waited for
+/// [`STOP_WAIT`] at most), the look at its membership ended. Nothing is started again for
+/// `state` until [`begin`].
 pub fn stop(state: &Path) {
     {
         let mut e = ENDED.lock_ok();
@@ -82,6 +87,7 @@ pub fn stop(state: &Path) {
             e.push(state.to_owned());
         }
     }
+    restore::stop(state, STOP_WAIT);
     let stopping = {
         let mut r = RUNNING.lock_ok();
         if r.state.as_deref() == Some(state) {
@@ -172,13 +178,15 @@ fn jobs(state: &Path, service: bool, library: bool, recordings: bool) -> Vec<Job
                     name: name.into(),
                     source: dir,
                     // (A recording being made: copied once it is done.)
-                    // (And no desk's hold on an open edit list.)
+                    // (And no desk's hold on an open edit list, nor what a restore put
+                    // aside.)
                     exclude: vec![
                         "*.part".into(),
                         "*.tmp".into(),
                         "edit.*.lock".into(),
                         "edit.*.held".into(),
                         "edit.*.ask".into(),
+                        format!("/{}/**", idn_cloud::restore::REPLACED_DIR),
                     ],
                 });
             }
@@ -215,17 +223,22 @@ fn saved(state: &Path) -> Option<(Plan, bool, bool)> {
 }
 
 /// The copy made to follow the kept plan (started, changed or stopped); cheap when
-/// nothing changed, and never waits for a copy being replaced.
+/// nothing changed, and never waits for a copy being replaced. While a restore runs
+/// there is none ([`restore`]: it follows again at its end).
 pub fn follow(state: &Path) {
     if ended(state) {
         return;
     }
     watch(state);
     let service = SERVICE.load(std::sync::atomic::Ordering::Relaxed);
-    let want = saved(state).map(|(mut p, library, recordings)| {
-        p.jobs = jobs(state, service, library, recordings);
-        p
-    });
+    let want = if restore::restoring(state) {
+        None
+    } else {
+        saved(state).map(|(mut p, library, recordings)| {
+            p.jobs = jobs(state, service, library, recordings);
+            p
+        })
+    };
     // (A change of the speed alone is taken by the copy running: not started again.)
     let key = want
         .as_ref()
@@ -249,20 +262,26 @@ pub fn follow(state: &Path) {
     r.state = Some(state.to_owned());
     match want.filter(|p| !p.jobs.is_empty()) {
         Some(p) => {
+            let owed_in = state.to_owned();
             let b = Backup::start_sharing(
                 before,
                 state.join("cloud"),
                 p,
-                std::sync::Arc::new(|j: &Job| {
+                std::sync::Arc::new(move |j: &Job| {
+                    // (What a restore here still owes stays as it is in the copy.)
+                    let mut rules = idn_cloud::restore::owed_rules(&idn_cloud::restore::owed_file(
+                        &owed_in, &j.name,
+                    ));
                     if j.name != idn_cloud::backup::LIBRARY_JOB {
-                        return Vec::new();
+                        return rules;
                     }
                     idn_cloud::backup::put_readable_index(
                         &j.source,
                         idn_library::index::readable_index(&j.source),
                     );
                     // (Recordings being made: copied whole by a later run.)
-                    idn_library::recording::growing_excludes(&j.source)
+                    rules.extend(idn_library::recording::growing_excludes(&j.source));
+                    rules
                 }),
                 speed,
             );
@@ -282,9 +301,10 @@ pub fn status() -> Value {
 }
 
 /// The site's plan deleted (the machine left the site, or the site revoked it): the copy
-/// stopped. A failure to delete it is
-/// logged; the next look tries again.
+/// and a restore stopped. A failure to delete it is logged; the next look tries again.
 pub fn forget_plan(state: &Path) {
+    restore::stop(state, STOP_WAIT);
+    idn_cloud::restore::forget_owed(state);
     match std::fs::remove_file(state.join(PLAN_FILE)) {
         Ok(()) => {
             idn_open_protocol::log::log("cloud backup: the site's plan deleted (out of the site)")
@@ -310,13 +330,16 @@ pub fn site_changed(state: &Path, site: Option<&str>) {
 /// The Site Manager's [`idn_cloud::LINK_CLOUD`] item: the plan kept (or dropped) and
 /// followed, then a copy now when it says so (with the plan it came with: a machine that
 /// had none yet copies too), or only asked how it is doing. The answer: the status, and
-/// what this machine holds that a plan copies ([`has`]).
+/// what this machine holds that a plan copies ([`has`]), and how a restore is doing
+/// (one asked for with `restore`: [`restore::ask`]).
 /// `site`: the active site's id (the CA's fingerprint), kept with the plan: another
 /// site's taking over deletes it ([`site_changed`]).
 pub fn handle(state: &Path, body: &[u8], site: Option<&str>) -> Result<Value, String> {
     let v: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
     if v.get("plan").is_some() {
         if v["plan"].is_null() {
+            restore::stop(state, STOP_WAIT);
+            idn_cloud::restore::forget_owed(state);
             match std::fs::remove_file(state.join(PLAN_FILE)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -357,7 +380,10 @@ pub fn handle(state: &Path, body: &[u8], site: Option<&str>) -> Result<Value, St
             b.run_now();
         }
     }
-    Ok(json!({ "backup": status(), "has": has(state) }))
+    if let Some(r) = v.get("restore") {
+        restore::ask(state, r)?;
+    }
+    Ok(json!({ "backup": status(), "has": has(state), "restore": restore::status(state) }))
 }
 
 /// What this machine holds that the site's plan copies, plan or not: files in its media

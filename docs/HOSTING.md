@@ -130,15 +130,25 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
   Recordings go there as for a bucket and lie there as plain `.opus` files under the
   same names, readable without IDN (a folder's: `<path>/<bucket>/<key>`, each file
   written under a `.part` name and renamed when whole). A folder may name the mounted
-  share it is on (`Remote::Folder { path, mount }`, an NFS mount for one): while that
-  share isn't mounted, or while the folder `path` isn't there, nothing is written or
+  share it is on (`Remote::Folder { path, mount, create }`, an NFS mount for one): while
+  that share isn't mounted, or while the folder `path` isn't there, nothing is written or
   read, and recordings wait as for a bucket that can't be reached, instead of landing on
-  the disk under the mount. For a Drive or a share, rclone is the one IDN pins (its
+  the disk under the mount. With `create` (`"create": true`; default `false`) a folder
+  that isn't there is made at the first recording sent, once its mount (if named) is
+  mounted, never under one that isn't; until then a read finds no recording in it and
+  makes nothing. For a Drive or a share, rclone is the one IDN pins (its
   SHA-256 is checked): in IDN's programs folder or at `IDN_RCLONE` (below); it is started
   at the first recording sent, kept running, and its work files
   (`<dir>/voice/rec-store/`) are left out of the store's copy. A Drive may be a shared
   drive: `shared_drive` its ID (`{"kind": "drive", "token", "folder", "shared_drive"}`;
-  empty or left out: the person's own Drive).
+  empty or left out: the person's own Drive). A Drive is reached as a person (`token`,
+  the sign-in rclone gave, scope `drive.file`: only what IDN made) or as a Google service
+  account (`service_account`, the text of its JSON key file, scope `drive`: what is shared
+  with that account, a folder or a shared drive it is a member of; no sign-in by a
+  person; it has no storage of its own at Google, so what it writes goes in a shared
+  drive, `shared_drive`): one of the two, never both. The key is a secret as the token is: given to
+  rclone in its environment (`service_account_credentials`), never logged or shown (the
+  public form says only `"service_account": true` and the key's `client_email`).
 
 `Config::check()` refuses an `s3` store without its address, bucket or keys, or with an
 address that isn't `https://` or `http://`, naming the field
@@ -677,9 +687,13 @@ MEDIA-API.md, "Archive tier". Where the bucket is, `ArchiveSettings::store`:
   paths, readable without IDN. For a Drive or a share, rclone (the pinned version IDN
   ships, found as for cloud backup) is started on the archive's thread, not as the
   library opens, and stopped when the library closes. For a folder on a mounted share,
-  name the mount (`Remote::Folder { path, mount: Some(..) }`): while it isn't mounted, or
-  while the folder isn't there, nothing is written (the disk under it would fill) and
-  jobs wait, said in `archive_status()`'s `last_error` and `store_state`.
+  name the mount (`Remote::Folder { path, mount: Some(..), .. }`): while it isn't mounted,
+  or while the folder isn't there, nothing is written (the disk under it would fill) and
+  jobs wait, said in `archive_status()`'s `last_error` and `store_state`. With `create`
+  (`"create": true`) a folder that isn't there is made at the first item archived, once
+  its mount (if named) is mounted; until then it reads as holding nothing. A Drive may
+  be reached by a service account's key (`service_account`) instead of a person's
+  sign-in, as for Voice's recordings above.
 
 Recordings go into the tier too: their sound files move to the bucket, their small files
 (manifest, markers, waveforms, edit lists) stay, and a recording in use (being made or

@@ -19,6 +19,7 @@
 pub(crate) mod filter;
 pub(crate) mod folder;
 pub(crate) mod limit;
+pub(crate) mod rc;
 pub(crate) mod s3;
 
 use crate::Remote;

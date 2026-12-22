@@ -1,0 +1,1009 @@
+//! A restore from a copy ([`crate::backup`]): the files of one job of one machine brought
+//! back from the remote into a folder here.
+//!
+//! - **What is brought back** ([`state_at`]): the copy as it is now (`current`), or as it
+//!   was at the end of a past day. For a past day, a file replaced or deleted since is
+//!   taken from the `removed` folder of the first run after that day that holds it, and a
+//!   file that came into the copy only later is left out.
+//! - **How** ([`Mode`]): merged into what is here (a file missing here is fetched; one
+//!   that is here with other content is kept, and the copy's comes in beside it under
+//!   another name), or in place of what is here (what the copy doesn't have, or has
+//!   otherwise, is first put aside by the caller: a library's trash; then the copy's
+//!   files are put in their places).
+//! - Before anything is changed, [`look`] says what a restore would do ([`Preview`]):
+//!   what is here, what would be fetched, what differs. The program in front asks the
+//!   person with it.
+//!
+//! Nothing is changed in the remote. A file is fetched under a temporary name and renamed
+//! when whole. What the job leaves out ([`crate::own::Filter`]) is neither fetched nor
+//! put aside. A restore stopped mid-way leaves whole files only, and can be run again.
+
+use crate::own::{Entry, Filter, PARTIAL, Place, join, path_ok};
+
+mod library;
+pub use library::{LIBRARY_SKIP, LibraryHost, library_skips};
+
+/// What a file's name ends in while it is fetched: an ending a library never takes for
+/// an item, and a backup never copies.
+pub(crate) const FETCHING: &str = ".part";
+use crate::Remote;
+use crate::backup::READABLE_INDEX;
+use crate::own::Limiter;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+/// How what is brought back meets what is here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The copy's files added to what is here; nothing here is removed or changed.
+    Merge,
+    /// The copy takes the place of what is here; what it replaces is put aside first.
+    Replace,
+}
+
+impl Mode {
+    /// `merge` or `replace`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Merge => "merge",
+            Mode::Replace => "replace",
+        }
+    }
+
+    /// The mode named `s` ([`Mode::name`]).
+    pub fn from_name(s: &str) -> Option<Mode> {
+        match s {
+            "merge" => Some(Mode::Merge),
+            "replace" => Some(Mode::Replace),
+            _ => None,
+        }
+    }
+}
+
+/// A file to bring back: where it is in the remote, and what the remote says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Version {
+    /// Its path in the remote, from the copy's folder (`current/a.txt`,
+    /// `removed/2030-01-02/030405/a.txt`).
+    pub at: String,
+    pub size: u64,
+    /// Its time there ([`Entry::modified`]).
+    pub modified: u64,
+}
+
+/// How many seconds this machine's clock is ahead of the world's (behind: negative), to
+/// the minute: a run's stamp and a day asked for are by this clock, file times by the
+/// world's.
+fn local_ahead() -> i64 {
+    let t = idn_open_protocol::localtime::now();
+    let world = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let day = format!("{:04}-{:02}-{:02}", t.year, t.month, t.day);
+    let Some(days) = crate::backup::days_since_1970(&day) else {
+        return 0;
+    };
+    let here = days as i64 * 86_400
+        + i64::from(t.hour) * 3600
+        + i64::from(t.minute) * 60
+        + i64::from(t.second);
+    // (To the minute; never more than a day.)
+    (((here - world) as f64 / 60.0).round() as i64 * 60).clamp(-86_400, 86_400)
+}
+
+/// The day `YYYY-MM-DD` a `removed` run's stamp (`YYYY-MM-DD/HHMMSS[-n]`) begins with.
+fn day_of(stamp: &str) -> &str {
+    stamp.split('/').next().unwrap_or(stamp)
+}
+
+/// The files of a copy as they were at the end of the day `as_of` (`YYYY-MM-DD`; `None`:
+/// as they are now), by their path in the job's folder.
+///
+/// `current`: the files of the copy's `current`. `removed`: those of its `removed`, by
+/// their path there (`DAY/TIME/path`). For a past day:
+/// - a file some run after that day moved away is as the first such run left it, unless
+///   that one too only came into the copy after that day (`times`: the remote keeps each
+///   file's own time, and this one's is later): made and deleted since, it was no file
+///   of the copy then;
+/// - else it is the one in `current`, unless it only came there after that day (its time
+///   in the remote is later: a folder keeps a file's own time, a store the time it was
+///   sent), which was no file of the copy then.
+///
+/// The day ends by this machine's clock, as the stamps are written (`ahead`: how many
+/// seconds its clock is ahead of the world's, [`local_ahead`]). The library's index
+/// ([`READABLE_INDEX`]) is written again before each run, so its time says nothing of
+/// when its content held: it is always as the first later run left it.
+pub(crate) fn state_at(
+    current: Vec<Entry>,
+    removed: Vec<Entry>,
+    as_of: Option<&str>,
+    times: bool,
+    ahead: i64,
+) -> BTreeMap<String, Version> {
+    let mut out: BTreeMap<String, Version> = BTreeMap::new();
+    let Some(day) = as_of else {
+        for e in current {
+            out.insert(
+                e.path.clone(),
+                Version {
+                    at: join("current", &e.path),
+                    size: e.size,
+                    modified: e.modified,
+                },
+            );
+        }
+        return out;
+    };
+    // The first run after the day that holds each path: (its stamp, the file).
+    let mut first: BTreeMap<String, (String, Entry)> = BTreeMap::new();
+    for e in removed {
+        let mut parts = e.path.splitn(3, '/');
+        let (Some(d), Some(t), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if crate::backup::days_since_1970(d).is_none() || d <= day {
+            continue;
+        }
+        let stamp = format!("{d}/{t}");
+        let earlier = first.get(path).is_none_or(|(s, _)| stamp < *s);
+        if earlier {
+            first.insert(path.to_owned(), (stamp, e.clone()));
+        }
+    }
+    // (The end of the day here, in the world's seconds.)
+    let end = crate::backup::days_since_1970(day)
+        .map(|d| ((d as i64 + 1) * 86_400 - ahead).max(0) as u64);
+    for e in current {
+        if first.contains_key(&e.path) {
+            continue;
+        }
+        if end.is_some_and(|end| e.modified >= end) {
+            continue;
+        }
+        out.insert(
+            e.path.clone(),
+            Version {
+                at: join("current", &e.path),
+                size: e.size,
+                modified: e.modified,
+            },
+        );
+    }
+    for (path, (stamp, e)) in first {
+        debug_assert_eq!(day_of(&stamp).len(), 10);
+        if times && path != READABLE_INDEX && end.is_some_and(|end| e.modified >= end) {
+            continue;
+        }
+        out.insert(
+            path,
+            Version {
+                at: join("removed", &e.path),
+                size: e.size,
+                modified: e.modified,
+            },
+        );
+    }
+    out
+}
+
+/// A file here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Here {
+    size: u64,
+    modified: u64,
+}
+
+/// Every file under `dir` that `filter` doesn't leave out, by its path; links and special
+/// files skipped, and half-fetched files ([`FETCHING`]).
+fn here(dir: &Path, filter: &Filter) -> io::Result<BTreeMap<String, Here>> {
+    let mut out = BTreeMap::new();
+    let mut todo: Vec<(PathBuf, String)> = vec![(dir.to_owned(), String::new())];
+    while let Some((at, rel)) = todo.pop() {
+        let entries = match std::fs::read_dir(&at) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", at.display()))),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = join(&rel, &name);
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !filter.excludes_folder(&path) {
+                    todo.push((entry.path(), path));
+                }
+            } else if kind.is_file() && !path.ends_with(FETCHING) && !filter.excludes(&path) {
+                let Ok(m) = entry.metadata() else {
+                    continue;
+                };
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                out.insert(
+                    path,
+                    Here {
+                        size: m.len(),
+                        modified,
+                    },
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the file here is the one in the copy, as far as sizes and times tell: of its
+/// size, and of its time where the remote keeps a file's own (`exact`), else no newer
+/// than when the remote got it.
+fn same(h: &Here, v: &Version, exact: bool) -> bool {
+    h.size == v.size
+        && if exact {
+            h.modified.abs_diff(v.modified) <= 1
+        } else {
+            h.modified <= v.modified
+        }
+}
+
+/// What a restore would do ([`look`]), or did ([`restore`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Preview {
+    /// Files in the copy (as of the day asked for), and their bytes.
+    pub copy_files: u64,
+    pub copy_bytes: u64,
+    /// Files here now.
+    pub here_files: u64,
+    /// Files of the copy that are here as they are in it: nothing to do.
+    pub same: u64,
+    /// Files of the copy that aren't here: fetched, and their bytes.
+    pub missing: u64,
+    pub missing_bytes: u64,
+    /// Files that are here with other content than in the copy, and the copy's bytes:
+    /// merged, the copy's come in beside them; replaced, those here are put aside.
+    pub differing: u64,
+    pub differing_bytes: u64,
+    /// Files here that the copy doesn't have: kept when merging, put aside when
+    /// replacing.
+    pub only_here: u64,
+}
+
+impl Preview {
+    /// `{"copy_files", "copy_bytes", "here_files", "same", "missing", "missing_bytes",
+    /// "differing", "differing_bytes", "only_here"}`.
+    pub fn to_json(&self) -> Value {
+        json!({"copy_files": self.copy_files, "copy_bytes": self.copy_bytes,
+            "here_files": self.here_files, "same": self.same, "missing": self.missing,
+            "missing_bytes": self.missing_bytes, "differing": self.differing,
+            "differing_bytes": self.differing_bytes, "only_here": self.only_here})
+    }
+}
+
+/// What a restore has to do with each file.
+#[derive(Debug, Default)]
+struct Todo {
+    preview: Preview,
+    /// Fetched to their own paths.
+    fetch: Vec<(String, Version)>,
+    /// Here with other content: (path, the copy's).
+    differing: Vec<(String, Version)>,
+    /// Here only.
+    only_here: Vec<String>,
+    /// The copy's readable index of a library, as of the day asked for, if it carries
+    /// one (taken note of before the job's rules leave it out).
+    index: Option<Version>,
+}
+
+/// The days a copy can be restored as of with another result than now, oldest first
+/// (`YYYY-MM-DD`): the day before each day a run moved files into `removed` (the copy as
+/// it was before that run). The state at the end of an earlier day isn't known whole.
+pub(crate) fn days(place: &dyn Place, base: &str) -> io::Result<Vec<String>> {
+    let mut d: Vec<String> = place
+        .folders(&join(base, "removed"))?
+        .into_iter()
+        .filter_map(|n| crate::backup::days_since_1970(&n))
+        .filter(|n| *n > 0)
+        .map(|n| {
+            let (y, m, d) = idn_common::epoch::civil_from_days(n as i64 - 1);
+            format!("{y:04}-{m:02}-{d:02}")
+        })
+        .collect();
+    d.sort();
+    d.dedup();
+    Ok(d)
+}
+
+/// The copy at `base` of `place` against the folder `target`.
+fn todo(
+    place: &dyn Place,
+    base: &str,
+    target: &Path,
+    filter: &Filter,
+    as_of: Option<&str>,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Todo> {
+    if let Some(day) = as_of
+        && crate::backup::days_since_1970(day).is_none()
+    {
+        return Err(idn_common::err::invalid_input(format!(
+            "{day}: a day is written YYYY-MM-DD"
+        )));
+    }
+    let cut = || io::Error::new(io::ErrorKind::Interrupted, "stopped");
+    let list = |dir: &str| -> io::Result<Vec<Entry>> {
+        let mut out = Vec::new();
+        place.files(&join(base, dir), &mut |e| {
+            if stopped() {
+                return Err(cut());
+            }
+            if !e.path.ends_with(PARTIAL) && path_ok(&e.path) {
+                out.push(e);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    };
+    let current = list("current")?;
+    let removed = match as_of {
+        Some(_) => list("removed")?,
+        None => Vec::new(),
+    };
+    if current.is_empty() && removed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no copy at {base}"),
+        ));
+    }
+    let mut copy = state_at(current, removed, as_of, place.keeps_times(), local_ahead());
+    let index = copy.get(READABLE_INDEX).cloned();
+    copy.retain(|p, _| !filter.excludes(p));
+    let mut local = here(target, filter)?;
+    let exact = place.keeps_times();
+    let mut t = Todo {
+        index,
+        ..Default::default()
+    };
+    t.preview.here_files = local.len() as u64;
+    for (path, v) in copy {
+        t.preview.copy_files += 1;
+        t.preview.copy_bytes += v.size;
+        match local.remove(&path) {
+            None => {
+                t.preview.missing += 1;
+                t.preview.missing_bytes += v.size;
+                t.fetch.push((path, v));
+            }
+            Some(h) if same(&h, &v, exact) => t.preview.same += 1,
+            Some(_) => {
+                t.preview.differing += 1;
+                t.preview.differing_bytes += v.size;
+                t.differing.push((path, v));
+            }
+        }
+    }
+    t.only_here = local.into_keys().collect();
+    t.preview.only_here = t.only_here.len() as u64;
+    Ok(t)
+}
+
+/// What a restore of the copy at `base` of `place` into `target` would do, as of the end
+/// of the day `as_of` (`None`: as the copy is now). Nothing is changed anywhere.
+pub(crate) fn look_through(
+    place: &dyn Place,
+    base: &str,
+    target: &Path,
+    filter: &Filter,
+    as_of: Option<&str>,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Preview> {
+    todo(place, base, target, filter, as_of, stopped).map(|t| t.preview)
+}
+
+/// The file `rel` of `target`, as a path of this machine.
+fn local_path(target: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(target.to_owned(), |p, part| p.join(part))
+}
+
+/// `NAME (n).EXT` for `rel`, the first such name (from 2) that no file here has.
+pub(crate) fn beside(target: &Path, rel: &str) -> String {
+    let (dir, name) = match rel.rsplit_once('/') {
+        Some((d, n)) => (d, n),
+        None => ("", rel),
+    };
+    // (A name that begins with a dot and has no other is all stem: `.notes (2)`.)
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let mut n = 2u32;
+    loop {
+        let candidate = join(dir, &format!("{stem} ({n}){ext}"));
+        if !local_path(target, &candidate).exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Whether the copy's file `v` for `rel` already came in beside the one here in an
+/// earlier merge: one of its "NAME (n).EXT" is that file, as far as [`same`] tells.
+fn came_beside(target: &Path, rel: &str, v: &Version, exact: bool) -> bool {
+    let (dir, name) = match rel.rsplit_once('/') {
+        Some((d, n)) => (d, n),
+        None => ("", rel),
+    };
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    (2..100u32)
+        .map(|n| {
+            std::fs::metadata(local_path(
+                target,
+                &join(dir, &format!("{stem} ({n}){ext}")),
+            ))
+        })
+        .map_while(Result::ok)
+        .any(|m| {
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            same(
+                &Here {
+                    size: m.len(),
+                    modified,
+                },
+                v,
+                exact,
+            )
+        })
+}
+
+/// The file at `from` of `place` fetched to `to`: under a temporary name, flushed, given
+/// the time `modified` when the remote keeps a file's own, renamed when whole. `moved`
+/// is told the bytes of each piece; an error from it ends the fetch.
+fn fetch(
+    place: &dyn Place,
+    from: &str,
+    to: &Path,
+    modified: Option<u64>,
+    moved: &mut dyn FnMut(usize) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = to.file_name().unwrap_or_default().to_owned();
+    name.push(FETCHING);
+    let tmp = to.with_file_name(name);
+    let done = (|| {
+        let mut out = std::fs::File::create(&tmp)?;
+        let got = place.read(from, &mut |b| {
+            out.write_all(b)?;
+            moved(b.len())
+        })?;
+        if got.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{from}: not in the copy any more"),
+            ));
+        }
+        if let Some(m) = modified {
+            out.set_modified(UNIX_EPOCH + Duration::from_secs(m))?;
+        }
+        out.sync_all()
+    })();
+    // (Nothing is at its place when a restore begins a fetch: one there now was made
+    // here meanwhile, and is not written over. A later run deals with it.)
+    let free = |()| match to.symlink_metadata() {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a file was made at its place meanwhile; run the restore again",
+        )),
+        Err(_) => Ok(()),
+    };
+    match done.and_then(free).and_then(|()| std::fs::rename(&tmp, to)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// What a restore did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Done {
+    /// What there was to do when it began.
+    pub preview: Preview,
+    /// Files fetched, and their bytes.
+    pub fetched: u64,
+    pub bytes: u64,
+    /// Files put aside (replacing).
+    pub aside: u64,
+    /// Files of the copy that came in beside one here (merging): `(the file here, the
+    /// name the copy's came in under)`.
+    pub beside: Vec<(String, String)>,
+    /// Files that couldn't be fetched or put aside: `path: why`.
+    pub failed: Vec<String>,
+    /// It was stopped before the end.
+    pub stopped: bool,
+    /// Files of the copy it meant to fetch and didn't (stopped, or failed): how many.
+    pub owed: u64,
+}
+
+/// The program a restore is made for: what it does with the files of the folder beside
+/// fetching them. [`Plain`] for a folder of plain files; a library gives its own.
+pub trait Host {
+    /// Puts the file `path` of the folder aside before the copy's takes its place, or
+    /// because the copy doesn't have it (replacing only): a library moves it to its
+    /// trash. After it the file must be gone from its path. `coming`: the copy's file
+    /// then takes its place (a library keeps the item for it, and puts only the file
+    /// aside).
+    fn aside(&self, path: &str, coming: bool) -> io::Result<()>;
+
+    /// The place the copy's file comes in at when `path` is taken by another one here
+    /// (merging): [`beside`], or a library's own rule, which also knows the places of
+    /// items whose files aren't in the folder.
+    fn free(&self, path: &str) -> String;
+
+    /// Told, before anything is fetched, the copy's readable index (a library's, when
+    /// the copy carries one) and each file about to come: `(its path in the copy, its
+    /// path here)`. Answers the time each file is to be given here (by its path here),
+    /// for those it knows better than the remote: a library gives each the time its item
+    /// had, so the file comes back as that item.
+    fn expect(
+        &self,
+        _index: Option<&Value>,
+        _files: &[(String, String)],
+        _mode: Mode,
+    ) -> HashMap<String, u64> {
+        HashMap::new()
+    }
+
+    /// A file was put in place (its path here).
+    fn fetched(&self, _path: &str) {}
+
+    /// The restore ended (also one stopped): a library looks at its folder now.
+    fn end(&self) {}
+}
+
+/// A folder of plain files: what a restore replaces is moved into `.replaced/STAMP/`
+/// in the folder, under its path.
+pub struct Plain {
+    target: PathBuf,
+    stamp: String,
+}
+
+/// The folder in a restored folder that what a restore replaced is moved into
+/// ([`Plain`]); never copied or restored itself.
+pub const REPLACED_DIR: &str = ".replaced";
+
+impl Plain {
+    /// For the folder `target`, in a restore begun now.
+    pub fn new(target: &Path) -> Plain {
+        let t = idn_open_protocol::localtime::now();
+        Plain {
+            target: target.to_owned(),
+            stamp: format!(
+                "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            ),
+        }
+    }
+}
+
+impl Host for Plain {
+    fn aside(&self, path: &str, _coming: bool) -> io::Result<()> {
+        let to = local_path(&self.target.join(REPLACED_DIR).join(&self.stamp), path);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::rename(local_path(&self.target, path), to)
+    }
+
+    fn free(&self, path: &str) -> String {
+        beside(&self.target, path)
+    }
+}
+
+/// The place the copy's file at `path` comes in at beside the one here ([`Host::free`]),
+/// that no other file of this restore takes (`taken`): "NAME (2).EXT" onward.
+fn free_among(host: &dyn Host, path: &str, taken: &HashSet<String>) -> String {
+    let first = host.free(path);
+    if !taken.contains(&first) {
+        return first;
+    }
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((d, n)) => (format!("{d}/"), n),
+        None => (String::new(), path),
+    };
+    let (stem, ext) = match name.rfind('.') {
+        Some(at) if at > 0 => name.split_at(at),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|n| format!("{dir}{stem} ({n}){ext}"))
+        .find(|c| !taken.contains(c) && host.free(c) == *c)
+        .unwrap_or(first)
+}
+
+/// The copy at `base` of `place` restored into `target` ([`Mode`]), as of the end of the
+/// day `as_of` (`None`: as the copy is now), for `host`.
+///
+/// `moved(bytes)` is told each piece fetched (a caller waits there to hold a speed); an
+/// error from it stops the restore (`stopped`), as does `stopped()` between files. A
+/// file that can't be fetched or put aside is named in `failed` and the others go on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore(
+    place: &dyn Place,
+    base: &str,
+    target: &Path,
+    filter: &Filter,
+    mode: Mode,
+    as_of: Option<&str>,
+    host: &dyn Host,
+    moved: &mut dyn FnMut(&str, usize) -> io::Result<()>,
+    stopped: &dyn Fn() -> bool,
+    owed_file: Option<&Path>,
+) -> io::Result<Done> {
+    let t = todo(place, base, target, filter, as_of, stopped)?;
+    // What it means to fetch, kept until it has: a copy to the cloud made before a
+    // later restore ends whole leaves these as they are in the copy ([`owed_rules`]),
+    // also when this program ends under the restore.
+    let mut owed: BTreeSet<String> = t
+        .fetch
+        .iter()
+        .chain(&t.differing)
+        .map(|(p, _)| p.clone())
+        .collect();
+    let mut done = Done {
+        preview: t.preview.clone(),
+        owed: owed.len() as u64,
+        ..Default::default()
+    };
+    // (Before anything is changed here.) Nothing in the copy as of then: a replace would
+    // put everything here aside for nothing.
+    if mode == Mode::Replace && t.preview.copy_files == 0 {
+        return Err(idn_common::err::invalid_input(match as_of {
+            Some(day) => format!("the copy holds no files as of {day}: nothing to replace with"),
+            None => "the copy holds no files: nothing to replace with".to_owned(),
+        }));
+    }
+    // The copy's index, for a host that knows what to do with one; one that is there
+    // and can't be read ends the restore (its items would come back as new ones).
+    let index: Option<Value> =
+        match t.index.as_ref() {
+            None => None,
+            Some(v) => {
+                let mut bytes = Vec::new();
+                let at = join(base, &v.at);
+                let got = place.read(&at, &mut |b| {
+                    bytes.extend_from_slice(b);
+                    Ok(())
+                })?;
+                match got {
+                    None => None,
+                    Some(_) => Some(serde_json::from_slice(&bytes).map_err(|e| {
+                        idn_common::err::invalid_data(format!("{at}: not read ({e})"))
+                    })?),
+                }
+            }
+        };
+    if let Some(f) = owed_file {
+        keep_owed(f, &owed);
+    }
+    let times = place.keeps_times();
+    // Put aside first, so a name the copy has in another case or as a folder is free.
+    if mode == Mode::Replace {
+        let differing = t.differing.iter().map(|(p, _)| (p.as_str(), true));
+        let only_here = t.only_here.iter().map(|p| (p.as_str(), false));
+        for (path, coming) in only_here.chain(differing) {
+            if stopped() {
+                done.stopped = true;
+                return Ok(done);
+            }
+            match host.aside(path, coming) {
+                Ok(()) if !local_path(target, path).exists() => done.aside += 1,
+                Ok(()) => done
+                    .failed
+                    .push(format!("{path}: still there after it was put aside")),
+                Err(e) => done.failed.push(format!("{path}: {e}")),
+            }
+        }
+    }
+    // Each file to fetch: (its path in the copy, its path here, where it is).
+    let mut jobs: Vec<(String, String, Version)> = Vec::new();
+    // (The places this restore's own files take: none is given twice.)
+    let mut taken: HashSet<String> = HashSet::new();
+    for (path, v) in t.fetch {
+        taken.insert(path.clone());
+        jobs.push((path.clone(), path, v));
+    }
+    for (path, v) in t.differing {
+        match mode {
+            // (One that couldn't be put aside is left as it is.)
+            Mode::Replace if local_path(target, &path).exists() => {}
+            Mode::Replace => jobs.push((path.clone(), path, v)),
+            // (Run again: the copy's file already came in beside the one here.)
+            Mode::Merge if came_beside(target, &path, &v, times) => {
+                owed.remove(&path);
+            }
+            Mode::Merge => {
+                let name = free_among(host, &path, &taken);
+                taken.insert(name.clone());
+                jobs.push((path, name, v));
+            }
+        }
+    }
+    let pairs: Vec<(String, String)> = jobs
+        .iter()
+        .map(|(path, name, _)| (path.clone(), name.clone()))
+        .collect();
+    let known = host.expect(index.as_ref(), &pairs, mode);
+    for (path, name, v) in jobs {
+        if stopped() {
+            done.stopped = true;
+            break;
+        }
+        let from = join(base, &v.at);
+        let to = local_path(target, &name);
+        // (Its own time when known; else the copy's, which on a remote that keeps none
+        // is when it got the file: a later look then takes it for the same file.)
+        let at = known.get(&name).copied().unwrap_or(v.modified);
+        match fetch(place, &from, &to, Some(at), &mut |n| moved(&name, n)) {
+            Ok(()) => {
+                owed.remove(&path);
+                done.fetched += 1;
+                done.bytes += v.size;
+                if name != path {
+                    done.beside.push((path, name.clone()));
+                }
+                host.fetched(&name);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                done.stopped = true;
+                break;
+            }
+            Err(e) => done.failed.push(format!("{path}: {e}")),
+        }
+    }
+    done.owed = owed.len() as u64;
+    if let Some(f) = owed_file {
+        keep_owed(f, &owed);
+    }
+    Ok(done)
+}
+
+/// Above this many files owed, [`owed_rules`] leaves out their top folders instead of
+/// each file: a rule a file would make each look at the folder slow.
+const OWED_EACH: usize = 2000;
+
+/// The file in `dir` (a program's own folder) that keeps what a restore of `job` still
+/// owes ([`Ask::owed`]).
+pub fn owed_file(dir: &Path, job: &str) -> PathBuf {
+    let name: String = job
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join(format!("{OWED_PREFIX}{name}.json"))
+}
+
+const OWED_PREFIX: &str = "cloud-restore-owed.";
+
+/// Every [`owed_file`] of `dir` deleted: its copies are no longer this program's.
+pub fn forget_owed(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(OWED_PREFIX) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// `owed` kept in `file`; none: the file deleted. A failure is logged.
+fn keep_owed(file: &Path, owed: &BTreeSet<String>) {
+    let r = if owed.is_empty() {
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        idn_common::fsutil::write_private(file, json!(owed).to_string().as_bytes())
+    };
+    if let Err(e) = r {
+        idn_open_protocol::log::log(&format!("cloud restore: {}: {e}", file.display()));
+    }
+}
+
+/// What a copy to the cloud leaves as it is in the copy (the job's rules to add,
+/// [`crate::Job::exclude`]) while a restore owes files (`file`: [`owed_file`]): each
+/// file it meant to fetch and didn't. Without them, the copy would take a file not yet
+/// back for one deleted here, or put the one here in the place of the copy's. They end
+/// when a restore of the job ends with nothing owed.
+pub fn owed_rules(file: &Path) -> Vec<String> {
+    let owed: Vec<String> = idn_common::fsutil::load_json(file)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let escaped = idn_library::recording::glob_escaped;
+    if owed.len() <= OWED_EACH {
+        return owed.iter().map(|p| format!("/{}", escaped(p))).collect();
+    }
+    let tops: BTreeSet<String> = owed
+        .iter()
+        .map(|p| match p.split_once('/') {
+            Some((top, _)) => format!("/{}/**", escaped(top)),
+            None => format!("/{}", escaped(p)),
+        })
+        .collect();
+    tops.into_iter().collect()
+}
+
+impl Done {
+    /// `{"fetched", "bytes", "aside", "beside": [[here, came in as], …], "failed": [..],
+    /// "stopped", "owed", "before": Preview::to_json}`; at most 50 of each list (all counted in
+    /// `beside_count` and `failed_count`).
+    pub fn to_json(&self) -> Value {
+        let some = |l: &[String]| l.iter().take(50).cloned().collect::<Vec<_>>();
+        json!({"fetched": self.fetched, "bytes": self.bytes, "aside": self.aside,
+            "beside": self.beside.iter().take(50).map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+            "beside_count": self.beside.len(),
+            "failed": some(&self.failed), "failed_count": self.failed.len(),
+            "stopped": self.stopped, "owed": self.owed, "before": self.preview.to_json()})
+    }
+}
+
+/// Which copy is restored, where to, and how.
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub remote: Remote,
+    /// The copy's folder in the remote, from its top: `FOLDER/JOB/MACHINE`
+    /// ([`crate::Plan::job_path`]).
+    pub base: String,
+    /// The folder here.
+    pub target: PathBuf,
+    /// What isn't restored nor put aside, as the job's rules ([`crate::Job::exclude`]);
+    /// [`REPLACED_DIR`] is always left out.
+    pub exclude: Vec<String>,
+    pub mode: Mode,
+    /// As of the end of this day (`YYYY-MM-DD`); `None`: the copy as it is now.
+    pub as_of: Option<String>,
+    /// The most it may fetch a second, as a plan's limit is written; empty: no limit.
+    pub limit: String,
+    /// Where what it still owes is kept ([`owed_file`]) for the copy to the cloud of the
+    /// same folder ([`owed_rules`]); `None`: not kept.
+    pub owed: Option<PathBuf>,
+}
+
+impl Ask {
+    fn filter(&self) -> Filter {
+        let mut rules = self.exclude.clone();
+        rules.push(format!("/{REPLACED_DIR}/**"));
+        Filter::new(&rules)
+    }
+}
+
+/// How far a restore is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Bytes fetched so far (those of the file on its way included).
+    pub bytes: u64,
+    /// The file on its way (its path here).
+    pub file: String,
+}
+
+/// The remote of `ask` reached for reading (by this crate's own code, or through an
+/// rclone started in `work`), and `f` run with it and the limiter its reads go through.
+fn with_place<T>(
+    work: &Path,
+    ask: &Ask,
+    stop: &AtomicBool,
+    f: impl FnOnce(&dyn Place, &Limiter) -> io::Result<T>,
+) -> io::Result<T> {
+    ask.remote.mounted()?;
+    let speed = crate::Speed::new(&ask.limit);
+    match crate::own::place(&ask.remote)? {
+        Some(place) => {
+            let limiter = std::sync::Arc::new(Limiter::new(&ask.limit));
+            let member = speed.join(&limiter);
+            let _busy = member.busy();
+            f(place.as_ref(), &limiter)
+        }
+        None => {
+            let r = std::sync::Arc::new(
+                crate::Rclone::start_with(&work.join("rclone"), &ask.limit)
+                    .map_err(|e| io::Error::new(e.kind(), format!("the backup program: {e}")))?,
+            );
+            let member = speed.join(&r);
+            let busy = member.busy();
+            let out = {
+                let place = crate::own::rc::RcPlace::new(&*r, &ask.remote, &work.join("tmp"), stop);
+                // (rclone holds the speed itself.)
+                f(&place, &Limiter::new(""))
+            };
+            drop(busy);
+            drop(member);
+            r.halt();
+            let _ = std::fs::remove_dir_all(work);
+            out
+        }
+    }
+}
+
+/// What the restore `ask` would do, and the days the copy can be restored as of (oldest
+/// first). Nothing is changed anywhere; `work` is a folder for rclone's files, when the
+/// remote needs it. Ends promptly once `stop` is set.
+pub fn look(work: &Path, ask: &Ask, stop: &AtomicBool) -> io::Result<(Preview, Vec<String>)> {
+    let stopped = || stop.load(Ordering::Relaxed);
+    with_place(work, ask, stop, |place, _| {
+        let p = look_through(
+            place,
+            &ask.base,
+            &ask.target,
+            &ask.filter(),
+            ask.as_of.as_deref(),
+            &stopped,
+        )?;
+        Ok((p, days(place, &ask.base)?))
+    })
+}
+
+/// The restore `ask` made for `host`; `progress` told as it goes. Ends promptly once
+/// `stop` is set (`stopped` in what it did): whole files only are left, and it can be
+/// run again.
+pub fn run(
+    work: &Path,
+    ask: &Ask,
+    host: &dyn Host,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(&Progress),
+) -> io::Result<Done> {
+    let stopped = || stop.load(Ordering::Relaxed);
+    let done = with_place(work, ask, stop, |place, limit| {
+        let mut at = Progress::default();
+        restore(
+            place,
+            &ask.base,
+            &ask.target,
+            &ask.filter(),
+            ask.mode,
+            ask.as_of.as_deref(),
+            host,
+            &mut |file, n| {
+                at.bytes += n as u64;
+                if at.file != file {
+                    at.file = file.to_owned();
+                }
+                progress(&at);
+                if !crate::backup::wait_unless_stopped(limit.owe(n as u64), stop) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+                }
+                Ok(())
+            },
+            &stopped,
+            ask.owed.as_deref(),
+        )
+    });
+    host.end();
+    done
+}
+
+#[cfg(test)]
+mod tests;

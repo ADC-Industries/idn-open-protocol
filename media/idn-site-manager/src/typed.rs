@@ -270,7 +270,9 @@ pub enum SiteCommand {
     BackupNow {},
     /// The cloud backup's settings (§SM.8.2): the fields given. `remote` as
     /// `idn_rclone::Remote` takes it (`{"kind": "s3"|"drive"|"folder"|"smb"|"rclone", …}`; kept sealed,
-    /// shown masked); `folder` the copies' folder in the remote; the hours copies run in
+    /// shown masked; a folder's `create` makes it at the first copy; a Drive here with a
+    /// service account's key, `service_account`, a person's sign-in by
+    /// `CloudDriveStart`/`CloudDriveFinish`); `folder` the copies' folder in the remote; the hours copies run in
     /// (`from_hour` to `to_hour`, 0–23); `limit` the bandwidth (rclone's `--bwlimit`, empty:
     /// none); `keep_days` (1–3650); `overdue_days` (0: not looked at); what is copied
     /// (`site`, `library`, `recordings`); `on` (needs a remote first).
@@ -308,6 +310,26 @@ pub enum SiteCommand {
         job: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
+    },
+    /// A cloud copy restored (`do` "start", with `mode` "merge" or "replace"), looked at
+    /// first without changing anything (`do` "look": what it would do, and the days it
+    /// can be restored as of), or stopped (`do` "stop"). `job` "site" (the Site Manager's
+    /// own backups, into the scheduled backups' folder; `machine` another Site Manager's
+    /// folder, if not its own) or a machine's (`library`, `recordings-switcher`,
+    /// `recordings-desk`, with `machine`: a fingerprint or its folder). `as_of`: the copy
+    /// as it was at the end of that day (`YYYY-MM-DD`). Answered at once with `{ok,
+    /// restore: {running, last}}`; how it goes in the status's `cloud.restore`.
+    CloudBackupRestore {
+        #[serde(rename = "do")]
+        act: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of: Option<String>,
     },
     /// A Google Drive sign-in started: answered `{url}`, Google's consent page to open in
     /// the person's browser (an own Google app's `client_id` and `client_secret`, or
@@ -459,6 +481,16 @@ mod tests {
                 json!({"machine": "ab"}),
             ),
             (
+                SiteCommand::CloudBackupRestore {
+                    act: "start".into(),
+                    job: Some("library".into()),
+                    machine: Some("ab".into()),
+                    mode: Some("merge".into()),
+                    as_of: None,
+                },
+                json!({"do": "start", "job": "library", "machine": "ab", "mode": "merge"}),
+            ),
+            (
                 SiteCommand::CloudDriveStart {
                     client_id: None,
                     client_secret: None,
@@ -565,6 +597,7 @@ mod tests {
             "route_cell",
             "copy_settings",
             "apply_template",
+            "cloud_backup_restore",
         ] {
             assert!(s.contains(name), "{name} not in the schema");
         }

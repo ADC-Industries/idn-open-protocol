@@ -801,7 +801,7 @@ pub fn growing_excludes(library: &Path) -> Vec<String> {
 }
 
 /// A name as a filter rule matches it alone: rclone's special characters escaped.
-fn glob_escaped(name: &str) -> String {
+pub fn glob_escaped(name: &str) -> String {
     let mut s = String::with_capacity(name.len());
     for c in name.chars() {
         if "\\*?[]{}".contains(c) {

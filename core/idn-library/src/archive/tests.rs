@@ -692,6 +692,7 @@ fn a_remote_store_is_checked_and_its_sign_in_never_shown() {
     let drive = remote(
         idn_rclone::Remote::Drive {
             token: format!("{{\"access_token\":\"{SECRET}\"}}"),
+            service_account: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             folder: "IDN".into(),
@@ -704,6 +705,7 @@ fn a_remote_store_is_checked_and_its_sign_in_never_shown() {
         idn_rclone::Remote::Folder {
             path: "/mnt/archive/idn".into(),
             mount: Some("/mnt/archive".into()),
+            create: false,
         },
         REMOTE_BUCKET,
     );
@@ -783,6 +785,7 @@ fn a_folder_destination_archives_and_restores_without_rclone() {
             remote: idn_rclone::Remote::Folder {
                 path: dest.display().to_string(),
                 mount: None,
+                create: false,
             },
             bucket: REMOTE_BUCKET.into(),
         },

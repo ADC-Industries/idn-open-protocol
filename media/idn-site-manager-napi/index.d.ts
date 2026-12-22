@@ -181,6 +181,14 @@ export type VoiceRecordingsDestination =
        * and are tried again, instead of landing on the disk under the mount.
        */
       mount?: string;
+      /**
+       * `true`: the folder is made when it isn't there, at the first recording sent (and
+       * only once `mount`, if given, is mounted: never under a share that isn't). Until
+       * then a read finds no recording in it and makes nothing. Default `false`: a folder
+       * that isn't there is an error (a disk not attached), recordings wait and are tried
+       * again.
+       */
+      create?: boolean;
     }
   | {
       kind: 'smb';
@@ -199,16 +207,28 @@ export type VoiceRecordingsDestination =
     }
   | {
       kind: 'drive';
-      /** The Google Drive sign-in rclone gave (JSON text). */
-      token: string;
-      /** A Google client of your own (better limits); default rclone's. */
+      /**
+       * A person's Google Drive sign-in rclone gave (JSON text): what IDN made in their
+       * Drive is reachable. Give this or `service_account`, not both.
+       */
+      token?: string;
+      /**
+       * A Google service account's key: the text of its JSON key file (`"type":
+       * "service_account"`, with its `client_email` and `private_key`). It sees what is
+       * shared with that account (a folder, or a shared drive it is a member of), with no
+       * sign-in by a person. Give this or `token`, not both. Never logged, shown in the
+       * health or in an error.
+       */
+      service_account?: string;
+      /** A Google client of your own (better limits); default rclone's. Not used with `service_account`. */
       client_id?: string;
       client_secret?: string;
       /** The folder in the Drive; default `IDN`. */
       folder?: string;
       /**
        * The ID of a shared drive the folder is in (letters, digits, `-` and `_`); default
-       * none: the signed-in person's own Drive.
+       * none: the signed-in person's own Drive. A service account has no storage of its
+       * own at Google, so give it a shared drive it is a member of.
        */
       shared_drive?: string;
     };

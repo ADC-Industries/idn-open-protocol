@@ -60,6 +60,7 @@ mod answers;
 mod client;
 mod edits;
 mod entries;
+mod from_copy;
 
 pub use client::{Brief, EntryOf, SetCounts};
 

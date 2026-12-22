@@ -32,7 +32,7 @@ messages, values and files in it: `docs/ANDROID-OUTBOX.md`.)
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.46-Beta81.aar"))
+    implementation(files("libs/idn-android-0.4.47-Beta82.aar"))
 }
 ```
 

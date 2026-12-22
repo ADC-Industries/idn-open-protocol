@@ -90,6 +90,7 @@ fn each_job_of_each_machine_in_its_own_folder() {
         remote: Remote::Folder {
             path: "/mnt/nas".into(),
             mount: None,
+            create: false,
         },
         folder: "IDN/".into(),
         machine: "Stage PC (3fa9c1)".into(),
@@ -119,6 +120,7 @@ fn a_plan_names_its_machine() {
         remote: Remote::Folder {
             path: "/mnt/nas".into(),
             mount: None,
+            create: false,
         },
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
@@ -139,6 +141,7 @@ fn a_new_speed_doesnt_start_the_copy_again() {
         remote: Remote::Folder {
             path: "/mnt/nas".into(),
             mount: None,
+            create: false,
         },
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
@@ -170,6 +173,7 @@ fn a_new_speed_doesnt_start_the_copy_again() {
         remote: Remote::Folder {
             path: "/mnt/other".into(),
             mount: None,
+            create: false,
         },
         ..plan
     };
@@ -305,6 +309,7 @@ fn a_round_to_a_folder_runs_without_rclone() {
         remote: Remote::Folder {
             path: to.to_string_lossy().into_owned(),
             mount: None,
+            create: false,
         },
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),

@@ -46,6 +46,9 @@ pub const SECRET: &[&str] = &[
     "code",
     "data",
     "token",
+    // (A Google service account's key, as a Drive destination takes it: its private key
+    // is inside.)
+    "service_account",
 ];
 
 /// Whether body field `k` is a secret: one of [`SECRET`], or named as one (`panel_pin`,
@@ -560,6 +563,8 @@ mod url_tests {
                 "access_key": "AKIAEXAMPLEKEY7890", "secret_key": "s3-secret-example-0123"},
             "drive": {"kind": "drive", "client_id": "id-1", "client_secret": "drive-secret-1",
                 "folder": "Backups"},
+            "robot": {"kind": "drive", "folder": "Backups",
+                "service_account": "{\"type\": \"service_account\", \"client_email\": \"c@p.iam.gserviceaccount.com\", \"private_key\": \"sa-private-1\", \"token_uri\": \"https://oauth2.googleapis.com/token\"}"},
             "rclone": {"kind": "rclone", "fs": "sftp,host=h,user=u,pass=sftp-pass-1:backups"},
             "note": ":s3,provider=Other,access_key_id=AKIA2,secret_access_key=inline-secret-2:b",
             "plain": "a secret garden",
@@ -572,6 +577,7 @@ mod url_tests {
             "sftp-pass-1",
             "inline-secret-2",
             "AKIA2",
+            "sa-private-1",
         ] {
             assert!(!text.contains(gone), "{gone} in {text}");
         }
@@ -580,6 +586,7 @@ mod url_tests {
         assert_eq!(r["remote"]["kind"], "s3");
         assert_eq!(r["remote"]["endpoint"], "http://s3.example.invalid:9000");
         assert_eq!(r["drive"]["folder"], "Backups");
+        assert_eq!(r["robot"]["folder"], "Backups");
         assert_eq!(r["folder"], "church");
         assert_eq!(r["plain"], "a secret garden");
     }

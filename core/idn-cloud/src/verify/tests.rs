@@ -191,6 +191,7 @@ fn remote(root: &Path) -> Remote {
     Remote::Folder {
         path: root.to_string_lossy().into_owned(),
         mount: None,
+        create: false,
     }
 }
 
@@ -512,5 +513,22 @@ fn a_folders_missing_and_changed_files_are_named_without_rclone() {
     stop.store(false, Ordering::Relaxed);
     let rep = run_own(&d, &d.join("nowhere"), &Only::default(), &stop);
     assert!(!rep.ok() && !rep.error.is_empty(), "{}", rep.to_json());
+    assert!(!d.join("nowhere").exists());
+    // Set to be made at the first copy: no copy found, and still nothing made.
+    let made = Remote::Folder {
+        path: d.join("nowhere").to_string_lossy().into_owned(),
+        mount: None,
+        create: true,
+    };
+    let rep = verify(
+        &d.join("work"),
+        &made,
+        "IDN",
+        "",
+        &Only::default(),
+        &stop,
+        &mut |_, _, _| {},
+    );
+    assert!(rep.error.contains("no copy found"), "{}", rep.to_json());
     assert!(!d.join("nowhere").exists());
 }

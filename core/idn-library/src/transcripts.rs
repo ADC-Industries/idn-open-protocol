@@ -1136,11 +1136,11 @@ impl LibraryServer {
 
     /// What is kept looked at again (when the library opens, and hourly): the
     /// transcripts in the meta folder and in each recording's folder read into memory;
-    /// those of items gone for good (not in the library, not in its trash), those of
-    /// items whose bytes changed since, and those of a recording's mix or track whose
-    /// sound changed since (another mixdown, the tracks summed in its place, a track's
-    /// files changed) removed. (A recording whose sound can't be told now, being made or
-    /// fetched, keeps its own.)
+    /// those of items gone for good (not in the library, not in its trash, not kept aside
+    /// to come back), those of items whose bytes changed since, and those of a recording's
+    /// mix or track whose sound changed since (another mixdown, the tracks summed in its
+    /// place, a track's files changed) removed. (A recording whose sound can't be told
+    /// now, being made or fetched, keeps its own.)
     pub(crate) fn transcripts_tidy(&self) {
         let (stamps, trash, recordings) = {
             let ix = self.index.lock_ok();
@@ -1150,7 +1150,14 @@ impl LibraryServer {
                 .filter(|e| e.kind != crate::recording::KIND)
                 .map(|e| (e.id.clone(), Stamp::of(e)))
                 .collect();
-            let trash: std::collections::BTreeSet<String> = ix.trash.keys().cloned().collect();
+            // (Those of items kept aside, their files away a while or expected back from a
+            // copy of the library, kept as those in the trash are.)
+            let trash: std::collections::BTreeSet<String> = ix
+                .trash
+                .keys()
+                .cloned()
+                .chain(ix.gone.iter().map(|(e, ..)| e.id.clone()))
+                .collect();
             let recordings: Vec<(String, std::path::PathBuf)> = ix
                 .items
                 .values()

@@ -14,10 +14,18 @@
 //! What each copy last did is kept in [`WATCH_FILE`] (the machines start their copies
 //! afresh after a restart, knowing nothing of before): a restart neither forgets a
 //! copy's last finished run nor says again what was said. A copy that is no longer made
-//! (its machine left the site or says it doesn't copy it, the backup turned off) is let
-//! go of, what was said of it ended (`over`, `gone`); so is one not heard of for
-//! [`FORGET_AFTER`]. A machine not heard from since this start (offline) keeps its
-//! copies as they were: they go overdue as any other.
+//! (its machine left the site, the backup turned off, its job turned off or the plan's
+//! folder changed in the settings, or its machine says it doesn't copy it and it never
+//! finished) is let go of, what was said of it ended (`over`, `gone`); so is one not
+//! heard of for [`FORGET_AFTER`]. A machine not heard from since this start (offline)
+//! keeps its copies as they were: they go overdue as any other.
+//!
+//! A copy that finished before and that its machine no longer makes while the settings
+//! still copy it ([`Wanted`]) is one whose files are gone from that machine (a disk not
+//! attached, a folder emptied: a machine holding nothing is sent no plan, and a folder
+//! that isn't there is no job): kept, its last finished run with it, said failing once
+//! (`no_files`), until its files are back and a run finishes. It goes overdue as any
+//! other.
 
 use super::*;
 use std::collections::BTreeSet;
@@ -54,6 +62,9 @@ pub(super) struct Seen {
     pub failing: bool,
     /// When it was said overdue (0: it isn't).
     pub overdue_at: u64,
+    /// Its machine holds no files for it now (it no longer makes it, the settings still
+    /// copying it).
+    pub no_files: bool,
 }
 
 impl Seen {
@@ -61,7 +72,7 @@ impl Seen {
         json!({"job": self.job, "machine": self.machine, "fingerprint": self.fingerprint,
             "last_ok": self.last_ok, "since": self.since, "seen": self.seen,
             "failed_at": self.failed_at, "error": self.error, "failing": self.failing,
-            "overdue_at": self.overdue_at})
+            "overdue_at": self.overdue_at, "no_files": self.no_files})
     }
 
     fn from_json(v: &Value) -> Seen {
@@ -78,6 +89,7 @@ impl Seen {
             error: s("error"),
             failing: v["failing"] == true,
             overdue_at: n("overdue_at"),
+            no_files: v["no_files"] == true,
         }
     }
 
@@ -122,7 +134,7 @@ impl Record {
     }
 
     /// For the status: `[{folder, job, machine, fingerprint, last_ok, failed_at,
-    /// last_error, failing, overdue, since}]`.
+    /// last_error, failing, overdue, since, no_files}]`.
     pub(super) fn copies_json(&self) -> Value {
         json!(
             self.copies
@@ -131,10 +143,48 @@ impl Record {
                     |(f, s)| json!({"folder": f, "job": s.job, "machine": s.machine,
                     "fingerprint": s.fingerprint, "last_ok": s.last_ok,
                     "failed_at": s.failed_at, "last_error": s.error, "failing": s.failing,
-                    "overdue": s.overdue_at > 0, "since": s.since})
+                    "overdue": s.overdue_at > 0, "since": s.since, "no_files": s.no_files})
                 )
                 .collect::<Vec<_>>()
         )
+    }
+}
+
+/// What the settings copy now: a copy its machine stops making is one whose files are
+/// gone from that machine when they still copy it ([`Wanted::wants`]), else one no longer
+/// made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Wanted {
+    /// The plan's folder in the remote; `None`: no plan (the backup off, or its sign-in
+    /// can't be opened here).
+    pub folder: Option<String>,
+    /// The settings' `library` and `recordings`.
+    pub library: bool,
+    pub recordings: bool,
+    /// Each machine's folder by fingerprint (this Site Manager's under the site's).
+    pub machines: BTreeMap<String, String>,
+}
+
+impl Wanted {
+    /// Whether the settings copy `s`, at `folder` (`FOLDER/JOB/MACHINE`): a library or
+    /// recordings job turned on, in the plan's folder and its machine's.
+    fn wants(&self, s: &Seen, folder: &str) -> bool {
+        let Some(top) = &self.folder else {
+            return false;
+        };
+        let on = if s.job == idn_cloud::backup::LIBRARY_JOB {
+            self.library
+        } else {
+            s.job.starts_with("recordings") && self.recordings
+        };
+        on && self.machines.get(&s.fingerprint).is_some_and(|m| {
+            let p = Plan {
+                folder: top.clone(),
+                machine: m.clone(),
+                ..Default::default()
+            };
+            p.job_path(&s.job) == folder
+        })
     }
 }
 
@@ -246,15 +296,40 @@ fn let_go(s: &Seen, folder: &str, why: &str, said: &mut Vec<Said>) {
     }
 }
 
+/// Whether a machine's answer says a restore (not a look) runs there: its copy is held
+/// until it ends.
+fn copy_held(answer: &Value) -> bool {
+    answer["restore"]["running"]["mode"].is_string()
+}
+
+/// A machine whose answer says its library holds no files (`has.library` false) doesn't
+/// make the library's copy for now, though it still lists it (the folder is there, with
+/// other folders copied beside it): its runs move nothing.
+fn drop_empty_library(makes: &mut Vec<Observed>, answer: &Value) {
+    if answer["has"]["library"] == false {
+        makes.retain(|o| o.job != idn_cloud::backup::LIBRARY_JOB);
+    }
+}
+
+/// Whether machine `fp` makes a copy at `folder`, as it says (in `known`); `None` when it
+/// doesn't say.
+fn made(known: &[(String, Vec<Observed>)], fp: &str, folder: &str) -> Option<bool> {
+    known
+        .iter()
+        .find(|(f, _)| f == fp)
+        .map(|(_, l)| l.iter().any(|o| o.folder == folder))
+}
+
 /// One look: `rec` brought up to what the machines say now and what is said of it.
 /// `known`: each machine whose copies are known now (its fingerprint, and every copy it
 /// makes: none when it makes none); `members`: the fingerprints of the site's machines
-/// (this Site Manager's too); `on`: the backup is on; `days`: the settings'
-/// `overdue_days`.
+/// (this Site Manager's too); `wanted`: what the settings copy; `on`: the backup is on;
+/// `days`: the settings' `overdue_days`.
 pub(super) fn step(
     rec: &mut Record,
     known: &[(String, Vec<Observed>)],
     members: &BTreeSet<String>,
+    wanted: &Wanted,
     on: bool,
     now: u64,
     days: u32,
@@ -267,7 +342,8 @@ pub(super) fn step(
         return said;
     }
     // Copies no longer made: their machine gone from the site, or saying it doesn't
-    // make them; or not heard of for long.
+    // make them (one that finished, the settings still copying it, aside: its files are
+    // gone, below); or not heard of for long.
     let gone: Vec<(String, &'static str)> = rec
         .copies
         .iter()
@@ -275,18 +351,59 @@ pub(super) fn step(
             if !members.contains(&s.fingerprint) {
                 return Some((f.clone(), "its machine left the site"));
             }
-            let says = known.iter().find(|(fp, _)| *fp == s.fingerprint);
-            let made_now = says.is_some_and(|(_, l)| l.iter().any(|o| o.folder == *f));
-            if says.is_some() && !made_now {
+            let made_now = made(known, &s.fingerprint, f);
+            let files_gone = s.last_ok > 0 && wanted.wants(s, f);
+            if made_now == Some(false) && !files_gone {
                 return Some((f.clone(), "no longer copied"));
             }
-            (!made_now && now.saturating_sub(s.seen) >= FORGET_AFTER)
-                .then(|| (f.clone(), "not heard of for long"))
+            let why = if made_now == Some(false) {
+                "no files on its machine for long"
+            } else {
+                "not heard of for long"
+            };
+            (made_now != Some(true) && now.saturating_sub(s.seen) >= FORGET_AFTER)
+                .then(|| (f.clone(), why))
         })
         .collect();
     for (f, why) in gone {
         if let Some(s) = rec.copies.remove(&f) {
             let_go(&s, &f, why, &mut said);
+        }
+    }
+    // Copies whose machine holds no files for them now (a disk not attached, a folder
+    // emptied): kept, failing, said once; it ends when a run finishes after the files
+    // are back. Let go of [`FORGET_AFTER`] after it was last made (above).
+    for (f, s) in &mut rec.copies {
+        match made(known, &s.fingerprint, f) {
+            None => continue,
+            Some(true) => {
+                s.no_files = false;
+                continue;
+            }
+            Some(false) => s.no_files = true,
+        }
+        let why = format!(
+            "{} holds no files for {} now (its copy has some): a disk not attached, or the \
+             folder emptied?",
+            s.machine, s.job
+        );
+        if !s.failing {
+            s.failing = true;
+            s.failed_at = now;
+            s.error.clone_from(&why);
+            let mut fl = s.fields(f);
+            fl["error"] = json!(why);
+            fl["failed_at"] = json!(now);
+            fl["retry_at"] = json!(0);
+            fl["no_files"] = json!(true);
+            said.push(Said {
+                name: FAILED,
+                level: "error",
+                text: format!("cloud backup of {} failed: {why}", s.said_as()),
+                fields: fl,
+            });
+        } else if s.error != why {
+            s.error = why;
         }
     }
     for o in known.iter().flat_map(|(_, l)| l) {
@@ -406,6 +523,13 @@ impl State {
             .collect();
         let mut members: BTreeSet<String> = devices.iter().map(|(fp, _)| fp.clone()).collect();
         members.insert(own.clone());
+        let mut wanted = Wanted {
+            folder: self.plan_of(&s).map(|p| p.folder),
+            library: s.library,
+            recordings: s.recordings,
+            machines: s.machines.clone(),
+        };
+        wanted.machines.insert(own.clone(), self.own_folder(&s));
         let host = idn_open_protocol::discovery::hostname();
         let (said, changed) = {
             let mut c = self.cloud.lock_ok();
@@ -432,19 +556,26 @@ impl State {
                 else {
                     continue;
                 };
+                // (Nor one whose copy is held for a restore there: it makes none for
+                // now, which is not "holds no files".)
+                if copy_held(&m.answer) {
+                    continue;
+                }
                 let name = devices
                     .iter()
                     .find(|(f, _)| f == fp)
                     .map(|(_, n)| n.clone())
                     .or_else(|| b["machine"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| fp.clone());
-                known.push((fp.clone(), observed(b, fp, &name, now)));
+                let mut makes = observed(b, fp, &name, now);
+                drop_empty_library(&mut makes, &m.answer);
+                known.push((fp.clone(), makes));
             }
             let rec = c
                 .record
                 .get_or_insert_with(|| load_record(&self.dir, self.log_name.as_deref()));
             let before = rec.clone();
-            let said = step(rec, &known, &members, s.on, now, s.overdue_days);
+            let said = step(rec, &known, &members, &wanted, s.on, now, s.overdue_days);
             let changed = (*rec != before).then(|| rec.to_json());
             (said, changed)
         };
@@ -461,6 +592,47 @@ impl State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_library_with_no_files_is_not_a_copy_made() {
+        let status = json!({"jobs": [
+            {"name": "library", "folder": "IDN/library/Stage PC (3fa9c1)", "last_ok": 5},
+            {"name": "recordings-desk", "folder": "IDN/recordings-desk/Stage PC (3fa9c1)",
+             "last_ok": 5}]});
+        let mut makes = observed(&status, FP, "Stage PC", 9);
+        drop_empty_library(&mut makes, &json!({"has": {"library": true}}));
+        assert_eq!(makes.len(), 2);
+        drop_empty_library(&mut makes, &json!({}));
+        assert_eq!(makes.len(), 2);
+        drop_empty_library(
+            &mut makes,
+            &json!({"has": {"library": false, "recordings": true}}),
+        );
+        assert_eq!(makes.len(), 1);
+        assert_eq!(makes[0].job, "recordings-desk");
+        // (So a copy that finished before is kept, failing: its machine holds no files.)
+        assert_eq!(
+            made(
+                &[(FP.to_owned(), makes)],
+                FP,
+                "IDN/library/Stage PC (3fa9c1)"
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_copy_held_for_a_restore_is_not_one_with_no_files() {
+        let held = json!({"backup": null, "restore": {"running": {"do": "start",
+            "job": "library", "mode": "replace"}, "last": null}});
+        assert!(copy_held(&held));
+        let look = json!({"backup": null, "restore": {"running": {"do": "look",
+            "job": "library", "mode": null}, "last": null}});
+        assert!(!copy_held(&look));
+        assert!(!copy_held(
+            &json!({"backup": null, "restore": {"running": null}})
+        ));
+    }
+
     const FP: &str = "3fa9c1aa";
     const FOLDER: &str = "IDN/library/Stage PC (3fa9c1)";
 
@@ -476,9 +648,32 @@ mod tests {
                 "retry_at": 0, "warning": ""}]})
     }
 
+    /// The settings copying the library and recordings into `IDN`.
+    fn wanted() -> Wanted {
+        Wanted {
+            folder: Some("IDN".into()),
+            library: true,
+            recordings: true,
+            machines: [(FP.to_owned(), "Stage PC (3fa9c1)".to_owned())].into(),
+        }
+    }
+
     fn look(rec: &mut Record, st: &Value, now: u64, days: u32) -> Vec<Said> {
         let known = vec![(FP.to_owned(), observed(st, FP, "Stage PC", now))];
-        step(rec, &known, &members(), true, now, days)
+        step(rec, &known, &members(), &wanted(), true, now, days)
+    }
+
+    /// The machine says it makes no copy (it holds nothing: no plan, no jobs).
+    fn holds_nothing(rec: &mut Record, w: &Wanted, now: u64, days: u32) -> Vec<Said> {
+        step(
+            rec,
+            &[(FP.to_owned(), vec![])],
+            &members(),
+            w,
+            true,
+            now,
+            days,
+        )
     }
 
     fn names(said: &[Said]) -> Vec<(&str, &str)> {
@@ -609,17 +804,16 @@ mod tests {
         look(&mut rec, &status(t, t + 1, "unreachable", ""), t + 2, 2);
         assert!(rec.copies[FOLDER].failing);
         // Not heard from (offline since a restart): kept, and goes overdue.
-        let said = step(&mut rec, &[], &members(), true, t + 2 * DAY, 2);
+        let said = step(&mut rec, &[], &members(), &wanted(), true, t + 2 * DAY, 2);
         assert_eq!(names(&said), [(OVERDUE, "warning")]);
-        // It says it no longer makes that copy: what was said ends, `gone`.
-        let said = step(
-            &mut rec,
-            &[(FP.to_owned(), vec![])],
-            &members(),
-            true,
-            t + 2 * DAY + 5,
-            2,
-        );
+        assert!(!rec.copies[FOLDER].no_files);
+        // It says it no longer makes that copy, the settings no longer copying its
+        // library: what was said ends, `gone`.
+        let off = Wanted {
+            library: false,
+            ..wanted()
+        };
+        let said = holds_nothing(&mut rec, &off, t + 2 * DAY + 5, 2);
         assert_eq!(names(&said), [(FAILED, "ok"), (OVERDUE, "ok")]);
         assert!(said.iter().all(|s| s.fields["gone"] == true));
         assert!(rec.copies.is_empty());
@@ -627,10 +821,10 @@ mod tests {
         let t = t + 3 * DAY;
         assert!(look(&mut rec, &status(t, 0, "", ""), t, 2).is_empty());
         assert_eq!(rec.copies.len(), 1);
-        assert!(step(&mut rec, &[], &BTreeSet::new(), true, t, 2).is_empty());
+        assert!(step(&mut rec, &[], &BTreeSet::new(), &wanted(), true, t, 2).is_empty());
         assert!(rec.copies.is_empty());
         look(&mut rec, &status(t, t + 1, "unreachable", ""), t + 2, 2);
-        let said = step(&mut rec, &[], &members(), false, t + 3, 2);
+        let said = step(&mut rec, &[], &members(), &wanted(), false, t + 3, 2);
         assert_eq!(names(&said), [(FAILED, "ok")]);
         assert!(
             said[0].text.contains("the backup is off"),
@@ -642,7 +836,140 @@ mod tests {
         look(&mut rec, &status(t, 0, "", ""), t, 0);
         assert!(look(&mut rec, &status(t, 0, "", ""), t + FORGET_AFTER, 0).is_empty());
         assert_eq!(rec.copies.len(), 1);
-        step(&mut rec, &[], &members(), true, t + 2 * FORGET_AFTER, 0);
+        step(
+            &mut rec,
+            &[],
+            &members(),
+            &wanted(),
+            true,
+            t + 2 * FORGET_AFTER,
+            0,
+        );
         assert!(rec.copies.is_empty());
+    }
+
+    #[test]
+    fn a_machine_that_lost_its_files_keeps_its_copy_failing() {
+        let mut rec = Record::default();
+        let t = 30 * DAY;
+        assert!(look(&mut rec, &status(t - 100, 0, "", ""), t, 2).is_empty());
+        // Its library gone (a disk not attached): no job listed, the copy kept, failing
+        // with the reason, said once.
+        let said = holds_nothing(&mut rec, &wanted(), t + 10, 2);
+        assert_eq!(names(&said), [(FAILED, "error")]);
+        let why = "Stage PC holds no files for library now (its copy has some): a disk not \
+                   attached, or the folder emptied?";
+        assert_eq!(said[0].fields["error"], why);
+        assert_eq!(said[0].fields["no_files"], true);
+        assert_eq!(said[0].fields["failed_at"], t + 10);
+        assert_eq!(said[0].fields["last_ok"], t - 100);
+        assert_eq!(said[0].fields["folder"], FOLDER);
+        let all = rec.copies_json();
+        let c = &all[0];
+        assert_eq!(c["failing"], true);
+        assert_eq!(c["no_files"], true);
+        assert_eq!(c["last_error"], why);
+        assert_eq!(c["last_ok"], t - 100);
+        assert_eq!(c["since"], t);
+        // Still so: not said again, the record unchanged (not written at each look).
+        let before = rec.clone();
+        assert!(holds_nothing(&mut rec, &wanted(), t + 20, 2).is_empty());
+        assert_eq!(rec, before);
+        // A restart of the Site Manager: read back, nothing said again.
+        let mut rec = Record::from_json(&rec.to_json());
+        assert_eq!(rec, before);
+        assert!(holds_nothing(&mut rec, &wanted(), t + 30, 2).is_empty());
+        // It goes overdue as any other.
+        let said = holds_nothing(&mut rec, &wanted(), t - 100 + 2 * DAY, 2);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+        // Its files back, the copy listed again (a new copy knows no run of before):
+        // still failing until a run finishes.
+        let back = t + 2 * DAY;
+        assert!(look(&mut rec, &status(0, 0, "", ""), back, 2).is_empty());
+        assert!(!rec.copies[FOLDER].no_files);
+        assert!(rec.copies[FOLDER].failing);
+        assert_eq!(rec.copies[FOLDER].last_ok, t - 100);
+        let said = look(&mut rec, &status(back + 60, 0, "", ""), back + 70, 2);
+        assert_eq!(names(&said), [(FAILED, "ok"), (OVERDUE, "ok")]);
+        assert!(said.iter().all(|s| s.fields["over"] == true));
+        assert!(said.iter().all(|s| s.fields.get("gone").is_none()));
+        assert!(!rec.copies[FOLDER].failing);
+    }
+
+    #[test]
+    fn a_copy_never_finished_or_not_copied_any_more_is_let_go_of() {
+        let t = 40 * DAY;
+        // A machine that never had a copy and holds nothing: not listed.
+        let mut rec = Record::default();
+        assert!(holds_nothing(&mut rec, &wanted(), t, 2).is_empty());
+        assert!(rec.copies.is_empty());
+        // One that never finished: let go of, as before.
+        assert!(look(&mut rec, &status(0, 0, "", ""), t, 2).is_empty());
+        assert!(holds_nothing(&mut rec, &wanted(), t + 5, 2).is_empty());
+        assert!(rec.copies.is_empty());
+        // One that finished, failing for its files gone: let go of when the settings no
+        // longer copy it (its job off, or the plan's folder changed), what was said
+        // ended.
+        for w in [
+            Wanted {
+                library: false,
+                ..wanted()
+            },
+            Wanted {
+                folder: Some("Backups".into()),
+                ..wanted()
+            },
+            Wanted {
+                folder: None,
+                ..wanted()
+            },
+        ] {
+            look(&mut rec, &status(t, 0, "", ""), t + 10, 2);
+            let said = holds_nothing(&mut rec, &wanted(), t + 20, 2);
+            assert_eq!(names(&said), [(FAILED, "error")]);
+            let said = holds_nothing(&mut rec, &w, t + 30, 2);
+            assert_eq!(names(&said), [(FAILED, "ok")], "{w:?}");
+            assert_eq!(said[0].fields["gone"], true);
+            assert!(rec.copies.is_empty());
+        }
+        // Not heard of for long: let go of.
+        look(&mut rec, &status(t, 0, "", ""), t + 10, 0);
+        holds_nothing(&mut rec, &wanted(), t + 20, 0);
+        assert_eq!(rec.copies.len(), 1);
+        let said = holds_nothing(&mut rec, &wanted(), t + 10 + FORGET_AFTER, 0);
+        assert_eq!(names(&said), [(FAILED, "ok")]);
+        assert!(
+            said[0].text.contains("no files on its machine for long"),
+            "{}",
+            said[0].text
+        );
+        assert!(rec.copies.is_empty());
+    }
+
+    #[test]
+    fn the_settings_say_which_copies_they_make() {
+        let w = wanted();
+        let copy = |job: &str, fp: &str| Seen {
+            job: job.into(),
+            fingerprint: fp.into(),
+            ..Default::default()
+        };
+        assert!(w.wants(&copy("library", FP), FOLDER));
+        assert!(w.wants(
+            &copy("recordings-desk", FP),
+            "IDN/recordings-desk/Stage PC (3fa9c1)"
+        ));
+        // Another machine's folder, a machine without one, the site's backups.
+        assert!(!w.wants(&copy("library", FP), "IDN/library/Lobby (aaaaaa)"));
+        assert!(!w.wants(&copy("library", "bbbbbbbb"), FOLDER));
+        assert!(!w.wants(&copy("site", FP), "IDN/site/Stage PC (3fa9c1)"));
+        let off = Wanted {
+            recordings: false,
+            ..wanted()
+        };
+        assert!(!off.wants(
+            &copy("recordings-desk", FP),
+            "IDN/recordings-desk/Stage PC (3fa9c1)"
+        ));
     }
 }

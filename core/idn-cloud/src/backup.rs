@@ -159,6 +159,7 @@ impl Default for Plan {
             remote: Remote::Folder {
                 path: String::new(),
                 mount: None,
+                create: false,
             },
             folder: String::new(),
             machine: String::new(),

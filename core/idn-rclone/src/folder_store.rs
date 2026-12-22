@@ -12,7 +12,9 @@
 //! ([`Remote::mounted`]) and the folder itself must be there, so nothing lands on the
 //! disk under a share that dropped and a share that dropped doesn't read as empty. Those
 //! errors are `NotConnected` and `NotFound`; a refusal by the system is
-//! `PermissionDenied`; a key that can't name a file is `InvalidInput`.
+//! `PermissionDenied`; a key that can't name a file is `InvalidInput`. A destination set
+//! to make its folder (its `create`) has it made at the first write instead, once its
+//! mount was found mounted; until then a read finds no object in it and makes nothing.
 
 use crate::Remote;
 use std::fs::{File, OpenOptions};
@@ -29,6 +31,8 @@ pub struct FolderStore {
     /// The destination's folder.
     root: PathBuf,
     bucket: String,
+    /// The destination's folder is made at the first write when it isn't there.
+    create: bool,
 }
 
 fn bad(m: impl std::fmt::Display) -> io::Error {
@@ -116,7 +120,7 @@ impl FolderStore {
     /// The folder destination `remote`'s bucket `bucket` (a folder of that name in it,
     /// made at the first write). Its settings are checked; nothing is reached.
     pub fn new(remote: &Remote, bucket: &str) -> io::Result<FolderStore> {
-        let Remote::Folder { path, .. } = remote else {
+        let Remote::Folder { path, create, .. } = remote else {
             return Err(bad(format!(
                 "a folder destination, not {} (reached through rclone)",
                 remote.kind()
@@ -132,6 +136,7 @@ impl FolderStore {
             remote: remote.clone(),
             root: PathBuf::from(path),
             bucket: bucket.to_owned(),
+            create: *create,
         })
     }
 
@@ -151,13 +156,16 @@ impl FolderStore {
     }
 
     /// Whether it can be used now: the folder's mount (if it names one) mounted
-    /// (`NotConnected` otherwise) and the folder there (`NotFound` otherwise; a file
-    /// there, `InvalidInput`). Asked before every call.
+    /// (`NotConnected` otherwise) and the folder there (`NotFound` otherwise, unless it is
+    /// made at the first write; a file there, `InvalidInput`). Asked before every call.
     pub fn ready(&self) -> io::Result<()> {
         self.remote.mounted()?;
         match std::fs::metadata(&self.root) {
             Ok(m) if m.is_dir() => Ok(()),
             Ok(_) => Err(bad(format!("{} isn't a folder", self.root.display()))),
+            // (Made by the first write, as the folders in it are: nothing in it until
+            // then.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.create => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -187,7 +195,8 @@ impl FolderStore {
     }
 
     /// `file` written whole from what `fill` writes into a new file beside it, then
-    /// moved into place: a reader never sees part of it. Its folders are made as needed.
+    /// moved into place: a reader never sees part of it. Its folders are made as needed
+    /// (the destination's own too, once [`FolderStore::ready`] allowed that).
     /// What `fill` fails with leaves nothing behind.
     fn write_whole(
         &self,
@@ -455,6 +464,7 @@ mod tests {
             &Remote::Folder {
                 path: root.display().to_string(),
                 mount: None,
+                create: false,
             },
             "voice",
         )
@@ -651,6 +661,7 @@ mod tests {
             let r = Remote::Folder {
                 path: root.clone(),
                 mount: None,
+                create: false,
             };
             assert!(FolderStore::new(&r, bucket).is_err(), "{bucket:?}");
         }
@@ -684,6 +695,7 @@ mod tests {
             &Remote::Folder {
                 path: dest.display().to_string(),
                 mount: Some(base.path().display().to_string()),
+                create: false,
             },
             "voice",
         )
@@ -701,6 +713,7 @@ mod tests {
             &Remote::Folder {
                 path: base.join("gone").display().to_string(),
                 mount: None,
+                create: false,
             },
             "voice",
         )
@@ -711,5 +724,70 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(!base.join("gone").exists());
+    }
+
+    #[test]
+    fn a_folder_set_to_be_made_is_made_by_the_first_write_only() {
+        let base = idn_common::testing::TempDir::new("rclone-folder-create");
+        let dest = base.join("new/dest");
+        let s = FolderStore::new(
+            &Remote::Folder {
+                path: dest.display().to_string(),
+                mount: None,
+                create: true,
+            },
+            "voice",
+        )
+        .unwrap();
+        // Read before anything was written: nothing there, and nothing made.
+        s.ready().unwrap();
+        assert_eq!(s.get("a/b").unwrap(), None);
+        assert_eq!(s.head("a/b").unwrap(), None);
+        assert_eq!(s.get_range("a/b", 0, 10).unwrap(), None);
+        let to = base.join("got.bin");
+        assert!(!s.get_to_file("a/b", &to, &mut |_, _| true).unwrap());
+        s.delete("a/b").unwrap();
+        assert!(!base.join("new").exists(), "nothing made by a read");
+        // The first write makes it.
+        s.put("a/b", b"x", "").unwrap();
+        assert_eq!(std::fs::read(dest.join("voice/a/b")).unwrap(), b"x");
+        assert_eq!(s.get("a/b").unwrap().unwrap(), b"x");
+        // Not set: refused, nothing made.
+        let plain = FolderStore::new(
+            &Remote::Folder {
+                path: base.join("plain").display().to_string(),
+                mount: None,
+                create: false,
+            },
+            "voice",
+        )
+        .unwrap();
+        assert_eq!(
+            plain.put("a/b", b"x", "").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!base.join("plain").exists());
+        // Its share not mounted: never made under the mount point.
+        let share = base.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let unmounted = FolderStore::new(
+            &Remote::Folder {
+                path: share.join("idn").display().to_string(),
+                mount: Some(share.display().to_string()),
+                create: true,
+            },
+            "voice",
+        )
+        .unwrap();
+        assert_eq!(
+            unmounted.put("a/b", b"x", "").unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            unmounted.get("a/b").unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert!(unmounted.ready().is_err());
+        assert!(!share.join("idn").exists(), "nothing made under the mount");
     }
 }

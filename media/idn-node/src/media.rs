@@ -258,6 +258,21 @@ enum LinkTo {
     Archived(lib::ArchivedSource),
 }
 
+/// The media folders of this process ([`Media::new`]), for code that holds only a
+/// folder: [`index_of`].
+static MADE: Mutex<Vec<Weak<Media>>> = Mutex::new(Vec::new());
+
+/// The index of the media folder `dir` ([`Media::index`]), when a media folder of this
+/// process is `dir` now; `None` when none is, or its index can't be opened.
+pub fn index_of(dir: &Path) -> Option<Arc<lib::server::LibraryServer>> {
+    // (Looked at outside the list's lock: an index opened on the way takes a while.)
+    let made: Vec<Weak<Media>> = MADE.lock_ok().clone();
+    made.iter()
+        .filter_map(Weak::upgrade)
+        .find(|m| m.dir() == dir)?
+        .index()
+}
+
 /// What answers a request for the machine's offline desk, given its payload.
 pub type DeskRequests = Arc<dyn Fn(&[u8]) -> Option<Reply> + Send + Sync>;
 
@@ -275,7 +290,7 @@ fn link_host_without_route() -> Option<String> {
 
 impl Media {
     pub fn new(dir: PathBuf) -> Arc<Media> {
-        Arc::new_cyclic(|me| Media {
+        let media = Arc::new_cyclic(|me| Media {
             me: me.clone(),
             dir: Mutex::new(dir),
             transfers: Mutex::new(VecDeque::new()),
@@ -289,7 +304,12 @@ impl Media {
             admins: Mutex::new(None),
             desk: Mutex::new(None),
             transcriber: Mutex::new(None),
-        })
+        });
+        let mut made = MADE.lock_ok();
+        made.retain(|m| m.strong_count() > 0);
+        made.push(Arc::downgrade(&media));
+        drop(made);
+        media
     }
 
     /// The library's server, opened for the media folder when the library is on.

@@ -32,6 +32,7 @@ fn folder(dest: &Path) -> FolderPlace {
     FolderPlace::new(Remote::Folder {
         path: dest.to_string_lossy().into_owned(),
         mount: None,
+        create: false,
     })
 }
 
@@ -620,6 +621,67 @@ fn an_empty_folder_never_moves_its_whole_copy_away() {
     run(&place, &src, &[], "2030-01-04/030405", &mut sent);
     assert!(base.join("removed/2030-01-04/030405/songs/b.txt").exists());
     for d in [src, dest, empty, fresh] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn a_folder_set_to_be_made_is_made_by_a_copy_never_by_a_read() {
+    let (src, base) = (temp("src13"), temp("dest13"));
+    write(&src, "a.txt", "one", 1_000);
+    let at = |path: &Path, mount: Option<&Path>, create: bool| {
+        FolderPlace::new(Remote::Folder {
+            path: path.to_string_lossy().into_owned(),
+            mount: mount.map(|m| m.to_string_lossy().into_owned()),
+            create,
+        })
+    };
+    let dest = base.join("new/copies");
+    let place = at(&dest, None, true);
+    // A listing, a read, a removal: nothing there, nothing made.
+    let mut n = 0;
+    place
+        .files("site", &mut |_| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(place.folders("").unwrap().is_empty());
+    assert_eq!(place.read("site/a.txt", &mut |_| Ok(())).unwrap(), None);
+    place.remove("site/a.txt").unwrap();
+    place.remove_all("site").unwrap();
+    assert!(place.rename("site/a.txt", "site/b.txt").is_err());
+    assert!(!base.join("new").exists(), "nothing made by a read");
+    // Reached before a copy: made.
+    place.reach("").unwrap();
+    assert!(dest.is_dir());
+    // A copy alone makes it too.
+    std::fs::remove_dir_all(base.join("new")).unwrap();
+    run(&place, &src, &[], "2030-01-02/030405", &mut Sent::default());
+    assert_eq!(
+        read(&dest.join("site/job/box/current"), "a.txt").as_deref(),
+        Some("one")
+    );
+    // Not set: refused, nothing made.
+    let plain = at(&base.join("plain"), None, false);
+    assert_eq!(plain.reach("").unwrap_err().kind(), io::ErrorKind::NotFound);
+    let from = source_path(&src, "a.txt");
+    assert!(plain.put("a.txt", &from, 1_000, &mut |_, _| true).is_err());
+    assert!(plain.files("", &mut |_| Ok(())).is_err());
+    assert!(!base.join("plain").exists());
+    // Its share not mounted (a plain folder named as the mount): never made under it.
+    let share = base.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    let unmounted = at(&share.join("idn"), Some(share.as_path()), true);
+    assert!(unmounted.reach("").is_err());
+    assert!(
+        unmounted
+            .put("a.txt", &from, 1_000, &mut |_, _| true)
+            .is_err()
+    );
+    assert!(!share.join("idn").exists(), "nothing made under the mount");
+    for d in [src, base] {
         let _ = std::fs::remove_dir_all(d);
     }
 }

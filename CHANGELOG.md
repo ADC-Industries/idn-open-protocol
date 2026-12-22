@@ -35,6 +35,97 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.47-Beta82] — 2026-12-22 (pre-release)
+
+### Added
+
+- **A folder destination can be made when it isn't there.** `Remote::Folder` has
+  `create` (`{"kind": "folder", "path", "mount", "create": true}`; left out or `false`:
+  as before, a folder that isn't there is an error and nothing is written). Set, the
+  folder is made at the first write: the first object put in the library's archive tier
+  or Voice's remote recordings store (`idn_rclone::FolderStore`), or when a cloud backup
+  copy starts. It is made only once its `mount`, when one is named, was found mounted,
+  never on the disk under a share that isn't. A read, a listing or a cloud backup verify
+  never makes it: until it is made it holds nothing (no object, no copy found). It is in
+  the destination's public form (it is no secret) and in the Node.js binding's Voice
+  recordings destination.
+- **Google Drive: a service account instead of a person's sign-in.** A Drive destination
+  takes `service_account`, the text of a Google service account's JSON key file (its
+  `type` `service_account`, with a `client_email` and a `private_key`; the key as a JSON
+  object is taken too). One of `token` and `service_account` is given, never both; a key
+  that isn't one is refused naming what is missing, never repeating the key. It needs no
+  sign-in flow: it is set in the destination's JSON (`cloud_backup`'s `remote`, the
+  archive tier's `Remote`, Voice's `remote.to`). rclone is given it as the Drive's
+  `service_account_credentials` (in the connection string, quoted as the token is, and in
+  a served store's environment), with scope `drive` (a service account sees only what is
+  shared with it), no token and no client; a person's sign-in keeps scope `drive.file`.
+  `shared_drive` works with both. The key is a secret as the token is: sealed with the
+  settings, hidden in errors (whole and its private key alone), never in `Debug`, logs,
+  the API audit (a `service_account` field is left out of it as a `token` is) or the
+  status; the public form says `"service_account": true` and the key's
+  `client_email` (a person's sign-in: `false` and an empty `client_email`). The Node.js
+  binding's Voice recordings destination has `service_account` too, `token` now
+  optional there.
+- **A copy of the media library can be put back into the open library with its items'
+  ids.** `LibraryServer` has `expect_back(readable, files)`: given a copy's index in its
+  readable form (`.library/index-readable.json`) and the files coming, each as (its path
+  in the copy, its path here), each item of the copy whose id isn't used here (an item,
+  one in the trash, a merged id) is expected back. When its file appears at that place
+  with the item's size and time (`ExpectedBack::times` gives them; give the file that time
+  before renaming it into place) it comes back as that item: its id, title, tags, kind,
+  programs' data, SHA-256, its sets. Items expected are kept in the index's files for
+  24 hours and are not counted among the 10,000 items kept aside; archived items and
+  recordings of the copy are not expected (counted as skipped). `free_place_for(path)`
+  gives a free "NAME (2).EXT" beside a path (never an archived item's place).
+  `put_aside(path, by)` moves the file of the item at `path` into the trash as an entry of
+  its own and keeps the item aside, so the copy's item expected at that place takes it
+  over with its id. `take_sets(readable, replace)` takes the copy's sets: those not here
+  added, and with `replace` those here too put in place of the ones here (each kept as a
+  version); sets only here stay; members kept as the copy has them. `sidecars_changed()`
+  takes in the prober's facts (`facts.json`) and transcripts copied into `.library/`
+  while the library is open. The transcripts of an item kept aside (its file away a
+  while) are no longer removed by the hourly tidy.
+- **A cloud copy can be restored from the Site Manager.** `cloud_backup_restore {do,
+  job, machine?, mode?, as_of?}` (admins; `SiteCommand::CloudBackupRestore`): `do`
+  "look" says what a restore would do (`preview`: `copy_files`, `here_files`, `same`,
+  `missing`, `differing`, `only_here`, with bytes) and the days it can be restored as
+  of, changing nothing; "start" restores, `mode` "merge" (what is missing comes in; a
+  file that differs comes in beside the one here as "NAME (2).EXT") or "replace" (what
+  differs or isn't in the copy is put aside first, never deleted); "stop" stops it.
+  `as_of` (`YYYY-MM-DD`): the copy as it was at the end of that day. Job `site`, the
+  Site Manager's own backups, is restored here into the scheduled backups' folder (a
+  site restore then applies one); a machine's library or recordings are restored by
+  that machine, the library served with the Site Manager (`library` with no `machine`)
+  here, the library's items back with their ids, titles, tags and sets. The
+  status's `cloud.restore` follows each; `cloud_backup_restored` or
+  `cloud_backup_restore_failed` is emitted when one ends. Voice's recordings are not
+  restored this way (they come back with a restore of the site). The site's backups'
+  copy and a library's now leave out `.replaced/`. A restore that was stopped, or left
+  files unfetched (`done.owed`), can be started again: until one ends with nothing
+  owed, the backup of that folder leaves those files as they are in the copy. A
+  recording being made is left alone, a replace is refused when the copy holds no
+  files (as of the day asked for), a file made here while a restore runs is never
+  written over, and a merge run again doesn't bring the same file in twice. A machine
+  whose copy is held for a restore isn't said to hold no files.
+
+### Fixed
+
+- **A machine's cloud copy no longer vanishes when its files do.** A machine holding
+  nothing is sent no backup plan, so a library or recordings folder gone from it (a disk
+  not attached, a folder emptied) made its copy drop out of the Site Manager's
+  `cloud.copies` within seconds, its watch record let go of and nothing said; when the
+  files came back the copy started over with no last finished run. A copy that finished
+  before and that its machine no longer makes while the settings still copy it now stays
+  in `cloud.copies` with its `last_ok` and `since`, failing (`last_error` "MACHINE holds
+  no files for JOB now (its copy has some): a disk not attached, or the folder
+  emptied?"), with a new field `no_files: true`; `cloud_backup_failed` is emitted once
+  (its fields carry `no_files: true`), it goes overdue like any other, and both end when
+  the files are back and a run finishes. The record file keeps it across a restart of
+  the Site Manager or the machine. It is let go of when the machine leaves the site, the
+  backup or its job is turned off, the plan's `folder` changes, or 90 days after it was
+  last made (`gone`). A copy that never finished, and a machine that never had a copy,
+  are handled as before. No plan is sent to a machine holding nothing, as before.
+
 ## [v0.4.46-Beta81] — 2026-12-21 (pre-release)
 
 ### Added

@@ -344,6 +344,7 @@ mod tests {
             idn_rclone::Remote::Folder {
                 path: dest.display().to_string(),
                 mount: None,
+                create: false,
             },
             "idn-library",
             &base.join("rclone"),
@@ -390,6 +391,7 @@ mod tests {
             idn_rclone::Remote::Folder {
                 path: base.join("share/idn").display().to_string(),
                 mount: Some(base.join("share").display().to_string()),
+                create: false,
             },
             "idn-library",
             &base.join("rclone"),
@@ -399,6 +401,7 @@ mod tests {
             idn_rclone::Remote::Folder {
                 path: base.join("gone").display().to_string(),
                 mount: None,
+                create: false,
             },
             "idn-library",
             &base.join("rclone"),

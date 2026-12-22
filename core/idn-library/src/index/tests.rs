@@ -165,7 +165,7 @@ fn a_file_back_after_a_look_found_it_gone_keeps_its_id() {
     ix.set_gone_kept_s(1);
     away_b(&d, &out);
     assert!(ix.rescan());
-    ix.gone.iter_mut().for_each(|(_, at)| *at = 0);
+    ix.gone.iter_mut().for_each(|(_, at, _)| *at = 0);
     std::fs::rename(out.join("b.mp4"), d.join("b.mp4")).unwrap();
     assert!(ix.rescan());
     assert_ne!(ix.by_path("b.mp4").unwrap().id, id);
@@ -736,4 +736,61 @@ fn a_set_kept_without_times_takes_its_layouts() {
     s.settle();
     assert_eq!(s.placed.keys().collect::<Vec<_>>(), [&id(10), &id(11)]);
     assert_eq!(s.ordered.keys().collect::<Vec<_>>(), [&String::new()]);
+}
+
+/// An item of a copy expected back comes back only at its own place: a file of its size
+/// and time elsewhere is a new item; at its place it is that item again, also after the
+/// index was saved and opened between.
+#[test]
+fn an_item_expected_back_comes_back_only_at_its_place() {
+    let d = dir("expect-back");
+    let id = "00112233445566aa";
+    let copy = json!({"items": [{"id": id, "path": "old/a.mp4", "size": 4,
+        "mtime": 1_000_000, "title": "A", "tags": ["x"]}]});
+    let mut ix = Index::open(&d);
+    let r = ix.expect_back(
+        &copy,
+        &[("old/a.mp4".into(), "a.mp4".into())],
+        idn_common::epoch::secs(),
+    );
+    assert_eq!(r.times, vec![("a.mp4".to_owned(), 1_000_000, 4)]);
+    let put = |name: &str| {
+        std::fs::write(d.join(name), b"aaaa").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(d.join(name))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+    };
+    put("b.mp4");
+    assert!(ix.rescan());
+    assert_ne!(ix.by_path("b.mp4").unwrap().id, id);
+    ix.save().unwrap();
+    let mut ix = Index::open(&d);
+    put("a.mp4");
+    assert!(ix.rescan());
+    let e = ix.by_path("a.mp4").unwrap();
+    assert_eq!(
+        (e.id.as_str(), e.title.as_str(), e.tags.clone()),
+        (id, "A", vec!["x".to_owned()])
+    );
+}
+
+/// Items expected back from a copy are not counted in [`GONE_KEPT_MAX`] nor let go of
+/// with the oldest kept aside.
+#[test]
+fn items_expected_back_are_kept_beside_the_most_kept_aside() {
+    let d = dir("gone-max");
+    let mut ix = Index::open(&d);
+    let now = idn_common::epoch::secs();
+    let e = |n: usize| Entry::new(format!("{n:016x}"), format!("f{n}.mp4"), 1, 1);
+    ix.gone.push_back((e(0), now, true));
+    for n in 1..=GONE_KEPT_MAX + 5 {
+        ix.gone.push_back((e(n), now, false));
+    }
+    ix.rescan();
+    assert_eq!(ix.gone.len(), GONE_KEPT_MAX + 1);
+    assert!(ix.gone[0].2, "the one expected back kept");
+    assert_eq!(ix.gone[1].0.id, format!("{:016x}", 6));
 }

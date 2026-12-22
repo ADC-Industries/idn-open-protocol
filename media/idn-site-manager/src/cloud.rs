@@ -28,12 +28,17 @@
 //! not started again.
 //!
 //! What each copy does is watched ([`watch`]): a copy that fails, or that hasn't finished
-//! for the days set, is said as an event, and again when it finishes. A restore rehearsal
-//! ([`verify`]) reads the copies in the remote back without restoring them.
+//! for the days set, is said as an event, and again when it finishes; so is one that
+//! finished before whose machine holds no files for it now (sent no plan, it lists no
+//! such copy: the watch keeps it, failing, from its record). A restore rehearsal
+//! ([`verify`]) reads the copies in the remote back without restoring them; a restore
+//! ([`restore`]) brings one back, here for the site's backups, else on its machine.
 
+mod restore;
 mod verify;
 mod watch;
 
+pub(crate) use restore::RESTORE_WORK;
 pub(crate) use verify::VERIFY_WORK;
 
 use super::*;
@@ -55,6 +60,9 @@ const ASK_EVERY: u64 = 300;
 const ASK_AFTER_NOW: u64 = 15;
 /// …then this often while one says a copy runs (s).
 const ASK_WHILE_RUNNING: u64 = 30;
+/// How soon (seconds) machines are asked again while one says a look or a restore runs
+/// there: a program waits for a look's answer with a person in front of it.
+const ASK_WHILE_RESTORING: u64 = 3;
 /// …and this often in the plan's hours, where a copy starts by itself (s)…
 const ASK_IN_HOURS: u64 = 60;
 /// …and once this long after they end, where the copies stop (s).
@@ -127,6 +135,8 @@ pub(super) struct Running {
     record: Option<watch::Record>,
     /// A restore rehearsal running, and the last one's report ([`verify`]).
     verify: verify::Verifying,
+    /// A restore here, the last one, the hold on the site's copy ([`restore`]).
+    restore: restore::Restoring,
 }
 
 /// What a machine was sent and said.
@@ -140,6 +150,8 @@ struct Machine {
     now: u64,
     /// What it holds that the plan copies, as it last said (`null`: not known).
     has: Value,
+    /// The end of the last restore it said (`restore.last.ended`; `None`: no answer yet).
+    restore_seen: Option<u64>,
 }
 
 impl Running {
@@ -336,8 +348,9 @@ impl State {
 
     /// `cloud_backup {on?, remote?, folder?, from_hour?, to_hour?, limit?, keep_days?,
     /// site?, library?, recordings?, overdue_days?}` (admins): the fields given.
-    /// `remote`: `{"kind": "folder"|"smb"|"s3"|"rclone", …}` with its sign-in (Google Drive:
-    /// [`State::cloud_drive_finish`]). `overdue_days`: 0 to 365 (0: not looked at).
+    /// `remote`: `{"kind": "folder"|"smb"|"s3"|"drive"|"rclone", …}` with its sign-in (a
+    /// Google Drive here with a service account's key, `service_account`; signed in as a
+    /// person: [`State::cloud_drive_finish`]). `overdue_days`: 0 to 365 (0: not looked at).
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
         let s = {
             let _one = EDIT.lock_ok();
@@ -493,6 +506,7 @@ impl State {
         let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         let r = Remote::Drive {
             token,
+            service_account: String::new(),
             client_id: s("client_id"),
             client_secret: s("client_secret"),
             folder: if s("folder").is_empty() {
@@ -529,12 +543,8 @@ impl State {
         if s.site
             && let Ok(dir) = self.site_source()
         {
-            jobs.push(Job {
-                name: "site".into(),
-                source: dir,
-                // (A backup being written: copied once it is whole.)
-                exclude: vec!["*.part".into()],
-            });
+            // (A backup being written: copied once it is whole.)
+            jobs.push(restore::site_job(dir));
         }
         if s.library
             && let Some(dir) = served_library(&self.dir).map(|l| l.dir().to_owned())
@@ -605,6 +615,8 @@ impl State {
         if c.backup.as_ref().map(|(k, _)| k.as_str()) == Some(key.as_str()) {
             return;
         }
+        // (The copy of the site's backups waits while a restore of them runs.)
+        let hold = c.restore.hold.clone();
         // (The old one told to stop, not waited for on this thread, the panel's tick: the
         // new one's own thread waits for its end, so one rclone at a time works in its
         // folder.)
@@ -614,20 +626,31 @@ impl State {
         };
         match here {
             Some(p) => {
+                let owed_in = self.dir.clone();
                 let b = Backup::start_sharing(
                     before,
                     self.dir.join(CLOUD_WORK),
                     p,
-                    Arc::new(|j: &Job| {
+                    Arc::new(move |j: &Job| {
+                        // (A restore here of the site's backups or of the library
+                        // served: their copy waits for it.)
+                        if j.name == restore::SITE_JOB || j.name == idn_cloud::backup::LIBRARY_JOB {
+                            restore::wait_while_held(&hold);
+                        }
+                        // (What a restore here still owes stays as it is in the copy.)
+                        let mut rules = idn_cloud::restore::owed_rules(
+                            &idn_cloud::restore::owed_file(&owed_in, &j.name),
+                        );
                         if j.name != idn_cloud::backup::LIBRARY_JOB {
-                            return Vec::new();
+                            return rules;
                         }
                         idn_cloud::backup::put_readable_index(
                             &j.source,
                             idn_library::index::readable_index(&j.source),
                         );
                         // (Recordings being made: copied whole by a later run.)
-                        idn_library::recording::growing_excludes(&j.source)
+                        rules.extend(idn_library::recording::growing_excludes(&j.source));
+                        rules
                     }),
                     speed,
                 );
@@ -642,7 +665,7 @@ impl State {
     pub(super) fn cloud_stop(&self) {
         // (A tick under way ends first: what it starts is stopped here.)
         let _one = TICK.lock_ok();
-        let (backup, ending, sign_in, verifying) = {
+        let (backup, ending, sign_in, verifying, restoring) = {
             let mut c = self.cloud.lock_ok();
             c.stopped = true;
             (
@@ -650,9 +673,20 @@ impl State {
                 c.ending.take(),
                 c.sign_in.take(),
                 c.verify.stop(),
+                c.restore.stop(),
             )
         };
         drop(sign_in);
+        // (A restore here told to stop above: it ends at the file under way, and lets go
+        // of the copy waiting for it.)
+        if let Some(r) = restoring
+            && !r.wait_for(STOP_WAIT)
+        {
+            self.log_named(&format!(
+                "cloud backup: the restore still ending {} s after the stop; it ends by itself",
+                STOP_WAIT.as_secs()
+            ));
+        }
         // (A restore rehearsal told to stop above: it sees it within a tenth of a second,
         // a call to rclone under way aside.)
         if let Some(v) = verifying
@@ -786,12 +820,15 @@ impl State {
     }
 
     /// Each machine in `work` sent its item (with `now` when one is given), its answer
-    /// kept; asked again soon while one says a copy runs.
+    /// kept; asked again soon while one says a copy or a restore runs. A restore that
+    /// ended since its last answer is said ([`restore`]).
     fn ask_machines(
         &self,
         link: &dyn crate::machine_ops::LinkSide,
         work: Vec<(String, String, Option<u64>)>,
     ) {
+        // (Restores that ended, said once all are asked: (fingerprint, its `last`).)
+        let mut restored: Vec<(String, Value)> = Vec::new();
         for (fp, item, now_for) in work {
             let body = match now_for {
                 Some(_) => {
@@ -816,7 +853,8 @@ impl State {
                     ),
                 };
             let mut c = self.cloud.lock_ok();
-            let m = c.machines.entry(fp).or_default();
+            let since = c.restore.since;
+            let m = c.machines.entry(fp.clone()).or_default();
             m.sent = item;
             m.at = idn_common::epoch::secs();
             // (An answer without it, an error, leaves what was known.)
@@ -829,17 +867,33 @@ impl State {
             {
                 m.now = n;
             }
+            if let Some(last) = restore::restore_news(&mut m.restore_seen, since, &m.answer) {
+                restored.push((fp, last));
+            }
+        }
+        if !restored.is_empty() {
+            let s = load(&self.dir, self.log_name.as_deref());
+            for (fp, last) in &restored {
+                let folder = s.machines.get(fp).map(String::as_str).unwrap_or("");
+                self.restore_said(last, folder, fp);
+            }
         }
         let now = idn_common::epoch::secs();
         let mut c = self.cloud.lock_ok();
         c.asking = false;
         // (An answer older than a round of asking, from a machine gone since, says
         // nothing of now.)
-        let running = c
+        let running = c.machines.values().any(|m| {
+            now.saturating_sub(m.at) < ASK_EVERY
+                && (copy_running(&m.answer) || restore::restore_running(&m.answer))
+        });
+        let restoring = c
             .machines
             .values()
-            .any(|m| now.saturating_sub(m.at) < ASK_EVERY && copy_running(&m.answer));
-        if running {
+            .any(|m| now.saturating_sub(m.at) < ASK_EVERY && restore::restore_running(&m.answer));
+        if restoring {
+            c.ask_at = now + ASK_WHILE_RESTORING;
+        } else if running {
             c.ask_at = now + ASK_WHILE_RUNNING;
         } else if c.ask_at <= now {
             // (One asked for after a "now" and still to come is kept.)
@@ -873,6 +927,7 @@ impl State {
         let site_note = (s.on && s.site).then(|| self.site_source().err()).flatten();
         let mut c = self.cloud.lock_ok();
         let verify = self.verify_state(&mut c.verify);
+        let restore = self.restore_state(&mut c, &s, &members);
         let copies = match &c.record {
             Some(r) => r.copies_json(),
             None => watch::load_record(&self.dir, self.log_name.as_deref()).copies_json(),
@@ -914,6 +969,7 @@ impl State {
             "now_at": c.now_at,
             "copies": copies,
             "verify": verify,
+            "restore": restore,
             "rclone": idn_rclone::RCLONE_VERSION,
         })
     }
@@ -953,6 +1009,7 @@ mod tests {
             remote: Remote::Folder {
                 path: "/mnt/nas".into(),
                 mount: None,
+                create: false,
             },
             folder: "IDN".into(),
             machine: "Site Manager (aaaaaa)".into(),
@@ -988,6 +1045,7 @@ mod tests {
             remote: Remote::Folder {
                 path: "/mnt/nas".into(),
                 mount: None,
+                create: false,
             },
             folder: "IDN".into(),
             ..Default::default()

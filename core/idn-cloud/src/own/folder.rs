@@ -20,30 +20,38 @@ const CHUNK: usize = 256 * 1024;
 pub(crate) struct FolderPlace {
     remote: Remote,
     root: PathBuf,
+    /// The folder is made when a write finds it isn't there (its `create`).
+    create: bool,
 }
 
 impl FolderPlace {
     /// The folder `remote` names (a [`Remote::Folder`]; any other kind: the empty
     /// path, which every call refuses).
     pub(crate) fn new(remote: Remote) -> FolderPlace {
-        let root = match &remote {
-            Remote::Folder { path, .. } => PathBuf::from(path),
-            _ => PathBuf::new(),
+        let (root, create) = match &remote {
+            Remote::Folder { path, create, .. } => (PathBuf::from(path), *create),
+            _ => (PathBuf::new(), false),
         };
-        FolderPlace { remote, root }
+        FolderPlace {
+            remote,
+            root,
+            create,
+        }
     }
 
     /// `path` in the folder, once the folder may be used: its share mounted, and the
-    /// folder itself there.
-    fn at(&self, path: &str) -> io::Result<PathBuf> {
+    /// folder itself there. One that isn't there is made for a `write` when the
+    /// destination says so; for anything else it is then a folder with nothing in it.
+    fn at(&self, path: &str, write: bool) -> io::Result<PathBuf> {
         if self.root.as_os_str().is_empty() {
             return Err(idn_common::err::invalid_input(
                 "the destination names no folder",
             ));
         }
         self.remote.mounted()?;
-        // (Never made here: a folder that is gone may be a drive that was taken out, and
-        // what is under it then isn't the destination.)
+        // (Made only when the destination says so: a folder that is gone may be a drive
+        // that was taken out, and what is under it then isn't the destination. Never by
+        // a read or a listing.)
         match fs::metadata(&self.root) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => {
@@ -51,6 +59,11 @@ impl FolderPlace {
                     io::ErrorKind::NotADirectory,
                     format!("{}: a file, not a folder", self.root.display()),
                 ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.create => {
+                if write {
+                    fs::create_dir_all(&self.root).map_err(|e| about(&self.root, e))?;
+                }
             }
             Err(e) => return Err(about(&self.root, e)),
         }
@@ -75,12 +88,13 @@ fn about(path: &Path, e: io::Error) -> io::Error {
 }
 
 impl Place for FolderPlace {
+    /// (Asked before a copy: the folder is made here when the destination says so.)
     fn reach(&self, _folder: &str) -> io::Result<()> {
-        self.at("").map(|_| ())
+        self.at("", true).map(|_| ())
     }
 
     fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
-        let top = self.at(dir)?;
+        let top = self.at(dir, false)?;
         let mut todo: Vec<(PathBuf, String)> = vec![(top, String::new())];
         while let Some((at, rel)) = todo.pop() {
             let entries = match fs::read_dir(&at) {
@@ -120,7 +134,7 @@ impl Place for FolderPlace {
     }
 
     fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
-        let at = self.at(dir)?;
+        let at = self.at(dir, false)?;
         let entries = match fs::read_dir(&at) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -146,7 +160,7 @@ impl Place for FolderPlace {
         modified: u64,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        let to = self.at(path)?;
+        let to = self.at(path, true)?;
         let mut src = File::open(from)?;
         let size = src.metadata()?.len();
         if let Some(dir) = to.parent() {
@@ -188,7 +202,9 @@ impl Place for FolderPlace {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        let (a, b) = (self.at(from)?, self.at(to)?);
+        let (a, b) = (self.at(from, false)?, self.at(to, false)?);
+        // (Nothing to move: no folder made for it.)
+        fs::symlink_metadata(&a).map_err(|e| about(&a, e))?;
         if let Some(dir) = b.parent() {
             fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
         }
@@ -205,7 +221,7 @@ impl Place for FolderPlace {
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
-        let at = self.at(path)?;
+        let at = self.at(path, false)?;
         match fs::remove_file(&at) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -219,7 +235,7 @@ impl Place for FolderPlace {
                 "the destination's top is never removed",
             ));
         }
-        let at = self.at(dir)?;
+        let at = self.at(dir, false)?;
         match fs::remove_dir_all(&at) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -232,7 +248,7 @@ impl Place for FolderPlace {
         path: &str,
         sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<Option<u64>> {
-        let at = self.at(path)?;
+        let at = self.at(path, false)?;
         let mut f = match File::open(&at) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

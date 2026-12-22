@@ -1315,6 +1315,33 @@ impl LibraryServer {
         self.path_of(id).ok_or_else(|| "no such item".into())
     }
 
+    /// The places of the archived items, as a copy's filter rules (rclone's): an
+    /// archived item has no file here, and a restore of the library leaves a copy's
+    /// older file for it where it is (a recording: its whole folder).
+    pub fn archived_places(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .index
+            .lock_ok()
+            .items()
+            .filter(|e| e.archived.is_some())
+            .map(|e| {
+                let path: Vec<String> = e
+                    .path
+                    .split('/')
+                    .map(crate::recording::glob_escaped)
+                    .collect();
+                let all = if e.kind == crate::recording::KIND {
+                    "/**"
+                } else {
+                    ""
+                };
+                format!("/{}{all}", path.join("/"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Whether item `id` is archived.
     pub fn is_archived(&self, id: &str) -> bool {
         self.index

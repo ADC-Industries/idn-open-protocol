@@ -42,7 +42,9 @@ pub use archive::{
     ARCHIVED, ArchiveSettings, ArchiveStore, ArchivedSource, BUCKET_UNREACHABLE, Bucket, RESTORING,
     restoring_progress,
 };
-pub use index::{ArchivedFile, FontNames, Protected, Replaced, Rights, Set, SetEntry, SetFolder};
+pub use index::{
+    ArchivedFile, ExpectedBack, FontNames, Protected, Replaced, Rights, Set, SetEntry, SetFolder,
+};
 pub use merge::Rev;
 pub use play::PlaySettings;
 pub use proxy::{Previews, Proxy, proxy_file};

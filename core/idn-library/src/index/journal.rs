@@ -129,7 +129,7 @@ pub(crate) struct Written {
     aliases: BTreeMap<String, String>,
     marks: BTreeMap<String, BTreeSet<String>>,
     meta: Value,
-    gone: VecDeque<(Entry, u64)>,
+    gone: VecDeque<(Entry, u64, bool)>,
     /// The journal's lines and bytes.
     lines: usize,
     bytes: u64,
@@ -245,7 +245,7 @@ struct Undo {
     aliases: Option<BTreeMap<String, String>>,
     marks: Option<BTreeMap<String, BTreeSet<String>>>,
     meta: Option<Value>,
-    gone: Option<VecDeque<(Entry, u64)>>,
+    gone: Option<VecDeque<(Entry, u64, bool)>>,
 }
 
 impl Undo {

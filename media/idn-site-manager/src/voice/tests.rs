@@ -831,6 +831,7 @@ fn a_folder_destination_keeps_recordings_without_rclone() {
     let set = remote(idn_rclone::Remote::Folder {
         path: dest.display().to_string(),
         mount: None,
+        create: false,
     });
     let store = super::clip_store(&set, &base.join("state"))
         .unwrap()
@@ -859,6 +860,7 @@ fn a_folder_destination_keeps_recordings_without_rclone() {
     let set = remote(idn_rclone::Remote::Folder {
         path: share.join("idn").display().to_string(),
         mount: Some(share.display().to_string()),
+        create: false,
     });
     let store = super::clip_store(&set, &base.join("state"))
         .unwrap()

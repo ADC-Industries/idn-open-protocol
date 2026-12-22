@@ -18,6 +18,10 @@ pub enum Remote {
         /// inside it), if it is on one: nothing is written or read while that share
         /// isn't mounted ([`crate::mount`]).
         mount: Option<String>,
+        /// The folder made when it isn't there, at the first write (after its mount, when
+        /// it names one, was found mounted: never on the disk under a share that isn't).
+        /// Not set: a folder that isn't there is an error, as a disk that was taken out.
+        create: bool,
     },
     /// A share of an SMB server (a Windows share, a NAS), reached by rclone itself:
     /// nothing is mounted on this machine.
@@ -48,11 +52,16 @@ pub enum Remote {
         /// A folder in the bucket ("" its top).
         path: String,
     },
-    /// Google Drive, signed in ([`crate::drive`]): only what IDN made is reachable.
+    /// Google Drive, signed in as a person ([`crate::drive`]: only what IDN made is
+    /// reachable) or as a service account (what is shared with that account).
     Drive {
-        /// The sign-in rclone gave (JSON).
+        /// A person's sign-in rclone gave (JSON); empty with a service account.
         token: String,
-        /// A church's own Google client (better limits); empty: rclone's.
+        /// A Google service account's key (the key file's JSON text); empty: a person's
+        /// sign-in (`token`). One of the two is given, never both.
+        service_account: String,
+        /// A church's own Google client (better limits); empty: rclone's. (Not used with
+        /// a service account.)
         client_id: String,
         client_secret: String,
         /// The folder in the Drive copies go to.
@@ -82,6 +91,27 @@ fn quoted(v: &str) -> String {
     } else {
         v.to_owned()
     }
+}
+
+/// The `client_email` of a service account's key (`text`, the key file's JSON), once the
+/// key is one: its `type` is `service_account` and it has a `client_email` and a
+/// `private_key`. The error says what is missing, never what the text holds.
+fn service_account_email(text: &str) -> Result<String, &'static str> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|_| "service_account: not JSON (the key file's text is needed)")?;
+    if v["type"].as_str() != Some("service_account") {
+        return Err(
+            "service_account: not a service account's key (its type isn't service_account)",
+        );
+    }
+    let email = v["client_email"].as_str().unwrap_or("").trim();
+    if email.is_empty() {
+        return Err("service_account: the key has no client_email");
+    }
+    if v["private_key"].as_str().unwrap_or("").trim().is_empty() {
+        return Err("service_account: the key has no private_key");
+    }
+    Ok(email.to_owned())
 }
 
 /// A key as it may be shown: its last 4 characters (`…1a2b`), enough to tell keys apart;
@@ -122,7 +152,7 @@ impl Remote {
     pub fn check(&self) -> io::Result<()> {
         let bad = |what: &str| Err(idn_common::err::invalid_input(what));
         match self {
-            Remote::Folder { path, mount } => {
+            Remote::Folder { path, mount, .. } => {
                 if path.trim().is_empty() {
                     return bad("path: needed");
                 }
@@ -154,7 +184,28 @@ impl Remote {
                 }
                 Ok(())
             }
-            Remote::Drive { shared_drive, .. } => {
+            Remote::Drive {
+                token,
+                service_account,
+                shared_drive,
+                ..
+            } => {
+                match (token.is_empty(), service_account.is_empty()) {
+                    (true, true) => {
+                        return bad(
+                            "token or service_account: one is needed (a person's sign-in, or a \
+                             service account's key)",
+                        );
+                    }
+                    (false, false) => {
+                        return bad("token and service_account: one of them, not both");
+                    }
+                    (true, false) => {
+                        service_account_email(service_account)
+                            .map_err(idn_common::err::invalid_input)?;
+                    }
+                    (false, true) => {}
+                }
                 if !shared_drive
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -190,9 +241,23 @@ impl Remote {
             } => vec![secret_key.clone(), access_key.clone()],
             Remote::Drive {
                 token,
+                service_account,
                 client_secret,
                 ..
-            } => vec![token.clone(), client_secret.clone()],
+            } => {
+                let mut s = vec![
+                    token.clone(),
+                    service_account.clone(),
+                    client_secret.clone(),
+                ];
+                // (Its key on its own too, as an error may repeat it.)
+                if let Ok(v) = serde_json::from_str::<Value>(service_account)
+                    && let Some(k) = v["private_key"].as_str()
+                {
+                    s.push(k.to_owned());
+                }
+                s
+            }
         }
     }
 
@@ -277,19 +342,30 @@ impl Remote {
             }
             Remote::Drive {
                 token,
+                service_account,
                 client_id,
                 client_secret,
                 folder,
                 shared_drive,
             } => {
-                let mut o = format!(":drive,scope=drive.file,token={}", quoted(token));
-                if !client_id.is_empty() {
-                    o.push_str(&format!(
-                        ",client_id={},client_secret={}",
-                        quoted(client_id),
-                        quoted(client_secret)
-                    ));
-                }
+                // (A service account sees only what is shared with it: the whole Drive's
+                // scope, which a person's sign-in never asks for.)
+                let mut o = if service_account.is_empty() {
+                    let mut o = format!(":drive,scope=drive.file,token={}", quoted(token));
+                    if !client_id.is_empty() {
+                        o.push_str(&format!(
+                            ",client_id={},client_secret={}",
+                            quoted(client_id),
+                            quoted(client_secret)
+                        ));
+                    }
+                    o
+                } else {
+                    format!(
+                        ":drive,scope=drive,service_account_credentials={}",
+                        quoted(service_account)
+                    )
+                };
                 if !shared_drive.is_empty() {
                     o.push_str(&format!(",team_drive={shared_drive}"));
                 }
@@ -308,11 +384,15 @@ impl Remote {
     }
 
     /// What may be shown: everything but the sign-in (an S3 access key only by its last
-    /// characters, [`masked`]).
+    /// characters, [`masked`]; of a service account's key, only its `client_email`).
     pub fn public_json(&self) -> Value {
         match self {
-            Remote::Folder { path, mount } => {
-                json!({"kind": "folder", "path": path, "mount": mount})
+            Remote::Folder {
+                path,
+                mount,
+                create,
+            } => {
+                json!({"kind": "folder", "path": path, "mount": mount, "create": create})
             }
             Remote::Smb {
                 host,
@@ -336,12 +416,15 @@ impl Remote {
                 "region": region, "access_key": masked(access_key), "bucket": bucket,
                 "path": path, "signed_in": true}),
             Remote::Drive {
+                service_account,
                 client_id,
                 folder,
                 shared_drive,
                 ..
             } => json!({"kind": "drive", "client_id": client_id, "folder": folder,
-                "shared_drive": shared_drive, "signed_in": true}),
+                "shared_drive": shared_drive, "signed_in": true,
+                "service_account": !service_account.is_empty(),
+                "client_email": service_account_email(service_account).unwrap_or_default()}),
             // (Its string may hold a password: only its kind and place shown.)
             Remote::Rclone { fs } => json!({"kind": "rclone",
                 "fs": fs.split(',').next().unwrap_or("")}),
@@ -351,8 +434,12 @@ impl Remote {
     /// All of it, the sign-in too (kept sealed, [`crate::Sealed`]).
     pub fn to_json(&self) -> Value {
         match self {
-            Remote::Folder { path, mount } => {
-                json!({"kind": "folder", "path": path, "mount": mount})
+            Remote::Folder {
+                path,
+                mount,
+                create,
+            } => {
+                json!({"kind": "folder", "path": path, "mount": mount, "create": create})
             }
             Remote::Smb {
                 host,
@@ -377,12 +464,13 @@ impl Remote {
                 "bucket": bucket, "path": path}),
             Remote::Drive {
                 token,
+                service_account,
                 client_id,
                 client_secret,
                 folder,
                 shared_drive,
-            } => json!({"kind": "drive", "token": token, "client_id": client_id,
-                "client_secret": client_secret, "folder": folder,
+            } => json!({"kind": "drive", "token": token, "service_account": service_account,
+                "client_id": client_id, "client_secret": client_secret, "folder": folder,
                 "shared_drive": shared_drive}),
             Remote::Rclone { fs } => json!({"kind": "rclone", "fs": fs}),
         }
@@ -403,6 +491,10 @@ impl Remote {
             "folder" => Remote::Folder {
                 path: need("path")?,
                 mount: Some(s("mount")).filter(|m| !m.is_empty()),
+                create: match &v["create"] {
+                    Value::Null => false,
+                    c => c.as_bool().ok_or("create: true or false")?,
+                },
             },
             "smb" => Remote::Smb {
                 host: need("host")?,
@@ -430,7 +522,18 @@ impl Remote {
                 path: s("path"),
             },
             "drive" => Remote::Drive {
-                token: need("token")?,
+                token: s("token"),
+                // (The key file's text, or the key as JSON itself; kept on one line, as
+                // it stands in what rclone is given.)
+                service_account: match &v["service_account"] {
+                    Value::Null => String::new(),
+                    Value::String(t) => match serde_json::from_str::<Value>(t) {
+                        Ok(k) => k.to_string(),
+                        Err(_) => t.trim().to_owned(),
+                    },
+                    k @ Value::Object(_) => k.to_string(),
+                    _ => return Err("service_account: the key file's JSON text".into()),
+                },
                 client_id: s("client_id"),
                 client_secret: s("client_secret"),
                 folder: if s("folder").is_empty() {
@@ -487,7 +590,8 @@ mod tests {
         assert_eq!(
             Remote::Folder {
                 path: "/a".into(),
-                mount: None
+                mount: None,
+                create: false,
             }
             .hide("no such folder /a"),
             "no such folder /a"
@@ -499,6 +603,7 @@ mod tests {
         let f = Remote::Folder {
             path: "/mnt/nas/idn/".into(),
             mount: None,
+            create: false,
         };
         assert_eq!(f.fs("library/current"), "/mnt/nas/idn/library/current");
         let s = Remote::S3 {
@@ -516,6 +621,7 @@ mod tests {
         );
         let d = Remote::Drive {
             token: r#"{"access_token":"x","expiry":"2026"}"#.into(),
+            service_account: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             folder: "IDN".into(),
@@ -596,7 +702,8 @@ mod tests {
         assert!(
             Remote::Folder {
                 path: "/mnt/nas/idn".into(),
-                mount: None
+                mount: None,
+                create: false,
             }
             .mounted()
             .is_ok()
@@ -628,5 +735,126 @@ mod tests {
             let v = json!({"kind": "drive", "token": "t", "shared_drive": bad});
             assert!(Remote::from_json(&v).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_folder_made_when_missing_is_kept_and_shown() {
+        let f = Remote::from_json(&json!({"kind": "folder", "path": "/srv/idn",
+            "create": true}))
+        .unwrap();
+        assert!(matches!(&f, Remote::Folder { create: true, .. }));
+        assert_eq!(Remote::from_json(&f.to_json()).unwrap(), f);
+        assert_eq!(f.public_json()["create"], true);
+        // Left out: not made, as before.
+        let plain = Remote::from_json(&json!({"kind": "folder", "path": "/srv/idn"})).unwrap();
+        assert!(matches!(&plain, Remote::Folder { create: false, .. }));
+        assert_eq!(plain.public_json()["create"], false);
+        assert!(plain.secrets().is_empty());
+        let bad = json!({"kind": "folder", "path": "/srv/idn", "create": "yes"});
+        assert!(Remote::from_json(&bad).is_err());
+    }
+
+    /// A service account's key, as Google's key file holds one (on several lines).
+    fn service_key(private_key: &str) -> String {
+        format!(
+            "{{\n  \"type\": \"service_account\",\n  \"project_id\": \"p\",\n  \
+             \"private_key_id\": \"0a1b2c3d4e5f\",\n  \"private_key\": \"{private_key}\",\n  \
+             \"client_email\": \"copies@p.iam.gserviceaccount.com\",\n  \
+             \"token_uri\": \"https://oauth2.googleapis.com/token\"\n}}\n"
+        )
+    }
+
+    #[test]
+    fn a_service_account_is_kept_given_to_rclone_and_never_shown() {
+        let pem = "-----BEGIN TEST KEY-----\\nMIIEvQ-sa-secret-1\\n-----END TEST KEY-----\\n";
+        let v = json!({"kind": "drive", "service_account": service_key(pem),
+            "folder": "Recordings", "shared_drive": "0ABcdEF-gh_IJk9PVA"});
+        let d = Remote::from_json(&v).unwrap();
+        assert_eq!(Remote::from_json(&d.to_json()).unwrap(), d);
+        let Remote::Drive {
+            service_account,
+            token,
+            ..
+        } = &d
+        else {
+            panic!("{d:?}");
+        };
+        assert!(token.is_empty());
+        // Kept on one line, its fields as they were.
+        assert!(!service_account.contains('\n'), "{service_account}");
+        let k: Value = serde_json::from_str(service_account).unwrap();
+        assert_eq!(k["client_email"], "copies@p.iam.gserviceaccount.com");
+        assert!(k["private_key"].as_str().unwrap().contains("sa-secret-1"));
+        // Given to rclone as its credentials, with the whole Drive's scope; no token or
+        // client.
+        let fs = d.fs("library");
+        assert!(
+            fs.starts_with(":drive,scope=drive,service_account_credentials='{"),
+            "{fs}"
+        );
+        assert!(
+            fs.ends_with("}',team_drive=0ABcdEF-gh_IJk9PVA:Recordings/library"),
+            "{fs}"
+        );
+        assert!(!fs.contains("token=") && !fs.contains("client_id="), "{fs}");
+        assert!(!fs.contains("drive.file"), "{fs}");
+        // Shown only as one, by its address.
+        let p = d.public_json();
+        assert_eq!(p["service_account"], true);
+        assert_eq!(p["client_email"], "copies@p.iam.gserviceaccount.com");
+        for shown in [p.to_string(), format!("{d:?}")] {
+            assert!(
+                !shown.contains("sa-secret-1") && !shown.contains("private_key"),
+                "{shown}"
+            );
+        }
+        // An error that repeats the credentials, or only the key, shows neither.
+        let h = d.hide(&format!("couldn't read {fs}"));
+        assert!(!h.contains("sa-secret-1"), "{h}");
+        let h = d.hide(&format!("bad key {}", k["private_key"].as_str().unwrap()));
+        assert!(!h.contains("sa-secret-1"), "{h}");
+        assert!(!crate::rc::hidden(&fs).contains("sa-secret-1"));
+        // The key as JSON itself is taken too.
+        let k2: Value = serde_json::from_str(&service_key(pem)).unwrap();
+        let d2 = Remote::from_json(&json!({"kind": "drive", "service_account": k2})).unwrap();
+        assert_eq!(
+            d2.public_json()["client_email"],
+            "copies@p.iam.gserviceaccount.com"
+        );
+        // A person's sign-in: no service account shown, its scope kept.
+        let own = Remote::from_json(&json!({"kind": "drive", "token": "t"})).unwrap();
+        assert_eq!(own.public_json()["service_account"], false);
+        assert_eq!(own.public_json()["client_email"], "");
+        assert!(own.fs("").starts_with(":drive,scope=drive.file,token="));
+    }
+
+    #[test]
+    fn a_drive_takes_a_token_or_a_service_account_never_both() {
+        let pem = "-----BEGIN TEST KEY-----\\nMIIEvQ-sa-secret-2\\n-----END TEST KEY-----\\n";
+        let key = service_key(pem);
+        let err = |v: Value| Remote::from_json(&v).unwrap_err();
+        let e = err(json!({"kind": "drive", "folder": "IDN"}));
+        assert!(e.contains("token or service_account"), "{e}");
+        let e = err(json!({"kind": "drive", "token": "t", "service_account": key}));
+        assert!(e.contains("not both"), "{e}");
+        // A key that isn't one: refused saying what is missing, never what it holds.
+        let swap = |from: &str, to: &str| key.replace(from, to);
+        for (bad, says) in [
+            ("not json sa-secret-2".to_owned(), "not JSON"),
+            (
+                swap("\"service_account\"", "\"authorized_user\""),
+                "not a service account's key",
+            ),
+            (swap("client_email", "client_mail"), "no client_email"),
+            (swap("\"private_key\"", "\"private_kee\""), "no private_key"),
+        ] {
+            let e = err(json!({"kind": "drive", "service_account": bad}));
+            assert!(e.contains(says), "{e}");
+            assert!(
+                !e.contains("sa-secret-2") && !e.contains("gserviceaccount"),
+                "{e}"
+            );
+        }
+        assert!(Remote::from_json(&json!({"kind": "drive", "service_account": 5})).is_err());
     }
 }

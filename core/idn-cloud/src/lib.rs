@@ -20,6 +20,7 @@
 pub mod backup;
 pub mod machine;
 mod own;
+pub mod restore;
 pub mod sealed;
 pub mod speed;
 pub mod verify;
@@ -39,7 +40,10 @@ use idn_rclone::{Rclone, Remote, rc};
 /// it comes with), or `{"status": true}`; answered with the machine's backup status and
 /// what it holds that a plan would copy (`{"backup": Backup::status | null, "has":
 /// {"library", "recordings"}}`): the plan goes only to a machine holding something it
-/// copies, `{"status": true}` while that isn't known yet.
+/// copies, `{"status": true}` while that isn't known yet. With `"restore": {"do": "look"
+/// | "start" | "stop", "job", "mode"?, "as_of"?}` the machine restores one of its jobs
+/// from the copy ([`restore`]); every answer says how that is going (`"restore":
+/// {"running", "last"}`).
 pub const LINK_CLOUD: &str = "idn.cloud";
 
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):
@@ -59,6 +63,8 @@ pub const LIBRARY_EXCLUDE: &[&str] = &[
     "/.library/archive/**",
     "/.library/play-cache/**",
     "/.library/cloud.key",
+    // (What a restore put aside of files the library has no item for.)
+    "/.replaced/**",
     "*.part",
     "*.part.version",
     "*.tmp",

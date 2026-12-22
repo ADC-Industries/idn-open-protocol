@@ -2118,3 +2118,86 @@ fn set_events_are_split_and_caught_up() {
     assert_eq!(changes(now)["events"].as_array().unwrap().len(), 1);
     lib.close().unwrap();
 }
+
+/// The sets of a copy of the library taken in. Merged: only those not here added (one
+/// under a set here, its members kept as the copy has them, an item not here too, listed
+/// once it is); those here as they are. Replaced: each one the copy has put in place of
+/// the one here (that kept as a version), one the same left, those only here left.
+#[test]
+fn a_copy_s_sets_are_merged_or_put_in_place() {
+    let base = idn_common::testing::TempDir::new("lib-sets-from-copy");
+    let (lib, ids, dir) = library(&base);
+    let op = who("operator", "ann");
+    let sunday = make(&lib, &op, json!({"name": "Sunday"}));
+    ask(
+        &lib,
+        &op,
+        kinds::SET_ITEMS,
+        json!({"id": sunday, "how": "set", "ids": [ids[0], ids[1]]}),
+    )
+    .unwrap();
+    let songs = make(&lib, &op, json!({"name": "Songs", "parent": sunday}));
+    let monday = make(&lib, &op, json!({"name": "Monday"}));
+    let mut copy: Value =
+        serde_json::from_str(&crate::index::readable_index(&dir).unwrap()).unwrap();
+    // A set only the copy has, under one both have, with an item not here.
+    let (easter, unknown) = ("e0e0e0e0e0e0e0e0", "feedfeedfeedfeed");
+    let sets = copy["sets"].as_array_mut().unwrap();
+    sets.push(json!({"id": easter, "name": "Easter", "parent": sunday,
+        "items": [ids[2], unknown], "rev": 3}));
+    for s in sets.iter_mut().filter(|s| s["id"] == json!(sunday)) {
+        s["children"].as_array_mut().unwrap().push(json!(easter));
+    }
+    // Here since: Sunday renamed and given other items, Monday deleted, another made.
+    ask(
+        &lib,
+        &op,
+        kinds::SET_CHANGE,
+        json!({"id": sunday, "name": "Sunday here"}),
+    )
+    .unwrap();
+    ask(
+        &lib,
+        &op,
+        kinds::SET_ITEMS,
+        json!({"id": sunday, "how": "set", "ids": [ids[3]]}),
+    )
+    .unwrap();
+    ask(&lib, &op, kinds::SET_DELETE, json!({ "id": monday })).unwrap();
+    let local = make(&lib, &op, json!({"name": "Only here"}));
+    // Merged: Monday and Easter added, Easter under Sunday as it is here.
+    assert_eq!(lib.take_sets(&copy, false), 2);
+    let s = one(&lib, &op, &sunday);
+    assert_eq!(s["name"], "Sunday here");
+    assert_eq!(strs(&s["items"]), vec![ids[3].clone()]);
+    assert_eq!(strs(&s["children"]), vec![songs.clone(), easter.to_owned()]);
+    let e = one(&lib, &op, easter);
+    assert_eq!(e["parent"], json!(sunday));
+    assert_eq!(strs(&e["items"]), vec![ids[2].clone()], "items here listed");
+    assert!(
+        lib.index.lock_ok().sets[easter]
+            .items
+            .contains(&unknown.to_owned()),
+        "an item not here kept"
+    );
+    let top = strs(&ask(&lib, &op, kinds::SETS, json!({})).unwrap()["top"]);
+    assert!(top.contains(&monday) && top.contains(&local) && top.contains(&sunday));
+    assert_eq!(told(&lib, easter).last().unwrap()["what"], "made");
+    assert_eq!(told(&lib, &sunday).last().unwrap()["what"], "order");
+    assert_eq!(lib.take_sets(&copy, false), 0, "nothing more to add");
+    // Replaced: Sunday as the copy has it (the one here kept as a version); the others
+    // the same as the copy's; the one only here left.
+    assert_eq!(lib.take_sets(&copy, true), 1);
+    let s = one(&lib, &op, &sunday);
+    assert_eq!(s["name"], "Sunday");
+    assert_eq!(strs(&s["items"]), vec![ids[0].clone(), ids[1].clone()]);
+    assert_eq!(strs(&s["children"]), vec![songs.clone(), easter.to_owned()]);
+    assert_eq!(told(&lib, &sunday).last().unwrap()["what"], "restored");
+    let ix = lib.index.lock_ok();
+    assert!(
+        ix.replaced
+            .values()
+            .any(|r| r.what == "set" && r.of == sunday)
+    );
+    assert!(ix.sets.contains_key(&local));
+}

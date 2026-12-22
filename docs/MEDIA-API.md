@@ -204,9 +204,10 @@ log (through the Node; the same event about the same thing once a minute at most
 | Site Manager | `join_code_expired` | id |
 | Site Manager | `site_link_slow` | machine, fingerprint, reasons (`rtt`, `loss`, `test_up`, `test_down`), rtt_ms, bandwidth: a machine's link to the Site Manager counts as slow, once as it starts (`warning`) and once as it ends (`ok`, `over`) |
 | Site Manager | `site_link_tested` | machine, fingerprint, transport, test: a link test ended (`info`; `warning` under what was needed; `error` failed) |
-| Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok: a cloud backup copy failed after its last finished run, once until it finishes again (`over` then; `gone` when the copy is no longer made) |
+| Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok, no_files?: a cloud backup copy failed after its last finished run, once until it finishes again (`over` then; `gone` when the copy is no longer made); `no_files: true` when its machine holds no files for it now (a disk not attached, a folder emptied) |
 | Site Manager | `cloud_backup_overdue` | machine, fingerprint, job, folder, last_ok, days, since: a copy not finished for `overdue_days` (`over` when it finishes; `gone` as above) |
 | Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
+| Site Manager | `cloud_backup_restored`, `cloud_backup_restore_failed` | job, machine (its folder; "" for the Site Manager), fingerprint, mode, as_of, fetched, bytes, aside, beside_count, failed_count, error: a cloud restore ended (`info`; `error` when it couldn't be done or some files couldn't be restored; nothing for a look or one stopped) |
 | Site Manager | any machine's event | its fields, fingerprint, app |
 
 `problems` per engine: switcher `lost`, `format_mismatch`, `camera_unreachable`,
@@ -1580,12 +1581,15 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       `us-east-1`), `_BUCKET`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE` (on by
       default), `_CA` (a PEM file).
     - `ArchiveStore::Remote { remote: idn_rclone::Remote, bucket }`: a Google Drive
-      (`Remote::Drive`, its sign-in from `idn_rclone::drive`; `shared_drive` the ID of a
-      shared drive, empty for the person's own) or an SMB share (`Remote::Smb`: a Windows
-      share or a NAS, nothing mounted on the machine), reached through rclone on the
-      machine (`idn_rclone::ServeS3`, the pinned rclone IDN ships), or a folder
-      (`Remote::Folder { path, mount }`: on this machine, or on a share mounted on it,
-      `mount` naming it so nothing is written while it is down), written directly by IDN's
+      (`Remote::Drive`: a person's sign-in from `idn_rclone::drive` in `token`, or a Google
+      service account's JSON key in `service_account`, one of the two; `shared_drive` the
+      ID of a shared drive, empty for the account's own Drive) or an SMB share
+      (`Remote::Smb`: a Windows share or a NAS, nothing mounted on the machine), reached
+      through rclone on the machine (`idn_rclone::ServeS3`, the pinned rclone IDN ships), or
+      a folder (`Remote::Folder { path, mount, create }`: on this machine, or on a share
+      mounted on it, `mount` naming it so nothing is written while it is down; `create`
+      true: a folder that isn't there is made at the first write, once its mount is
+      mounted, and reads as empty until then), written directly by IDN's
       own code (`idn_rclone::FolderStore`: no rclone program). The files land in the
       folder `bucket` (default `idn-library`) at the destination as plain files under
       their keys, readable without IDN. For a Drive or a share, rclone is started on the
@@ -1599,8 +1603,9 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       directly). A Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=remote` (the default
       when only `IDN_LIBRARY_ARCHIVE_REMOTE` is set), `IDN_LIBRARY_ARCHIVE_REMOTE` (the
       destination's JSON as `Remote::from_json` reads it: `{"kind": "smb", "host", "user",
-      "pass", "share", "path"}`, `{"kind": "folder", "path", "mount"}`, `{"kind": "drive",
-      "token", "folder", "shared_drive"}`) and `IDN_LIBRARY_ARCHIVE_BUCKET`.
+      "pass", "share", "path"}`, `{"kind": "folder", "path", "mount", "create"}`,
+      `{"kind": "drive", "token" or "service_account", "folder", "shared_drive"}`) and
+      `IDN_LIBRARY_ARCHIVE_BUCKET`.
 
     For both: `IDN_LIBRARY_S3_PREFIX`, `_NAME` and `_TIMEOUT_S`. No sign-in is ever shown:
     not by `Debug`, the settings as said (`lib.archive_settings()`: `{"store": "s3", ..,
@@ -2357,19 +2362,28 @@ Scheduled backups (§N.42): the Site Manager's `backup_schedule {on, every_hours
 folder, passphrase}` and `backup_now` (admins); the status's `backups` (never the
 passphrase). Backup to the cloud (idn-site-manager.md §SM.8.2): `cloud_backup {on,
 remote, folder, from_hour, to_hour, limit, keep_days, site, library, recordings}`,
-`cloud_backup_now`, and for Google Drive `cloud_drive_start` → `{url}` then
-`cloud_drive_finish {url}` (the address the browser ends on, pasted back); the status's
+`cloud_backup_now`, and for Google Drive signed in as a person `cloud_drive_start` →
+`{url}` then `cloud_drive_finish {url}` (the address the browser ends on, pasted back;
+scope `drive.file`: only what IDN made), or as a Google service account with no sign-in:
+`cloud_backup {remote: {"kind": "drive", "service_account": "<the JSON key file's
+text>", "folder", "shared_drive"}}` (scope `drive`: what is shared with that account; one
+of `token` and `service_account`, never both; the key kept sealed as a token is, the
+status showing only `"service_account": true` and its `client_email`); the status's
 `cloud` (never a sign-in). The site's backups, each machine's media library and its
 recordings are copied each night inside the hours set: to a folder or an S3 store by
 IDN's own code (no rclone program needed), to a Google Drive, an SMB share or a raw
 rclone remote through the rclone shipped beside the programs. A folder destination's
-`path` must be there as a folder (it is never made; what is under it is). `limit`
+`path` must be there as a folder (`{"kind": "folder", "path", "mount", "create"}`): it is
+never made unless `create` is true (default false), and then only when a copy starts and
+its `mount`, if named, is mounted; a verify or a listing never makes it (one not there
+reads as holding no copy). What is under it is made as needed. `limit`
 (written as rclone writes a rate: `5M`, `500k`; no unit: KiB/s) is shared on each
 machine by the copies sending there; a
 change of it holds for transfers under way, without starting a copy again. A machine is sent the plan, and the sign-in with it, only when its
 answer says it holds something to copy (files in its media library, recordings; the
 status's `cloud.machines[fp].answer.has`); one holding
-nothing is sent none and drops one it had. Each machine's copies go to `<folder>/<job>/<machine name
+nothing is sent none and drops one it had (a copy of it that finished before stays
+watched, failing: see below). Each machine's copies go to `<folder>/<job>/<machine name
 (fingerprint)>/current`, removed files to `…/removed/<date>/<time>`; the library's copy
 carries its index as `.library/index-readable.json`. A program hosting the Site Manager
 that serves its library (`serve_library`) has it copied too. The status's
@@ -2384,11 +2398,21 @@ when a copy fails after its last finished run, and `cloud_backup_overdue` (`warn
 once when a copy hasn't finished for `overdue_days` (a `cloud_backup` setting: default
 2, 0 turns the check off, at most 365; counted from the copy's last finished run, or from
 when it was first seen if it never finished). Each ends with the same event, level `ok`
-and `over: true`, when the copy next finishes. A program can follow these on the push
+and `over: true`, when the copy next finishes. A copy that finished before whose machine
+now holds no files for it (a disk not attached, a folder emptied: the machine is sent no
+plan and lists no such copy) is not dropped: it stays in `cloud.copies` with its last
+finished run, failing (`no_files: true`, `last_error` "MACHINE holds no files for JOB now
+(its copy has some): a disk not attached, or the folder emptied?"), `cloud_backup_failed`
+is emitted once (with `no_files: true`), it goes overdue like any other, and both end
+when its files are back and a run finishes. Such a copy is let go of (`over`, `gone`)
+when its machine leaves the site, the backup or its job (`library`, `recordings`) is
+turned off, the plan's `folder` changes, or after 90 days without files. A copy that
+never finished is let go of at once, and a machine that never had a copy and holds
+nothing is not listed. A program can follow these on the push
 channel, `GET /api/v1/events/recent`, `Handle::events` or the broker's `idn/site/events`
 to tell an administrator. What each copy last did survives a restart of the Site Manager
 and of the machines; the status's `cloud.copies` lists it (`[{folder, job, machine,
-fingerprint, last_ok, failed_at, last_error, failing, overdue, since}]`) beside
+fingerprint, last_ok, failed_at, last_error, failing, overdue, since, no_files}]`) beside
 `cloud.overdue_days`.
 
 A restore rehearsal: `cloud_backup_verify {job?, machine?}` (admins) reads the copies in
@@ -2414,6 +2438,53 @@ It reads every byte of the copies, at the plan's speed cap; the Site Manager's s
 it promptly (a call under way ends first). A copy being made while it runs may show files changed
 under it as `mismatched`. The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept).
+
+A restore from the cloud: `cloud_backup_restore {do, job, machine?, mode?, as_of?}`
+(admins) brings one copy back. `do` is one of:
+
+- `look`: what a restore would do, changing nothing. Its `preview`: `copy_files`,
+  `copy_bytes` (in the copy), `here_files` (here now), `same`, `missing`,
+  `missing_bytes` (to fetch), `differing`, `differing_bytes` (here with other content),
+  `only_here` (here, not in the copy); and `days`, the days `as_of` gives another result than now for (the day before each day a run changed the copy).
+- `start`: the restore, with `mode` (required, no default): `merge` brings in what is
+  missing; a file that differs comes in beside the one here as "NAME (2).EXT"; nothing
+  here is changed. `replace` first puts aside what differs or isn't in the copy (a
+  library moves it to its trash, a plain folder into `.replaced/DATE-TIME/` inside it;
+  nothing is deleted), then brings the copy's files in.
+- `stop`: stops the one running.
+
+`as_of` (`YYYY-MM-DD`, optional): the copy as it was at the end of that day, made from
+what later runs moved to `removed/`; without it, the copy as it is now. A file made and deleted again after that day is left out (on an S3 store, which keeps no file's own time, it can't be told from an older one and is brought back). A program should
+`look` first, show the preview, and when `here_files` > 0 ask merge or replace before
+`start`.
+
+`job` `site` is the Site Manager's own backups: restored here, one at a time, into the
+scheduled backups' folder (`machine`: another Site Manager's folder in the remote, for a
+machine taking over; default its own). The files fetched are site backups like any
+other: nothing applies by itself; apply one with a site restore (`POST
+/api/v1/restore`), before the next scheduled backup, which keeps only the newest
+`keep` files there. While it runs, the copy of that folder to the cloud waits; it is
+refused while that copy runs. `job` `library` with no `machine` is the library served
+with the Site Manager (its host program's): restored here into the open library, in the
+same way and under the same rules as a machine's. `job` `library`, `recordings-switcher`
+or `recordings-desk` with `machine` (its fingerprint or its folder's name) is passed on to
+that machine, which must be connected and does the restore itself; a refusal comes back
+as the command's error. A library's items come back as the same items (ids, titles,
+tags, sets) from the index the copy carries; items whose files are in the archive tier
+are left alone. The machine's backup waits while its restore runs. Voice's recordings
+(`recordings-voice`) are not restored this way: Voice only keeps recordings its database
+knows, so they come back with a restore of the site. Refused with no remote set, while
+the Site Manager stops, for an unknown job or machine, and while one runs here.
+
+The answer is at once: `{"ok": true, "restore": {running, last}}`. The status's
+`cloud.restore` is `{site: {running, last}, machines: {FOLDER: {running, last}}}` (only
+machines that say one). `running`: `null` or `{do, job, mode, as_of, started, bytes,
+file}`; `last`: `null` or `{do, job, mode, as_of, started, ended, stopped, error,
+preview, days, done}`, `done` (a start) `{fetched, bytes, aside, beside: [[here, came in
+as], …], beside_count, failed, failed_count, stopped, before}` (at most 50 per list). A
+start that ends emits `cloud_backup_restored` (`info`) or `cloud_backup_restore_failed`
+(`error`: it couldn't be done, or some files couldn't); a look or one stopped is not
+said.
 
 Sending a media file to another machine (§N.25): `<media_send to="FP|NAME" path="…"
 | file="NAME" replace="true"/>` answers `<ok to offer/>` (`offer`: the transfer's id).

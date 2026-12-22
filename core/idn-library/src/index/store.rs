@@ -143,11 +143,19 @@ impl Index {
         self.top_sets = strings(&v["top_sets"]);
     }
 
+    /// The items kept aside: `[{"entry", "at", "back"?}]` (`"back": true`: expected back
+    /// from a copy of the library).
     pub(super) fn gone_json(&self) -> Value {
         json!(
             self.gone
                 .iter()
-                .map(|(e, at)| json!({"entry": e.to_json(), "at": at}))
+                .map(|(e, at, back)| {
+                    let mut g = json!({"entry": e.to_json(), "at": at});
+                    if *back {
+                        g["back"] = json!(true);
+                    }
+                    g
+                })
                 .collect::<Vec<_>>()
         )
     }
@@ -161,6 +169,7 @@ impl Index {
                 Some((
                     Entry::from_json(&g["entry"])?,
                     g["at"].as_u64().unwrap_or(0),
+                    g["back"] == true,
                 ))
             })
             .collect();

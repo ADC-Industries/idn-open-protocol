@@ -43,19 +43,24 @@ fn in_environment(remote: &Remote) -> io::Result<(Vec<(String, String)>, String)
     match remote {
         Remote::Drive {
             token,
+            service_account,
             client_id,
             client_secret,
             folder,
             shared_drive,
         } => {
-            let mut env = vec![
-                (var("TYPE"), "drive".to_owned()),
-                (var("SCOPE"), "drive.file".to_owned()),
-                (var("TOKEN"), token.clone()),
-            ];
-            if !client_id.is_empty() {
-                env.push((var("CLIENT_ID"), client_id.clone()));
-                env.push((var("CLIENT_SECRET"), client_secret.clone()));
+            let mut env = vec![(var("TYPE"), "drive".to_owned())];
+            if service_account.is_empty() {
+                env.push((var("SCOPE"), "drive.file".to_owned()));
+                env.push((var("TOKEN"), token.clone()));
+                if !client_id.is_empty() {
+                    env.push((var("CLIENT_ID"), client_id.clone()));
+                    env.push((var("CLIENT_SECRET"), client_secret.clone()));
+                }
+            } else {
+                // (It sees only what is shared with it: the whole Drive's scope.)
+                env.push((var("SCOPE"), "drive".to_owned()));
+                env.push((var("SERVICE_ACCOUNT_CREDENTIALS"), service_account.clone()));
             }
             if !shared_drive.is_empty() {
                 env.push((var("TEAM_DRIVE"), shared_drive.clone()));
@@ -265,6 +270,7 @@ mod tests {
     fn a_sign_in_goes_in_the_environment_or_is_refused() {
         let drive = Remote::Drive {
             token: "{\"access_token\":\"tttttttt\"}".into(),
+            service_account: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             folder: "/IDN/clips/".into(),
@@ -286,6 +292,32 @@ mod tests {
             "RCLONE_CONFIG_IDNSTORE_TEAM_DRIVE".into(),
             "0ABcd-ef_12".into()
         )));
+        // A service account: its key as rclone's credentials, the whole Drive's scope, no
+        // token or client; a shared drive as before.
+        let key = r#"{"type":"service_account","client_email":"c@p.iam.gserviceaccount.com","private_key":"-----BEGIN TEST KEY-----\nsssssss\n-----END TEST KEY-----\n"}"#;
+        let sa = Remote::Drive {
+            token: String::new(),
+            service_account: key.into(),
+            client_id: "id.apps.googleusercontent.com".into(),
+            client_secret: "client-secret".into(),
+            folder: "IDN".into(),
+            shared_drive: "0ABcd-ef_12".into(),
+        };
+        let (env, place) = in_environment(&sa).unwrap();
+        assert_eq!(place, "IDN");
+        assert!(env.contains(&(
+            "RCLONE_CONFIG_IDNSTORE_SERVICE_ACCOUNT_CREDENTIALS".into(),
+            key.into()
+        )));
+        assert!(env.contains(&("RCLONE_CONFIG_IDNSTORE_SCOPE".into(), "drive".into())));
+        assert!(env.contains(&(
+            "RCLONE_CONFIG_IDNSTORE_TEAM_DRIVE".into(),
+            "0ABcd-ef_12".into()
+        )));
+        for k in ["_TOKEN", "_CLIENT_ID", "_CLIENT_SECRET"] {
+            assert!(!env.iter().any(|(n, _)| n.ends_with(k)), "{k}");
+        }
+        assert!(sa.secrets().iter().any(|s| s == key));
         let smb = Remote::Smb {
             host: "nas.local".into(),
             port: 4450,
@@ -306,6 +338,7 @@ mod tests {
             in_environment(&Remote::Folder {
                 path: "/srv/store".into(),
                 mount: None,
+                create: false,
             })
             .is_err()
         );

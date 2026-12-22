@@ -231,6 +231,7 @@ pub const BACKUP_SKIP: &[&str] = &[
     // sealed with (a restore to another machine signs in again).
     cloud::CLOUD_WORK,
     cloud::VERIFY_WORK,
+    cloud::RESTORE_WORK,
     // (A working folder older versions kept another rclone in: it may hold a sign-in's
     // cache.)
     "sync-rclone",

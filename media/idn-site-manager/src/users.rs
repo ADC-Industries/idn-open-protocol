@@ -411,6 +411,7 @@ pub const POST_PATHS: &[&str] = &[
     "cloud_backup",
     "cloud_backup_now",
     "cloud_backup_verify",
+    "cloud_backup_restore",
     "cloud_drive_start",
     "cloud_drive_finish",
     "restore",

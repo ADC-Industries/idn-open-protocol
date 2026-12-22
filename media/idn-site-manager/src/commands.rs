@@ -84,11 +84,12 @@ impl State {
             // Scheduled backups (§N.42): the schedule, and one now.
             "backup_schedule" => self.cmd_backup_schedule(body),
             // Backup to the cloud (§SM.8.2): the settings, a copy now, a check of the
-            // copies (read back, not restored), a Google Drive sign-in (its consent page,
-            // then the address pasted back).
+            // copies (read back, not restored), a restore of one, a Google Drive sign-in
+            // (its consent page, then the address pasted back).
             "cloud_backup"
             | "cloud_backup_now"
             | "cloud_backup_verify"
+            | "cloud_backup_restore"
             | "cloud_drive_start"
             | "cloud_drive_finish" => self.cmd_cloud_backup(cmd, body),
             // A link test of a machine, answered at once, and what the site needs of a
@@ -377,7 +378,7 @@ impl State {
     }
 
     /// The cloud backup's commands (`cloud_backup`, `cloud_backup_now`, `cloud_backup_verify`,
-    /// `cloud_drive_start`, `cloud_drive_finish`), by `cmd`.
+    /// `cloud_backup_restore`, `cloud_drive_start`, `cloud_drive_finish`), by `cmd`.
     fn cmd_cloud_backup(&self, cmd: &str, body: &[u8]) -> Response {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let r = match cmd {
@@ -388,6 +389,7 @@ impl State {
                 .cloud_backup_now()
                 .map(|()| serde_json::json!({"ok": true})),
             "cloud_backup_verify" => self.cloud_backup_verify(&v),
+            "cloud_backup_restore" => self.cloud_backup_restore(&v),
             "cloud_drive_start" => self.cloud_drive_start(&v),
             _ => self
                 .cloud_drive_finish(&v)
