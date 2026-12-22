@@ -14,6 +14,10 @@
 //!   what is here, what would be fetched, what differs. The program in front asks the
 //!   person with it.
 //!
+//! A library's copy also carries what it keeps per item beside its index (transcripts,
+//! thumbnails, preview copies, facts, in `.library`): fetched last, for the items that
+//! came back ([`Host::side_files`]).
+//!
 //! Nothing is changed in the remote. A file is fetched under a temporary name and renamed
 //! when whole. What the job leaves out ([`crate::own::Filter`]) is neither fetched nor
 //! put aside. A restore stopped mid-way leaves whole files only, and can be run again.
@@ -301,7 +305,13 @@ struct Todo {
     /// The copy's readable index of a library, as of the day asked for, if it carries
     /// one (taken note of before the job's rules leave it out).
     index: Option<Version>,
+    /// What the copy keeps in the folder `.library` that the rules leave out: what a
+    /// library's host may ask for after the files ([`Host::side_file`]).
+    side: BTreeMap<String, Version>,
 }
+
+/// The folder a library keeps its own files in ([`idn_library::META_DIR`]).
+const LIBRARY_DIR: &str = ".library/";
 
 /// The days a copy can be restored as of with another result than now, oldest first
 /// (`YYYY-MM-DD`): the day before each day a run moved files into `removed` (the copy as
@@ -365,11 +375,17 @@ fn todo(
     }
     let mut copy = state_at(current, removed, as_of, place.keeps_times(), local_ahead());
     let index = copy.get(READABLE_INDEX).cloned();
+    let side = copy
+        .iter()
+        .filter(|(p, _)| p.starts_with(LIBRARY_DIR) && filter.excludes(p))
+        .map(|(p, v)| (p.clone(), v.clone()))
+        .collect();
     copy.retain(|p, _| !filter.excludes(p));
     let mut local = here(target, filter)?;
     let exact = place.keeps_times();
     let mut t = Todo {
         index,
+        side,
         ..Default::default()
     };
     t.preview.here_files = local.len() as u64;
@@ -530,6 +546,9 @@ pub struct Done {
     /// Files fetched, and their bytes.
     pub fetched: u64,
     pub bytes: u64,
+    /// What a library keeps per item (transcripts, thumbnails, preview copies, facts)
+    /// fetched for the items that came back: files, not counted in `fetched`.
+    pub side_files: u64,
     /// Files put aside (replacing).
     pub aside: u64,
     /// Files of the copy that came in beside one here (merging): `(the file here, the
@@ -571,6 +590,28 @@ pub trait Host {
     ) -> HashMap<String, u64> {
         HashMap::new()
     }
+
+    /// Where a file coming to `path` here is in the order they are fetched in: by this
+    /// text, those with the same as they were. (A library's recording comes with its
+    /// manifest first: a folder without one is no recording.)
+    fn order(&self, _path: &str) -> String {
+        String::new()
+    }
+
+    /// Whether `path` of the copy, left out by the rules, is one [`Host::side_files`]
+    /// may ask for: owed (see [`owed_rules`]) until the restore ends whole.
+    fn side_file(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// Told once the files are in place, the copy's readable index and which files
+    /// [`Host::side_file`] said yes to: those to fetch now, each with its path here.
+    fn side_files(&self, _index: &Value, _there: &[String]) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// The side files asked for are in place (those that could be fetched).
+    fn side_files_done(&self) {}
 
     /// A file was put in place (its path here).
     fn fetched(&self, _path: &str) {}
@@ -668,6 +709,14 @@ pub(crate) fn restore(
         .chain(&t.differing)
         .map(|(p, _)| p.clone())
         .collect();
+    // (Which of them it needs is known once the files are here: all until then. None
+    // without an index, which says whose they are.)
+    let side: BTreeMap<String, Version> = t
+        .side
+        .into_iter()
+        .filter(|(p, _)| t.index.is_some() && host.side_file(p))
+        .collect();
+    owed.extend(side.keys().cloned());
     let mut done = Done {
         preview: t.preview.clone(),
         owed: owed.len() as u64,
@@ -752,6 +801,7 @@ pub(crate) fn restore(
         .map(|(path, name, _)| (path.clone(), name.clone()))
         .collect();
     let known = host.expect(index.as_ref(), &pairs, mode);
+    jobs.sort_by_cached_key(|(_, name, _)| host.order(name));
     for (path, name, v) in jobs {
         if stopped() {
             done.stopped = true;
@@ -779,11 +829,67 @@ pub(crate) fn restore(
             Err(e) => done.failed.push(format!("{path}: {e}")),
         }
     }
+    match &index {
+        Some(index) if !done.stopped && !side.is_empty() => fetch_side(
+            place, base, target, host, index, &side, &mut owed, &mut done, moved, stopped,
+        ),
+        // (Stopped: all still owed.)
+        Some(_) => {}
+        None => owed.retain(|p| !side.contains_key(p)),
+    }
     done.owed = owed.len() as u64;
     if let Some(f) = owed_file {
         keep_owed(f, &owed);
     }
     Ok(done)
+}
+
+/// The side files `side` of the copy that `host` asks for ([`Host::side_files`]) fetched;
+/// those not asked for are owed no more. A stop among them leaves them all owed that
+/// aren't here yet: the restore run again asks for those.
+#[allow(clippy::too_many_arguments)]
+fn fetch_side(
+    place: &dyn Place,
+    base: &str,
+    target: &Path,
+    host: &dyn Host,
+    index: &Value,
+    side: &BTreeMap<String, Version>,
+    owed: &mut BTreeSet<String>,
+    done: &mut Done,
+    moved: &mut dyn FnMut(&str, usize) -> io::Result<()>,
+    stopped: &dyn Fn() -> bool,
+) {
+    let there: Vec<String> = side.keys().cloned().collect();
+    let wanted = host.side_files(index, &there);
+    let asked: HashSet<&String> = wanted.iter().map(|(path, _)| path).collect();
+    for path in there.iter().filter(|p| !asked.contains(p)) {
+        owed.remove(path);
+    }
+    for (path, name) in &wanted {
+        let Some(v) = side.get(path) else {
+            continue;
+        };
+        if stopped() {
+            done.stopped = true;
+            break;
+        }
+        let to = local_path(target, name);
+        match fetch(place, &join(base, &v.at), &to, Some(v.modified), &mut |n| {
+            moved(name, n)
+        }) {
+            Ok(()) => {
+                owed.remove(path);
+                done.side_files += 1;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                done.stopped = true;
+                break;
+            }
+            Err(e) => done.failed.push(format!("{path}: {e}")),
+        }
+    }
+    host.side_files_done();
 }
 
 /// Above this many files owed, [`owed_rules`] leaves out their top folders instead of
@@ -848,21 +954,30 @@ pub fn owed_rules(file: &Path) -> Vec<String> {
     }
     let tops: BTreeSet<String> = owed
         .iter()
-        .map(|p| match p.split_once('/') {
-            Some((top, _)) => format!("/{}/**", escaped(top)),
-            None => format!("/{}", escaped(p)),
+        .map(|p| {
+            // (Of a library's own folder, the folder in it: its index is still copied.)
+            let from = if p.starts_with(LIBRARY_DIR) {
+                LIBRARY_DIR.len()
+            } else {
+                0
+            };
+            match p[from..].find('/') {
+                Some(end) => format!("/{}/**", escaped(&p[..from + end])),
+                None => format!("/{}", escaped(p)),
+            }
         })
         .collect();
     tops.into_iter().collect()
 }
 
 impl Done {
-    /// `{"fetched", "bytes", "aside", "beside": [[here, came in as], …], "failed": [..],
+    /// `{"fetched", "bytes", "side_files", "aside", "beside": [[here, came in as], …], "failed": [..],
     /// "stopped", "owed", "before": Preview::to_json}`; at most 50 of each list (all counted in
     /// `beside_count` and `failed_count`).
     pub fn to_json(&self) -> Value {
         let some = |l: &[String]| l.iter().take(50).cloned().collect::<Vec<_>>();
-        json!({"fetched": self.fetched, "bytes": self.bytes, "aside": self.aside,
+        json!({"fetched": self.fetched, "bytes": self.bytes,
+            "side_files": self.side_files, "aside": self.aside,
             "beside": self.beside.iter().take(50).map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
             "beside_count": self.beside.len(),
             "failed": some(&self.failed), "failed_count": self.failed.len(),

@@ -667,6 +667,13 @@ fn receive(
                     }
                     _ => {}
                 }
+                // Lost, it may have been switched off and on, as VISCA over UDP can't tell: a
+                // PTZ camera's preset is sent again.
+                if matches!(st, ConnectionState::Lost(_))
+                    && let Some(sh) = shared.upgrade()
+                {
+                    forget_preset(&sh, slot.id, None);
+                }
                 slot.status.running.store(false, Ordering::Relaxed);
                 if slot.status.connected.swap(up, Ordering::Relaxed) != up
                     && let Some(sh) = shared.upgrade()
@@ -1386,6 +1393,23 @@ pub(super) fn follow(
     *from = want;
 }
 
+/// Forgets the preset a camera was last sent to: it may not be there (or no longer), and
+/// the next cut to it sends it again. `link`: only while that is the camera's VISCA link.
+pub(super) fn forget_preset(sh: &Shared, camera: u32, link: Option<&Arc<crate::ptz::ViscaLink>>) {
+    {
+        let mut cams = sh.cams.cameras.lock_ok();
+        let Some(c) = cams.get_mut(&camera) else {
+            return;
+        };
+        let same = |l: &Arc<_>| c.visca.as_ref().is_some_and(|v| Arc::ptr_eq(v, l));
+        if !link.is_none_or(same) || c.last_preset.take().is_none() {
+            return;
+        }
+    }
+    let mut s = sh.state.lock_ok();
+    bump(&mut s, &sh.changed);
+}
+
 /// Sends a move to a camera by its control (§S.21).
 pub(super) fn camera_move(sh: &Shared, camera: u32, m: crate::ptz::Move) -> Result<(), String> {
     let slot = sh
@@ -1395,10 +1419,15 @@ pub(super) fn camera_move(sh: &Shared, camera: u32, m: crate::ptz::Move) -> Resu
         .cloned()
         .ok_or_else(|| format!("no input {camera}"))?;
     let (control, visca) = {
-        let cams = sh.cams.cameras.lock_ok();
+        let mut cams = sh.cams.cameras.lock_ok();
         let c = cams
-            .get(&camera)
+            .get_mut(&camera)
             .ok_or_else(|| format!("input {camera} has no camera control set"))?;
+        // (Before it is sent: a camera's refusal can come back before the sending is
+        // through, and takes this away again.)
+        if let crate::ptz::Move::Recall { preset, .. } = m {
+            c.last_preset = Some(preset);
+        }
         (c.control.clone(), c.visca.clone())
     };
     let r = match control {
@@ -1423,7 +1452,7 @@ pub(super) fn camera_move(sh: &Shared, camera: u32, m: crate::ptz::Move) -> Resu
         // preset: the next cut to it sends it again.
         use crate::ptz::Move;
         match (&r, m) {
-            (Ok(()), Move::Recall { preset, .. }) => c.last_preset = Some(preset),
+            (Ok(()), Move::Recall { .. }) => {}
             (_, Move::Store { .. } | Move::AutoFocus) => {}
             _ => c.last_preset = None,
         }

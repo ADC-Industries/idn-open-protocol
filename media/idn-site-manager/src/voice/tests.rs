@@ -275,6 +275,10 @@ fn phones_are_told_where_a_running_voice_is() {
         https: https.then(|| (29203, Some("AA:BB".to_owned()))),
         urls: v.cfg.urls.clone(),
     };
+    // Its health while it runs: nothing wrong.
+    let health = serde_json::to_value(found(true).health().unwrap()).unwrap();
+    assert_eq!(health["problems"], json!([]));
+    assert_eq!(health["settings_unread"], false);
     // On the LAN API: Voice's HTTPS port at the host it came by, then the configured.
     let lan = super::info(Some(&found(true)), Some("10.0.0.5:29202"), None);
     assert_eq!(lan["enabled"], true);

@@ -13,6 +13,7 @@
 
 use super::auth::Who;
 use idn_common::sync::LockOk as _;
+use idn_common::text::url_host_only;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Write as _;
@@ -152,19 +153,6 @@ pub fn detail_of(v: &Value) -> Value {
     } else {
         d
     }
-}
-
-/// `scheme://host[:port]/…` of an address: no user, password, path or query.
-fn url_host_only(s: &str) -> String {
-    let Some((scheme, rest)) = s.split_once("://") else {
-        return s.to_owned();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let more = rest.len() > authority.len() || authority.contains('@');
-    let scheme: String = scheme.chars().take(16).collect();
-    let host: String = host.chars().take(200).collect();
-    format!("{scheme}://{host}{}", if more { "/…" } else { "" })
 }
 
 /// Fields that say which control a change is for (compared exactly when lines are
@@ -602,7 +590,6 @@ mod url_tests {
         assert_eq!(r["url"], "rtmp://a.rtmp.youtube.com/…");
         assert_eq!(r["backup"], "rtsp://10.0.0.5:554/…");
         assert_eq!(r["name"], "Main");
-        assert_eq!(super::url_host_only("http://host"), "http://host");
     }
 }
 

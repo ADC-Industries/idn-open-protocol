@@ -226,7 +226,8 @@ pub(super) fn save_desk(sh: &Shared, last: &mut SavedDesk) {
     // run 2026-12-03).
     static SAVING: Mutex<()> = Mutex::new(());
     let _one = SAVING.lock_ok();
-    let s = sh.desk.lock_ok().settings_arc();
+    // (The desk's own: never those an export plays its moves with.)
+    let s = super::moves::own_settings(sh);
     // The same settings as last written: nothing to serialise (this runs each second).
     if last.from.as_ref().is_some_and(|f| Arc::ptr_eq(f, &s)) {
         return;
@@ -266,6 +267,11 @@ pub(super) fn save_switchers(sh: &Shared) {
 /// Plugins' states read into the settings (those changed, or all), without a new version
 /// (nothing the panel shows changed).
 pub(super) fn store_states(sh: &Shared, all: bool) {
+    // (Read once the export running is done: the settings aren't changed meanwhile, and a
+    // state read is not read again.)
+    if sh.render.running() {
+        return;
+    }
     let states = sh.plugins.refresh(all);
     if !states.is_empty() {
         let mut stored = Vec::new();
@@ -293,12 +299,16 @@ pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
 /// normalising and freeing the old settings are done with it let go. (The plugins' saved
 /// states, hundreds of kB, are shared between the copies, not copied.)
 /// Changes take turns on `editing`, so none is lost to another made at the same time.
+/// Refused while an export runs ([`super::render::BUSY`]), but for the export's own moves.
 pub(super) fn change_settings(
     sh: &Shared,
     slow: bool,
     f: impl FnOnce(&mut Settings) -> Result<(), String>,
 ) -> Result<(), String> {
     let _turn = sh.editing.lock_ok();
+    if sh.render.running() && !super::moves::replaying() {
+        return Err(super::render::BUSY.into());
+    }
     let (now, (n, outputs)) = {
         let d = sh.desk.lock_ok();
         (d.settings_arc(), d.shape())

@@ -119,8 +119,9 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   only in the switcher's folder, the machine's media folder or Videos/IDN Recordings;
   network addresses (rtsp://, srt://, http(s)://, …) as before.
   On this machine a request carrying a site token runs as its holder, with its scope;
-  the saved-destination and Planning Center settings need this machine (no
-  token) or the network password, not a site token.";
+  the saved-destination and Planning Center settings, and address_whole (an address with
+  its stream key or password), need this machine (no token) or the network password, not
+  a site token.";
 
 /// How long a network login lasts.
 const SESSION: Duration = Duration::from_secs(12 * 3600);
@@ -449,6 +450,8 @@ fn run(args: Vec<String>) {
         let svc = api.svc.clone();
         idn_open_protocol::shutdown::register(move || svc.close(Duration::from_secs(5)))
     };
+    // Finishing every recording may take as long as the close itself.
+    idn_open_protocol::shutdown::allow(Duration::from_secs(6));
     idn_open_protocol::shutdown::install();
     loop {
         std::thread::park();

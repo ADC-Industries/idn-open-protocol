@@ -11,7 +11,8 @@ use crate::screen::{AppEvent, Screen};
 use crate::sound;
 use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{
-    DecodeLimit, DecodeLimitStats, FromChild, PictureLimit, Stats, Status, SyncStats, ToChild,
+    DecodeLimit, DecodeLimitStats, FromChild, PictureLimit, State, Stats, Status, SyncStats,
+    ToChild,
 };
 use idn_open_protocol::codec::{Codec, CodecInput, CodecUse, DecoderFactory, VideoDecoder};
 use idn_open_protocol::input::{
@@ -43,7 +44,13 @@ pub trait VideoOut: Send {
     fn rotate(&mut self, degrees: u16);
     /// The decoder closed (a new feed's first keyframe opens it again).
     fn reset(&mut self);
-    /// Pictures put on the screen, dropped (late or no surface), failed to decode.
+    /// Whether there is a Surface to draw on: none while the app is in the background,
+    /// when every picture is let go.
+    fn has_surface(&self) -> bool {
+        true
+    }
+    /// Pictures put on the screen, dropped (late; not those let go with no Surface),
+    /// failed to decode.
     fn counts(&self) -> (u64, u64, u64);
     /// How the decoder keeps up: pictures dropped as late, its input overflowing, access
     /// units waiting for it.
@@ -724,8 +731,16 @@ impl Run {
         self.open_feed();
     }
 
+    /// Whether the feed's pictures come: on the screen, or with no Surface for them.
+    fn comes(&self) -> bool {
+        matches!(self.screen.state(), State::Playing | State::Hidden)
+    }
+
     /// The feed's events, as many as are waiting.
     fn pump(&mut self) {
+        // The app's Surface gone, or back: before the pictures that come with it.
+        self.screen
+            .surface(self.video.has_surface(), Instant::now());
         self.pump_trial();
         // The new feed: its first picture takes the screen.
         if let Some(n) = &mut self.next {
@@ -755,6 +770,11 @@ impl Run {
             };
             self.handle(e);
         }
+        self.shown();
+    }
+
+    /// The pictures the decoder put on the screen.
+    fn shown(&mut self) {
         if let Some((size, turn)) = self.video.poll() {
             // The feed's own picture plays it; the one before it (still shown while the
             // new one connects) is only held (§D.8.4: `after_s` runs from the new feed).
@@ -790,6 +810,14 @@ impl Run {
                 }
                 let new_codec = self.codec != Some(v.codec);
                 self.codec = Some(v.codec);
+                // (The feed's own, not the one before it while a new one connects.)
+                if self
+                    .rx
+                    .as_ref()
+                    .is_some_and(|r| r.source == self.screen.feed())
+                {
+                    self.screen.received(Instant::now());
+                }
                 if let Err(e) = self.video.frame(&v) {
                     self.stats.decode_errors += 1;
                     self.screen.lost(&format!("decoder: {e}"));
@@ -827,9 +855,7 @@ impl Run {
                     self.screen.lost(&reason);
                 }
                 // Reaching it again after it played: gone meanwhile.
-                ConnectionState::Connecting
-                    if self.screen.state() == idn_display_proto::proto::State::Playing =>
-                {
+                ConnectionState::Connecting if self.comes() => {
                     self.audio.stop();
                     self.screen.lost("reconnecting");
                 }
@@ -866,7 +892,7 @@ impl Run {
             self.open_feed();
         }
         // No picture for a while: the feed is gone, whatever the connection says yet.
-        if self.screen.state() == idn_display_proto::proto::State::Playing
+        if self.comes()
             && self
                 .last_picture
                 .is_some_and(|t| now.duration_since(t) >= PICTURE_GAP)
@@ -1059,12 +1085,12 @@ impl Run {
 
     /// Whether the device keeps up with the feed (`auto`), judged each second from its
     /// counters: a step down when it doesn't, remembered for this decoder and codec. Only
-    /// a feed playing whose sender can be asked is judged; another feed, or none, starts
-    /// the judge again.
+    /// a feed playing whose sender can be asked is judged; another feed, none, or no
+    /// Surface to show it on (nothing is decoded then) starts the judge again.
     fn keep_up(&mut self, now: Instant, shown: u64, st: Option<&InputStats>) {
         self.refresh_learned();
-        let judged = self.decode_setting().0 == DecodeLimit::Auto
-            && self.screen.state() == idn_display_proto::proto::State::Playing;
+        let judged =
+            self.decode_setting().0 == DecodeLimit::Auto && self.screen.state() == State::Playing;
         let watching = self
             .rx
             .as_ref()
@@ -1172,7 +1198,8 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use idn_display_proto::proto::{Showing, State};
+    use idn_display_proto::proto::Showing;
+    use idn_open_protocol::input::VideoHeader;
 
     struct NoVideo;
     impl VideoOut for NoVideo {
@@ -1194,23 +1221,23 @@ mod tests {
         fn stop(&mut self) {}
     }
 
+    fn config() -> PlayerConfig {
+        PlayerConfig {
+            receiver_name: "TEST (Display)".into(),
+            codecs: vec![Codec::Hevc, Codec::H264],
+            discovery_server: None,
+            secure: None,
+            folders: vec![],
+            surface: (1920, 1080),
+            state_dir: None,
+            fingerprint: String::new(),
+            decode_limit: DecodeLimit::Auto,
+            keepup: KeepUpSettings::default(),
+        }
+    }
+
     fn player() -> Player {
-        Player::start(
-            PlayerConfig {
-                receiver_name: "TEST (Display)".into(),
-                codecs: vec![Codec::Hevc, Codec::H264],
-                discovery_server: None,
-                secure: None,
-                folders: vec![],
-                surface: (1920, 1080),
-                state_dir: None,
-                fingerprint: String::new(),
-                decode_limit: DecodeLimit::Auto,
-                keepup: KeepUpSettings::default(),
-            },
-            Box::new(NoVideo),
-            Box::new(NoAudio),
-        )
+        Player::start(config(), Box::new(NoVideo), Box::new(NoAudio))
     }
 
     fn until(p: &Player, f: impl Fn(&Out) -> bool) -> Option<Out> {
@@ -1239,6 +1266,120 @@ mod tests {
         let d = status.stats.decode_limit.expect("decode_limit");
         assert_eq!((d.limit.as_str(), d.why.as_str()), ("none", "auto"));
         assert!(d.since > 0);
+    }
+
+    /// A decoder that shows one in `one_in` of the pictures it is given while it has a
+    /// Surface, and lets all go without one.
+    #[derive(Clone, Default)]
+    struct OnSurface(Arc<Mutex<Decoder>>);
+    #[derive(Default)]
+    struct Decoder {
+        surface: bool,
+        one_in: u64,
+        given: u64,
+        shown: u64,
+        new: bool,
+    }
+    impl VideoOut for OnSurface {
+        fn frame(&mut self, _: &CompressedVideo) -> io::Result<()> {
+            let mut d = self.0.lock_ok();
+            if d.surface {
+                d.given += 1;
+                if d.given.is_multiple_of(d.one_in) {
+                    d.shown += 1;
+                    d.new = true;
+                }
+            }
+            Ok(())
+        }
+        fn poll(&mut self) -> Option<((u32, u32), u16)> {
+            std::mem::take(&mut self.0.lock_ok().new).then_some(((1920, 1080), 0))
+        }
+        fn rotate(&mut self, _: u16) {}
+        fn reset(&mut self) {}
+        fn has_surface(&self) -> bool {
+            self.0.lock_ok().surface
+        }
+        fn counts(&self) -> (u64, u64, u64) {
+            (self.0.lock_ok().shown, 0, 0)
+        }
+    }
+
+    fn picture(n: i64) -> InputEvent {
+        InputEvent::Compressed(CompressedVideo {
+            header: VideoHeader {
+                fourcc: Codec::H264.fourcc(),
+                width: 1920,
+                height: 1080,
+                frame_rate_n: 60,
+                frame_rate_d: 1,
+                aspect_ratio: 16.0 / 9.0,
+                field_id: 0,
+                stream: 1,
+                timecode: n,
+                timestamp: 0,
+                metadata: None,
+            },
+            codec: Codec::H264,
+            keyframe: n % 60 == 0,
+            data: Vec::new(),
+            extra: Vec::new(),
+            pts: n,
+            dts: n,
+            received: Instant::now(),
+            present_at: None,
+            present_site_us: None,
+        })
+    }
+
+    /// The app in the background shows nothing of what it receives: that is no slow
+    /// decoder, no step is taken however long it lasts, and the status says so.
+    #[test]
+    fn an_app_in_the_background_is_not_a_slow_decoder() {
+        let source = "NOWHERE (Nothing)";
+        let video = OnSurface::default();
+        *video.0.lock_ok() = Decoder {
+            surface: true,
+            one_in: 1,
+            ..Default::default()
+        };
+        let mut run = Run::new(
+            config(),
+            Box::new(video.clone()),
+            Box::new(NoAudio),
+            Default::default(),
+        );
+        run.screen.set_feed(source);
+        let input = Input::open(InputConfig::new(source)).unwrap();
+        let mut now = Instant::now();
+        run.rx = Some(Rx::new(Feed::Lan(input), source.into(), (None, None), now));
+        let mut n = 0;
+        let mut play = |run: &mut Run, seconds: u64| {
+            for _ in 0..seconds {
+                now += Duration::from_secs(1);
+                run.screen.surface(run.video.has_surface(), now);
+                for _ in 0..60 {
+                    run.handle(picture(n));
+                    n += 1;
+                }
+                run.shown();
+                run.status(now);
+            }
+            (run.screen.state(), run.learned.map(|l| l.0))
+        };
+        assert_eq!(play(&mut run, 40), (State::Playing, None));
+        video.0.lock_ok().surface = false;
+        assert_eq!(play(&mut run, 120), (State::Hidden, None));
+        let said = run.last_status.as_ref().map(|(_, s)| (s.state, s.showing));
+        assert_eq!(said, Some((State::Hidden, Showing::Black)));
+        // Shown again: playing, and judged from there.
+        video.0.lock_ok().surface = true;
+        assert_eq!(play(&mut run, 40), (State::Playing, None));
+        // (One that shows half of what it is given does step down.)
+        video.0.lock_ok().one_in = 2;
+        let (state, step) = play(&mut run, 40);
+        assert_eq!(state, State::Playing);
+        assert!(step.is_some());
     }
 
     #[test]

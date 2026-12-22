@@ -949,3 +949,78 @@ fn an_encoder_at_one_picture_in_n_runs_at_the_lower_rate() {
     // A rate without a denominator is taken as whole pictures a second.
     assert_eq!(rate_every((50, 0), Some(2)), (25, 1));
 }
+
+/// Changed regions around a 16-bit picture, which goes whole on its own path and becomes
+/// the receiver's reference: the 8-bit picture after it goes whole too (it went as an
+/// update against the 8-bit picture before, pasted onto the 16-bit one).
+#[test]
+fn a_whole_picture_follows_one_sent_outside_the_regions() {
+    use super::Regions;
+    let (w, h) = (128usize, 64usize);
+    // Grey `v`, its first 16 lines of 16 samples `corner`.
+    let picture = |v: u8, corner: u8, id: u64, precise: bool| {
+        let luma = |i: usize| if i % w < 16 && i / w < 16 { corner } else { v };
+        let planes = vec![
+            Plane {
+                width: w,
+                height: h,
+                data: (0..w * h).map(luma).collect(),
+            },
+            Plane {
+                width: w / 2,
+                height: h,
+                data: vec![128; w / 2 * h],
+            },
+            Plane {
+                width: w / 2,
+                height: h,
+                data: vec![128; w / 2 * h],
+            },
+        ];
+        let sixteen = |p: &Plane| crate::shq::Plane16 {
+            width: p.width,
+            height: p.height,
+            data: p.data.iter().map(|s| u16::from(*s) << 8).collect(),
+        };
+        Arc::new(MediaFrame {
+            width: w,
+            height: h,
+            precise: precise.then(|| Arc::new(planes.iter().map(sixteen).collect())),
+            planes: Arc::new(planes),
+            content_id: Some(id),
+            ..Default::default()
+        })
+    };
+    let wants = Wants {
+        video: true,
+        new_format: true,
+        ..Default::default()
+    };
+    let cache = EncodeCache::default();
+    let mut regions = Regions::default();
+    // Whether the picture goes as an update, sent (`true`) or skipped on its path.
+    let mut update = |f: &Arc<MediaFrame>, sent: bool| {
+        let m = super::media_frames(f, &wants, 92, &cache, Some(&mut regions));
+        assert_eq!(m.len(), 1);
+        regions.commit(sent);
+        let (fr, _) = crate::frame::Frame::decode(&m[0].1, &Default::default())
+            .unwrap()
+            .unwrap();
+        crate::media::VideoHeader::parse(&fr.ext).unwrap().fourcc == crate::regions::FOURCC
+    };
+    assert!(
+        !update(&picture(60, 60, 1, false), true),
+        "the first: whole"
+    );
+    assert!(update(&picture(60, 90, 2, false), true), "a small change");
+    // A 16-bit picture the receiver never got changes nothing.
+    assert!(!update(&picture(180, 180, 3, true), false));
+    assert!(update(&picture(60, 100, 4, false), true));
+    // One it got does.
+    assert!(!update(&picture(180, 180, 5, true), true));
+    assert!(
+        !update(&picture(60, 110, 6, false), true),
+        "whole after the 16-bit picture"
+    );
+    assert!(update(&picture(60, 120, 7, false), true), "updates again");
+}

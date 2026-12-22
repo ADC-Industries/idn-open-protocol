@@ -13,8 +13,8 @@
 //! - `idn-codec view`: the sources watched in a web browser over WebRTC (R.12; `idn
 //!   view`).
 //! - `idn-codec listen NAME=SOURCE…`: channels to listen to on phones (G3; `idn listen`).
-//! - `idn-codec ingest URL`: a live stream (SRT, RIST, RTSP, RTMP, UDP) as a source
-//!   (R.12; `idn ingest`).
+//! - `idn-codec ingest`: a live stream (SRT, RIST, RTSP, RTMP, UDP; its address in
+//!   `IDN_CODEC_INGEST_URL`) as a source (R.12; `idn ingest`).
 //! - `idn-codec link serve | connect HOST`: the site link between a main site and a
 //!   remote one over the internet (R.18; `idn link`).
 //! - `idn-codec convert IN OUT`: a media file made into an MP4 every player takes
@@ -89,9 +89,9 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20      idn-codec listen \"Name=SOURCE[|ch=N]\"… [--port P (29216)] [--title TEXT] [--kbps K (64)]\n\
      \x20                     [--password TEXT | env IDN_LISTEN_PASSWORD] [--discovery-server HOST] [--seconds S] [--no-node]\n\
      \x20                     (WHEP at http://THIS-MACHINE:P/whep/NAME; the phones' page is the host program's)\n\
-     \x20      idn-codec ingest URL [--name NAME] [--port P] [--no-pass-through] [--timeout S] [--seconds S] [--no-mdns] [--no-node]\n\
+     \x20      idn-codec ingest [--name NAME] [--port P] [--no-pass-through] [--timeout S] [--seconds S] [--no-mdns] [--no-node]\n\
      \x20                     [--status (a `status {json}` line on stderr each second)] [--parent-pipe (stop when standard input closes)]\n\
-     \x20                     (URL: srt://:9000?mode=listener, srt://HOST:PORT, rist://…, rtsp://camera/…, rtmp://…, udp://@:5000)\n\
+     \x20                     (the address in env IDN_CODEC_INGEST_URL: srt://:9000?mode=listener, srt://HOST:PORT, rist://…, rtsp://camera/…, rtmp://…, udp://@:5000)\n\
      \x20      idn-codec link (serve [--local 127.0.0.1:PORT] | connect [--via 127.0.0.1:PORT]) [--limit MBIT/S (40)] [--groups G,G]\n\
      \x20                     [--mbps M (for 1080p)] [--codec h264|hevc] [--sound auto|pcm|opus] [--direct MBPS|off] [--discovery-server HOST] [--seconds S]\n\
      \x20                     [--trust-dir DIR --name NAME [--site-server HOST (the authority's; default --discovery-server)]] [--no-node]\n\

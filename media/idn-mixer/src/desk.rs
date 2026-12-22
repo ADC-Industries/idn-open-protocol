@@ -1599,6 +1599,23 @@ impl Desk {
             + self.stage_latency(MATRIX_CHAIN..u32::MAX)) as u32
     }
 
+    /// How much later than its input an export's sound comes out now, in samples: a
+    /// channel's ([`Desk::export_stem`]) and a bus's ([`Desk::export_bus`]; every bus
+    /// alike). The noise suppression's line-up while a channel runs it, then the stages
+    /// of plugins it has been through. As of the last block.
+    pub fn export_latency(&self) -> (usize, usize) {
+        let s = &self.settings;
+        let suppressed = if any_denoise(s, |i| self.active(i)) {
+            idn_dsp::denoise::latency(self.hz)
+        } else {
+            0
+        };
+        (
+            suppressed + self.stage_latency(0..MAIN_CHAIN),
+            suppressed + self.plugin_latency() as usize,
+        )
+    }
+
     pub fn meters(&self) -> &Meters {
         &self.metering.meters
     }
@@ -1659,6 +1676,12 @@ impl Desk {
         }
         self.patching.iem.clone()
     }
+}
+
+/// Whether any channel in use (`active`) runs its noise suppression: every other then
+/// waits for it, so all stay in line.
+fn any_denoise(s: &Settings, active: impl Fn(usize) -> bool) -> bool {
+    (0..s.channels.len()).any(|i| active(i) && s.channels[s.lead_of(i)].denoise)
 }
 
 /// What a desk output carries (the output patch's text, [`Settings::outputs`], parsed).

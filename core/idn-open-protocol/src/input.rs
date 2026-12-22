@@ -406,6 +406,14 @@ struct AheadDone {
     cpu: Duration,
 }
 
+/// An interlaced frame's first field, decoded, waiting for its second.
+struct FirstField {
+    vh: VideoHeader,
+    picture: Picture,
+    /// CPU time of its decode ([`VideoIn::decode_cpu`]).
+    cpu: Duration,
+}
+
 /// Spare sound buffers an input keeps at most: a few blocks of a source with many
 /// channels (the rest are freed; a block is 96 to 4800 samples a channel).
 const SOUND_POOL_KEEP: usize = 256;
@@ -538,6 +546,12 @@ struct Worker {
     resolving: bool,
     /// The last first field was skipped as late: skip its second field too.
     skip_second_field: bool,
+    /// An interlaced frame's first field, until its second comes (whole frames, not
+    /// [`InputConfig::raw_fields`]).
+    first_field: Option<FirstField>,
+    /// Field messages received that [`InputStats::video`] doesn't count (two make one
+    /// frame): the report to the source counts messages (§E.5).
+    more_fields: usize,
     /// With [`InputConfig::picture_rate`]: the SpeedHQ pictures decoded.
     thin: Option<crate::thin::Thin>,
     /// The source announced `regions/1` (§E.15).

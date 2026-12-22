@@ -30,6 +30,36 @@ pub(crate) struct Alert {
 }
 
 impl Alert {
+    /// An alert still open as the store's log kept it, open again after a restart.
+    pub(super) fn from_record(r: &SosRecord, now_ms: i64) -> Alert {
+        let now = Instant::now();
+        let quiet = Duration::from_millis((now_ms - r.time_ms).max(0) as u64);
+        Alert {
+            id: r.alert,
+            log: r.key,
+            handset_id: r.handset_id.clone(),
+            handset: r.handset.clone(),
+            from: r.from.clone(),
+            from_id: r.from_id.clone(),
+            driver: r.driver.clone(),
+            first_ms: r.first_ms,
+            time_ms: r.time_ms,
+            position: r.position.clone(),
+            text: r.text.clone(),
+            count: r.count,
+            last: now.checked_sub(quiet).unwrap_or(now),
+            sent: now,
+        }
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn renumber(&mut self, id: u64) {
+        self.id = id;
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "id": self.id,
@@ -45,7 +75,7 @@ impl Alert {
     }
 
     /// As the store's SOS log keeps it, acknowledged (`ack`: when, by whom) or not.
-    fn record(&self, ack: Option<(i64, &str)>) -> SosRecord {
+    pub(super) fn record(&self, ack: Option<(i64, &str)>) -> SosRecord {
         SosRecord {
             key: self.log,
             alert: self.id,

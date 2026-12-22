@@ -1,16 +1,18 @@
 //! A destination: its packet queue, and the thread that connects, writes and reconnects.
 
 use super::part::{Part, Sink, SplitAt, Took};
+use super::queue::{Put, Waiting};
 use super::*;
 
 impl Dest {
     /// A destination with a new id (adaptive down to `adaptive` Mbit/s from `target`
-    /// bit/s, sent from `via`).
+    /// bit/s, sent from `via`), a file written as `settings` say.
     pub(super) fn new(
         dest: Destination,
         adaptive: Option<f64>,
         via: Option<IpAddr>,
         target: u64,
+        settings: &StreamSettings,
     ) -> Arc<Dest> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -18,6 +20,8 @@ impl Dest {
             id,
             target: dest,
             queue: Mutex::default(),
+            file_buffer: (settings.file_buffer_mb as usize).saturating_mul(1_000_000),
+            file_finish: settings.file_finish,
             ready: Condvar::new(),
             status: Mutex::new(DestinationStatus {
                 id,
@@ -26,6 +30,7 @@ impl Dest {
                 bytes: 0,
                 reconnects: 0,
                 dropped: 0,
+                disk_cuts: 0,
                 skipped_pictures: 0,
                 skipping: false,
                 paused: false,
@@ -42,6 +47,7 @@ impl Dest {
             split_s: AtomicU64::new(0),
             split_mb: AtomicU64::new(0),
             paused: AtomicBool::new(false),
+            no_encoder: AtomicBool::new(false),
             via,
             slow: AtomicBool::new(false),
             meter: Mutex::new((Instant::now(), 0, Instant::now())),
@@ -52,8 +58,8 @@ impl Dest {
         d
     }
 
-    /// Queues a packet; `true` if the destination was too slow and lost packets (it then
-    /// needs a keyframe).
+    /// Queues a packet; `true` if the destination needs a keyframe: it was too slow and lost
+    /// packets (a stream), or goes on in a new file after that (a recording).
     pub(super) fn offer(&self, p: Arc<Pkt>) -> bool {
         // Ended: nothing reads its queue. Not connected: its queue is cleared when it
         // connects, so an overflow there isn't slowness and asks the shared encoder for no
@@ -65,8 +71,11 @@ impl Dest {
             State::Connecting | State::Retrying(_) => false,
         };
         let mut q = self.queue.lock_ok();
+        if self.target.is_file() && q.is_open() {
+            return self.offer_file(q, p);
+        }
         // A stream more than a few seconds behind skips ahead: viewers stay near live (a
-        // recording waits for its disk).
+        // recording waits for its disk, above).
         let behind = !self.target.is_file()
             && q.front()
                 .is_some_and(|f| f.made.elapsed() > STREAM_MAX_WAIT);
@@ -81,30 +90,79 @@ impl Dest {
                 self.slow.store(true, Ordering::Relaxed);
             }
         }
-        q.push_back(p);
+        q.push(p, false);
         self.ready.notify_one();
         overflowed && live
     }
 
-    /// The URL to write: a recording whose encoder changed goes on in a new file
-    /// (`name-2.mp4`), the one so far left complete, instead of being overwritten.
-    pub(super) fn url(&self) -> String {
-        let part = self.part.load(Ordering::Relaxed);
-        match &self.target {
-            Destination::File(path, _) if part > 0 => {
-                let stem = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let ext = path
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_default();
-                path.with_file_name(format!("{stem}-{}{ext}", part + 1))
-                    .to_string_lossy()
-                    .into_owned()
+    /// A packet for a recording's open file: it waits for the disk, up to the limit in
+    /// memory ([`Queue::offer_file`]).
+    fn offer_file(&self, mut q: std::sync::MutexGuard<'_, Queue>, p: Arc<Pkt>) -> bool {
+        let put = q.offer_file(p, self.file_buffer);
+        let waiting = q.bytes();
+        drop(q);
+        self.ready.notify_one();
+        match put {
+            Put::Queued => {}
+            Put::Full => {
+                self.status.lock_ok().dropped += 1;
+                log(&format!(
+                    "gateway {}: the disk can't keep up, {:.0} MB waiting: this file ends with \
+                     them, a new one begins once it caught up",
+                    self.target.describe(),
+                    waiting as f64 / 1e6
+                ));
             }
-            d => d.url(),
+            Put::LeftOut => self.status.lock_ok().dropped += 1,
+            Put::Resumed => return true,
+        }
+        false
+    }
+
+    /// The URL to write: a recording whose encoder changed, or that is split, goes on in a
+    /// new file (`name-2.mp4`), the one so far left complete, instead of being overwritten.
+    /// A part's name is taken by making its file: one that is there already (an earlier
+    /// recording's) is never written over, the part gets the next number that is free.
+    /// `taken`: the part's file once taken, opened again as long as the part is the same.
+    fn url(&self, taken: &mut Option<(u64, PathBuf)>) -> io::Result<String> {
+        let part = self.part.load(Ordering::Relaxed);
+        let path = match &self.target {
+            Destination::File(path, _) if part > 0 => path,
+            d => return Ok(d.url()),
+        };
+        if let Some((of, file)) = taken
+            && *of == part
+        {
+            return Ok(file.to_string_lossy().into_owned());
+        }
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let mut part = part;
+        loop {
+            let file = path.with_file_name(format!("{stem}-{}{ext}", part + 1));
+            let made = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file);
+            match made {
+                Ok(_) => {
+                    self.part.store(part, Ordering::Relaxed);
+                    let url = file.to_string_lossy().into_owned();
+                    *taken = Some((part, file));
+                    return Ok(url);
+                }
+                // (A folder of that name: said as no access on some systems.)
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || file.exists() => part += 1,
+                Err(e) => {
+                    return Err(io::Error::new(e.kind(), format!("{}: {e}", file.display())));
+                }
+            }
         }
     }
 
@@ -112,25 +170,46 @@ impl Dest {
         self.status.lock_ok().state = s;
     }
 
-    /// Still waiting for its first parameters while the group's encoder won't open:
-    /// shown as retrying with the reason (health "error"), not as connecting ("ok").
-    /// `None`: it opened; back to connecting if it was shown so.
-    pub(super) fn encoder_trouble(&self, why: Option<&str>) {
-        let mut st = self.status.lock_ok();
-        match (&st.state, why) {
-            (State::Connecting, Some(w)) | (State::Retrying(_), Some(w)) if st.reconnects == 0 => {
-                st.state = State::Retrying(format!("no encoder: {w}"));
-            }
-            (State::Retrying(m), None) if m.starts_with("no encoder: ") => {
-                st.state = State::Connecting;
-            }
-            _ => {}
-        }
+    /// Whether no video encoder of the group's works. Shown as retrying whatever its own
+    /// state, live too (a recording got no pictures any more and still said it was fine);
+    /// that state is shown again with the first picture.
+    pub(super) fn set_no_encoder(&self, none: bool) {
+        self.no_encoder.store(none, Ordering::Relaxed);
     }
 
     /// Done or failed for good (its thread has ended).
     pub(super) fn ended(&self) -> bool {
         matches!(self.status.lock_ok().state, State::Done | State::Failed(_))
+    }
+
+    /// Stopped, and all of it written.
+    pub(super) fn done(&self) -> bool {
+        self.status.lock_ok().state == State::Done
+    }
+
+    /// Failed for good: nothing more is written, and what waited is let go.
+    fn failed(&self, why: String) {
+        self.set(State::Failed(why));
+        self.queue.lock_ok().clear();
+    }
+
+    /// How long opening it or a write to it may take.
+    fn io_wait(&self) -> Duration {
+        if self.target.is_file() {
+            FILE_IO_WAIT
+        } else {
+            STREAM_IO_WAIT
+        }
+    }
+
+    /// The end of a file or connection. A file is whole only once its end is written: an
+    /// error there (a full disk, a share gone) is the recording's.
+    fn end(&self, mux: Muxer) -> io::Result<()> {
+        if !self.target.is_file() {
+            return Ok(()); // (dropped: the trailer as far as the connection takes it)
+        }
+        mux.finish(self.file_finish)
+            .map_err(|e| io::Error::new(e.kind(), format!("the file's end wasn't written: {e}")))
     }
 
     /// Its status, with the wait and the send rate as of now (a connection that hangs
@@ -143,6 +222,11 @@ impl Dest {
             .map_or(Duration::ZERO, |p| p.made.elapsed());
         let mut s = self.status.lock_ok().clone();
         s.lag_ms = lag.as_millis().min(u32::MAX as u128) as u32;
+        if self.no_encoder.load(Ordering::Relaxed)
+            && !matches!(s.state, State::Done | State::Failed(_))
+        {
+            s.state = State::Retrying(NO_ENCODER.into());
+        }
         let (since, bytes, last_write) = *self.meter.lock_ok();
         let age = since.elapsed();
         s.sent_kbps = stale_rate(
@@ -207,7 +291,7 @@ impl Dest {
                 "gateway {}: the encoding ended",
                 self.target.describe()
             ));
-            self.set(State::Failed("the encoding ended".into()));
+            self.failed("the encoding ended".into());
         }
     }
 
@@ -215,8 +299,11 @@ impl Dest {
         // Failed connections in a row: the wait before the next try (G4: back on air soon).
         let mut failures = 0usize;
         let mut first = true;
-        // A recording split into parts: the keyframe that starts the next part and that
-        // part (holding the sound written last), for the encoder version they are of.
+        // The file of the part being written, past the first.
+        let mut taken = None;
+        // A recording split into parts: the packet that starts the next part (a keyframe,
+        // or the first one after a stall of the disk) and that part (holding the sound
+        // written last), for the encoder version they are of.
         let mut split: Option<(u64, Arc<Pkt>, Part)> = None;
         loop {
             // (A recording split while it was being stopped writes what is queued into its
@@ -235,6 +322,7 @@ impl Dest {
                 if !first {
                     self.status.lock_ok().reconnects += 1;
                 }
+                self.queue.lock_ok().close();
                 self.set(State::Connecting);
             }
             first = false;
@@ -269,20 +357,16 @@ impl Dest {
             }
             let options: Vec<(&str, &str)> =
                 options.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let mux = Muxer::open(
-                self.target.format(),
-                &self.url(),
-                &specs,
-                &options,
-                Duration::from_secs(10),
-            );
+            let mux = self.url(&mut taken).and_then(|url| {
+                Muxer::open(self.target.format(), &url, &specs, &options, self.io_wait())
+            });
             let mut mux = match mux {
                 Ok(m) => m,
                 Err(e) => {
                     let msg = e.to_string();
                     log(&format!("gateway {}: {msg}", self.target.describe()));
                     if self.target.is_file() {
-                        self.set(State::Failed(msg));
+                        self.failed(msg);
                         return;
                     }
                     self.set(State::Retrying(msg));
@@ -292,13 +376,13 @@ impl Dest {
                 }
             };
             let (mut part, mut next) = match carry {
-                // The next part of a split recording starts on the keyframe that ended the
-                // last one, the packets queued since kept.
+                // The next part of a split recording starts on the packet that ended the
+                // last one, those queued since kept.
                 Some((_, key, part)) => (part, Some(key)),
                 None => {
                     // Start on a keyframe, with times from zero (what piled up while it
                     // was away is not the connection's slowness).
-                    self.queue.lock_ok().clear();
+                    self.queue.lock_ok().start();
                     self.need_key.store(false, Ordering::Relaxed);
                     self.slow.store(false, Ordering::Relaxed);
                     g.keyframe.store(true, Ordering::Relaxed);
@@ -307,7 +391,10 @@ impl Dest {
             };
             let r: io::Result<()> = loop {
                 let p = match next.take() {
-                    Some(p) => Some(p),
+                    Some(pkt) => Some(Waiting {
+                        pkt,
+                        new_file: false,
+                    }),
                     None => {
                         let mut q = self.queue.lock_ok();
                         if q.is_empty() {
@@ -319,7 +406,7 @@ impl Dest {
                             )
                             .0;
                         }
-                        q.pop_front()
+                        q.pop()
                     }
                 };
                 // Stopped and all queued written: the trailer next.
@@ -337,12 +424,22 @@ impl Dest {
                     }
                     break Ok(());
                 }
-                let Some(p) = p else { continue };
+                let Some(Waiting { pkt: p, new_file }) = p else {
+                    continue;
+                };
                 self.adapt(g, p.made.elapsed());
                 // Paused: drop what comes; the part notes where its time stops.
                 if self.paused.load(Ordering::Relaxed) {
                     part.pause();
                     continue;
+                }
+                // The disk fell too far behind and packets were left out before this one:
+                // this file ends here, whole, and the recording goes on in a new one.
+                if new_file && part.wrote() {
+                    self.part.fetch_add(1, Ordering::Relaxed);
+                    self.status.lock_ok().disk_cuts += 1;
+                    split = Some((streams.version, p, Part::new(n_extra, streams.audio_rate)));
+                    break Ok(());
                 }
                 // After a drop, wait for the next keyframe (both streams: lip sync).
                 if self.need_key.load(Ordering::Relaxed) {
@@ -377,8 +474,8 @@ impl Dest {
                     Err(e) => break Err(e),
                 }
             };
-            drop(mux); // the trailer: a recording is complete
-            match r {
+            // The trailer: a recording is complete, or it failed.
+            match r.and_then(|()| self.end(mux)) {
                 Ok(()) if self.stopping(g) && split.is_none() => {
                     self.finish();
                     return;
@@ -388,7 +485,7 @@ impl Dest {
                     let msg = e.to_string();
                     log(&format!("gateway {}: {msg}", self.target.describe()));
                     if self.target.is_file() {
-                        self.set(State::Failed(msg));
+                        self.failed(msg);
                         return;
                     }
                     self.set(State::Retrying(msg));
@@ -424,7 +521,7 @@ impl Sink for Out<'_> {
         key: bool,
     ) -> io::Result<()> {
         self.mux
-            .write(stream, data, pts, length, tb, key, Duration::from_secs(10))?;
+            .write(stream, data, pts, length, tb, key, self.dest.io_wait())?;
         self.dest.status.lock_ok().bytes += data.len() as u64;
         self.dest.metered();
         Ok(())
@@ -449,22 +546,51 @@ fn stale_rate(reading_kbps: u32, since_reading: u64, age: Duration, idle: Durati
 mod offer_tests {
     use super::*;
 
-    /// Only a connected destination's overflow asks the group for a keyframe and counts as
+    fn pkt() -> Arc<Pkt> {
+        Arc::new(Pkt {
+            made: Instant::now(),
+            video: true,
+            track: 0,
+            data: vec![0; 1000],
+            pts: 0,
+            key: false,
+        })
+    }
+
+    /// A recording's packets wait for its disk however many they are (the sound of eight
+    /// tracks is hundreds a second): only their size in memory has a limit. Past it some are
+    /// left out and counted; once the disk caught up a keyframe is asked for, for the new
+    /// file.
+    #[test]
+    fn a_recording_waits_for_its_disk_up_to_its_buffer() {
+        let settings = StreamSettings {
+            file_buffer_mb: 10,
+            ..Default::default()
+        };
+        let d = testing::recording("/nowhere/x.mp4".into(), &settings);
+        d.queue.lock_ok().start();
+        d.set(State::Live);
+        assert!((0..MAX_QUEUED * 10).all(|_| !d.offer(pkt())));
+        assert_eq!(d.queue.lock_ok().len(), MAX_QUEUED * 10);
+        assert_eq!(d.status().dropped, 0);
+        assert!((0..10_000).all(|_| !d.offer(pkt())));
+        let dropped = d.status().dropped;
+        assert!(dropped > 0);
+        assert!(d.queue.lock_ok().bytes() <= 10_000_000);
+        // Written: the next packet is taken again.
+        while d.queue.lock_ok().pop().is_some() {}
+        assert!(d.offer(pkt()), "a keyframe asked for");
+        assert!(!d.offer(pkt()));
+        assert_eq!(d.status().dropped, dropped);
+        assert!(d.queue.lock_ok().pop().unwrap().new_file);
+    }
+
+    /// Only a connected stream's overflow asks the group for a keyframe and counts as
     /// dropped; an ended one queues nothing.
     #[test]
     fn only_a_live_destinations_overflow_asks_for_a_keyframe() {
-        let pkt = || {
-            Arc::new(Pkt {
-                made: Instant::now(),
-                video: true,
-                track: 0,
-                data: Vec::new(),
-                pts: 0,
-                key: false,
-            })
-        };
-        let file = Destination::File("/nowhere/x.mp4".into(), Container::Mp4);
-        let d = Dest::new(file, None, None, 6_000_000);
+        let stream = Destination::Rtmp("rtmp://127.0.0.1/live/key".into());
+        let d = Dest::new(stream, None, None, 6_000_000, &StreamSettings::default());
         // Connecting: what piles up is cleared quietly (cleared again when it connects).
         assert!((0..MAX_QUEUED * 2).all(|_| !d.offer(pkt())));
         assert_eq!(d.status().dropped, 0);
@@ -476,6 +602,156 @@ mod offer_tests {
         d.queue.lock_ok().clear();
         assert!((0..MAX_QUEUED * 2).all(|_| !d.offer(pkt())));
         assert!(d.queue.lock_ok().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+    use crate::mux::AacEncoder;
+
+    fn pkt(video: bool) -> Arc<Pkt> {
+        Arc::new(Pkt {
+            made: Instant::now(),
+            video,
+            track: 0,
+            data: vec![0; 64],
+            pts: 0,
+            key: true,
+        })
+    }
+
+    /// `d`'s writer on a thread, ready for packets. The pictures' stream is described as AAC
+    /// too: the muxer only copies packets, and no video encoder is needed. `None` where this
+    /// FFmpeg has no AAC encoder.
+    fn writing(d: &Arc<Dest>) -> Option<(Arc<Group>, std::thread::JoinHandle<()>)> {
+        let Ok(aac) = AacEncoder::open(48_000, 128, true) else {
+            eprintln!("no AAC encoder in this FFmpeg: skipped");
+            return None;
+        };
+        let g = testing::group(vec![d.clone()]);
+        *g.params.lock_ok() = Some(Arc::new(Streams {
+            video: aac.parameters().unwrap(),
+            audio: aac.parameters().unwrap(),
+            extra_audio: Vec::new(),
+            audio_rate: 48_000,
+            version: 1,
+        }));
+        let (d2, g2) = (d.clone(), g.clone());
+        let writer = std::thread::spawn(move || d2.write_loop(&g2));
+        // The writer asks for a keyframe once its file is open.
+        wait(|| g.keyframe.load(Ordering::Relaxed) || d.ended());
+        Some((g, writer))
+    }
+
+    fn wait(until: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !until() {
+            assert!(Instant::now() < end, "never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stop(d: &Dest, writer: std::thread::JoinHandle<()>) -> State {
+        d.stop.store(true, Ordering::Relaxed);
+        d.ready.notify_all();
+        writer.join().unwrap();
+        d.status().state
+    }
+
+    /// A recording the disk doesn't take is failed, not done. (`/dev/full` refuses every
+    /// write, whichever part of the file reaches it first.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_the_disk_refuses_is_failed() {
+        let d = testing::recording("/dev/full".into(), &StreamSettings::default());
+        let Some((_g, writer)) = writing(&d) else {
+            return;
+        };
+        d.offer(pkt(false));
+        d.offer(pkt(true));
+        wait(|| d.status().state == State::Live || d.ended());
+        let state = stop(&d, writer);
+        assert!(matches!(&state, State::Failed(_)), "{state:?}");
+    }
+
+    /// After packets were left out, the recording goes on in a new file, the first one
+    /// whole; the status says how often.
+    #[test]
+    fn a_recording_goes_on_in_a_new_file_after_a_stall() {
+        let dir = idn_common::testing::TempDir::new("gateway-disk-cut");
+        let path = dir.join("service.mp4");
+        let d = testing::recording(path.clone(), &StreamSettings::default());
+        let Some((_g, writer)) = writing(&d) else {
+            return;
+        };
+        {
+            let mut q = d.queue.lock_ok();
+            q.push(pkt(false), false);
+            q.push(pkt(true), false);
+            q.push(pkt(false), true);
+            q.push(pkt(true), false);
+        }
+        d.ready.notify_all();
+        wait(|| d.status().disk_cuts == 1);
+        assert_eq!(stop(&d, writer), State::Done);
+        for p in [path, dir.join("service-2.mp4")] {
+            assert!(std::fs::metadata(&p).unwrap().len() > 0, "{}", p.display());
+        }
+        assert_eq!(d.status().bytes, 4 * 64);
+    }
+
+    /// A file that has a part's name already (an earlier recording's) is left as it is: the
+    /// part takes the next free number, and so does the one after it.
+    #[test]
+    fn a_part_is_never_written_over_an_older_file() {
+        let dir = idn_common::testing::TempDir::new("gateway-part-names");
+        let path = dir.join("service.mp4");
+        let older = [dir.join("service-2.mp4"), dir.join("service-4.mp4")];
+        for p in &older {
+            std::fs::write(p, b"an earlier recording").unwrap();
+        }
+        let d = testing::recording(path.clone(), &StreamSettings::default());
+        let Some((_g, writer)) = writing(&d) else {
+            return;
+        };
+        {
+            let mut q = d.queue.lock_ok();
+            for new_file in [false, true, true] {
+                q.push(pkt(false), new_file);
+                q.push(pkt(true), false);
+            }
+        }
+        d.ready.notify_all();
+        wait(|| d.status().disk_cuts == 2);
+        assert_eq!(stop(&d, writer), State::Done);
+        for p in &older {
+            assert_eq!(std::fs::read(p).unwrap(), b"an earlier recording");
+        }
+        for p in [path, dir.join("service-3.mp4"), dir.join("service-5.mp4")] {
+            assert!(std::fs::metadata(&p).unwrap().len() > 0, "{}", p.display());
+        }
+        assert_eq!(d.status().bytes, 6 * 64);
+    }
+
+    /// A part opened again (its encoder changed before anything was written) keeps the file
+    /// it took.
+    #[test]
+    fn a_part_opened_again_keeps_its_file() {
+        let dir = idn_common::testing::TempDir::new("gateway-part-again");
+        let d = testing::recording(dir.join("service.mp4"), &StreamSettings::default());
+        let mut taken = None;
+        assert!(d.url(&mut taken).unwrap().ends_with("service.mp4"));
+        d.part.store(1, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(d.url(&mut taken).unwrap().ends_with("service-2.mp4"));
+        }
+        d.part.store(2, Ordering::Relaxed);
+        assert!(d.url(&mut taken).unwrap().ends_with("service-3.mp4"));
+        // Its folder gone: said, never another place.
+        let gone = testing::recording(dir.join("gone/x.mp4"), &StreamSettings::default());
+        gone.part.store(1, Ordering::Relaxed);
+        assert!(gone.url(&mut None).is_err());
     }
 }
 

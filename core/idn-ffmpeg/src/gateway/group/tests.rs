@@ -1,7 +1,9 @@
 use super::{
     EightBit, EncodeState, Encoding, TenBit, drop_picture_keep_sound, fit, gap_to_fill, silence_len,
 };
+use crate::gateway::{State, StreamSettings, testing};
 use idn_open_protocol::api::TappedFrame;
+use idn_open_protocol::codec::{Encoded, VideoEncoder};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,18 +66,20 @@ fn the_8_bit_encoder_falls_back_to_the_cpu() {
     assert!(!e.eight_bit_encode_failed(true));
     assert_eq!(e.eight_bit, EightBit::NotOpened);
 
-    assert!(!e.opened(false, false));
+    e.opened(false, false);
     e.installed(false);
     assert_eq!(e.eight_bit, EightBit::Gpu { errors: 0 });
     assert!(!e.open_is_hdr());
     assert_eq!(e.side(true), crate::Side::Gpu, "a new rate: the GPU alone");
     assert!(!e.eight_bit_encode_failed(true));
     assert!(!e.eight_bit_encode_failed(true));
-    e.eight_bit_encoded();
+    e.eight_bit_encoded(false);
+    assert_eq!(e.eight_bit, EightBit::Gpu { errors: 2 }, "a picture held");
+    e.eight_bit_encoded(true);
     assert_eq!(e.eight_bit, EightBit::Gpu { errors: 0 });
     assert!(!e.eight_bit_encode_failed(true));
     // Reopened on the GPU after an error: its errors kept.
-    assert!(!e.opened(false, false));
+    e.opened(false, false);
     assert!(!e.eight_bit_encode_failed(true));
     assert_eq!(e.eight_bit, EightBit::Gpu { errors: 2 });
 
@@ -93,8 +97,8 @@ fn the_8_bit_encoder_falls_back_to_the_cpu() {
     assert!(!e.may_open_on_gpu(false));
     // Kept there: errors and a picture encoded change nothing.
     assert!(!e.eight_bit_encode_failed(true));
-    e.eight_bit_encoded();
-    assert!(!e.opened(false, true));
+    e.eight_bit_encoded(true);
+    e.opened(false, true);
     assert_eq!(e.eight_bit, EightBit::Cpu);
 }
 
@@ -105,7 +109,7 @@ fn the_8_bit_encoder_falls_back_to_the_cpu() {
 fn the_10_bit_encoder_falls_back_to_8_bits() {
     let mut e = Encoding::new();
     assert!(e.ten_bit_allowed());
-    assert!(!e.opened(true, false));
+    e.opened(true, false);
     e.installed(true);
     assert!(e.open_is_hdr());
     assert_eq!(e.eight_bit, EightBit::NotOpened);
@@ -122,7 +126,7 @@ fn the_10_bit_encoder_falls_back_to_8_bits() {
     e.ten_bit_encoded(true);
     assert_eq!(e.ten_bit, TenBit::Failed, "for good");
     // An 8-bit encoder in its place.
-    assert!(!e.opened(false, true));
+    e.opened(false, true);
     e.installed(false);
     assert!(!e.open_is_hdr() && e.on_cpu());
 
@@ -145,21 +149,93 @@ fn hdr_pictures_never_take_the_gpu_path() {
     assert!(Encoding::may_draw_on_gpu(false));
 }
 
-/// Failed opens in a row: the destinations shown as retrying from the third; the
-/// next open that works says it is over and starts the count again.
+/// Failures in a row, opens and encodes alike, count until a picture comes out: an encoder
+/// that opens and then fails on every picture is no encoder either.
 #[test]
-fn failed_opens_are_counted_until_one_works() {
+fn failures_are_counted_until_a_picture_comes_out() {
     let mut e = Encoding::new();
-    assert!(!e.open_failed());
-    assert!(!e.open_failed());
-    assert!(e.open_failed());
-    assert!(e.open_failed());
-    assert!(e.opened(false, true), "the trouble is over");
-    assert!(!e.opened(false, true));
-    assert!(!e.open_failed());
-    // A 10-bit open that works ends it too.
-    assert!(e.opened(true, false));
-    assert!(e.on_cpu(), "the 8-bit side kept");
+    assert!(!e.failed());
+    e.opened(false, true);
+    assert!(!e.failed());
+    e.opened(false, true);
+    assert!(e.failed());
+    assert!(e.failed());
+    assert!(e.picture_out(), "the trouble is over");
+    assert!(!e.picture_out());
+    assert!(!e.failed());
+    // The GPU's encoder given up for the CPU's: that one has its own tries.
+    let mut e = Encoding::new();
+    e.opened(false, false);
+    for _ in 0..2 {
+        assert!(!e.eight_bit_encode_failed(true));
+        assert!(!e.failed());
+    }
+    assert!(e.eight_bit_encode_failed(true));
+    assert!(!e.failed());
+}
+
+/// A video encoder that fails on every picture, or gives one out for each.
+struct Fake {
+    works: bool,
+}
+
+impl VideoEncoder for Fake {
+    fn encode(
+        &mut self,
+        _planes: &[Plane],
+        _layout: Fourcc,
+        pts: i64,
+        _force_keyframe: bool,
+    ) -> std::io::Result<Vec<Encoded>> {
+        if !self.works {
+            return Err(std::io::Error::other("the GPU is gone"));
+        }
+        Ok(vec![Encoded {
+            data: vec![1],
+            keyframe: true,
+            extra: Vec::new(),
+            pts: Some(pts),
+        }])
+    }
+}
+
+/// A live recording whose encoder is lost says so, and is live again with the first
+/// picture; an ended one keeps its own state. The encoder is opened again after a wait, not
+/// for each picture.
+#[test]
+fn a_live_recording_without_an_encoder_isnt_shown_live() {
+    let settings = StreamSettings::default();
+    let live = testing::recording("/nowhere/a.mp4".into(), &settings);
+    let failed = testing::recording("/nowhere/b.mp4".into(), &settings);
+    live.set(State::Live);
+    failed.set(State::Failed("the disk is full".into()));
+    let g = testing::group(vec![live.clone(), failed.clone()]);
+    let mut st = EncodeState::new(1);
+    let picture = |st: &mut EncodeState, works: bool| {
+        st.enc.opened(false, true);
+        st.venc = Some((Box::new(Fake { works }), (4, 2), 6_000_000));
+        g.encode_picture(st, &frame(), (4, 2), 0, true);
+    };
+    for _ in 0..2 {
+        picture(&mut st, false);
+        assert!(st.venc.is_none(), "to be opened again");
+        assert!(st.retry_at.is_none(), "at once, the first times");
+        assert_eq!(live.status().state, State::Live);
+    }
+    picture(&mut st, false);
+    assert_eq!(live.status().state, State::Retrying("no encoder".into()));
+    assert!(st.retry_at.is_some_and(|t| t > Instant::now()));
+    // Its own connection's changes meanwhile don't hide it.
+    live.set(State::Connecting);
+    assert_eq!(live.status().state, State::Retrying("no encoder".into()));
+    live.set(State::Live);
+    assert_eq!(
+        failed.status().state,
+        State::Failed("the disk is full".into())
+    );
+    picture(&mut st, true);
+    assert_eq!(live.status().state, State::Live);
+    assert!(st.retry_at.is_none());
 }
 
 /// Pictures whose stamps step back (the site clock came or went) carry the output's

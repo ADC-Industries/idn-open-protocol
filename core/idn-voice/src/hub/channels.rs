@@ -81,7 +81,15 @@ impl Hub {
         // (The store, the budget and the running settings under one lock, so two saves
         // at once leave all three agreeing.)
         let _admin = self.admin.lock_ok();
+        self.may_save_settings()?;
         self.store.put_settings(&s)?;
+        self.apply_settings(s);
+        *self.settings_error.lock_ok() = None;
+        Ok(())
+    }
+
+    /// The running hub on settings `s`. (Under `admin`.)
+    pub(super) fn apply_settings(&self, s: Settings) {
         self.budget.set_limit(s.frame_budget_mb as u64 * 1_000_000);
         let link = s.link;
         let mut st = self.st.lock_ok();
@@ -108,8 +116,6 @@ impl Hub {
         {
             self.link_changed.send_modify(|n| *n += 1);
         }
-        drop(st);
-        Ok(())
     }
 
     /// Whether any sound may come as datagrams now (the settings or a channel changed).
@@ -462,10 +468,8 @@ impl Hub {
                     t.rec = None;
                 }
                 tr.end_ms = now_ms();
-                self.store.put_transmission_when_recorded(move || {
-                    let frames = file.wait();
-                    (frames > 0).then_some(Transmission { frames, ..tr })
-                });
+                self.store
+                    .put_transmission_when_recorded(move || talk::kept(tr, file.wait()));
             }
         }
         let s = &st.sessions[&id];
@@ -570,10 +574,14 @@ mod tests {
         let h2 = hub.clone();
         let t = std::thread::spawn(move || h2.put_settings(s));
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(hub.store.settings().plain_handsets, was, "the store waits");
+        assert_eq!(
+            hub.store.settings().unwrap().plain_handsets,
+            was,
+            "the store waits"
+        );
         drop(under_way);
         t.join().unwrap().unwrap();
-        assert_eq!(hub.store.settings().plain_handsets, !was);
+        assert_eq!(hub.store.settings().unwrap().plain_handsets, !was);
         assert_eq!(hub.settings().plain_handsets, !was);
     }
 }

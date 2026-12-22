@@ -170,6 +170,10 @@ const FACTS_FILE: &str = "facts.json";
 /// other sites: no longer read, removed at the open ([`remove_old_sync`]).
 const OLD_SYNC: [&str; 2] = ["sync.json", "sync-incoming"];
 
+/// The facts of a copy of the library (a backup's) put in the library's [`META_DIR`] while
+/// it is open: taken in and removed by [`LibraryServer::sidecars_changed`].
+const COPY_FACTS_FILE: &str = "facts.copy.json";
+
 /// [`OLD_SYNC`] removed from the library at `dir`, said once in the log when there was
 /// any.
 fn remove_old_sync(dir: &Path) {
@@ -218,29 +222,32 @@ pub const UPLOADS_DIR: &str = "uploads";
 /// The prober's facts kept in the library at `dir` ([`FACTS_FILE`]), by id: (size,
 /// mtime, facts). One that can't be read is set aside and said, not saved over.
 fn load_facts(dir: &Path) -> BTreeMap<String, (u64, u64, Value)> {
-    idn_common::fsutil::load_saved(&dir.join(META_DIR).join(FACTS_FILE), |b| {
-        serde_json::from_slice::<Value>(b).ok()
-    })
-    .unwrap_or_else(|why| {
-        idn_open_protocol::log::log(&format!("library: {why}"));
-        None
-    })
-    .and_then(|v| v.as_object().cloned())
-    .map(|m| {
-        m.into_iter()
-            .filter_map(|(id, f)| {
-                Some((
-                    id,
-                    (
-                        f["size"].as_u64()?,
-                        f["mtime"].as_u64()?,
-                        f["facts"].clone(),
-                    ),
-                ))
-            })
-            .collect()
-    })
-    .unwrap_or_default()
+    facts_in(&dir.join(META_DIR).join(FACTS_FILE))
+}
+
+/// The facts in `file` ([`load_facts`]).
+fn facts_in(file: &Path) -> BTreeMap<String, (u64, u64, Value)> {
+    idn_common::fsutil::load_saved(file, |b| serde_json::from_slice::<Value>(b).ok())
+        .unwrap_or_else(|why| {
+            idn_open_protocol::log::log(&format!("library: {why}"));
+            None
+        })
+        .and_then(|v| v.as_object().cloned())
+        .map(|m| {
+            m.into_iter()
+                .filter_map(|(id, f)| {
+                    Some((
+                        id,
+                        (
+                            f["size"].as_u64()?,
+                            f["mtime"].as_u64()?,
+                            f["facts"].clone(),
+                        ),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Drop for LibraryServer {

@@ -355,10 +355,8 @@ impl Hub {
         for (mut tr, file) in t.recordings.into_iter().zip(rec.finish()) {
             debug_assert_eq!(tr.id, file.id());
             tr.end_ms = end;
-            self.store.put_transmission_when_recorded(move || {
-                let frames = file.wait();
-                (frames > 0).then_some(Transmission { frames, ..tr })
-            });
+            self.store
+                .put_transmission_when_recorded(move || kept(tr, file.wait()));
         }
     }
 
@@ -583,6 +581,22 @@ impl Hub {
     }
 }
 
+/// The entry of a talk's recording whose file holds `w`: none for a file with nothing in
+/// it. One cut short ends where its sound does.
+pub(super) fn kept(t: Transmission, w: record::Written) -> Option<Transmission> {
+    let end_ms = if w.cut_short {
+        t.end_ms.min(t.start_ms + i64::from(w.end_ms))
+    } else {
+        t.end_ms
+    };
+    (w.frames > 0).then_some(Transmission {
+        frames: w.frames,
+        end_ms,
+        cut_short: w.cut_short,
+        ..t
+    })
+}
+
 /// A talk's latency mode (§V.8): its channel's (its own, else the site's); the site's for
 /// an all-call, a call or a talk to a person. It sets the frame length the talker codes
 /// in (at the talk's start) and whether its sound goes as datagrams (as it is now).
@@ -607,5 +621,33 @@ fn target_json(st: &State, t: &Target) -> Value {
         Target::All => json!({"all": true}),
         Target::User(n) => json!({"user": n}),
         Target::Call(c) => json!({"call": c}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recording cut short is listed as such, as long as what its file holds; a whole
+    /// one as long as the talk; one whose file holds nothing isn't listed.
+    #[test]
+    fn a_recording_cut_short_is_listed_as_long_as_its_sound() {
+        let talk = || Transmission {
+            id: 1,
+            start_ms: 10_000,
+            end_ms: 70_000,
+            ..Transmission::default()
+        };
+        let file = |frames, cut_short| record::Written {
+            frames,
+            end_ms: 4000,
+            cut_short,
+        };
+        let t = kept(talk(), file(200, true)).unwrap();
+        assert_eq!((t.frames, t.end_ms, t.cut_short), (200, 14_000, true));
+        assert_eq!(serde_json::to_value(&t).unwrap()["cut_short"], true);
+        let t = kept(talk(), file(3000, false)).unwrap();
+        assert_eq!((t.frames, t.end_ms, t.cut_short), (3000, 70_000, false));
+        assert!(kept(talk(), file(0, true)).is_none());
     }
 }

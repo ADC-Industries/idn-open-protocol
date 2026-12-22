@@ -258,8 +258,8 @@ fn an_export_goes_through_the_list() {
     );
 }
 
-/// An export is of the list as it was when asked for: an edit made after doesn't change
-/// it (the list is taken then).
+/// An export is of the list as it was when asked for: an edit made while it waits
+/// doesn't change it (the list is taken then).
 #[test]
 fn an_export_takes_the_list_as_it_was_asked_for() {
     let root = TempDir::new("mixer-edit-export-then");
@@ -268,14 +268,48 @@ fn an_export_takes_the_list_as_it_was_asked_for() {
     c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
     c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
         .unwrap();
+    // (An export begins once the change of the desk under way is done.)
+    let turn = c.shared.editing.lock_ok();
     let id = c.render(&json!({"what": "tracks"})).unwrap();
     c.edit_undo(1).unwrap();
+    drop(turn);
     let last = ended(&c, &id);
     assert_eq!(last["ok"], true, "{last}");
     assert_eq!(
         (&last["seconds"], &last["edit_rev"]),
         (&json!(2.0), &json!(1))
     );
+}
+
+/// While an export of a recording runs, its edit lists are not changed: each change is
+/// refused, saying why, and the list stays as it is; reading goes on. An export of
+/// another recording refuses nothing of it.
+#[test]
+fn an_edit_is_refused_while_the_recording_is_exported() {
+    let root = TempDir::new("mixer-edit-exported");
+    let dir = recording(root.path(), "Service", [ramp(0), ramp(7)], &[]);
+    let c = offline(root.path(), &dir);
+    c.edit_open_in(Some("podcast"), Some(Store::Local)).unwrap();
+    c.edit_ops(&cut(SECOND, 2 * SECOND), None, None, None)
+        .unwrap();
+    let was = c.edit_get(None, None, None, None).unwrap();
+    let running = render::Running::begin(&c.shared, &dir);
+    for refused in [
+        c.edit_ops(&cut(0, SECOND / 2), None, None, None).err(),
+        c.edit_undo(1).err(),
+        c.edit_redo(1).err(),
+        c.edit_rename("podcast", "radio").err(),
+        c.edit_delete("podcast").err(),
+        c.edit_store("podcast", Store::Library, false).err(),
+    ] {
+        assert_eq!(refused.as_deref(), Some(render::EDIT_BUSY));
+    }
+    assert_eq!(c.edit_get(None, None, None, None).unwrap(), was);
+    drop(running);
+    let other = render::Running::begin(&c.shared, &root.path().join("Other"));
+    c.edit_undo(1).unwrap();
+    drop(other);
+    c.edit_redo(1).unwrap();
 }
 
 /// The mix moves of an export are read through the list it is made through, whichever

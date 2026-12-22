@@ -1,18 +1,21 @@
 //! A restore into an open media library ([`LibraryHost`]): what it replaces goes to the
 //! library's trash, a file comes in at a place free among the library's items, and the
-//! copy's items come back as themselves (their ids, titles, tags and sets) from the
-//! index the copy carries. The library's own folder is not restored: the open library
-//! writes it.
+//! copy's items and recordings come back as themselves (their ids, titles, tags,
+//! programs' data and sets) from the index the copy carries, with their transcripts,
+//! thumbnails, preview copies and facts. The rest of the library's own folder is not
+//! restored: the open library writes it.
 
-use super::{Host, Mode, Plain};
+use super::{Host, Mode, Plain, local_path};
 use idn_library::server::LibraryServer;
+use idn_library::{recording, transcripts};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
 
 /// What a restore of a library leaves out, beside what its backup leaves out: the
 /// library's own folder (its index, trash and what it keeps per item), which the open
-/// library writes itself.
+/// library writes itself. (What the copy keeps there per item comes back with the items
+/// all the same: [`Host::side_files`].)
 pub const LIBRARY_SKIP: &[&str] = &["/.library/**"];
 
 /// [`LIBRARY_SKIP`], each recording being written in `library` now (one being made is
@@ -48,10 +51,18 @@ impl<'a> LibraryHost<'a> {
 impl Host for LibraryHost<'_> {
     /// The item at `path` to the trash; when the copy's file takes its place, only its
     /// file (under an id of its own), the item kept for the file coming. A file the
-    /// library has no item for is put aside as in a plain folder.
+    /// library has no item for is put aside as in a plain folder; one gone already (an
+    /// item attached to another goes to the trash with it) is done.
     fn aside(&self, path: &str, coming: bool) -> io::Result<()> {
         let Some(id) = self.library.id_at(path) else {
-            return self.plain.aside(path, coming);
+            let gone = local_path(self.library.dir(), path)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            return if gone {
+                Ok(())
+            } else {
+                self.plain.aside(path, coming)
+            };
         };
         if coming {
             self.library.put_aside(path, &self.by).map(|_| ())
@@ -83,6 +94,38 @@ impl Host for LibraryHost<'_> {
             .into_iter()
             .map(|(path, time, _)| (path, time))
             .collect()
+    }
+
+    /// A recording's files together: its manifest first (its folder is a recording from
+    /// then on, not a folder of sounds), its transcripts last (they are of its sound,
+    /// taken for stale while it isn't here).
+    fn order(&self, path: &str) -> String {
+        let mut parts = path.splitn(3, '/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(top), Some(name), Some(file)) if top == recording::FOLDER => {
+                let turn = if file == recording::SESSION {
+                    0
+                } else if file.starts_with(&format!("{}/", transcripts::RECORDING_DIR)) {
+                    2
+                } else {
+                    1
+                };
+                format!("{top}/{name}/{turn}{file}")
+            }
+            _ => path.to_owned(),
+        }
+    }
+
+    fn side_file(&self, path: &str) -> bool {
+        LibraryServer::is_side_file(path)
+    }
+
+    fn side_files(&self, index: &Value, there: &[String]) -> Vec<(String, String)> {
+        self.library.side_files_wanted(index, there)
+    }
+
+    fn side_files_done(&self) {
+        self.library.sidecars_changed();
     }
 
     fn end(&self) {
@@ -360,7 +403,7 @@ mod tests {
                 "title": "Lost", "tags": [], "kind": "sound"},
         ]});
         put(&base, ".library/index-readable.json", &index.to_string(), 1);
-        // Lost here since, for good: not in the trash, not kept aside by its id.
+        // Deleted here since: in the trash.
         s.delete(&lost, "ann", None).unwrap();
         let stop = AtomicBool::new(false);
 
@@ -405,8 +448,11 @@ mod tests {
         );
         assert!(s.id_of("a/only.wav").is_none() && !dir.join("a/only.wav").exists());
         // The trash: the item only here under its id, the file replaced under another,
-        // and the one deleted before (the copy's doesn't take a trashed item's id).
+        // and the one deleted before under another too (the copy's is that item again).
+        assert_eq!(s.id_of("a/lost.wav"), Some(lost.clone()));
+        assert_eq!(s.item(&lost).unwrap().title, "Lost");
         let trash = s.trash().to_string();
+        assert!(!trash.contains(&lost), "{trash}");
         assert!(trash.contains(&only), "{trash}");
         assert!(trash.contains("cloud restore"), "{trash}");
         assert!(!dir.join(".replaced").exists());
@@ -421,5 +467,226 @@ mod tests {
         )
         .unwrap();
         assert_eq!((done.fetched, done.aside), (0, 0), "{:?}", done.failed);
+    }
+
+    /// The library at `dir` copied to `dest` as its nightly copy is, its readable index
+    /// with it.
+    fn back_up(dir: &Path, dest: &Path) {
+        std::fs::create_dir_all(dest).unwrap();
+        crate::backup::put_readable_index(dir, idn_library::index::readable_index(dir));
+        let remote = ask(dest, dir, Mode::Merge).remote;
+        crate::own::sync(
+            crate::own::place(&remote).unwrap().unwrap().as_ref(),
+            &crate::own::Limiter::new(""),
+            dir,
+            &crate::own::Filter::new(crate::LIBRARY_EXCLUDE),
+            "IDN/library/box",
+            "2030-01-02/030405",
+            50,
+            &mut crate::own::Sent::default(),
+            &mut |_| false,
+        )
+        .unwrap();
+    }
+
+    /// Request `op` of the library `s` with `v`'s fields.
+    fn op(s: &LibraryServer, op: &str, mut v: Value) -> Value {
+        v["op"] = json!(op);
+        s.local(&v).unwrap()
+    }
+
+    /// An item deleted here since the copy, and one moved: each comes back as itself, with
+    /// its title, tags, programs' data and place in its set. (Moved: when replacing, where
+    /// what is only here goes to the trash.)
+    #[test]
+    fn a_deleted_and_a_moved_item_come_back_as_themselves() {
+        for mode in [Mode::Merge, Mode::Replace] {
+            let d = idn_common::testing::TempDir::new("idn-cloud-restore-same-item");
+            let (dir, dest) = (d.join("library"), d.join("dest"));
+            put(&dir, "a/gone.wav", "it was deleted", 700_000);
+            put(&dir, "a/moved.wav", "it was moved", 700_100);
+            put(&dir, "a/kept.wav", "it stays", 700_200);
+            let s = LibraryServer::open(&dir, "Lib").unwrap();
+            let gone = s.id_of("a/gone.wav").unwrap();
+            let moved = s.id_of("a/moved.wav").unwrap();
+            for (id, title) in [(&gone, "Gone"), (&moved, "Moved")] {
+                s.set_info(id, title, &["sunday".into()]).unwrap();
+                op(
+                    &s,
+                    "item_data",
+                    json!({"id": id, "holder": "show", "data": {"cue": title}}),
+                );
+            }
+            let set = op(&s, "set_make", json!({"name": "Sunday"}))["id"].clone();
+            op(
+                &s,
+                "set_items",
+                json!({"id": set, "how": "set", "ids": [gone, moved]}),
+            );
+            back_up(&dir, &dest);
+            s.delete(&gone, "ann", None).unwrap();
+            let mut back = vec![(&gone, "a/gone.wav", "Gone")];
+            if mode == Mode::Replace {
+                s.move_item(&moved, "b", None).unwrap();
+                back.push((&moved, "a/moved.wav", "Moved"));
+            }
+            let done = run(
+                &d.join("work"),
+                &ask(&dest, &dir, mode),
+                &LibraryHost::new(&s, "cloud restore"),
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert!(done.failed.is_empty(), "{:?}", done.failed);
+            assert_eq!(done.fetched, back.len() as u64);
+            for (id, path, title) in back {
+                assert_eq!(s.id_of(path).as_ref(), Some(id), "{mode:?}");
+                let it = s.item(id).unwrap();
+                assert_eq!((it.title.as_str(), it.tags), (title, vec!["sunday".into()]));
+                let copy = idn_library::index::readable_index(&dir).unwrap();
+                let copy: Value = serde_json::from_str(&copy).unwrap();
+                let items = copy["items"].as_array().unwrap();
+                let e = items.iter().find(|e| e["id"] == json!(id)).unwrap();
+                assert_eq!(e["data"]["show"]["cue"], title);
+            }
+            assert_eq!(
+                op(&s, "sets", json!({ "id": set }))["items"],
+                json!([gone, moved])
+            );
+            // What was here is in the trash still, under an id of its own.
+            assert!(s.trash().to_string().contains("a/gone.wav"));
+        }
+    }
+
+    /// A recording lost here comes back as itself, its title, tags, programs' data and
+    /// place in its set with it, and its transcripts; a sound item with its transcript
+    /// and thumbnail. A restore stopped before those goes on with them the next time, and
+    /// the copy keeps them meanwhile.
+    #[test]
+    fn a_recording_comes_back_as_itself_with_what_is_kept_beside_it() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-recording");
+        let (dir, dest) = (d.join("library"), d.join("dest"));
+        let session = json!({"rate": 48_000, "tracks": [
+            {"channel": 1, "name": "Vox", "input": 1, "file": "01 Vox.wav"}]})
+        .to_string();
+        put(&dir, "Recordings/Easter/01 Vox.wav", "the voice", 700_000);
+        put(&dir, "Recordings/Easter/session.json", &session, 700_010);
+        // (Of a track that isn't there: never taken for stale.)
+        let words = "Recordings/Easter/Transcripts/track-7.en.json";
+        put(&dir, words, r#"{"text": "risen", "of": {}}"#, 700_020);
+        put(&dir, "talk.wav", "the talk", 700_030);
+        put(&dir, "stays.wav", "it stays", 700_040);
+        put(&dir, "stays too.wav", "it stays too", 700_050);
+        put(&dir, "stays also.wav", "it stays also", 700_050);
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let rec = s.id_of("Recordings/Easter").unwrap();
+        let talk = s.id_of("talk.wav").unwrap();
+        s.set_info(&rec, "Easter morning", &["easter".into()])
+            .unwrap();
+        op(
+            &s,
+            "item_data",
+            json!({"id": rec, "holder": "show", "data": {"cue": 7}}),
+        );
+        let set = op(&s, "set_make", json!({"name": "Easter"}))["id"].clone();
+        op(
+            &s,
+            "set_items",
+            json!({"id": set, "how": "set", "ids": [talk, rec]}),
+        );
+        let transcript = format!(".library/transcripts/{talk}.en.json");
+        let text = json!({"language": "en", "model": "small", "made_ms": 1, "text": "hello",
+            "segments": [], "of": {"id": talk, "size": 8, "modified": 700_030}})
+        .to_string();
+        put(&dir, &transcript, &text, 700_060);
+        let thumb = idn_library::thumb_file(&dir, &talk);
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::fs::write(&thumb, "a picture").unwrap();
+        back_up(&dir, &dest);
+
+        // The recording deleted; the talk's file lost with what was kept of it.
+        s.delete(&rec, "ann", None).unwrap();
+        for f in [&dir.join("talk.wav"), &dir.join(&transcript), &thumb] {
+            std::fs::remove_file(f).unwrap();
+        }
+        s.rescan();
+        let owed = d.join("owed.json");
+        let mut a = ask(&dest, &dir, Mode::Merge);
+        a.owed = Some(owed.clone());
+        let host = LibraryHost::new(&s, "cloud restore");
+        // Stopped once the files are here, before what is kept per item.
+        let stop = AtomicBool::new(false);
+        let done = run(&d.join("work"), &a, &host, &stop, &mut |p| {
+            if p.file.starts_with(".library/") {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+        assert!(done.stopped && done.owed > 0, "{done:?}");
+        assert_eq!((done.fetched, done.side_files), (4, 0), "{done:?}");
+        let rules = crate::restore::owed_rules(&owed);
+        assert!(rules.contains(&format!("/{transcript}")), "{rules:?}");
+        // Run again: only what was left.
+        let stop = AtomicBool::new(false);
+        let done = run(&d.join("work"), &a, &host, &stop, &mut |_| {}).unwrap();
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        assert_eq!((done.fetched, done.side_files, done.owed), (0, 2, 0));
+        assert_eq!(done.to_json()["side_files"], 2);
+        assert!(!owed.exists());
+
+        assert_eq!(s.id_of("Recordings/Easter"), Some(rec.clone()));
+        let it = s.item(&rec).unwrap();
+        assert_eq!(
+            (it.title.as_str(), it.tags),
+            ("Easter morning", vec!["easter".into()])
+        );
+        assert_eq!(s.id_of("talk.wav"), Some(talk.clone()));
+        assert_eq!(
+            op(&s, "sets", json!({ "id": set }))["items"],
+            json!([talk, rec])
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(words)).unwrap(),
+            r#"{"text": "risen", "of": {}}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&transcript)).unwrap(),
+            text
+        );
+        assert_eq!(std::fs::read(&thumb).unwrap(), b"a picture");
+        let copy = idn_library::index::readable_index(&dir).unwrap();
+        let copy: Value = serde_json::from_str(&copy).unwrap();
+        let items = copy["items"].as_array().unwrap();
+        let e = items.iter().find(|e| e["id"] == json!(rec)).unwrap();
+        assert_eq!(e["data"]["show"]["cue"], 7);
+    }
+
+    /// A recording's manifest comes first, its transcripts last; other files as they were.
+    #[test]
+    fn a_recordings_files_come_in_an_order_that_keeps_it_one() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-order");
+        let s = LibraryServer::open(&d.join("library"), "Lib").unwrap();
+        let host = LibraryHost::new(&s, "test");
+        let mut files = [
+            "Recordings/A/01.wav",
+            "Recordings/A/Transcripts/mix.en.json",
+            "Recordings/A/session.json",
+            "Recordings/B/01.wav",
+            "Recordings/B/session.json",
+            "a.wav",
+        ];
+        files.sort_by_cached_key(|f| host.order(f));
+        assert_eq!(
+            files,
+            [
+                "Recordings/A/session.json",
+                "Recordings/A/01.wav",
+                "Recordings/A/Transcripts/mix.en.json",
+                "Recordings/B/session.json",
+                "Recordings/B/01.wav",
+                "a.wav",
+            ]
+        );
     }
 }

@@ -248,4 +248,6 @@ pub struct InputName {
     pub id: u32,
     pub label: String,
     pub scene: bool,
+    /// What the saved files know it by.
+    pub(crate) uid: String,
 }

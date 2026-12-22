@@ -213,6 +213,10 @@ fn samples() -> Vec<(&'static str, Value)> {
         ),
         ("iso_add", json!({"input": 1, "split_s": 600})),
         (
+            "address_whole",
+            json!({"input": "Names", "at": "/source/title/data/from"}),
+        ),
+        (
             "add_mix",
             json!({"format": "1080x1920", "name": "Vertical"}),
         ),
@@ -325,7 +329,12 @@ fn stream_add_takes_its_typed_keys_and_no_others() {
         floor_mbps: Some(2.0),
     };
     let body = c.body();
-    let typed: BTreeSet<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    let typed: BTreeSet<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     let listed: BTreeSet<&str> = STREAM_ADD_FIELDS.iter().copied().collect();
     assert_eq!(typed, listed, "STREAM_ADD_FIELDS and Command::StreamAdd");
     let check = |v: Value| known_fields("stream_add", &v, STREAM_ADD_FIELDS, STREAM_ADD_HINTS);
@@ -340,7 +349,10 @@ fn stream_add_takes_its_typed_keys_and_no_others() {
         Err("unknown field `width`: give the picture size as \"size\": \"1280x720\"".into())
     );
     let e = check(json!({"url": "srt://x", "colour": "red"})).unwrap_err();
-    assert!(e.starts_with("unknown field `colour`: stream_add takes url, file,"), "{e}");
+    assert!(
+        e.starts_with("unknown field `colour`: stream_add takes url, file,"),
+        "{e}"
+    );
 }
 
 #[test]

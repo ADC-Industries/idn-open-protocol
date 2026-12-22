@@ -10,10 +10,12 @@
 //!   as plain files under their paths. rclone is started on the archive's thread, not as
 //!   the library opens; until it answers (and while a folder's share isn't mounted, or the
 //!   folder isn't there) the archive waits as for any bucket that doesn't answer.
-//! - **Where**: the object's key is `PREFIX/LIBRARY/PATH` (the item's path in the library
-//!   when it was archived), the file as it is under its own name: the bucket is readable
-//!   without IDN. The key is kept with the item: a move in the library leaves the object
-//!   where it is. A recording's sound files go each under `PREFIX/LIBRARY/PATH/FILE`.
+//! - **Where**: the object's key is `PREFIX/LIBRARY/FOLDER/NAME (ID).EXT` (the item's path
+//!   in the library when it was archived, and its id), the file as it is: the bucket is
+//!   readable without IDN, and an item archived from a place another was archived from
+//!   before never takes that one's object. The key is kept with the item: a move in the
+//!   library leaves the object where it is. A recording's sound files go each under
+//!   `PREFIX/LIBRARY/PATH (ID)/FILE`.
 //! - **Reading**: a play link or a ranged read streams from the bucket through the
 //!   library, ranges of at most [`crate::proxy::CHUNK`] fetched as asked with a small
 //!   cache read ahead ([`ArchivedSource`]). A fetch over the file channel (a recording's
@@ -620,9 +622,11 @@ impl ArchiveSettings {
         Ok(Some(s))
     }
 
-    /// The key of the item at library path `path` in a library named `name`:
-    /// `PREFIX/LIBRARY/PATH` (no prefix: `LIBRARY/PATH`).
-    pub(crate) fn key_for(&self, name: &str, path: &str) -> String {
+    /// The key of the item `id` at library path `path` in a library named `name`:
+    /// `PREFIX/LIBRARY/FOLDER/NAME (ID).EXT` (no prefix: `LIBRARY/…`); of a `recording`
+    /// (a folder: its name has no ending) `PREFIX/LIBRARY/PATH (ID)`.
+    pub(crate) fn key_for(&self, name: &str, path: &str, id: &str, recording: bool) -> String {
+        let path = with_id(path, id, recording);
         let lib = if self.library.trim().is_empty() {
             name
         } else {
@@ -650,6 +654,31 @@ impl ArchiveSettings {
             format!("{prefix}/{lib}/{path}")
         }
     }
+}
+
+/// The longest an object's own name may be (bytes): a folder or a share takes 255, some of
+/// it left for what a store adds while it writes.
+const OBJECT_NAME_MOST: usize = 230;
+/// The longest a file's ending is (bytes) to be kept after the id: more isn't one.
+const ENDING_MOST: usize = 16;
+
+/// Library path `path` with ` (ID)` in its name: before its ending, or after a
+/// `folder`'s whole name. A name too long for that is cut short, never the id.
+fn with_id(path: &str, id: &str, folder: bool) -> String {
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((d, n)) => (format!("{d}/"), n),
+        None => (String::new(), path),
+    };
+    let (stem, ending) = match name.rsplit_once('.') {
+        Some((s, e)) if !folder && !s.is_empty() && e.len() <= ENDING_MOST => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    let tail = format!(" ({id}){ending}");
+    let mut most = OBJECT_NAME_MOST.saturating_sub(tail.len()).min(stem.len());
+    while !stem.is_char_boundary(most) {
+        most -= 1;
+    }
+    format!("{dir}{}{tail}", &stem[..most])
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1820,16 +1849,24 @@ impl LibraryServer {
             .ok_or_else(|| fail("no bucket set"))?;
         let busy = self.busy();
         let name = self.name.lock_ok().clone();
-        let (file, want) = {
+        let (file, want, key) = {
             let ix = self.index.lock_ok();
             let e = ix.get(id).ok_or_else(|| fail("no such item"))?;
             if let Some(why) = self.archive_refusal(&ix, e, &busy, None) {
                 return Err(JobError::Fail(why));
             }
             let file = ix.full(&e.path).ok_or_else(|| fail("no such folder"))?;
-            (file, e.clone())
+            // (Its own key, by its id. One that had this id before, given another in the
+            // trash since, may hold that key still: never sent over it.)
+            let recording = e.kind == crate::recording::KIND;
+            let mut key = set.key_for(&name, &e.path, &e.id, recording);
+            let mut n = 2;
+            while ix.holds_object(&key, &e.id) {
+                key = set.key_for(&name, &e.path, &format!("{}-{n}", e.id), recording);
+                n += 1;
+            }
+            (file, e.clone(), key)
         };
-        let key = set.key_for(&name, &want.path);
         // A recording: its sound files, each beside the others under its key.
         if want.kind == crate::recording::KIND {
             return self.archive_recording(&want, &file, &key, &set, &bucket, stop);

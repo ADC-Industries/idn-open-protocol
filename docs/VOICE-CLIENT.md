@@ -341,7 +341,9 @@ sorted), "from", "text", "time_ms", "handset", "from_id"}` (`handset` only when 
 handset sent it, `from_id` when a handset or a person did: `from` is then the name shown,
 `from_id` its key).
 **TRANSMISSION**: `{"id", "channel" (or none: a call or instant talk), "to" [keys],
-"from", "from_id", "start_ms", "end_ms", "frames", "handset"}`.
+"from", "from_id", "start_ms", "end_ms", "frames", "handset"}`, and `cut_short: true` where
+the recording's sound ends before the talk did (a full disk; left out otherwise; `end_ms`
+is where the sound ends).
 
 ### 4.3 Client → server
 
@@ -543,7 +545,9 @@ may be lost: §12.)
   link, one kind 1 frame): one byte
   `1`, then the packet (at most 4,000 bytes). Send packets as they are encoded, one every
   `frame_ms`. A talk that brings no packet for `talk_silence_s` (3 s; before its first,
-  `talk_first_s`, 10 s) is ended by the server (`talking` off, `no sound`).
+  `talk_first_s`, 10 s) is ended by the server (`talking` off, `no sound`), a channel's
+  talk source's too (its desk may be gone); only an IEM channel's feed goes on through
+  its source's silence.
 - **Receiving**: each binary message (on the link, each kind 1 frame's payload) is one
   frame:
 
@@ -596,8 +600,10 @@ dispatcher; `POST BASE/api/sos/{id}/ack`, with an optional body `{"by"}` where a
 acknowledges for a person): dispatch and the handset get `{"t": "sos_ack", "id", "by", "time_ms"}`. `GET
 BASE/api/sos` lists open alerts. Every alert is also kept, raised and acknowledged, for
 the site's `keep_days`: the recordings' timeline shows them (`GET BASE/api/markers`, §10),
-after a restart too (an alert's `id` above starts again at 1 with each start; the
-timeline's own `sos:N` does not).
+after a restart too. Alerts not acknowledged, last pressed within `sos_restore_h` (24
+hours), are open again after a restart: every dispatcher who connects gets them, they are
+sent again as any open one, and MQTT gets `sos_realert` with `restored: true`. Alert ids
+go on after the highest one kept.
 
 ## 10. The site's program: HTTP and MQTT
 
@@ -620,7 +626,7 @@ Administrators (a site user's session) or the API key:
 | `GET /api/people` | | [{`id`, `name`, `key`, `roles`, `channels`, `dispatch`, `talk_default`, `direct`, `since_ms`, `expires_ms`, `connected`}] |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed}`: see "Where recordings are kept" below) |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `people`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `stream_sound_dropped`, `sos`, `recordings` (`{store, waiting, waiting_bytes, last_error, uploaded, delete_failed}`: see "Recordings and backups" below), `store` (`{waiting, failing_since_ms, last_error, lost}`), `set_aside` (`{files, bytes, moved}`), `recordings_cut_short`, `settings_error` (text or null): see "When the store fails" below |
 | `GET /api/presence` | | the same |
 | `GET /api/recordings` | query, all optional: `since_ms`, `until_ms` (started from, and before), `channel` (id or name), `from_id` (who talked: `driver:…`, `handset:…`, `person:…` or a user's name), `handset` (id or name), `protected` (`1`: the protected ones only), `peaks` (`1`: each with its waveform), `limit` (200; at most 1000), `before_id` (only ids below it, for the next page back), `order` (`asc`, `desc`) | [TRANSMISSION + `duration_ms`, `loudness_db` (always there; `null` for silence or before it is worked out), and `bytes` (its file's size while its file is there, else its object's in the bucket); `object` (its key in the bucket) once it was sent there; `transcripts` (the languages of the transcripts kept of it, `[]` for none); `peaks` only with `peaks=1`]: the newest `limit` that match, oldest first; newest first with `order=desc` or `before_id` (page back with the last id you got). 400 for a channel name that isn't one |
 | `GET /api/recordings/{id}/sound` | `?format=raw` (optional) | the recording as an Ogg Opus file (`audio/ogg; codecs=opus`, `inline; filename="voice-ID.opus"`): a browser's `<audio>` or any player plays it. Sent as it is read, the whole file each time (no `Range`). `format=raw`: its Opus packets as stored, each a u16 LE length then the packet (`application/octet-stream`). Read from its file while there is one, else from the bucket. 404 for an unknown id, or a recording whose file and object are gone (or whose object is in a bucket no longer set); 502 when the bucket can't be read now |
@@ -657,7 +663,7 @@ MQTT on the site's broker (`idn/site/voice/…`):
 |---|---|
 | `presence` (retained) | `{"users", "handsets", "people", "time_ms"}` |
 | `messages/CHANNEL` | each MESSAGE in a channel |
-| `events` | `talk_start`/`talk_end`: `{"event", "from", "key", "handset", "target", "why", "time_ms"}`: `key` who talks for good, as `talkers` gives it (null for a guest or a program), `handset` its name (handsets only), `target` `{"channel", "channel_id"}` (the name as it is now and the id), `{"all": true}`, `{"user"}` or `{"call"}`, `why` (`talk_end`) as `talking`'s; `sos`, `sos_realert`: the SOS (§9) with `"event"`, its `position` and `text` as the handset sent them (null and empty when it sent none); `sos_ack`: `{"event", "id", "handset", "from", "by", "time_ms"}`; `transcript`: `{"event", "job", "id" (the recording), "language", "model", "state", "progress", "error", "by", "time_ms"}` when a job is queued, starts, every 2 s or so while it runs, and when it ends |
+| `events` | `talk_start`/`talk_end`: `{"event", "from", "key", "handset", "target", "why", "time_ms"}`: `key` who talks for good, as `talkers` gives it (null for a guest or a program), `handset` its name (handsets only), `target` `{"channel", "channel_id"}` (the name as it is now and the id), `{"all": true}`, `{"user"}` or `{"call"}`, `why` (`talk_end`) as `talking`'s; `sos`, `sos_realert`: the SOS (§9) with `"event"`, its `position` and `text` as the handset sent them (null and empty when it sent none; `restored: true` for one open again after a restart); `sos_ack`: `{"event", "id", "handset", "from", "by", "time_ms"}`; `transcript`: `{"event", "job", "id" (the recording), "language", "model", "state", "progress", "error", "by", "time_ms"}` when a job is queued, starts, every 2 s or so while it runs, and when it ends |
 
 These are Voice's own topics, to read: `idn/site/…` is the Site Manager's subtree and no
 client publishes there. Voice takes no commands over MQTT — a program posts a message,
@@ -789,6 +795,21 @@ made and sent). The file is written in Voice's folder as `export-….tmp` while 
 and sent, and removed after (one left by a stop is removed at the next start). Audited
 (`voice.recording.export`).
 
+**When the store fails.** A message, a recording's entry or an SOS record that the store
+can't take is kept and tried again (after 0.5 s, growing to 15 s). It is also saved to
+`voice/waiting.jsonl` and written at the next start. About 32 MB can wait: past it a text
+message is refused (its sender gets an error); recording entries and SOS records are kept
+up to twice that, then counted in `store.lost`. Meanwhile removing or protecting a
+recording answers 500, and a recording that isn't found may answer 500 instead of 404.
+
+A recording's file with no entry (a talk cut short by a crash, an older database put back)
+is moved to `voice/rec/unlisted/YYYY-MM-DD/` (UTC, the day it was set aside), not deleted.
+It is removed `keep_days` after that day. The action is audited
+(`voice.recordings.set_aside`); an empty file is deleted.
+
+The Site Manager's `GET /api/health` has the same states in `voice`, without the errors'
+texts, and names what is wrong in `voice.problems` (docs/HOSTING.md).
+
 **Transcripts.** A recording's speech written out, made only when asked (nothing is
 transcribed by itself), by the transcriber the host program gives Voice: whisper, run in
 a worker process at the lowest priority so it never takes the machine from the sound, one
@@ -851,7 +872,14 @@ those kept can still be read, searched and removed.
 ## 11. Settings
 
 `POST BASE/api/settings` with only the fields to change (each checked; 400 outside its
-range or for a name that isn't a setting); `GET` gives `{"settings", "users", "quic"}` (`quic`: where IDN's link is offered, as in `hello`, or `null`).
+range or for a name that isn't a setting); `GET` gives `{"settings", "users", "quic",
+"settings_error"}` (`quic`: where IDN's link is offered, as in `hello`, or `null`).
+
+While the site's settings can't be read, `settings_error` says why, Voice runs on the
+defaults, removes no recording by itself and tries again every 30 s (a `DELETE` of a
+recording still works). A `POST` then answers 409 unless it gives both `keep_days` and
+`listened_keep_days`: the save replaces all settings. A damaged record is kept beside the
+new one.
 
 | Setting | Default | Range | |
 |---|---|---|---|
@@ -873,6 +901,7 @@ range or for a name that isn't a setting); `GET` gives `{"settings", "users", "q
 | `auth_waiting_per_address` | 8 | 1–1000 | ... from one address (IPv6: per /64) |
 | `sos_merge_s` | 5 | 0–60 | SOS presses this close are one |
 | `sos_realert_s` | 30 | 0–3600 | an open SOS sent to dispatch again (0: never) |
+| `sos_restore_h` | 24 | 0–720 | after a restart, unacknowledged alerts last pressed within this many hours are open again (0: none) |
 | `talk_silence_s` | 3 | 1–60 | a talk without sound ends |
 | `talk_first_s` | 10 | 1–120 | ... before its first packet |
 | `jitter_start_ms` | 200 | 20–5000 | clients' jitter buffer to start |

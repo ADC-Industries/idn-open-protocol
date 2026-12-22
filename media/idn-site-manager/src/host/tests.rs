@@ -219,6 +219,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         to_hour: Some(5),
         limit: None,
         keep_days: None,
+        hold_back_percent: Some(80),
         overdue_days: Some(3),
         site: None,
         library: Some(true),
@@ -239,6 +240,8 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         (c["on"].as_bool(), c["library"].as_bool()),
         (Some(false), Some(true))
     );
+    assert_eq!(c["hold_back_percent"], 80);
+    assert_eq!(c["sign_in_error"], "");
     assert!(c["machines"].is_object() && c["machine"].is_string(), "{c}");
     // Checked as over HTTP: a bad hour, a copy now while it is off.
     let bad = SiteCommand::CloudBackup {
@@ -249,12 +252,20 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         to_hour: None,
         limit: None,
         keep_days: None,
+        hold_back_percent: None,
         overdue_days: None,
         site: None,
         library: None,
         recordings: None,
     };
     assert!(site.run("admin", &bad).unwrap_err().contains("0 to 23"));
+    let state = &site.api.as_ref().expect("its API serves").state;
+    for wrong in [serde_json::json!(101), serde_json::json!("half")] {
+        let e = state
+            .cloud_backup(&serde_json::json!({ "hold_back_percent": wrong }))
+            .unwrap_err();
+        assert!(e.contains("0 to 100"), "{e}");
+    }
     assert!(
         site.run("admin", &SiteCommand::CloudBackupNow {})
             .unwrap_err()
@@ -287,6 +298,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         to_hour: None,
         limit: None,
         keep_days: None,
+        hold_back_percent: None,
         overdue_days: None,
         site: None,
         library: None,
@@ -2373,6 +2385,159 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
     site.stop();
 }
 
+/// A site put back from a backup older than options its machines hold: a machine takes the
+/// restored site's options all the same, so what the restore switches off (every person's
+/// login tokens) is refused at the machine too.
+#[test]
+fn a_restored_sites_options_reach_a_machine_that_holds_newer_ones() {
+    use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, OptionScope, token};
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-restored-options");
+    let copy = idn_common::testing::TempDir::new("idn-sm-host-restored-options-copy");
+    let port = idn_common::testing::test_port();
+    let run = |restored: bool| {
+        start(
+            Config {
+                dir: dir.to_path_buf(),
+                passphrase: None,
+                discovery_port: port,
+                api_port: None,
+                announce: false,
+                open_new_site: Some(Duration::from_secs(60)),
+                password: None,
+                restored,
+                host: None,
+                voice: false,
+                link: None,
+            },
+            |_| {},
+        )
+        .expect("it starts")
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let site = run(false);
+    let ddir = idn_common::testing::TempDir::new("idn-sm-host-restored-options-dev");
+    let dev = Enrollment::start(EnrollmentConfig {
+        discovery_server: format!("127.0.0.1:{port}"),
+        state_dir: ddir.to_path_buf(),
+        name: "PC".into(),
+        role: DeviceRole::App,
+        passphrase: None,
+    })
+    .unwrap();
+    until("the machine asks to join", &|| {
+        !site.authority().pending().is_empty()
+    });
+    let id = site.authority().pending()[0].id;
+    site.authority().approve(id, None).unwrap();
+    until("the machine joined", &|| dev.creds().is_some());
+    site.stop();
+    // The backup, then ten changes more, which the machine holds.
+    idn_store::snapshot::copy_dir(dir.path(), copy.path(), &|_: &str, _| false, None).unwrap();
+    let site = run(false);
+    for n in 0..10 {
+        site.authority()
+            .set_option(&OptionScope::Site, "quality", &(50 + n).to_string())
+            .unwrap();
+    }
+    let newest = site.authority().options().version;
+    until("the machine holds the newest options", &|| {
+        dev.options().version == newest
+    });
+    assert_eq!(token::not_before(&dev.options(), "", "ann"), None);
+    site.stop();
+    // Put back.
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    std::fs::create_dir_all(dir.path()).unwrap();
+    idn_store::snapshot::copy_dir(copy.path(), dir.path(), &|_: &str, _| false, None).unwrap();
+    let site = run(true);
+    until("the machine takes the restored site's options", &|| {
+        token::not_before(&dev.options(), "", "ann").is_some()
+    });
+    assert!(dev.options().version > newest);
+    site.stop();
+}
+
+/// The site's options kept in memory, refused while told to (a full disk).
+#[derive(Default)]
+struct RefusingOptions {
+    refuse: AtomicBool,
+    kept: std::sync::Mutex<Option<idn_open_protocol::trust::SiteOptions>>,
+}
+
+impl idn_open_protocol::trust::OptionsStore for RefusingOptions {
+    fn load(&self) -> io::Result<Option<idn_open_protocol::trust::SiteOptions>> {
+        Ok(self.kept.lock_ok().clone())
+    }
+
+    fn save(&self, doc: &idn_open_protocol::trust::SiteOptions) -> io::Result<()> {
+        if self.refuse.load(Ordering::Relaxed) {
+            return Err(io::Error::other("the disk is full"));
+        }
+        *self.kept.lock_ok() = Some(doc.clone());
+        Ok(())
+    }
+}
+
+/// A password reset while the panel runs whose withdrawal of the administrator's tokens
+/// can't be written: tried again at the next looks until it is (a request's look, which
+/// has seen the new password, doesn't end it), with nobody who signed in with the new
+/// password signed out meanwhile.
+#[test]
+fn a_failed_withdrawal_after_a_password_reset_is_tried_again() {
+    use idn_open_protocol::trust::token;
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-reset-retry");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    crate::set_password(&dir, "first-password").unwrap();
+    let site = start(
+        Config {
+            dir: dir.to_path_buf(),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: Some(idn_common::testing::test_port()),
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            voice: false,
+            link: None,
+        },
+        |_| {},
+    )
+    .expect("it starts");
+    let options = Arc::new(RefusingOptions::default());
+    site.authority().keep_options_in(options.clone()).unwrap();
+    let nb = || token::not_before(&site.authority().options(), "", crate::users::ADMIN);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let old = state.sessions.create_for(crate::users::ADMIN);
+    options.refuse.store(true, Ordering::Relaxed);
+    crate::set_password(&dir, "second-password").unwrap();
+    state.sessions_follow_password();
+    assert!(!state.sessions.valid(Some(&old)), "signed out at once");
+    assert_eq!(nb(), None, "the withdrawal refused");
+    // Looked at again while it still fails: whoever signed in since stays so.
+    let new = state.sessions.create_for(crate::users::ADMIN);
+    state.sessions_follow_password();
+    state.follow_command_line();
+    assert_eq!(nb(), None);
+    assert!(state.sessions.valid(Some(&new)));
+    // Written again: withdrawn at the next look, once.
+    options.refuse.store(false, Ordering::Relaxed);
+    state.follow_command_line();
+    let withdrawn = nb();
+    assert!(withdrawn.is_some(), "withdrawn once it could be written");
+    state.follow_command_line();
+    assert_eq!(nb(), withdrawn, "not again");
+    assert!(state.sessions.valid(Some(&new)));
+    site.stop();
+}
+
 /// Stopped with machines connected, then started again on the same folder at once: the
 /// store is closed when `stop` returns (a host turning the site off and on).
 #[test]
@@ -2683,4 +2848,200 @@ fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
         .expect_err("another machine has joined");
     assert!(e.to_string().contains("machines have joined"), "{e}");
     b.stop();
+}
+
+/// A machine of the site as the cloud backup sees it on the link: what it was sent, and
+/// an answer listing its library's copy once it was sent a plan.
+#[derive(Default)]
+struct CloudMachine {
+    /// It holds a library with files.
+    library: bool,
+    sent: std::sync::Mutex<Vec<serde_json::Value>>,
+}
+
+impl CloudMachine {
+    fn sent(&self) -> Vec<serde_json::Value> {
+        self.sent.lock_ok().clone()
+    }
+}
+
+impl crate::machine_ops::LinkSide for CloudMachine {
+    fn online(&self, _fp: &str) -> bool {
+        true
+    }
+
+    fn request(
+        &self,
+        _fp: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        _timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        assert_eq!(kind, idn_cloud::LINK_CLOUD);
+        let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        let mut sent = self.sent.lock_ok();
+        sent.push(body);
+        let copy = sent.iter().find(|b| b["plan"].is_object()).map(|b| {
+            let p = &b["plan"];
+            let folder = format!(
+                "{}/library/{}",
+                p["folder"].as_str().unwrap(),
+                p["machine"].as_str().unwrap()
+            );
+            serde_json::json!({"program": "", "machine": p["machine"], "jobs": [
+                {"name": "library", "folder": folder, "running": false, "last_ok": 5,
+                    "last_error": "", "failed_at": 0, "retry_at": 0}]})
+        });
+        let answer = serde_json::json!({"backup": copy,
+            "has": {"library": self.library, "recordings": false},
+            "restore": {"running": null, "last": null}});
+        Ok((idn_link::wire::ST_OK, answer.to_string().into_bytes()))
+    }
+}
+
+/// A site whose cloud backup is on (into a folder), with one machine, `machine`: the
+/// site's folders, the site and the machine's fingerprint.
+fn with_cloud_backup(
+    name: &str,
+    machine: Arc<CloudMachine>,
+) -> (idn_common::testing::TempDir, Handle, String) {
+    let dir = idn_common::testing::TempDir::new(name);
+    let copies = dir.join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    let site = start(
+        Config {
+            dir: dir.join("site"),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: Some(idn_common::testing::test_port()),
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            voice: false,
+            link: None,
+        },
+        |_| {},
+    )
+    .expect("it starts");
+    let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    site.authority()
+        .enrol_approved(&key.spki(), "Stage PC", "app")
+        .unwrap();
+    let fp = site
+        .authority()
+        .devices()
+        .into_iter()
+        .find(|d| d.name == "Stage PC")
+        .expect("the machine joined")
+        .fingerprint;
+    let state = &site.api.as_ref().expect("its API serves").state;
+    *state.link_side.lock_ok() = Some(machine);
+    state
+        .cloud_backup(&serde_json::json!({"on": true, "folder": "Church",
+            "remote": {"kind": "folder", "path": copies}}))
+        .unwrap();
+    (dir, site, fp)
+}
+
+/// The site's cloud backup looked at again and again until `done`.
+fn cloud_until(site: &Handle, what: &str, done: &dyn Fn() -> bool) {
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "{what}");
+        state.cloud_poll();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A site put back without the key its cloud sign-in is sealed with (a site backup leaves
+/// it out): no machine is told to drop its plan, the copies' records stay, and it is said
+/// until the remote is set again.
+#[test]
+fn a_site_restored_without_its_cloud_key_leaves_the_machines_their_plans() {
+    let machine = Arc::new(CloudMachine {
+        library: true,
+        ..Default::default()
+    });
+    let (dir, site, _) = with_cloud_backup("idn-sm-cloud-no-key", machine.clone());
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let copies = || state.cloud_state()["copies"].clone();
+    cloud_until(&site, "the machine's copy is known", &|| {
+        copies().as_array().is_some_and(|c| c.len() == 1)
+    });
+    assert_eq!(state.cloud_state()["sign_in_error"], "");
+    let said = |over: bool| {
+        let (events, _, _) = state.watch.events.since(0);
+        events
+            .iter()
+            .filter(|(_, e)| {
+                e["event"] == "cloud_backup_sign_in_failed" && (e["over"] == true) == over
+            })
+            .count()
+    };
+    let before = machine.sent().len();
+    std::fs::remove_file(dir.join("site").join(idn_cloud::sealed::KEY_FILE)).unwrap();
+    cloud_until(&site, "the machine asked again, and it is said", &|| {
+        machine.sent()[before..].iter().any(|b| b["status"] == true) && said(false) > 0
+    });
+    let sent = machine.sent();
+    assert!(
+        sent.iter()
+            .all(|b| b.get("plan").is_none_or(|p| !p.is_null())),
+        "told to drop its plan: {sent:?}"
+    );
+    let c = copies();
+    assert_eq!(
+        (c[0]["last_ok"].as_u64(), c[0]["failing"].as_bool()),
+        (Some(5), Some(false))
+    );
+    let st = state.cloud_state();
+    assert_eq!(st["on"], true);
+    assert_ne!(st["sign_in_error"], "");
+    let e = state.cloud_backup_now().unwrap_err();
+    assert!(e.contains("set the remote again"), "{e}");
+    // Signed in again: over, once each.
+    state
+        .cloud_backup(&serde_json::json!({
+            "remote": {"kind": "folder", "path": dir.join("copies")}}))
+        .unwrap();
+    assert_eq!(state.cloud_state()["sign_in_error"], "");
+    cloud_until(&site, "its end said", &|| said(true) > 0);
+    assert_eq!((said(false), said(true)), (1, 1));
+    site.stop();
+}
+
+/// A machine that holds nothing is sent no plan, and is handed the sign-in with a restore
+/// alone; the answer to who asked says nothing of it.
+#[test]
+fn a_machine_with_nothing_is_handed_the_sign_in_with_its_restore() {
+    let machine = Arc::new(CloudMachine::default());
+    let (dir, site, fp) = with_cloud_backup("idn-sm-cloud-restore-new", machine.clone());
+    let state = &site.api.as_ref().expect("its API serves").state;
+    cloud_until(&site, "the machine told there is no plan for it", &|| {
+        machine
+            .sent()
+            .iter()
+            .any(|b| b.get("plan").is_some_and(serde_json::Value::is_null))
+    });
+    let answer = state
+        .cloud_backup_restore(&serde_json::json!({
+            "do": "start", "job": "library", "machine": fp, "mode": "merge"}))
+        .unwrap();
+    let copies = dir.join("copies").to_string_lossy().into_owned();
+    assert!(!answer.to_string().contains(&copies), "{answer}");
+    let sent = machine.sent();
+    let restores: Vec<_> = sent.iter().filter(|b| b["restore"].is_object()).collect();
+    assert_eq!(restores.len(), 1);
+    let plan = idn_cloud::Plan::from_json(&restores[0]["restore"]["plan"]).unwrap();
+    assert_eq!(plan.folder, "Church");
+    assert!(plan.machine.starts_with("Stage PC ("), "{}", plan.machine);
+    assert_eq!(plan.remote.to_json()["path"], copies);
+    assert!(
+        sent.iter().all(|b| !b["plan"].is_object()),
+        "a plan to keep: {sent:?}"
+    );
+    site.stop();
 }

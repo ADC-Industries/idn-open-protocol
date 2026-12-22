@@ -8,6 +8,7 @@
 //! the mirror as it grows (a recording still being made too). A recording being made on
 //! this machine is followed in place.
 
+mod kept;
 mod mirror;
 
 use super::NodeCore;
@@ -38,12 +39,23 @@ const UP_WITHIN: Duration = Duration::from_secs(20);
 /// How long it gets to end by itself when asked to stop.
 #[cfg(unix)]
 const END_WITHIN: Duration = Duration::from_secs(3);
+/// How long a discard waits for a send, or a desk's start or end, in the folders it is to
+/// remove before it is refused.
+const DISCARD_WAIT: Duration = Duration::from_secs(5);
 
 /// This machine's offline desk: none, the recording on its way here, the desk running,
 /// or why the last one asked for didn't start.
 #[derive(Default)]
 pub(crate) struct OfflineDesk {
     now: std::sync::Mutex<State>,
+    /// Held by the one fetch or mirror that works in the fetched recordings' folder: one
+    /// asked for as the last ends waits for that one's last send.
+    folders: Arc<std::sync::Mutex<()>>,
+    /// Held while room is made among the fetched recordings (their unsent work sent,
+    /// folders removed or renamed) and while unsent work is discarded.
+    moving: Arc<std::sync::Mutex<()>>,
+    /// The folders a desk or its mirror works in: none of them is discarded.
+    in_use: kept::InUse,
 }
 
 #[derive(Default)]
@@ -69,6 +81,9 @@ struct Fetch {
 
 /// The mirror a desk was started on: how it is doing, and what ends it (with the desk).
 struct Hold {
+    /// The library was away: the copy fetched before is played as it is, nothing is
+    /// mirrored, only what the desk makes is sent once the library is back.
+    away: bool,
     progress: Arc<mirror::Progress>,
     stop: Arc<AtomicBool>,
 }
@@ -84,6 +99,8 @@ struct Run {
     beside_live: bool,
     /// The mirror it plays, when the recording came from the site's library.
     mirror: Option<Hold>,
+    /// Its folder isn't discarded until the desk has ended.
+    _in_use: kept::Held,
     /// Keeps the thread that started it ([`spawn_held`]) until the desk has ended.
     _hold: std::sync::mpsc::Sender<()>,
 }
@@ -254,7 +271,9 @@ impl NodeCore {
     /// `{"recording": NAME | library item id, "start": true, "card_out"?, "block"?,
     /// "name"?}` starts one on the recording (the same recording again: the running
     /// one's answer; another while one runs: refused); `{"start": false}` stops it;
-    /// neither: how it is. `local`: asked by a program on this machine, which may name a
+    /// `{"discard": FOLDER | "all"}` removes unsent work for good, a folder as `unsent`
+    /// lists it or every one (the answer adds `"discarded"`, what was removed); none of
+    /// these: how it is. `local`: asked by a program on this machine, which may name a
     /// recording's folder by `path` too.
     ///
     /// The answer: `{"state": "none" | "fetching" | "running" | "failed", "recording",
@@ -266,7 +285,17 @@ impl NodeCore {
     /// `"missing"`?; failed: `"error"`. `missing`: the tracks the recording's manifest
     /// names that its source doesn't have (their files' names): the desk starts without
     /// them, at most [`mirror::MISSING_WAIT`] after the others are ready.
+    ///
+    /// In every state, `"unsent": [{"recording", "folder", "files"}]` when recordings
+    /// fetched here (but the one running) have mix versions or edit lists the library
+    /// doesn't have: they stay in that folder until it has, or until they are discarded.
     pub fn offline_desk(&self, v: &Value, local: bool) -> Result<Value, String> {
+        if let Some(which) = v.get("discard") {
+            if v.get("start").is_some() {
+                return Err("discard and start are two requests: ask one at a time".into());
+            }
+            return self.offline_desk_discard(which);
+        }
         match v["start"].as_bool() {
             None => Ok(self.offline_desk_now()),
             Some(false) => {
@@ -277,8 +306,78 @@ impl NodeCore {
         }
     }
 
-    /// How the offline desk is (a desk that ended by itself: failed, with its status).
+    /// How the offline desk is, and what the library doesn't have yet of what was made on
+    /// it before.
     fn offline_desk_now(&self) -> Value {
+        let mut v = self.offline_desk_state();
+        let running = v["folder"].as_str().map(PathBuf::from);
+        let left = kept::left_in(&fetched_root(self.state_dir()), running.as_deref());
+        if !left.is_empty() {
+            v["unsent"] = left.iter().map(kept::Left::json).collect();
+        }
+        v
+    }
+
+    /// Unsent work removed for good, with its folder: `which` a folder as `unsent` lists it,
+    /// or `"all"` for every one listed. Only what the list has at this moment is ever
+    /// removed; the running desk's folder is refused. One being sent, or whose desk is
+    /// starting or ending, is waited for ([`DISCARD_WAIT`]), then refused with nothing
+    /// removed. The answer: how the desk is, and `"discarded"`, what was removed as
+    /// `unsent` had it.
+    fn offline_desk_discard(&self, which: &Value) -> Result<Value, String> {
+        let folder = match which.as_str() {
+            Some("all") => None,
+            Some(f) if !f.is_empty() => Some(f),
+            _ => return Err("discard: a folder as `unsent` lists it, or \"all\"".into()),
+        };
+        let root = fetched_root(self.state_dir());
+        let until = Instant::now() + DISCARD_WAIT;
+        let done = loop {
+            let running = self.offline_desk_state()["folder"]
+                .as_str()
+                .map(PathBuf::from);
+            if let Some(_alone) = self.offline.moving.try_lock_ok()
+                && let Some(done) =
+                    kept::discard(&root, folder, running.as_deref(), &self.offline.in_use)?
+            {
+                break done;
+            }
+            if Instant::now() >= until {
+                return Err(
+                    "unsent work is being sent to the library, or an offline desk is starting or ending on it: nothing was discarded, ask again"
+                        .into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        for left in &done.gone {
+            self.log(&format!(
+                "offline desk on {:?}: unsent work discarded, {} file(s): {}",
+                left.recording,
+                left.files.len(),
+                left.files.join(", ")
+            ));
+            self.problem_events.emit(
+                "offline_desk_discarded",
+                "info",
+                "Mix versions or edit lists made on the offline desk that were not in the site's library were discarded on this machine.",
+                left.json(),
+            );
+        }
+        if !done.failed.is_empty() {
+            let why = done.failed.join("; ");
+            self.log(&format!(
+                "offline desk: unsent work not wholly discarded: {why}"
+            ));
+            return Err(format!("not wholly discarded: {why}"));
+        }
+        let mut v = self.offline_desk_now();
+        v["discarded"] = done.gone.iter().map(kept::Left::json).collect();
+        Ok(v)
+    }
+
+    /// The desk's state (a desk that ended by itself: failed, with its status).
+    fn offline_desk_state(&self) -> Value {
         let mut now = self.offline.now.lock_ok();
         if let State::Running(r) = &mut *now
             && let Ok(Some(status)) = r.child.try_wait()
@@ -308,7 +407,7 @@ impl NodeCore {
                     "beside_live": r.beside_live,
                 });
                 // (As long as the mirror goes on, or a track named never came.)
-                if let Some(m) = r.mirror.as_ref().map(|m| &m.progress) {
+                if let Some(m) = r.mirror.as_ref().filter(|m| !m.away).map(|m| &m.progress) {
                     let missing = !m.missing.lock_ok().is_empty();
                     if missing || !m.whole.load(Ordering::Relaxed) {
                         v["mirror"] = mirror_json(m);
@@ -459,6 +558,11 @@ impl NodeCore {
                 "port {port} is taken on this machine (an offline desk started another way?)"
             ));
         }
+        // (Not discarded from here on; one discarded just before is gone.)
+        let in_use = self.offline.in_use.hold(dir);
+        if !dir.is_dir() {
+            return Err(format!("the recording's folder {} is gone", dir.display()));
+        }
         let exports = exports_root(self.state_dir());
         std::fs::create_dir_all(&exports)
             .map_err(|e| format!("the exports folder {}: {e}", exports.display()))?;
@@ -474,7 +578,7 @@ impl NodeCore {
             &exports,
             library.as_deref(),
             w,
-            mirror.is_some(),
+            mirror.as_ref().is_some_and(|m| !m.away),
             port,
             lan_port,
         );
@@ -546,6 +650,7 @@ impl NodeCore {
             key,
             beside_live,
             mirror,
+            _in_use: in_use,
             _hold: hold,
         };
         // (One asked for at the same moment won: this one ends.)
@@ -554,6 +659,10 @@ impl NodeCore {
             drop(now);
             drop(run);
             return Err("an offline desk was started on this machine at the same moment".into());
+        }
+        // (Another one asked for while this one came up: given up, this one runs.)
+        if let State::Fetching(f) = &*now {
+            f.stop.store(true, Ordering::Relaxed);
         }
         *now = State::Running(Box::new(run));
         Ok(())
@@ -601,6 +710,23 @@ impl NodeCore {
             })
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// Work made on the offline desk that the library doesn't have, said: in the log and as
+    /// the event `offline_desk_unsent`.
+    fn offline_desk_unsent(&self, left: &kept::Left) {
+        self.log(&format!(
+            "offline desk on {:?}: not in the library yet: {}; kept in {}",
+            left.recording,
+            left.files.join(", "),
+            left.folder.display()
+        ));
+        self.problem_events.emit(
+            "offline_desk_unsent",
+            "warning",
+            "Mix versions or edit lists made on the offline desk are not in the site's library yet: they are kept on this machine and sent when their recording, or another, is opened here with the library there.",
+            left.json(),
+        );
     }
 
     /// `<offline_desk json="{…}" [to="MACHINE"]/>` from a program here: this machine's
@@ -684,7 +810,8 @@ const CLAIM_FOR: Duration = Duration::from_secs(2);
 /// then kept up with the recording (one still being made: until it is finished) while the
 /// desk's versions stored in the library go back, until the desk stops (`stop`) or the Node
 /// ends. `before`: a whole copy fetched before, played as it is when the library can't be
-/// reached.
+/// reached (what the desk makes is sent once it can: [`send_when_back`]). Recordings fetched
+/// before make room, their unsent work sent first or kept ([`kept::make_room`]).
 fn keep_mirror(
     node: &Weak<NodeCore>,
     e: &Arc<idn_open_protocol::trust::Enrollment>,
@@ -698,6 +825,27 @@ fn keep_mirror(
     let log = |line: &str| {
         if let Some(n) = node.upgrade() {
             n.log(line);
+        }
+    };
+    let unsent = |left: &kept::Left| {
+        if let Some(n) = node.upgrade() {
+            n.offline_desk_unsent(left);
+        }
+    };
+    // (The mirror before this one ends first: its last send is of the same folders.)
+    let (folders, moving, in_use) = {
+        let n = node.upgrade().ok_or("ending")?;
+        let o = &n.offline;
+        (o.folders.clone(), o.moving.clone(), o.in_use.clone())
+    };
+    let _alone = loop {
+        match folders.try_lock() {
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(g)) => break g.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if ended() => return Ok(()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     };
     // The desk started (the Node's state the desk's, unless stopped meanwhile).
@@ -716,20 +864,52 @@ fn keep_mirror(
             log(&format!(
                 "offline desk on {asked:?}: {x}; the copy fetched before is played"
             ));
-            return run(&name, &dir, None);
+            let hold = Hold {
+                away: true,
+                progress: progress.clone(),
+                stop: stop.clone(),
+            };
+            // (Until the last send: the desk has ended by then.)
+            let _in_use = in_use.hold(&dir);
+            run(&name, &dir, Some(hold))?;
+            send_when_back(e, &name, &dir, &log, &ended);
+            if let Some(left) = kept::Left::of(&dir) {
+                unsent(&left);
+            }
+            return Ok(());
         }
         (Err(x), None) => return Err(x),
     };
     let root = fetched_root(node.upgrade().ok_or("ending")?.state_dir());
-    let dir = root.join(&name);
-    // (One kept: other recordings fetched before removed.)
-    for old in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        if old.path() != dir {
-            let _ = std::fs::remove_dir_all(old.path());
+    let library = Arc::new(library);
+    // (One kept: other recordings fetched before removed, what the library doesn't have of
+    // them sent first.)
+    let item = kept::Item {
+        id: id.clone(),
+        name: name.clone(),
+    };
+    let mut send = |old: &Path, of: &str| -> Result<(), String> {
+        if ended() {
+            return Err("stopped".into());
         }
-    }
+        let mut puts = mirror::Puts::begun(old).ok_or("what was sent before can't be read")?;
+        let src = mirror::LibrarySource::new(library.clone(), of);
+        let name = kept::Item::of(old).map_or_else(|| of.to_owned(), |i| i.name);
+        let mut theirs = BTreeMap::new();
+        hold_lists(&src, old, &[], &mut theirs)?;
+        send_back(&src, &mut puts, old, &name, &[], &theirs, true, &log)
+    };
+    // (No unsent work is discarded while it is sent; nor this recording's until its mirror
+    // has done its last send.)
+    let (dir, left, _in_use) = {
+        let _moving = moving.lock_ok();
+        let (dir, left) = kept::make_room(&root, &item, &mut send, &log)?;
+        let held = in_use.hold(&dir);
+        (dir, left, held)
+    };
+    left.iter().for_each(&unsent);
     let mut m = mirror::Mirror::new(
-        mirror::LibrarySource::new(library, &id),
+        mirror::LibrarySource::new(library.clone(), &id),
         &dir,
         progress.clone(),
     );
@@ -741,6 +921,10 @@ fn keep_mirror(
     let _marked = mirror::KeepMarked::start(&dir, progress.clone());
     let (listed, taken) = m.desk_files_listed();
     let mut puts = mirror::Puts::resume(&dir, &listed, &taken);
+    // (Without it nobody could tell later what the desk made here.)
+    if !dir.join(mirror::SENT).is_file() {
+        return Err(format!("{}: can't be written", dir.display()));
+    }
     let pause = |open: Option<&[String]>| {
         let until = Instant::now() + mirror::POLL;
         while Instant::now() < until && !ended() {
@@ -766,6 +950,7 @@ fn keep_mirror(
         &name,
         &dir,
         Some(Hold {
+            away: false,
             progress: progress.clone(),
             stop: stop.clone(),
         }),
@@ -831,23 +1016,9 @@ fn keep_mirror(
             let mut wanted = open.clone();
             wanted.extend(asked.iter().filter(|n| !open.contains(n)).cloned());
             let now_open = if last { &[][..] } else { &wanted[..] };
-            match m.source().hold(now_open) {
-                Ok(held) => {
-                    let now: BTreeMap<String, String> = held
-                        .into_iter()
-                        .filter(|(_, _, mine)| !mine)
-                        .map(|(n, by, _)| (n, by))
-                        .collect();
-                    for n in theirs.keys().filter(|n| !now.contains_key(*n)) {
-                        recording::hold_clear(&dir, n);
-                    }
-                    for (n, by) in &now {
-                        recording::hold_mark(&dir, n, by);
-                    }
-                    theirs = now;
-                }
-                // (The library away: the marks here run out by themselves.)
-                Err(x) => once(format!("offline desk on {name:?}: {x}")),
+            // (The library away: the marks here run out by themselves.)
+            if let Err(x) = hold_lists(m.source(), &dir, now_open, &mut theirs) {
+                once(format!("offline desk on {name:?}: {x}"));
             }
             said = Some((open.clone(), Instant::now()));
             claimed = (!asked.is_empty()).then(Instant::now);
@@ -859,21 +1030,20 @@ fn keep_mirror(
         }
         m.keep_only(puts.busy(&dir, &open));
         if puts.due() || last {
-            let mut put =
-                |f: &str, b: Option<&[u8]>, from: mirror::From| m.source().put(f, b, from);
-            let held: BTreeSet<String> = theirs.keys().cloned().collect();
-            match puts.send(&dir, &open, &held, &mut put) {
-                Ok(sent) => {
-                    for (was, kept) in sent.aside {
-                        log(&format!(
-                            "offline desk on {name:?}: the edit list {was} was changed here \
-                             and in the library: this machine's is kept as {kept}"
-                        ));
-                    }
-                }
-                Err(x) => once(format!(
+            let sent = send_back(
+                m.source(),
+                &mut puts,
+                &dir,
+                &name,
+                &open,
+                &theirs,
+                last,
+                &log,
+            );
+            if let Err(x) = sent {
+                once(format!(
                     "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
-                )),
+                ));
             }
         }
         // (The desk stopped: its versions and edit lists stored in the library as it
@@ -888,7 +1058,118 @@ fn keep_mirror(
     for n in theirs.keys() {
         recording::hold_clear(&dir, n);
     }
+    if let Some(left) = kept::Left::of(&dir) {
+        unsent(&left);
+    }
     Ok(())
+}
+
+/// The library told which edit lists of the recording in `dir` are `open` on this machine;
+/// those open on other machines (`theirs`: name → machine) marked there for the desk.
+fn hold_lists(
+    src: &mirror::LibrarySource,
+    dir: &Path,
+    open: &[String],
+    theirs: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let now: BTreeMap<String, String> = src
+        .hold(open)?
+        .into_iter()
+        .filter(|(_, _, mine)| !mine)
+        .map(|(n, by, _)| (n, by))
+        .collect();
+    for n in theirs.keys().filter(|n| !now.contains_key(*n)) {
+        recording::hold_clear(dir, n);
+    }
+    for (n, by) in &now {
+        recording::hold_mark(dir, n, by);
+    }
+    *theirs = now;
+    Ok(())
+}
+
+/// The desk's files in `dir` changed since they were last sent, sent to the library
+/// ([`mirror::Puts::send`]). `last`: nothing is sent after this, so a list kept under a new
+/// name (changed here and in the library) goes at once too.
+#[allow(clippy::too_many_arguments)]
+fn send_back(
+    src: &mirror::LibrarySource,
+    puts: &mut mirror::Puts,
+    dir: &Path,
+    name: &str,
+    open: &[String],
+    theirs: &BTreeMap<String, String>,
+    last: bool,
+    log: &dyn Fn(&str),
+) -> Result<(), String> {
+    let held: BTreeSet<String> = theirs.keys().cloned().collect();
+    let mut put = |f: &str, b: Option<&[u8]>, from: mirror::From| src.put(f, b, from);
+    let mut look = |f: &str| src.copy(f);
+    for _ in 0..if last { 3 } else { 1 } {
+        let sent = puts.send(dir, open, &held, &mut put, &mut look)?;
+        for (was, kept) in &sent.aside {
+            log(&format!(
+                "offline desk on {name:?}: the edit list {was} was changed here \
+                 and in the library: this machine's is kept as {kept}"
+            ));
+        }
+        if sent.aside.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// While a desk plays the copy in `dir` with the library away, and once more when it stops:
+/// what the desk makes there sent as soon as the library answers, and the edit lists open
+/// here and elsewhere told as on a mirror. Nothing is taken from the library.
+fn send_when_back(
+    e: &Arc<idn_open_protocol::trust::Enrollment>,
+    name: &str,
+    dir: &Path,
+    log: &dyn Fn(&str),
+    ended: &dyn Fn() -> bool,
+) {
+    let (Some(item), Some(mut puts)) = (kept::Item::of(dir), mirror::Puts::begun(dir)) else {
+        return;
+    };
+    let mut src: Option<mirror::LibrarySource> = None;
+    let mut theirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut said = String::new();
+    let mut tried = Instant::now();
+    loop {
+        let last = ended();
+        if last || tried.elapsed() >= mirror::PUT_EVERY {
+            if src.is_none() {
+                src = lib::Library::find(e.clone(), Duration::from_secs(5))
+                    .ok()
+                    .map(|l| mirror::LibrarySource::new(Arc::new(l), &item.id));
+            }
+            if let Some(s) = &src {
+                let open = recording::locked(dir);
+                let sent = hold_lists(s, dir, &open, &mut theirs)
+                    .and_then(|()| send_back(s, &mut puts, dir, name, &open, &theirs, last, log));
+                if let Err(x) = sent {
+                    if x != said {
+                        log(&format!(
+                            "offline desk on {name:?}: a mix version or edit list not sent back: {x}"
+                        ));
+                        said = x;
+                    }
+                    // (Looked for again: it may be on another machine by then.)
+                    src = None;
+                }
+            }
+            tried = Instant::now();
+        }
+        if last {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for n in theirs.keys() {
+        recording::hold_clear(dir, n);
+    }
 }
 
 /// Recording `asked` (an item's id, or a recording's name) in the site's library: the
@@ -1050,6 +1331,165 @@ mod tests {
         assert!(core.offline_desk_folder("Monday", None).is_none());
         recording::clear_growing(&fetched).unwrap();
         assert_eq!(core.offline_desk_folder("Monday", None).unwrap().1, fetched);
+    }
+
+    /// Work the library doesn't have is told in every answer, with where it is.
+    #[test]
+    fn unsent_work_of_a_fetched_recording_is_told() {
+        let (_dir, core) = node("idn-node-offline-desk-unsent");
+        let at = fetched_root(core.state_dir()).join("Sunday");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(recording::SESSION), b"{}").unwrap();
+        mirror::Puts::new(&at);
+        let now = || core.offline_desk(&json!({}), true).unwrap();
+        assert!(now().get("unsent").is_none());
+        std::fs::write(at.join("mix.mine.jsonl"), b"made here").unwrap();
+        let v = now();
+        assert_eq!(v["state"], "none");
+        assert_eq!(
+            v["unsent"],
+            json!([{
+                "recording": "Sunday",
+                "folder": at.to_string_lossy(),
+                "files": ["mix.mine.jsonl"],
+            }])
+        );
+    }
+
+    /// A recording fetched before with a mix version the library doesn't have.
+    fn unsent(core: &NodeCore, name: &str) -> PathBuf {
+        let at = fetched_root(core.state_dir()).join(name);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join(recording::SESSION), b"{}").unwrap();
+        mirror::Puts::new(&at);
+        std::fs::write(at.join("mix.mine.jsonl"), b"made here").unwrap();
+        at
+    }
+
+    /// The `offline_desk_discarded` events so far: each one's recording.
+    fn discarded_events(core: &NodeCore) -> Vec<String> {
+        let (l, _, _) = core.problem_events.since_numbered(0);
+        l.iter()
+            .filter(|(_, e)| e["event"] == "offline_desk_discarded")
+            .map(|(_, e)| e["recording"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn unsent_work_of_one_folder_is_discarded() {
+        let (_dir, core) = node("idn-node-offline-desk-discard-one");
+        let (sunday, monday) = (unsent(&core, "Sunday"), unsent(&core, "Monday"));
+        let v = core
+            .offline_desk(&json!({"discard": sunday.to_string_lossy()}), true)
+            .unwrap();
+        assert_eq!(v["state"], "none");
+        assert_eq!(
+            v["discarded"],
+            json!([{
+                "recording": "Sunday",
+                "folder": sunday.to_string_lossy(),
+                "files": ["mix.mine.jsonl"],
+            }])
+        );
+        assert_eq!(v["unsent"].as_array().unwrap().len(), 1);
+        assert_eq!(v["unsent"][0]["recording"], "Monday");
+        assert!(!sunday.exists() && monday.join("mix.mine.jsonl").is_file());
+        assert_eq!(discarded_events(&core), ["Sunday"]);
+        // Gone for good, and not there to discard again.
+        assert!(!core.state_dir().join("offline-desk/discarded").exists());
+        assert!(
+            core.offline_desk(&json!({"discard": sunday.to_string_lossy()}), true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn all_unsent_work_is_discarded_and_nothing_else() {
+        let (_dir, core) = node("idn-node-offline-desk-discard-all");
+        let (sunday, monday) = (unsent(&core, "Sunday"), unsent(&core, "Monday"));
+        // A copy with nothing unsent isn't in the list: it stays.
+        let whole = unsent(&core, "Tuesday");
+        std::fs::remove_file(whole.join("mix.mine.jsonl")).unwrap();
+        // Asked by another machine of the site as by a program here.
+        let Reply::Ok(b) = core.offline_desk_asked(br#"{"discard": "all"}"#) else {
+            panic!("refused");
+        };
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["discarded"].as_array().unwrap().len(), 2);
+        assert!(v.get("unsent").is_none(), "{v}");
+        assert!(!sunday.exists() && !monday.exists() && whole.is_dir());
+        assert_eq!(discarded_events(&core), ["Monday", "Sunday"]);
+        // Nothing left: said, no error.
+        let v = core.offline_desk(&json!({"discard": "all"}), true).unwrap();
+        assert_eq!(v["discarded"], json!([]));
+    }
+
+    #[test]
+    fn a_folder_not_in_the_unsent_list_is_never_discarded() {
+        let (dir, core) = node("idn-node-offline-desk-discard-other");
+        let sunday = unsent(&core, "Sunday");
+        let whole = unsent(&core, "Tuesday");
+        std::fs::remove_file(whole.join("mix.mine.jsonl")).unwrap();
+        // (With files of its own nobody sent, but not one of the fetched recordings.)
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        mirror::Puts::new(&outside);
+        std::fs::write(outside.join("mix.mine.jsonl"), b"other").unwrap();
+        for f in [
+            whole.to_string_lossy().into_owned(),
+            outside.to_string_lossy().into_owned(),
+            "Sunday".into(),
+            format!("{}/../Sunday", sunday.display()),
+            fetched_root(core.state_dir())
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let e = core.offline_desk(&json!({"discard": f}), true).unwrap_err();
+            assert!(e.contains("unsent"), "{f}: {e}");
+        }
+        for bad in [json!(""), json!(true), json!(null), json!([])] {
+            assert!(core.offline_desk(&json!({"discard": bad}), true).is_err());
+        }
+        // With a start or stop in the same request: neither is done.
+        let both = json!({"discard": "all", "start": false});
+        assert!(core.offline_desk(&both, true).is_err());
+        assert!(sunday.is_dir() && whole.is_dir() && outside.is_dir());
+        assert!(discarded_events(&core).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_running_desks_folder_is_not_discarded() {
+        let (_dir, core) = node("idn-node-offline-desk-discard-running");
+        let (sunday, monday) = (unsent(&core, "Sunday"), unsent(&core, "Monday"));
+        // (Any process that stays stands in for the desk.)
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        let (child, hold) = spawn_held(cmd).unwrap();
+        *core.offline.now.lock_ok() = State::Running(Box::new(Run {
+            child,
+            recording: "Sunday".into(),
+            dir: sunday.clone(),
+            port: 1,
+            lan_port: 2,
+            key: String::new(),
+            beside_live: false,
+            mirror: None,
+            _in_use: core.offline.in_use.hold(&sunday),
+            _hold: hold,
+        }));
+        let ask = json!({"discard": sunday.to_string_lossy()});
+        let e = core.offline_desk(&ask, true).unwrap_err();
+        assert!(e.contains("running"), "{e}");
+        // The others' are discarded beside it; its own isn't among them.
+        let v = core.offline_desk(&json!({"discard": "all"}), true).unwrap();
+        assert_eq!(v["state"], "running");
+        assert_eq!(v["discarded"].as_array().unwrap().len(), 1);
+        assert!(!monday.exists() && sunday.join("mix.mine.jsonl").is_file());
+        // Stopped: it can be.
+        core.offline_desk(&json!({"start": false}), true).unwrap();
+        core.offline_desk(&ask, true).unwrap();
+        assert!(!sunday.exists());
     }
 
     /// The whole way with the real program: started on a recording, its API answers

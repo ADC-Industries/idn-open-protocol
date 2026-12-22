@@ -40,10 +40,16 @@ pub(super) const STREAM_ADD_FIELDS: &[&str] = &[
 pub(super) const STREAM_ADD_HINTS: &[(&str, &str)] = &[
     ("width", "give the picture size as \"size\": \"1280x720\""),
     ("height", "give the picture size as \"size\": \"1280x720\""),
-    ("resolution", "give the picture size as \"size\": \"1280x720\""),
+    (
+        "resolution",
+        "give the picture size as \"size\": \"1280x720\"",
+    ),
     ("format", "give the picture size as \"size\": \"1280x720\""),
     ("bitrate", "give the video rate as \"video_mbps\" (Mbit/s)"),
-    ("video_kbps", "give the video rate as \"video_mbps\" (Mbit/s)"),
+    (
+        "video_kbps",
+        "give the video rate as \"video_mbps\" (Mbit/s)",
+    ),
     ("path", "give a recording's file as \"file\""),
     ("input", "a single input is recorded with iso_add"),
 ];
@@ -125,6 +131,8 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
     let mbps = |k: u32| k as f64 / 1000.0;
     match &d.state {
         State::Failed(e) => ("error", format!("stopped: {e}")),
+        // (Not a connection's trouble: a recording has none.)
+        State::Retrying(e) if e == "no encoder" => ("error", format!("Retrying ({e})")),
         State::Retrying(e) => ("error", format!("reconnecting ({e})")),
         State::Connecting if d.reconnects > 0 => ("error", "reconnecting".into()),
         State::Live if d.adaptive && d.video_kbps < d.target_kbps => (
@@ -143,6 +151,18 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
                 d.skipped_pictures
             ),
         ),
+        // Nothing written for seconds while live: its mix or input was removed (a mix's
+        // stream or an ISO recording then stopped with nothing said).
+        State::Live if !d.paused && d.bytes > 0 && d.sent_kbps == 0 && d.lag_ms <= 1500 => {
+            ("error", "nothing to send: its mix or input is gone".into())
+        }
+        State::Live if d.disk_cuts > 0 => (
+            "warning",
+            format!(
+                "the disk can't keep up: {} time(s) the file was ended and a new one begun, with a gap between them",
+                d.disk_cuts
+            ),
+        ),
         State::Live if d.lag_ms > 1500 => (
             "warning",
             format!(
@@ -150,11 +170,6 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
                 d.lag_ms as f64 / 1000.0
             ),
         ),
-        // Nothing written for seconds while live: its mix or input was removed (a mix's
-        // stream or an ISO recording then stopped with nothing said).
-        State::Live if !d.paused && d.bytes > 0 && d.sent_kbps == 0 => {
-            ("error", "nothing to send: its mix or input is gone".into())
-        }
         _ => ("ok", String::new()),
     }
 }
@@ -164,67 +179,24 @@ pub(super) fn parse_colour(s: &str) -> Option<Ycc> {
     crate::scene::parse_colour(s)
 }
 
-/// The query keys whose values [`hide_password`] hides, in any case.
-const SECRET_KEYS: [&str; 10] = [
-    "passphrase",
-    "password",
-    "pass",
-    "pwd",
-    "token",
-    "access_token",
-    "key",
-    "secret",
-    "streamid",
-    "auth",
-];
-
-/// An address with its password (`user:password@`) as `user:***@`; also each secret in its
-/// query ([`SECRET_KEYS`]: SRT's `passphrase=`, `password=`, `token=`…).
-pub(super) fn hide_password(url: &str) -> String {
-    let mut out = match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let (auth, tail) = match rest.find('/') {
-                Some(i) => rest.split_at(i),
-                None => (rest, ""),
-            };
-            match auth.rsplit_once('@') {
-                Some((cred, host)) => {
-                    let user = cred.split_once(':').map_or(cred, |(u, _)| u);
-                    format!("{scheme}://{user}:***@{host}{tail}")
-                }
-                None => url.to_owned(),
-            }
-        }
-        None => url.to_owned(),
-    };
-    // Every one, in any case, however often (only the first lowercase
-    // `passphrase=` and `password=` were hidden, and every client sees the state).
-    if let Some(q) = out.find('?') {
-        let query = out[q + 1..]
-            .split('&')
-            .map(|p| match p.split_once('=') {
-                Some((k, _)) if SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)) => {
-                    format!("{k}=***")
-                }
-                _ => p.to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("&");
-        out.replace_range(q + 1.., &query);
-    }
-    out
-}
-
-/// A stream input's label from its address: its host and last part, no password.
+/// An input's label from its address: its host and last part, no login, no query and no
+/// stream key (an RTMP address's last part: the one before it then).
 pub(super) fn stream_label(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
-    let host = rest.split(['/', '?', ':']).next().unwrap_or("stream");
-    let last = rest
-        .split('?')
-        .next()
-        .unwrap_or("")
+    // (The query goes first: an `@` in it isn't a login's.)
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.split(':').next() {
+        Some(h) if !h.is_empty() => h,
+        _ => "stream",
+    };
+    // (Nor a login whose password has a `/` in it.)
+    let last = path
         .rsplit('/')
+        .filter(|p| !p.is_empty())
+        .skip(usize::from(crate::address::is_rtmp(url)))
+        .map(|p| p.rsplit_once('@').map_or(p, |(_, p)| p))
         .find(|p| !p.is_empty() && !p.contains(':'))
         .filter(|p| *p != host);
     match last {

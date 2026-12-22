@@ -70,7 +70,9 @@ Use these; don't write another. Below the library, in `idn_common`:
   (inside these folders, links and `..` resolved, network paths refused first); a name
   that becomes a file or folder: `fsutil::safe_name` (Windows-safe); a file read whole
   that someone else chose: `fsutil::read_capped` (a size cap; never a device or FIFO).
-- **Text**: `text::percent_decode(s, plus_space)` (a URL's query or path).
+- **Text**: `text::percent_decode(s, plus_space)` (a URL's query or path);
+  `text::url_host_only(s)` for an address in an error, a log or a status (its scheme and
+  host: a key may be in the rest).
 - **Windows services**: `service::run_service(name, state_dir, stop, body)` and
   `service::program_data(name)` (the service's ProgramData folder).
 - **Versions of peers**: `compat::Range { min, newest_series }.status(v)` (ok, too old,

@@ -274,6 +274,291 @@ fn fields_weave_only_when_they_match() {
     );
 }
 
+/// Two 4:2:0 fields of odd height make a frame of its own plane sizes (their chroma has a
+/// row more between them), and fraction bits are woven with the samples.
+#[test]
+fn fields_weave_to_the_frames_plane_sizes_and_keep_fraction_bits() {
+    let field = |v: u8| {
+        let sizes = Fourcc::Shq0.plane_sizes(4, 9);
+        Picture {
+            fourcc: Fourcc::Shq0,
+            width: 4,
+            height: 9,
+            format: Format::New,
+            quality: 90,
+            short_dc: false,
+            high_precision: true,
+            planes: sizes
+                .iter()
+                .map(|&(width, height)| Plane {
+                    width,
+                    height,
+                    data: vec![v; width * height],
+                })
+                .collect(),
+            precise: Some(
+                sizes
+                    .iter()
+                    .map(|&(width, height)| Plane16 {
+                        width,
+                        height,
+                        data: vec![(u16::from(v) << 8) | 0x20; width * height],
+                    })
+                    .collect(),
+            ),
+            coefficients: None,
+        }
+    };
+    let f = weave_fields(&field(1), &field(2)).expect("one frame");
+    let sizes: Vec<_> = f.planes.iter().map(|p| (p.width, p.height)).collect();
+    assert_eq!(sizes, Fourcc::Shq0.plane_sizes(4, 18));
+    let precise = f.precise.expect("fraction bits");
+    for (p, hp) in f.planes.iter().zip(&precise) {
+        assert_eq!(p.data.len(), p.width * p.height);
+        assert_eq!((hp.width, hp.height), (p.width, p.height));
+        for (y, (row, hrow)) in p
+            .data
+            .chunks(p.width)
+            .zip(hp.data.chunks(p.width))
+            .enumerate()
+        {
+            let v = if y % 2 == 0 { 1 } else { 2 };
+            assert!(row.iter().all(|&s| s == v), "line {y}");
+            assert!(
+                hrow.iter().all(|&s| s == (u16::from(v) << 8) | 0x20),
+                "line {y}"
+            );
+        }
+    }
+}
+
+/// A 64-wide 4:2:2 video message of flat luma `v`: field `id` (0: a whole picture) of
+/// frame `n` at 25 frames a second, `height` lines, stamped as an NDI sender does. Only
+/// the first message of a frame says its colours (BT.601).
+fn video_message(id: u32, n: i64, height: usize, v: u8) -> Frame {
+    let w = 64;
+    let planes: Vec<Plane> = Fourcc::Shq2
+        .plane_sizes(w, height)
+        .into_iter()
+        .zip([v, 128, 128])
+        .map(|((width, height), v)| Plane {
+            width,
+            height,
+            data: vec![v; width * height],
+        })
+        .collect();
+    let payload = crate::shq::encode::encode(
+        &crate::shq::encode::EncodeInput {
+            fourcc: Fourcc::Shq2,
+            width: w,
+            height,
+            planes: &planes,
+            precise: None,
+        },
+        &crate::shq::encode::EncodeOptions {
+            quality: 90,
+            new_format: true,
+            ..Default::default()
+        },
+    );
+    let colours = crate::ext::ColorInfo {
+        matrix: "bt_601".into(),
+        ..Default::default()
+    };
+    let vh = VideoHeader {
+        fourcc: *b"SHQ2",
+        width: w as u32,
+        height: height as u32,
+        frame_rate_n: 25,
+        frame_rate_d: 1,
+        aspect_ratio: 1.0,
+        field_id: id,
+        stream: 1,
+        timecode: n * 400_000 + if id == 2 { 200_000 } else { 0 },
+        timestamp: 1_000 + n * 400_000,
+        metadata: colours.ndi_color_info().filter(|_| id != 2),
+    };
+    Frame {
+        kind: kind::VIDEO,
+        scrambled: false,
+        version: 0,
+        ext: vh.encode(),
+        payload,
+    }
+}
+
+/// The pictures `w` hands over for `messages`.
+fn pictures_of(w: &mut Worker, messages: Vec<Frame>) -> Vec<VideoIn> {
+    for m in messages {
+        w.on_video(m, "test", Instant::now());
+    }
+    w.collect_ahead(true);
+    assert_eq!(errors(w), Vec::<String>::new());
+    std::mem::take(&mut *w.queue.q.lock_ok())
+        .into_iter()
+        .filter_map(|e| match e {
+            InputEvent::Video(v) => Some(v),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every line of `v` has luma `even` or `odd`, by its number.
+fn assert_lines(v: &VideoIn, even: u8, odd: u8) {
+    for (y, row) in v.picture.planes[0].data.chunks(64).enumerate() {
+        let want = if y % 2 == 0 { even } else { odd };
+        assert!(
+            row.iter().all(|s| s.abs_diff(want) <= 4),
+            "line {y}: {row:?}, not {want}"
+        );
+    }
+}
+
+/// The two fields of an interlaced source come out as one whole frame, with the first
+/// field's times and colours, its RGBA whole too.
+#[test]
+fn an_interlaced_source_gives_whole_frames() {
+    let mut w = worker();
+    w.cfg.rgba = Some(AlphaMode::Straight);
+    let got = pictures_of(
+        &mut w,
+        vec![
+            video_message(1, 0, 9, 60),
+            video_message(2, 0, 9, 180),
+            video_message(1, 1, 9, 80),
+            video_message(2, 1, 9, 200),
+        ],
+    );
+    assert_eq!(got.len(), 2);
+    for (n, (v, (even, odd))) in got.iter().zip([(60, 180), (80, 200)]).enumerate() {
+        assert_eq!((v.picture.width, v.picture.height), (64, 18));
+        assert_eq!((v.header.width, v.header.height), (64, 18));
+        assert_eq!(v.picture.planes[1].height, 18);
+        assert!(v.header.interlaced());
+        assert_eq!(v.header.field_id, VideoHeader::BOTH_FIELDS);
+        let at = n as i64 * 400_000;
+        assert_eq!((v.header.timecode, v.header.timestamp), (at, 1_000 + at));
+        assert_eq!(v.color.matrix, "bt_601", "the first field's");
+        assert_eq!(v.rgb.matrix, crate::color::Matrix::Bt601);
+        assert_eq!(v.rgba.as_ref().map(Vec::len), Some(64 * 18 * 4));
+        assert_lines(v, even, odd);
+    }
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.video, st.fields_unpaired), (2, 0));
+    // Told to the source as the four messages they were.
+    assert_eq!(st.video + w.more_fields, 4);
+}
+
+/// A field whose other one was lost is left out: no picture of half the height, and no
+/// frame of two frames' fields. The frames around it are whole.
+#[test]
+fn a_lost_field_gives_no_half_height_picture() {
+    let mut w = worker();
+    let got = pictures_of(
+        &mut w,
+        vec![
+            video_message(2, 0, 8, 180), // its first lost
+            video_message(1, 1, 8, 60),  // its second lost
+            video_message(1, 2, 8, 61),  // its second lost, and the next one's first
+            video_message(2, 3, 8, 181),
+            video_message(1, 4, 8, 70),
+            video_message(2, 4, 8, 190),
+            video_message(1, 5, 8, 62), // its second lost, the source progressive after
+            video_message(0, 6, 16, 100),
+            video_message(2, 5, 8, 182),
+        ],
+    );
+    let shown: Vec<_> = got
+        .iter()
+        .map(|v| (v.header.timecode, v.picture.height, v.header.interlaced()))
+        .collect();
+    assert_eq!(shown, [(1_600_000, 16, true), (2_400_000, 16, false)]);
+    assert_lines(&got[0], 70, 190);
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.video, st.fields_unpaired), (2, 6));
+}
+
+/// A sender that stamps each field: paired by their timecodes, half a frame apart.
+#[test]
+fn fields_stamped_one_by_one_are_paired_by_timecode() {
+    let mut w = worker();
+    let mut second = video_message(2, 0, 8, 180);
+    let mut vh = VideoHeader::parse(&second.ext).unwrap();
+    vh.timestamp += 200_000;
+    second.ext = vh.encode();
+    let got = pictures_of(&mut w, vec![video_message(1, 0, 8, 60), second]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].header.timestamp, 1_000);
+    assert_lines(&got[0], 60, 180);
+}
+
+/// A first field doesn't wait across sessions for another source's second.
+#[test]
+fn a_waiting_field_goes_with_its_session() {
+    let mut w = worker();
+    assert!(pictures_of(&mut w, vec![video_message(1, 0, 8, 60)]).is_empty());
+    w.end_session();
+    assert!(pictures_of(&mut w, vec![video_message(2, 0, 8, 180)]).is_empty());
+}
+
+/// With `raw_fields`, the two fields as they came, each half the frame's height.
+#[test]
+fn raw_fields_gives_the_fields_one_by_one() {
+    let mut w = worker();
+    w.cfg.raw_fields = true;
+    let got = pictures_of(
+        &mut w,
+        vec![
+            video_message(1, 0, 8, 60),
+            video_message(2, 0, 8, 180),
+            video_message(2, 1, 8, 181), // alone: still handed over
+        ],
+    );
+    let shown: Vec<_> = got
+        .iter()
+        .map(|v| (v.header.field_id, v.header.height, v.picture.height))
+        .collect();
+    assert_eq!(shown, [(1, 8, 8), (2, 8, 8), (2, 8, 8)]);
+    assert_lines(&got[0], 60, 60);
+    assert_lines(&got[1], 180, 180);
+    assert_eq!(w.queue.stats.lock_ok().video, 3);
+}
+
+/// Progressive pictures are handed over as they came, decoded on the side as before.
+#[test]
+fn a_progressive_source_is_untouched() {
+    let mut w = worker();
+    let got = pictures_of(
+        &mut w,
+        vec![video_message(0, 0, 16, 60), video_message(0, 1, 16, 180)],
+    );
+    assert_eq!(got.len(), 2);
+    for (n, v) in got.iter().enumerate() {
+        assert_eq!((v.header.field_id, v.picture.height), (0, 16));
+        assert!(!v.header.interlaced());
+        assert_eq!(v.header.timecode, n as i64 * 400_000);
+    }
+    assert_lines(&got[1], 180, 180);
+    assert_eq!(w.ahead.seq, 2, "both decoded on the side");
+    let st = w.queue.stats.lock_ok().clone();
+    assert_eq!((st.video, st.fields_unpaired, w.more_fields), (2, 0, 0));
+}
+
+/// The size limit is the frame's: a field of more than half of it is refused.
+#[test]
+fn a_field_counts_as_half_its_frame_for_the_size_limit() {
+    let mut w = worker();
+    w.cfg.max_picture = shq::Limits {
+        max_width: 64,
+        max_height: 16,
+        max_pixels: 64 * 16,
+    };
+    w.on_video(video_message(1, 0, 8, 60), "test", Instant::now());
+    assert_eq!(errors(&w), Vec::<String>::new());
+    w.on_video(video_message(1, 1, 9, 60), "test", Instant::now());
+    assert_eq!(errors(&w).len(), 1);
+}
+
 #[test]
 fn inputs_refuse_pictures_beyond_4k_by_default() {
     let limits = InputConfig::new("X").max_picture;

@@ -6,13 +6,19 @@ use super::*;
 impl Service {
     /// A title's layers, as a whole (§S.16).
     pub(super) fn cmd_title(&self, c: &Call<'_>) -> Result<Value, String> {
-        let sw = c.sw;
-        let t = crate::title::Title::from_json(c.v)?;
-        // Its data source only from the allowed folders (§S.20).
-        if let Some(d) = &t.data {
-            sw.title_data_allowed(d)?;
-        }
-        sw.set_title(c.id("id")?, t)?;
+        let (sw, id) = (c.sw, c.id("id")?);
+        // (Sent back as the state shows it: its data's address whole again.)
+        let mut v = c.v.clone();
+        whole_addresses(&mut v, &sw.title_to_keep(id));
+        let set = || {
+            let t = crate::title::Title::from_json(&v)?;
+            // Its data source only from the allowed folders (§S.20).
+            if let Some(d) = &t.data {
+                sw.title_data_allowed(d)?;
+            }
+            sw.set_title(id, t)
+        };
+        set().map_err(|e| hide_in_text(&e, &v))?;
         self.save_sources();
         Ok(json!({}))
     }
@@ -59,7 +65,6 @@ impl Service {
             .as_str()
             .filter(|n| !n.is_empty() && n.len() <= 64)
             .ok_or("name: 1–64 characters")?;
-        let path = state_dir().join(TEMPLATES_FILE);
         // (One that can't be read is set aside, not saved over.)
         let mut all: serde_json::Map<String, Value> =
             super::super::saved::load_saved_value(TEMPLATES_FILE)
@@ -68,15 +73,17 @@ impl Service {
         if v["title"].is_null() {
             all.remove(name);
         } else {
-            let t = crate::title::Title::from_json(&v["title"])?;
+            let mut title = v["title"].clone();
+            if let Some(was) = all.get(name) {
+                whole_addresses(&mut title, was);
+            }
+            let t = crate::title::Title::from_json(&title)?;
             if all.len() >= 100 && !all.contains_key(name) {
                 return Err("at most 100 templates".into());
             }
             all.insert(name.to_owned(), t.to_json());
         }
-        std::fs::create_dir_all(state_dir())
-            .and_then(|()| idn_common::fsutil::write(&path, Value::Object(all).to_string()))
-            .map_err(|e| e.to_string())?;
+        Self::write_state_file(TEMPLATES_FILE, &Value::Object(all))?;
         Ok(json!({}))
     }
 

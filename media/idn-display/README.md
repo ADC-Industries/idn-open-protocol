@@ -16,12 +16,14 @@ idn-display SOURCE --virtual-camera [--camera-size WxH] [--camera-fps N] [--came
   The picture fills it with its aspect kept, black around; the cursor is hidden.
 - `--window`: in a window instead (Esc closes it).
 - `--audio`: the source's sound on that sound card (`default`: the system's), e.g. an
-  HDMI projector's speakers.
+  HDMI projector's speakers. One that isn't there yet, or goes away, is tried again
+  after 3 s, then less and less often, up to every minute.
 - `--kms`: on Linux with no desktop, straight on a display connector (`HDMI-A-1`, …; the
   user needs the `video` group).
 
 **Virtual camera** (`--virtual-camera`): the source as a webcam for Zoom, Teams and
-browsers, at one size (default 1920×1080 at 30), fitted, black while nothing arrives.
+browsers, at one size (default 1920×1080 at 30), fitted, black while nothing arrives, in BT.709
+SDR colours whatever the source's (BT.601, full range and HDR converted).
 Linux: v4l2loopback (`sudo apt install v4l2loopback-dkms`, `sudo modprobe v4l2loopback
 exclusive_caps=1 card_label="IDN Camera"`). Windows 11: "IDN Camera" appears while it
 runs (its part, `idn_camera.dll`, registered by the carrying application's installer:

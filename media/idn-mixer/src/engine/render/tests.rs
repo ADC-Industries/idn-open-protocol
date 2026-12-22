@@ -3,6 +3,7 @@ use crate::engine::{ConsoleConfig, OfflineConfig};
 use idn_common::pcm::Pcm;
 use idn_common::testing::TempDir;
 use idn_common::wav::WavWriter;
+use idn_plugin_host::protocol::ChainAudio;
 
 fn sine(freq: f32, amp: f32, n: usize, rate: u32) -> Vec<f32> {
     (0..n)
@@ -568,4 +569,219 @@ fn a_local_export_is_never_in_the_library() {
     let last = ended(&c, &c.render(&json!({"what": "main"})).unwrap());
     assert_eq!(last["ok"], true, "{last}");
     assert_eq!(last["store"], "local");
+}
+
+/// A stand-in for the plugin host: each chain hands its sound on 100 samples later.
+#[derive(Default)]
+struct Later {
+    lines: Mutex<std::collections::BTreeMap<(u32, usize), VecDeque<f32>>>,
+    done: Mutex<std::collections::BTreeMap<u64, Vec<ChainAudio>>>,
+}
+
+const LATER: u32 = 100;
+
+impl crate::desk::Inserts for Later {
+    fn submit(&self, seq: u64, chains: &[ChainAudio]) {
+        let mut chains = chains.to_vec();
+        let mut lines = self.lines.lock_ok();
+        for c in &mut chains {
+            let id = c.chain;
+            for (ch, part) in c.data.chunks_mut(c.frames as usize).enumerate() {
+                let line = lines
+                    .entry((id, ch))
+                    .or_insert_with(|| vec![0.0; LATER as usize].into());
+                for v in part {
+                    line.push_back(*v);
+                    *v = line.pop_front().unwrap();
+                }
+            }
+        }
+        self.done.lock_ok().insert(seq, chains);
+    }
+
+    fn take(&self, seq: u64, _wait: Duration) -> Option<Vec<ChainAudio>> {
+        self.done.lock_ok().remove(&seq)
+    }
+}
+
+/// The desk delays its sound (plugins on a channel and on the main bus, the line-up of
+/// another channel's noise suppression): the mix, the stems and the tracks of an export
+/// are still the range to the sample, from its first frames to its last.
+#[test]
+fn every_file_of_an_export_lines_up() {
+    let root = TempDir::new("mixer-offline-lines-up");
+    let rate = 48_000u32;
+    let (dir, tracks) = recording(root.path(), "Sunday", rate);
+    let len = tracks[0].len();
+    // Silence on the first track; clicks on the second, at both ends too.
+    let clicks = [10, len / 2, len - 5];
+    for (file, at) in [("01 Pastor.wav", &[][..]), ("02 Keys.wav", &clicks[..])] {
+        let mut t = vec![0f32; len];
+        at.iter().for_each(|&k| t[k] = 0.5);
+        let mut w = WavWriter::create(&dir.join(file), Pcm::F32, 1, rate).unwrap();
+        w.write(&t).unwrap();
+        w.sync().unwrap();
+    }
+    let c = offline(&root, &dir);
+    c.channel(1, &json!({"denoise": true})).unwrap();
+    drop(c.shared.desk.lock_ok().set_plugins(
+        Some(Arc::new(Later::default())),
+        std::collections::BTreeMap::from([
+            (crate::desk::channel_chain(1), LATER),
+            (crate::desk::MAIN_CHAIN, LATER),
+        ]),
+    ));
+    {
+        let d = c.shared.desk.lock_ok();
+        let (stems, buses) = d.export_latency();
+        let nr = idn_dsp::denoise::latency(rate);
+        let stage = d.block() + LATER as usize;
+        assert_eq!((stems, buses), (nr + stage, nr + 2 * stage));
+    }
+    // (The channels' line-up as the suppression needs it: a few blocks on the desk's clock.)
+    std::thread::sleep(Duration::from_millis(300));
+    let places = |x: &[f32]| -> Vec<usize> {
+        let most = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(most > 0.05, "silent: {most}");
+        (0..x.len()).filter(|&k| x[k].abs() > most / 2.0).collect()
+    };
+    let last = ended(
+        &c,
+        &c.render(&json!({"what": ["main", "stems", "tracks"]}))
+            .unwrap(),
+    );
+    assert_eq!(last["ok"], true, "{last}");
+    let folder = PathBuf::from(last["folder"].as_str().unwrap());
+    let mut seen = 0;
+    for f in last["files"].as_array().unwrap() {
+        let file = f["file"].as_str().unwrap();
+        let (_, ch) = read_wav(&folder.join(file));
+        assert_eq!(ch[0].len(), len, "{file}");
+        if file.contains("/01") {
+            continue;
+        }
+        assert_eq!(places(&ch[0]), clicks, "{file}");
+        seen += 1;
+    }
+    assert_eq!(seen, 3, "{last}");
+}
+
+/// What of a block a file takes: nothing before the range's start or past its end, a
+/// block come again (the delay got longer) once, one passed over (shorter) as silence.
+#[test]
+fn a_block_is_written_where_it_belongs() {
+    // (next, the range's end, the block's first frame) with blocks of 128.
+    for (next, b, at, want) in [
+        (0, 1000, -200, (0, 128, 128)),
+        (0, 1000, -100, (0, 100, 128)),
+        (28, 1000, 28, (0, 0, 128)),
+        (900, 1000, 900, (0, 0, 100)),
+        (1000, 1000, 1000, (0, 0, 0)),
+        (128, 1000, 100, (0, 28, 128)),
+        (128, 1000, 0, (0, 128, 128)),
+        (128, 1000, 168, (40, 0, 128)),
+        (900, 1000, 1100, (100, 0, 0)),
+    ] {
+        let (gap, skip, end) = due(next, b, at, 128);
+        assert_eq!((gap, end - skip), (want.0, want.2 - want.1), "{next} {at}");
+        if end > skip {
+            assert_eq!((skip, end), (want.1, want.2), "{next} {at}");
+        }
+    }
+}
+
+/// While an export runs every change of the desk is refused, saying so (a conflict over
+/// HTTP), and nothing of it is taken; it is taken once the export has ended.
+#[test]
+fn the_desk_is_not_changed_while_an_export_runs() {
+    use idn_web::engine::Engine as _;
+    let root = TempDir::new("mixer-offline-busy");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let c = offline(&root, &dir);
+    c.snapshot_save("Before").unwrap();
+    let was = c.settings();
+    let running = Running::begin(&c.shared, &dir);
+    for (cmd, body) in [
+        ("channel", json!({"n": 1, "fader": -10.0})),
+        ("bus", json!({"bus": "main", "fader": -10.0})),
+        ("snapshot_recall", json!({"name": "Before"})),
+        ("desk", json!({"solo_afl": true})),
+    ] {
+        assert_eq!(c.command(cmd, &body).unwrap_err(), BUSY, "{cmd}");
+    }
+    let who = idn_web::Who::host("");
+    let e = c
+        .run_for(&who, "channel", &json!({"n": 1, "fader": -10.0}))
+        .unwrap_err();
+    assert_eq!((e.status, e.why.as_str()), ("409 Conflict", BUSY));
+    assert_eq!(c.settings(), was);
+    drop(running);
+    c.command("channel", &json!({"n": 1, "fader": -10.0}))
+        .unwrap();
+    assert_eq!(c.settings().channels[0].fader, -10.0);
+    // After an export of its own too.
+    let last = ended(&c, &c.render(&json!({"what": "main"})).unwrap());
+    assert_eq!(last["ok"], true, "{last}");
+    c.command("channel", &json!({"n": 1, "fader": -5.0}))
+        .unwrap();
+}
+
+/// The exports under way and waiting are kept in the state folder while there are any;
+/// those a crash cut short are told at the next start, each with its reason, what one had
+/// written left where it is and named, their ids not given again.
+#[test]
+fn an_export_cut_short_by_a_crash_is_told() {
+    let root = TempDir::new("mixer-offline-crash");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let kept = root.path().join("state").join(KEPT);
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&kept).ok()?).ok();
+    {
+        let c = offline(&root, &dir);
+        assert!(!kept.exists());
+        // (The export waits for the change under way.)
+        let turn = c.shared.editing.lock_ok();
+        let id = c.render(&json!({"what": "main"})).unwrap();
+        idn_common::testing::wait_for("noted", Duration::from_secs(20), || {
+            read().is_some_and(|v| v["running"]["id"] == id["id"])
+        });
+        drop(turn);
+        assert_eq!(ended(&c, &id)["ok"], true);
+        idn_common::testing::wait_for("no more", Duration::from_secs(20), || !kept.exists());
+    }
+    let half = root.path().join("exports").join("Half");
+    std::fs::create_dir_all(&half).unwrap();
+    std::fs::write(half.join("main.wav"), b"half").unwrap();
+    let job = |id: u64| json!({"id": id, "recording": "Sunday", "what": ["main"]});
+    let mut running = job(4);
+    running["folder"] = json!(half.to_string_lossy());
+    let left = json!({"running": running, "queued": [job(5)]});
+    std::fs::write(&kept, left.to_string()).unwrap();
+    let c = offline(&root, &dir);
+    let last = c.render_state()["last"].clone();
+    assert_eq!(
+        (&last["id"], &last["ok"], &last["interrupted"]),
+        (&json!(4), &json!(false), &json!(true))
+    );
+    assert_eq!(
+        (&last["error"], &last["folder"]),
+        (&json!(LEFT), &json!(half.to_string_lossy()))
+    );
+    assert!(half.join("main.wav").is_file(), "left as it is");
+    let mut told: Vec<(u64, String)> = c
+        .shared
+        .events
+        .newest(100)
+        .into_iter()
+        .filter(|e| e["event"] == "render_failed")
+        .map(|e| {
+            (
+                e["id"].as_u64().unwrap(),
+                e["error"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    told.sort();
+    assert_eq!(told, [(4, LEFT.to_owned()), (5, LEFT_WAITING.to_owned())]);
+    assert!(!kept.exists(), "told once");
+    assert_eq!(c.render(&json!({"what": "main"})).unwrap()["id"], 6);
 }

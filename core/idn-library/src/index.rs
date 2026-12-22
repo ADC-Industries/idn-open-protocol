@@ -551,7 +551,10 @@ pub(crate) fn empty_dir(dir: &Path) -> bool {
 
 /// The index of the library at `dir` (its folder) as readable JSON, whatever form its
 /// files keep it in: for backups, so a copy can be read without IDN. Read from its
-/// files as they are (the library may be running: nothing is written).
+/// files as they are (the library may be running: nothing is written). A recording (a
+/// folder of files) is listed with its files here, `"files": [{"file", "size",
+/// "mtime"}]`: a copy brought back from a store that keeps no file times gives them theirs
+/// again ([`Index::expect_back`]).
 pub fn readable_index(dir: &Path) -> io::Result<String> {
     // (A folder with no index is refused rather than shown as an empty one: most likely the
     // wrong folder was given.)
@@ -579,7 +582,24 @@ pub fn readable_index(dir: &Path) -> io::Result<String> {
         ));
     }
     let ix = Index::load(dir)?;
-    serde_json::to_string_pretty(&ix.snapshot()).map_err(io::Error::other)
+    let mut v = ix.snapshot();
+    for e in v["items"].as_array_mut().into_iter().flatten() {
+        if e["kind"] != crate::recording::KIND || !e["archived"].is_null() {
+            continue;
+        }
+        let Some(at) = e["path"].as_str().and_then(|p| ix.full(p)) else {
+            continue;
+        };
+        let files: Vec<Value> = crate::recording::files(&at)
+            .into_iter()
+            .filter_map(|(file, size)| {
+                let m = std::fs::metadata(at.join(&file)).ok()?;
+                Some(json!({"file": file, "size": size, "mtime": mtime_of(&m)}))
+            })
+            .collect();
+        e["files"] = json!(files);
+    }
+    serde_json::to_string_pretty(&v).map_err(io::Error::other)
 }
 
 /// What an indexed folder read-only to the library is refused with.

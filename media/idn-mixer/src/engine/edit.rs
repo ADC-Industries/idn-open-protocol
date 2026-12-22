@@ -785,6 +785,7 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Value, String> {
         let here = self.edit_here()?;
+        self.shared.render.not_exported(&here.dir)?;
         if let Some(g) = gesture
             && (g.is_empty() || g.chars().count() > GESTURE_MAX)
         {
@@ -963,6 +964,7 @@ impl Console {
         by: Option<&str>,
     ) -> Result<Value, String> {
         let here = self.edit_here()?;
+        self.shared.render.not_exported(&here.dir)?;
         let n = steps.unwrap_or(1);
         if n == 0 {
             return Err("steps: 1 or more".into());
@@ -1063,6 +1065,7 @@ impl Console {
     /// when the recording has a list `to`, and for a list another desk has open.
     pub fn edit_rename(&self, from: &str, to: &str) -> Result<(), String> {
         let here = self.edit_here()?;
+        self.shared.render.not_exported(&here.dir)?;
         names_ok(from, to)?;
         let mut slot = self.shared.edits.open.lock_ok();
         let open = slot
@@ -1113,6 +1116,7 @@ impl Console {
     /// Refused for the one open, here or on another desk. How many versions that changed.
     pub fn edit_delete(&self, name: &str) -> Result<usize, String> {
         let here = self.edit_here()?;
+        self.shared.render.not_exported(&here.dir)?;
         if !ed::list_name_ok(name) {
             return Err(format!("name: {NAME_WORDS}"));
         }
@@ -1153,6 +1157,7 @@ impl Console {
     /// Event `edit_stored {recording, name, store}`. Already there: nothing to do.
     pub fn edit_store(&self, name: &str, to: Store, replace: bool) -> Result<(), String> {
         let here = self.edit_here()?;
+        self.shared.render.not_exported(&here.dir)?;
         self.not_moving(&here.dir)?;
         if !ed::list_name_ok(name) {
             return Err(format!("name: {NAME_WORDS}"));

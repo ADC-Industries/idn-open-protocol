@@ -873,9 +873,25 @@ impl SiteManager {
         Ok(v)
     }
 
+    /// Machine `fp`'s record, to show or fill in: `None` also when it can't be read now.
+    /// What would be lost or refused for a machine that is gone asks
+    /// [`find_machine`](Self::find_machine).
     pub(super) fn machine(&self, fp: &str) -> Option<Machine> {
-        let v = self.0.store.read(|r| r.get(MACHINES, fp)).ok()??;
-        serde_json::from_slice(&v).ok()
+        self.find_machine(fp).ok().flatten()
+    }
+
+    /// Machine `fp`'s record; `Ok(None)`: there is none. `Err`: the store can't be read
+    /// now, or (`InvalidData`) the record is damaged.
+    pub(super) fn find_machine(&self, fp: &str) -> io::Result<Option<Machine>> {
+        self.0
+            .store
+            .read(|r| r.get(MACHINES, fp))?
+            .map(|v| {
+                serde_json::from_slice(&v).map_err(|e| {
+                    idn_common::err::invalid_data(format!("machine {fp}'s record is damaged: {e}"))
+                })
+            })
+            .transpose()
     }
 
     /// Machine `fp`'s record with whether it is connected now, read by its key (not every

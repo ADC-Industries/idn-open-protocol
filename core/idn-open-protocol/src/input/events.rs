@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// A decoded picture: a whole frame, or one field of an interlaced source
-/// (`header.field_id` 1 or 2; combine them with [`weave_fields`]).
+/// A decoded picture: a whole frame, an interlaced source's too (its two fields woven,
+/// [`VideoHeader::interlaced`] true); one field of it with [`InputConfig::raw_fields`].
 #[derive(Debug, Clone)]
 pub struct VideoIn {
     /// The picture's colour description: colour space, range, bit depth. The defaults
@@ -245,7 +245,8 @@ impl InputEvent {
 /// of the input, across reconnects.
 #[derive(Debug, Clone, Default)]
 pub struct InputStats {
-    /// Video frames received (decoded or compressed).
+    /// Video frames received (decoded or compressed): an interlaced source's two fields
+    /// are one, except with [`InputConfig::raw_fields`].
     pub video: usize,
     /// Video frames that failed to decode.
     pub video_errors: usize,
@@ -277,6 +278,9 @@ pub struct InputStats {
     /// this input's thread) couldn't keep up, so the input stays current instead of
     /// falling behind.
     pub late: usize,
+    /// Fields of an interlaced source left out because the other field of their frame
+    /// never came, or didn't match (not counted with [`InputConfig::raw_fields`]).
+    pub fields_unpaired: usize,
     /// Pictures left out above [`InputConfig::picture_rate`].
     pub thinned: usize,
     /// Whole pictures asked for because a region update had no reference to apply to

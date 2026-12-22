@@ -31,7 +31,10 @@ fn an_independent_vertical_mix() {
     let v = sw.add_mix("Vertical", 360, 640).unwrap();
     // Not another output's name: two sources of one name.
     assert!(sw.add_mix("Vertical", 360, 640).is_err(), "another mix's");
-    assert!(sw.add_mix("MixTest (Monitor)", 360, 640).is_err(), "the monitor's");
+    assert!(
+        sw.add_mix("MixTest (Monitor)", 360, 640).is_err(),
+        "the monitor's"
+    );
     let got = Arc::new(Mutex::new((0usize, 0usize, 0u8)));
     let g = got.clone();
     let _tap = sw
@@ -237,9 +240,12 @@ fn ptz_presets_move_the_camera_from_preview() {
         )
         .is_err()
     );
+    // (It answers: taken, done.)
     let recalled = || -> Option<u8> {
         let mut b = [0u8; 32];
-        let n = rx.recv(&mut b).ok()?;
+        let (n, from) = rx.recv_from(&mut b).ok()?;
+        rx.send_to(&[0x90, 0x41, 0xFF, 0x90, 0x51, 0xFF], from)
+            .unwrap();
         (b[..4] == [0x81, 0x01, 0x04, 0x3F] && b[4] == 0x02 && n == 7).then_some(b[5] + 1)
     };
     // Each in a scene (only scenes go on the buses): the preset moves from its scene.
@@ -280,7 +286,8 @@ fn ptz_presets_move_the_camera_from_preview() {
     let mut b = [0u8; 32];
     let n = rx.recv(&mut b).unwrap();
     assert_eq!(&b[..n], [0x81, 0x01, 0x04, 0x3F, 0x01, 0x04, 0xFF]);
-    // This camera never replies: the state says so once the reply timeout has passed.
+    // Not answered: the state says so once the reply timeout has passed, and the preset it
+    // was sent to is no longer counted on.
     let camera = || {
         sw.state()["inputs"]
             .as_array()
@@ -292,8 +299,94 @@ fn ptz_presets_move_the_camera_from_preview() {
     };
     wait_until(Duration::from_secs(2), || camera()["answering"] == false);
     assert_eq!(camera()["answering"], false);
-    assert_eq!(camera()["reply"]["state"], "none");
+    wait_until(Duration::from_secs(2), || camera()["preset"].is_null());
+    assert_eq!(camera()["preset"], serde_json::Value::Null);
     assert!(sw.ptz(other, Move::Home).is_err(), "no control set");
+}
+
+/// A preset the camera refused, or never answered (off, or starting), is sent again at the
+/// next cut to it; one it reached isn't.
+#[test]
+fn a_preset_the_camera_did_not_take_is_sent_again() {
+    use idn_switcher::ptz::{Control, Visca};
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(1500)))
+        .unwrap();
+    let sw = Switcher::start(SwitcherConfig {
+        name: "PtzAgain".into(),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let cam = sw.add_input("Cam", Source::Feed).unwrap();
+    sw.set_camera(
+        cam,
+        Some(Control::Visca {
+            how: Visca::Udp,
+            address: rx.local_addr().unwrap().to_string(),
+            reply_timeout_ms: 300,
+        }),
+    )
+    .unwrap();
+    let shot = sw
+        .add_input(
+            "Cam · P3",
+            Source::Ptz {
+                camera: cam,
+                preset: 3,
+            },
+        )
+        .unwrap();
+    let other = sw.add_input("Other", Source::Colour(Ycc::BLACK)).unwrap();
+    // Two other scenes first: the first scene made goes on the program by itself and the
+    // next on preview. The shot's scene, made last, is on neither until it is put there
+    // below, whole: its one recall then comes whenever the switcher's watch looks. (Made
+    // first, the shot was recalled for the program, and that recall was taken for the
+    // preview's when the watch looked late.)
+    let other = scene_of(&sw, other);
+    let _spare = scene_of(&sw, other);
+    let shot = scene_of(&sw, shot);
+    // The next recall, answered with `reply` (nothing: not at all).
+    let recalled = |reply: &[u8]| {
+        let mut b = [0u8; 32];
+        let Ok((n, from)) = rx.recv_from(&mut b) else {
+            return false;
+        };
+        if !reply.is_empty() {
+            rx.send_to(reply, from).unwrap();
+        }
+        b[..n] == [0x81, 0x01, 0x04, 0x3F, 0x02, 0x02, 0xFF]
+    };
+    let preset = |want: serde_json::Value| {
+        wait_until(Duration::from_secs(2), || {
+            sw.state()["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == cam && i["camera"]["preset"] == want)
+        })
+    };
+    sw.program(other).unwrap();
+    sw.preview(shot).unwrap();
+    assert!(recalled(&[0x90, 0x60, 0x41, 0xFF]), "on preview: moved");
+    assert!(preset(serde_json::Value::Null), "refused");
+    sw.cut().unwrap();
+    assert!(recalled(&[]), "refused: sent again at the cut");
+    assert!(preset(serde_json::Value::Null), "not answered");
+    sw.cut().unwrap();
+    assert!(
+        recalled(&[0x90, 0x41, 0xFF, 0x90, 0x51, 0xFF]),
+        "not answered: sent again on preview"
+    );
+    // Well past the reply timeout: there, and still counted on.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(preset(serde_json::json!(3)));
+    sw.cut().unwrap();
+    assert!(!recalled(&[]), "there: not sent again");
 }
 
 /// A virtual shot on a mix (§S.15, §S.21): framed as on the program, fitted to the mix;
@@ -440,4 +533,113 @@ fn a_vertical_version_follows_the_program() {
     let j = sw.scene_jpeg(a, 320).unwrap();
     assert_eq!(&j[..2], &[0xFF, 0xD8]);
     assert!(sw.scene_jpeg(ra, 320).is_err());
+}
+
+/// A virtual shot on program, on a mix that follows it: cut from its camera's own picture,
+/// as sharp as on the program and at once where the shot is moved to, at rest and in a
+/// transition.
+#[test]
+fn a_virtual_shot_on_a_following_mix() {
+    virtual_shot_on_a_following_mix(false);
+}
+
+#[test]
+fn a_virtual_shot_on_a_following_mix_on_the_gpu() {
+    virtual_shot_on_a_following_mix(true);
+}
+
+fn virtual_shot_on_a_following_mix(gpu: bool) {
+    use idn_switcher::{Direction, View};
+    let sw = Switcher::start(SwitcherConfig {
+        name: format!("FollowShot {gpu}"),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu,
+        ..Default::default()
+    })
+    .unwrap();
+    // The wide camera, twice the program's size: on the left half stripes one column wide
+    // (gone in a picture made smaller), the right half plain.
+    let cam = sw.add_input("Wide", Source::Feed).unwrap();
+    let mut f = Frame::solid(2 * W, 2 * H, Ycc(90, 128, 128));
+    for row in f.y_mut().chunks_mut(2 * W) {
+        for (x, v) in row[..W].iter_mut().enumerate() {
+            *v = if x % 2 == 0 { 40 } else { 200 };
+        }
+    }
+    let f = Arc::new(f);
+    // At zoom 2 the shot is one camera pixel to a program pixel.
+    let at = |x: f32| View {
+        x,
+        y: 0.5,
+        zoom: 2.0,
+    };
+    let shot = sw
+        .add_input(
+            "Middle",
+            Source::Virtual {
+                input: cam,
+                view: at(0.5),
+            },
+        )
+        .unwrap();
+    let plain = sw
+        .add_input("Plain", Source::Colour(Ycc(150, 128, 128)))
+        .unwrap();
+    let v = sw.add_following_mix("Square", H, H).unwrap();
+    sw.program(scene_of(&sw, shot)).unwrap();
+    sw.preview(scene_of(&sw, plain)).unwrap();
+    // The darkest and brightest of the middle row's left and right halves (away from
+    // their edges).
+    type Halves = ((u8, u8), (u8, u8));
+    let seen = Arc::new(Mutex::new(((0u8, 0u8), (0u8, 0u8))));
+    let g = seen.clone();
+    let _tap = sw
+        .tap_mix(v, move |f| {
+            if let Some(y) = f.planes.first() {
+                let row = &y.data[(f.height / 2) * f.width..][..f.width];
+                let ends = |r: &[u8]| (*r.iter().min().unwrap(), *r.iter().max().unwrap());
+                *g.lock_ok() = (ends(&row[20..160]), ends(&row[200..340]));
+            }
+        })
+        .unwrap();
+    let wait = |want: Halves, what: &str| {
+        let near = |a: (u8, u8), b: (u8, u8)| a.0.abs_diff(b.0) <= 4 && a.1.abs_diff(b.1) <= 4;
+        let good = || {
+            let s = *seen.lock_ok();
+            near(s.0, want.0) && near(s.1, want.1)
+        };
+        wait_until(Duration::from_secs(4), || {
+            if good() {
+                return true;
+            }
+            // A camera sends pictures on: fed again, as a camera's would arrive.
+            sw.feed(cam, f.clone()).unwrap();
+            false
+        });
+        assert!(
+            good(),
+            "{what} (gpu {gpu}): {:?}, not {want:?}",
+            *seen.lock_ok()
+        );
+    };
+    wait(((40, 200), (90, 90)), "the middle");
+    // Moved away and back: past the start, when the shot's worker may still have made a
+    // whole picture.
+    sw.virtual_view(shot, at(0.75), 0.0).unwrap();
+    wait(((90, 90), (90, 90)), "the right half");
+    sw.virtual_view(shot, at(0.5), 0.0).unwrap();
+    wait(((40, 200), (90, 90)), "the middle again");
+    // Half way through a dissolve and a wipe to a plain picture, and a dip on its way out.
+    sw.transition(Kind::Mix, 1.0).unwrap();
+    sw.tbar(0.5).unwrap();
+    wait(((95, 175), (120, 120)), "half a dissolve");
+    sw.transition(Kind::Wipe(Direction::Right, 0.0), 1.0)
+        .unwrap();
+    wait(((40, 200), (150, 150)), "half a wipe");
+    sw.transition(Kind::Fade, 1.0).unwrap();
+    sw.tbar(0.25).unwrap();
+    wait(((28, 108), (53, 53)), "half out to black");
 }

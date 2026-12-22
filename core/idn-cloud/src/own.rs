@@ -15,6 +15,11 @@
 //!   (inside the destination: a rename in a folder, a copy made by the store itself).
 //! - Links and special files aren't copied; what the job leaves out ([`Filter`]) is
 //!   neither sent nor, when the destination has it, removed.
+//! - A file whose name a copy can't keep (not UTF-8, or with a `\` in it) is passed over
+//!   and named ([`Progress::skipped`]); the others are copied.
+//! - A folder that lost all, or more than a share, of the files its copy has is taken for
+//!   a disk that isn't there, not for a cleaned-out folder: the run fails, and the copy
+//!   stays as it was ([`held_back`]).
 
 pub(crate) mod filter;
 pub(crate) mod folder;
@@ -23,11 +28,12 @@ pub(crate) mod rc;
 pub(crate) mod s3;
 
 use crate::Remote;
+use crate::backup::HOLD_BACK_MIN_FILES;
 pub(crate) use filter::Filter;
 pub(crate) use folder::PARTIAL;
 pub(crate) use limit::Limiter;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -140,6 +146,9 @@ pub(crate) struct Progress {
     /// The file on its way: its path, its size and the speed it goes at (bytes a
     /// second).
     pub flight: Option<(String, u64, f64)>,
+    /// Files (a folder, whole, ending in `/`) not copied because the copy can't keep
+    /// their names, as they can be shown.
+    pub skipped: Vec<String>,
 }
 
 /// Why a copy ended before it was done.
@@ -228,8 +237,10 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 ///
 /// A file that can't be sent doesn't end the copy: the others are sent, and the copy
 /// then fails with the first such error and how many there were. One that vanished
-/// before it was read is not an error. A `source` with no files of its own (those in a
-/// hidden folder at its top aside) whose copy has some fails the copy, nothing moved away.
+/// before it was read is not an error. One whose name the copy can't keep is passed over
+/// ([`Progress::skipped`]). A `source` without too many of the files its copy has
+/// ([`held_back`], `hold_back` its share in percent) fails the copy: nothing is sent and
+/// nothing moved away.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     place: &dyn Place,
@@ -238,6 +249,7 @@ pub(crate) fn sync(
     filter: &Filter,
     base: &str,
     stamp: &str,
+    hold_back: u32,
     sent: &mut Sent,
     look: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<(), End> {
@@ -247,7 +259,8 @@ pub(crate) fn sync(
     if look(&progress) {
         return Err(End::Cut);
     }
-    let local = walk(source, filter)?;
+    let (local, skipped) = walk(source, filter)?;
+    progress.skipped = skipped;
     // What the destination has now.
     let mut there: HashMap<String, (u64, u64)> = HashMap::new();
     let mut leftovers: Vec<String> = Vec::new();
@@ -266,24 +279,15 @@ pub(crate) fn sync(
     if look(&progress) {
         return Err(End::Cut);
     }
-    // A folder with nothing of its own in it while its copy has files: far more often
-    // the wrong folder, or a disk that isn't there, than a folder someone emptied. Moving
-    // the whole copy away would then be followed by sending all of it again. (What lies
-    // in a hidden folder at the top isn't counted on either side: a program's own notes
-    // on the folder, a library's index, are made again in an empty one at once.)
-    let own = |p: &str| !p.starts_with('.') || !p.contains('/');
-    let held = there
-        .keys()
-        .filter(|p| own(p) && !filter.excludes(p))
-        .count();
-    if held > 0 && !local.iter().any(|f| own(&f.path)) {
-        return Err(End::Failed(io::Error::other(format!(
-            "{} has no files while its copy has {held}: nothing was moved away (put a file \
-             in the folder if it is meant to be empty)",
-            source.display(),
-        ))));
-    }
     let exact = place.keeps_times();
+    let time_of = |path: &str, modified: u64| {
+        if exact {
+            Some(modified)
+        } else {
+            sent.files.get(path).map(|(_, m)| *m)
+        }
+    };
+    held_back(source, &local, &there, filter, hold_back, &time_of)?;
     let mut errors: Vec<String> = Vec::new();
     let failed = |what: &str, e: &io::Error, errors: &mut Vec<String>| {
         errors.push(format!("{what}: {e}"));
@@ -410,6 +414,111 @@ pub(crate) fn sync(
     }
 }
 
+/// Whether a run must leave the copy as it is: the error saying so when `source` has no
+/// files while its copy (`there`, each file's size and time) has some, or, with a copy of
+/// [`HOLD_BACK_MIN_FILES`] or more, has none of those the copy has or has lost more than
+/// `percent` in a hundred of them at once. That is far more often the wrong folder, or a
+/// disk that isn't mounted (its mount point is an empty folder), than files someone
+/// deleted; moving the copy away would be followed by sending all of it again. `percent`
+/// 0, or a smaller copy (its few files may all be replaced under new names between two
+/// runs): only a folder with no files at all is.
+///
+/// Not counted on either side: what lies in a hidden folder at the top (a program's own
+/// notes on the folder, a library's index, are made again in an empty one at once), and
+/// what the job leaves out. A file that is here under another name with the same size and
+/// time (`time_of` its path and its time in the copy; `None` not known) is moved, not
+/// lost: a folder put in another order is copied as ever.
+fn held_back(
+    source: &Path,
+    local: &[Local],
+    there: &HashMap<String, (u64, u64)>,
+    filter: &Filter,
+    percent: u32,
+    time_of: &dyn Fn(&str, u64) -> Option<u64>,
+) -> io::Result<()> {
+    let own = |p: &str| !p.starts_with('.') || !p.contains('/');
+    let here: HashSet<&str> = local.iter().map(|f| f.path.as_str()).collect();
+    let (mut held, mut lost) = (0usize, Vec::new());
+    for (path, (size, modified)) in there {
+        if own(path) && !filter.excludes(path) {
+            held += 1;
+            if !here.contains(path.as_str()) {
+                lost.push((path, *size, *modified));
+            }
+        }
+    }
+    if held == 0 {
+        return Ok(());
+    }
+    if !local.iter().any(|f| own(&f.path)) {
+        let also = if held < HOLD_BACK_MIN_FILES {
+            ""
+        } else {
+            " and set hold_back_percent to 0 for one run"
+        };
+        return Err(io::Error::other(format!(
+            "{} has no files while its copy has {held}: nothing was moved away (is its disk \
+             there? If it is meant to be empty, put a file in it{also})",
+            source.display(),
+        )));
+    }
+    if percent == 0 || held < HOLD_BACK_MIN_FILES || lost.is_empty() {
+        return Ok(());
+    }
+    // The files here the copy has under no such name, by size and time.
+    let mut new: HashMap<(u64, u64), usize> = HashMap::new();
+    for f in local.iter().filter(|f| !there.contains_key(&f.path)) {
+        *new.entry((f.size, f.modified)).or_default() += 1;
+    }
+    lost.retain(|(path, size, modified)| {
+        let Some(t) = time_of(path, *modified) else {
+            return true;
+        };
+        // (A destination may round a time.)
+        for t in [t, t.saturating_add(1), t.saturating_sub(1)] {
+            if let Some(n) = new.get_mut(&(*size, t)).filter(|n| **n > 0) {
+                *n -= 1;
+                return false;
+            }
+        }
+        true
+    });
+    let gone = lost.len();
+    if gone == held || gone as u64 * 100 > held as u64 * u64::from(percent) {
+        return Err(io::Error::other(format!(
+            "{gone} of the {held} files its copy has are gone from {}: nothing was copied and \
+             nothing moved away (is its disk there? If they were deleted on purpose, raise \
+             hold_back_percent, {percent} now, or set it to 0 for one run)",
+            source.display(),
+        )));
+    }
+    Ok(())
+}
+
+/// [`held_back`] asked before a copy another program makes (rclone's own sync) of
+/// `source` into `base/current` of `place`.
+pub(crate) fn hold_back(
+    place: &dyn Place,
+    source: &Path,
+    filter: &Filter,
+    base: &str,
+    percent: u32,
+) -> io::Result<()> {
+    let mut there = HashMap::new();
+    place.files(&join(base, "current"), &mut |e| {
+        there.insert(e.path, (e.size, e.modified));
+        Ok(())
+    })?;
+    if there.is_empty() {
+        return Ok(());
+    }
+    let (local, _) = walk(source, filter)?;
+    let exact = place.keeps_times();
+    held_back(source, &local, &there, filter, percent, &|_, t| {
+        exact.then_some(t)
+    })
+}
+
 /// `removed` days of `base` older than `keep_days` deleted; ended early when `stopped`
 /// says so. What can't be listed or deleted is logged and left for the next time.
 pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn Fn() -> bool) {
@@ -440,10 +549,13 @@ fn source_path(source: &Path, rel: &str) -> PathBuf {
         .fold(source.to_owned(), |p, part| p.join(part))
 }
 
-/// Every file of `source` that `filter` doesn't leave out, sorted by path. Links and
-/// special files are skipped, and so is a folder the filter leaves out whole.
-fn walk(source: &Path, filter: &Filter) -> io::Result<Vec<Local>> {
+/// Every file of `source` that `filter` doesn't leave out, sorted by path, and those a
+/// copy can't hold because of their names (not UTF-8, or not a path of a destination:
+/// [`path_ok`]), as they can be shown; a folder with such a name whole, ending in `/`.
+/// Links and special files are skipped, and so is a folder the filter leaves out whole.
+fn walk(source: &Path, filter: &Filter) -> io::Result<(Vec<Local>, Vec<String>)> {
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     let mut todo: Vec<(PathBuf, String)> = vec![(source.to_owned(), String::new())];
     while let Some((dir, rel)) = todo.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -456,24 +568,26 @@ fn walk(source: &Path, filter: &Filter) -> io::Result<Vec<Local>> {
         };
         for entry in entries {
             let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{}: a name that isn't UTF-8 can't be copied",
-                        entry.path().display()
-                    ),
-                ));
-            };
-            let path = join(&rel, &name);
+            let name = entry.file_name();
+            let path = join(&rel, &name.to_string_lossy());
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            let good = name.to_str().is_some() && path_ok(&path);
             if kind.is_dir() {
-                if !filter.excludes_folder(&path) {
-                    todo.push((entry.path(), path));
+                if filter.excludes_folder(&path) {
+                    continue;
                 }
-            } else if kind.is_file() && path_ok(&path) && !filter.excludes(&path) {
+                if good {
+                    todo.push((entry.path(), path));
+                } else {
+                    skipped.push(format!("{path}/"));
+                }
+            } else if kind.is_file() && !filter.excludes(&path) {
+                if !good {
+                    skipped.push(path);
+                    continue;
+                }
                 let Ok(m) = entry.metadata() else {
                     continue;
                 };
@@ -491,7 +605,8 @@ fn walk(source: &Path, filter: &Filter) -> io::Result<Vec<Local>> {
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    skipped.sort();
+    Ok((out, skipped))
 }
 
 #[cfg(test)]

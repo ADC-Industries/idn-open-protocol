@@ -71,12 +71,12 @@ mod reach;
 mod upload;
 
 pub use calls::{Job, job_from_json};
-pub(crate) use catalog::id_hash;
 use catalog::*;
 pub use catalog::{
     Attachment, Catalog, Change, Item, kind_of, read_meta, safe_file_name, safe_name, take_endings,
     thumb_file,
 };
+pub(crate) use catalog::{THUMBS_DIR, id_hash};
 use reach::*;
 pub use reach::{Library, LibraryInfo};
 #[cfg(test)]

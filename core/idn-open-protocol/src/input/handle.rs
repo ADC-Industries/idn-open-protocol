@@ -281,53 +281,107 @@ impl Drop for Input {
 }
 
 /// Combines the two fields of an interlaced frame (field 1 holds the even lines, field
-/// 2 the odd lines) into one picture. `None` if they don't belong together: a different
-/// layout or width, or heights more than one line apart (a source that changed format
-/// between the fields, or a bad one).
+/// 2 the odd lines) into one picture, their [`precise`](Picture::precise) planes too. An
+/// input does it by itself unless [`InputConfig::raw_fields`] is on. `None` if they don't
+/// belong together: a different layout or width, or heights more than one line apart (a
+/// source that changed format between the fields, or a bad one). The new planes' memory
+/// comes from what pictures hand back ([`Picture::recycle`], worth calling on the fields).
 pub fn weave_fields(f1: &Picture, f2: &Picture) -> Option<Picture> {
-    let rows_fit = |a: usize, b: usize| a == b || a == b + 1;
-    let fits = f1.fourcc == f2.fourcc
-        && f1.width == f2.width
-        && rows_fit(f1.height, f2.height)
-        && f1.planes.len() == f2.planes.len()
-        && f1.planes.iter().zip(&f2.planes).all(|(a, b)| {
-            a.width == b.width
-                && rows_fit(a.height, b.height)
-                && a.data.len() == a.width * a.height
-                && b.data.len() == b.width * b.height
-        });
-    if !fits {
+    let height = f1.height + f2.height;
+    // The frame's own plane sizes: two 4:2:0 fields of odd height have a chroma row more
+    // than their frame.
+    let rows: Vec<usize> = f1
+        .fourcc
+        .plane_sizes(f1.width, height)
+        .iter()
+        .map(|&(_, h)| h)
+        .collect();
+    // Planes (width, height, samples) of a field pair that give `rows` between them.
+    let fits = |a: (usize, usize, usize), b: (usize, usize, usize), rows: usize| {
+        a.0 > 0
+            && a.0 == b.0
+            && a.1 >= rows.div_ceil(2)
+            && b.1 >= rows / 2
+            && a.2 == a.0 * a.1
+            && b.2 == b.0 * b.1
+    };
+    let size = |p: &Plane| (p.width, p.height, p.data.len());
+    if f1.fourcc != f2.fourcc
+        || f1.width != f2.width
+        || !(f1.height == f2.height || f1.height == f2.height + 1)
+        || f1.planes.len() != rows.len()
+        || f2.planes.len() != rows.len()
+        || !f1
+            .planes
+            .iter()
+            .zip(&f2.planes)
+            .zip(&rows)
+            .all(|((a, b), &r)| fits(size(a), size(b), r))
+    {
         return None;
     }
-    let weave = |a: &Plane, b: &Plane| {
-        let mut data = Vec::with_capacity(a.data.len() + b.data.len());
-        for y in 0..a.height {
-            data.extend_from_slice(&a.data[y * a.width..(y + 1) * a.width]);
-            if y < b.height {
-                data.extend_from_slice(&b.data[y * b.width..(y + 1) * b.width]);
+    let planes = f1
+        .planes
+        .iter()
+        .zip(&f2.planes)
+        .zip(&rows)
+        .map(|((a, b), &height)| {
+            let mut data = Plane::buffer(a.width * height);
+            weave_rows(&a.data, &b.data, a.width, &mut data);
+            Plane {
+                width: a.width,
+                height,
+                data,
             }
+        })
+        .collect();
+    let size = |p: &Plane16| (p.width, p.height, p.data.len());
+    let precise = match (&f1.precise, &f2.precise) {
+        (Some(p1), Some(p2))
+            if p1.len() == rows.len()
+                && p2.len() == rows.len()
+                && p1
+                    .iter()
+                    .zip(p2)
+                    .zip(&rows)
+                    .all(|((a, b), &r)| fits(size(a), size(b), r)) =>
+        {
+            Some(
+                p1.iter()
+                    .zip(p2)
+                    .zip(&rows)
+                    .map(|((a, b), &height)| {
+                        let mut data = Plane16::buffer(a.width * height);
+                        weave_rows(&a.data, &b.data, a.width, &mut data);
+                        Plane16 {
+                            width: a.width,
+                            height,
+                            data,
+                        }
+                    })
+                    .collect(),
+            )
         }
-        Plane {
-            width: a.width,
-            height: a.height + b.height,
-            data,
-        }
+        _ => None,
     };
     Some(Picture {
         fourcc: f1.fourcc,
         width: f1.width,
-        height: f1.height + f2.height,
+        height,
         format: f1.format,
         quality: f1.quality,
         short_dc: f1.short_dc,
         high_precision: f1.high_precision,
-        planes: f1
-            .planes
-            .iter()
-            .zip(&f2.planes)
-            .map(|(a, b)| weave(a, b))
-            .collect(),
-        precise: None,
+        planes,
+        precise,
         coefficients: None,
     })
+}
+
+/// Fills `out` with rows of `width` samples, the even ones `a`'s and the odd ones `b`'s.
+fn weave_rows<T: Copy>(a: &[T], b: &[T], width: usize, out: &mut [T]) {
+    for (y, row) in out.chunks_exact_mut(width).enumerate() {
+        let from = if y % 2 == 0 { a } else { b };
+        row.copy_from_slice(&from[y / 2 * width..][..width]);
+    }
 }

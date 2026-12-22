@@ -24,6 +24,7 @@ mod messages;
 mod people;
 mod presence;
 mod publish;
+mod restart;
 mod sessions;
 mod signin;
 mod sos;
@@ -33,6 +34,7 @@ pub use frames::{Budget, FRAME_QUEUE_MAX, FrameQueue};
 pub use handsets::CREDENTIAL_PREFIX;
 pub use people::PERSON_PREFIX;
 use publish::QueuedHost;
+pub use restart::SetAside;
 
 /// A connected session's number.
 pub type Sid = u32;
@@ -417,6 +419,10 @@ pub struct Hub {
     /// it: each writes the whole record, and two at once lost one's change.
     /// Taken before `admin`, `hs` and `st`, never under them.
     pub(crate) edits: Mutex<()>,
+    /// Why the site's settings can't be read, while they can't ([`Hub::settings_error`]).
+    settings_error: Mutex<Option<String>>,
+    /// The sound files without an entry, set aside ([`Hub::set_aside`]).
+    set_aside: Mutex<SetAside>,
     pub dir: PathBuf,
     /// Its Voice's name in log lines ([`crate::VoiceConfig::log_name`]).
     pub(crate) log_name: Option<String>,
@@ -564,25 +570,6 @@ impl Hub {
         log_name: Option<String>,
         recordings: crate::Recordings,
     ) -> std::io::Result<Arc<Hub>> {
-        // Recordings of talks cut short by a stop (never indexed, never removed by the
-        // retention), and those whose sound is in the bucket already (a stop came between
-        // the upload and the file's removal): removed now.
-        if let Ok(rd) = std::fs::read_dir(dir.join("rec")) {
-            for e in rd.filter_map(Result::ok) {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if let Some(id) = name
-                    .strip_suffix(".vfr")
-                    .and_then(|n| n.parse::<u64>().ok())
-                    && match store.transmission(id) {
-                        Ok(None) => true,
-                        Ok(Some(t)) => t.object.is_some(),
-                        Err(_) => false,
-                    }
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
         // Exports cut short by a stop: their files removed.
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.filter_map(Result::ok) {
@@ -607,7 +594,21 @@ impl Hub {
         }
         let channels: BTreeMap<u32, Channel> =
             store.channels()?.into_iter().map(|c| (c.id, c)).collect();
-        let settings = store.settings();
+        // Not read, Voice runs on the defaults, removes nothing by itself, and tries again
+        // ([`Hub::read_settings_again`]).
+        let (settings, settings_error) = match store.settings() {
+            Ok(s) => (s, None),
+            Err(e) => {
+                crate::log_as(
+                    log_name.as_deref(),
+                    &format!(
+                        "voice: the site's settings can't be read ({e}): the defaults for now, \
+                         and no recording or message is removed until they are"
+                    ),
+                );
+                (Settings::default(), Some(e.to_string()))
+            }
+        };
         let link_on = tokio::sync::watch::Sender::new(settings.link);
         let link_changed = tokio::sync::watch::Sender::new(0u64);
         let datagrams_used = AtomicBool::new(uses_datagrams(&settings, channels.values()));
@@ -622,7 +623,7 @@ impl Hub {
             .into_iter()
             .map(|p| (p.assigned.id.clone(), p))
             .collect();
-        let recorder = record::Writer::start(&dir)?;
+        let recorder = record::Writer::with_queue(&dir, record::WRITER_QUEUE, log_name.clone())?;
         // Each recording indexed from now on is analysed once written.
         #[cfg(feature = "opus")]
         let analyser = crate::analyse::Analyser::start(log_name.clone())?;
@@ -653,6 +654,8 @@ impl Hub {
             messages: Mutex::default(),
             admin: Mutex::default(),
             edits: Mutex::default(),
+            settings_error: Mutex::new(settings_error),
+            set_aside: Mutex::default(),
             dir,
             host: QueuedHost::wrap(host, log_name.clone()),
             log_name,
@@ -671,6 +674,7 @@ impl Hub {
         #[cfg(feature = "opus")]
         hub.analyser.attach(Arc::downgrade(&hub));
         hub.transcripts.attach(Arc::downgrade(&hub));
+        hub.take_up()?;
         Ok(hub)
     }
 
@@ -687,6 +691,12 @@ impl Hub {
     /// The sender of recordings to the site's bucket, when they go to one.
     pub(crate) fn clips(&self) -> Option<&crate::clips::Clips> {
         self.clips.as_ref()
+    }
+
+    /// Recordings whose file the disk didn't take whole since the start (each one kept is
+    /// marked `cut_short`).
+    pub fn recordings_cut_short(&self) -> u64 {
+        self.recorder.cut_short()
     }
 
     /// How the recordings' store is doing: where they are kept and, with a bucket, those

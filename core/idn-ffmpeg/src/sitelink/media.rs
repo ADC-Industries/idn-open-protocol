@@ -266,6 +266,7 @@ impl Session {
                         width: p.width,
                         height: p.height,
                         fps,
+                        color: v.rgb,
                     };
                     // The link's share for this source, scaled by how the link is doing,
                     // at least a floor by the picture's size.

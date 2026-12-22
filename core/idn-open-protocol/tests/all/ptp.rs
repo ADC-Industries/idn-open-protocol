@@ -488,12 +488,14 @@ fn a_v2_clock_hears_a_v1_leader() {
         general_port: port(ports.1),
         ..ClockConfig::standard([0x1d, 0x4e, 0, 0, 0, id, 0, 0], 200)
     };
+    // (Ports of this test's own, a hundred apart: `port` moves them by up to 78, and
+    // another test's v1 clock on the quiet pair's ports would be heard there.)
     // Automatic starts as v2. Alone with another v2 clock: no v1 leader heard.
-    let quiet = Clock::start(cfg(Protocol::Auto, 1, (26919, 26920))).unwrap();
-    let _v2 = Clock::start(cfg(Protocol::V2, 2, (26919, 26920))).unwrap();
+    let quiet = Clock::start(cfg(Protocol::Auto, 1, (27019, 27020))).unwrap();
+    let _v2 = Clock::start(cfg(Protocol::V2, 2, (27019, 27020))).unwrap();
     // On other ports: one beside a v1 clock, which leads where there is no equipment.
-    let node = Clock::start(cfg(Protocol::Auto, 3, (26929, 26930))).unwrap();
-    let _v1 = Clock::start(cfg(Protocol::V1, 4, (26929, 26930))).unwrap();
+    let node = Clock::start(cfg(Protocol::Auto, 3, (27119, 27120))).unwrap();
+    let _v1 = Clock::start(cfg(Protocol::V1, 4, (27119, 27120))).unwrap();
     let start = Instant::now();
     loop {
         let heard = node.v1_leader_heard();

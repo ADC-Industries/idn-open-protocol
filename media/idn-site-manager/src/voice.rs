@@ -315,6 +315,18 @@ impl Found {
     pub(crate) fn recordings(&self) -> Option<idn_voice::ClipStatus> {
         self.hub.upgrade().map(|h| h.recordings_status())
     }
+
+    /// How it keeps its messages, entries and settings; `None`: Voice stopped.
+    pub(crate) fn health(&self) -> Option<crate::link::server::sidecar::VoiceHealth> {
+        self.hub.upgrade().map(|h| {
+            crate::link::server::sidecar::VoiceHealth::of(
+                &h.store.write_status(),
+                h.settings_error().is_some(),
+                h.set_aside(),
+                h.recordings_cut_short(),
+            )
+        })
+    }
 }
 
 /// `GET /api/v1/voice`, `GET /api/voice` (§SM.12): where phones find Voice, for a request

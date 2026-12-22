@@ -67,7 +67,29 @@ impl Console {
     /// `"library"`.
     pub fn use_library(&self, root: Option<PathBuf>) {
         *self.shared.places.library.lock_ok() = root;
+        self.clear_left();
         self.bump();
+    }
+
+    /// What moves and deletions of recordings cut short by a stop left in the places
+    /// taken away, in the background.
+    pub(in crate::engine) fn clear_left(&self) {
+        let places = self.recording_places();
+        // (No thread: cleared at the next start.)
+        let _ = std::thread::Builder::new()
+            .name("idn-mixer-left".into())
+            .spawn(move || {
+                for (_, dir) in places {
+                    let n = record::moving::clear_left(&dir);
+                    if n > 0 {
+                        idn_open_protocol::log::log(&format!(
+                            "mixer: {n} recording folder(s) a move or a deletion cut short left \
+                             in {} taken away",
+                            dir.display()
+                        ));
+                    }
+                }
+            });
     }
 
     /// The media library's root folder on this machine, when it has a library.
@@ -415,7 +437,8 @@ impl Console {
     }
 
     /// Moves finished recording `recording` to `to` (`"library"` or `"folder"`), in the
-    /// background: `recording_moved` or `recording_move_failed` when it ends. Refused
+    /// background: `recording_moved` or `recording_move_failed` when it ends. It is in the
+    /// new place whole or not at all ([`record::moving`]). Refused
     /// while it records, plays in the soundcheck or has its peaks made, and when `to`
     /// has a recording of that name. (This desk's local mix versions of it stay theirs:
     /// they are kept by the recording's folder name, which the move keeps.)
@@ -598,11 +621,9 @@ impl Console {
     /// soundcheck, moved, or has its peaks made.
     pub fn recording_delete(&self, recording: &str) -> Result<(), String> {
         let dir = self.own_idle(recording)?;
-        // Out of the list at once (one rename), then removed.
-        let gone = dir.with_file_name(format!(".deleting-{recording}"));
-        std::fs::rename(&dir, &gone).map_err(|e| e.to_string())?;
+        let deleted = record::moving::delete_dir(&dir);
         self.bump();
-        std::fs::remove_dir_all(&gone).map_err(|e| e.to_string())?;
+        deleted.map_err(|e| e.to_string())?;
         match std::fs::remove_dir_all(self.local_versions(recording)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 Err(format!("its local mix versions: {e}"))

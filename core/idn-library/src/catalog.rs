@@ -489,12 +489,15 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     (!s.is_empty() && shown(&s) && idn_common::fsutil::safe_name(&s)).then_some(s)
 }
 
+/// The folder in [`META_DIR`] that holds the thumbnails.
+pub(crate) const THUMBS_DIR: &str = "thumbs";
+
 /// Where item `id`'s thumbnail is kept (IDN Data makes it, or a library a program serves
 /// itself, [`server::LibraryServer::make_thumbnails`]; by its lasting id, so it goes with
 /// the item when moved): `.library/thumbs/HASH.jpg`.
 pub fn thumb_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(META_DIR)
-        .join("thumbs")
+        .join(THUMBS_DIR)
         .join(format!("{}.jpg", id_hash(id)))
 }
 

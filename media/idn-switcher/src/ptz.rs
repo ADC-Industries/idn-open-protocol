@@ -162,7 +162,9 @@ impl Move {
             },
             "store" => Move::Store { preset: preset()? },
             _ => {
-                return Err("move: drive, zoom, stop, home, autofocus, focus, recall or store".into());
+                return Err(
+                    "move: drive, zoom, stop, home, autofocus, focus, recall or store".into(),
+                );
             }
         })
     }
@@ -338,11 +340,20 @@ struct Replies {
     /// The status, and when the oldest command still without a reply was sent.
     state: Mutex<(ReplyStatus, Option<Instant>)>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_lost: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Replies {
     fn changed(&self) {
         let f = self.on_change.lock_ok().clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// A command may not have been done, or the camera may not be where it was sent.
+    fn lost(&self) {
+        let f = self.on_lost.lock_ok().clone();
         if let Some(f) = f {
             f();
         }
@@ -362,21 +373,30 @@ impl Replies {
             g.0.answering = true;
             g.1 = None;
         }
+        if matches!(r, Reply::Error(_)) {
+            self.lost();
+        }
         self.changed();
     }
 
-    /// Marks the camera not answering once a command has waited out the timeout.
+    /// Marks the camera not answering once a command has waited out the timeout; each such
+    /// command is lost, those sent while it wasn't answering already too.
     fn check(&self) {
-        let timed_out = {
+        let (late, was_answering) = {
             let mut g = self.state.lock_ok();
-            let late = g.0.answering && g.1.is_some_and(|t| t.elapsed() >= self.timeout);
+            let late = g.1.is_some_and(|t| t.elapsed() >= self.timeout);
+            let was = g.0.answering;
             if late {
                 g.0.answering = false;
+                g.1 = None;
             }
-            late
+            (late, was)
         };
-        if timed_out {
-            self.changed();
+        if late {
+            self.lost();
+            if was_answering {
+                self.changed();
+            }
         }
     }
 }
@@ -427,6 +447,7 @@ impl ViscaLink {
                     None,
                 )),
                 on_change: Mutex::new(None),
+                on_lost: Mutex::new(None),
             }),
         }
     }
@@ -435,6 +456,13 @@ impl ViscaLink {
     /// went unanswered.
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.replies.on_change.lock_ok() = Some(Arc::new(f));
+    }
+
+    /// Called (on the reader's thread) when what the camera was last told can't be counted
+    /// on: it refused a command, didn't answer one in time, or closed its TCP connection
+    /// (switched off, started again). A preset recalled is then to be recalled again.
+    pub fn on_lost(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.replies.on_lost.lock_ok() = Some(Arc::new(f));
     }
 
     /// What the camera's replies say.
@@ -544,6 +572,14 @@ impl ViscaLink {
     }
 }
 
+/// The camera closed its connection: what it was last told is lost, unless this side let go
+/// of the connection.
+fn let_go(replies: &Replies, stop: &AtomicBool) {
+    if !stop.load(Ordering::Relaxed) {
+        replies.lost();
+    }
+}
+
 /// A connection's reply reader: each ACK, completion or error into the status; a command
 /// unanswered for the timeout marks the camera not answering. Ends when the connection is
 /// let go, or (TCP) when the camera closes it.
@@ -563,6 +599,7 @@ fn read_replies(
             Conn::Tcp(s) => match io::Read::read(s, &mut buf) {
                 Ok(0) => {
                     closed.store(true, Ordering::Relaxed);
+                    let_go(replies, stop);
                     return;
                 }
                 r => r,
@@ -613,6 +650,7 @@ fn read_replies(
             Err(_) => match conn {
                 Conn::Tcp(_) => {
                     closed.store(true, Ordering::Relaxed);
+                    let_go(replies, stop);
                     return;
                 }
                 // (UDP: an ICMP port unreachable surfacing; the timeout says it.)

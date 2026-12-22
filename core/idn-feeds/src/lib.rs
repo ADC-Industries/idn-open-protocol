@@ -4,6 +4,7 @@
 //! source ([`idn_open_protocol::text`]); the switcher's titles fill their `{Column}`
 //! placeholders from them, a row at a time.
 
+use idn_common::text::url_host_only;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -95,7 +96,8 @@ pub fn read(from: &str, format: Format) -> std::io::Result<Vec<Row>> {
 /// As [`read`], with the columns in the source's order where it has one (a CSV's or TSV's
 /// header; empty for JSON and XML, whose rows keep name order).
 /// (A file or address that can't be read, or isn't in the format: an error whose text is
-/// what to tell the person.)
+/// what to tell the person. It names an address by its scheme and host only: a key in the
+/// rest never goes where the text is shown or sent.)
 pub fn read_table(from: &str, format: Format) -> std::io::Result<(Vec<Row>, Vec<String>)> {
     read_table_with(from, format, &ReadOptions::default())
 }
@@ -113,10 +115,11 @@ pub fn read_table_with(
     } else if !options.files {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("{at}: not an http:// or https:// address"),
+            format!("{}: not an http:// or https:// address", url_host_only(&at)),
         ));
     } else {
-        read_file(&at).map_err(|e| std::io::Error::new(e.kind(), format!("{at}: {e}")))?
+        read_file(&at)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", url_host_only(&at))))?
     };
     let text = String::from_utf8_lossy(&body);
     let format = match format {
@@ -589,6 +592,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// An address refused, or taken for a file's name (its scheme in capitals), is named
+    /// in the error without the key in it.
+    #[test]
+    fn a_refused_address_is_named_without_its_key() {
+        let web_only = ReadOptions {
+            files: false,
+            ..Default::default()
+        };
+        for (from, options) in [
+            ("ftp://user:SECRET@a.example/f.csv?key=SECRET", &web_only),
+            (
+                "HTTPS://a.example/f.csv?key=SECRET",
+                &ReadOptions::default(),
+            ),
+        ] {
+            let e = read_table_with(from, Format::Auto, options)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("a.example"), "{e}");
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+    }
 
     /// XML's entities: known ones, numbers, a `;` too far for an entity left as text, and
     /// a long run of bare ampersands with a `;` only at the end read in linear time (wide

@@ -1,20 +1,42 @@
 //! What the switcher keeps in its state directory between runs: scenes, mixes, inputs
 //! (`sources.json`), screens, the monitor, timers; restored at start, saved shots made
 //! once their camera appears.
+//!
+//! Every input has a `uid` here, made when it is added and kept for good: the files name
+//! inputs by it, never by their label (two inputs may have the same one).
 
 use super::*;
 
+/// A new input's uid.
+pub(super) fn new_uid() -> String {
+    idn_open_protocol::random::token_hex(8)
+}
+
+/// The uid a saved input or scene has in its file.
+pub(super) fn uid_in(x: &Value) -> Option<&str> {
+    x["uid"].as_str().filter(|u| !u.is_empty())
+}
+
+/// A saved input without its uid: what it is made from.
+pub(super) fn made_from(x: &Value) -> Value {
+    let mut x = x.clone();
+    if let Some(o) = x.as_object_mut() {
+        o.remove("uid");
+    }
+    x
+}
+
 impl Service {
     /// Keeps the scenes in the state directory (`scenes.json`), each item's input named by
-    /// its label so they come back after a restart (§S.12).
+    /// its uid so they come back after a restart (§S.12).
     pub(super) fn save_scenes(&self) {
         // (Read by type, each layer written as the state writes it:.)
         let inputs = self.sw.input_names();
-        let label = |id: u64| {
+        let uid = |id: u64| {
             inputs
                 .iter()
                 .find(|i| u64::from(i.id) == id)
-                .map(|i| i.label.clone())
+                .map(|i| i.uid.clone())
         };
         let scenes: Vec<Value> = inputs
             .iter()
@@ -28,7 +50,7 @@ impl Service {
                     .filter_map(|it| {
                         let mut it = serde_json::to_value(state_schema::Layer::from(it)).ok()?;
                         if let Some(src) = it["source"].as_u64() {
-                            it["source"] = json!({"input": label(src)?});
+                            it["source"] = json!({"input": uid(src)?});
                         }
                         Some(it)
                     })
@@ -36,25 +58,22 @@ impl Service {
                         // Items saved for an input that wasn't here at the start.
                         self.unplaced_items
                             .lock_ok()
-                            .get(&i.label)
+                            .get(&i.uid)
                             .cloned()
                             .unwrap_or_default(),
                     )
                     .collect();
-                json!({"label": i.label, "items": items})
+                json!({"uid": i.uid, "label": i.label, "items": items})
             })
             .collect();
-        let dir = state_dir();
-        let _ = std::fs::create_dir_all(&dir).and_then(|()| {
-            idn_common::fsutil::write(dir.join(SCENES_FILE), Value::Array(scenes).to_string())
-        });
+        let _ = Self::write_state_file(SCENES_FILE, &Value::Array(scenes));
     }
 
     /// Keeps the global layers' definitions in the state directory (`global-layers.json`,
-    /// §S.5), each one's input by its label (one that wasn't here at the start as it was
+    /// §S.5), each one's input by its uid (one that wasn't here at the start as it was
     /// saved, until the layer is set again).
     pub(super) fn save_globals(&self) {
-        let label = |id: u64| u32::try_from(id).ok().and_then(|id| self.sw.label_of(id));
+        let uid = |id: u64| u32::try_from(id).ok().and_then(|id| self.sw.uid_of(id));
         let unplaced = self.unplaced_globals.lock_ok().clone();
         // (Read by type, each written as the state writes it:.)
         let list: Vec<Value> = self
@@ -67,7 +86,7 @@ impl Service {
                     return Some(saved.clone());
                 }
                 if let Some(src) = g["source"].as_u64() {
-                    g["source"] = json!({"input": label(src)?});
+                    g["source"] = json!({"input": uid(src)?});
                 }
                 Some(g)
             })
@@ -76,7 +95,7 @@ impl Service {
     }
 
     /// Brings the saved global layers back (before the scenes, whose copies name them),
-    /// their inputs by label, under their ids; the ones there are now go first. One whose
+    /// their inputs by uid, under their ids; the ones there are now go first. One whose
     /// input isn't here shows nothing (kept as saved for the next save).
     pub(super) fn restore_globals(&self) {
         for g in self.sw.global_layers() {
@@ -90,7 +109,7 @@ impl Service {
             let mut v = g.clone();
             let mut missing = false;
             if let Some(l) = g["source"]["input"].as_str() {
-                match self.sw.input_by_label(l) {
+                match self.sw.input_by_uid(l) {
                     Some(id) => v["source"] = json!(id),
                     None => {
                         // Shows nothing until set again.
@@ -106,8 +125,8 @@ impl Service {
                 Ok(id) => {
                     if missing {
                         idn_open_protocol::log::log(&format!(
-                            "switcher: global layer {id}: its input {} isn't here; it shows nothing",
-                            g["source"]["input"]
+                            "switcher: global layer {id} ({}): its input isn't here; it shows nothing",
+                            g["name"].as_str().unwrap_or("")
                         ));
                         self.unplaced_globals.lock_ok().insert(u64::from(id), g);
                     }
@@ -120,18 +139,18 @@ impl Service {
     }
 
     /// Keeps the multiview's layout and whether it is sent (`multiview.json`, §S.7): its
-    /// tiles' inputs and scenes by label, mixes by name (`null`: the default layout).
+    /// tiles' inputs and scenes by uid, mixes by name (`null`: the default layout).
     pub(super) fn save_multiview(&self) {
-        let st = self.sw.state();
+        let st = self.sw.state_to_keep();
         let mv = &st["multiview"];
         let tiles = if mv["custom"] == true {
-            let label = |id: &Value| {
+            let uid = |id: &Value| {
                 st["inputs"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .find(|i| i["id"] == *id)
-                    .map_or(Value::Null, |i| i["label"].clone())
+                    .map_or(Value::Null, |i| i["uid"].clone())
             };
             let mix = |id: &Value| {
                 st["mixes"]
@@ -149,7 +168,7 @@ impl Service {
                     .map(|t| {
                         let mut t = t.clone();
                         t["id"] = match t["kind"].as_str() {
-                            Some("input" | "scene") => label(&t["id"]),
+                            Some("input" | "scene") => uid(&t["id"]),
                             Some("mix") => mix(&t["id"]),
                             _ => Value::Null,
                         };
@@ -181,9 +200,9 @@ impl Service {
                     let mut t = t.clone();
                     let name = t["id"].as_str();
                     let id = match t["kind"].as_str() {
-                        Some("input" | "scene") => name
-                            .and_then(|l| self.sw.input_by_label(l))
-                            .map(Value::from),
+                        Some("input" | "scene") => {
+                            name.and_then(|u| self.sw.input_by_uid(u)).map(Value::from)
+                        }
                         Some("mix") => name
                             .and_then(|n| mixes.iter().find(|(_, m)| m == n))
                             .map(|(id, _)| Value::from(*id)),
@@ -200,8 +219,9 @@ impl Service {
                             }
                         }
                         None => idn_open_protocol::log::log(&format!(
-                            "switcher: the multiview's tile for {} left out: not here",
-                            t["id"]
+                            "switcher: the multiview's tile {} left out: its {} isn't here",
+                            t["rect"],
+                            t["kind"].as_str().unwrap_or("input")
                         )),
                     }
                 }
@@ -221,14 +241,12 @@ impl Service {
 
     /// Keeps the mixes' names and formats in the state directory (`mixes.json`).
     pub(super) fn save_mixes(&self) {
-        let mixes = saved_mixes(&self.sw.state());
-        let dir = state_dir();
-        let _ = std::fs::create_dir_all(&dir)
-            .and_then(|()| idn_common::fsutil::write(dir.join(MIXES_FILE), mixes.to_string()));
+        let mixes = saved_mixes(&self.sw.state_to_keep());
+        let _ = Self::write_state_file(MIXES_FILE, &mixes);
     }
 
-    /// Brings the saved mixes back, their buses' inputs found by label, and their transition
-    /// (a luma wipe's pattern by label too: one whose pattern isn't here comes back as a mix).
+    /// Brings the saved mixes back, their buses' inputs found by uid, and their transition
+    /// (a luma wipe's pattern by uid too: one whose pattern isn't here comes back as a mix).
     pub(super) fn restore_mixes(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
         // at the next change.
@@ -261,18 +279,18 @@ impl Service {
                     continue;
                 }
             };
-            let by_label = |l: &Value| {
-                l.as_str()
-                    .and_then(|l| self.sw.input_by_label(l))
+            let by_uid = |u: &Value| {
+                u.as_str()
+                    .and_then(|u| self.sw.input_by_uid(u))
                     .map(u64::from)
             };
-            if let Some(p) = by_label(&m["program"]) {
+            if let Some(p) = by_uid(&m["program"]) {
                 let _ = self.sw.mix_program(id, p as u32);
             }
-            if let Some(p) = by_label(&m["preview"]) {
+            if let Some(p) = by_uid(&m["preview"]) {
                 let _ = self.sw.mix_preview(id, p as u32);
             }
-            let kind = setups::transition_kind(&m, &by_label);
+            let kind = setups::transition_kind(&m, &by_uid);
             let duration = m["duration"].as_f64().unwrap_or(1.0) as f32;
             let _ = self.sw.mix_transition(id, kind, duration);
         }
@@ -287,7 +305,7 @@ impl Service {
             .spawn(move || {
                 let (mut version, mut last) = (0, None);
                 while let Some(api) = weak.upgrade() {
-                    let now = saved_mixes(&api.sw.state());
+                    let now = saved_mixes(&api.sw.state_to_keep());
                     if last.as_ref() != Some(&now) {
                         if last.is_some() {
                             api.save_mixes();
@@ -306,38 +324,43 @@ impl Service {
             .expect("a thread");
     }
 
-    /// Keeps the titles and slideshows in the state directory (`sources.json`), by label.
-    /// How an input is kept with the setup (`sources.json`, §S.28): what `add_input` makes
-    /// it again from (its camera or picture by label); `None` for one kept otherwise (a
-    /// scene) or not at all (a feed, a delay).
+    /// How an input is kept with the setup (`sources.json`, §S.28): its uid, its label and
+    /// what `add_input` makes it again from (its camera or picture by uid); `None` for one
+    /// kept otherwise (a scene) or not at all (a feed, a delay). `st`, `i`: the state to
+    /// keep ([`Switcher::state_to_keep`]) and the input in it.
     pub(super) fn saved_input(&self, st: &Value, i: &Value) -> Option<Value> {
-        let label = |id: u64| {
+        let uid = |id: u64| {
             st["inputs"]
                 .as_array()?
                 .iter()
-                .find(|i| i["id"].as_u64() == Some(id))?["label"]
-                .as_str()
+                .find(|i| i["id"].as_u64() == Some(id))
+                .and_then(uid_in)
                 .map(str::to_owned)
         };
-
+        let kept = |field: &str, v: Value| {
+            let mut x = json!({"uid": i["uid"], "label": i["label"]});
+            x[field] = v;
+            x
+        };
         let src = &i["source"];
         if src["title"].is_object() {
-            Some(json!({"label": i["label"], "title": src["title"]}))
+            Some(kept("title", src["title"].clone()))
         } else if src["slideshow"].is_object() {
             let mut show = src["slideshow"].clone();
             show.as_object_mut()?.remove("now");
-            Some(json!({"label": i["label"], "slideshow": show}))
+            Some(kept("slideshow", show))
         } else if src["ptz"].is_object() {
-            // The camera by its label.
-            let camera = label(src["ptz"]["camera"].as_u64()?)?;
-            Some(
-                json!({"label": i["label"], "ptz": {"camera": camera, "preset": src["ptz"]["preset"]}}),
-            )
+            let camera = uid(src["ptz"]["camera"].as_u64()?)?;
+            Some(kept(
+                "ptz",
+                json!({"camera": camera, "preset": src["ptz"]["preset"]}),
+            ))
         } else if src["virtual"].is_object() {
-            let input = label(src["virtual"]["input"].as_u64()?)?;
-            Some(
-                json!({"label": i["label"], "virtual": {"input": input, "view": src["virtual"]["to"]}}),
-            )
+            let input = uid(src["virtual"]["input"].as_u64()?)?;
+            Some(kept(
+                "virtual",
+                json!({"input": input, "view": src["virtual"]["to"]}),
+            ))
         } else {
             if let Some(url) = i["id"].as_u64().and_then(|id| {
                 self.media
@@ -346,7 +369,7 @@ impl Service {
                     .get(&(id as u32))
                     .map(|(u, _)| u.clone())
             }) {
-                return Some(json!({"label": i["label"], "stream": url}));
+                return Some(kept("stream", json!(url)));
             }
             #[cfg(feature = "ffmpeg")]
             if let Some(made) = i["id"].as_u64().and_then(|id| {
@@ -356,7 +379,7 @@ impl Service {
                     .get(&(id as u32))
                     .map(|(m, _)| m.clone())
             }) {
-                return Some(json!({"label": i["label"], "list": made}));
+                return Some(kept("list", made));
             }
             // Every other input too (§S.28): files, pictures, colours, sources.
             #[cfg(feature = "ffmpeg")]
@@ -364,22 +387,24 @@ impl Service {
                 && let Some((path, _)) = self.media.players.lock_ok().get(&(id as u32))
             {
                 let looping = self.media.looping.lock_ok().contains(&(id as u32));
-                return Some(json!({"label": i["label"], "file": path, "loop": looping}));
+                let mut x = kept("file", json!(path));
+                x["loop"] = json!(looping);
+                return Some(x);
             }
             if let Some(p) = src["picture"].as_str() {
-                Some(json!({"label": i["label"], "file": p}))
+                Some(kept("file", json!(p)))
             } else if let Some(c) = src["colour"].as_str() {
-                Some(json!({"label": i["label"], "colour": c}))
+                Some(kept("colour", json!(c)))
             } else {
-                src["network"]
-                    .as_str()
-                    .map(|n| json!({"label": i["label"], "network": n}))
+                src["network"].as_str().map(|n| kept("network", json!(n)))
             }
         }
     }
 
+    /// Keeps the inputs but the scenes in the state directory (`sources.json`), their
+    /// addresses whole.
     pub(super) fn save_sources(&self) {
-        let st = self.sw.state();
+        let st = self.sw.state_to_keep();
         let kept: Vec<Value> = st["inputs"]
             .as_array()
             .into_iter()
@@ -389,27 +414,19 @@ impl Service {
         // And the shots still waiting for their camera.
         let mut kept = kept;
         kept.extend(self.pending_shots.lock_ok().iter().cloned());
-        // And the inputs that couldn't be made at the start (unless one of their label has
-        // been made since).
-        let labels: Vec<String> = kept
-            .iter()
-            .filter_map(|x| x["label"].as_str().map(str::to_owned))
-            .collect();
-        kept.extend(
-            self.unrestored
-                .lock_ok()
-                .iter()
-                .filter(|x| {
-                    !x["label"]
-                        .as_str()
-                        .is_some_and(|l| labels.iter().any(|k| k == l))
+        // And the inputs that couldn't be made at the start (unless made since: the same
+        // one, or one just like it under the same label).
+        let waiting: Vec<Value> = {
+            let unrestored = self.unrestored.lock_ok();
+            let made = |x: &Value| {
+                kept.iter().any(|k| {
+                    (uid_in(x).is_some() && uid_in(k) == uid_in(x)) || made_from(k) == made_from(x)
                 })
-                .cloned(),
-        );
-        let dir = state_dir();
-        let _ = std::fs::create_dir_all(&dir).and_then(|()| {
-            idn_common::fsutil::write(dir.join(SOURCES_FILE), Value::Array(kept).to_string())
-        });
+            };
+            unrestored.iter().filter(|x| !made(x)).cloned().collect()
+        };
+        kept.extend(waiting);
+        let _ = Self::write_state_file(SOURCES_FILE, &Value::Array(kept));
     }
 
     /// The title templates saved by name (`templates.json`).
@@ -424,9 +441,11 @@ impl Service {
         self.sw.label_of(id).unwrap_or_else(|| id.to_string())
     }
 
+    /// Writes a file of the state directory, readable by this account only (inputs' and
+    /// titles' addresses hold passwords, a show's cues stream keys).
     pub(super) fn write_state_file(name: &str, v: &Value) -> Result<(), String> {
         // Whole or not at all: written in place, a crash mid-write lost the inputs.
-        idn_common::fsutil::write_atomic(&state_dir().join(name), v.to_string().as_bytes())
+        idn_common::fsutil::write_private(&state_dir().join(name), v.to_string().as_bytes())
             .map_err(|e| format!("saving {name}: {e}"))
     }
 
@@ -536,7 +555,9 @@ impl Service {
         if let Some(v) = load_saved_value(CLOCK_FILE) {
             let _ = self.sw.set_frame_clock(v["follow"].as_str() == Some("own"));
             // (A file from before the setting: on.)
-            let _ = self.sw.set_frame_sync(v["frame_sync"].as_bool().unwrap_or(true));
+            let _ = self
+                .sw
+                .set_frame_sync(v["frame_sync"].as_bool().unwrap_or(true));
         }
     }
 
@@ -582,15 +603,38 @@ impl Service {
         }
     }
 
-    /// Brings the saved titles and slideshows back under their labels.
-    pub(super) fn restore_sources(&self) {
+    /// Brings the saved inputs back, each under its uid and label. Whether there was a
+    /// file of them.
+    pub(super) fn restore_sources(&self) -> bool {
         // A file that can't be read or parsed is set aside and said so, not saved over
         // at the next change.
-        let saved = match load_saved_list(SOURCES_FILE) {
-            Some(v) => v,
-            None => return,
+        let Some(saved) = load_saved_list(SOURCES_FILE) else {
+            return false;
         };
+        // The network sources given at this start (the only inputs yet): each is the first
+        // saved input of its source, not another beside it.
+        let mut given: Vec<(u64, String)> = self.sw.state_to_keep()["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| {
+                Some((
+                    i["id"].as_u64()?,
+                    i["source"]["network"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
         for x in saved {
+            if let Some(k) = x["network"]
+                .as_str()
+                .and_then(|n| given.iter().position(|(_, g)| g == n))
+            {
+                let (id, _) = given.remove(k);
+                if let Some(uid) = uid_in(&x) {
+                    self.sw.take_uid(id as u32, uid, x["label"].as_str());
+                }
+                continue;
+            }
             if let Err(e) = self.restore_input(&x) {
                 let msg = format!(
                     "switcher: the saved input {} wasn't made ({e}); kept in the saved inputs",
@@ -600,32 +644,66 @@ impl Service {
                 self.unrestored.lock_ok().push(x);
             }
         }
+        true
     }
 
-    /// Brings the saved scenes back: each made again under its label, then its items, their
-    /// inputs found by label (an item whose input isn't there is left out).
-    pub(super) fn restore_scenes(&self) {
+    /// Lets go of what the files keep for inputs that are gone for good: removed in an
+    /// earlier run, so no undo brings them back. (Called at start, once the saved inputs
+    /// and scenes are read; what an embedding program's own inputs had is kept, as it adds
+    /// them later.)
+    pub(super) fn forget_gone_inputs(&self) {
+        let mut here: std::collections::BTreeSet<String> =
+            self.sw.input_names().into_iter().map(|i| i.uid).collect();
+        for waiting in [&self.pending_shots, &self.unrestored] {
+            here.extend(
+                waiting
+                    .lock_ok()
+                    .iter()
+                    .filter_map(uid_in)
+                    .map(str::to_owned),
+            );
+        }
+        for file in SETTING_FILES {
+            let Some(Value::Object(mut kept)) = load_saved_value(file) else {
+                continue;
+            };
+            let had = kept.len();
+            kept.retain(|uid, _| {
+                here.contains(uid) || uid.starts_with(crate::engine::UID_OF_LABEL)
+            });
+            if kept.len() < had {
+                let _ = Self::write_state_file(file, &Value::Object(kept));
+            }
+        }
+    }
+
+    /// Brings the saved scenes back: each made again under its uid and label, then its
+    /// items, their inputs found by uid (an item whose input isn't there is left out).
+    /// Whether there was a file of them.
+    pub(super) fn restore_scenes(&self) -> bool {
         // A file that can't be read or parsed is set aside and said so, not saved over
         // at the next change.
-        let saved = match load_saved_list(SCENES_FILE) {
-            Some(v) => v,
-            None => return,
+        let Some(saved) = load_saved_list(SCENES_FILE) else {
+            return false;
         };
         let made: Vec<(u32, &Value)> = saved
             .iter()
             .filter_map(|sc| {
                 let label = sc["label"].as_str().unwrap_or("Scene");
-                Some((self.sw.add_input(label, Source::Scene).ok()?, &sc["items"]))
+                let uid = uid_in(sc).map_or_else(new_uid, str::to_owned);
+                let id = self.sw.add_input_as(label, Source::Scene, &uid).ok()?;
+                Some((id, &sc["items"]))
             })
             .collect();
         let inputs = self.sw.input_names();
-        let by_label = |l: &str| inputs.iter().find(|i| i.label == l).map(|i| i.id);
+        let by_uid = |u: &str| inputs.iter().find(|i| i.uid == u).map(|i| i.id);
         let globals: Vec<u32> = self.sw.global_layers().iter().map(|g| g.id).collect();
         for (id, items) in made {
-            let scene_label = inputs
+            let (scene_uid, scene_label) = inputs
                 .iter()
                 .find(|i| i.id == id)
-                .map_or(String::new(), |i| i.label.clone());
+                .map(|i| (i.uid.clone(), i.label.clone()))
+                .unwrap_or_default();
             let mut unplaced = Vec::new();
             let items: Vec<Value> = items
                 .as_array()
@@ -641,7 +719,7 @@ impl Service {
                         return None;
                     }
                     if let Some(l) = it["source"]["input"].as_str() {
-                        match by_label(l) {
+                        match by_uid(l) {
                             Some(i) => it["source"] = json!(i),
                             None => {
                                 // (Kept for the save, not dropped for good.)
@@ -658,7 +736,7 @@ impl Service {
                     "switcher: scene {scene_label}: {} item(s) whose input isn't here, kept in the saved scenes",
                     unplaced.len()
                 ));
-                self.unplaced_items.lock_ok().insert(scene_label, unplaced);
+                self.unplaced_items.lock_ok().insert(scene_uid, unplaced);
             }
             match crate::scene::items_from_json(&Value::Array(items))
                 .and_then(|items| self.sw.scene_items(id, items))
@@ -667,20 +745,21 @@ impl Service {
                 Err(e) => idn_open_protocol::log::log(&format!("switcher: a saved scene: {e}")),
             }
         }
+        true
     }
 
-    /// Makes a saved preset input or virtual shot (§S.21) if its camera, by label, is here:
+    /// Makes a saved preset input or virtual shot (§S.21) if its camera, by uid, is here:
     /// whether it is now (made, or failed for good).
     pub(super) fn make_shot(&self, x: &Value) -> bool {
         let label = x["label"].as_str().unwrap_or("Shot");
-        let by_label = |l: &Value| l.as_str().and_then(|l| self.sw.input_by_label(l));
+        let by_uid = |u: &Value| u.as_str().and_then(|u| self.sw.input_by_uid(u));
         let source = if x["ptz"].is_object() {
-            by_label(&x["ptz"]["camera"]).map(|camera| Source::Ptz {
+            by_uid(&x["ptz"]["camera"]).map(|camera| Source::Ptz {
                 camera,
                 preset: x["ptz"]["preset"].as_u64().unwrap_or(1).min(255) as u8,
             })
         } else {
-            by_label(&x["virtual"]["input"]).map(|input| Source::Virtual {
+            by_uid(&x["virtual"]["input"]).map(|input| Source::Virtual {
                 input,
                 view: view_from_json(&x["virtual"]["view"]),
             })
@@ -688,7 +767,8 @@ impl Service {
         let Some(src) = source else {
             return false;
         };
-        if let Err(e) = self.sw.add_input(label, src) {
+        let uid = uid_in(x).map_or_else(new_uid, str::to_owned);
+        if let Err(e) = self.sw.add_input_as(label, src, &uid) {
             idn_open_protocol::log::log(&format!("switcher: a saved shot {label:?}: {e}"));
         }
         true

@@ -1,6 +1,59 @@
 //! Setups: saved and loaded, inputs restored, undo.
 
+use super::kept_program::Part;
+use super::saved::{made_from, new_uid, uid_in};
 use super::*;
+
+/// Gives an input a saved setting.
+type Apply = fn(&Switcher, u32, &Value) -> Result<(), String>;
+
+/// How long after a saved setting couldn't be given back it is tried again.
+const TRY_AGAIN: Duration = Duration::from_secs(4);
+
+/// An input as the state to keep has it.
+struct KeptInput {
+    id: u32,
+    uid: String,
+    label: String,
+    state: Value,
+}
+
+/// The inputs of `st`, the state to keep ([`Switcher::state_to_keep`]).
+fn kept_inputs(st: &Value) -> Vec<KeptInput> {
+    st["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            Some(KeptInput {
+                id: u32::try_from(i["id"].as_u64()?).ok()?,
+                uid: uid_in(i)?.to_owned(),
+                label: i["label"].as_str().unwrap_or("").to_owned(),
+                state: i.clone(),
+            })
+        })
+        .collect()
+}
+
+/// An input's `field` when it has none: what a saved one is cleared with.
+fn without(field: &str) -> Value {
+    match field {
+        "filters" => json!([]),
+        "delay" => json!(0),
+        "keep_active" => json!(false),
+        _ => Value::Null,
+    }
+}
+
+/// A setting kept for each input, by its field in the state, in words.
+fn setting_name(field: &str) -> &str {
+    match field {
+        "camera" => "camera control",
+        "keep_active" => "keep-active setting",
+        "on_air_snapshot" => "desk snapshot",
+        f => f,
+    }
+}
 
 impl Service {
     /// Loads setup `name` (§S.28): the inputs it has and the switcher has the same stay as
@@ -28,21 +81,7 @@ impl Service {
             let _ = self.command_inner("remove_mix", &json!({"mix": id}));
         }
         // The inputs: those the setup has as they are stay, the others go.
-        let st = self.sw.state();
-        let mut left = target.clone();
-        for i in st["inputs"].as_array().cloned().unwrap_or_default() {
-            let keep = self
-                .saved_input(&st, &i)
-                .and_then(|b| left.iter().position(|t| *t == b));
-            match keep {
-                Some(k) => {
-                    left.remove(k);
-                }
-                None => {
-                    let _ = self.command_inner("remove_input", &json!({"id": i["id"]}));
-                }
-            }
-        }
+        let left = self.keep_inputs_alike(target);
         // Its files, then what is made from them.
         for f in SETUP_FILES {
             let v = match files.get(*f) {
@@ -64,7 +103,7 @@ impl Service {
         // their place, as at the start.
         self.unrestored.lock_ok().clear();
         self.unplaced_items.lock_ok().clear();
-        // What is kept by label read again now, before the inputs come (each new one then
+        // What is kept for each input read again now, before they come (each new one then
         // takes its own as at start). (The count moves with the shots' list held: the
         // shots' thread puts back what it took only if it hasn't.)
         {
@@ -92,7 +131,7 @@ impl Service {
         self.restore_scenes();
         self.restore_mixes();
         self.restore_multiview(false);
-        // The offsets at once (not a moment after, by the by-label thread), then the
+        // The offsets at once (not a moment after, by the thread that keeps them), then the
         // program's transition and the stingers it keeps (a setup without them: left as
         // they are).
         self.apply_audio_offsets(&offsets);
@@ -118,31 +157,72 @@ impl Service {
         Ok(())
     }
 
-    /// Makes an input again from how it is kept (`sources.json`, §S.28): its id (`None`: a
-    /// source the command line added already, or a shot waiting for its camera).
-    pub(super) fn restore_input(&self, x: &Value) -> Result<Option<u32>, String> {
-        let label = x["label"].as_str().unwrap_or("Title");
-        // Files, pictures, colours and network sources: as `add_input` adds them; a source
-        // the command line added already isn't added twice.
-        if x["file"].is_string() || x["colour"].is_string() || x["network"].is_string() {
-            if let Some(n) = x["network"].as_str() {
-                let have = self.sw.state()["inputs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|i| i["source"]["network"].as_str() == Some(n));
-                if have {
-                    return Ok(None);
+    /// The inputs here that `target` (a setup's saved inputs) has just alike stay (a
+    /// camera keeps its connection), the others go: what is left of `target` to make.
+    fn keep_inputs_alike(&self, target: Vec<Value>) -> Vec<Value> {
+        let mut left = target;
+        let mut others = Vec::new();
+        let st = self.sw.state_to_keep();
+        for i in st["inputs"].as_array().into_iter().flatten() {
+            let alike = self
+                .saved_input(&st, i)
+                .and_then(|b| left.iter().position(|t| *t == b));
+            match alike {
+                Some(k) => {
+                    left.remove(k);
+                }
+                None => others.push(i["id"].clone()),
+            }
+        }
+        for id in others {
+            // One added apart from the setup's (another uid), else the same: it is the
+            // setup's from now on. (The state read again each time: a shot names its
+            // camera by the uid the camera may just have been given.)
+            let st = self.sw.state_to_keep();
+            let same = st["inputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|i| i["id"] == id)
+                .and_then(|i| self.saved_input(&st, i))
+                .map(|b| made_from(&b))
+                .and_then(|b| left.iter().position(|t| made_from(t) == b))
+                .filter(|&k| {
+                    let n = id.as_u64().map_or(0, |n| n as u32);
+                    uid_in(&left[k]).is_none_or(|uid| self.sw.take_uid(n, uid, None))
+                });
+            match same {
+                Some(k) => {
+                    left.remove(k);
+                }
+                None => {
+                    let _ = self.command_inner("remove_input", &json!({"id": id}));
                 }
             }
-            let r = self.command_inner("add_input", x)?;
+        }
+        left
+    }
+
+    /// Makes an input again from how it is kept (`sources.json`, §S.28), under the uid it
+    /// had: its id (`None`: a shot waiting for its camera). An error quotes none of its
+    /// secrets.
+    pub(super) fn restore_input(&self, x: &Value) -> Result<Option<u32>, String> {
+        self.make_saved_input(x).map_err(|e| hide_in_text(&e, x))
+    }
+
+    fn make_saved_input(&self, x: &Value) -> Result<Option<u32>, String> {
+        let label = x["label"].as_str().unwrap_or("Title");
+        let uid = uid_in(x).map_or_else(new_uid, str::to_owned);
+        // Files, pictures, colours and network sources: as `add_input` adds them.
+        if x["file"].is_string() || x["colour"].is_string() || x["network"].is_string() {
+            let r = self.add_saved_input(x)?;
             return Ok(r["id"].as_u64().map(|i| i as u32));
         }
         if let Some(url) = x["stream"].as_str() {
             let (addr, ingest) = self.media.open_stream(url, label)?;
             let id = self
                 .sw
-                .add_input(label, Source::Network(addr))
+                .add_input_as(label, Source::Network(addr), &uid)
                 .map_err(|e| e.to_string())?;
             self.media
                 .streams_in
@@ -155,7 +235,7 @@ impl Service {
             let (addr, player) = self.media.open_list(&x["list"])?;
             let id = self
                 .sw
-                .add_input(label, Source::Network(addr))
+                .add_input_as(label, Source::Network(addr), &uid)
                 .map_err(|e| e.to_string())?;
             self.media
                 .lists
@@ -173,7 +253,7 @@ impl Service {
             let t = crate::title::Title::from_json(&x["title"])?;
             let id = self
                 .sw
-                .add_input(label, Source::Title)
+                .add_input_as(label, Source::Title, &uid)
                 .map_err(|e| e.to_string())?;
             self.sw.set_title(id, t)?;
             return Ok(Some(id));
@@ -182,32 +262,32 @@ impl Service {
             let show = slideshow_from_json(&x["slideshow"], &self.media)?;
             let id = self
                 .sw
-                .add_input(label, Source::Slideshow(show))
+                .add_input_as(label, Source::Slideshow(show), &uid)
                 .map_err(|e| e.to_string())?;
             return Ok(Some(id));
         }
         Err("not an input the setup keeps".into())
     }
 
-    /// Keeps a per-input setting in the state directory by label (`file`): each input's
-    /// `field` in the state (as `pick` keeps it), given back with `apply` to an input of
-    /// that label when it appears (at start, or added later): checked at each change. An
-    /// input without one (null, an empty list, a zero) isn't kept.
-    pub(super) fn keep_by_label(
+    /// Keeps a setting of each input in the state directory (`file`), by the input's uid:
+    /// its `field` in the state (as `pick` keeps it), given back with `apply` to that input
+    /// when it appears (at start, or brought back by an undo): checked at each change. An
+    /// input without one (null, an empty list, a zero) isn't kept. One that can't be given
+    /// back stays in the file as it was saved ([`Service::give_back`]).
+    pub(super) fn keep_by_input(
         self: &Arc<Self>,
         file: &'static str,
         field: &'static str,
         pick: fn(&Value) -> Value,
-        apply: fn(&Switcher, u32, &Value) -> Result<(), String>,
+        apply: Apply,
     ) {
         let weak = Arc::downgrade(self);
-        let path = state_dir().join(file);
         // (One that can't be read or parsed: set aside and said, not saved over with
         // nothing.)
-        let load = |path: &std::path::Path| -> serde_json::Map<String, Value> {
-            super::saved::load_state(path).unwrap_or_default()
+        let load = move || -> serde_json::Map<String, Value> {
+            super::saved::load_state(&state_dir().join(file)).unwrap_or_default()
         };
-        let mut saved = load(&path);
+        let mut saved = load();
         std::thread::Builder::new()
             .name(format!("{field}-save"))
             .spawn(move || {
@@ -216,72 +296,71 @@ impl Service {
                 let mut loaded = 0;
                 while let Some(api) = weak.upgrade() {
                     // A setup loaded (§S.28): its file read again, and given to every input
-                    // by label (filters cleared where it has none).
+                    // (filters cleared where it has none).
                     let now_gen = api.setup_gen.load(std::sync::atomic::Ordering::Relaxed);
                     if now_gen != loaded {
                         loaded = now_gen;
-                        saved = load(&path);
+                        saved = load();
                         seen.clear();
-                        for i in api.sw.state()["inputs"].as_array().into_iter().flatten() {
-                            let (Some(id), Some(label)) = (i["id"].as_u64(), i["label"].as_str())
-                            else {
-                                continue;
-                            };
-                            seen.insert(id);
-                            let x = match saved.get(label) {
+                        api.unapplied.lock_ok().retain(|(f, _), _| *f != field);
+                        for i in kept_inputs(&api.sw.state_to_keep()) {
+                            seen.insert(i.id);
+                            let x = match saved.get(&i.uid) {
                                 Some(x) => x.clone(),
-                                None if field == "filters" => json!([]),
-                                None if field == "delay" => json!(0),
-                                None if field == "keep_active" => json!(false),
+                                None if ["filters", "delay", "keep_active"].contains(&field) => {
+                                    without(field)
+                                }
                                 None => continue,
                             };
-                            if let Err(e) = apply(&api.sw, id as u32, &x) {
-                                idn_open_protocol::log::log(&format!(
-                                    "switcher: {label}'s {field}: {e}"
-                                ));
+                            if !api.give_back(field, &i, &x, apply, false) {
+                                // (What it had from before isn't this setup's.)
+                                let _ = apply(&api.sw, i.id, &without(field));
                             }
                         }
                     }
                     let before = saved.clone();
-                    for i in api.sw.state()["inputs"].as_array().into_iter().flatten() {
-                        let (Some(id), Some(label)) = (i["id"].as_u64(), i["label"].as_str())
-                        else {
-                            continue;
-                        };
-                        let v = &i[field];
+                    let here = kept_inputs(&api.sw.state_to_keep());
+                    api.unapplied
+                        .lock_ok()
+                        .retain(|(f, id), _| *f != field || here.iter().any(|i| i.id == *id));
+                    for i in here {
+                        let v = &i.state[field];
                         // (None: null, an empty list, a zero offset, or false.)
                         let has = !v.is_null()
                             && !(field == "delay" && pick(v).is_null())
                             && v.as_array().is_none_or(|a| !a.is_empty())
                             && v.as_u64() != Some(0)
                             && v.as_bool() != Some(false);
-                        if seen.insert(id) && !has {
-                            // New here: what its label had.
-                            if let Some(x) = saved.get(label)
-                                && let Err(e) = apply(&api.sw, id as u32, x)
-                            {
-                                idn_open_protocol::log::log(&format!(
-                                    "switcher: {label}'s saved {field}: {e}"
-                                ));
-                            }
-                            continue;
-                        }
+                        let new = seen.insert(i.id);
+                        let key = (field, i.id);
+                        let tried = api.unapplied.lock_ok().get(&key).map(|u| u.tried);
                         if has {
-                            saved.insert(label.to_owned(), pick(v));
+                            saved.insert(i.uid.clone(), pick(v));
+                            // (Set since: the saved one is no longer waited for.)
+                            if tried.is_some() && api.unapplied.lock_ok().remove(&key).is_some() {
+                                api.show_changed();
+                            }
+                        } else if new {
+                            // New here: what it had.
+                            if let Some(x) = saved.get(&i.uid) {
+                                api.give_back(field, &i, x, apply, false);
+                            }
+                        } else if let Some(at) = tried {
+                            // Not given back yet: kept as saved, tried again now and then.
+                            if at.elapsed() >= TRY_AGAIN
+                                && let Some(x) = saved.get(&i.uid)
+                            {
+                                api.give_back(field, &i, x, apply, true);
+                            }
                         } else {
-                            saved.remove(label);
+                            saved.remove(&i.uid);
                         }
                     }
                     // Not over a setup loaded meanwhile.
                     if saved != before
                         && api.setup_gen.load(std::sync::atomic::Ordering::Relaxed) == loaded
                     {
-                        let _ = std::fs::create_dir_all(state_dir()).and_then(|()| {
-                            idn_common::fsutil::write(
-                                &path,
-                                Value::Object(saved.clone()).to_string(),
-                            )
-                        });
+                        let _ = Self::write_state_file(file, &Value::Object(saved.clone()));
                     }
                     // (Waited without the service held: dropped by its host, it goes then,
                     // not up to 5 s later on this thread.)
@@ -295,15 +374,94 @@ impl Service {
             .expect("a thread");
     }
 
+    /// Gives input `i` its saved `field`, `x` (`again`: one that couldn't be given before):
+    /// whether it could be. When not (a LUT or mask file that can't be read now), it is
+    /// noted: kept in its file, tried again, a problem in the state meanwhile.
+    fn give_back(
+        &self,
+        field: &'static str,
+        i: &KeptInput,
+        x: &Value,
+        apply: Apply,
+        again: bool,
+    ) -> bool {
+        let _one = self.applying.lock_ok();
+        let key = (field, i.id);
+        let was = self.unapplied.lock_ok().get(&key).map(|u| u.error.clone());
+        if again && was.is_none() {
+            // Set or cleared by a command since: that stands.
+            return true;
+        }
+        let name = setting_name(field);
+        match apply(&self.sw, i.id, x) {
+            Ok(()) => {
+                if was.is_some() {
+                    self.unapplied.lock_ok().remove(&key);
+                    self.show_changed();
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: {}: its saved {name} given back",
+                        i.label
+                    ));
+                }
+                true
+            }
+            Err(e) => {
+                let error = hide_in_text(&e, x);
+                let said = was.as_ref() == Some(&error);
+                if !said {
+                    idn_open_protocol::log::log(&format!(
+                        "switcher: {}: its saved {name} can't be given back: {error} (kept as saved, tried again)",
+                        i.label
+                    ));
+                }
+                let tried = Instant::now();
+                self.unapplied
+                    .lock_ok()
+                    .insert(key, Unapplied { error, tried });
+                if !said {
+                    self.show_changed();
+                }
+                false
+            }
+        }
+    }
+
+    /// The inputs' saved settings that couldn't be given back, as problems (§S.37) of the
+    /// state `s`.
+    pub(super) fn unapplied_problems(&self, s: &Value) -> Vec<Value> {
+        self.unapplied
+            .lock_ok()
+            .iter()
+            .filter_map(|((field, id), u)| {
+                let label = s["inputs"]
+                    .as_array()?
+                    .iter()
+                    .find(|i| i["id"].as_u64() == Some(u64::from(*id)))?["label"]
+                    .as_str()?;
+                Some(idn_web::problems::problem(
+                    "setting_not_restored",
+                    "warning",
+                    &format!(
+                        "{label}: its saved {} can't be given back: {}",
+                        setting_name(field),
+                        u.error
+                    ),
+                    json!({"input": id, "label": label, "setting": field, "error": u.error}),
+                ))
+            })
+            .collect()
+    }
+
     /// The way back from `cmd` with `v`, as things are now (§S.28).
     pub(super) fn inverse(&self, cmd: &str, v: &Value) -> Option<Step> {
-        let st = self.sw.state();
+        let st = self.sw.state_to_keep();
         // The input as the command takes it, by id or by label (a label
         // gave no step back, and undo undid an older edit).
         let call = super::commands::Call {
             name: cmd,
             v,
             sw: &self.sw,
+            uid: None,
         };
         let id = call.id("id").ok().map(u64::from);
         let input = || {
@@ -429,7 +587,7 @@ impl Service {
                     step(
                         format!("removing {label}"),
                         "restore_scene",
-                        json!({"old_id": id?, "label": label, "items": i["source"]["scene"]["items"],
+                        json!({"old_id": id?, "uid": i["uid"], "label": label, "items": i["source"]["scene"]["items"],
                             "delay": offset}),
                     )
                 } else {
@@ -536,7 +694,7 @@ impl Service {
         self.save_multiview();
         self.save_timers();
         Self::write_state_file(SHOW_FILE, &self.show.lock_ok().show.to_json())?;
-        // What the by-label threads keep is written as it changes (a moment after).
+        // What the inputs' settings' threads keep is written as it changes (a moment after).
         std::thread::sleep(Duration::from_millis(300));
         let mut files = serde_json::Map::new();
         for f in SETUP_FILES {
@@ -556,116 +714,102 @@ impl Service {
         for (k, v) in self.saved_live() {
             doc[k] = v;
         }
-        std::fs::create_dir_all(state_dir().join(SETUPS_DIR))
-            .and_then(|()| idn_common::fsutil::write(&path, doc.to_string()))
+        // (This account's only, as the files it is made of: its inputs' addresses whole.)
+        idn_common::fsutil::write_private(&path, doc.to_string().as_bytes())
             .and_then(|()| idn_common::fsutil::write(state_dir().join(SETUP_CURRENT), name.trim()))
             .map_err(|e| format!("saving the setup: {e}"))
     }
 
-    /// The inputs' delays by label (`audio-offsets.json`) as they are now: the file's
+    /// The inputs' delays by uid (`audio-offsets.json`) as they are now: the file's
     /// (inputs not here keep theirs), with every input here as it is (none: left out).
     pub(super) fn audio_offsets_now(&self) -> serde_json::Map<String, Value> {
         let mut m = super::saved::load_saved_value(AUDIO_OFFSETS_FILE)
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        for i in self.sw.state()["inputs"].as_array().into_iter().flatten() {
-            let Some(label) = i["label"].as_str() else {
-                continue;
-            };
-            match saved_delay(&i["delay"]) {
-                Value::Null => m.remove(label),
-                d => m.insert(label.to_owned(), d),
+        for i in kept_inputs(&self.sw.state_to_keep()) {
+            match saved_delay(&i.state["delay"]) {
+                Value::Null => m.remove(&i.uid),
+                d => m.insert(i.uid, d),
             };
         }
         m
     }
 
-    /// Gives every input here its delays from `offsets` by label (none: 0).
+    /// Gives every input here its delays from `offsets` by uid (none: 0).
     fn apply_audio_offsets(&self, offsets: &serde_json::Map<String, Value>) {
-        for i in self.sw.state()["inputs"].as_array().into_iter().flatten() {
-            let (Some(id), Some(label)) = (i["id"].as_u64(), i["label"].as_str()) else {
-                continue;
-            };
-            let want = delays_from(offsets.get(label).unwrap_or(&Value::Null));
-            if delays_from(&i["delay"]) != want {
-                let _ = self.sw.input_delays(id as u32, want.0, want.1);
+        for i in kept_inputs(&self.sw.state_to_keep()) {
+            let want = delays_from(offsets.get(&i.uid).unwrap_or(&Value::Null));
+            if delays_from(&i.state["delay"]) != want {
+                let _ = self.sw.input_delays(i.id, want.0, want.1);
             }
         }
     }
 
-    /// What a setup keeps of the program besides its files (§S.28), inputs by label: the
-    /// program's `transition` and the 8 `stingers` (null: empty). (The global layers are a
-    /// file of the setup, §S.5.)
+    /// What a setup keeps of the program besides its files (§S.28): [`live_of`] now.
     fn saved_live(&self) -> serde_json::Map<String, Value> {
-        let st = self.sw.state();
-        let label = |id: &Value| -> Value {
-            st["inputs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|i| !id.is_null() && i["id"] == *id)
-                .map_or(Value::Null, |i| i["label"].clone())
-        };
-        let stingers: Vec<Value> = st["stingers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|s| match label(&s["input"]) {
-                Value::Null => Value::Null,
-                l => json!({"input": l, "duration": s["duration"], "cut": s["cut"]}),
-            })
-            .collect();
-        let mut m = serde_json::Map::new();
-        m.insert(
-            "transition".into(),
-            saved_transition(&st["transition"], &label),
-        );
-        m.insert("stingers".into(), Value::Array(stingers));
-        m
+        live_of(&self.sw.state_to_keep())
     }
 
-    /// Applies what [`saved_live`](Self::saved_live) kept, each part only if the setup has
-    /// it: what couldn't be (an input not here: that stinger emptied, a luma wipe a mix).
-    fn apply_live(&self, doc: &Value) -> Vec<String> {
-        let by_label = |l: &Value| -> Option<u64> {
-            l.as_str()
-                .and_then(|l| self.sw.input_by_label(l))
+    /// Gives a stinger back as kept, its clip the input `input`.
+    pub(super) fn give_stinger(&self, n: usize, input: u32, s: &Value) -> Result<(), String> {
+        let num = |v: &Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
+        self.sw.stinger(
+            n,
+            Some(crate::Stinger {
+                input,
+                duration: num(&s["duration"], 1.0),
+                cut: num(&s["cut"], 0.5),
+            }),
+        )
+    }
+
+    /// Gives the program's transition back as kept: `false` if a mix took its place (a
+    /// luma wipe's pattern isn't here).
+    pub(super) fn give_transition(&self, t: &Value) -> Result<bool, String> {
+        let by_uid = |u: &Value| -> Option<u64> {
+            u.as_str()
+                .and_then(|u| self.sw.input_by_uid(u))
                 .map(u64::from)
         };
-        let num = |v: &Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
+        let kind = transition_kind(t, &by_uid);
+        let whole = t["kind"] != "luma" || matches!(kind, Kind::Luma { .. });
+        let duration = t["duration"].as_f64().map_or(1.0, |x| x as f32);
+        self.sw.transition(kind, duration).map(|()| whole)
+    }
+
+    /// Applies what [`live_of`] kept, each part only if `doc` (a setup, `program.json`) has
+    /// it: what couldn't be (an input not here: that stinger empty, a luma wipe a mix, kept
+    /// as saved until it can be).
+    pub(super) fn apply_live(&self, doc: &Value) -> Vec<String> {
         let mut notes = Vec::new();
         for (k, s) in doc["stingers"].as_array().into_iter().flatten().enumerate() {
-            let slot = if s.is_object() {
-                match by_label(&s["input"]) {
-                    Some(input) => Some(crate::Stinger {
-                        input: input as u32,
-                        duration: num(&s["duration"], 1.0),
-                        cut: num(&s["cut"], 0.5),
-                    }),
-                    None => {
-                        notes.push(format!("stinger {}: no input {}", k + 1, s["input"]));
-                        None
-                    }
-                }
+            let n = k + 1;
+            let given = if s.is_object() {
+                s["input"]
+                    .as_str()
+                    .and_then(|u| self.sw.input_by_uid(u))
+                    .ok_or_else(|| "its input isn't here".to_owned())
+                    .and_then(|input| self.give_stinger(n, input, s))
             } else {
-                None
+                self.sw.stinger(n, None)
             };
-            if let Err(e) = self.sw.stinger(k + 1, slot) {
-                notes.push(format!("stinger {}: {e}", k + 1));
+            if let Err(e) = &given {
+                let _ = self.sw.stinger(n, None);
+                notes.push(format!("stinger {n}: {e}"));
             }
+            self.part_placed(Part::Stinger(n), s, given.is_ok() || !s.is_object());
         }
         let t = &doc["transition"];
         if t.is_object() {
-            let kind = transition_kind(t, &by_label);
-            if t["kind"] == "luma" && !matches!(kind, Kind::Luma { .. }) {
-                notes.push(format!(
-                    "the transition: no luma pattern {}, a mix",
-                    t["luma"]["pattern"]
-                ));
+            let given = self.give_transition(t);
+            match &given {
+                Ok(true) => {}
+                Ok(false) => {
+                    notes.push("the transition: its luma pattern isn't here, a mix".to_owned());
+                }
+                Err(e) => notes.push(format!("the transition: {e}")),
             }
-            if let Err(e) = self.sw.transition(kind, num(&t["duration"], 1.0)) {
-                notes.push(format!("the transition: {e}"));
-            }
+            self.part_placed(Part::Transition, t, given != Ok(false));
         }
         notes
     }
@@ -780,9 +924,11 @@ impl Service {
                 Ok(json!({"id": id}))
             }
             "restore_scene" => {
+                let uid = uid_in(body).map_or_else(new_uid, str::to_owned);
+                let label = body["label"].as_str().unwrap_or("Scene");
                 let id = self
                     .sw
-                    .add_input(body["label"].as_str().unwrap_or("Scene"), Source::Scene)
+                    .add_input_as(label, Source::Scene, &uid)
                     .map_err(|e| e.to_string())?;
                 let items = crate::scene::items_from_json(&body["items"])?;
                 self.sw.scene_items(id, items)?;
@@ -823,28 +969,61 @@ fn remap_step(body: &mut Value, ids: &std::collections::BTreeMap<u64, u64>) {
     }
 }
 
+/// The uid of the input `id` in `st`, the state to keep; null for none.
+pub(super) fn uid_of(st: &Value, id: &Value) -> Value {
+    st["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| !id.is_null() && i["id"] == *id)
+        .map_or(Value::Null, |i| i["uid"].clone())
+}
+
+/// The program's `transition` and the 8 `stingers` (null: empty) as a setup and
+/// `program.json` keep them, inputs by uid, from `st`, the state to keep. (The global
+/// layers are a file of the setup, §S.5.)
+pub(super) fn live_of(st: &Value) -> serde_json::Map<String, Value> {
+    let uid = |id: &Value| uid_of(st, id);
+    let stingers: Vec<Value> = st["stingers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| match uid(&s["input"]) {
+            Value::Null => Value::Null,
+            u => json!({"input": u, "duration": s["duration"], "cut": s["cut"]}),
+        })
+        .collect();
+    let mut m = serde_json::Map::new();
+    m.insert(
+        "transition".into(),
+        saved_transition(&st["transition"], &uid),
+    );
+    m.insert("stingers".into(), Value::Array(stingers));
+    m
+}
+
 /// A transition as a setup and `mixes.json` keep it (§S.28), from the state's: `kind`,
-/// `duration`, a wipe's `soft` edge, a luma wipe's `luma` {`pattern` (its input's label),
+/// `duration`, a wipe's `soft` edge, a luma wipe's `luma` {`pattern` (its input's uid),
 /// `soft`, `invert`}.
-pub(super) fn saved_transition(t: &Value, label: &dyn Fn(&Value) -> Value) -> Value {
+pub(super) fn saved_transition(t: &Value, uid: &dyn Fn(&Value) -> Value) -> Value {
     let mut out = json!({"kind": t["kind"], "duration": t["duration"]});
     if t["soft"].is_number() {
         out["soft"] = t["soft"].clone();
     }
     if t["luma"].is_object() {
-        out["luma"] = json!({"pattern": label(&t["luma"]["pattern"]), "soft": t["luma"]["soft"],
+        out["luma"] = json!({"pattern": uid(&t["luma"]["pattern"]), "soft": t["luma"]["soft"],
             "invert": t["luma"]["invert"]});
     }
     out
 }
 
 /// A kept transition's kind ([`saved_transition`]'s, or `mixes.json`'s before it had a
-/// soft edge or luma: the wipe's default edge, a mix): a luma wipe's pattern found by label;
+/// soft edge or luma: the wipe's default edge, a mix): a luma wipe's pattern found by uid;
 /// one whose pattern isn't here, a mix.
-pub(super) fn transition_kind(t: &Value, by_label: &dyn Fn(&Value) -> Option<u64>) -> Kind {
+pub(super) fn transition_kind(t: &Value, by_uid: &dyn Fn(&Value) -> Option<u64>) -> Kind {
     let soft = |v: &Value| v.as_f64().map_or(0.05, |x| x as f32);
     match t["kind"].as_str().unwrap_or("mix") {
-        "luma" => by_label(&t["luma"]["pattern"]).map_or(Kind::Mix, |p| Kind::Luma {
+        "luma" => by_uid(&t["luma"]["pattern"]).map_or(Kind::Mix, |p| Kind::Luma {
             pattern: p as u32,
             soft: soft(&t["luma"]["soft"]).clamp(0.0, 1.0),
             invert: t["luma"]["invert"].as_bool().unwrap_or(false),
@@ -870,7 +1049,7 @@ pub(super) fn delays_from(v: &Value) -> (u32, i32) {
     )
 }
 
-/// An input's delays as kept by label: `{picture_ms, sound_ms}`, null when both are 0.
+/// An input's delays as kept: `{picture_ms, sound_ms}`, null when both are 0.
 pub(super) fn saved_delay(v: &Value) -> Value {
     match delays_from(v) {
         (0, 0) => Value::Null,

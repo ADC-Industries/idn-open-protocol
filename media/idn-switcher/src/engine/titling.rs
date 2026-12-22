@@ -1,18 +1,93 @@
 //! Titles and the data they show: feeds, desks' values, drawing.
 
 use super::*;
+use std::sync::mpsc;
 
-/// Titles' data (§S.20): each source read when due (every `every` seconds; a slow one
-/// holds up only this thread), rows moved on by themselves when set to. A title whose
-/// texts change is drawn again by the titles' thread.
+/// What a read of a title's data gave: its rows, or why not.
+type DataRead = Result<Vec<crate::data::Row>, String>;
+
+/// A title's data being read, on a thread of its own.
+struct Reading {
+    id: u32,
+    source: crate::data::Source,
+    since: Instant,
+    /// The title said it had no answer in time.
+    late: bool,
+}
+
+impl Reading {
+    /// Reads title `id`'s `source`, the result to `done`. The thread holds nothing of the
+    /// switcher, so one that never ends holds up neither it nor its stop.
+    fn start(
+        sh: &Shared,
+        id: u32,
+        source: crate::data::Source,
+        done: &mpsc::Sender<(u32, crate::data::Source, DataRead)>,
+    ) -> Reading {
+        let (src, access, tx) = (source.clone(), sh.cfg.data_access.clone(), done.clone());
+        let started = std::thread::Builder::new()
+            .name("idn-switcher-data-read".into())
+            .spawn(move || {
+                // (Checked again here: a source restored from a saved setup or show is held
+                // to the same rules as one set now.)
+                let read = src.read(&access);
+                let _ = tx.send((id, src, read));
+            });
+        if let Err(e) = started {
+            let _ = done.send((id, source.clone(), Err(e.to_string())));
+        }
+        Reading {
+            id,
+            source,
+            since: Instant::now(),
+            late: false,
+        }
+    }
+}
+
+/// Puts what a read of title `id`'s `source` gave with the title, unless its source is
+/// another by now. Whether that changed anything shown.
+fn data_read(sh: &Shared, id: u32, source: &crate::data::Source, read: DataRead) -> bool {
+    let mut data = sh.titling.title_data.lock_ok();
+    let Some(d) = data.get_mut(&id).filter(|d| d.source == *source) else {
+        return false;
+    };
+    // (Asked for again meanwhile: due still.)
+    d.read_at = (!d.asked).then(Instant::now);
+    match read {
+        Ok(rows) => {
+            let changed = d.rows != rows || d.error.is_some();
+            d.rows = rows;
+            d.row = d.row.min(d.rows.len().saturating_sub(1));
+            d.error = None;
+            changed
+        }
+        Err(e) => {
+            let changed = d.error.as_ref() != Some(&e);
+            d.error = Some(e);
+            changed
+        }
+    }
+}
+
+/// Titles' data (§S.20): each source read when due (every `every` seconds), each on a
+/// thread of its own, so a slow one holds up neither the others nor the captions; rows
+/// moved on by themselves when set to. A title whose texts change is drawn again by the
+/// titles' thread.
 pub(super) fn data_tick(sh: &Arc<Shared>) {
     use idn_open_protocol::input::InputConfig;
     use idn_open_protocol::text::TextReceiver;
     // IDN Data feeds, by source name: received, not read (R.22).
     let mut receivers: BTreeMap<String, TextReceiver> = BTreeMap::new();
+    let (done, results) = mpsc::channel();
+    let mut reading: Vec<Reading> = Vec::new();
     while !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(250));
         let mut changed = false;
+        // (At most 250 ms between looks; a read's end is taken as it comes.)
+        if let Ok((id, source, read)) = results.recv_timeout(Duration::from_millis(250)) {
+            reading.retain(|r| !(r.id == id && r.source == source));
+            changed |= data_read(sh, id, &source, read);
+        }
         let feeds: Vec<(u32, String)> = sh
             .titling
             .title_data
@@ -126,29 +201,20 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
             .map(|(id, d)| (*id, d.source.clone()))
             .collect();
         for (id, src) in due {
-            if sh.stop.load(Ordering::Relaxed) {
-                return;
+            // (One read of a source at a time, however long it takes.)
+            if !reading.iter().any(|r| r.id == id && r.source == src) {
+                if let Some(d) = sh.titling.title_data.lock_ok().get_mut(&id) {
+                    d.asked = false;
+                }
+                reading.push(Reading::start(sh, id, src, &done));
             }
-            // (Checked again here: a source restored from a saved setup or show is held to
-            // the same rules as one set now.)
-            let read = src.read(&sh.cfg.data_access);
-            let mut data = sh.titling.title_data.lock_ok();
-            // Unless the title's source changed while it was being read.
-            let Some(d) = data.get_mut(&id).filter(|d| d.source == src) else {
-                continue;
-            };
-            d.read_at = Some(Instant::now());
-            match read {
-                Ok(rows) => {
-                    changed |= d.rows != rows || d.error.is_some();
-                    d.rows = rows;
-                    d.row = d.row.min(d.rows.len().saturating_sub(1));
-                    d.error = None;
-                }
-                Err(e) => {
-                    changed |= d.error.as_ref() != Some(&e);
-                    d.error = Some(e);
-                }
+        }
+        // One that takes too long says so; its rows still come if it answers after all.
+        for r in &mut reading {
+            if !r.late && r.since.elapsed() >= sh.cfg.data_timeout {
+                r.late = true;
+                let limit = sh.cfg.data_timeout.as_secs_f32();
+                changed |= data_read(sh, r.id, &r.source, Err(format!("no answer in {limit} s")));
             }
         }
         for d in sh.titling.title_data.lock_ok().values_mut() {

@@ -36,7 +36,7 @@ impl Service {
             .unwrap_or_else(|| stream_label(url));
         let (addr, ingest) = self.media.open_stream(url, &label)?;
         let i = sw
-            .add_input(&label, Source::Network(addr))
+            .add_input_as(&label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
         self.media
             .streams_in
@@ -53,7 +53,7 @@ impl Service {
         let (addr, player) = self.media.open_list(&v["list"])?;
         let label = v["label"].as_str().unwrap_or("List");
         let i = sw
-            .add_input(label, Source::Network(addr))
+            .add_input_as(label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
         let made = list_made(&v["list"], &self.media)?;
         self.media.lists.lock_ok().insert(i, (made, player));
@@ -83,11 +83,18 @@ impl Service {
     /// A list's items, as a whole.
     #[cfg(feature = "ffmpeg")]
     pub(super) fn cmd_list_items(&self, c: &Call<'_>) -> Result<Value, String> {
-        let v = c.v;
         let i = c.id("id")?;
-        if !self.media.lists.lock_ok().contains_key(&i) {
+        let Some(was) = self.media.lists.lock_ok().get(&i).map(|(m, _)| m.clone()) else {
             return Err("not a list".into());
-        }
+        };
+        // (Items sent back as the state shows them: their addresses whole again.)
+        let mut v = c.v.clone();
+        whole_addresses(&mut v, &was);
+        self.set_list_items(i, &v).map_err(|e| hide_in_text(&e, &v))
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    fn set_list_items(&self, i: u32, v: &Value) -> Result<Value, String> {
         // Resolved (library files fetched) before the lists are locked: the lock held
         // through a download froze the state and its long poll.
         let (items, made_items) = (
@@ -113,6 +120,10 @@ impl Service {
         let path = v["file"].as_str().unwrap_or_default();
         let file = self.media.resolve(path)?;
         let label = v["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
+            // (An address as a stream's: its host and last part, never its login or key.)
+            if path.contains("://") {
+                return stream_label(path);
+            }
             std::path::Path::new(path)
                 .file_name()
                 .map_or(path.into(), |n| n.to_string_lossy().into_owned())
@@ -124,14 +135,16 @@ impl Service {
                 path: path.to_owned(),
                 frame,
             };
-            let i = sw.add_input(&label, source).map_err(|e| e.to_string())?;
+            let i = sw
+                .add_input_as(&label, source, &c.uid())
+                .map_err(|e| e.to_string())?;
             return Ok(json!({"id": i}));
         }
         let (addr, player) = self
             .media
             .open(&file, v["loop"].as_bool().unwrap_or(false))?;
         let i = sw
-            .add_input(&label, Source::Network(addr))
+            .add_input_as(&label, Source::Network(addr), &c.uid())
             .map_err(|e| e.to_string())?;
         self.media
             .players
@@ -234,9 +247,9 @@ impl Service {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| match &source {
-                Source::Network(n) => n.clone(),
+                Source::Network(n) => hide_password(n),
                 Source::Colour(_) => v["colour"].as_str().unwrap_or("Colour").to_owned(),
-                Source::Still { path, .. } => path.clone(),
+                Source::Still { path, .. } => hide_password(path),
                 Source::Feed => "Feed".to_owned(),
                 Source::Delay { input, .. } => format!("Delay of {input}"),
                 Source::Scene => "Scene".to_owned(),
@@ -250,7 +263,9 @@ impl Service {
             source,
             Source::Title | Source::Slideshow(_) | Source::Ptz { .. } | Source::Virtual { .. }
         );
-        let i = sw.add_input(&label, source).map_err(|e| e.to_string())?;
+        let i = sw
+            .add_input_as(&label, source, &c.uid())
+            .map_err(|e| e.to_string())?;
         if let Some(t) = title
             && let Err(e) = sw.set_title(i, t)
         {
@@ -280,9 +295,13 @@ impl Service {
 
     /// An input's filters, as a whole, in order (§S.17).
     pub(super) fn cmd_filters(&self, c: &Call<'_>) -> Result<Value, String> {
-        let (sw, v) = (c.sw, c.v);
-        let f = crate::filter::items_from_json(&v["filters"])?;
-        done(sw.set_filters(c.id("id")?, f))
+        let (sw, id) = (c.sw, c.id("id")?);
+        // (Those sent back as the state shows them: a mask's address whole again.)
+        let mut v = c.v["filters"].clone();
+        whole_addresses(&mut v, &Value::Array(sw.filters_to_keep(id)));
+        let f = crate::filter::items_from_json(&v)?;
+        self.set_kept("filters", id, || sw.set_filters(id, f))
+            .map_err(|e| hide_in_text(&e, &v))
     }
 
     /// A camera's control (§S.21): {"id", "control": "network" | {"visca": ip|tcp|
@@ -293,7 +312,8 @@ impl Service {
             Value::Null => None,
             c => Some(crate::ptz::Control::from_json(c)?),
         };
-        done(sw.set_camera(c.id("id")?, control))
+        let id = c.id("id")?;
+        self.set_kept("camera", id, || sw.set_camera(id, control))
     }
 
     /// A camera moved: {"id" (the camera or a preset input), "move": drive|zoom|
@@ -344,7 +364,8 @@ impl Service {
 
     /// An input kept receiving while not in use (§S.3).
     pub(super) fn cmd_keep_active(&self, c: &Call<'_>) -> Result<Value, String> {
-        done(c.sw.keep_active(c.id("id")?, c.v["on"].as_bool().unwrap_or(true)))
+        let (id, on) = (c.id("id")?, c.v["on"].as_bool().unwrap_or(true));
+        self.set_kept("keep_active", id, || c.sw.keep_active(id, on))
     }
 
     /// An input removed, with its player, list or stream.
@@ -393,10 +414,8 @@ impl Service {
         if c.v["picture_ms"].is_null() && c.v["sound_ms"].is_null() {
             return Err("picture_ms (0 to 2000) or sound_ms (-500 to 2000)".into());
         }
-        done(c.sw.input_delays(
-            id,
-            ms("picture_ms", i64::from(picture), 0, 2000)? as u32,
-            ms("sound_ms", i64::from(sound), -500, 2000)? as i32,
-        ))
+        let picture = ms("picture_ms", i64::from(picture), 0, 2000)? as u32;
+        let sound = ms("sound_ms", i64::from(sound), -500, 2000)? as i32;
+        self.set_kept("delay", id, || c.sw.input_delays(id, picture, sound))
     }
 }

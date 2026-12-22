@@ -10,7 +10,9 @@
 //!   [`RESTORE_WORK`], removed after. The Site Manager's stop stops it.
 //! - **A machine's copy** (its library, its recordings): passed on to that machine as a
 //!   [`idn_cloud::LINK_CLOUD`] item `{"restore": {…}}` ([`relay_body`]), which does it
-//!   itself; each answer it gives carries its `restore`, kept with its other answers.
+//!   itself; each answer it gives carries its `restore`, kept with its other answers. The
+//!   item of a look or a start carries the plan, its sign-in with it, for that one alone
+//!   (the machine doesn't keep it): a machine that holds nothing yet was sent none.
 //! - Voice's recordings are not restored this way: Voice only keeps recordings its
 //!   database knows, so they come back with a restore of the site.
 //!
@@ -171,14 +173,20 @@ fn machine_of(machines: &BTreeMap<String, String>, name: &str) -> Option<(String
         .map(|(fp, f)| (fp.clone(), f.clone()))
 }
 
-/// The item a machine is sent for `a`.
-fn relay_body(a: &Asked) -> Value {
-    let r = match a.act {
+/// The item a machine is sent for `a`; `plan`: where the copy is, with the sign-in, for a
+/// look or a start (`None`: the machine uses the plan it holds).
+fn relay_body(a: &Asked, plan: Option<&Plan>) -> Value {
+    let mut r = match a.act {
         Act::Look => json!({"do": "look", "job": a.job, "as_of": a.as_of}),
         Act::Start => json!({"do": "start", "job": a.job,
             "mode": a.mode.map(Mode::name), "as_of": a.as_of}),
         Act::Stop => json!({"do": "stop"}),
     };
+    if a.act != Act::Stop
+        && let Some(p) = plan
+    {
+        r["plan"] = p.to_json();
+    }
     json!({ "restore": r })
 }
 
@@ -519,7 +527,16 @@ impl State {
         if !member || !link.online(&fp) {
             return Err(format!("{folder} isn't connected"));
         }
-        let answer = relay(link.as_ref(), &fp, &relay_body(a))?;
+        // (A sign-in that can't be opened here: the machine may hold a plan still.)
+        let plan = match a.act {
+            Act::Stop => None,
+            _ => self
+                .remote_of(s)
+                .ok()
+                .flatten()
+                .map(|r| plan_with(s, r, folder.clone())),
+        };
+        let answer = relay(link.as_ref(), &fp, &relay_body(a, plan.as_ref()))?;
         let news = {
             let mut c = self.cloud.lock_ok();
             let since = c.restore.since;
@@ -856,7 +873,7 @@ mod tests {
 
     #[test]
     fn a_machine_is_sent_the_restore_as_written() {
-        let body = |v: Value| relay_body(&parse(&v).unwrap());
+        let body = |v: Value| relay_body(&parse(&v).unwrap(), None);
         assert_eq!(
             body(json!({"do": "look", "job": "library", "machine": "ab"})),
             json!({"restore": {"do": "look", "job": "library", "as_of": null}})
@@ -871,6 +888,36 @@ mod tests {
         );
         assert_eq!(
             body(json!({"do": "stop", "job": "library", "machine": "ab"})),
+            json!({"restore": {"do": "stop"}})
+        );
+    }
+
+    /// The plan, its sign-in with it, goes with a look and a start; a stop needs none.
+    #[test]
+    fn a_machine_is_sent_the_sign_in_with_the_restore() {
+        let remote = json!({"kind": "s3", "provider": "Minio",
+            "endpoint": "http://s3.example.invalid:9000", "region": "us-east-1",
+            "bucket": "copies", "path": "", "access_key": "AKIAEXAMPLEKEY7890",
+            "secret_key": "s3-secret-example-0123456789"});
+        let s = Settings::from_json(&json!({"folder": "Church"}));
+        let plan = plan_with(
+            &s,
+            Remote::from_json(&remote).unwrap(),
+            "Stage PC (3fa9c1)".into(),
+        );
+        for v in [
+            json!({"do": "look", "job": "library", "machine": "ab"}),
+            json!({"do": "start", "job": "library", "machine": "ab", "mode": "merge"}),
+        ] {
+            let sent = relay_body(&parse(&v).unwrap(), Some(&plan));
+            assert_eq!(
+                Plan::from_json(&sent["restore"]["plan"]).as_ref(),
+                Ok(&plan)
+            );
+        }
+        let stop = parse(&json!({"do": "stop", "job": "library", "machine": "ab"})).unwrap();
+        assert_eq!(
+            relay_body(&stop, Some(&plan)),
             json!({"restore": {"do": "stop"}})
         );
     }

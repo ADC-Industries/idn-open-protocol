@@ -286,6 +286,9 @@ impl Picture {
         for p in self.planes {
             p.recycle();
         }
+        for p in self.precise.into_iter().flatten() {
+            p.recycle();
+        }
         // A picture delivered as coefficients: theirs too, when nothing else holds them.
         if let Some(c) = self
             .coefficients
@@ -326,6 +329,16 @@ impl Plane {
 }
 
 impl Plane16 {
+    /// As [`Plane::recycle`].
+    pub fn recycle(mut self) {
+        scratch::WORDS.recycle(std::mem::take(&mut self.data));
+    }
+
+    /// As [`Plane::buffer`]: its samples are whatever was there, so write every one.
+    pub fn buffer(len: usize) -> Vec<u16> {
+        scratch::WORDS.take(len, true)
+    }
+
     /// The 8-bit plane, rounded.
     pub fn to_8bit(&self) -> Plane {
         Plane {

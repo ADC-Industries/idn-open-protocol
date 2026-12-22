@@ -2,6 +2,7 @@
 //! feed taken) and the monitor.
 
 use super::*;
+use crate::service::kept_program::Part;
 
 impl Service {
     /// The program's sound. Without `source` (§S.26): `take_feed` and `denoise`, each when
@@ -61,13 +62,15 @@ impl Service {
         // source: the stream's trim and lip-sync delay were reset).
         let (gain_now, delay_now) = sw.audio_trim();
         done(
-            sw.audio(
-                source,
-                c.f("gain_db", f64::from(gain_now)),
-                v["delay_ms"]
-                    .as_i64()
-                    .map_or(delay_now, |d| d.clamp(0, 2000) as u32),
-            )
+            self.set_program_part(Part::Sound, || {
+                sw.audio(
+                    source,
+                    c.f("gain_db", f64::from(gain_now)),
+                    v["delay_ms"]
+                        .as_i64()
+                        .map_or(delay_now, |d| d.clamp(0, 2000) as u32),
+                )
+            })
             .and_then(|()| match v["denoise"].as_bool() {
                 Some(on) => sw.audio_denoise(on),
                 None => Ok(()),

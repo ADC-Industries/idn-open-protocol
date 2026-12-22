@@ -335,8 +335,9 @@ pub fn renew_after_restore(data: &Path) -> io::Result<usize> {
 
 /// After any restore of the Site Manager's store (its `site.redb` put back, or an
 /// application's Postgres marked restored, `idn_store::Store::restored`): the store
-/// gets a new stream id, and every enrolment token still unused in it is voided. Returns
-/// how many were voided.
+/// gets a new stream id, every enrolment token still unused in it is voided, and the
+/// site's options get a version newer than any machine holds. Returns how many tokens were
+/// voided.
 ///
 /// - The stream id: the journal's numbers go back to the restored moment, so an
 ///   application whose cursor came from after it would wait for numbers it already has
@@ -344,6 +345,8 @@ pub fn renew_after_restore(data: &Path) -> io::Result<usize> {
 ///   (§SC.3.4); a fresh one each time, so restoring the same snapshot twice is two streams.
 /// - The tokens: one used after the snapshot comes back unused, and could enrol a second
 ///   machine. The application mints new ones (§SC.4.2).
+/// - The options' version: machines hold those set after the backup, and pass over any
+///   that aren't newer ([`crate::site_settings::renew_options_version`]).
 ///
 /// What was voided said after `log_name` when there is one (the link server's
 /// `Config::log_name`).
@@ -363,6 +366,7 @@ pub fn renew_after_restore_store(
         })?;
         let stream = idn_open_protocol::random::token_hex(16);
         w.insert(STREAM_META, "stream_id", stream.as_str())?;
+        crate::site_settings::renew_options_version(w)?;
         Ok(voided as usize)
     })?;
     if voided > 0 {

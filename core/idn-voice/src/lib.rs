@@ -198,7 +198,16 @@ pub struct VoiceConfig {
     /// The longest sound one export may make ([`EXPORT_MAX_SOUND`]): in `real` mode the
     /// range's first talk to its last talk's end, gaps and all.
     pub export_max_sound: Duration,
+    /// How messages, recordings' entries and SOS records the store can't take now are
+    /// kept and tried again.
+    pub writes: store::WriteSettings,
+    /// While the site's settings can't be read, they are tried again this often
+    /// ([`SETTINGS_RETRY`]).
+    pub settings_retry: Duration,
 }
+
+/// [`VoiceConfig::settings_retry`]'s default: 30 seconds.
+pub const SETTINGS_RETRY: Duration = Duration::from_secs(30);
 
 /// [`VoiceConfig::export_max_range`]'s default: 4 hours.
 pub const EXPORT_MAX_RANGE: Duration = Duration::from_secs(4 * 3600);
@@ -224,6 +233,8 @@ impl VoiceConfig {
             recordings: Recordings::Database,
             export_max_range: EXPORT_MAX_RANGE,
             export_max_sound: EXPORT_MAX_SOUND,
+            writes: store::WriteSettings::default(),
+            settings_retry: SETTINGS_RETRY,
         }
     }
 }
@@ -371,7 +382,7 @@ impl Voice {
     /// Opens its store (`voice.redb` in its folder) and starts the quarter-second tick,
     /// the retention and the IEM feeds.
     pub fn start(cfg: VoiceConfig, host: Arc<dyn Host>) -> std::io::Result<Voice> {
-        let store = store::Store::open(&cfg.dir, cfg.log_name.clone())?;
+        let store = store::Store::open_with(&cfg.dir, cfg.log_name.clone(), cfg.writes.clone())?;
         Voice::start_on(cfg, store, host)
     }
 
@@ -384,7 +395,12 @@ impl Voice {
         kv: idn_store::Store,
         host: Arc<dyn Host>,
     ) -> std::io::Result<Voice> {
-        let store = store::Store::open_store(kv, cfg.log_name.clone())?;
+        let store = store::Store::open_store_with(
+            kv,
+            Some(&cfg.dir),
+            cfg.log_name.clone(),
+            cfg.writes.clone(),
+        )?;
         Voice::start_on(cfg, store, host)
     }
 
@@ -410,10 +426,12 @@ impl Voice {
         // (Threads, not tasks: a Site Manager may build its routes before its runtime runs.)
         // (Weak: the thread ends once the Site Manager lets Voice go.)
         let weak = Arc::downgrade(&v.hub);
+        let settings_retry = v.cfg.settings_retry;
         std::thread::Builder::new()
             .name("idn-voice-tick".into())
             .spawn(move || {
                 let mut n = 0u64;
+                let mut settings_tried = std::time::Instant::now();
                 loop {
                     std::thread::sleep(Duration::from_millis(250));
                     let Some(h) = weak.upgrade() else { return };
@@ -421,6 +439,10 @@ impl Voice {
                     // Each second: where the host's door is reached from outside.
                     if n.is_multiple_of(4) {
                         h.follow_link_addrs();
+                    }
+                    if h.settings_error().is_some() && settings_tried.elapsed() >= settings_retry {
+                        h.read_settings_again();
+                        settings_tried = std::time::Instant::now();
                     }
                     // Each hour, from the first minute: what is past its retention.
                     if n % 14_400 == 240 {
@@ -547,12 +569,18 @@ impl Voice {
 }
 
 /// Forgets what is older than the site's retention (§V.7), and the record of who listened
-/// to what older than its own (`listened_keep_days`).
+/// to what older than its own (`listened_keep_days`). Nothing while the site's settings
+/// can't be read: it may keep them longer than the defaults, or for ever.
 fn prune(h: &hub::Hub) {
+    if h.settings_error().is_some() {
+        return;
+    }
     let s = h.settings();
     let now = hub::now_ms();
     if s.keep_days != 0 {
-        prune_before(h, now - s.keep_days as i64 * 86_400_000);
+        let before = now - s.keep_days as i64 * 86_400_000;
+        prune_before(h, before);
+        h.prune_set_aside(before);
     }
     if s.listened_keep_days != 0 {
         let _ = h

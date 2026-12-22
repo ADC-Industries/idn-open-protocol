@@ -56,7 +56,7 @@ impl Sealed {
     pub fn open(&self, text: &str) -> io::Result<Vec<u8>> {
         let bad = || {
             idn_common::err::invalid_data(
-                "sealed with another machine's key (a restore to another machine): sign in again",
+                "sealed with a key this machine doesn't hold (a restore to another machine, or its key file gone): sign in again",
             )
         };
         let b = idn_common::text::unbase64(text.trim()).ok_or_else(bad)?;

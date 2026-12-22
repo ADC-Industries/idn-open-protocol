@@ -136,6 +136,27 @@ fn voice_recordings_health_is_the_engine_s() {
 }
 
 #[test]
+fn voice_health_is_the_engine_s() {
+    use crate::link::server::sidecar as engine;
+    assert_eq!(
+        interface("VoiceHealth"),
+        schema_fields::<engine::VoiceHealth>()
+    );
+    assert_eq!(
+        interface("VoiceStoreHealth"),
+        schema_fields::<engine::VoiceStoreHealth>()
+    );
+    assert_eq!(
+        interface("VoiceSetAside"),
+        schema_fields::<engine::VoiceSetAside>()
+    );
+    assert_eq!(
+        interface("VoiceProblem"),
+        schema_fields::<engine::VoiceProblem>()
+    );
+}
+
+#[test]
 fn hello_is_the_engine_s() {
     assert_eq!(
         interface("HelloMessage"),

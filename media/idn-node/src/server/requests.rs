@@ -388,7 +388,12 @@ impl NodeCore {
     }
 
     fn req_options(&self, rq: &Req<'_>) -> Element {
-        let o = self.enrollment().map(|e| e.options()).unwrap_or_default();
+        // (The site's own: a program takes what it is given as the site's it is in, and
+        // would then pass over that site's documents of a lower version.)
+        let o = self
+            .enrollment()
+            .map(|e| e.site_options().map_or_else(|| e.options(), |(_, o)| o))
+            .unwrap_or_default();
         o.to_element().with_attr("id", &rq.id)
     }
 

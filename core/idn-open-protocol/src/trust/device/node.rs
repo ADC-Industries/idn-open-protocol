@@ -114,6 +114,22 @@ impl Enrollment {
         self.options.lock_ok().clone()
     }
 
+    /// The site this device is in, by its CA's fingerprint, and that site's options: an
+    /// empty document (version 0) until the site has sent one, never another site's still
+    /// held from before ([`Self::options`] gives that one). `None` while in no site.
+    #[doc(hidden)]
+    pub fn site_options(&self) -> Option<(String, Arc<super::super::options::SiteOptions>)> {
+        let ca = self.creds()?.anchor.ca_fp.clone();
+        let held = self.options.lock_ok();
+        let its_own = *self.options_ca.lock_ok() == ca;
+        let options = if its_own {
+            held.clone()
+        } else {
+            Arc::default()
+        };
+        Some((ca, options))
+    }
+
     /// Waits up to `timeout` for a document newer than `since` (a version), and gives
     /// it; `None` if none came.
     pub fn wait_options(
@@ -136,7 +152,6 @@ impl Enrollment {
         }
         Some(cur.clone())
     }
-
 
     /// The next settings message the authority sent for the IDN Node (idn-node.md
     /// §N.11.2), waiting up to `timeout`.
@@ -304,7 +319,10 @@ impl Enrollment {
                     // held until the new credentials are in: a session tracked meanwhile
                     // is checked against them, not listed under the old site's.
                     let mut sessions = self.sessions.lock_ok();
-                    if self.creds().is_some_and(|c| c.anchor.ca_der != anchor.ca_der) {
+                    if self
+                        .creds()
+                        .is_some_and(|c| c.anchor.ca_der != anchor.ca_der)
+                    {
                         for (_, s) in sessions.drain(..) {
                             let _ = s.shutdown(std::net::Shutdown::Both);
                         }

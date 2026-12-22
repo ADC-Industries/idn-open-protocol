@@ -267,7 +267,10 @@ fn the_program_as_the_switcher_runs_it() {
     let mut prog = Child(
         Command::new(env!("CARGO_BIN_EXE_idn-codec"))
             .arg("ingest")
-            .arg(format!("rtmp://127.0.0.1:{rtmp}/live/test?listen=1"))
+            .env(
+                "IDN_CODEC_INGEST_URL",
+                format!("rtmp://127.0.0.1:{rtmp}/live/test?listen=1"),
+            )
             .args(["--name", "Pushed", "--port", &port.to_string()])
             .args(["--status", "--parent-pipe", "--no-node", "--no-mdns"])
             .stdin(Stdio::piped())
@@ -306,4 +309,42 @@ fn the_program_as_the_switcher_runs_it() {
     idn_common::testing::wait_for("the program's end", Duration::from_secs(5), || {
         prog.0.try_wait().unwrap().is_some()
     });
+}
+
+/// The stream's address comes from the environment alone, and what the program says of it
+/// (its lines, the name it gives the source) has no login, path or key in it.
+#[test]
+fn the_program_never_shows_the_streams_secrets() {
+    use std::process::{Command, Stdio};
+    let run = |address: Option<&str>, args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_idn-codec"));
+        c.arg("ingest").args(args).stdin(Stdio::null());
+        c.env_remove("IDN_CODEC_INGEST_URL");
+        if let Some(a) = address {
+            c.env("IDN_CODEC_INGEST_URL", a);
+        }
+        let o = c.output().expect("idn-codec");
+        let said = [o.stdout, o.stderr].concat();
+        (o.status.code(), String::from_utf8_lossy(&said).into_owned())
+    };
+    let quiet = ["--no-node", "--no-mdns", "--seconds", "2"];
+    // (Nothing listens there: it says so and tries again.)
+    let port = free_port();
+    let url = format!("rtsp://someone:hidden1@127.0.0.1:{port}/hidden2?key=hidden3");
+    let (_, said) = run(Some(&url), &quiet);
+    assert!(
+        said.contains(&format!("taking in rtsp://127.0.0.1:{port}/… as")),
+        "{said}"
+    );
+    assert!(said.contains(&format!("RTSP 127.0.0.1:{port}")), "{said}");
+    for secret in ["someone", "hidden1", "hidden3"] {
+        assert!(!said.contains(secret), "{secret} in: {said}");
+    }
+    // On the command line it is refused, and not repeated.
+    let (code, said) = run(None, &[&url[..], "--no-node", "--no-mdns"]);
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.contains("IDN_CODEC_INGEST_URL"), "{said}");
+    assert!(!said.contains("hidden"), "{said}");
+    // None given: said, not waited for.
+    assert_eq!(run(None, &quiet).0, Some(2));
 }

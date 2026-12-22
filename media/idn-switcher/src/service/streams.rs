@@ -26,12 +26,45 @@ impl Streams {
         Value::Array(Vec::new())
     }
 
-    /// The program's gateway and every own-encoder one's.
+    /// The program's gateway and every own-encoder one's, those stopped whose files aren't
+    /// finished too.
     #[cfg(feature = "ffmpeg")]
     pub(super) fn gateways(&self) -> Vec<Arc<idn_ffmpeg::gateway::Gateway>> {
         let mut v = vec![self.gateway.clone()];
         v.extend(self.isos.lock_ok().values().map(|i| i.gateway.clone()));
+        v.extend(self.stopped.lock_ok().iter().map(|s| s.gateway.clone()));
         v
+    }
+
+    /// Ends every recording and stream, all at once and within `within`: files finished,
+    /// connections closed. A file that couldn't be finished is said (the log and
+    /// `stream_failed`).
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn close(&self, within: Duration) {
+        let gateways = self.gateways();
+        std::thread::scope(|s| {
+            for g in &gateways {
+                s.spawn(move || g.close(within));
+            }
+        });
+        self.stream_events(&self.statuses());
+        *self.version.lock_ok() += 1;
+    }
+
+    /// Lets go of the stopped own-encoder recordings whose files are finished; one whose
+    /// file couldn't be stays, shown as failed as the program's recordings are.
+    #[cfg(feature = "ffmpeg")]
+    fn drop_finished(&self) {
+        let finished: Vec<Stopped> = {
+            let mut stopped = self.stopped.lock_ok();
+            let (finished, kept) = std::mem::take(&mut *stopped)
+                .into_iter()
+                .partition(|s| s.gateway.finishing() == 0 && s.gateway.status().is_empty());
+            *stopped = kept;
+            finished
+        };
+        // (Dropped with nothing locked: a gateway's end can wait for its disk.)
+        drop(finished);
     }
 
     /// Every destination's status: the program's, then each own-encoder one's (with the
@@ -57,6 +90,9 @@ impl Streams {
                     .into_iter()
                     .map(|d| (d, iso.input, iso.mix)),
             );
+        }
+        for s in self.stopped.lock_ok().iter() {
+            v.extend(s.gateway.status().into_iter().map(|d| (d, s.input, s.mix)));
         }
         v
     }
@@ -101,7 +137,8 @@ impl Streams {
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or(std::path::Path::new("."));
-                idn_open_protocol::diag::free_space(dir)
+                // (Never waited for: a share that stalls must not hold up the state.)
+                idn_open_protocol::diag::free_space_seen(dir, DISK_LOOK)
             })
             .flatten();
         // Built as the state's type (`state_schema::Stream`), so the two agree.
@@ -119,6 +156,7 @@ impl Streams {
             reconnects: d.reconnects as u64,
             dropped: d.dropped,
             skipped_pictures: d.skipped_pictures,
+            disk_cuts: d.disk_cuts as u64,
             paused: d.paused,
             adaptive: d.adaptive,
             target_kbps: d.target_kbps as f64,
@@ -242,6 +280,7 @@ impl Streams {
     pub(super) fn watch(&self) {
         let now = Instant::now();
         let mut out: Vec<(&'static str, String)> = Vec::new();
+        self.drop_finished();
         let ds = self.statuses();
         self.stream_events(&ds);
         // Each one's sent rate, for its graph (the last two minutes).
@@ -280,7 +319,8 @@ impl Streams {
                 // A recording's disk: 5 GB or 5% left, a warning; 1 GB, an error.
                 if let Some(dir) = recording_dir(&d.target)
                     && !matches!(d.state, idn_ffmpeg::gateway::State::Failed(_))
-                    && let Some((free, total)) = idn_open_protocol::diag::free_space(&dir)
+                    && let Some((free, total)) =
+                        idn_open_protocol::diag::free_space_seen(&dir, DISK_LOOK)
                 {
                     let gb = free as f64 / 1e9;
                     let disk = if free < 1_000_000_000 {
@@ -393,6 +433,9 @@ impl Streams {
                 None => None,
             };
             let id = self.add_one(sw, dest, opts, v)?;
+            if let Some(url) = v["url"].as_str() {
+                self.urls.lock_ok().insert(id, url.to_owned());
+            }
             let mut reply = json!({"id": id});
             // What the stream sends, recorded as its encoder makes it (G4 part 3).
             if let Some((r, path)) = record {
@@ -424,6 +467,9 @@ impl Streams {
                 match self.add_one(sw, d, o, v) {
                     Ok(b) => {
                         self.pairs.lock_ok().insert(b, id);
+                        if let Some(url) = v["backup"].as_str() {
+                            self.urls.lock_ok().insert(b, url.to_owned());
+                        }
                         if let Some(n) = name {
                             self.names.lock_ok().insert(b, format!("{n} (backup)"));
                         }
@@ -454,16 +500,31 @@ impl Streams {
             m.retain(|k, v| *k != id && *v != id);
         }
         self.names.lock_ok().remove(&id);
+        self.urls.lock_ok().remove(&id);
         for b in backups {
             self.remove(b);
         }
         #[cfg(feature = "ffmpeg")]
         {
             // An ISO recording, or one of the program's.
-            if let Some(iso) = self.isos.lock_ok().remove(&id) {
-                let Iso {
-                    gateway, dest, tap, ..
-                } = iso;
+            let iso = {
+                let mut isos = self.isos.lock_ok();
+                let iso = isos.remove(&id);
+                // Its gateway kept until its file is finished ([`Self::drop_finished`]):
+                // one that can't be is said, not lost with the gateway.
+                if let Some(i) = &iso {
+                    self.stopped.lock_ok().push(Stopped {
+                        input: i.input,
+                        mix: i.mix,
+                        gateway: i.gateway.clone(),
+                    });
+                }
+                iso
+            };
+            if let Some(Iso {
+                gateway, dest, tap, ..
+            }) = iso
+            {
                 drop(tap); // no more pictures, then the file is finished
                 gateway.remove(dest);
             } else {
@@ -502,7 +563,7 @@ impl Streams {
                 dest,
                 StreamSettings {
                     audio_tracks: 1 + tracks.len() as u8,
-                    ..Default::default()
+                    ..site_settings(sw)
                 },
                 true,
             )
@@ -564,7 +625,7 @@ impl Streams {
             let mix = u32::try_from(mix).map_err(|_| format!("no mix {mix}"))?;
             return self.add_mix_stream(sw, dest, opts, mix, v);
         }
-        let settings = settings_of(self.gateway.default_settings(), v)?;
+        let settings = settings_of(site_settings(sw), v)?;
         let id = self
             .gateway
             .add_opts(dest, settings, opts)
@@ -592,7 +653,7 @@ impl Streams {
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
         // A mix's sound is at the switcher's rate.
         gateway.set_rate(sw.rate());
-        let settings = settings_of(gateway.default_settings(), v)?;
+        let settings = settings_of(site_settings(sw), v)?;
         let id = gateway
             .add_opts(dest, settings, opts)
             .map_err(|e| e.to_string())?;
@@ -702,7 +763,7 @@ impl Streams {
             let file = path.to_string_lossy().into_owned();
             let gateway = Arc::new(Gateway::new(self.ff.clone()));
             let dest = gateway
-                .add(Destination::File(path, c))
+                .add_with(Destination::File(path, c), site_settings(sw), false)
                 .map_err(|e| e.to_string())?;
             let (split_s, split_mb) = (
                 v["split_s"].as_u64().unwrap_or(0),
@@ -739,6 +800,22 @@ impl Streams {
             Err("built without FFmpeg: no recordings".into())
         }
     }
+}
+
+/// How old a recording's disk space shown may be while its disk answers.
+#[cfg(feature = "ffmpeg")]
+const DISK_LOOK: Duration = Duration::from_secs(2);
+
+/// The settings a stream or recording starts from: the defaults with what the site sets
+/// for this machine as of now (`gateway.*`, §E.20), so a change is taken by the next
+/// one started.
+#[cfg(feature = "ffmpeg")]
+fn site_settings(sw: &Switcher) -> idn_ffmpeg::gateway::StreamSettings {
+    let mut st = idn_ffmpeg::gateway::StreamSettings::default();
+    if let Some(site) = sw.site_options() {
+        st.apply_site(&site);
+    }
+    st
 }
 
 /// A stream's or recording's own settings over the defaults: `size` ("1280x720"),

@@ -1183,36 +1183,42 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
     } else {
         128
     };
-    let input = Input::open(InputConfig {
-        discovery_server: st.cfg.discovery_server.clone(),
-        secure: st.cfg.secure.clone(),
-        receiver_name: if listening {
-            "listening on phones".into()
-        } else {
-            "browser viewing".into()
-        },
-        // Listening: the sources send no pictures (none received, none decoded).
-        receive_video: !listening,
-        queue: 4,
-        // (Made Opus for the browser: lossless would only double the network's load.)
-        lossless_audio: false,
-        // The two channels it plays, not all of a desk's 32 or 64 sent and decoded.
-        audio_channels: Some(vec![first as u16, first as u16 + 1]),
-        // A source that sends H.264 (codec/1, NDI|HX) passes through as it comes, not
-        // decoded and encoded again here; the others come as SpeedHQ and are encoded.
-        codec: (!listening).then(|| {
-            let decoder: Arc<dyn idn_open_protocol::codec::DecoderFactory> = st.ff.clone();
-            idn_open_protocol::codec::CodecInput {
-                prefer: vec![Codec::H264],
-                pass_through: true,
-                ..idn_open_protocol::codec::CodecInput::new(
-                    decoder,
-                    idn_open_protocol::codec::CodecUse::Prefer,
-                )
-            }
-        }),
-        ..InputConfig::new(name)
-    })?;
+    let open = |pass_through: bool| {
+        Input::open(InputConfig {
+            discovery_server: st.cfg.discovery_server.clone(),
+            secure: st.cfg.secure.clone(),
+            receiver_name: if listening {
+                "listening on phones".into()
+            } else {
+                "browser viewing".into()
+            },
+            // Listening: the sources send no pictures (none received, none decoded).
+            receive_video: !listening,
+            queue: 4,
+            // (Made Opus for the browser: lossless would only double the network's load.)
+            lossless_audio: false,
+            // The two channels it plays, not all of a desk's 32 or 64 sent and decoded.
+            audio_channels: Some(vec![first as u16, first as u16 + 1]),
+            // A source that sends H.264 (codec/1, NDI|HX) passes through as it comes, not
+            // decoded and encoded again here; the others come as SpeedHQ and are encoded.
+            codec: (pass_through && !listening).then(|| {
+                let decoder: Arc<dyn idn_open_protocol::codec::DecoderFactory> = st.ff.clone();
+                idn_open_protocol::codec::CodecInput {
+                    prefer: vec![Codec::H264],
+                    pass_through: true,
+                    ..idn_open_protocol::codec::CodecInput::new(
+                        decoder,
+                        idn_open_protocol::codec::CodecUse::Prefer,
+                    )
+                }
+            }),
+            ..InputConfig::new(name)
+        })
+    };
+    let mut input = open(true)?;
+    // The source's own H.264 passed on; off once its pictures turn out to be in colours a
+    // browser doesn't show right.
+    let mut passing = true;
     log(&format!("{name}: receiving"));
     let t0 = Instant::now();
     let since = |w: Instant| w.duration_since(t0);
@@ -1238,6 +1244,7 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
                     width: p.width,
                     height: p.height,
                     fps: (v.header.frame_rate_n, v.header.frame_rate_d),
+                    color: v.rgb,
                 };
                 let out = enc.encode(
                     &st.ff,
@@ -1258,6 +1265,19 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
                         },
                     );
                 }
+            }
+            // The source's own H.264 in other colours (BT.601, HDR): taken as pictures
+            // instead from here on, converted and encoded here. (An NDI|HX source has only
+            // its H.264: it still comes so, and goes on as it is below.)
+            InputEvent::Compressed(c)
+                if passing
+                    && c.codec == Codec::H264
+                    && !plain_colour(c.header.metadata.as_deref()) =>
+            {
+                passing = false;
+                log(&format!("{name}: not BT.709 SDR: converted for browsers"));
+                input = open(false)?;
+                f.keyframe.store(true, Ordering::Relaxed);
             }
             // H.264 from the source (codec/1, NDI|HX): as it came, its parameter sets in
             // band on keyframes (keyframe requests can't reach it; its own interval).
@@ -1304,6 +1324,13 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a picture's metadata says BT.709 SDR, or nothing (which means the same).
+fn plain_colour(metadata: Option<&str>) -> bool {
+    let mut c = idn_open_protocol::ext::ColorInfo::default();
+    c.apply_frame_metadata(metadata);
+    c.ndi_color_info().is_none()
 }
 
 /// The least a viewer's picture is sent at, bits a second.

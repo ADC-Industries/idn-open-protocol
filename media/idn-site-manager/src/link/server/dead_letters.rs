@@ -746,7 +746,7 @@ impl SiteManager {
             };
             let (fp, it) = d.to_item()?;
             let m = self
-                .machine(&fp)
+                .find_machine(&fp)?
                 .ok_or_else(|| idn_common::err::invalid_input("the machine is gone"))?;
             d.retries += 1;
             dead_set(w, seq, &d)?;

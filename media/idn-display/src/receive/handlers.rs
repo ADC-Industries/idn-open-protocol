@@ -1,4 +1,4 @@
-//! The receiving thread's steps: the input's settings, the sound card, and each event the
+//! The receiving thread's steps: the input's settings, and each event the
 //! input gives (a picture, the source's capabilities, the connection's state, sound).
 
 use super::*;
@@ -46,27 +46,6 @@ pub(super) fn input_config(cfg: &Config, asked: &Option<Vec<u16>>) -> InputConfi
         audio_channels: asked.clone(),
         ..InputConfig::new(&cfg.source)
     }
-}
-
-/// The sound card the sound plays on (`audio`: as [`Config::audio`]), when there is one
-/// and it starts.
-pub(super) fn start_playback(audio: &Option<String>) -> Option<idn_audio::Playback> {
-    audio.as_ref().and_then(|d| {
-        let pc = idn_audio::PlaybackConfig {
-            device: Some(d.clone()).filter(|d| !d.is_empty() && d != "default"),
-            latency_ms: SOUND_MS,
-            max_correction_ppm: 1000.0,
-            device_buffer: None,
-            ..Default::default()
-        };
-        match idn_audio::Playback::start(&pc) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("idn-display: sound card {d:?}: {e}");
-                None
-            }
-        }
-    })
 }
 
 /// A picture that came: made ready to draw (reconstructed, tone-mapped as it needs),
@@ -307,7 +286,7 @@ pub(super) fn on_state(st: idn_open_protocol::input::ConnectionState, link: &Lin
 #[inline]
 pub(super) fn on_audio(
     a: idn_open_protocol::input::AudioIn,
-    lane: &Option<idn_audio::Lane>,
+    lane: Option<&idn_audio::Lane>,
     link: &Link,
     sound_last: &mut Option<std::time::Instant>,
     sound_said: &mut Option<std::time::Instant>,

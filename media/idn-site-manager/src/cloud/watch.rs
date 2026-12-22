@@ -11,6 +11,11 @@
 //!   from its last finished run, or from when it was first seen when it never finished;
 //!   the same with `ok` and `over` when it next finishes.
 //!
+//! - **`cloud_backup_sign_in_failed`** (`error`) once when the backup is on and its
+//!   sign-in can't be opened here (`error` why: a site restored on another machine signs
+//!   in again); the same with `ok` and `over` once it can, or the backup is turned off.
+//!   The copies' records are kept meanwhile: the machines go on with the plan they hold.
+//!
 //! What each copy last did is kept in [`WATCH_FILE`] (the machines start their copies
 //! afresh after a restart, knowing nothing of before): a restart neither forgets a
 //! copy's last finished run nor says again what was said. A copy that is no longer made
@@ -109,6 +114,8 @@ impl Seen {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Record {
     pub copies: BTreeMap<String, Seen>,
+    /// The sign-in not opening was said and its end not yet.
+    pub sign_in_failed: bool,
 }
 
 impl Record {
@@ -117,7 +124,8 @@ impl Record {
             .copies
             .iter()
             .map(|(f, s)| (f.clone(), s.to_json()))
-            .collect::<serde_json::Map<_, _>>() })
+            .collect::<serde_json::Map<_, _>>(),
+            "sign_in_failed": self.sign_in_failed })
     }
 
     fn from_json(v: &Value) -> Record {
@@ -130,6 +138,7 @@ impl Record {
                         .collect()
                 })
                 .unwrap_or_default(),
+            sign_in_failed: v["sign_in_failed"] == true,
         }
     }
 
@@ -155,8 +164,7 @@ impl Record {
 /// made.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Wanted {
-    /// The plan's folder in the remote; `None`: no plan (the backup off, or its sign-in
-    /// can't be opened here).
+    /// The plan's folder in the remote; `None`: the backup is off.
     pub folder: Option<String>,
     /// The settings' `library` and `recordings`.
     pub library: bool,
@@ -278,6 +286,40 @@ pub(super) struct Said {
 
 const FAILED: &str = "cloud_backup_failed";
 const OVERDUE: &str = "cloud_backup_overdue";
+const SIGN_IN_FAILED: &str = "cloud_backup_sign_in_failed";
+
+/// The sign-in looked at: `broken` why it can't be opened here, if it can't. Said once a
+/// spell.
+fn sign_in_step(rec: &mut Record, broken: Option<&str>) -> Option<Said> {
+    if rec.sign_in_failed == broken.is_some() {
+        return None;
+    }
+    rec.sign_in_failed = broken.is_some();
+    Some(match broken {
+        Some(why) => Said {
+            name: SIGN_IN_FAILED,
+            level: "error",
+            text: format!(
+                "cloud backup: {SIGN_IN_AGAIN} ({why}); nothing is copied from here until \
+                 then, and the machines go on with the plan they hold"
+            ),
+            fields: json!({ "error": why }),
+        },
+        None => Said {
+            name: SIGN_IN_FAILED,
+            level: "ok",
+            text: "cloud backup: the sign-in can be opened again, or isn't needed".into(),
+            fields: json!({ "over": true }),
+        },
+    })
+}
+
+/// Whether a machine's answer says nothing of its copies while the sign-in can't be opened
+/// here: it holds files the settings copy (`s`) and makes no copy, having no plan (none can
+/// be sent it), not having lost its files.
+fn without_plan(answer: &Value, s: &Settings) -> bool {
+    answer["backup"].is_null() && needs_plan(&answer["has"], s) == Some(true)
+}
 
 /// What was said of copy `s` (at `folder`) ended, it being let go of (`why`).
 fn let_go(s: &Seen, folder: &str, why: &str, said: &mut Vec<Said>) {
@@ -424,6 +466,7 @@ pub(super) fn step(
         // A failure said ends at the next finished run.
         if s.failing && s.last_ok > s.failed_at {
             s.failing = false;
+            s.error.clear();
             let mut f = s.fields(&o.folder);
             f["over"] = json!(true);
             said.push(Said {
@@ -523,8 +566,11 @@ impl State {
             .collect();
         let mut members: BTreeSet<String> = devices.iter().map(|(fp, _)| fp.clone()).collect();
         members.insert(own.clone());
+        let plan = self.plan_of(&s);
+        let broken = plan.broken();
         let mut wanted = Wanted {
-            folder: self.plan_of(&s).map(|p| p.folder),
+            // (As set, also when the sign-in can't be opened here: still wanted.)
+            folder: s.on.then(|| s.folder.clone()),
             library: s.library,
             recordings: s.recordings,
             machines: s.machines.clone(),
@@ -538,8 +584,8 @@ impl State {
             }
             let mut known: Vec<(String, Vec<Observed>)> = Vec::new();
             // (The copy here is known once it followed the settings: none before that is
-            // not "none made".)
-            if c.ticked > 0 {
+            // not "none made". Nor is one that can't be started without its sign-in.)
+            if c.ticked > 0 && (broken.is_none() || c.backup.is_some()) {
                 let here = c.backup.as_ref().map(|(_, b)| b.status());
                 known.push((
                     own.clone(),
@@ -561,6 +607,9 @@ impl State {
                 if copy_held(&m.answer) {
                     continue;
                 }
+                if broken.is_some() && without_plan(&m.answer, &s) {
+                    continue;
+                }
                 let name = devices
                     .iter()
                     .find(|(f, _)| f == fp)
@@ -575,7 +624,8 @@ impl State {
                 .record
                 .get_or_insert_with(|| load_record(&self.dir, self.log_name.as_deref()));
             let before = rec.clone();
-            let said = step(rec, &known, &members, &wanted, s.on, now, s.overdue_days);
+            let mut said = step(rec, &known, &members, &wanted, s.on, now, s.overdue_days);
+            said.extend(sign_in_step(rec, broken));
             let changed = (*rec != before).then(|| rec.to_json());
             (said, changed)
         };
@@ -944,6 +994,45 @@ mod tests {
             said[0].text
         );
         assert!(rec.copies.is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_that_cant_be_opened_is_said_once_and_its_end() {
+        let mut rec = Record::default();
+        assert_eq!(sign_in_step(&mut rec, None), None);
+        let said = sign_in_step(&mut rec, Some("another machine's key")).unwrap();
+        assert_eq!((said.name, said.level), (SIGN_IN_FAILED, "error"));
+        assert_eq!(said.fields["error"], "another machine's key");
+        assert!(said.text.contains("set the remote again"), "{}", said.text);
+        assert_eq!(sign_in_step(&mut rec, Some("another machine's key")), None);
+        // Kept over a restart: not said again.
+        let mut rec = Record::from_json(&rec.to_json());
+        assert_eq!(sign_in_step(&mut rec, Some("another machine's key")), None);
+        let said = sign_in_step(&mut rec, None).unwrap();
+        assert_eq!(names(&[said]), [(SIGN_IN_FAILED, "ok")]);
+        assert_eq!(sign_in_step(&mut rec, None), None);
+    }
+
+    /// A machine that holds files and makes no copy has no plan: none can be sent it while
+    /// the sign-in can't be opened, and its files aren't gone.
+    #[test]
+    fn a_machine_without_a_plan_has_not_lost_its_files() {
+        let s = Settings {
+            library: true,
+            ..Default::default()
+        };
+        assert!(without_plan(
+            &json!({"backup": null, "has": {"library": true}}),
+            &s
+        ));
+        assert!(!without_plan(
+            &json!({"backup": null, "has": {"library": false}}),
+            &s
+        ));
+        assert!(!without_plan(
+            &json!({"backup": {"jobs": []}, "has": {"library": true}}),
+            &s
+        ));
     }
 
     #[test]

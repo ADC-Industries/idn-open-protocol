@@ -1,15 +1,20 @@
 //! A restore from this machine's part of the site's backup, asked for by its Site Manager
 //! (the `restore` of [`idn_cloud::LINK_CLOUD`], [`ask`]): a look at what a restore of one
-//! of the folders the kept plan copies would do, or the restore itself, one at a time, on
+//! of the folders this machine may copy would do, or the restore itself, one at a time, on
 //! a thread of its own. Nothing is changed by a look.
+//!
+//! The item carries the plan it is to use, its sign-in with it (`"plan"`, as a plan to keep
+//! is sent), held in memory until this one ends and never written: a new or wiped machine,
+//! which holds nothing and so was sent no plan to keep, restores with it. Without one, the
+//! kept plan is used.
 //!
 //! While a restore runs, the copy to the cloud is held (it would copy a folder half
 //! restored): told to stop and waited for before the restore begins, not started again
 //! until it ends ([`restoring`]). The last one that ended, look or restore, is kept in
 //! memory and in [`LAST_FILE`], so it is still told after a restart ([`status`]).
 
-use idn_cloud::Plan;
 use idn_cloud::restore::{self as engine, Ask, Host, Mode, Progress};
+use idn_cloud::{Job, Plan};
 use idn_common::sync::LockOk as _;
 use idn_library::server::LibraryServer;
 use serde_json::{Value, json};
@@ -60,6 +65,8 @@ struct Running {
     /// Whether it makes the copy follow the plan again at its end: not when what stopped
     /// it does so itself.
     again: Arc<AtomicBool>,
+    /// It uses the plan that came with it, not the kept one ([`stop_kept`]).
+    own_plan: bool,
     progress: Arc<Mutex<Progress>>,
 }
 
@@ -163,6 +170,30 @@ pub(super) fn stop(state: &Path, most: Duration) {
     end(state, most, false);
 }
 
+/// [`stop`], for the one running with the kept plan: one that came with its own goes on.
+pub(super) fn stop_kept(state: &Path, most: Duration) {
+    let own = SLOTS
+        .0
+        .lock_ok()
+        .iter()
+        .any(|s| s.state == state && s.running.as_ref().is_some_and(|r| r.own_plan));
+    if !own {
+        stop(state, most);
+    }
+}
+
+/// The Node of `state` starts: a work folder left by one its program ended under is
+/// removed (the backup program's files, which may hold something of the sign-in).
+pub(super) fn clear(state: &Path) {
+    let slots = SLOTS.0.lock_ok();
+    if !slots
+        .iter()
+        .any(|s| s.state == state && s.running.is_some())
+    {
+        let _ = std::fs::remove_dir_all(state.join(WORK_DIR));
+    }
+}
+
 /// The one running for `state` told to stop, waited for `most` at most; `again`: the
 /// copy follows the plan again at its end.
 fn end(state: &Path, most: Duration, again: bool) {
@@ -194,8 +225,8 @@ fn end(state: &Path, most: Duration, again: bool) {
 }
 
 /// The `restore` of the Site Manager's item, for the Node of `state`: `{"do": "look",
-/// "job", "as_of"}`, `{"do": "start", "job", "mode", "as_of"}` (begun on a thread) or
-/// `{"do": "stop"}`. An error says why it was refused.
+/// "job", "as_of", "plan"}`, `{"do": "start", "job", "mode", "as_of", "plan"}` (begun on a
+/// thread) or `{"do": "stop"}`. An error says why it was refused.
 pub(super) fn ask(state: &Path, r: &Value) -> Result<(), String> {
     // (A stop needs no plan.)
     if r["do"] == "stop" {
@@ -203,19 +234,18 @@ pub(super) fn ask(state: &Path, r: &Value) -> Result<(), String> {
         return Ok(());
     }
     let service = super::SERVICE.load(Ordering::Relaxed);
-    let kept = super::saved(state).map(|(mut p, library, recordings)| {
-        p.jobs = super::jobs(state, service, library, recordings);
-        p
-    });
-    ask_with(state, r, kept, &crate::media::index_of)
+    let kept = super::saved(state).map(|(p, _, _)| p);
+    let jobs = super::all_jobs(state, service);
+    ask_with(state, r, kept, &jobs, &crate::media::index_of)
 }
 
-/// [`ask`], with the plan kept (its jobs those this machine copies) and what finds the
-/// library of a media folder.
+/// [`ask`], with the plan kept, the folders this machine may copy (`jobs`) and what finds
+/// the library of a media folder.
 fn ask_with(
     state: &Path,
     r: &Value,
     kept: Option<Plan>,
+    jobs: &[Job],
     library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
 ) -> Result<(), String> {
     let look = match r["do"].as_str() {
@@ -249,10 +279,16 @@ fn ask_with(
     if super::ended(state) {
         return Err("this machine's Node is stopping".into());
     }
-    let Some(plan) = kept else {
-        return Err("no backup plan is kept on this machine".into());
+    let own_plan = r["plan"].is_object();
+    let plan = if own_plan {
+        Plan::from_json(&r["plan"]).map_err(|e| format!("restore: the plan: {e}"))?
+    } else {
+        kept.ok_or(
+            "no backup plan is kept on this machine, and none came with the restore (if the \
+             Site Manager can't open its sign-in, set the remote again there)",
+        )?
     };
-    let Some(job) = plan.jobs.iter().find(|j| j.name == name) else {
+    let Some(job) = jobs.iter().find(|j| j.name == name) else {
         return Err(format!("{name}: not a folder this machine's backup copies"));
     };
     let lib = if job.name == idn_cloud::backup::LIBRARY_JOB {
@@ -291,6 +327,7 @@ fn ask_with(
         round: ROUND.fetch_add(1, Ordering::Relaxed),
         stop: Arc::new(AtomicBool::new(false)),
         again: Arc::new(AtomicBool::new(true)),
+        own_plan,
         progress: Arc::default(),
     };
     // (Begun under the lock: its first look at whether it runs waits for it to be noted.)
@@ -433,7 +470,7 @@ fn work(
         Ok(()) => {}
         // (A stop isn't an error.)
         Err(_) if stopped => {}
-        Err(e) => out["error"] = json!(e.to_string()),
+        Err(e) => out["error"] = json!(ask.remote.hide(&e.to_string())),
     }
     out["ended"] = json!(now());
     out
@@ -504,7 +541,6 @@ fn finish(state: &Path, round: u64, last: Value, what: &What, again: &AtomicBool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use idn_cloud::Job;
     use std::time::Instant;
 
     /// 2030-01-02 00:00:00, in seconds.
@@ -554,6 +590,17 @@ mod tests {
         );
     }
 
+    /// [`ask_with`], the folders this machine may copy those of the plan kept.
+    fn asked(
+        state: &Path,
+        r: &Value,
+        kept: Option<Plan>,
+        library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
+    ) -> Result<(), String> {
+        let jobs = kept.as_ref().map(|p| p.jobs.clone()).unwrap_or_default();
+        ask_with(state, r, kept, &jobs, library)
+    }
+
     fn no_library(_: &Path) -> Option<Arc<LibraryServer>> {
         None
     }
@@ -579,7 +626,7 @@ mod tests {
         a_copy(&dest);
         put(&rec, "songs/b.txt", b"mine!", JAN2 + 9 * 86_400);
         let r = json!({"do": "look", "job": "recordings-desk", "as_of": null});
-        ask_with(&state, &r, Some(plan(&dest, &rec, "")), &no_library).unwrap();
+        asked(&state, &r, Some(plan(&dest, &rec, "")), &no_library).unwrap();
         let s = ended(&state);
         let last = &s["last"];
         assert_eq!(last["do"], "look");
@@ -612,7 +659,7 @@ mod tests {
         put(&rec, "songs/b.txt", b"mine!", JAN2 + 9 * 86_400);
         let r = json!({"do": "start", "job": "recordings-desk", "mode": "merge",
             "as_of": "2030-01-02"});
-        ask_with(&state, &r, Some(plan(&dest, &rec, "")), &no_library).unwrap();
+        asked(&state, &r, Some(plan(&dest, &rec, "")), &no_library).unwrap();
         let s = ended(&state);
         let last = &s["last"];
         assert_eq!(last["do"], "start");
@@ -637,6 +684,86 @@ mod tests {
         assert_eq!(kept, *last);
     }
 
+    /// A machine that holds nothing and was sent no plan to keep restores with the one that
+    /// comes with the restore: the folder made, the sign-in written nowhere.
+    #[test]
+    fn a_new_machine_restores_with_the_plan_it_is_handed() {
+        let d = idn_common::testing::TempDir::new("idn-node-restore-new");
+        let (state, dest, rec) = (d.join("state"), d.join("dest"), d.join("not/there/rec"));
+        std::fs::create_dir_all(&state).unwrap();
+        a_copy(&dest);
+        let handed = plan(&dest, &rec, "");
+        let look = json!({"do": "look", "job": "recordings-desk", "as_of": null,
+            "plan": handed.to_json()});
+        ask_with(&state, &look, None, &handed.jobs, &no_library).unwrap();
+        let s = ended(&state);
+        assert_eq!(s["last"]["error"], "", "{s}");
+        assert_eq!(s["last"]["preview"]["missing"], 2);
+        assert!(!rec.exists(), "a look makes nothing");
+        let start = json!({"do": "start", "job": "recordings-desk", "mode": "merge",
+            "as_of": null, "plan": handed.to_json()});
+        ask_with(&state, &start, None, &handed.jobs, &no_library).unwrap();
+        let s = ended(&state);
+        assert_eq!(s["last"]["error"], "", "{s}");
+        assert_eq!(read(&rec, "a.txt").as_deref(), Some("one"));
+        assert_eq!(read(&rec, "songs/b.txt").as_deref(), Some("two!!"));
+        // Neither kept as a plan nor in what is said of the restore.
+        assert!(!state.join(crate::cloud::PLAN_FILE).exists());
+        let place = dest.to_string_lossy().into_owned();
+        for e in std::fs::read_dir(&state).unwrap() {
+            let p = e.unwrap().path();
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert!(!text.contains(&place), "{}: {text}", p.display());
+        }
+        assert!(!s.to_string().contains(&place), "{s}");
+        // One that can't be read is refused.
+        let bad = json!({"do": "look", "job": "recordings-desk", "plan": {"machine": ""}});
+        let e = ask_with(&state, &bad, None, &handed.jobs, &no_library).unwrap_err();
+        assert!(e.contains("the plan"), "{e}");
+    }
+
+    /// The Site Manager tells a machine that holds nothing yet, again and again, that there
+    /// is no plan for it: a restore that came with its own goes on, and what it owes stays
+    /// known; one with the kept plan ends with that plan.
+    #[test]
+    fn no_plan_to_keep_doesnt_end_a_restore_that_came_with_its_own() {
+        let d = idn_common::testing::TempDir::new("idn-node-restore-no-plan");
+        let (state, dest, rec) = (d.join("state"), d.join("dest"), d.join("rec"));
+        std::fs::create_dir_all(&state).unwrap();
+        // A file that takes the better part of an hour at the plan's speed.
+        put(
+            &dest.join("IDN/recordings-desk/box"),
+            "current/big.bin",
+            &vec![7u8; 256 << 10],
+            JAN2,
+        );
+        let p = plan(&dest, &rec, "100B");
+        let mut r = json!({"do": "start", "job": "recordings-desk", "mode": "merge",
+            "as_of": null, "plan": p.to_json()});
+        ask_with(&state, &r, None, &p.jobs, &no_library).unwrap();
+        let owed = engine::owed_file(&state, "recordings-desk");
+        let end = Instant::now() + WAIT;
+        while !owed.exists() {
+            assert!(Instant::now() < end, "what it owes is not kept");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let none = json!({"plan": null, "library": true, "recordings": true}).to_string();
+        crate::cloud::handle(&state, none.as_bytes(), Some("site")).unwrap();
+        assert!(restoring(&state));
+        assert!(owed.exists());
+        stop(&state, WAIT);
+        assert!(!restoring(&state));
+        // Stopped, and told so again: what is still owed stays known.
+        crate::cloud::handle(&state, none.as_bytes(), Some("site")).unwrap();
+        assert!(owed.exists());
+        // With the kept plan: ended.
+        r.as_object_mut().unwrap().remove("plan");
+        ask_with(&state, &r, Some(p.clone()), &p.jobs, &no_library).unwrap();
+        crate::cloud::handle(&state, none.as_bytes(), Some("site")).unwrap();
+        assert!(!restoring(&state));
+        crate::cloud::stop(&state);
+    }
+
     #[test]
     fn what_cant_be_done_is_refused() {
         let d = idn_common::testing::TempDir::new("idn-node-restore-refused");
@@ -648,7 +775,7 @@ mod tests {
         let e = ask(&state, &json!({"do": "look", "job": "recordings-desk"})).unwrap_err();
         assert!(e.contains("no backup plan"), "{e}");
         let p = || Some(plan(&dest, &rec, ""));
-        let refused = |r: Value| ask_with(&state, &r, p(), &no_library).unwrap_err();
+        let refused = |r: Value| asked(&state, &r, p(), &no_library).unwrap_err();
         let e = refused(json!({"do": "look", "job": "elsewhere"}));
         assert!(e.contains("elsewhere"), "{e}");
         refused(json!({"do": "look"}));
@@ -672,11 +799,11 @@ mod tests {
             exclude: Vec::new(),
         });
         let r = json!({"do": "look", "job": idn_cloud::backup::LIBRARY_JOB});
-        let e = ask_with(&state, &r, Some(with_library), &no_library).unwrap_err();
+        let e = asked(&state, &r, Some(with_library), &no_library).unwrap_err();
         assert!(e.contains("library"), "{e}");
         // None of it began anything; a stop with none running is no error.
         assert_eq!(status(&state), json!({"running": null, "last": null}));
-        ask_with(&state, &json!({"do": "stop"}), p(), &no_library).unwrap();
+        asked(&state, &json!({"do": "stop"}), p(), &no_library).unwrap();
         assert!(day_ok("2030-01-02"));
     }
 
@@ -696,17 +823,17 @@ mod tests {
         let p = || Some(plan(&dest, &rec, "100B"));
         let r = json!({"do": "start", "job": "recordings-desk", "mode": "replace",
             "as_of": null});
-        ask_with(&state, &r, p(), &no_library).unwrap();
+        asked(&state, &r, p(), &no_library).unwrap();
         let s = status(&state);
         assert_eq!(s["running"]["do"], "start");
         assert_eq!(s["running"]["mode"], "replace");
         assert!(restoring(&state));
         // Another, or a look, waits for its end.
-        let e = ask_with(&state, &r, p(), &no_library).unwrap_err();
+        let e = asked(&state, &r, p(), &no_library).unwrap_err();
         assert!(e.contains("already running"), "{e}");
         let look = json!({"do": "look", "job": "recordings-desk"});
-        assert!(ask_with(&state, &look, p(), &no_library).is_err());
-        ask_with(&state, &json!({"do": "stop"}), p(), &no_library).unwrap();
+        assert!(asked(&state, &look, p(), &no_library).is_err());
+        asked(&state, &json!({"do": "stop"}), p(), &no_library).unwrap();
         let s = ended(&state);
         let last = &s["last"];
         assert_eq!(last["stopped"], true);
@@ -717,7 +844,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&rec).unwrap().count(), 0);
         assert!(!state.join(WORK_DIR).exists());
         // Another may begin now.
-        ask_with(&state, &look, p(), &no_library).unwrap();
+        asked(&state, &look, p(), &no_library).unwrap();
         stop(&state, WAIT);
         assert!(status(&state)["running"].is_null());
     }

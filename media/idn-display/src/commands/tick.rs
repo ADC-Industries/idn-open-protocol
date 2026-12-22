@@ -282,6 +282,7 @@ fn status_stats(
             lock: l.lock_state().json(),
             cost: l.cost.json(),
         }),
+        sound_card: seen.sound_card.clone(),
         // A wall's pictures: by time or as they come, and how they met their
         // moments (§D.8.7).
         pictures,
@@ -292,14 +293,15 @@ fn status_stats(
 pub(super) fn say_status(ch: &mut Child, status: Status, now: Instant) {
     // Said again when what matters changes (not the figures), or each second.
     let key = format!(
-        "{:?}{:?}{}{}{}{:?}{:?}",
+        "{:?}{:?}{}{}{}{:?}{:?}{:?}",
         status.state,
         status.showing,
         status.reason,
         status.attempts,
         status.gave_up,
         status.routed_to,
-        status.stats.source_size
+        status.stats.source_size,
+        status.stats.sound_card
     );
     if key != ch.said || now.duration_since(ch.said_at) >= Duration::from_secs(1) {
         ch.said = key;

@@ -3,12 +3,24 @@
 
 use super::*;
 
+/// The start of the uid of an input added with none given
+/// ([`add_input`](Switcher::add_input)), its label after it: the program that adds it adds
+/// it again itself, under the same label, at its next start.
+pub(crate) const UID_OF_LABEL: &str = "label:";
+
 impl Switcher {
     /// Adds an input (no limit on how many, §S.3); its id. A network input connects only
     /// while it is in use (in a scene on a bus, on the multiview, kept active…). A scene
     /// starts with a copy of each global layer (§S.5); the first scenes fill program and
-    /// preview.
+    /// preview. Labels may repeat. (What the service keeps for an input added here —
+    /// filters, delays — is given to the one added under the same label next time.)
     pub fn add_input(&self, label: &str, source: Source) -> io::Result<u32> {
+        self.add_input_as(label, source, &format!("{UID_OF_LABEL}{label}"))
+    }
+
+    /// As [`add_input`](Self::add_input), known by `uid` in the saved files (another one
+    /// made from it when an input here has it already).
+    pub(crate) fn add_input_as(&self, label: &str, source: Source, uid: &str) -> io::Result<u32> {
         let sh = &self.shared;
         if let Source::Delay { input, by_ms } = &source {
             if !sh.inputs.lock_ok().contains_key(input) {
@@ -99,6 +111,7 @@ impl Switcher {
         let slot = Arc::new(Slot {
             id,
             label: Mutex::new(label.to_owned()),
+            uid: Mutex::new(uid.to_owned()),
             source,
             on_air_snapshot: Mutex::new(None),
             link: SlotLink {
@@ -244,6 +257,13 @@ impl Switcher {
                     sh.titling.titles.lock_ok().insert(id, Default::default());
                 }
                 _ => {}
+            }
+            // (Its uid settled as it goes in: nobody sees it with one it doesn't keep.)
+            let taken = |uid: &str| inputs.values().any(|s| *s.uid.lock_ok() == uid);
+            if taken(uid)
+                && let Some(free) = (2u32..).map(|n| format!("{uid}#{n}")).find(|u| !taken(u))
+            {
+                *slot.uid.lock_ok() = free;
             }
             inputs.insert(id, slot);
         }
@@ -661,6 +681,18 @@ impl Switcher {
         self.edit(|_| Ok(()))
     }
 
+    /// Input `id`'s filters as they are kept, their files' addresses whole. Never for a
+    /// client.
+    pub(crate) fn filters_to_keep(&self, id: u32) -> Vec<serde_json::Value> {
+        let Ok(slot) = self.slot(id) else {
+            return Vec::new();
+        };
+        let chain = slot.pics.filters.lock_ok().clone();
+        chain.map_or(Vec::new(), |c| {
+            c.items().iter().map(crate::filter::Item::to_json).collect()
+        })
+    }
+
     /// Sets how a camera input is moved (§S.21): over its own connection (an NDI/IDN PTZ
     /// camera) or VISCA; `None` forgets it.
     pub fn set_camera(&self, id: u32, control: Option<crate::ptz::Control>) -> Result<(), String> {
@@ -694,6 +726,15 @@ impl Switcher {
                             if let Some(sh) = weak.upgrade() {
                                 let mut s = sh.state.lock_ok();
                                 bump(&mut s, &sh.changed);
+                            }
+                        });
+                        // A recall refused, not answered or sent to a camera gone since: it
+                        // may not be at that preset, and the next cut to it sends it again.
+                        let weak = Arc::downgrade(&self.shared);
+                        let this = Arc::downgrade(&link);
+                        link.on_lost(move || {
+                            if let (Some(sh), Some(link)) = (weak.upgrade(), this.upgrade()) {
+                                super::inputs::forget_preset(&sh, id, Some(&link));
                             }
                         });
                         Some(link)
@@ -799,6 +840,7 @@ impl Switcher {
                 id: sl.id,
                 label: sl.label.lock_ok().clone(),
                 scene: matches!(sl.source, Source::Scene),
+                uid: sl.uid.lock_ok().clone(),
             })
             .collect()
     }
@@ -811,6 +853,47 @@ impl Switcher {
             .values()
             .find(|sl| *sl.label.lock_ok() == label)
             .map(|sl| sl.id)
+    }
+
+    /// The input the saved files know by `uid`, if it is here.
+    pub(crate) fn input_by_uid(&self, uid: &str) -> Option<u32> {
+        self.shared
+            .inputs
+            .lock_ok()
+            .values()
+            .find(|sl| *sl.uid.lock_ok() == uid)
+            .map(|sl| sl.id)
+    }
+
+    /// What the saved files know input `id` by, if it is here.
+    pub(crate) fn uid_of(&self, id: u32) -> Option<String> {
+        self.shared
+            .inputs
+            .lock_ok()
+            .get(&id)
+            .map(|sl| sl.uid.lock_ok().clone())
+    }
+
+    /// Input `id` is the one saved as `uid` (with its `label`, if given): `false`, and
+    /// nothing changed, when another input here has that uid.
+    pub(crate) fn take_uid(&self, id: u32, uid: &str, label: Option<&str>) -> bool {
+        {
+            let inputs = self.shared.inputs.lock_ok();
+            let Some(slot) = inputs.get(&id) else {
+                return false;
+            };
+            if inputs
+                .values()
+                .any(|s| s.id != id && *s.uid.lock_ok() == uid)
+            {
+                return false;
+            }
+            *slot.uid.lock_ok() = uid.to_owned();
+            if let Some(l) = label {
+                *slot.label.lock_ok() = l.to_owned();
+            }
+        }
+        self.edit(|_| Ok(())).is_ok()
     }
 
     /// Input `id`'s label, if it is here.

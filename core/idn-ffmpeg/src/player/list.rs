@@ -5,11 +5,13 @@
 //! order or shuffled. Items are cut from one to the next, sent as SpeedHQ (no pass-through:
 //! one list holds files of different codecs).
 
+use super::passthrough::stream_colour;
 use super::{Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus};
 use crate::Ffmpeg;
 use crate::ffi::Demuxer;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, OutputConfig, Publisher};
+use idn_open_protocol::color::ColorConfig;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +114,8 @@ impl ListPlayer {
             )));
         }
         out_cfg.codec = None;
+        // (A colour description of the application's stands for every item.)
+        let own_colour = out_cfg.color_info.is_none();
         let out = Arc::new(Output::new(publisher, out_cfg)?);
         let ctl = Arc::new(ListCtl {
             cmds: Mutex::default(),
@@ -129,7 +133,7 @@ impl ListPlayer {
         let (o, c) = (out.clone(), ctl.clone());
         let thread = std::thread::Builder::new()
             .name("idn-list-player".into())
-            .spawn(move || run(&o, &c, items, &ff, &cfg))?;
+            .spawn(move || run(&o, &c, items, &ff, &cfg, own_colour))?;
         Ok(ListPlayer {
             out,
             ctl,
@@ -227,12 +231,13 @@ impl Playing {
     }
 }
 
-/// Starts `item` on `out`.
+/// Starts `item` on `out`; `own_colour`: described as its file's colours are.
 fn start(
     item: &ListItem,
     out: &Arc<Output>,
     ff: &Arc<Ffmpeg>,
     paused: bool,
+    own_colour: bool,
 ) -> io::Result<Playing> {
     let demux = Demuxer::open(&item.path)?;
     let video = demux.streams.iter().position(|s| s.video);
@@ -245,6 +250,14 @@ fn start(
         let (n, d) = demux.streams[v].frame_rate;
         if n > 0 && d > 0 && !picture {
             out.set_frame_rate((n as u32, d as u32));
+        }
+        // Its colour, as a file playing alone says it (from BT.709 SDR each time: an RGB
+        // picture is made that, whatever played before it). The item before has stopped:
+        // none of its pictures goes out under this one's.
+        if own_colour {
+            let mut c = ColorConfig::default();
+            stream_colour(&demux.streams[v], &mut c);
+            out.set_color(&c);
         }
     }
     let ctl = Arc::new(Control {
@@ -303,6 +316,7 @@ fn run(
     mut items: Vec<ListItem>,
     ff: &Arc<Ffmpeg>,
     cfg: &ListConfig,
+    own_colour: bool,
 ) {
     let mut ord = order(items.len(), cfg.shuffle);
     let mut at = 0usize;
@@ -336,7 +350,7 @@ fn run(
             at = place;
             ended = false;
             if let Some(item) = ord.get(at).and_then(|&i| items.get(i)) {
-                match start(item, out, ff, paused) {
+                match start(item, out, ff, paused, own_colour) {
                     Ok(p) => {
                         now = Some(p);
                         ctl.status.lock_ok().error = None;

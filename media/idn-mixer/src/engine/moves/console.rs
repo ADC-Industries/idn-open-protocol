@@ -127,7 +127,7 @@ impl Console {
         }
         let _ = self.moves_record_end();
         let src = name.and_then(|n| self.recording_dir(n).ok().map(|d| (n.to_owned(), d)));
-        let now = self.shared.desk.lock_ok().settings_arc();
+        let now = own_settings(&self.shared);
         *m.fallback.lock_ok() = src
             .as_ref()
             .and_then(|(_, d)| Some((d.clone(), mv::value_of(&now).ok()?)));

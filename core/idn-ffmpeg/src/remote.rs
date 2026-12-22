@@ -356,6 +356,8 @@ impl ScreenCapture {
             width: raw.width,
             height: raw.height,
             fps: (self.fps, 1),
+            // (Made so from the screen's RGB.)
+            color: Default::default(),
         };
         let Some(out) = self.enc.encode(&self.ff, &pic, |_| bitrate, pts, force)? else {
             self.want_key |= force;

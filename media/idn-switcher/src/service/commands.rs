@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod address;
 mod cues;
 mod inputs;
 mod output;
@@ -27,7 +28,8 @@ impl Service {
         let record = entry.is_some_and(|e| e.undoable)
             && !self.replaying.load(std::sync::atomic::Ordering::Relaxed);
         let inverse = if record { self.inverse(cmd, v) } else { None };
-        let r = self.command_inner(cmd, v);
+        // (An error can quote the address it was given: not its password.)
+        let r = self.command_inner(cmd, v).map_err(|e| hide_in_text(&e, v));
         if record && let Ok(out) = &r {
             let step = if cmd == "add_input" {
                 out["id"].as_u64().map(|id| Step {
@@ -88,8 +90,35 @@ impl Service {
                 name: cmd,
                 v,
                 sw: &self.sw,
+                uid: None,
             },
         )
+    }
+
+    /// `add_input` with `x`, an input as `sources.json` keeps it: under its uid.
+    pub(super) fn add_saved_input(&self, x: &Value) -> Result<Value, String> {
+        self.cmd_add_input(&Call {
+            name: "add_input",
+            v: x,
+            sw: &self.sw,
+            uid: super::saved::uid_in(x),
+        })
+    }
+
+    /// Sets an input's `field`, one of the settings kept for each input, by a command: a
+    /// saved one that couldn't be given back is then forgotten.
+    fn set_kept(
+        &self,
+        field: &'static str,
+        id: u32,
+        set: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let _one = self.applying.lock_ok();
+        set()?;
+        if self.unapplied.lock_ok().remove(&(field, id)).is_some() {
+            self.show_changed();
+        }
+        Ok(json!({}))
     }
 }
 
@@ -98,6 +127,8 @@ pub(super) struct Call<'a> {
     pub(super) name: &'a str,
     pub(super) v: &'a Value,
     pub(super) sw: &'a Arc<Switcher>,
+    /// `add_input` of a saved input: its uid.
+    pub(super) uid: Option<&'a str>,
 }
 
 impl Call<'_> {
@@ -125,6 +156,11 @@ impl Call<'_> {
         self.sw
             .input_by_label(label)
             .ok_or_else(|| format!("no input {label:?}"))
+    }
+
+    /// The uid of the input `add_input` adds: the saved one's, else a new one.
+    pub(super) fn uid(&self) -> String {
+        self.uid.map_or_else(super::saved::new_uid, str::to_owned)
     }
 
     /// A number from the body as an `f32`, `d` when it is missing or not a number.
@@ -272,6 +308,8 @@ const COMMANDS: &[Entry] = &[
     Entry::new("iso_add", Service::cmd_iso_add),
     Entry::new("stream_pause", Service::cmd_stream_pause),
     Entry::new("stream_remove", Service::cmd_stream_remove),
+    // A masked address whole, for an administrator (address.rs).
+    Entry::new("address_whole", Service::cmd_address_whole),
     // Setups, the show and its cues, Planning Center (cues.rs).
     Entry::new("setup_save", Service::cmd_setup_save),
     Entry::new("setup_load", Service::cmd_setup_load),

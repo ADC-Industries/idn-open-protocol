@@ -24,6 +24,11 @@
 //! leave out: a restore to another machine signs in again), when, how fast, what, and the
 //! machines' folders.
 //!
+//! A sign-in that can't be opened here (the site restored without that key) is not a
+//! backup turned off ([`Planned::Broken`]): machines are only asked how they do and go on
+//! with the plan they hold, the watch keeps its records, and it is said as an event and in
+//! the status until the remote is set again.
+//!
 //! A change of the plan's speed alone is taken by the copy running ([`idn_cloud::Speed`]),
 //! not started again.
 //!
@@ -78,6 +83,8 @@ const SIGN_IN_LIFE: Duration = Duration::from_secs(15 * 60);
 /// How long the Site Manager's stop waits for the copy here to end (a call to rclone
 /// under way may take longer: the copy then ends by itself).
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// What is asked of a person when the kept sign-in can't be opened here.
+const SIGN_IN_AGAIN: &str = "the sign-in can't be opened here: set the remote again";
 /// Voice's recordings, in the Site Manager's folder (`voice/rec`, §SM.12).
 const VOICE_RECORDINGS: [&str; 2] = ["voice", "rec"];
 
@@ -182,6 +189,7 @@ struct Settings {
     to_hour: u8,
     limit: String,
     keep_days: u32,
+    hold_back_percent: u32,
     site: bool,
     library: bool,
     recordings: bool,
@@ -197,8 +205,8 @@ impl Settings {
     fn to_json(&self) -> Value {
         json!({"on": self.on, "sealed": self.sealed, "folder": self.folder,
             "from_hour": self.from_hour, "to_hour": self.to_hour, "limit": self.limit,
-            "keep_days": self.keep_days, "site": self.site, "library": self.library,
-            "recordings": self.recordings, "overdue_days": self.overdue_days,
+            "keep_days": self.keep_days, "hold_back_percent": self.hold_back_percent,
+            "site": self.site, "library": self.library, "recordings": self.recordings, "overdue_days": self.overdue_days,
             "machines": self.machines})
     }
 
@@ -211,6 +219,9 @@ impl Settings {
             to_hour: v["to_hour"].as_u64().filter(|h| *h < 24).unwrap_or(5) as u8,
             limit: v["limit"].as_str().unwrap_or("").to_owned(),
             keep_days: v["keep_days"].as_u64().unwrap_or(30).clamp(1, 3650) as u32,
+            hold_back_percent: v["hold_back_percent"]
+                .as_u64()
+                .map_or(idn_cloud::backup::HOLD_BACK_PERCENT, |p| p.min(100) as u32),
             site: v["site"].as_bool().unwrap_or(true),
             library: v["library"].as_bool().unwrap_or(true),
             recordings: v["recordings"].as_bool().unwrap_or(true),
@@ -287,21 +298,65 @@ fn needs_plan(has: &Value, s: &Settings) -> Option<bool> {
     })
 }
 
+/// The plan the settings make.
+enum Planned {
+    /// The backup is off.
+    Off,
+    On(Box<Plan>),
+    /// On, but the remote's sign-in can't be opened here, and why: nothing can be copied
+    /// from here nor a plan sent, and none is taken back either.
+    Broken(String),
+}
+
+impl Planned {
+    fn plan(&self) -> Option<&Plan> {
+        match self {
+            Planned::On(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn broken(&self) -> Option<&str> {
+        match self {
+            Planned::Broken(why) => Some(why),
+            _ => None,
+        }
+    }
+}
+
 /// What a machine holding `has` is sent (without `now`): the plan with its folder when it
-/// needs it ([`needs_plan`]); `null` when there is none or it holds nothing (a plan it was
-/// given is dropped, its sign-in with it); only asked how it does (`status`: a plan it
-/// holds is kept) while what it holds isn't known.
-fn machine_item(plan: Option<&Plan>, folder: &str, s: &Settings, has: &Value) -> String {
+/// needs it ([`needs_plan`]); `null` when the backup is off or it holds nothing (a plan it
+/// was given is dropped, its sign-in with it); only asked how it does (`status`: a plan it
+/// holds is kept) while what it holds isn't known, or the sign-in can't be opened here.
+fn machine_item(plan: &Planned, folder: &str, s: &Settings, has: &Value) -> String {
     let plan = match (plan, needs_plan(has, s)) {
-        (Some(_), None) => return json!({ "status": true }).to_string(),
-        (Some(p), Some(true)) => {
-            let mut p = p.clone();
+        (Planned::Broken(_), _) | (Planned::On(_), None) => {
+            return json!({ "status": true }).to_string();
+        }
+        (Planned::On(p), Some(true)) => {
+            let mut p = p.as_ref().clone();
             p.machine = folder.to_owned();
             Some(p.to_json())
         }
         _ => None,
     };
     json!({"plan": plan, "library": s.library, "recordings": s.recordings}).to_string()
+}
+
+/// The plan of `s` (no jobs) with its `remote` opened, for the machine whose folder is
+/// `machine`.
+fn plan_with(s: &Settings, remote: Remote, machine: String) -> Plan {
+    Plan {
+        remote,
+        folder: s.folder.clone(),
+        machine,
+        jobs: Vec::new(),
+        from_hour: s.from_hour,
+        to_hour: s.to_hour,
+        limit: s.limit.clone(),
+        keep_days: s.keep_days,
+        hold_back_percent: s.hold_back_percent,
+    }
 }
 
 impl State {
@@ -328,29 +383,25 @@ impl State {
         })
     }
 
-    /// The whole plan (no jobs; this Site Manager's folder), when on with a remote.
-    fn plan_of(&self, s: &Settings) -> Option<Plan> {
+    /// The whole plan (no jobs; this Site Manager's folder), when on.
+    fn plan_of(&self, s: &Settings) -> Planned {
         if !s.on {
-            return None;
+            return Planned::Off;
         }
-        let remote = self.remote_of(s).ok().flatten()?;
-        Some(Plan {
-            remote,
-            folder: s.folder.clone(),
-            machine: self.own_folder(s),
-            jobs: Vec::new(),
-            from_hour: s.from_hour,
-            to_hour: s.to_hour,
-            limit: s.limit.clone(),
-            keep_days: s.keep_days,
-        })
+        match self.remote_of(s) {
+            Ok(Some(remote)) => Planned::On(Box::new(plan_with(s, remote, self.own_folder(s)))),
+            Ok(None) => Planned::Broken("no remote is set".into()),
+            Err(e) => Planned::Broken(e),
+        }
     }
 
     /// `cloud_backup {on?, remote?, folder?, from_hour?, to_hour?, limit?, keep_days?,
-    /// site?, library?, recordings?, overdue_days?}` (admins): the fields given.
+    /// hold_back_percent?, site?, library?, recordings?, overdue_days?}` (admins): the
+    /// fields given.
     /// `remote`: `{"kind": "folder"|"smb"|"s3"|"drive"|"rclone", …}` with its sign-in (a
     /// Google Drive here with a service account's key, `service_account`; signed in as a
     /// person: [`State::cloud_drive_finish`]). `overdue_days`: 0 to 365 (0: not looked at).
+    /// `hold_back_percent`: 0 to 100 ([`Plan::hold_back_percent`]).
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
         let s = {
             let _one = EDIT.lock_ok();
@@ -429,6 +480,12 @@ impl State {
                 }
             }
         }
+        if !v["hold_back_percent"].is_null() {
+            match v["hold_back_percent"].as_u64() {
+                Some(p) if p <= 100 => s.hold_back_percent = p as u32,
+                _ => return Err("hold_back_percent: 0 to 100".into()),
+            }
+        }
         for (k, b) in [
             ("site", &mut s.site),
             ("library", &mut s.library),
@@ -446,12 +503,8 @@ impl State {
         }
         // (Checked as a machine will take it.)
         if s.on {
-            let mut whole = self
-                .plan_of(s)
-                .ok_or("the sign-in can't be opened here: set the remote again")?
-                .to_json();
-            whole["limit"] = json!(s.limit);
-            Plan::from_json(&whole)?;
+            let plan = self.plan_of(s);
+            Plan::from_json(&plan.plan().ok_or(SIGN_IN_AGAIN)?.to_json())?;
         }
         Ok(())
     }
@@ -462,6 +515,9 @@ impl State {
         let s = load(&self.dir, self.log_name.as_deref());
         if !s.on {
             return Err("cloud backup is off".into());
+        }
+        if let Some(why) = self.plan_of(&s).broken() {
+            return Err(format!("{SIGN_IN_AGAIN} ({why})"));
         }
         self.cloud_tick();
         let now = idn_common::epoch::secs();
@@ -591,7 +647,12 @@ impl State {
             }
             s
         };
-        let plan = self.plan_of(&s);
+        let plan = match self.plan_of(&s) {
+            Planned::On(p) => Some(*p),
+            Planned::Off => None,
+            // (One running goes on with the sign-in it has.)
+            Planned::Broken(_) => return,
+        };
         // (A change of the speed alone is taken by the copy running: not started again.)
         let speed = self
             .cloud
@@ -773,18 +834,18 @@ impl State {
         let mut work: Vec<(String, String, Option<u64>)> = Vec::new();
         {
             let mut c = self.cloud.lock_ok();
-            let in_hours = plan
-                .as_ref()
-                .is_some_and(|p| idn_cloud::backup::in_hours(p.from_hour, p.to_hour));
+            // (Machines go on in the hours with the plan they hold when the sign-in can't be
+            // opened here.)
+            let in_hours = s.on && idn_cloud::backup::in_hours(s.from_hour, s.to_hour);
             c.hours_now(in_hours, now);
             let now_open =
-                plan.is_some() && c.now_at > 0 && now.saturating_sub(c.now_at) <= NOW_LATE;
+                plan.plan().is_some() && c.now_at > 0 && now.saturating_sub(c.now_at) <= NOW_LATE;
             let ask_out_of_turn = c.ask_at > 0 && now >= c.ask_at;
             for (fp, _) in &online {
                 let folder = s.machines.get(fp).map(String::as_str).unwrap_or("");
                 let m = c.machines.get(fp);
                 let has = m.map_or(&Value::Null, |m| &m.has);
-                let item = machine_item(plan.as_ref(), folder, &s, has);
+                let item = machine_item(&plan, folder, &s, has);
                 // (A "now" goes only with the plan: one sent with a mere asking would count
                 // as had.)
                 let send_now = now_open
@@ -908,6 +969,8 @@ impl State {
             .remote_of(&s)
             .map(|r| r.map(|r| r.public_json()))
             .unwrap_or_else(|e| Some(json!({ "error": e })));
+        // Why the backup, on, can't be made from here ("": it can, or it is off).
+        let sign_in_error = self.plan_of(&s).broken().unwrap_or_default().to_owned();
         let own = self.own_folder(&s);
         // The site's machines (revoked or removed ones left out of the status) and which
         // are online now: an offline one's last answer is said as that.
@@ -962,6 +1025,8 @@ impl State {
             "to_hour": s.to_hour, "limit": s.limit, "keep_days": s.keep_days,
             "site": s.site, "library": s.library, "recordings": s.recordings,
             "overdue_days": s.overdue_days,
+            "hold_back_percent": s.hold_back_percent,
+            "sign_in_error": sign_in_error,
             "machine": own,
             "here": here,
             "signing_in": c.sign_in.is_some(),
@@ -1013,22 +1078,24 @@ mod tests {
             },
             folder: "IDN".into(),
             machine: "Site Manager (aaaaaa)".into(),
+            hold_back_percent: 80,
             ..Default::default()
         };
         let has = json!({"library": true, "recordings": false});
-        let item = |plan: Option<&Plan>, has: &Value| -> Value {
+        let item = |plan: &Planned, has: &Value| -> Value {
             serde_json::from_str(&machine_item(plan, "Stage PC (3fa9c1)", &s, has)).unwrap()
         };
-        let v = item(Some(&plan), &has);
+        let v = item(&Planned::On(Box::new(plan)), &has);
         let p = Plan::from_json(&v["plan"]).unwrap();
         assert_eq!(p.machine, "Stage PC (3fa9c1)");
         assert_eq!(v["library"], true);
         assert_eq!(v["recordings"], false);
-        let none = item(None, &has);
+        assert_eq!(p.hold_back_percent, 80);
+        let none = item(&Planned::Off, &has);
         assert!(none.get("plan").is_some_and(Value::is_null));
         // Off: dropped, even by one not asked yet.
         assert!(
-            item(None, &Value::Null)
+            item(&Planned::Off, &Value::Null)
                 .get("plan")
                 .is_some_and(Value::is_null)
         );
@@ -1050,8 +1117,9 @@ mod tests {
             folder: "IDN".into(),
             ..Default::default()
         };
+        let plan = Planned::On(Box::new(plan));
         let item = |has: Value| -> Value {
-            serde_json::from_str(&machine_item(Some(&plan), "Lobby (aaaaaa)", &s, &has)).unwrap()
+            serde_json::from_str(&machine_item(&plan, "Lobby (aaaaaa)", &s, &has)).unwrap()
         };
         // Not known yet: only asked; a plan it holds is kept (no "plan" at all).
         let v = item(Value::Null);
@@ -1063,6 +1131,38 @@ mod tests {
         // A library with files: the plan.
         assert!(item(json!({"library": true, "recordings": false}))["plan"].is_object());
         assert_eq!(needs_plan(&Value::Null, &s), None);
+    }
+
+    /// A sign-in that can't be opened here is not a backup turned off: no machine is told
+    /// to drop the plan it holds, whatever it holds.
+    #[test]
+    fn a_sign_in_that_cant_be_opened_takes_no_plan_back() {
+        let s = Settings {
+            library: true,
+            ..Default::default()
+        };
+        let broken = Planned::Broken("sealed with another machine's key".into());
+        for has in [
+            Value::Null,
+            json!({"library": true, "recordings": false}),
+            json!({"library": false, "recordings": false}),
+        ] {
+            let v: Value =
+                serde_json::from_str(&machine_item(&broken, "Lobby (aaaaaa)", &s, &has)).unwrap();
+            assert_eq!(v, json!({ "status": true }), "{has}");
+        }
+    }
+
+    #[test]
+    fn the_share_that_holds_a_run_back_is_kept() {
+        assert_eq!(Settings::from_json(&json!({})).hold_back_percent, 50);
+        for p in [0, 80, 100] {
+            let s = Settings {
+                hold_back_percent: p,
+                ..Default::default()
+            };
+            assert_eq!(Settings::from_json(&s.to_json()).hold_back_percent, p);
+        }
     }
 
     #[test]

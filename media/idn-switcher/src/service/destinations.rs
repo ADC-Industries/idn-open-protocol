@@ -153,6 +153,15 @@ impl Service {
         Ok(json!({"started": started, "errors": errors}))
     }
 
+    /// The saved destination `id`'s `stream_add` body, its addresses whole. Never for the
+    /// state.
+    pub(super) fn destination_to_keep(id: &str) -> Option<Value> {
+        load()
+            .into_iter()
+            .find(|d| d["id"] == id)
+            .map(|mut d| d["body"].take())
+    }
+
     /// The saved destinations for the state: id, name, kind, the target without its key.
     pub(super) fn destinations_state(&self) -> Value {
         json!(

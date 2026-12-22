@@ -18,7 +18,9 @@ Hardware video encoders and decoders for the IDN Open Protocol's compressed vide
   `--policy` takes the machine's encoding.
 
 It also has the gateways (R.12): `gateway` streams an output to RTMP(S)
-and SRT and records it to MP4 or MKV (one shared encode, reconnects per destination),
+and SRT and records it to MP4 or MKV (one shared encode, reconnects per destination; a
+recording waits for a slow disk with up to `StreamSettings::file_buffer_mb` in memory, then
+goes on in a new file, and is `Failed` when its file's end can't be written),
 and `player` plays a video file as an output (decoded for everyone, H.264/HEVC passed
 through to `codec/1` inputs when the file allows). The player decodes automatically
 with the network decoders' measured choice (the GPU first, measured against software;
@@ -96,6 +98,8 @@ a screen's own sound (idn-audio). The `idn-codec` tool needs `capture`, `whep` a
 `whep` is browser viewing over WebRTC (`idn view`) and, with `ViewerConfig::listen`,
 listening on phones (`idn listen`): named channels, sound only. It serves WHEP and a
 state, no page: the watching and listening pages (and the QR code) are the host program's.
+Browsers always get BT.709 SDR: a source in BT.601 or HDR is converted (HDR tone-mapped),
+its own H.264 decoded and encoded again for it instead of passed on.
 
 The library (`idn-open-protocol`) has no codecs of its own; this crate is the adapter
 behind its `codec::EncoderFactory` and `codec::DecoderFactory` traits.

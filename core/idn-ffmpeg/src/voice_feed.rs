@@ -36,6 +36,55 @@ fn talk_ended(v: &serde_json::Value) -> bool {
 /// An IEM channel's feed's bitrate, kbit/s (stereo).
 const FEED_KBPS: u32 = 96;
 
+/// The loudness (RMS, about −42 dBFS) that opens a talk source's talk.
+const VOX_OPENS: f32 = 0.008;
+/// How long a talk source's talk is held after its sound falls, or stops coming.
+const VOX_HOLD: Duration = Duration::from_millis(600);
+/// How long a talk source waits to ask again once the server ended or refused its talk.
+const VOX_AGAIN: Duration = Duration::from_secs(1);
+
+/// A talk source's voice switch: when it talks.
+struct Vox {
+    open_until: Option<Instant>,
+    talking: bool,
+    /// Not asked for before this (the server ended or refused the talk).
+    again_at: Instant,
+}
+
+impl Vox {
+    fn new(now: Instant) -> Vox {
+        Vox {
+            open_until: None,
+            talking: false,
+            again_at: now,
+        }
+    }
+
+    /// The server ended the talk or refused it (a half-duplex limit, the floor busy or
+    /// taken): asked for again in a moment, while the sound goes on.
+    fn ended(&mut self, now: Instant) {
+        self.talking = false;
+        self.again_at = now + VOX_AGAIN;
+    }
+
+    /// The sound that came (none: the source sent nothing), at every turn of the feed's
+    /// loop: `Some(on)` when the talk starts or ends. A source that stops sending (a desk
+    /// switched off or unplugged) ends it like one gone quiet.
+    fn turn(&mut self, channels: &[Vec<f32>], now: Instant) -> Option<bool> {
+        let n: usize = channels.iter().map(Vec::len).sum();
+        let square = channels.iter().flatten().map(|v| v * v).sum::<f32>();
+        if (square / n.max(1) as f32).sqrt() > VOX_OPENS {
+            self.open_until = Some(now + VOX_HOLD);
+        }
+        let open = self.open_until.is_some_and(|t| now < t);
+        if open == self.talking || (open && now < self.again_at) {
+            return None;
+        }
+        self.talking = open;
+        Some(open)
+    }
+}
+
 /// Feeds `source` (`SOURCE` or `SOURCE|ch=N`) to the Voice server at `url` (`ws://127.0.0.1:PORT/voice/ws`) with
 /// `token` until `stop` or the connection ends. `vox`: a Walkie-Talkie channel's number,
 /// talked into only while there is sound (§V.10: the desk's talkback), else an IEM
@@ -77,12 +126,7 @@ pub fn run(
     })?;
     let mut opus = OpusFeed::new(name, first, FEED_KBPS, frame);
     let mut last_sent = Instant::now();
-    // VOX: open above about −42 dBFS, held 600 ms after the sound falls.
-    let mut open_until: Option<Instant> = None;
-    let mut talking = false;
-    // VOX: when the server ended or refused the talk (a half-duplex limit, the floor
-    // busy or taken), asked again from then while the sound goes on.
-    let mut again_at = Instant::now();
+    let mut switch = Vox::new(Instant::now());
     while !stop.load(Ordering::Relaxed) {
         // What the server says: its talk ended or refused is heeded; the rest (the hello,
         // pongs) let go; a closed socket ends it.
@@ -104,8 +148,7 @@ pub fn run(
                         // connection (the Site Manager runs this again).
                         return Err(err(format!("the server ended the feed: {t}")));
                     }
-                    talking = false;
-                    again_at = Instant::now() + Duration::from_secs(1);
+                    switch.ended(Instant::now());
                 }
             }
             Ok(_) => {}
@@ -122,28 +165,18 @@ pub fn run(
             None => Vec::new(),
         };
         if let Some(c) = vox
-            && !channels.is_empty()
+            && let Some(on) = switch.turn(&channels, Instant::now())
         {
-            let n: usize = channels.iter().map(Vec::len).sum();
-            let rms =
-                (channels.iter().flatten().map(|v| v * v).sum::<f32>() / n.max(1) as f32).sqrt();
-            if rms > 0.008 {
-                open_until = Some(Instant::now() + Duration::from_millis(600));
-            }
-            let open = open_until.is_some_and(|t| Instant::now() < t);
-            if open != talking && (!open || Instant::now() >= again_at) {
-                talking = open;
-                let m = if open {
-                    format!(r#"{{"t":"talk","on":true,"channel":{c}}}"#)
-                } else {
-                    r#"{"t":"talk","on":false}"#.to_owned()
-                };
-                ws.send(Message::Text(m.into())).map_err(err)?;
-                last_sent = Instant::now();
-            }
+            let m = if on {
+                format!(r#"{{"t":"talk","on":true,"channel":{c}}}"#)
+            } else {
+                r#"{"t":"talk","on":false}"#.to_owned()
+            };
+            ws.send(Message::Text(m.into())).map_err(err)?;
+            last_sent = Instant::now();
         }
         // (Encoded always, so the encoder's state runs on; sent while the VOX is open.)
-        let send = vox.is_none() || talking;
+        let send = vox.is_none() || switch.talking;
         for pkt in opus.encode(&channels)? {
             if !send {
                 continue;
@@ -179,5 +212,38 @@ mod tests {
         assert!(talk_ended(&json!({"t": "busy"})));
         assert!(talk_ended(&json!({"t": "error", "what": "talk"})));
         assert!(!talk_ended(&json!({"t": "pong"})));
+    }
+
+    /// A talk source that stops sending in the middle of its talk ends it once the hold
+    /// is over, as one gone quiet does; it talks again with its next sound.
+    #[test]
+    fn a_source_that_stops_sending_ends_its_talk() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let loud = [vec![0.1; 480], vec![0.1; 480]];
+        let mut v = Vox::new(t);
+        assert_eq!(v.turn(&[], t), None, "nothing came yet");
+        assert_eq!(v.turn(&loud, t), Some(true));
+        assert_eq!(v.turn(&loud, t + ms(20)), None);
+        // No block at all from here on.
+        assert_eq!(v.turn(&[], t + ms(500)), None, "held");
+        assert_eq!(v.turn(&[], t + ms(620)), Some(false));
+        assert_eq!(v.turn(&[], t + ms(640)), None, "said once");
+        assert_eq!(v.turn(&loud, t + ms(5000)), Some(true));
+        // Silent blocks the same.
+        assert_eq!(v.turn(&[vec![0.0; 480]], t + ms(5600)), Some(false));
+    }
+
+    /// A talk the server ended is asked for again a second later, not at once.
+    #[test]
+    fn an_ended_talk_is_asked_for_again_in_a_moment() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let loud = [vec![0.1; 480]];
+        let mut v = Vox::new(t);
+        assert_eq!(v.turn(&loud, t), Some(true));
+        v.ended(t + ms(100));
+        assert_eq!(v.turn(&loud, t + ms(200)), None);
+        assert_eq!(v.turn(&loud, t + ms(1100)), Some(true));
     }
 }

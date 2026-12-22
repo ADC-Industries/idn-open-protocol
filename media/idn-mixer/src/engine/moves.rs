@@ -31,7 +31,7 @@ mod console;
 mod playback;
 mod versions;
 use playback::*;
-pub(super) use playback::{ExportMoves, placed_again, start};
+pub(super) use playback::{ExportMoves, own_settings, placed_again, start};
 use versions::*;
 pub(super) use versions::{stored, touch_moved, touch_turn, versions_on_list};
 
@@ -58,6 +58,11 @@ const GROWN_EVERY: Duration = Duration::from_secs(1);
 thread_local! {
     /// Set while this thread plays moves back: those changes are not new moves.
     static REPLAYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread plays moves back now.
+pub(super) fn replaying() -> bool {
+    REPLAYING.with(Cell::get)
 }
 
 /// The moves commands.
@@ -148,6 +153,9 @@ pub(super) struct Moves {
     generation: AtomicU64,
     /// An export has the desk; the playback and an export's start take turns here.
     exporting: AtomicBool,
+    /// The desk's own settings while an export plays its moves on it: given back at its
+    /// end, and what is saved meanwhile.
+    own: Mutex<Option<Arc<Settings>>>,
     turn: Mutex<()>,
     stop: AtomicBool,
     follower: Mutex<Option<JoinHandle<()>>>,
@@ -188,7 +196,7 @@ fn seconds_at(sh: &Shared, status: &Value) -> Option<u64> {
 /// Never waits: a full queue drops it (counted).
 pub(super) fn changed(sh: &Shared, before: &Arc<Settings>) {
     let m = &sh.moves;
-    if !m.capturing.load(Ordering::Acquire) || REPLAYING.with(Cell::get) {
+    if !m.capturing.load(Ordering::Acquire) || replaying() {
         return;
     }
     let Some(at) = here(sh) else {

@@ -151,6 +151,7 @@ impl Output {
             format: Mutex::new(LiveFormat {
                 alpha: cfg.alpha,
                 frame_rate: cfg.frame_rate,
+                interlaced: false,
             }),
         });
         // Inputs of this process may take its frames as they are (local.rs); a routing
@@ -178,10 +179,11 @@ impl Output {
             meter: None,
             node_channels: std::sync::atomic::AtomicU32::new(0),
             audio_labels: cfg.audio_labels.clone(),
-            color: cfg
-                .color_info
-                .clone()
-                .unwrap_or_else(|| crate::ext::ColorInfo::from_config(&cfg.color)),
+            color: Mutex::new(
+                cfg.color_info
+                    .clone()
+                    .unwrap_or_else(|| crate::ext::ColorInfo::from_config(&cfg.color)),
+            ),
         };
         out.meter = out._node.as_ref().map(|r| r.meter());
         // (An output started unlisted has no monitoring advertisement.)

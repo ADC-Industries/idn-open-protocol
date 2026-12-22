@@ -167,6 +167,12 @@ pub(crate) fn after_delete(ix: &mut Index, id: &str, by: &str) {
     }
 }
 
+/// Whether `t` went into the trash together with an item `by` put there at `at` (Unix
+/// seconds): by the same, within [`TOGETHER_S`] of it, not merged into another.
+pub(crate) fn went_together(t: &crate::index::Trashed, at: u64, by: &str) -> bool {
+    t.merged.is_none() && t.by == by && t.at.abs_diff(at) <= TOGETHER_S
+}
+
 /// Item `id` just put back from the trash, where `by` had put it at `at` (Unix seconds):
 /// the items attached to it that went into the trash with it come back with it (by the
 /// same, within [`TOGETHER_S`] of it). One deleted on its own before, or merged into
@@ -175,12 +181,7 @@ pub(crate) fn after_restore(ix: &mut Index, id: &str, at: u64, by: &str) {
     let attached: Vec<String> = ix
         .trash
         .values()
-        .filter(|t| {
-            t.merged.is_none()
-                && t.entry.attached_to.as_deref() == Some(id)
-                && t.by == by
-                && t.at.abs_diff(at) <= TOGETHER_S
-        })
+        .filter(|t| t.entry.attached_to.as_deref() == Some(id) && went_together(t, at, by))
         .map(|t| t.entry.id.clone())
         .collect();
     for a in attached {

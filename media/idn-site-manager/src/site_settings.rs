@@ -186,6 +186,28 @@ fn parse_key(k: &str) -> Option<(&str, &str, &str)> {
     Some((it.next()?, it.next()?, it.next()?))
 }
 
+/// The options' version of a store put back from a backup (`w`, a write of it) raised past
+/// any a machine may hold. The backup's is lower than those of the changes made after it,
+/// and a machine passes over a document not newer than the one it holds: it went on with
+/// the options from after the backup, and every later change (a key or a login withdrawn)
+/// was passed over until the versions caught up. The clock doesn't go back: at least the
+/// time in milliseconds, as a revocation list's number. With no options kept too: the
+/// machines may hold ones first set after the backup. A version that can't be read is left
+/// for the start to refuse.
+pub(crate) fn renew_options_version(w: &idn_store::Write<'_>) -> io::Result<()> {
+    w.create_table(SETTINGS)?;
+    let k = key("meta", OPTIONS_VERSION, "site");
+    let held = match w.get(SETTINGS, k.as_str())? {
+        None => Ok(0),
+        Some(v) => v.trim().parse::<u64>(),
+    };
+    if let Ok(held) = held {
+        let next = held.saturating_add(1).max(idn_common::epoch::millis());
+        w.insert(SETTINGS, k.as_str(), next.to_string().as_str())?;
+    }
+    Ok(())
+}
+
 /// The site's one settings store, on the site's store. Cheap to clone.
 #[derive(Clone)]
 pub struct SiteSettings {
@@ -417,6 +439,38 @@ mod tests {
         kv.iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    /// A store put back from a backup: its options kept, their version past any made after
+    /// the backup (each change counts one up), again at each restore; with no options kept
+    /// too; one that can't be read is left as it is.
+    #[test]
+    fn a_restored_stores_options_are_newer_than_any_held() {
+        let (_d, s) = settings("idn-sm-settings-renewed");
+        let renew = || s.store().write(renew_options_version).unwrap();
+        let now = idn_common::epoch::millis();
+        renew();
+        let none = s.options().unwrap();
+        assert!(none.version >= now && none.entries().is_empty());
+        let mut doc = SiteOptions::default();
+        doc.set(&OptionScope::Site, "secure.require", "true", "")
+            .unwrap();
+        s.save(&doc).unwrap();
+        renew();
+        let got = s.options().unwrap();
+        assert!(got.version >= now, "{}", got.version);
+        assert_eq!(got.entries(), doc.entries());
+        // A clock behind the version kept: still counted up.
+        let ahead = SiteOptions::from_entries(u64::MAX - 5, doc.entries());
+        s.save(&ahead).unwrap();
+        renew();
+        assert_eq!(s.options().unwrap().version, u64::MAX - 4);
+        let k = key("meta", OPTIONS_VERSION, "site");
+        s.store()
+            .write(|w| w.insert(SETTINGS, k.as_str(), "damaged"))
+            .unwrap();
+        renew();
+        assert!(s.options().is_err(), "still refused");
     }
 
     /// The most specific scope wins a name: a machine's own over its tag's over the

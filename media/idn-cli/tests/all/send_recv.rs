@@ -162,7 +162,7 @@ fn all_paths() {
             &["--transport", "quic"],
             &["--interlaced"],
             "video via quic",
-            "SHQ2 320x90 New Q92 field 2",
+            "SHQ2 320x180 New Q92 fields 1+2",
         ),
         // The IDN link (§E.11): the default between IDN peers.
         (
@@ -187,7 +187,7 @@ fn all_paths() {
             &[],
             &["--interlaced"],
             "video via link",
-            "SHQ2 320x90 New Q92 field 2",
+            "SHQ2 320x180 New Q92 fields 1+2",
         ),
         // One stream per frame (§E.13), both sides on.
         (
@@ -235,7 +235,7 @@ fn all_paths() {
             "{args:?}\n{s}"
         );
         if sargs.contains(&"--interlaced") {
-            assert!(s.contains("SHQ2 320x90 New Q92 field 1"), "{s}");
+            assert!(!s.contains("320x90"), "a field alone\n{s}");
         }
         // idn-send sends a block of sound with each frame.
         assert!(

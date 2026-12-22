@@ -760,6 +760,62 @@ pub fn free_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// A disk's space as last seen, for [`free_space_seen`].
+#[derive(Default)]
+struct SpaceSeen {
+    value: Option<(u64, u64)>,
+    /// When it was read last; none: never yet.
+    read: Option<std::time::Instant>,
+    /// A read is under way (on a disk that doesn't answer, for as long as it doesn't).
+    reading: bool,
+    asked: Option<std::time::Instant>,
+}
+
+/// [`free_space`] for what must answer at once (a state read by a page every second, a
+/// watch that does other things too): the disk is asked on a thread of its own and the
+/// last answer given meanwhile, so a disk that doesn't answer (a network share stalled)
+/// holds up nobody. The answer is at most `max_age` old while the disk answers; the
+/// first call for a path waits up to 100 ms for it, then gives `None` until there is one.
+pub fn free_space_seen(path: &Path, max_age: std::time::Duration) -> Option<(u64, u64)> {
+    use std::time::{Duration, Instant};
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<PathBuf, SpaceSeen>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Mutex::default);
+    let first = {
+        let mut m = seen.lock_ok();
+        let now = Instant::now();
+        // (Paths nobody asked about for ten minutes are let go, unless being read.)
+        m.retain(|_, s| s.reading || s.asked.is_some_and(|t| now - t < Duration::from_secs(600)));
+        let s = m.entry(path.to_owned()).or_default();
+        s.asked = Some(now);
+        if !s.reading && s.read.is_none_or(|t| now - t >= max_age) {
+            let p = path.to_owned();
+            let read = move || {
+                let v = free_space(&p);
+                if let Some(s) = seen.lock_ok().get_mut(&p) {
+                    s.value = v;
+                    s.read = Some(Instant::now());
+                    s.reading = false;
+                }
+            };
+            s.reading = std::thread::Builder::new()
+                .name("idn-disk-space".into())
+                .spawn(read)
+                .is_ok();
+        }
+        s.read.is_none() && s.reading
+    };
+    if first {
+        let end = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+            if seen.lock_ok().get(path).is_none_or(|s| s.read.is_some()) {
+                break;
+            }
+        }
+    }
+    seen.lock_ok().get(path).and_then(|s| s.value)
+}
+
 #[cfg(test)]
 mod tests {
     /// A line already carrying a time is not given a second one.
@@ -846,5 +902,16 @@ mod tests {
         let (free, total) = free_space(&std::env::temp_dir()).expect("a disk");
         assert!(total > 0 && free <= total, "{free} of {total}");
         assert!(free_space(Path::new("/no/such/place/at/all")).is_none());
+    }
+
+    #[test]
+    fn free_space_seen_answers_as_the_disk_does() {
+        let age = std::time::Duration::from_secs(2);
+        let dir = std::env::temp_dir();
+        let (free, total) = free_space_seen(&dir, age).expect("a disk");
+        assert!(total > 0 && free <= total, "{free} of {total}");
+        // Asked again at once: the answer held, no second read needed.
+        assert!(free_space_seen(&dir, age).is_some());
+        assert!(free_space_seen(Path::new("/no/such/place/at/all"), age).is_none());
     }
 }

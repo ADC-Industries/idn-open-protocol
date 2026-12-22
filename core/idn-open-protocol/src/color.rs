@@ -678,7 +678,11 @@ pub fn rematrix_422(
     };
     let from_rgb = |(kr, kb): (f64, f64), [r, g, b]: [f64; 3]| {
         let y = kr * r + (1.0 - kr - kb) * g + kb * b;
-        [y, (b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr))]
+        [
+            y,
+            (b - y) / (2.0 * (1.0 - kb)),
+            (r - y) / (2.0 * (1.0 - kr)),
+        ]
     };
     let col = |unit: [f64; 3]| from_rgb(to.kr_kb(), to_rgb(from.kr_kb(), unit));
     let (pb, pr) = (col([0.0, 1.0, 0.0]), col([0.0, 0.0, 1.0]));
@@ -706,6 +710,56 @@ pub fn rematrix_422(
             crr[i] = (round16(u * m[4] + v * m[5]) + 128).clamp(16, 240) as u8;
         }
     }
+}
+
+/// Whether pictures in `c` are BT.709 SDR, limited range: what the encoders and the virtual
+/// camera say theirs are.
+#[doc(hidden)]
+pub fn is_bt709(c: &ColorConfig) -> bool {
+    c.matrix == Matrix::Bt709 && c.limited && c.transfer == Transfer::Sdr
+}
+
+/// A picture's 8-bit planes in the colours `from` says (`width` × `height` in `layout`) as
+/// BT.709 SDR, limited range: another matrix or range converted, PQ and HLG tone-mapped as
+/// the library does for SDR screens (`from.sdr_white_nits` as white). An alpha plane comes
+/// out opaque or is left out (nothing that takes these has one).
+#[doc(hidden)]
+pub fn to_bt709(
+    planes: &[Plane],
+    width: usize,
+    height: usize,
+    layout: Fourcc,
+    from: &ColorConfig,
+) -> Vec<Plane> {
+    // Another matrix alone, 4:2:2: on the samples, with no trip through R'G'B'.
+    if from.limited
+        && from.transfer == Transfer::Sdr
+        && matches!(layout, Fourcc::Shq2 | Fourcc::Shq7)
+    {
+        let mut planes = planes.to_vec();
+        let [y, cb, cr, ..] = &mut planes[..] else {
+            return planes;
+        };
+        rematrix_422(
+            &mut y.data,
+            &mut cb.data,
+            &mut cr.data,
+            width,
+            from.matrix,
+            Matrix::Bt709,
+        );
+        return planes;
+    }
+    let rgba = planes_to_rgba(planes, width, height, AlphaMode::Opaque, from);
+    rgba_to_planes(
+        &rgba,
+        width,
+        height,
+        width * 4,
+        layout,
+        AlphaMode::Opaque,
+        &ColorConfig::default(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1300,7 +1354,8 @@ impl ToneMap {
 /// BT.2020 → BT.709 primaries in linear light (rows: R, G, B out), 2.11 fixed point
 /// (inputs up to 8.0 in 16.16 keep the products within i32). The GPU's tone mapping
 /// (`gpu::GpuToneMap`) takes the same matrix.
-pub(crate) const BT2020_TO_709: [[i32; 3]; 3] = [[3401, -1204, -149], [-255, 2320, -17], [-37, -206, 2291]];
+pub(crate) const BT2020_TO_709: [[i32; 3]; 3] =
+    [[3401, -1204, -149], [-255, 2320, -17], [-37, -206, 2291]];
 
 /// The HDR version of [`planes_to_rgba`]: Y′CbCr → R′G′B′ with the configured matrix,
 /// through the PQ or HLG transfer to linear light, scaled so `sdr_white_nits` is 1.0,

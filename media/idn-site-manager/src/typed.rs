@@ -274,8 +274,12 @@ pub enum SiteCommand {
     /// service account's key, `service_account`, a person's sign-in by
     /// `CloudDriveStart`/`CloudDriveFinish`); `folder` the copies' folder in the remote; the hours copies run in
     /// (`from_hour` to `to_hour`, 0–23); `limit` the bandwidth (rclone's `--bwlimit`, empty:
-    /// none); `keep_days` (1–3650); `overdue_days` (0: not looked at); what is copied
-    /// (`site`, `library`, `recordings`); `on` (needs a remote first).
+    /// none); `keep_days` (1–3650); `hold_back_percent` (0–100, 50 by default: a run is held
+    /// back when more than this share of a copy's files are gone here at once, or all of
+    /// them, the copy having 10 or more; 0, or a smaller copy: only when the folder here has
+    /// no files at all); `overdue_days` (0: not
+    /// looked at); what is copied (`site`, `library`, `recordings`); `on` (needs a remote
+    /// first).
     CloudBackup {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
@@ -291,6 +295,8 @@ pub enum SiteCommand {
         limit: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_days: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_back_percent: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         overdue_days: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,13 +470,15 @@ mod tests {
                     to_hour: Some(5),
                     limit: None,
                     keep_days: None,
+                    hold_back_percent: Some(80),
                     overdue_days: Some(3),
                     site: None,
                     library: Some(true),
                     recordings: None,
                 },
                 json!({"on": true, "remote": {"kind": "folder", "path": "/srv/copies"},
-                       "from_hour": 1, "to_hour": 5, "overdue_days": 3, "library": true}),
+                       "from_hour": 1, "to_hour": 5, "hold_back_percent": 80, "overdue_days": 3,
+                       "library": true}),
             ),
             (SiteCommand::CloudBackupNow {}, json!({})),
             (

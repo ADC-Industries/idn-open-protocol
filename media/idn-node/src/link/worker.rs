@@ -272,6 +272,13 @@ impl WorkerConn {
         (conn, rx)
     }
 
+    /// The helper's answer to `session`'s start: its picture's size.
+    pub(crate) fn answer_size(&self, session: &str, size: (u32, u32)) {
+        if let Some(tx) = self.sizes.lock_ok().remove(session) {
+            let _ = tx.send(size);
+        }
+    }
+
     /// The JSON commands sent so far.
     pub(crate) fn sent(
         rx: &mut mpsc::UnboundedReceiver<axum::extract::ws::Message>,
@@ -346,8 +353,7 @@ pub async fn serve(
                         }
                         // The person at the machine answered a question.
                         Some("answer") => {
-                            let allow =
-                                v.get("allow").and_then(|a| a.as_bool()).unwrap_or(false);
+                            let allow = v.get("allow").and_then(|a| a.as_bool()).unwrap_or(false);
                             let why = v
                                 .get("why")
                                 .and_then(|w| w.as_str())
@@ -432,9 +438,9 @@ pub async fn run_worker_with(
                 told = false;
                 match connect(&url, &token).await {
                     Ok(ws) => session_loop(ws, &stop).await,
-                    Err(e) => idn_open_protocol::log::log(&format!(
-                        "helper: connecting to the Node: {e}"
-                    )),
+                    Err(e) => {
+                        idn_open_protocol::log::log(&format!("helper: connecting to the Node: {e}"))
+                    }
                 }
             }
             Err(e) if !told => {

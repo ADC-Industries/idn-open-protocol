@@ -344,8 +344,8 @@ fn busy(id: &str) -> Element {
 /// Once a second: tells programs when the identity, the options or the directory changed,
 /// and logs state changes.
 pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
-    let (mut last_id, mut last_opts, mut last_dir, mut last_state) =
-        (String::new(), 0u64, String::new(), String::new());
+    let (mut last_id, mut last_state) = (String::new(), String::new());
+    let mut site_told = SiteTold::default();
     let mut last_clock: Option<(idn_open_protocol::node::clock::ClockInfo, Instant)> = None;
     // A clock that couldn't start (no network yet, no multicast route) tried again: after
     // 10 s, then twice as long each time up to 5 min (it waited for a change
@@ -451,24 +451,124 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
             core.watch_problems(&seen, clock_was_locked, &mut clock_said);
             clock_was_locked |= now.locked;
         }
-        if let Some(e) = core.enrollment() {
-            let o = e.options();
-            if o.version > last_opts {
-                let _ = core.events.send(o.to_element().to_xml());
-                last_opts = o.version;
+        // (Of the site in the identity just sent: programs take the options as that
+        // site's. Switched since it was read: at the next look, the new identity first.)
+        let now = core.enrollment().and_then(|e| {
+            let ca = b64(&e.creds()?.anchor.ca_der);
+            if id.attr("ca") != Some(ca.as_str()) {
+                return None;
             }
-            let d = directory_element(&e, "").to_xml();
-            if d != last_dir && !e.directory().is_empty() {
-                let _ = core.events.send(d.clone());
-                last_dir = d;
-            }
+            let (site, options) = e.site_options()?;
+            Some(SiteNow {
+                site,
+                options,
+                directory: directory_element(&e, "").to_xml(),
+            })
+        });
+        for x in site_told.news(now) {
+            let _ = core.events.send(x);
         }
+    }
+}
+
+/// The site the Node is in, as its programs are told of it.
+struct SiteNow {
+    /// Its CA's fingerprint.
+    site: String,
+    options: Arc<idn_open_protocol::trust::SiteOptions>,
+    /// Its directory, as sent.
+    directory: String,
+}
+
+/// What programs were last told of the site: which one, its options' version and its
+/// directory. A version says nothing without its site: another site's may be lower.
+#[derive(Default)]
+struct SiteTold {
+    site: Option<String>,
+    options: u64,
+    directory: String,
+}
+
+impl SiteTold {
+    /// The messages that bring programs from what they were told to `now` (`None`: in no
+    /// site): the options when they or the site changed, the directory likewise, an empty
+    /// one too (its machines are gone); the site left, an empty directory.
+    fn news(&mut self, now: Option<SiteNow>) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(now) = now else {
+            if self.site.is_some() {
+                out.push(Element::new("idn_directory_result").to_xml());
+            }
+            *self = SiteTold::default();
+            return out;
+        };
+        let other = self.site.as_ref() != Some(&now.site);
+        if other || now.options.version != self.options {
+            out.push(now.options.to_xml());
+        }
+        if other || now.directory != self.directory {
+            out.push(now.directory.clone());
+        }
+        *self = SiteTold {
+            site: Some(now.site),
+            options: now.options.version,
+            directory: now.directory,
+        };
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Programs are told a site's options and directory by site and version together:
+    /// after a switch the new site's, whatever its version and with no machine in it yet;
+    /// machines gone, an empty directory; the site left, an empty one and all told anew in
+    /// the next.
+    #[test]
+    fn programs_are_told_the_new_sites_options_and_directory() {
+        use idn_open_protocol::trust::SiteOptions;
+        let empty = Element::new("idn_directory_result").to_xml();
+        let machine = Element::new("idn_directory_result")
+            .with_child(Element::new("device").with_attr("fp", "ab"))
+            .to_xml();
+        let options = |version: u64| SiteOptions::from_entries(version, []);
+        let now = |site: &str, version: u64, directory: &str| {
+            Some(SiteNow {
+                site: site.into(),
+                options: Arc::new(options(version)),
+                directory: directory.into(),
+            })
+        };
+        let mut t = SiteTold::default();
+        assert!(t.news(None).is_empty(), "in no site from the start");
+        assert_eq!(
+            t.news(now("a", 9, &machine)),
+            [options(9).to_xml(), machine.clone()]
+        );
+        assert!(t.news(now("a", 9, &machine)).is_empty(), "nothing new");
+        assert_eq!(t.news(now("a", 10, &machine)), [options(10).to_xml()]);
+        // Another site, its version lower, no machine known there yet.
+        assert_eq!(
+            t.news(now("b", 2, &empty)),
+            [options(2).to_xml(), empty.clone()]
+        );
+        // The same version in another site is another document.
+        assert_eq!(
+            t.news(now("c", 2, &machine)),
+            [options(2).to_xml(), machine.clone()]
+        );
+        // Its machines gone: said.
+        assert_eq!(t.news(now("c", 2, &empty)), std::slice::from_ref(&empty));
+        // Left, then joined again: all of it told again.
+        assert_eq!(t.news(None), std::slice::from_ref(&empty));
+        assert!(t.news(None).is_empty(), "once");
+        assert_eq!(
+            t.news(now("c", 2, &machine)),
+            [options(2).to_xml(), machine.clone()]
+        );
+    }
 
     /// Two reads of a locked clock a moment apart are the same report; a
     /// change of its state or leader is not.

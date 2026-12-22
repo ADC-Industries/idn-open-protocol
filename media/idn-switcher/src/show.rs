@@ -392,9 +392,14 @@ impl Runner {
     }
 }
 
+/// The command that answers an address with its secrets.
+pub(crate) const ADDRESS_WHOLE: &str = "address_whole";
+
 /// The commands that change where the switcher connects, and the credentials it keeps:
-/// saved stream destinations (their stream keys); the Planning Center token.
+/// saved stream destinations (their stream keys); the Planning Center token; and the one
+/// that answers a masked address whole.
 pub const ADMIN_COMMANDS: &[&str] = &[
+    ADDRESS_WHOLE,
     "destination_save",
     "destination_remove",
     "pco_login",
@@ -403,7 +408,8 @@ pub const ADMIN_COMMANDS: &[&str] = &[
 
 /// Whether a cue's switcher action may run `command`: not the show's own (`cue_*`,
 /// `show_*`), Planning Center's, nor an administrator's ([`ADMIN_COMMANDS`]: a show is
-/// saved data, and loading one must not change where the switcher connects).
+/// saved data, and loading one must not change where the switcher connects, nor firing one
+/// bring out a stream key).
 pub fn cue_may_run(command: &str) -> Result<(), String> {
     if command.starts_with("cue_")
         || command.starts_with("show_")

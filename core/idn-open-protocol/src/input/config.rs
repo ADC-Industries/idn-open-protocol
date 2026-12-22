@@ -166,6 +166,15 @@ pub struct InputConfig {
     /// the parts of each picture that changed (a static slide costs almost nothing).
     /// Pictures are handed over whole as usual. Default: off.
     pub regions: bool,
+    /// Hand an interlaced source's fields over one by one, as they come: each picture half
+    /// the frame's height, [`VideoHeader::field_id`] 1 (the even lines) then 2 (the odd
+    /// lines, with no metadata, so no colours of its own), for a program that passes
+    /// fields on or combines them itself ([`weave_fields`]). Off (the default): whole
+    /// frames, the two fields woven, with the first one's times, colours and metadata,
+    /// and [`VideoHeader::interlaced`] true; a field whose other one never came is left
+    /// out ([`InputStats::fields_unpaired`]). An output taken in-process
+    /// ([`local`](Self::local)) gives whole frames either way.
+    pub raw_fields: bool,
     /// Decode two SpeedHQ pictures at once (each also split across the worker pool, see
     /// [`set_worker_threads`](crate::set_worker_threads)), so that an input keeps up with
     /// 4K at 50 or 60 frames a second where one picture takes longer than a frame
@@ -345,6 +354,7 @@ impl InputConfig {
             picture_every: None,
             codec: None,
             regions: false,
+            raw_fields: false,
             identify: false,
             accept_420: true,
         }

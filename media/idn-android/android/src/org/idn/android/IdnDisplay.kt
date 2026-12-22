@@ -117,8 +117,9 @@ data class IdnValue(
  *   SurfaceView out at `picture`, clipped to `clip` (wall tiles, overscan); the decoder
  *   turns the picture itself (`rotation`), so the view is never turned;
  * - `thumbnail_wanted`: answer with [thumbnail];
- * - `status`: the screen's state (`idle`, `connecting`, `playing`, `lost`, `fallback`),
- *   what it shows, and its figures;
+ * - `status`: the screen's state (`idle`, `connecting`, `playing`, `hidden` (the feed
+ *   comes, and there is no Surface for it: the app is in the background), `lost`,
+ *   `fallback`), what it shows, and its figures;
  * - `site`: joining (`joined`, `left`), trust (`trust.state` as the IDN Node names it:
  *   `pending` with its `code` to show, `confirm`, `waiting`, `enrolled` …), files
  *   received (`file`, `file_error`).

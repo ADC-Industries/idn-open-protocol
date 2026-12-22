@@ -468,6 +468,56 @@ fn color_description_reaches_receiver() {
     f.join().unwrap();
 }
 
+/// An output's colours changed while a receiver is connected: its pictures say the new ones
+/// from the next on, and nothing again once back at BT.709 SDR.
+#[test]
+fn a_changed_colour_goes_with_the_next_pictures() {
+    use idn_open_protocol::color::{ColorConfig, Matrix, Primaries, Transfer};
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let port = free_port();
+    let out = Arc::new(
+        Output::new(
+            &publisher,
+            OutputConfig {
+                port,
+                ..OutputConfig::new("Changes")
+            },
+        )
+        .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let f = feed(out.clone(), stop.clone());
+    let input = Input::open(InputConfig::new(&format!("127.0.0.1:{port}"))).unwrap();
+    let hdr = ColorConfig {
+        matrix: Matrix::Bt2020,
+        transfer: Transfer::Hlg,
+        primaries: Primaries::Bt2020,
+        ..Default::default()
+    };
+    for (color, matrix, transfer) in [
+        (ColorConfig::default(), "bt_709", "bt_709"),
+        (hdr, "bt_2020", "bt_2100_hlg"),
+        (ColorConfig::default(), "bt_709", "bt_709"),
+    ] {
+        out.set_color(&color);
+        assert_eq!(out.color_info().matrix, matrix);
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut said = false;
+        while Instant::now() < end && !said {
+            if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(100)) {
+                said = v.color.matrix == matrix && v.color.transfer == transfer;
+            }
+        }
+        assert!(said, "{matrix} {transfer}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    f.join().unwrap();
+}
+
 /// The lab's X-c3 case: found by name over mDNS, the sender restarts WITHOUT announcing
 /// again. The 250 ms direct retry must run in parallel with the (now failing) mDNS lookup,
 /// and the reconnect must carry x_idn_resume with the previous instance (§E.4).

@@ -1,11 +1,13 @@
-//! `idn-codec ingest`: a stream (SRT, RTMP, HLS) taken in as a source.
+//! `idn-codec ingest`: a stream (SRT, RTMP, HLS) taken in as a source. Its address comes
+//! from the environment (`IDN_CODEC_INGEST_URL`), never the command line, which every
+//! user of the machine can read: it often holds a password or a stream key.
 
 use super::*;
 
 pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
     use idn_ffmpeg::ingest::{Ingest, IngestConfig};
-    let (mut url, mut name, mut port, mut secs, mut mdns, mut no_node) =
-        (None::<String>, None::<String>, 0u16, u64::MAX, None, false);
+    let (mut name, mut port, mut secs, mut mdns, mut no_node) =
+        (None::<String>, 0u16, u64::MAX, None, false);
     let mut status = false;
     let mut cfg = IngestConfig::default();
     while let Some(a) = args.next() {
@@ -27,21 +29,28 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
                     std::process::exit(0);
                 });
             }
-            s if s.contains("://") => url = Some(s.to_owned()),
+            // (Not repeated in the message: it may hold a key.)
+            s if s.contains("://") => args
+                .fail("the stream's address goes in IDN_CODEC_INGEST_URL, not on the command line"),
             _ => args.help(),
         }
     }
-    let url =
-        url.unwrap_or_else(|| args.fail("a stream URL, e.g. srt://0.0.0.0:9000?mode=listener"));
+    let url = idn_common::switches::value("IDN_CODEC_INGEST_URL")
+        .filter(|u| u.contains("://"))
+        .unwrap_or_else(|| {
+            args.fail(
+                "IDN_CODEC_INGEST_URL: a stream's address, e.g. srt://0.0.0.0:9000?mode=listener",
+            )
+        });
+    // All that is ever shown of it: its scheme and host.
+    let shown = idn_common::text::url_host_only(&url);
     // Named after where it comes from unless --name says.
     let name = name.unwrap_or_else(|| {
-        let scheme = url.split("://").next().unwrap_or("stream").to_uppercase();
-        let rest = url.split("://").nth(1).unwrap_or("");
-        let host = rest
-            .split(['/', '?', '@'])
-            .find(|h| !h.is_empty())
-            .unwrap_or("");
-        format!("{scheme} {host}").trim().to_owned()
+        let (scheme, rest) = shown.split_once("://").unwrap_or(("stream", ""));
+        let host = rest.split('/').next().unwrap_or("");
+        format!("{} {host}", scheme.to_uppercase())
+            .trim()
+            .to_owned()
     });
     let node = (!no_node)
         .then(|| idn_open_protocol::node::Node::connect("idn ingest").ok())
@@ -65,7 +74,7 @@ pub(super) fn ingest(mut args: idn_open_protocol::cli::Args) {
     )
     .unwrap_or_else(|e| args.fail(&e.to_string()));
     eprintln!(
-        "taking in {url} as \"{}\" on port {}",
+        "taking in {shown} as \"{}\" on port {}",
         i.output().name(),
         i.output().port()
     );

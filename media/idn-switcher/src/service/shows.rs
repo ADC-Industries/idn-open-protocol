@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Whether a cue given, at a place, is the show's cue `k`: (the given one, its place, the
+/// show's, the show's as shown, `k`).
+type SameCue = fn(&crate::show::Cue, usize, &crate::show::Cue, &Value, usize) -> bool;
+
+/// A cue as the state shows it: its addresses' secrets hidden.
+fn shown_cue(c: &crate::show::Cue) -> Value {
+    let mut v = c.to_json();
+    hide_addresses(&mut v);
+    v
+}
+
+/// A cue read from the state and sent back: its addresses whole again, as in `own` (the cue
+/// it was), else as in any of the show's (one copied from another cue).
+pub(super) fn whole_cue(v: &mut Value, own: Option<&crate::show::Cue>, all: &[crate::show::Cue]) {
+    if let Some(own) = own {
+        whole_addresses(v, &own.to_json());
+    }
+    whole_addresses(v, &all.iter().map(crate::show::Cue::to_json).collect());
+}
+
 impl Service {
     /// The shows saved by name (`shows.json`).
     /// (One that can't be read is set aside and said, not saved over with the one show
@@ -168,6 +188,45 @@ impl Service {
         Ok(out)
     }
 
+    /// A show's cues (`v`, as `show_set` is given them), read from the state with their
+    /// addresses' secrets hidden, whole again as `was` has them. Each cue takes its own:
+    /// the one it was read from (shown just so), else the one of its name, else the one in
+    /// its place, so cues moved about keep their own stream keys, shown alike.
+    pub(super) fn whole_show(v: &mut Value, was: &crate::show::Show) {
+        let Some(cues) = v.get_mut("cues").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let shown: Vec<Value> = was.cues.iter().map(shown_cue).collect();
+        let given: Vec<Option<crate::show::Cue>> = cues
+            .iter()
+            .map(|c| crate::show::Cue::from_json(c).ok())
+            .collect();
+        let mut own: Vec<Option<usize>> = vec![None; cues.len()];
+        let mut left: Vec<usize> = (0..was.cues.len()).collect();
+        // (Every cue left as it was takes its own before any changed one looks.)
+        let ways: [SameCue; 3] = [
+            |c, _, _, shown, _| shown_cue(c) == *shown,
+            |c, _, old, _, _| !c.name.is_empty() && c.name == old.name,
+            |_, at, _, _, k| at == k,
+        ];
+        for by in ways {
+            for (at, c) in given.iter().enumerate() {
+                let Some(c) = c.as_ref().filter(|_| own[at].is_none()) else {
+                    continue;
+                };
+                if let Some(i) = left
+                    .iter()
+                    .position(|&k| by(c, at, &was.cues[k], &shown[k], k))
+                {
+                    own[at] = Some(left.remove(i));
+                }
+            }
+        }
+        for (cue, own) in cues.iter_mut().zip(own) {
+            whole_cue(cue, own.map(|k| &was.cues[k]), &was.cues);
+        }
+    }
+
     /// The show changed: the clients' long poll answers.
     pub(super) fn show_changed(&self) {
         self.show_version
@@ -222,7 +281,7 @@ impl Service {
         }
         let scene = self
             .sw
-            .add_input(&label, Source::Scene)
+            .add_input_as(&label, Source::Scene, &super::saved::new_uid())
             .map_err(|e| e.to_string())?;
         let mut items = self.sw.scene(scene).unwrap_or_default();
         items.insert(

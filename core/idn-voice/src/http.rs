@@ -842,6 +842,8 @@ async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
     Json(json!({
         "settings": v.hub.settings(), "users": users,
         "quic": v.hub.link_offer(),
+        // Why the site's own can't be read, while these are the defaults in their place.
+        "settings_error": v.hub.settings_error(),
     }))
     .into_response()
 }
@@ -864,6 +866,22 @@ async fn settings_put(
     };
     // Read, changed and written as one edit: two at once lost one.
     let _edit = v.hub.edits.lock_ok();
+    // The site's own couldn't be read: tried once more, and never replaced by defaults
+    // nobody chose for what is removed when.
+    v.hub.read_settings_again();
+    if let Some(e) = v.hub.settings_error()
+        && ["keep_days", "listened_keep_days"]
+            .iter()
+            .any(|k| !given.contains_key(*k))
+    {
+        return err(
+            StatusCode::CONFLICT,
+            format!(
+                "the site's settings can't be read ({e}): a save now replaces them all, so \
+                 give keep_days and listened_keep_days with it"
+            ),
+        );
+    }
     let mut now = json!(v.hub.settings());
     for (k, x) in given {
         // (A misspelt setting was taken without a word, and nothing changed.)

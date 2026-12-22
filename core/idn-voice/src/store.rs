@@ -6,12 +6,17 @@
 use crate::model::{Channel, Handset, Person, Settings, UserSettings};
 use crate::transcripts::Transcript;
 use idn_common::sync::LockOk as _;
-use idn_store::{Table, Write};
+use idn_store::Table;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
+use writer::{ENTRY_SIZE, Entry, Job, Recorded, Shared};
+
+mod writer;
+pub use writer::{WAITING_FILE, WriteSettings, WriteStatus};
 
 const CHANNELS: Table<u32, [u8]> = Table::new("channels");
 const META: Table<str, [u8]> = Table::new("meta");
@@ -156,6 +161,10 @@ pub struct Transmission {
     /// The languages of the transcripts kept of it, sorted (each in [`Store::transcript`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<String>,
+    /// Its file couldn't be written to the end (a full disk): it holds the talk up to its
+    /// last whole packet, where `end_ms` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_short: bool,
 }
 
 /// One time a person listened to a recording, as the site's program reported it.
@@ -187,7 +196,7 @@ pub struct ListenedPick {
 /// An SOS alert as kept: raised, and acknowledged once it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SosRecord {
-    /// Its number in the log (alerts' own numbers start again with each start).
+    /// Its number in the log.
     pub key: u64,
     /// The alert's number while it was open.
     pub alert: u64,
@@ -299,6 +308,14 @@ pub fn in_channel(id: u32) -> String {
     format!("c:{id}")
 }
 
+/// A message's key in the store: its conversation, a NUL, its sequence.
+fn message_key(conv: &str, seq: u64) -> Vec<u8> {
+    let mut k = conv.as_bytes().to_vec();
+    k.push(0);
+    k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
 /// A transcript's key: its recording's id, then its language.
 fn transcript_key(id: u64, language: &str) -> Vec<u8> {
     let mut k = id.to_be_bytes().to_vec();
@@ -321,140 +338,53 @@ pub struct Store {
     next_sos: AtomicU64,
     /// The writer: messages and transmissions are written down on a thread of their own,
     /// so that a talk's start or end or a message never waits for the disk in the hub's
-    /// lock; what reads them waits for what was handed in before.
+    /// lock; what reads them waits for what was handed in before. What the store can't
+    /// take is kept and tried again, in order ([`WriteSettings`]).
     writer: Mutex<Option<mpsc::Sender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Told each recording the writer indexed, once written ([`Store::on_recorded`]).
     recorded: Recorded,
     /// Told it too, whatever the store of the sound ([`Store::on_indexed`]).
     indexed: Recorded,
-}
-
-/// What is told of each recording indexed: its id. Set once; while it is, each recording
-/// is also marked to be sent to the bucket (`CLIP_UPLOADS`) in the write that indexes it.
-type Recorded = std::sync::Arc<std::sync::OnceLock<Box<dyn Fn(u64) + Send + Sync>>>;
-
-/// What the writer does.
-enum Job {
-    /// A message: its key, its value, the next number.
-    Message(Vec<u8>, Vec<u8>, u64),
-    /// A transmission: its id, its value.
-    Transmission(u64, Vec<u8>),
-    /// A transmission whose recording is still being written: run (outside the write)
-    /// to wait for it, the transmission to keep or none.
-    Recorded(Box<dyn FnOnce() -> Option<Transmission> + Send>),
-    /// An SOS record: its number, its value.
-    Sos(u64, Vec<u8>),
-    /// Answered once everything handed in before is written.
-    Flush(mpsc::SyncSender<()>),
-}
-
-/// The writer's loop: each batch of jobs waiting in one transaction. Recordings indexed
-/// are told to [`Store::on_recorded`]'s hook once the transaction is written.
-fn write_jobs(
-    kv: &idn_store::Store,
-    rx: &mpsc::Receiver<Job>,
-    log_name: Option<&str>,
-    recorded: &Recorded,
-    told: &Recorded,
-) {
-    while let Ok(first) = rx.recv() {
-        let mut jobs = vec![first];
-        while jobs.len() < 256 {
-            match rx.try_recv() {
-                Ok(j) => jobs.push(j),
-                Err(_) => break,
-            }
-        }
-        // Recordings waited for before the write, so no transaction stays open on them.
-        let mut indexed: Vec<u64> = Vec::new();
-        let mut jobs: Vec<Job> = jobs
-            .into_iter()
-            .filter_map(|j| match j {
-                Job::Recorded(wait) => {
-                    let t = wait()?;
-                    let v = serde_json::to_vec(&t).ok()?;
-                    indexed.push(t.id);
-                    Some(Job::Transmission(t.id, v))
-                }
-                j => Some(j),
-            })
-            .collect();
-        let hook = recorded.get();
-        let mut answers = Vec::new();
-        let r = kv.write(|w| {
-            let stored = |w: &Write<'_>, k: &str| meta_u64(w.get(META, k).ok().flatten());
-            for j in jobs.drain(..) {
-                match j {
-                    Job::Message(k, v, next) => {
-                        w.insert(MESSAGES, k.as_slice(), v.as_slice())?;
-                        if stored(w, "next_message") < next {
-                            w.insert(META, "next_message", next.to_le_bytes().as_slice())?;
-                        }
-                    }
-                    Job::Transmission(id, v) => {
-                        w.insert(TRANSMISSIONS, &id, v.as_slice())?;
-                        if stored(w, "next_transmission") <= id {
-                            w.insert(META, "next_transmission", (id + 1).to_le_bytes().as_slice())?;
-                        }
-                    }
-                    Job::Sos(key, v) => {
-                        w.insert(SOS_LOG, &key, v.as_slice())?;
-                        if stored(w, "next_sos") <= key {
-                            w.insert(META, "next_sos", (key + 1).to_le_bytes().as_slice())?;
-                        }
-                    }
-                    Job::Flush(a) => answers.push(a),
-                    // (Made into a `Transmission` or dropped above.)
-                    Job::Recorded(_) => {}
-                }
-            }
-            // A bucket set: each recording indexed now is marked to be sent, in this same
-            // write (sent again after a restart until its upload is confirmed).
-            if hook.is_some() {
-                for id in &indexed {
-                    w.insert(CLIP_UPLOADS, id, &[][..])?;
-                }
-            }
-            Ok(())
-        });
-        match r {
-            Err(e) => crate::log_as(
-                log_name,
-                &format!("voice: writing messages and recordings: {e}"),
-            ),
-            Ok(()) => {
-                if let Some(h) = hook {
-                    for id in &indexed {
-                        h(*id);
-                    }
-                }
-                if let Some(h) = told.get() {
-                    for id in &indexed {
-                        h(*id);
-                    }
-                }
-            }
-        }
-        for a in answers {
-            let _ = a.send(());
-        }
-    }
+    /// What waits to be written, and how the writing goes ([`Store::write_status`]).
+    shared: Arc<Shared>,
+    /// [`WriteSettings::waiting_max`].
+    waiting_max: u64,
+    log_name: Option<String>,
 }
 
 impl Store {
     /// Voice's own redb file, `dir/voice.redb` (the folder made if missing).
     pub fn open(dir: &Path, log_name: Option<String>) -> io::Result<Store> {
+        Store::open_with(dir, log_name, WriteSettings::default())
+    }
+
+    /// [`open`](Self::open), what can't be written at once kept as `writes` says.
+    pub fn open_with(
+        dir: &Path,
+        log_name: Option<String>,
+        writes: WriteSettings,
+    ) -> io::Result<Store> {
         std::fs::create_dir_all(dir)?;
-        Store::open_store(
-            idn_store::Store::open_redb(&dir.join("voice.redb"))?,
-            log_name,
-        )
+        let kv = idn_store::Store::open_redb(&dir.join("voice.redb"))?;
+        Store::open_store_with(kv, Some(dir), log_name, writes)
     }
 
     /// Voice in a store the host program gives it (a redb file, or a schema of the host's
     /// Postgres: `Backend::sibling(…, "voice")`).
     pub fn open_store(kv: idn_store::Store, log_name: Option<String>) -> io::Result<Store> {
+        Store::open_store_with(kv, None, log_name, WriteSettings::default())
+    }
+
+    /// [`open_store`](Self::open_store), what can't be written at once kept as `writes`
+    /// says, also in [`WAITING_FILE`] in Voice's folder `dir` (none: in memory alone). What
+    /// that file holds from before is written once asked ([`Store::take_up_waiting`]).
+    pub fn open_store_with(
+        kv: idn_store::Store,
+        dir: Option<&Path>,
+        log_name: Option<String>,
+        writes: WriteSettings,
+    ) -> io::Result<Store> {
         kv.write(|w| {
             w.create_table(CHANNELS)?;
             w.create_table(META)?;
@@ -478,14 +408,32 @@ impl Store {
                 get("next_sos")?,
             ))
         })?;
+        // The numbers of what still waits from before are taken.
+        let held = dir.map_or_else(Vec::new, |d| writer::waiting_in(d, log_name.as_deref()));
+        let (mut next_message, mut next_transmission, mut next_sos) =
+            (next_message, next_transmission, next_sos);
+        for e in &held {
+            match e {
+                Entry::Message(m) => next_message = next_message.max(m.seq + 1),
+                Entry::Transmission(t) | Entry::Recorded(t) => {
+                    next_transmission = next_transmission.max(t.id + 1);
+                }
+                Entry::Sos(r) => next_sos = next_sos.max(r.key + 1),
+            }
+        }
+        let waiting_max = writes.waiting_max;
+        let w = writer::Writer::new(
+            kv.clone(),
+            writes,
+            dir.map(Path::to_path_buf),
+            log_name.clone(),
+            held,
+        );
+        let (recorded, indexed, shared) = (w.to_send.clone(), w.to_tell.clone(), w.shared.clone());
         let (tx, rx) = mpsc::channel();
-        let d = kv.clone();
-        let recorded: Recorded = Default::default();
-        let indexed: Recorded = Default::default();
-        let (to_send, to_tell) = (recorded.clone(), indexed.clone());
         let thread = std::thread::Builder::new()
             .name("idn-voice-store".into())
-            .spawn(move || write_jobs(&d, &rx, log_name.as_deref(), &to_send, &to_tell))?;
+            .spawn(move || w.run(rx))?;
         Ok(Store {
             kv,
             next_message: AtomicU64::new(next_message),
@@ -495,6 +443,9 @@ impl Store {
             thread: Mutex::new(Some(thread)),
             recorded,
             indexed,
+            shared,
+            waiting_max,
+            log_name,
         })
     }
 
@@ -513,17 +464,57 @@ impl Store {
         let _ = self.indexed.set(Box::new(f));
     }
 
-    fn hand(&self, j: Job) {
-        if let Some(w) = self.writer.lock_ok().as_ref() {
-            let _ = w.send(j);
+    /// `j` to the writer; `false` once the store is closing.
+    fn hand(&self, j: Job) -> bool {
+        self.writer
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|w| w.send(j).is_ok())
+    }
+
+    /// Room for a recording's entry or an SOS record of `size` bytes: twice what messages
+    /// are held to, so that full of messages there is room for these. `false`: it is lost
+    /// (counted, said).
+    fn room_kept(&self, size: u64, what: &str) -> bool {
+        let took = self.shared.room(size, self.waiting_max.saturating_mul(2));
+        if !took {
+            let n = self.shared.lose();
+            crate::log_as(
+                self.log_name.as_deref(),
+                &format!("voice: {what} lost: too much waits for the store ({n} lost so far)"),
+            );
+        }
+        took
+    }
+
+    /// What was left unwritten at the last stop ([`WAITING_FILE`]) handed to the writer
+    /// now, ahead of what is handed in from here on. Once, after the hooks are set
+    /// ([`Store::on_recorded`]): recordings among it are told to them.
+    pub fn take_up_waiting(&self) {
+        self.hand(Job::TakeUp);
+    }
+
+    /// How the writing goes: what waits, and why while it fails.
+    pub fn write_status(&self) -> WriteStatus {
+        self.shared.status()
+    }
+
+    /// Waits until what was handed to the writer is written; `Err` when it can't be now
+    /// (it is kept and tried again). A change to what is kept needs it written first; a
+    /// read goes on without what waits.
+    pub fn flush(&self) -> io::Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.hand(Job::Flush(tx));
+        match rx.recv() {
+            Ok(r) => r.map_err(|e| db_err(format!("not written yet: {e}"))),
+            Err(_) => Err(db_err("the store is closing")),
         }
     }
 
-    /// Waits until what was handed to the writer is written.
-    pub fn flush(&self) {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.hand(Job::Flush(tx));
-        let _ = rx.recv();
+    /// Transmissions' numbers go on after `id` at least: a file of that number is there.
+    pub(crate) fn numbers_after(&self, id: u64) {
+        self.next_transmission
+            .fetch_max(id.saturating_add(1), Ordering::Relaxed);
     }
 
     // ---- channels
@@ -565,13 +556,27 @@ impl Store {
 
     // ---- settings
 
-    pub fn settings(&self) -> Settings {
-        self.kv
-            .read(|r| r.get(META, "settings"))
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default()
+    /// The site's settings: the defaults when none were ever saved; `Err` when they can't
+    /// be read (`InvalidData`: the record is damaged).
+    pub fn settings(&self) -> io::Result<Settings> {
+        match self.kv.read(|r| r.get(META, "settings"))? {
+            None => Ok(Settings::default()),
+            Some(v) => serde_json::from_slice(&v).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the settings' record is damaged: {e}"),
+                )
+            }),
+        }
+    }
+
+    /// Keeps the settings' record as it is now beside it (`settings_damaged`), before a
+    /// save takes its place: one that can't be read may be mended by hand.
+    pub fn keep_damaged_settings(&self) -> io::Result<()> {
+        self.kv.write(|w| match w.get(META, "settings")? {
+            Some(v) => w.insert(META, "settings_damaged", v.as_slice()),
+            None => Ok(()),
+        })
     }
 
     pub fn put_settings(&self, s: &Settings) -> io::Result<()> {
@@ -645,7 +650,8 @@ impl Store {
 
     // ---- messages
 
-    /// A message, numbered at once and written down by the writer.
+    /// A message, numbered at once and written down by the writer. `Err` when more waits
+    /// for the store than is kept ([`WriteSettings::waiting_max`]).
     pub fn add_message(
         &self,
         conv: &str,
@@ -678,9 +684,8 @@ impl Store {
             handset,
             handset_id,
         } = *by;
-        let seq = self.next_message.fetch_add(1, Ordering::Relaxed);
-        let m = Message {
-            seq,
+        let mut m = Message {
+            seq: 0,
             conv: conv.to_owned(),
             from: from.to_owned(),
             text: text.to_owned(),
@@ -689,20 +694,23 @@ impl Store {
             from_id: from_id.map(str::to_owned),
             handset_id: handset_id.map(str::to_owned),
         };
-        let mut k = conv.as_bytes().to_vec();
-        k.push(0);
-        k.extend_from_slice(&seq.to_be_bytes());
-        self.hand(Job::Message(
-            k,
-            serde_json::to_vec(&m).map_err(db_err)?,
-            seq + 1,
-        ));
+        let entry = Entry::Message(m.clone());
+        let size = entry.size();
+        if !self.shared.room(size, self.waiting_max) {
+            return Err(db_err(
+                "messages can't be kept now (the store takes no writes): try again later",
+            ));
+        }
+        m.seq = self.next_message.fetch_add(1, Ordering::Relaxed);
+        if !self.hand(Job::Entry(Entry::Message(m.clone()), size)) {
+            return Err(db_err("the store is closing"));
+        }
         Ok(m)
     }
 
     /// A conversation's last `n` messages, oldest first.
     pub fn history(&self, conv: &str, n: usize) -> io::Result<Vec<Message>> {
-        self.flush();
+        let _ = self.flush();
         let mut lo = conv.as_bytes().to_vec();
         lo.push(0);
         let mut hi = conv.as_bytes().to_vec();
@@ -727,10 +735,12 @@ impl Store {
 
     /// A transmission, written down by the writer.
     pub fn put_transmission(&self, t: &Transmission) -> io::Result<()> {
-        self.hand(Job::Transmission(
-            t.id,
-            serde_json::to_vec(t).map_err(db_err)?,
-        ));
+        let entry = Entry::Transmission(Box::new(t.clone()));
+        let size = entry.size();
+        if !self.room_kept(size, "a recording's entry") {
+            return Err(db_err("too much waits for the store"));
+        }
+        self.hand(Job::Entry(entry, size));
         Ok(())
     }
 
@@ -742,15 +752,37 @@ impl Store {
         &self,
         wait: impl FnOnce() -> Option<Transmission> + Send + 'static,
     ) {
-        self.hand(Job::Recorded(Box::new(wait)));
+        // (With no room its file is waited for all the same, and left without an entry.)
+        let size = self
+            .room_kept(ENTRY_SIZE, "a recording's entry")
+            .then_some(ENTRY_SIZE);
+        self.hand(Job::Recorded(Box::new(wait), size));
     }
 
+    /// Transmission `id`; `Err` too when there is none written while entries still wait to
+    /// be (it may be one of them).
     pub fn transmission(&self, id: u64) -> io::Result<Option<Transmission>> {
-        self.flush();
-        Ok(self
-            .kv
-            .read(|r| r.get(TRANSMISSIONS, &id))?
-            .and_then(|v| serde_json::from_slice(&v).ok()))
+        let written = self.flush();
+        match self.kv.read(|r| r.get(TRANSMISSIONS, &id))? {
+            Some(v) => Ok(serde_json::from_slice(&v).ok()),
+            None => written.map(|()| None),
+        }
+    }
+
+    /// Every transmission's number, and whether its sound is in the site's bucket: read in
+    /// one scan, for the files on disk to be held against. (An entry that can't be read
+    /// counts, as one whose sound is on disk.)
+    pub(crate) fn transmission_ids(&self) -> io::Result<BTreeMap<u64, bool>> {
+        let mut out = BTreeMap::new();
+        self.kv.read(|r| {
+            r.scan(TRANSMISSIONS, .., false, |id, v| {
+                let sent =
+                    serde_json::from_slice::<Transmission>(&v).is_ok_and(|t| t.object.is_some());
+                out.insert(id, sent);
+                Ok(true)
+            })
+        })?;
+        Ok(out)
     }
 
     /// Transmissions that started at or after `since_ms` and match `keep`, oldest first, at
@@ -778,7 +810,7 @@ impl Store {
         keep: impl Fn(&Transmission) -> bool,
     ) -> io::Result<Vec<Transmission>> {
         use std::ops::Bound;
-        self.flush();
+        let _ = self.flush();
         let mut out = Vec::new();
         let below = pick
             .before_id
@@ -809,7 +841,7 @@ impl Store {
     /// bucket and its transcripts go with it, and its object there, if it has one, is
     /// marked to be removed ([`Store::clip_deletes`]), in the same write.
     pub fn remove_transmission(&self, id: u64) -> io::Result<Option<Transmission>> {
-        self.flush();
+        self.flush()?;
         self.kv.write(|w| {
             let gone = w
                 .remove(TRANSMISSIONS, &id)?
@@ -827,7 +859,7 @@ impl Store {
     /// Forgets transmission `id` as [`remove_transmission`](Self::remove_transmission)
     /// does, unless it is protected.
     pub fn remove_unprotected(&self, id: u64) -> io::Result<Removal> {
-        self.flush();
+        self.flush()?;
         self.kv.write(|w| {
             let Some(t) = w
                 .get(TRANSMISSIONS, &id)?
@@ -856,7 +888,7 @@ impl Store {
         id: u64,
         f: impl FnOnce(&mut Transmission),
     ) -> io::Result<Option<Transmission>> {
-        self.flush();
+        self.flush()?;
         self.kv.write(|w| {
             let Some(mut t) = w
                 .get(TRANSMISSIONS, &id)?
@@ -913,7 +945,7 @@ impl Store {
     /// bucket (their files are the caller's to delete; their objects are marked to be
     /// removed, [`Store::clip_deletes`], in the same write).
     pub fn prune(&self, before_ms: i64) -> io::Result<Vec<(u64, Option<String>)>> {
-        self.flush();
+        self.flush()?;
         self.kv.write(|w| {
             let mut gone = Vec::new();
             // A record that doesn't read as a transmission is kept (it names no file).
@@ -964,7 +996,7 @@ impl Store {
         until_ms: i64,
         channel: Option<u32>,
     ) -> io::Result<Vec<Message>> {
-        self.flush();
+        let _ = self.flush();
         let (lo, hi) = match channel {
             Some(c) => {
                 let conv = in_channel(c);
@@ -1073,16 +1105,37 @@ impl Store {
     /// An SOS record as it is now (raised, pressed again, acknowledged): written down by
     /// the writer, never waited for.
     pub fn put_sos(&self, r: &SosRecord) {
-        if let Ok(v) = serde_json::to_vec(r) {
-            self.hand(Job::Sos(r.key, v));
+        let entry = Entry::Sos(Box::new(r.clone()));
+        let size = entry.size();
+        if self.room_kept(size, "an SOS record") {
+            self.hand(Job::Entry(entry, size));
         }
+    }
+
+    /// The SOS alerts nobody acknowledged whose last press is at `since_ms` or after, by
+    /// first press, and the highest alert number in the log.
+    pub fn open_sos(&self, since_ms: i64) -> io::Result<(Vec<SosRecord>, u64)> {
+        let (mut out, mut highest) = (Vec::new(), 0);
+        self.kv.read(|r| {
+            r.scan(SOS_LOG, .., false, |_, v| {
+                if let Ok(x) = serde_json::from_slice::<SosRecord>(&v) {
+                    highest = highest.max(x.alert);
+                    if x.ack_ms.is_none() && x.time_ms >= since_ms {
+                        out.push(x);
+                    }
+                }
+                Ok(true)
+            })
+        })?;
+        out.sort_by_key(|x| (x.first_ms, x.key));
+        Ok((out, highest))
     }
 
     /// The SOS records open at some time from `since_ms` until before `until_ms` (from
     /// their first press to their acknowledgement, or their last press while open), by
     /// first press.
     pub fn sos_records(&self, since_ms: i64, until_ms: i64) -> io::Result<Vec<SosRecord>> {
-        self.flush();
+        let _ = self.flush();
         let mut out = Vec::new();
         self.kv.read(|r| {
             r.scan(SOS_LOG, .., false, |_, v| {
@@ -1142,7 +1195,7 @@ impl Store {
     /// its language listed in the recording's entry, in one write. `false` when the
     /// recording is gone (removed while its transcript was made): nothing is kept then.
     pub fn put_transcript(&self, id: u64, t: &Transcript) -> io::Result<bool> {
-        self.flush();
+        self.flush()?;
         let v = serde_json::to_vec(t).map_err(db_err)?;
         self.kv.write(|w| {
             let Some(mut x) = w
@@ -1194,7 +1247,7 @@ impl Store {
         id: u64,
         language: Option<&str>,
     ) -> io::Result<Option<Vec<String>>> {
-        self.flush();
+        self.flush()?;
         self.kv.write(|w| {
             let Some(mut x) = w
                 .get(TRANSMISSIONS, &id)?
@@ -1233,7 +1286,7 @@ impl Store {
         found: impl Fn(&Transcript) -> bool,
     ) -> io::Result<Vec<(Transmission, Vec<Transcript>)>> {
         use std::ops::Bound;
-        self.flush();
+        let _ = self.flush();
         let mut out = Vec::new();
         if pick.limit == 0 {
             return Ok(out);
@@ -1279,7 +1332,7 @@ impl Store {
 
     /// The recordings marked to be sent to the bucket, oldest first.
     pub fn clip_uploads(&self) -> io::Result<Vec<u64>> {
-        self.flush();
+        let _ = self.flush();
         let mut out = Vec::new();
         self.kv.read(|r| {
             r.scan(CLIP_UPLOADS, .., false, |id, _| {
@@ -1307,7 +1360,7 @@ impl Store {
     /// gone meanwhile (removed while it was sent): the object is marked to be removed
     /// then.
     pub fn set_object(&self, id: u64, key: &str, bytes: u64) -> io::Result<bool> {
-        self.flush();
+        self.flush()?;
         self.kv.write(|w| {
             w.remove(CLIP_UPLOADS, &id)?;
             let found = w
@@ -1334,6 +1387,25 @@ impl Store {
     /// The object at `key` is gone from the bucket: its mark taken off.
     pub fn clip_delete_done(&self, key: &str) -> io::Result<()> {
         self.kv.write(|w| w.remove(CLIP_DELETES, key).map(|_| ()))
+    }
+}
+
+/// What the crate's tests do to a store.
+#[cfg(test)]
+impl Store {
+    /// Every write of the writer fails from now on, or works again.
+    pub(crate) fn refuse_writes(&self, on: bool) {
+        self.shared.refuse.store(on, Ordering::SeqCst);
+    }
+
+    /// `v` in place of the settings' record.
+    pub(crate) fn damage_settings(&self, v: &[u8]) {
+        self.kv.write(|w| w.insert(META, "settings", v)).unwrap();
+    }
+
+    /// The record [`Store::keep_damaged_settings`] kept.
+    pub(crate) fn damaged_settings(&self) -> Option<Vec<u8>> {
+        self.kv.read(|r| r.get(META, "settings_damaged")).unwrap()
     }
 }
 
@@ -1633,5 +1705,173 @@ mod tests {
         assert_eq!(s.next_sos(), key + 1);
         assert_eq!(s.add_note(note(1)).unwrap().id, 2);
         assert_eq!(s.add_listened(9, "Lee", 5000, None).unwrap().seq, l.seq + 2);
+    }
+
+    /// A store whose failed writes are tried again at once.
+    fn quick() -> WriteSettings {
+        WriteSettings {
+            retry_first: std::time::Duration::from_millis(10),
+            retry_max: std::time::Duration::from_millis(40),
+            stop_wait: std::time::Duration::from_millis(50),
+            ..WriteSettings::default()
+        }
+    }
+
+    fn written(s: &Store) {
+        let within = std::time::Duration::from_secs(10);
+        idn_common::testing::wait_for("written", within, || s.flush().is_ok());
+    }
+
+    fn texts(s: &Store) -> Vec<String> {
+        let all = s.history("c:1", 1000).unwrap();
+        all.into_iter().map(|m| m.text).collect()
+    }
+
+    fn entry(id: u64) -> Transmission {
+        Transmission {
+            id,
+            from: "ann".into(),
+            start_ms: 1,
+            end_ms: 2,
+            frames: 3,
+            ..Default::default()
+        }
+    }
+
+    fn sos(key: u64) -> SosRecord {
+        SosRecord {
+            key,
+            alert: key,
+            handset_id: "h1".into(),
+            handset: "Truck 1".into(),
+            from: "Dan".into(),
+            from_id: None,
+            driver: None,
+            first_ms: 1000,
+            time_ms: 1000,
+            count: 1,
+            position: None,
+            text: String::new(),
+            ack_ms: None,
+            by: None,
+        }
+    }
+
+    /// While the store takes no writes, what is handed in is kept (said in the status, no
+    /// reader held up, no change made to what isn't written) and written in its order
+    /// once it does.
+    #[test]
+    fn what_cant_be_written_is_kept_and_written_later() {
+        let d = dir("refused");
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t2 = told.clone();
+        s.on_indexed(move |id| t2.lock_ok().push(id));
+        s.add_message("c:1", "ann", "before", 1).unwrap();
+        s.flush().unwrap();
+        assert_eq!(s.write_status(), WriteStatus::default());
+        s.refuse_writes(true);
+        // (More than one write's worth.)
+        for i in 0..600 {
+            s.add_message("c:1", "ann", &format!("m{i}"), 2 + i)
+                .unwrap();
+        }
+        let id = s.next_transmission().unwrap();
+        s.put_transmission_when_recorded(move || Some(entry(id)));
+        s.put_sos(&sos(s.next_sos()));
+        assert!(s.flush().is_err());
+        let w = s.write_status();
+        assert_eq!((w.waiting, w.lost), (602, 0));
+        assert!(w.last_error.is_some() && w.failing_since_ms.is_some());
+        assert_eq!(texts(&s), ["before"], "what is written");
+        assert!(s.transmission(id).is_err(), "not known to be missing");
+        assert!(s.remove_transmission(id).is_err());
+        assert!(s.prune(i64::MAX).is_err());
+        assert!(told.lock_ok().is_empty());
+        s.refuse_writes(false);
+        written(&s);
+        assert_eq!(s.write_status(), WriteStatus::default());
+        let want: Vec<String> = std::iter::once("before".to_owned())
+            .chain((0..600).map(|i| format!("m{i}")))
+            .collect();
+        assert_eq!(texts(&s), want);
+        assert_eq!(s.transmission(id).unwrap(), Some(entry(id)));
+        assert_eq!(*told.lock_ok(), [id]);
+        assert_eq!(s.sos_records(0, i64::MAX).unwrap().len(), 1);
+        assert!(!d.join(WAITING_FILE).exists());
+    }
+
+    /// A stop while the store takes no writes: what waited is written at the next start,
+    /// marked for the bucket, its numbers not given again; an entry changed since isn't
+    /// put back as it was.
+    #[test]
+    fn what_waits_at_a_stop_is_written_at_the_next_start() {
+        let d = dir("refused-stop");
+        {
+            let s = Store::open_with(&d, None, quick()).unwrap();
+            s.put_transmission(&Transmission {
+                protected: true,
+                ..entry(1)
+            })
+            .unwrap();
+            s.put_sos(&SosRecord {
+                ack_ms: Some(5),
+                ..sos(1)
+            });
+            s.flush().unwrap();
+            s.refuse_writes(true);
+            s.add_message("c:1", "ann", "late", 1).unwrap();
+            s.put_transmission(&entry(1)).unwrap();
+            s.put_transmission_when_recorded(|| Some(entry(2)));
+            s.put_sos(&sos(1));
+            s.put_sos(&sos(2));
+        }
+        assert!(d.join(WAITING_FILE).exists());
+        let s = Store::open_with(&d, None, quick()).unwrap();
+        assert_eq!(s.next_transmission().unwrap(), 3);
+        assert_eq!(s.next_sos(), 3);
+        assert_eq!(s.add_message("c:1", "ann", "after", 2).unwrap().seq, 2);
+        // (Not before it is asked for: the hooks come first.)
+        s.flush().unwrap();
+        assert!(d.join(WAITING_FILE).exists());
+        assert_eq!(s.transmission(2).unwrap(), None);
+        s.on_recorded(|_| {});
+        s.take_up_waiting();
+        s.flush().unwrap();
+        assert!(!d.join(WAITING_FILE).exists());
+        assert_eq!(texts(&s), ["late", "after"]);
+        assert!(s.transmission(1).unwrap().unwrap().protected);
+        assert!(s.transmission(2).unwrap().is_some());
+        assert_eq!(s.clip_uploads().unwrap(), [2]);
+        let open: Vec<u64> = s.open_sos(0).unwrap().0.iter().map(|r| r.key).collect();
+        assert_eq!(open, [2]);
+    }
+
+    /// Past what is kept waiting a message is refused, told to its sender; an SOS and a
+    /// recording's entry still have room, then are counted as lost.
+    #[test]
+    fn what_waits_is_bounded() {
+        let d = dir("refused-full");
+        let few = WriteSettings {
+            waiting_max: 4 * ENTRY_SIZE,
+            ..quick()
+        };
+        let s = Store::open_with(&d, None, few).unwrap();
+        s.refuse_writes(true);
+        let taken = (0..10)
+            .filter(|i| s.add_message("c:1", "ann", "hi", *i).is_ok())
+            .count();
+        assert_eq!(taken, 3);
+        assert_eq!(s.write_status().lost, 0);
+        for k in 1..=10 {
+            s.put_sos(&sos(k));
+        }
+        let w = s.write_status();
+        assert_eq!((w.waiting, w.lost), (7, 6));
+        s.refuse_writes(false);
+        written(&s);
+        assert_eq!(texts(&s).len(), 3);
+        assert_eq!(s.sos_records(0, i64::MAX).unwrap().len(), 4);
+        assert_eq!(s.add_message("c:1", "ann", "again", 20).unwrap().seq, 4);
     }
 }

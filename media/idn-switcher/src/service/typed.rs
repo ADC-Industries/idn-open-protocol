@@ -744,6 +744,33 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_mb: Option<u64>,
     },
+    /// Answers an address the state shows masked (a stream key, a camera's password) whole,
+    /// as `address`: give one of input, destination, stream, cue or template. An
+    /// administrator's: this machine, the hosting program or the switcher's own password,
+    /// never a site token or a cue. The audit says who asked, not the address.
+    AddressWhole {
+        /// An input: its stream, file, picture, list, slideshow, title or filters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<InputRef>,
+        /// A saved destination's id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<String>,
+        /// A running stream's id (a backup has its own).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Option<u64>,
+        /// A cue of the show, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<u64>,
+        /// A saved title template's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        /// Which address, where the place has several: its JSON pointer there, as
+        /// `/source/title/data/from`, `/filters/0/file` or `/media/list/items/2/path` in an
+        /// input, `/backup` in a destination, `/actions/0/body/url` in a cue, `/data/from`
+        /// in a template. Without it, an error lists them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
     /// Adds an independent mix (§S.15); answers its id.
     AddMix {
         /// Its size: `WxH`, `1080p`, `2160p`… (or give width and height).

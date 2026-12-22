@@ -1,4 +1,3 @@
-
 /// A desk's snapshot by OSC to an IPv6 address goes out (it was sent from an IPv4
 /// socket, which can't send there).
 #[test]
@@ -240,6 +239,7 @@ fn mixer_actions_by_desk_or_address() {
     assert!(Action::from_json(&ok).is_ok());
     // A cue can't run an administrator's command.
     for c in [
+        "address_whole",
         "destination_save",
         "destination_remove",
         "cue_go",

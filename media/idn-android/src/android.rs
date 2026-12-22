@@ -120,6 +120,9 @@ struct Inner {
     shown_since: bool,
     /// Waiting for a keyframe to start on (after a reset or an overflow).
     need_key: bool,
+    /// That wait is for the first keyframe since the Surface came back: the pictures up to
+    /// it couldn't have been shown, and don't count as dropped.
+    coming_back: bool,
     /// The feed's latest keyframe (its codec, size, access unit): a thumbnail's picture
     /// where the screen can't be read back.
     last_key: Option<(Codec, (u32, u32), Vec<u8>)>,
@@ -165,9 +168,11 @@ impl Video {
                     g.need_key = true;
                 }
             }
-            (None, Some(_)) => {
+            (None, _) => {
                 g.open = None;
+                g.waiting.clear();
                 g.need_key = true;
+                g.coming_back = true;
             }
             _ => {}
         }
@@ -397,14 +402,19 @@ impl VideoOut for Video {
     fn frame(&mut self, v: &CompressedVideo) -> io::Result<()> {
         let mut g = self.0.lock_ok();
         if g.window.is_none() {
-            g.dropped += 1;
+            // (Not dropped: nothing to show it on, `has_surface`.)
+            g.need_key = true;
+            g.coming_back = true;
             return Ok(());
         }
         if g.need_key && !v.keyframe {
-            g.dropped += 1;
+            if !g.coming_back {
+                g.dropped += 1;
+            }
             return Ok(());
         }
         g.need_key = false;
+        g.coming_back = false;
         if v.keyframe {
             g.last_key = Some((v.codec, (v.header.width, v.header.height), v.data.clone()));
         }
@@ -463,7 +473,12 @@ impl VideoOut for Video {
         g.open = None;
         g.waiting.clear();
         g.need_key = false;
+        g.coming_back = false;
         g.last_key = None;
+    }
+
+    fn has_surface(&self) -> bool {
+        self.0.lock_ok().window.is_some()
     }
 
     fn counts(&self) -> (u64, u64, u64) {

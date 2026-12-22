@@ -13,6 +13,7 @@ use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
+use idn_open_protocol::color::{ColorConfig, Matrix};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::sync::Arc;
@@ -182,6 +183,8 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                     o.set_alpha(p.alpha);
                     *has_alpha = p.alpha;
                 }
+                // An interlaced picture is a whole frame here and goes on as its two fields.
+                o.set_interlaced(p.interlaced);
                 let o = &*o;
                 let (mut y, mut cb, mut cr, a) =
                     uyvy_to_planes(&p.uyvy, p.width, p.height, p.alpha);
@@ -371,6 +374,16 @@ impl Anchor {
     }
 }
 
+/// The colour matrix a picture's OMT frame is marked with: the picture's own, BT.709
+/// unless its source says otherwise, whatever its size. OMT knows no BT.2020: marked as
+/// the nearer, BT.709.
+fn omt_matrix(rgb: &ColorConfig) -> u16 {
+    match rgb.matrix {
+        Matrix::Bt601 => 601,
+        Matrix::Bt709 | Matrix::Bt2020 => 709,
+    }
+}
+
 /// An IDN source as an OMT source, until `until`.
 fn send(
     src: &str,
@@ -401,8 +414,13 @@ fn send(
     while Instant::now() < until {
         match input.recv(Duration::from_millis(200)) {
             Some(InputEvent::Video(v)) => {
-                let p = &v.picture;
-                let (w, h) = (p.width & !1, p.height);
+                let matrix = omt_matrix(&v.rgb);
+                let (header, p) = (v.header, v.picture);
+                // (A whole frame, its fields woven, as OMT carries it.)
+                let interlaced = header.interlaced();
+                // (Two fields of the same height: an odd line over has no pair.)
+                let h = if interlaced { p.height & !1 } else { p.height };
+                let w = p.width & !1;
                 if p.planes.len() < 3 || w < 16 || h < 16 {
                     continue;
                 }
@@ -410,15 +428,16 @@ fn send(
                     .then(|| p.planes.get(3))
                     .flatten();
                 let mut uyvy = to_uyvy(p.fourcc, &p.planes, a, w, h);
-                let rate = (v.header.frame_rate_n.max(1), v.header.frame_rate_d.max(1));
+                let rate = (header.frame_rate_n.max(1), header.frame_rate_d.max(1));
+                tx.set_color_space(Some(matrix));
                 if let Err(e) = tx.send_video(
                     &mut uyvy,
                     w,
                     h,
                     rate,
                     a.is_some(),
-                    false,
-                    v.header.timestamp,
+                    interlaced,
+                    header.timestamp,
                 ) {
                     failed.log(&format!("idn-omt: {e}"), "pictures not sent");
                 }
@@ -442,6 +461,19 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_marked_with_its_own_matrix() {
+        let with = |matrix| {
+            omt_matrix(&ColorConfig {
+                matrix,
+                ..Default::default()
+            })
+        };
+        assert_eq!(omt_matrix(&ColorConfig::default()), 709);
+        assert_eq!(with(Matrix::Bt601), 601);
+        assert_eq!(with(Matrix::Bt2020), 709);
+    }
 
     /// 30 fps from the sender (100 ns units), arriving here (ns) `jitter` late.
     const FRAME_TS: i64 = 333_333;
@@ -483,7 +515,10 @@ mod tests {
         assert_eq!(a.moment(1 + 100_000_000 + 2 * FRAME_TS, arrived), arrived);
         // And counted from there.
         assert_eq!(
-            a.moment(1 + 100_000_000 + 3 * FRAME_TS, arrived + FRAME_NS + 5_000_000),
+            a.moment(
+                1 + 100_000_000 + 3 * FRAME_TS,
+                arrived + FRAME_NS + 5_000_000
+            ),
             arrived + FRAME_NS
         );
         // A gap in the sender's timestamps of more than 500 ms from where it arrives too.
@@ -531,7 +566,11 @@ mod tests {
             let arrived = BASE + n * 9_990_000;
             let m = a.moment(1 + n * 100_000, arrived);
             assert!(m <= arrived);
-            assert!(arrived - m < 1_000_000, "block {n}: {} ns early", arrived - m);
+            assert!(
+                arrived - m < 1_000_000,
+                "block {n}: {} ns early",
+                arrived - m
+            );
         }
     }
 
@@ -544,7 +583,10 @@ mod tests {
         let mut sound = Vec::new();
         for n in 0..400i64 {
             let ts = n * 100_000 + 50_000;
-            sound.push((ts, a.moment(ts, BASE + n * 10_000_000 + 5_000_000 + 2_000_000)));
+            sound.push((
+                ts,
+                a.moment(ts, BASE + n * 10_000_000 + 5_000_000 + 2_000_000),
+            ));
             if n % 4 == 0 {
                 let ts = 1 + n * 100_000;
                 let jitter = [0, 4_000_000, 2_000_000][(n / 4 % 3) as usize];

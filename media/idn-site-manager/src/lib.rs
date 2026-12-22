@@ -637,6 +637,7 @@ impl SiteManagerPanel {
             ds_port,
             sessions: Sessions::new(Duration::from_secs(12 * 3600)),
             password_seen: Mutex::new(std::fs::read(dir.join(PASSWORD_FILE)).ok()),
+            admin_tokens_owed: Mutex::new(false),
             marks_said: Mutex::default(),
             logins: Arc::new(Logins::default()),
             log: Mutex::new(VecDeque::new()),
@@ -824,6 +825,9 @@ struct State {
     /// When the password file was last seen changed: the Node sets the site password in
     /// it too (its settings), and the sessions went on.
     password_seen: Mutex<Option<Vec<u8>>>,
+    /// The administrator's tokens still to be withdrawn after a change of the password
+    /// ([`State::withdraw_admin_tokens_owed`]).
+    admin_tokens_owed: Mutex<bool>,
     /// What went wrong at the last look at what the command line left
     /// ([`State::follow_command_line`]), as said.
     marks_said: Mutex<String>,
@@ -953,11 +957,12 @@ impl State {
         let mut seen = self.password_seen.lock_ok();
         if *seen != now {
             *seen = now;
-            drop(seen);
             // A reset from the command line that keeps the administrator's tokens
             // (`set_password_choosing`): nobody signed out, nothing withdrawn; the new
             // hash remembered, so the next start doesn't take it for a change.
             if admin_tokens_kept(&self.dir, self.log_name.as_deref()) {
+                drop(seen);
+                *self.admin_tokens_owed.lock_ok() = false;
                 users::remember_site_password(
                     self.settings.store(),
                     &self.dir,
@@ -965,19 +970,42 @@ impl State {
                 );
                 return;
             }
+            // (Under `seen`: a request that comes meanwhile waits until they are ended.)
             self.sessions.end_all();
+            drop(seen);
             // The site password is the built-in administrator's: their engine tokens end
             // too (idn-site-manager.md §SM.3.5), the first password set included (it was read at the start).
-            // (Not written: said in the log.) Withdrawn, the hash is remembered as seen: the
-            // next start doesn't withdraw them again (`users::follow_site_password`).
-            if self.withdraw_tokens(users::ADMIN).is_ok() {
-                users::remember_site_password(
-                    self.settings.store(),
-                    &self.dir,
-                    self.log_name.as_deref(),
-                );
+            // (Not written: said in the log, and tried again at each look at what the
+            // command line left, until it is.)
+            *self.admin_tokens_owed.lock_ok() = true;
+            if let Err(e) = self.withdraw_admin_tokens_owed() {
+                self.log(&format!("panel: {e}"));
             }
         }
+    }
+
+    /// The administrator's tokens withdrawn, when a change of the password still owes it.
+    /// Withdrawn, the hash is remembered as seen: the next start doesn't withdraw them
+    /// again (`users::follow_site_password`). `Err`: not written, the tokens still good
+    /// and still owed. (The sessions were ended at the change: never again here, or nobody
+    /// could sign in while the withdrawal fails.)
+    fn withdraw_admin_tokens_owed(&self) -> Result<(), String> {
+        let mut owed = self.admin_tokens_owed.lock_ok();
+        if *owed {
+            tokens::withdraw_on(&self.authority, &self.dir, users::ADMIN).map_err(|e| {
+                format!(
+                    "the site password was changed, but the administrator's tokens weren't \
+                     withdrawn (tried again): {e}"
+                )
+            })?;
+            *owed = false;
+            users::remember_site_password(
+                self.settings.store(),
+                &self.dir,
+                self.log_name.as_deref(),
+            );
+        }
+        Ok(())
     }
 
     /// What the command line left for the running Site Manager (`admin-password`,
@@ -986,7 +1014,8 @@ impl State {
     /// revoked from their notes ([`tokens::apply_revoke_notes`]); then, either way, the
     /// password file followed as any change ([`Self::sessions_follow_password`]: a reset
     /// written straight into this folder has the same hash as its note, and is followed
-    /// all the same), and the folder's file of tokens to revoke acted on
+    /// all the same), a withdrawal of the administrator's tokens that failed before tried
+    /// again, and the folder's file of tokens to revoke acted on
     /// ([`tokens::apply_pending_revokes`]). A file read and a look for another; in
     /// Postgres one query of the notes. What went wrong said once until it changes.
     fn follow_command_line(&self) {
@@ -1009,6 +1038,9 @@ impl State {
             wrong.push(e.to_string());
         }
         self.sessions_follow_password();
+        if let Err(e) = self.withdraw_admin_tokens_owed() {
+            wrong.push(e);
+        }
         let say = |line: String| self.log_named(&format!("site manager: {line}"));
         if notes
             .iter()

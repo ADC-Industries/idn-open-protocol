@@ -830,7 +830,8 @@ impl Handle {
     /// This machine's offline desk (idn-mixer.md §M.33): a desk on a recording, started
     /// by the Node as its own process, stopped, or told. `ask`: `{"recording": NAME |
     /// library item id | "path": FOLDER, "start": true, "card_out"?, "block"?, "name"?}`
-    /// starts it, `{"start": false}` stops it, `{}` tells how it is. The answer:
+    /// starts it, `{"start": false}` stops it, `{"discard": FOLDER | "all"}` removes for
+    /// good the work the answer's `unsent` lists, `{}` tells how it is. The answer:
     /// `{"state": "none" | "fetching" | "running" | "failed", …}`; running: its API's
     /// `port` on this machine, and `lan_port`, `address` and `key` for another machine
     /// (the key is that run's password for `POST /api/v1/login`; the site's desk tokens

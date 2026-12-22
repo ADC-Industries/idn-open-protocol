@@ -467,6 +467,9 @@ pub struct Stream {
     pub reconnects: u64,
     pub dropped: u64,
     pub skipped_pictures: u64,
+    /// A recording: times its file was ended and a new one begun because the disk couldn't
+    /// keep up; what came between the two files is missing.
+    pub disk_cuts: u64,
     pub paused: bool,
     pub adaptive: bool,
     pub target_kbps: f64,

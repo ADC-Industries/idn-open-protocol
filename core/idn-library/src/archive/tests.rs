@@ -105,6 +105,11 @@ impl Bucket for Mem {
     }
 }
 
+/// The key item `id` is archived under from `Sunday/clip.mp4`.
+fn clip_key(id: &str) -> String {
+    format!("Lib/Sunday/clip ({id}).mp4")
+}
+
 const SECRET: &str = "never-shown-secret-0123456789";
 
 /// An S3 store at `endpoint` with bucket `bucket`, signed in with [`SECRET`].
@@ -191,9 +196,9 @@ fn an_archived_item_keeps_its_entry_and_side_files() {
     let (_, seq, _) = s.changes(0, Duration::ZERO);
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
-    assert!(mem.has("Lib/Sunday/clip.mp4"));
-    assert_eq!(mem.objects.lock_ok()["Lib/Sunday/clip.mp4"], bytes);
-    assert_eq!(mem.types.lock_ok()["Lib/Sunday/clip.mp4"], "video/mp4");
+    assert!(mem.has(&clip_key(&id)));
+    assert_eq!(mem.objects.lock_ok()[&clip_key(&id)], bytes);
+    assert_eq!(mem.types.lock_ok()[&clip_key(&id)], "video/mp4");
     assert!(
         !s.dir().join("Sunday/clip.mp4").exists(),
         "gone from the folder"
@@ -233,7 +238,7 @@ fn an_archived_item_keeps_its_entry_and_side_files() {
     // A move changes its place, not its object.
     let path = s.move_item(&id, "Archive", None).unwrap().path;
     assert_eq!(path, "Archive/clip.mp4");
-    assert!(mem.has("Lib/Sunday/clip.mp4"));
+    assert!(mem.has(&clip_key(&id)));
 }
 
 /// An archived item plays from the bucket through the library (ranges as asked; a link
@@ -316,7 +321,7 @@ fn a_restore_brings_the_file_back_and_goes_on_after_a_stop() {
         1_600_000_000
     );
     assert!(!s.item(&id).unwrap().archived);
-    assert!(!mem.has("Lib/Sunday/clip.mp4"), "the object deleted");
+    assert!(!mem.has(&clip_key(&id)), "the object deleted");
     // A look at the folder finds it as kept: no change, its SHA-256 kept.
     assert!(!s.rescan());
     assert!(s.item(&id).unwrap().sha256.is_some());
@@ -390,6 +395,45 @@ fn the_rule_archives_only_what_it_may() {
     s.archive_stop();
 }
 
+/// Another item archived from a place one was archived from before (moved since, or in the
+/// trash) gets an object of its own: each comes back as itself, and one leaving the trash
+/// for good takes only its own.
+#[test]
+fn an_item_archived_from_anothers_old_place_never_takes_its_object() {
+    let mem = Arc::new(Mem::default());
+    let (base, s, id, bytes) = library("lib-archive-same-place", &mem, 3000, None);
+    let go = AtomicBool::new(false);
+    s.archive_one(&id, &go).unwrap();
+    s.move_item(&id, "Archive", None).unwrap();
+    // Another file of the same name, at the place the first had.
+    let next = |byte: u8| -> (String, Vec<u8>) {
+        let src = base.join("clip.mp4");
+        let b = vec![byte; 3000];
+        std::fs::write(&src, &b).unwrap();
+        let e = s.import(&src, "Sunday", false).unwrap();
+        assert_eq!(e.path, "Sunday/clip.mp4");
+        (e.id, b)
+    };
+    let (second, second_bytes) = next(2);
+    s.archive_one(&second, &go).unwrap();
+    // That one deleted, a third there: archived too.
+    s.delete(&second, "test", None).unwrap();
+    let (third, third_bytes) = next(3);
+    s.archive_one(&third, &go).unwrap();
+    assert_eq!(mem.objects.lock_ok().len(), 3);
+    // The second leaves the trash for good, with its own object alone.
+    s.index.lock_ok().trash.get_mut(&second).unwrap().at = 1;
+    s.delete_due();
+    assert!(!mem.has(&clip_key(&second)));
+    assert_eq!(mem.objects.lock_ok().len(), 2);
+    assert_ne!(second_bytes, third_bytes);
+    for (i, want) in [(&id, &bytes), (&third, &third_bytes)] {
+        s.restore_one(i, &go).unwrap();
+        assert_eq!(&std::fs::read(s.path_of(i).unwrap()).unwrap(), want);
+    }
+    assert!(mem.objects.lock_ok().is_empty());
+}
+
 /// Deleted: into the trash with its object kept; once the trash's days are up the object
 /// goes, then the entry. A bucket that refuses the delete is tried its times, counted,
 /// and the object left.
@@ -399,16 +443,16 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     let (base, s, id, _) = library("lib-archive-delete", &mem, 3000, None);
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
     s.delete(&id, "test", None).unwrap();
-    assert!(mem.has("Lib/Sunday/clip.mp4"), "kept for the trash's days");
+    assert!(mem.has(&clip_key(&id)), "kept for the trash's days");
     s.delete_due();
-    assert!(mem.has("Lib/Sunday/clip.mp4"));
+    assert!(mem.has(&clip_key(&id)));
     // Restored from the trash: archived still, at its place.
     let e = s.restore(&id).unwrap();
     assert!(e.archived.is_some());
     s.delete(&id, "test", None).unwrap();
     s.index.lock_ok().trash.get_mut(&id).unwrap().at = 1;
     s.delete_due();
-    assert!(!mem.has("Lib/Sunday/clip.mp4"));
+    assert!(!mem.has(&clip_key(&id)));
     assert!(s.index.lock_ok().trash.is_empty());
 
     // Refused: tried 3 times, then left and counted.
@@ -420,7 +464,10 @@ fn a_deleted_archived_item_goes_from_the_bucket_after_the_trash_days() {
     for _ in 0..3 {
         s.delete_due();
     }
-    assert!(mem.has("Lib/Sunday/other.mp4"), "left in the bucket");
+    assert!(
+        mem.has(&format!("Lib/Sunday/other ({other}).mp4")),
+        "left in the bucket"
+    );
     assert_eq!(s.archive_status()["delete_failed"], 1);
     assert!(s.index.lock_ok().trash.is_empty());
 }
@@ -641,9 +688,18 @@ fn settings_are_checked_and_the_secret_never_shown() {
             prefix: "/site-a/".into(),
             ..settings()
         }
-        .key_for("Main/Lib", "Sunday/a.mp4"),
-        "site-a/Main_Lib/Sunday/a.mp4"
+        .key_for("Main/Lib", "Sunday/a.mp4", "00ff", false),
+        "site-a/Main_Lib/Sunday/a (00ff).mp4"
     );
+    // The id before the ending; a recording's after its whole name; a name too long cut,
+    // the id and the ending kept.
+    let key = |path: &str, recording| settings().key_for("Lib", path, "00ff", recording);
+    assert_eq!(key("README", false), "Lib/README (00ff)");
+    assert_eq!(key("a.b/.hidden", false), "Lib/a.b/.hidden (00ff)");
+    assert_eq!(key("Recordings/9.30", true), "Lib/Recordings/9.30 (00ff)");
+    let long = key(&format!("x/{}.wav", "é".repeat(125)), false);
+    let own = long.strip_prefix("Lib/x/").unwrap();
+    assert!(own.len() <= 230 && own.ends_with("é (00ff).wav"), "{own}");
 
     let mem = Arc::new(Mem::default());
     let (_base, s, _, _) = library("lib-archive-secret", &mem, 3000, None);
@@ -794,7 +850,7 @@ fn a_folder_destination_archives_and_restores_without_rclone() {
     s.set_archive(Some(set)).unwrap();
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
-    let object = dest.join(REMOTE_BUCKET).join("Lib/Sunday/clip.mp4");
+    let object = dest.join(REMOTE_BUCKET).join(clip_key(&id));
     assert_eq!(std::fs::read(&object).unwrap(), bytes);
     assert!(!s.dir().join("Sunday/clip.mp4").exists());
     assert!(s.item(&id).unwrap().archived);
@@ -862,7 +918,7 @@ fn an_open_brings_an_archived_item_back() {
     until_restored(&s, &id);
     let p = s.file_for(&peer(), &fetch).unwrap().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), bytes);
-    assert!(!mem.has("Lib/Sunday/clip.mp4"), "the object deleted");
+    assert!(!mem.has(&clip_key(&id)), "the object deleted");
 }
 
 /// Bigger than is brought back by itself: refused with `archived` (the application asks
@@ -936,13 +992,13 @@ fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
     for f in ["01 Vox.wav", "02 Keys.wav", "02 Keys part 2.wav"] {
-        let key = format!("Lib/Recordings/Sunday/{f}");
+        let key = format!("Lib/Recordings/Sunday ({id})/{f}");
         assert!(mem.has(&key), "{key}");
         assert_eq!(mem.types.lock_ok()[&key], "audio/wav");
         assert!(!dir.join(f).exists(), "{f} gone from the folder");
     }
     assert_eq!(
-        mem.objects.lock_ok()["Lib/Recordings/Sunday/01 Vox.wav"],
+        mem.objects.lock_ok()[&format!("Lib/Recordings/Sunday ({id})/01 Vox.wav")],
         vox
     );
     for f in [
@@ -952,7 +1008,7 @@ fn an_archived_recording_keeps_its_small_files_and_comes_back_on_open() {
     ] {
         assert!(dir.join(f).exists(), "{f} kept");
     }
-    assert!(!mem.has("Lib/Recordings/Sunday/01 Vox.peaks"));
+    assert!(!mem.has(&format!("Lib/Recordings/Sunday ({id})/01 Vox.peaks")));
     // A look at the folder keeps it as it was.
     s.rescan();
     let it = s.item(&id).unwrap();

@@ -121,6 +121,9 @@ impl Console {
         let (chain, index) = self.chain_of(v)?;
         let param = v["param"].as_u64().ok_or("param: the parameter's id")? as u32;
         let value = v["value"].as_f64().ok_or("value: a number")?;
+        if self.shared.render.running() {
+            return Err(super::render::BUSY.into());
+        }
         if self
             .shared
             .plugins

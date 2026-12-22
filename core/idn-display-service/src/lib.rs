@@ -891,6 +891,7 @@ impl Service {
                 s.gave_up,
                 s.routed_to.clone(),
                 s.stats.source_size,
+                s.stats.sound_card.clone(),
             )
         };
         let moved = key(&before) != key(&st);

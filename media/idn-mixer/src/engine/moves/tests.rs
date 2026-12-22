@@ -253,6 +253,45 @@ fn an_export_plays_the_moves() {
     assert!(late > 0.02, "the last half second: {late}");
 }
 
+/// While an export plays the moves on the desk, what is saved (the desk's file, a
+/// snapshot) is the desk's own: a crash then doesn't leave it as the moves had it.
+#[test]
+fn the_desk_saved_during_an_export_is_its_own() {
+    let root = TempDir::new("mixer-moves-export-saved");
+    let rate = 48_000u32;
+    let dir = recording(root.path(), "Service", rate);
+    let lines = [
+        json!({"at": 0, "rate": rate, "base": "desk.json"}),
+        json!({"at": rate, "set": {"channels": {"0": {"fader": -60.0}}}}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(dir.join(mv::FILE), text).unwrap();
+    let state = root.path().join("state");
+    let c = Console::start_offline(OfflineConfig {
+        recording: dir.clone(),
+        state_dir: Some(state.clone()),
+        exports: Some(root.path().join("exports")),
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let fader = || c.settings().channels[0].fader;
+    let x = ExportMoves::start(&c.shared, &dir, 2 * u64::from(rate), None).unwrap();
+    assert_eq!(fader(), -60.0, "as the moves have it");
+    save_desk(&c.shared, &mut SavedDesk::default());
+    let saved: Settings =
+        serde_json::from_slice(&std::fs::read(state.join(DESK_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.channels[0].fader, 0.0);
+    c.snapshot_save("Now").unwrap();
+    assert_eq!(
+        c.shared.snapshots.lock_ok()["Now"].channels[0].fader,
+        0.0,
+        "a snapshot too"
+    );
+    drop(x);
+    assert_eq!(fader(), 0.0, "given back");
+}
+
 /// A mix version over the recorded moves: channel 1's fader held at −6 dB from 0.5 s to
 /// 1.5 s over the recorded move to −60 dB at 1 s, then the recorded moves again. The
 /// recorded moves' file is not written. A recording being made is mixed in a version

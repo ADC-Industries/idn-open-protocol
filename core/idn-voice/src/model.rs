@@ -265,6 +265,10 @@ pub struct Settings {
     /// never). 0–3600, default 30.
     #[serde(default = "thirty")]
     pub sos_realert_s: u32,
+    /// After a restart, an SOS nobody acknowledged is open again when its last press is
+    /// at most this old, hours (0: none are). 0–720, default 24.
+    #[serde(default = "d_sos_restore")]
+    pub sos_restore_h: u32,
     /// A talk that brings no sound for this long ends (a talker whose link dropped),
     /// seconds. 1–60, default 3.
     #[serde(default = "d_silence")]
@@ -386,6 +390,9 @@ fn d_code_hours() -> u32 {
 fn d_enrol() -> u32 {
     5
 }
+fn d_sos_restore() -> u32 {
+    24
+}
 fn d_enrol_all() -> u32 {
     60
 }
@@ -505,6 +512,7 @@ impl Settings {
         within("frame_budget_mb", self.frame_budget_mb, 8, 4096)?;
         within("sos_merge_s", self.sos_merge_s, 0, 60)?;
         within("sos_realert_s", self.sos_realert_s, 0, 3600)?;
+        within("sos_restore_h", self.sos_restore_h, 0, 720)?;
         within("talk_silence_s", self.talk_silence_s, 1, 60)?;
         within("talk_first_s", self.talk_first_s, 1, 120)?;
         let range = |h: H::Setting, v: u32| within(h.name, v, h.min, h.max);
@@ -1095,6 +1103,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"keep_days": 7, "dispatch": []}"#).unwrap();
         assert_eq!(s.keep_days, 7);
         assert_eq!(s.resume_s, 120);
+        assert_eq!(s.sos_restore_h, 24);
         assert!(s.store_forward);
         assert_eq!(s.store_forward_s, 30);
         assert_eq!((s.jitter_start_ms, s.jitter_max_ms), (200, 2000));

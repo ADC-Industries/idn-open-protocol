@@ -459,3 +459,68 @@ fn a_title_shows_its_data_a_row_at_a_time() {
     .unwrap();
     wait("error", &|d| d["error"].is_string());
 }
+
+/// An address that takes the connection and never answers holds up nothing but its own
+/// title, which says so once its time is up: another title's data comes meanwhile.
+#[test]
+fn a_data_source_that_never_answers_holds_up_no_other() {
+    use idn_switcher::title::Title;
+    let dir = idn_common::testing::TempDir::new("idn-data-slow");
+    let csv = dir.join("people.csv");
+    std::fs::write(&csv, "Name\nSam\n").unwrap();
+    // (Its connections wait in the listener, never taken.)
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let sw = Switcher::start(SwitcherConfig {
+        name: "SlowData".into(),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        data_access: idn_switcher::data::Access {
+            dirs: vec![dir.to_path_buf()],
+            local: true,
+        },
+        data_timeout: Duration::from_secs(4),
+        ..Default::default()
+    })
+    .unwrap();
+    let title = |label: &str, from: String| {
+        let id = sw.add_input(label, Source::Title).unwrap();
+        sw.set_title(
+            id,
+            Title::from_json(&serde_json::json!({
+                "layers": [{"type": "text", "text": "{Name}"}],
+                "data": {"from": from, "every": 5},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        id
+    };
+    let data = |id: u32| {
+        sw.state()["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap()["data"]
+            .clone()
+    };
+    let slow = title(
+        "Slow",
+        format!("http://{}/x.csv", silent.local_addr().unwrap()),
+    );
+    // (Its read is under way.)
+    std::thread::sleep(Duration::from_millis(600));
+    let quick = title("Quick", csv.display().to_string());
+    wait_until(Duration::from_secs(3), || data(quick)["rows"] == 1);
+    assert_eq!(data(quick)["rows"], 1, "{}", data(quick));
+    assert!(!data(slow)["error"].is_string(), "{}", data(slow));
+    wait_until(Duration::from_secs(8), || data(slow)["error"].is_string());
+    let error = data(slow)["error"].clone();
+    assert!(
+        error.as_str().is_some_and(|e| e.contains("no answer")),
+        "{error}"
+    );
+}

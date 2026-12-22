@@ -695,7 +695,10 @@ pub(super) fn look(sh: &Shared) -> Look {
     });
     // (The disk asked with the recorder let go.)
     if let Some(r) = &mut l.record {
-        r.free = idn_open_protocol::diag::free_space(std::path::Path::new(&r.path));
+        r.free = idn_open_protocol::diag::free_space_seen(
+            std::path::Path::new(&r.path),
+            std::time::Duration::from_secs(2),
+        );
     }
     let cards = sh.cards_status.lock_ok().clone();
     if let Some(st) = cards.map(|c| c.lock_ok().clone()) {

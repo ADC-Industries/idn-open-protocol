@@ -268,7 +268,7 @@ impl Sender {
             clients,
             stop,
             departing,
-            color_info,
+            color_info: Mutex::new(color_info),
             metadata,
             identify_in,
             identify_out: std::sync::OnceLock::new(),

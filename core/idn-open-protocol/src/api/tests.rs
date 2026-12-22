@@ -411,3 +411,141 @@ fn a_lost_site_clocks_distance_runs_out_slowly() {
     assert_eq!(slewed(0, 5), 0);
     assert_eq!(slewed(2_000_000, -5), 2_000_000);
 }
+
+/// The luma of a line of [`woven_planes`]: the first field (even lines) dark, the second
+/// bright.
+fn field_luma(line: usize) -> u8 {
+    if line.is_multiple_of(2) { 60 } else { 180 }
+}
+
+/// A `w` × `h` 4:2:2 picture of two woven fields.
+fn woven_planes(w: usize, h: usize) -> Arc<Vec<Plane>> {
+    let chroma = Plane {
+        width: w / 2,
+        height: h,
+        data: vec![128; w / 2 * h],
+    };
+    Arc::new(vec![
+        Plane {
+            width: w,
+            height: h,
+            data: (0..w * h).map(|i| field_luma(i / w)).collect(),
+        },
+        chroma.clone(),
+        chroma,
+    ])
+}
+
+fn send_woven(out: &Output, w: usize, h: usize, planes: &Arc<Vec<Plane>>) {
+    out.send_planes(PlanarFrame {
+        layout: Fourcc::Shq2,
+        width: w,
+        height: h,
+        planes: planes.clone(),
+        timestamp: None,
+        timecode: None,
+        audio: None,
+        coded: None,
+    })
+    .unwrap();
+}
+
+/// An interlaced output's pictures reach a receiver as two fields, each its own lines
+/// (`raw_fields`), that weave into the frame sent; progressive again once it says so.
+#[test]
+fn an_interlaced_output_sends_its_fields() {
+    use crate::input::{Input, InputConfig, InputEvent, weave_fields};
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Fields")).unwrap();
+    out.set_interlaced(true);
+    let input = Input::open(InputConfig {
+        raw_fields: true,
+        ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+    })
+    .unwrap();
+    let (w, h) = (64usize, 32usize);
+    let planes = woven_planes(w, h);
+    let (mut first, mut woven, mut whole) = (None, 0, false);
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end && !whole {
+        send_woven(&out, w, h, &planes);
+        while let Some(e) = input.recv(Duration::from_millis(30)) {
+            let InputEvent::Video(v) = e else { continue };
+            match v.header.field_id {
+                1 => first = Some(v.picture),
+                2 => {
+                    let Some(f1) = first.take() else { continue };
+                    assert_eq!((f1.height, v.picture.height), (h / 2, h / 2));
+                    let p = weave_fields(&f1, &v.picture).expect("the fields match");
+                    assert_eq!((p.width, p.height), (w, h));
+                    for (line, row) in p.planes[0].data.chunks(w).enumerate() {
+                        assert!(
+                            row[0].abs_diff(field_luma(line)) <= 4,
+                            "line {line}: {}",
+                            row[0]
+                        );
+                    }
+                    woven += 1;
+                    if woven == 3 {
+                        out.set_interlaced(false);
+                    }
+                }
+                _ => {
+                    assert!(woven >= 3, "a whole picture from an interlaced output");
+                    assert_eq!(v.picture.height, h);
+                    whole = true;
+                }
+            }
+        }
+    }
+    assert!(whole, "{woven} frames of two fields, then no whole picture");
+}
+
+/// An interlaced output's pictures reach a receiver whole by default, marked interlaced and
+/// with their colours, over the network and taken in-process alike.
+#[test]
+fn an_interlaced_output_is_received_as_whole_frames() {
+    use crate::input::{Input, InputConfig, InputEvent};
+    for local in [false, true] {
+        let publisher = Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = Output::new(&publisher, OutputConfig::new("Whole frames")).unwrap();
+        out.set_interlaced(true);
+        out.set_color(&crate::color::ColorConfig {
+            matrix: crate::color::Matrix::Bt601,
+            ..Default::default()
+        });
+        let input = Input::open(InputConfig {
+            local,
+            ..InputConfig::new(&format!("127.0.0.1:{}", out.port()))
+        })
+        .unwrap();
+        let (w, h) = (64usize, 32usize);
+        let planes = woven_planes(w, h);
+        let mut frames = 0;
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && frames < 3 {
+            send_woven(&out, w, h, &planes);
+            while let Some(e) = input.recv(Duration::from_millis(30)) {
+                let InputEvent::Video(v) = e else { continue };
+                assert_eq!((v.picture.width, v.picture.height), (w, h));
+                assert_eq!(v.header.height as usize, h);
+                assert!(v.header.interlaced(), "local {local}");
+                assert_eq!(v.color.matrix, "bt_601", "local {local}");
+                for (line, row) in v.picture.planes[0].data.chunks(w).enumerate() {
+                    let want = field_luma(line);
+                    assert!(row[0].abs_diff(want) <= 4, "line {line}: {}", row[0]);
+                }
+                frames += 1;
+            }
+        }
+        assert!(frames >= 3, "local {local}: {frames} frames");
+    }
+}

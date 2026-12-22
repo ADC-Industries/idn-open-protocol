@@ -26,6 +26,13 @@
 //! ([`Backup::run_now`]) is tried again once. A "now" or [`Backup::wake`] tries at once
 //! what waits (rclone that wouldn't start, a copy to try again).
 //!
+//! A run is held back (it fails, and the copy stays whole as it was) when the folder here
+//! has no files while its copy has some, or, with a copy of [`HOLD_BACK_MIN_FILES`] files
+//! or more, has none of those or lost more than [`Plan::hold_back_percent`] of them since:
+//! a disk that isn't mounted leaves an empty folder in its place. A file
+//! whose name a copy can't keep is passed over, the others copied, and named in the
+//! job's `warning`.
+//!
 //! A folder and an S3 store are copied to by this crate's own code ([`crate::own`]: no
 //! rclone program is started or needed); every other kind of remote through rclone. What
 //! either leaves in the remote is the same, so a copy begun by one is carried on by the
@@ -56,6 +63,15 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(60);
 pub const RETRY_MOST: Duration = Duration::from_secs(15 * 60);
 /// How many times a copy asked for now is tried again after failing.
 const NOW_RETRIES: u32 = 1;
+/// The share of a copy's files (percent) that may be gone here at once before a run is
+/// held back, unless the plan says another ([`Plan::hold_back_percent`]).
+pub const HOLD_BACK_PERCENT: u32 = 50;
+/// A copy of fewer files than this is held back only when the folder here has no files at
+/// all: in a folder of one or two files, each replaced under a new name, all of them are
+/// gone at every run.
+pub const HOLD_BACK_MIN_FILES: usize = 10;
+/// Files passed over that a job's warning names, at most (the others are counted).
+const NAMED_MOST: usize = 5;
 /// The longest a machine's name is kept in its folder's name.
 const NAME_MOST: usize = 60;
 
@@ -97,6 +113,11 @@ pub struct Plan {
     pub limit: String,
     /// Days files deleted or replaced here are kept in the remote's `removed`.
     pub keep_days: u32,
+    /// A run is held back when more than this share (percent, 1–100) of the files a
+    /// job's copy has are gone here at once, or all of them, the copy having
+    /// [`HOLD_BACK_MIN_FILES`] or more; 0, or a smaller copy: only when the folder here has
+    /// no files at all. [`HOLD_BACK_PERCENT`] when not set.
+    pub hold_back_percent: u32,
 }
 
 impl Plan {
@@ -105,7 +126,8 @@ impl Plan {
     pub fn to_json(&self) -> Value {
         json!({"remote": self.remote.to_json(), "folder": self.folder,
             "machine": self.machine, "from_hour": self.from_hour, "to_hour": self.to_hour,
-            "limit": self.limit, "keep_days": self.keep_days})
+            "limit": self.limit, "keep_days": self.keep_days,
+            "hold_back_percent": self.hold_back_percent})
     }
 
     /// From [`Plan::to_json`]'s form, with no jobs.
@@ -120,6 +142,12 @@ impl Plan {
         let keep_days = v["keep_days"].as_u64().unwrap_or(30);
         if !(1..=3650).contains(&keep_days) {
             return Err("keep_days: 1 to 3650".into());
+        }
+        let hold_back = v["hold_back_percent"]
+            .as_u64()
+            .unwrap_or(u64::from(HOLD_BACK_PERCENT));
+        if hold_back > 100 {
+            return Err("hold_back_percent: 0 to 100".into());
         }
         let limit = v["limit"].as_str().unwrap_or("").trim().to_owned();
         if !crate::rc::limit_ok(&limit) {
@@ -138,6 +166,7 @@ impl Plan {
             to_hour: hour("to_hour", 5)?,
             limit,
             keep_days: keep_days as u32,
+            hold_back_percent: hold_back as u32,
         })
     }
 
@@ -168,6 +197,7 @@ impl Default for Plan {
             to_hour: 5,
             limit: String::new(),
             keep_days: 30,
+            hold_back_percent: HOLD_BACK_PERCENT,
         }
     }
 }
@@ -306,8 +336,9 @@ pub struct JobState {
     pub files: u64,
     /// When it is tried again after failing (Unix seconds; 0 not waiting).
     pub retry_at: u64,
-    /// What the last run that ended at the end of its hours leaves to be done about
-    /// ("" nothing): a file cut off there, too large for the hours at the speed it took.
+    /// What the last run that finished, or ended at the end of its hours, leaves to be
+    /// done about ("" nothing): files passed over because a copy can't keep their names
+    /// (named), a file cut off by the hours, too large for them at the speed it took.
     pub warning: String,
     /// The last run was stopped by the end of its hours: the next round takes it after
     /// the others.
@@ -547,7 +578,7 @@ fn day_before(y: i32, m: u8, d: u8) -> (i32, u8, u8) {
 /// Why a copy ended without finishing.
 enum Fail {
     /// Its hours ended: it goes on the next night; what that leaves to be done about
-    /// ("" nothing).
+    /// ("" nothing: [`JobState::warning`]).
     Hours(String),
     /// The copy is being stopped (its plan changed, the program ends).
     Stopped,
@@ -738,11 +769,14 @@ fn run(
         let js = &mut st.jobs[i];
         js.running = false;
         match result {
-            Ok(()) => {
+            Ok(warning) => {
                 js.last_ok = idn_common::epoch::secs();
                 js.last_error.clear();
                 js.failed_at = 0;
-                js.warning.clear();
+                if !warning.is_empty() {
+                    idn_open_protocol::log::log(&format!("backup: {}: {warning}", job.name));
+                }
+                js.warning = warning;
                 js.cut_off = false;
                 js.done_night = key.clone();
                 js.retry = None;
@@ -826,7 +860,8 @@ impl Engine {
         }
     }
 
-    /// One folder copied ([`copy`], [`copy_own`]).
+    /// One folder copied ([`copy`], [`copy_own`]): what is to be done about ("" nothing:
+    /// [`JobState::warning`]).
     #[allow(clippy::too_many_arguments)]
     fn copy(
         &self,
@@ -839,11 +874,12 @@ impl Engine {
         i: usize,
         stop: &AtomicBool,
         run_now: bool,
-    ) -> Result<(), Fail> {
+    ) -> Result<String, Fail> {
         match self {
-            Engine::Program(r, member) => {
-                copy(r, member, plan, job, folder, stamp, state, i, stop, run_now)
-            }
+            Engine::Program(r, member) => copy(
+                r, member, work, plan, job, folder, stamp, state, i, stop, run_now,
+            )
+            .map(|()| String::new()),
             Engine::Own {
                 place,
                 limit,
@@ -908,7 +944,8 @@ fn sent_file(work: &Path, remote: &Remote, base: &str) -> PathBuf {
 }
 
 /// One folder copied by this crate's own code ([`own::sync`]), until done, failed,
-/// stopped or out of its hours; busy (`member`'s share of the speed) meanwhile.
+/// stopped or out of its hours; busy (`member`'s share of the speed) meanwhile. What it
+/// passed over is the warning it ends with ("" nothing).
 #[allow(clippy::too_many_arguments)]
 fn copy_own(
     place: &dyn own::Place,
@@ -923,7 +960,7 @@ fn copy_own(
     i: usize,
     stop: &AtomicBool,
     run_now: bool,
-) -> Result<(), Fail> {
+) -> Result<String, Fail> {
     if !job.source.is_dir() {
         return Err(Fail::Failed(io::Error::new(
             io::ErrorKind::NotFound,
@@ -946,6 +983,7 @@ fn copy_own(
     // Why it was ended at a look, and the file on its way then.
     let mut why: Option<Fail> = None;
     let mut slow_look = Instant::now();
+    let mut skipped = String::new();
     let done = own::sync(
         place,
         limit,
@@ -953,8 +991,12 @@ fn copy_own(
         &filter,
         &base,
         stamp,
+        plan.hold_back_percent,
         &mut sent,
         &mut |p| {
+            if skipped.is_empty() {
+                skipped = skipped_warning(&p.skipped);
+            }
             {
                 let mut st = state.0.lock_ok();
                 st.jobs[i].bytes = p.bytes;
@@ -1005,10 +1047,39 @@ fn copy_own(
         },
     );
     match done {
-        Ok(()) => Ok(()),
-        Err(own::End::Cut) => Err(why.unwrap_or(Fail::Stopped)),
+        Ok(()) => Ok(skipped),
+        Err(own::End::Cut) => Err(match why {
+            Some(Fail::Hours(cut)) if !cut.is_empty() && !skipped.is_empty() => {
+                Fail::Hours(format!("{cut}; {skipped}"))
+            }
+            Some(Fail::Hours(cut)) if cut.is_empty() => Fail::Hours(skipped),
+            other => other.unwrap_or(Fail::Stopped),
+        }),
         Err(own::End::Failed(e)) => Err(Fail::Failed(e)),
     }
+}
+
+/// The warning naming the files `skipped` by a copy because of their names (a folder's
+/// name ends in `/`); "" none.
+fn skipped_warning(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    // (A name may hold anything: a line break in it would break the log's line.)
+    let named: Vec<String> = skipped
+        .iter()
+        .take(NAMED_MOST)
+        .map(|n| n.replace(char::is_control, "\u{fffd}"))
+        .collect();
+    let more = match skipped.len() - named.len() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "not copied, because a copy can't keep the name (not UTF-8, or with a \\ in it): \
+         {}{more}; rename to have it copied",
+        named.join(", ")
+    )
 }
 
 /// The order jobs are taken in, by whether each was stopped by the end of its hours last
@@ -1118,11 +1189,13 @@ fn rest(state: &Shared, d: Duration, now_seen: u64, signal_seen: u64) {
 }
 
 /// One folder copied, until done, failed, stopped or out of its hours; its rclone busy
-/// (`member`'s share of the speed) meanwhile.
+/// (`member`'s share of the speed) meanwhile. The copy is listed first: rclone's own sync
+/// would move all of it away for a folder whose disk isn't there ([`own::hold_back`]).
 #[allow(clippy::too_many_arguments)]
 fn copy(
     r: &Rclone,
     member: &Member,
+    work: &Path,
     plan: &Plan,
     job: &Job,
     folder: &str,
@@ -1141,14 +1214,6 @@ fn copy(
     // A folder on a share that isn't mounted: no copy is started (one tried again after
     // the share dropped wrote onto the disk under it until the first look found out).
     plan.remote.mounted().map_err(Fail::Failed)?;
-    // (Its share of the speed given before it starts.)
-    let _busy = member.busy();
-    let started = r.call("sync/sync", &sync_params(plan, job, folder, stamp))?;
-    let id = started["jobid"].as_u64().ok_or_else(|| {
-        Fail::Failed(io::Error::other(format!(
-            "rclone didn't start the copy: {started}"
-        )))
-    })?;
     {
         let mut st = state.0.lock_ok();
         let js = &mut st.jobs[i];
@@ -1157,6 +1222,29 @@ fn copy(
         js.files = 0;
         js.retry_at = 0;
     }
+    let there = own::rc::RcPlace::new(r, &plan.remote, &work.join("reading"), stop);
+    own::hold_back(
+        &there,
+        &job.source,
+        &own::Filter::new(&job.exclude),
+        &plan.job_path(folder),
+        plan.hold_back_percent,
+    )
+    .map_err(|e| {
+        if stop.load(Ordering::Relaxed) {
+            Fail::Stopped
+        } else {
+            Fail::Failed(e)
+        }
+    })?;
+    // (Its share of the speed given before it starts.)
+    let _busy = member.busy();
+    let started = r.call("sync/sync", &sync_params(plan, job, folder, stamp))?;
+    let id = started["jobid"].as_u64().ok_or_else(|| {
+        Fail::Failed(io::Error::other(format!(
+            "rclone didn't start the copy: {started}"
+        )))
+    })?;
     let group = format!("job/{id}");
     // The largest file on its way at the last look.
     let mut flight: Option<InFlight> = None;

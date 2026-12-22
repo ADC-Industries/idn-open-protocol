@@ -87,6 +87,8 @@ export interface Transmission {
   end_ms: number;
   frames: number;
   handset?: string;
+  /** The recording's sound ends before the talk did (a full disk); left out otherwise. `end_ms` is where the sound ends. */
+  cut_short?: boolean;
 }
 
 export interface Sos {
@@ -616,6 +618,8 @@ export interface RecordingEntry {
   end_ms: number;
   duration_ms?: number;
   frames?: number;
+  /** The recording's sound ends before the talk did (a full disk); left out otherwise. `end_ms` is where the sound ends. */
+  cut_short?: boolean;
   /** The sound file's size, while it is there. */
   bytes?: number;
   /** A waveform summary for drawing before the sound is fetched. */

@@ -179,6 +179,15 @@ fn shrink(planes: &[Plane], w: usize, h: usize, k: usize) -> Option<(Vec<Plane>,
     Some((out, ow, oh))
 }
 
+/// The `field_id` of a whole frame handed over: two woven fields, or progressive.
+fn whole_field_id(interlaced: bool) -> u32 {
+    if interlaced {
+        VideoHeader::BOTH_FIELDS
+    } else {
+        0
+    }
+}
+
 /// An output's frame as the input's events: its picture (unless `picture` is false),
 /// then its sound (the channels `want` asks for).
 fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
@@ -206,7 +215,7 @@ fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
                 frame_rate_n: m.frame_rate.0,
                 frame_rate_d: m.frame_rate.1,
                 aspect_ratio: m.width as f32 / m.height.max(1) as f32,
-                field_id: 0,
+                field_id: whole_field_id(m.interlaced),
                 stream: 1,
                 timecode: m.timecode,
                 timestamp: m.timestamp,
@@ -293,7 +302,8 @@ fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
                 frame_rate_n: m.frame_rate.0,
                 frame_rate_d: m.frame_rate.1,
                 aspect_ratio: m.width as f32 / m.height.max(1) as f32,
-                field_id: 0,
+                // (Cut down, its lines are averaged over both fields.)
+                field_id: whole_field_id(m.interlaced && height == m.height),
                 stream: 1,
                 timecode: m.timecode,
                 timestamp: m.timestamp,

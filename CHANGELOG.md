@@ -35,6 +35,258 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.48-Beta83] — 2026-12-22 (pre-release)
+
+### Added
+
+- **Site Manager: how much of a cloud copy a run may move away.** `cloud_backup` takes
+  `hold_back_percent` (0–100, default 50). It is sent to every machine, and the status
+  shows it (`cloud.hold_back_percent`). The rule is under "Fixed".
+- **`Store::set_files_hold_back`.** The share of the state files that may be missing before
+  a Postgres store refuses to sync them (default 50; it counts from 10 files kept).
+- **Site Manager: Voice's own state in the health.** `GET /api/health` and the Node.js
+  binding's `health()` have `voice` (null while Voice isn't running): `store` (`waiting`,
+  `failing_since_ms`, `lost`), `settings_unread`, `set_aside` (`files`, `bytes`, `moved`),
+  `recordings_cut_short` and `problems` (`[{problem, level, text}]`: `voice_store_failing`,
+  `voice_entries_lost`, `voice_settings_unread`, `voice_files_set_aside`). It holds no
+  error's text; Voice's `GET /api/status` has it. The voice client's types have
+  `cut_short` on a recording.
+- **Offline desk: unsent work is told.** Every answer may carry `"unsent": [{"recording",
+  "folder", "files"}]`, and the Node emits the event `offline_desk_unsent`.
+- **Offline desk: unsent work can be discarded.** `{"discard": FOLDER}` (a `folder` from
+  `unsent`) or `{"discard": "all"}`, asked as a start or stop is, removes it for good. The
+  answer adds `"discarded"`, and the Node emits the event `offline_desk_discarded`.
+- **Gateway: settings for a slow disk.** `StreamSettings::file_buffer_mb`
+  (`gateway.file_buffer_mb`, default 256) and `StreamSettings::file_finish`
+  (`gateway.file_finish_s`, default 60 s); the site's options are checked as numbers.
+  `DestinationStatus::disk_cuts` and `Gateway::finishing()` are new.
+- **`shutdown::allow(time)`.** A program that finishes files in its stop hooks can ask for
+  more than the 2 s every program has after Ctrl+C or a service stop. The switcher asks
+  for 6 s. A second signal still ends the process at once.
+- **Display: sound card and background states.** `stats.sound_card` (`open`, `lost`,
+  `missing`), the problem `card_lost`, the state `hidden` and the events `hidden` and
+  `shown`.
+- **`Output::set_color` and `Output::set_interlaced`.** `set_color` changes the colours the
+  next pictures are described with. `set_interlaced` says that the pictures of
+  `send_planes` are whole frames of two woven fields; receivers on the network get them
+  field by field.
+- **`InputConfig::raw_fields`, `VideoHeader::interlaced()`, `InputStats::fields_unpaired`.**
+  See "Changed".
+- **Switcher: `address_whole` answers a masked address whole**, for example the stream key
+  of the switcher's own RTMP listener. Give `input`, `destination`, `stream`, `cue` or
+  `template`, and `at` where that has several addresses; the answer is `address`. Only this
+  machine, the hosting program and a login with the switcher's password may ask. A site
+  token is refused (403) and a cue can't run it. The audit says who asked, not the address.
+
+### Changed
+
+- **Errors name a web address by its scheme and host only** (`403 from https://host/…`),
+  so a failed download or update no longer says which file.
+- **Switcher: addresses are shown without their secrets.** The state, errors and logs show
+  `user:***@`, `token=***` and, for RTMP and RTMPS, `***` as the last part of the path.
+  This includes the switcher's own `rtmp://0.0.0.0/…` listener, so a panel can't show that
+  key from the state (`address_whole`, under "Added", answers it). An address sent back as
+  shown through `title`, `filters`, `list_items`, `title_template`, `show_set` or a cue
+  command is made whole again. Sent to `add_input` it stays masked, so send that the whole
+  address.
+- **`idn ingest` and `idn-codec ingest` take the address from `IDN_CODEC_INGEST_URL`**, not
+  the command line. Set the variable; an address given as an argument is refused.
+- **Cloud backup: a job's `warning` can be set after a run that finished**, and a run can
+  now fail because files are missing (see "Fixed"). Show both.
+- **Archived objects have new names**: `PREFIX/LIBRARY/FOLDER/NAME (ID).EXT`, a
+  recording's files `PREFIX/LIBRARY/PATH (ID)/FILE`. Items archived before keep their
+  names. Read an item's key from the library; don't build it from its path.
+- **Restore results have more in them.** `done` has `side_files`, and `owed` also counts
+  those not fetched yet. A trashed item counts as expected, and its trash entry gets a new
+  id when the copy's item takes its id back.
+- **Voice: status and settings say when the store fails.** `GET /api/status` has `store`,
+  `set_aside`, `recordings_cut_short` and `settings_error`. While the store fails a message
+  can be refused, and removing or protecting a recording answers 500. `POST /api/settings`
+  answers 409 over settings it can't read, unless `keep_days` and `listened_keep_days` are
+  both given.
+- **Voice: a talk source's talk can be ended with `no sound`**, as any other talk. Only an
+  IEM channel's feed goes on through silence.
+- **Node: a program can get an empty options document (version 0) and an empty directory**
+  just after joining or switching site, until the site sends its own. Take them as "nothing
+  yet".
+- **Site Manager: calls that could not read the store say so** (`down_open`, `retry_dead`,
+  `revoke_machine`, the update and rollback offers), where they said "no such machine".
+- **New fields in structs a program builds**: `idn_cloud::backup::Plan::hold_back_percent`,
+  and `VoiceConfig::writes` and `VoiceConfig::settings_retry`.
+- **Switcher: inputs may share a label**, and what is saved for an input is kept by its own
+  id, not its label. Saved layouts, filters, cameras, delays and setups from before this are
+  not read by label: set them again and save setups again. A command by label takes the
+  first match.
+- **Switcher: program settings are kept between runs.** After the switcher restarts itself
+  for a new `format`, program and preview come back. Any other start, also a restart your
+  program makes after `restart_needed`, starts black.
+- **Switcher: new `SwitcherConfig` fields** `data_timeout` (10 s) and `restart_within`
+  (60 s), and `SiteCommand::CloudBackup` has `hold_back_percent`. Use
+  `..Default::default()` or add the fields.
+- **Switcher: `camera.preset` can become null by itself**, and a removed recording can come
+  back in `streams` as `failed` until it is removed again.
+- **Sound desk: changes are refused while an export runs** (HTTP 409): desk settings, and
+  the edit lists of the recording being exported. Wait for `render_done`, or stop it with
+  `render_cancel`.
+- **Gateway: the text of `State::Retrying` for a lost encoder is `"no encoder"`**, no
+  longer `"no encoder: …"`. A live destination can now go to it and back. `StreamSettings`
+  and `DestinationStatus` have new fields.
+- **Display: `status.state` has a new value, `hidden`.** Handle it.
+- **An interlaced source is received as whole frames.** An input weaves the two fields and
+  hands over one frame with the first field's times, colours and metadata,
+  `header.interlaced()` true (`header.field_id` 3). Before, each field came as a picture of
+  half the height. Code that matches `field_id` 1 and 2 needs `InputConfig { raw_fields:
+  true, .. }`. A field whose other one was lost is left out.
+- `InputStats::video` counts an interlaced frame once, and `max_picture` limits the whole
+  frame. `idn recv` prints an interlaced source's frame size and `fields 1+2`.
+- **`Output::color_info` returns a value, not a reference.** A playlist's colour
+  description now changes from item to item: read it per picture.
+
+### Fixed
+
+- **A remote session still opening when remote support is turned off is refused** ("remote
+  support is off on this machine"), with unattended support on too.
+- **A withdrawal of the administrator's tokens that fails after a password reset is tried
+  again** every few seconds while the panel runs, not only at the next start.
+- **The HTTP client's errors name an address by its scheme and host only**
+  (`403 from https://host/…`): a feed's error, sent to every receiver, held the whole
+  address with any key in it. The same for a data feed's and a title source's errors.
+- **Switcher: passwords and keys in addresses are no longer shown** in the state, the
+  show's cues, errors, logs or labels made from an address, and a stream input's address is
+  no longer on its program's command line. Files that hold such addresses can be read only by the user
+  the switcher runs as.
+- **`idn ingest`: the stream's address, with its login and key, could be read by every user
+  of the machine**, was printed and was used in the source's name.
+- **A restored site's options reach machines that hold newer ones.** A restore raises the
+  options' version to at least the time in milliseconds (`options_version` jumps to a
+  13-digit number). Before, machines passed over the restored site's options until its
+  version caught up with the one they held, API keys and logins switched off among them.
+- **After a site switch, programs get the new site's options and directory whatever their
+  version**, an empty directory too, and an empty one when the site is left.
+- **A backup to the cloud is held back when most of a folder's files are gone at once.**
+  When the copy has 10 files or more and none of them is there, or more than
+  `hold_back_percent` (default 50) are missing, the run fails, sends nothing and moves
+  nothing away, so a disk that isn't mounted is not taken for deleted files. This holds for
+  rclone destinations too. Files moved to other folders don't count. With 0, or a copy of
+  fewer than 10 files, only a folder with no files at all is held back.
+- **One odd file name no longer stops a backup.** A file whose name a copy can't keep (not
+  UTF-8, or with a `\`) is passed over and named in the job's `warning`.
+- **Store on Postgres: a state folder that lost all or most of its files no longer removes
+  them from the database.** The sync refuses and says so. A folder with none of the kept
+  files is refused at any number; the share gone counts from 10 files kept.
+- **Site Manager: a message in the inbox is no longer lost when the store can't be read**
+  at that moment. Delivery waits and goes on from the same message.
+- **Site Manager: a site restored without its cloud key no longer takes the machines'
+  backup plans back.** The status (`cloud.sign_in_error`) and the event
+  `cloud_backup_sign_in_failed` ask for the remote to be set again.
+- **A machine with no backup plan can restore its copy.** The sign-in goes with the restore
+  request, is used for that restore only and is not kept. A folder that isn't there yet can
+  be restored.
+- **S3 listings with numeric XML entities are read right** (`Pastor&#39;s mix.wav`).
+- **An archived item never overwrites another's object.**
+- **A deleted item comes back from a restore as itself**, with its id, title, tags,
+  programs' data and sets; so does a moved one when replacing. What was in the trash stays
+  there under another id.
+- **Recordings come back from a restore as themselves**, and items with their transcripts,
+  thumbnails, preview copies and facts.
+- **Voice: a message, recording entry or SOS record that the store can't take is kept and
+  tried again**, over a restart too.
+- **Voice: a recording file without an entry is set aside, not deleted** (`rec/unlisted/`,
+  removed `keep_days` after that day).
+- **Voice: settings that can't be read no longer let the defaults remove recordings.**
+  Nothing is removed by itself until they are read.
+- **Voice: a full disk keeps a recording up to its last whole frame**, marked `cut_short`.
+- **Switcher: the site's `gateway.*` options reach its streams and recordings.** They
+  were read only by programs using the gateway library themselves; the switcher now
+  takes them (codec, bit rates, keyframes, `gateway.file_buffer_mb`,
+  `gateway.file_finish_s`) at each stream or recording started, its own values over them.
+- **Switcher, mixer: the state answers while a recording's disk is stalled.** The disk's
+  free space is asked on a thread of its own and the last answer shown meanwhile (a
+  network share that stopped answering held up every read of the state, and the
+  switcher's watch of its streams, for as long as it did).
+- **Offline desk: an edit list the library took without its answer reaching this machine
+  is no longer kept as a second list.** The edit made after it was refused as changed in
+  the library and kept as `NAME-kept`, though only this machine had changed it. The Node
+  now looks at the library's copy: its own (by content) is sent over.
+- **A store file that had a disk error (a full disk) opens again by itself.** The database
+  takes nothing more after one, so the file is closed and opened again at the next read
+  or write, without a restart of the program; what was committed is all there.
+- **Voice: SOS alerts not acknowledged before a restart are open again** (last pressed
+  within `sos_restore_h`, default 24; 0: none), and alert ids go on after the highest one.
+- **Voice: a talk source that stops sending, its desk switched off or unplugged, no longer
+  holds its channel.** The talk ends after 0.6 s, and the server ends it after
+  `talk_silence_s` whatever the client does.
+- **Switcher: a saved filter whose file isn't there is kept** and tried again, with the
+  problem `setting_not_restored`, instead of being dropped.
+- **Switcher: two inputs with one label, or two inputs of one source, keep their own
+  settings** over a restart, a setup load and undo.
+- **Switcher: a stop finishes every recording and stream**, ISO, mix and multi-track ones
+  too.
+- **Switcher: a PTZ preset the camera refused, didn't answer or lost with its connection is
+  sent again** at the next cut to it.
+- **Switcher: a slow data address no longer holds up other titles' data or closed
+  captions.** A source with no answer in `data_timeout` says so.
+- **Switcher: with the compositor on the GPU, a mix that follows the program showed a
+  virtual shot blurred and jerky.** It now crops the shot from the camera's own picture
+  every frame, as the program does.
+- **Switcher: a recording without an encoder says "Retrying (no encoder)"**, a warning shows
+  while the disk can't keep up, and a recording whose file couldn't be finished is reported
+  as failed after it was stopped.
+- **Sound desk: mix versions and edit lists made while the site's library was away are no
+  longer deleted** when another recording is opened. They are sent first; if that can't be
+  done they stay on the machine without the sound. A desk started with the library away
+  sends its work once the library is back.
+- **Sound desk: a fetched recording is known by its library item, not its name**, so another
+  recording of the same name never continues from the old one's sound.
+- **Sound desk: a recording moved between the folder and the library is in its new place
+  whole or not at all.** A move cut short by a crash leaves it where it was, can be done
+  again, and its leftovers are cleared at the next start. A failed move no longer removes a
+  folder that came to be in the new place meanwhile.
+- **Sound desk: exports allow for the delay of plugins and noise suppression.** Mixes, stems
+  and tracks line up to the sample, and the end is no longer cut off.
+- **Sound desk: an export keeps the desk's own saved settings**, not the export's, and one
+  cut short by a crash is told at the next start (`render_failed` with `interrupted: true`
+  and the `folder` of what was written).
+- **Recordings split into parts never write over an existing file**: a part takes the next
+  free number. Don't work out part names by counting.
+- **Gateway: a stream or recording whose video encoder is lost no longer stays `Live`.**
+  The encoder is opened again once a second, and the sound goes on. The reason is in the
+  log.
+- **Gateway: a recording whose file can't be finished (a full disk, a share gone) is
+  `State::Failed`, not `Done`**, and stays in `Gateway::status()` after `remove` or `close`
+  until removed again. `idn-codec record` exits with 3 then.
+- **Gateway: a recording waits for a slow or stalled disk in memory** instead of dropping
+  packets after under 2 s. Past `file_buffer_mb` it goes on in a new file. A write that takes
+  over 10 s no longer ends it.
+- **Player: a file or list item that isn't looped is shown to its last picture and heard to
+  its last sound.**
+- **Playlists: each item goes out described in its own colours** (HDR, BT.601, JPEG
+  stills); all were shown as BT.709 SDR.
+- **Browser viewing and site links: BT.601 and HDR sources are converted to BT.709 SDR**
+  (HDR tone-mapped). They were only labelled so, and showed wrong colours.
+- **Media reader: seeking back or restarting a clip just as it reaches its end no longer
+  leaves it stopped**; a seek also clears an earlier error.
+- **Display: a sound card that isn't there at the start (HDMI, USB) or goes away is opened
+  again by itself.**
+- **Android display: an app in the background is no longer taken for a slow decoder.**
+- **Virtual camera: BT.601, full-range and HDR sources are shown in the right colours.**
+- **`idn omt send` sends an interlaced source as whole interlaced frames** (each field went
+  as a progressive picture of half the height), and `idn omt recv` passes an interlaced OMT
+  source on as interlaced.
+- **`idn omt send` marks each picture with its own colour matrix**, BT.709 unless the source
+  says otherwise (pictures under 720 lines were marked BT.601 and showed wrong colours).
+- **Encrypted QUIC media: sound waiting on a slow path no longer keeps pictures skipped**,
+  and sound is sent ahead of pictures. Sound is now dropped at 2 MB waiting, not 16 MB.
+- **Encrypted QUIC media: on a path too slow for the pictures the sound stays whole.** The
+  pictures waiting filled the connection's send window, so the sound waited behind them
+  for room and most of it was dropped. A stream's window at the receiver is now 2 MB (was
+  16 MB) and the sender's window for the connection twice that: the pictures' backlog
+  always leaves room for the sound, which goes ahead of them.
+- **An output changing from 16-bit to 8-bit pictures, with changed regions on, showed a mix
+  of two pictures** for up to 2 s.
+- `input::weave_fields` gives two 4:2:0 fields of odd height the frame's own plane sizes,
+  and weaves the `precise` planes too.
+
 ## [v0.4.47-Beta82] — 2026-12-22 (pre-release)
 
 ### Added

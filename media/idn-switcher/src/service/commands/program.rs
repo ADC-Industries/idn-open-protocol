@@ -2,6 +2,7 @@
 //! takes and transitions, fade to black, closed captions.
 
 use super::*;
+use crate::service::kept_program::Part;
 
 impl Service {
     /// An input to preview.
@@ -44,7 +45,9 @@ impl Service {
                 "kind: cut, mix, fade, wipe-left|right|up|down|circle, zoom, luma, stinger-1…8",
             )?
         };
-        done(c.sw.transition(kind, c.f("duration", 1.0)))
+        done(self.set_program_part(Part::Transition, || {
+            c.sw.transition(kind, c.f("duration", 1.0))
+        }))
     }
 
     /// A stinger slot (§S.14): {"n": 1–8, "input": id or label, "duration": s, "cut": s},
@@ -65,7 +68,7 @@ impl Service {
             duration: c.f("duration", 1.0),
             cut: c.f("cut", 0.5),
         });
-        done(c.sw.stinger(n, slot))
+        done(self.set_program_part(Part::Stinger(n), || c.sw.stinger(n, slot)))
     }
 
     /// Fade to black.

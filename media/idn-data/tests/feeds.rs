@@ -91,6 +91,55 @@ fn a_file_feed_reaches_a_receiver_and_follows_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A feed's address with a key in it, refused by its server: the error every receiver gets,
+/// and the state's, say why and from which host, never the key.
+#[test]
+fn a_refused_feeds_error_reaches_receivers_without_its_key() {
+    use std::io::{Read, Write};
+    // (The server here is this machine's own.)
+    idn_data::LOCAL_FEEDS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { break };
+            let mut b = [0u8; 1024];
+            let _ = c.read(&mut b);
+            let _ = write!(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let feeds = Feeds::start(publisher, None).unwrap();
+    let from = format!("http://{at}/scores.csv?key=SECRET");
+    feeds
+        .add(Feed::from_json(&json!({"name": "Scores", "from": from, "every": 5})).unwrap())
+        .unwrap();
+    let rx = TextReceiver::open(
+        &format!("127.0.0.1:{}", feeds_port(&feeds)),
+        InputConfig {
+            link: Some(LinkConfig::ephemeral()),
+            ..InputConfig::new("")
+        },
+    )
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(15);
+    let error = loop {
+        assert!(Instant::now() < end, "no error came");
+        if let Some(e) = rx.data(Duration::from_millis(200)).and_then(|m| m.error) {
+            break e;
+        }
+    };
+    assert!(error.contains("403"), "{error}");
+    assert!(error.contains("127.0.0.1"), "{error}");
+    assert!(!error.contains("SECRET"), "{error}");
+    assert_eq!(feeds.state()["feeds"][0]["error"], json!(error));
+}
+
 fn feeds_port(feeds: &Feeds) -> u16 {
     feeds.state()["feeds"][0]["port"].as_u64().unwrap() as u16
 }

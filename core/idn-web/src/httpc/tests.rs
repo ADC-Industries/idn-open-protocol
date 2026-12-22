@@ -159,7 +159,54 @@ fn a_policy_checks_every_connection_and_redirect() {
     // Redirects not followed: an error naming where it pointed.
     let e = super::get_with(&url, t, &super::Policy::default().redirects(0)).unwrap_err();
     assert!(e.to_string().contains("redirects not followed"), "{e}");
-    assert!(e.to_string().contains("/inner"), "{e}");
+    assert!(e.to_string().contains("127.0.0.2"), "{e}");
+}
+
+/// An error names the address by its host only, the first one's and a redirect's: a key in
+/// the path, the query or the login never goes where the error is shown.
+#[test]
+fn errors_name_an_address_without_its_key() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { break };
+            let mut b = [0u8; 1024];
+            let n = c.read(&mut b).unwrap_or(0);
+            let head = if b[..n].starts_with(b"GET /moved") {
+                "302 Found\r\nLocation: /SECRET/f.csv?key=SECRET"
+            } else if b[..n].starts_with(b"GET /file") {
+                "200 OK"
+            } else {
+                "403 Forbidden"
+            };
+            let _ = write!(c, "HTTP/1.1 {head}\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let at = |path: &str| format!("http://127.0.0.1:{port}/{path}?key=SECRET");
+    let t = std::time::Duration::from_secs(5);
+    let one = super::Policy::default().redirects(1);
+    let none = super::Policy::default().redirects(0);
+    let dir = idn_common::testing::TempDir::new("httpc-errors");
+    let to = dir.join("f.bin");
+    let pin = super::Expected {
+        size: 5,
+        sha256: [0; 32],
+    };
+    let errors = [
+        super::get(&at("SECRET/f.csv"), t).unwrap_err(),
+        super::get_with(&at("moved"), t, &one).unwrap_err(),
+        super::get_with(&at("moved"), t, &none).unwrap_err(),
+        super::redirect_of(&at("f.csv"), t).unwrap_err(),
+        super::download(&at("f.csv"), &to, t, None, &mut |_, _| {}).unwrap_err(),
+        super::download(&at("file"), &to, t, Some(pin), &mut |_, _| {}).unwrap_err(),
+    ];
+    for e in errors {
+        let e = e.to_string();
+        assert!(e.contains(&format!("http://127.0.0.1:{port}/…")), "{e}");
+        assert!(!e.contains("SECRET"), "{e}");
+    }
 }
 
 /// `get_with_up_to`: an answer over the limit refused (with a length or chunked, the

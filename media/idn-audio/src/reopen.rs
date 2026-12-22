@@ -1,4 +1,4 @@
-//! When to open a lost sound card again (the desk's and the switcher's cards): after it
+//! When to open a lost sound card again (the desk's, the switcher's and a screen's): after it
 //! was lost for a while, not while a card that hasn't given sound yet may still be
 //! starting, and less and less often while it stays away.
 
@@ -16,6 +16,7 @@ pub const MAX_WAIT: Duration = Duration::from_secs(60);
 /// One card's tries.
 #[derive(Debug)]
 pub struct Reopen {
+    lost_for: Duration,
     lost_since: Option<Instant>,
     opened: Instant,
     next: Instant,
@@ -25,18 +26,25 @@ pub struct Reopen {
 
 impl Default for Reopen {
     fn default() -> Self {
-        let now = Instant::now();
-        Reopen {
-            lost_since: None,
-            opened: now,
-            next: now,
-            wait: Backoff::new(LOST_FOR, MAX_WAIT),
-            said: String::new(),
-        }
+        Reopen::new(LOST_FOR, MAX_WAIT)
     }
 }
 
 impl Reopen {
+    /// Opened again once lost for `lost_for`, then after twice as long each time, up to
+    /// `max` (the default: [`LOST_FOR`] and [`MAX_WAIT`]).
+    pub fn new(lost_for: Duration, max: Duration) -> Reopen {
+        let now = Instant::now();
+        Reopen {
+            lost_for,
+            lost_since: None,
+            opened: now,
+            next: now,
+            wait: Backoff::new(lost_for, max),
+            said: String::new(),
+        }
+    }
+
     /// Whether to open it again now: `lost` as its status says, `moved` once it gave or
     /// took any sound since it was opened. Backs off 3, 6, 12 … 60 s between tries.
     pub fn due(&mut self, lost: bool, moved: bool) -> bool {
@@ -50,7 +58,7 @@ impl Reopen {
             return false;
         }
         let since = *self.lost_since.get_or_insert(now);
-        if now.duration_since(since) < LOST_FOR || now < self.next {
+        if now.duration_since(since) < self.lost_for || now < self.next {
             return false;
         }
         self.next = now + self.wait.next();
@@ -61,6 +69,30 @@ impl Reopen {
     pub fn opened(&mut self) {
         self.opened = Instant::now();
         self.lost_since = None;
+    }
+
+    /// Keeps one card open: `card` opened again by `open` when it is [`due`](Self::due),
+    /// lost or never opened at all (a USB card slow to appear at boot), the old one closed
+    /// first (a driver may take one at a time). `lost_moved`: whether the open one is lost,
+    /// and whether it moved any sound yet. True when it was tried just now (`card` says
+    /// how it went).
+    pub fn keep<T>(
+        &mut self,
+        card: &mut std::io::Result<T>,
+        lost_moved: impl FnOnce(&T) -> (bool, bool),
+        open: impl FnOnce() -> std::io::Result<T>,
+    ) -> bool {
+        let (lost, moved) = match card {
+            Ok(c) => lost_moved(c),
+            Err(_) => (true, true),
+        };
+        if !self.due(lost, moved) {
+            return false;
+        }
+        *card = Err(std::io::Error::other("opening again"));
+        *card = open();
+        self.opened();
+        true
     }
 
     /// `line` for the log, once while it stays the same (a card away overnight wrote a

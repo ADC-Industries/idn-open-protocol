@@ -32,7 +32,7 @@ messages, values and files in it: `docs/ANDROID-OUTBOX.md`.)
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.47-Beta82.aar"))
+    implementation(files("libs/idn-android-0.4.48-Beta83.aar"))
 }
 ```
 
@@ -107,7 +107,7 @@ Each event is a `JSONObject` with `t`.
 | `identify` | Show `lines` (the screen's number and name) large for `seconds`. |
 | `place` | Lay the SurfaceView out at `picture` (`[x, y, width, height]` in the screen's pixels, maybe larger than the screen), clipped to `clip` (`[x, y, width, height]` too; all zeros: nothing to show). Overscan, fit, video-wall tiles and the screen's turn all come this way. `rotation` is the turn the decoder gives the picture (degrees clockwise): `picture` is already the turned picture's rectangle, so don't turn the view. |
 | `thumbnail_wanted` | Call `idn.thumbnail(id, width)` with the event's `id` and `width`. It takes a PixelCopy of the attached view; where the device won't allow that, the library decodes the feed's latest keyframe instead. |
-| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
+| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `hidden` (the feed comes, but there is no Surface to show it on: your app is in the background), `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall), `decode_limit` (see "Keeping up"). The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
 | `site` | Joining and the site. Each has one key that says what: `trust`, `joined`, `left`, `file` or `file_error`. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `joined: "token"` (with the link's status in `link`) and `left: true` say the device joined or left; `file` (`{id, name, path}`) means a file arrived in the media cache, `file_error` (a text) that one couldn't be stored. |
 
 ## A screen on its side
@@ -242,8 +242,10 @@ folders. The `show` event always gives the full path.
 
 **When the Surface goes and comes back** (sleep, another app in front): the decoder lets
 go of the Surface. The feed is still received and its sound keeps playing; stop the sound
-yourself with `feed("")` if you want silence. When the Surface is back, the picture
-returns at the feed's next keyframe (usually within a second or two).
+yourself with `feed("")` if you want silence. Meanwhile the status's `state` is `hidden`
+and its `showing` `black` (no `show` event: there is nothing for your app to draw), and the
+device isn't judged on keeping up. When the Surface is back, the state is `playing` again
+and the picture returns at the feed's next keyframe (usually within a second or two).
 
 ## Off-site
 

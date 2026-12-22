@@ -155,7 +155,8 @@ impl Handle {
 
     /// The status's `cloud` part (§SM.8.2), as `GET /api/v1/status` answers it: the
     /// settings (`on`, `remote` with its sign-in masked, `folder`, the hours, `limit`,
-    /// `keep_days`, `overdue_days`, what is copied), `machine` (this machine's folder in
+    /// `keep_days`, `hold_back_percent`, `overdue_days`, what is copied), `sign_in_error`
+    /// (why the sign-in can't be opened here, empty when it can), `machine` (this machine's folder in
     /// the remote), `here` (this machine's own copy, null until it first ran: its `jobs`,
     /// the site's backups, the library served here and Voice's recordings), `machines`
     /// (each other machine by fingerprint: `online`, `folder`, its last `answer` with its
@@ -541,7 +542,7 @@ impl Handle {
     pub fn stop(self) {
         let dir = self.dir.clone();
         let name = self.log_name.clone();
-        let redb = crate::files::store_of(&dir).is_some_and(|s| s.redb().is_some());
+        let redb = crate::files::store_of(&dir).is_some_and(|s| !s.is_postgres());
         drop(self);
         if redb {
             wait_closed(&dir.join(crate::site_lists::STORE_FILE), name.as_deref());

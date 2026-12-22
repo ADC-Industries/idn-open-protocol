@@ -98,7 +98,7 @@ fn layers_multiview_and_kept_inputs_are_kept_between_runs() {
     );
     assert!(idn_common::testing::wait_until(
         Duration::from_secs(5),
-        || std::fs::read_to_string(dir.join("keep-active.json")).is_ok_and(|t| t.contains("Slate"))
+        || std::fs::read_to_string(dir.join("keep-active.json")).is_ok_and(|t| t.contains("true"))
     ));
     svc.close(Duration::from_secs(1));
     drop(svc);
@@ -130,4 +130,168 @@ fn layers_multiview_and_kept_inputs_are_kept_between_runs() {
     );
     svc.close(Duration::from_secs(1));
     drop(svc);
+}
+
+/// The program's settings come back at every start; what was on air doesn't, but after a
+/// restart the switcher made itself, and then once.
+#[test]
+fn the_programs_settings_come_back_and_what_was_on_air_only_after_its_own_restart() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-kept-program");
+    let read = |name: &str| -> Value {
+        std::fs::read(dir.join(name))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null)
+    };
+    let stop = |svc: std::sync::Arc<Service>| {
+        svc.close(Duration::from_secs(1));
+        drop(svc);
+    };
+    let label = |st: &Value, id: &Value| -> Value {
+        st["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == *id)
+            .map_or(Value::Null, |i| i["label"].clone())
+    };
+    let svc = start(&dir, "KeptProgram");
+    let cmd = |c: &str, v: Value| {
+        svc.command(c, &v)
+            .unwrap_or_else(|e| panic!("{c} {v}: {e}"))["id"]
+            .clone()
+    };
+    let clip = cmd("add_input", json!({"colour": "#ff00ff", "label": "Clip"}));
+    let mic = cmd("add_input", json!({"colour": "#101010", "label": "Mic"}));
+    let on = cmd("add_input", json!({"scene": true, "label": "On"}));
+    let next = cmd("add_input", json!({"scene": true, "label": "Next"}));
+    cmd("program", json!({"id": on}));
+    cmd("preview", json!({"id": next}));
+    cmd(
+        "stinger",
+        json!({"n": 2, "input": clip, "duration": 2.0, "cut": 0.75}),
+    );
+    cmd(
+        "transition",
+        json!({"kind": "luma", "pattern": clip, "soft": 0.25, "invert": true, "duration": 3.0}),
+    );
+    cmd(
+        "audio",
+        json!({"source": {"input": mic}, "gain_db": -6.0, "delay_ms": 120, "denoise": true,
+            "take_feed": true}),
+    );
+    cmd(
+        "captions",
+        json!({"on": true, "clear_after": 9.0, "from": "127.0.0.1:9"}),
+    );
+    stop(svc);
+    assert_eq!(read("on-air.json"), Value::Null, "an ordinary stop");
+    let check = |st: &Value| {
+        let sting = &st["stingers"][1];
+        assert_eq!(label(st, &sting["input"]), "Clip", "{sting}");
+        assert_eq!(
+            (&sting["duration"], &sting["cut"]),
+            (&json!(2.0), &json!(0.75))
+        );
+        assert!(st["stingers"][0].is_null());
+        let t = &st["transition"];
+        assert_eq!(
+            (&t["kind"], &t["duration"], &t["luma"]["soft"]),
+            (&json!("luma"), &json!(3.0), &json!(0.25)),
+            "{t}"
+        );
+        assert_eq!(label(st, &t["luma"]["pattern"]), "Clip");
+        let a = &st["audio"];
+        assert_eq!(label(st, &a["source"]["input"]), "Mic", "{a}");
+        assert_eq!((&a["gain_db"], &a["delay_ms"]), (&json!(-6.0), &json!(120)));
+        assert_eq!(
+            (&a["denoise"], &a["take_feed"]),
+            (&json!(true), &json!(true))
+        );
+        let c = &st["captions"];
+        assert_eq!(
+            (&c["on"], &c["clear_after"], &c["from"]),
+            (&json!(true), &json!(9.0), &json!("127.0.0.1:9")),
+            "{c}"
+        );
+    };
+    let buses = |st: &Value| (label(st, &st["program"]), label(st, &st["preview"]));
+    let svc = start(&dir, "KeptProgram2");
+    let st = svc.state();
+    check(&st);
+    assert_eq!(buses(&st), (Value::Null, Value::Null), "black");
+    stop(svc);
+    // As the switcher leaves it when it restarts itself.
+    let uid = |label: &str| {
+        read("scenes.json")
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["label"] == label)
+            .unwrap()["uid"]
+            .clone()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let leave = |at: u64| {
+        let v = json!({"program": uid("On"), "preview": uid("Next"), "ftb": true, "at": at});
+        std::fs::write(dir.join("on-air.json"), v.to_string()).unwrap();
+    };
+    leave(now);
+    let svc = start(&dir, "KeptProgram3");
+    let st = svc.state();
+    check(&st);
+    assert_eq!(buses(&st), (json!("On"), json!("Next")));
+    assert_eq!(
+        (&st["ftb"]["on"], &st["ftb"]["level"]),
+        (&json!(true), &json!(1.0))
+    );
+    stop(svc);
+    // Once: the start after is an ordinary one, and so is one long after a restart that
+    // never came up.
+    assert_eq!(read("on-air.json"), Value::Null);
+    let svc = start(&dir, "KeptProgram4");
+    assert_eq!(buses(&svc.state()), (Value::Null, Value::Null));
+    stop(svc);
+    leave(now - 3600);
+    let svc = start(&dir, "KeptProgram5");
+    let st = svc.state();
+    assert_eq!(buses(&st), (Value::Null, Value::Null));
+    assert_eq!(st["ftb"]["on"], false);
+    assert_eq!(read("on-air.json"), Value::Null);
+    stop(svc);
+}
+
+/// A saved setting whose input isn't here stays saved until it comes back or something else
+/// is set in its place.
+#[test]
+fn a_program_setting_whose_input_is_missing_stays_saved() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-kept-missing");
+    let gone = "0000gone";
+    let saved = json!({
+        "transition": {"kind": "mix", "duration": 1.0},
+        "stingers": [{"input": gone, "duration": 1.0, "cut": 0.5}, null, null, null, null, null,
+            null, null],
+        "audio": {"source": {"input": gone}, "gain_db": -3.0, "delay_ms": 0, "denoise": false,
+            "take_feed": false},
+        "captions": {"on": false, "clear_after": 0.0, "from": null},
+    });
+    std::fs::write(dir.join("program.json"), saved.to_string()).unwrap();
+    let kept = || -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("program.json")).unwrap()).unwrap()
+    };
+    let svc = start(&dir, "KeptMissing");
+    let st = svc.state();
+    assert!(st["stingers"][0].is_null());
+    assert_eq!(st["audio"]["source"], "program");
+    assert_eq!(st["audio"]["gain_db"], -3.0);
+    svc.command("captions", &json!({"on": true})).unwrap();
+    svc.command("audio", &json!({"source": "none"})).unwrap();
+    svc.close(Duration::from_secs(1));
+    let v = kept();
+    assert_eq!(v["captions"]["on"], true);
+    assert_eq!(v["stingers"][0]["input"], gone, "kept: {v}");
+    assert_eq!(v["audio"]["source"], "none", "set since: {v}");
 }

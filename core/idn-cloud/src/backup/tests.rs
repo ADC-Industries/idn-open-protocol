@@ -136,6 +136,95 @@ fn a_plan_names_its_machine() {
 }
 
 #[test]
+fn a_plan_says_when_a_run_is_held_back() {
+    let plan = Plan {
+        machine: "box".into(),
+        remote: Remote::Folder {
+            path: "/mnt/nas".into(),
+            mount: None,
+            create: false,
+        },
+        hold_back_percent: 80,
+        ..Default::default()
+    };
+    let mut v = plan.to_json();
+    assert_eq!(Plan::from_json(&v).unwrap().hold_back_percent, 80);
+    // (Half when it isn't said; more than all is refused.)
+    v.as_object_mut().unwrap().remove("hold_back_percent");
+    assert_eq!(Plan::from_json(&v).unwrap().hold_back_percent, 50);
+    v["hold_back_percent"] = json!(101);
+    assert!(Plan::from_json(&v).is_err());
+    v["hold_back_percent"] = json!(0);
+    assert_eq!(Plan::from_json(&v).unwrap().hold_back_percent, 0);
+}
+
+#[test]
+fn files_passed_over_are_named_in_the_warning() {
+    assert_eq!(skipped_warning(&[]), "");
+    let names: Vec<String> = (0..7).map(|n| format!("{n}\n.wav")).collect();
+    let w = skipped_warning(&names);
+    assert!(
+        w.contains("0\u{fffd}.wav, 1") && w.contains(" and 2 more"),
+        "{w}"
+    );
+    assert!(!w.contains('\n') && !w.contains("5\u{fffd}"), "{w}");
+}
+
+/// A round over a file whose name a copy can't keep finishes, and the job's status names
+/// it until a round finds none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_round_passes_over_an_odd_name_and_says_so() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-odd-name");
+    let (src, dest) = (d.join("media"), d.join("dest"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(src.join("a.txt"), "one").unwrap();
+    let odd = src.join(std::ffi::OsStr::from_bytes(b"caf\xe9.wav"));
+    std::fs::write(&odd, "x").unwrap();
+    let plan = Plan {
+        remote: Remote::Folder {
+            path: dest.to_string_lossy().into_owned(),
+            mount: None,
+            create: false,
+        },
+        machine: "box".into(),
+        jobs: vec![Job {
+            name: "media".into(),
+            source: src.clone(),
+            exclude: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let b = Backup::start(d.join("work"), plan);
+    let round = |after: u64| {
+        b.run_now();
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let j = b.status()["jobs"][0].clone();
+            if (j["running"] == false && j["last_ok"].as_u64().unwrap() > after)
+                || Instant::now() > end
+            {
+                return j;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let j = round(0);
+    assert_eq!(j["last_error"], "", "{j}");
+    assert!(
+        j["warning"].as_str().unwrap().contains("caf\u{fffd}.wav"),
+        "{j}"
+    );
+    assert!(dest.join("media/box/current/a.txt").exists());
+    std::fs::remove_file(&odd).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let j = round(j["last_ok"].as_u64().unwrap());
+    assert_eq!(j["warning"], "", "{j}");
+}
+
+#[test]
 fn a_new_speed_doesnt_start_the_copy_again() {
     let plan = Plan {
         remote: Remote::Folder {

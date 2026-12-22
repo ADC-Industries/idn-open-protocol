@@ -46,6 +46,7 @@ fn run(place: &dyn Place, src: &Path, rules: &[&str], stamp: &str, sent: &mut Se
         &Filter::new(rules),
         "site/job/box",
         stamp,
+        50,
         sent,
         &mut |p| {
             last = p.clone();
@@ -92,10 +93,11 @@ fn what_is_replaced_or_deleted_goes_to_the_runs_removed_folder() {
     write(&src, "a.txt", "one", 1_000);
     write(&src, "songs/b.txt", "two", 2_000);
     write(&src, "songs/c.txt", "three", 3_000);
+    write(&src, "kept.txt", "kept", 3_000);
     let place = folder(&dest);
     let mut sent = Sent::default();
     run(&place, &src, &[], "2030-01-02/030405", &mut sent);
-    // One changed (same size, another time), one deleted, one new.
+    // One changed (same size, another time), two deleted, one new.
     write(&src, "a.txt", "ONE", 5_000);
     std::fs::remove_file(source_path(&src, "songs/b.txt")).unwrap();
     std::fs::remove_file(source_path(&src, "songs/c.txt")).unwrap();
@@ -174,6 +176,7 @@ fn a_copy_cut_at_a_look_ends_there_and_goes_on_next_time() {
         &Filter::default(),
         "site/job/box",
         "2030-01-02/030405",
+        50,
         &mut sent,
         &mut |p| p.files >= 2,
     );
@@ -415,13 +418,15 @@ fn a_file_that_cant_be_sent_fails_the_copy_after_the_others_went() {
     write(&src, "bad.txt", "two", 1_000);
     write(&src, "c.txt", "three", 1_000);
     let store = Refusing(Store::default());
-    // The store already holds one that is no longer here.
-    store
-        .0
-        .files
-        .lock()
-        .unwrap()
-        .insert("site/job/box/current/gone.txt".into(), (b"x".to_vec(), 1));
+    // The store already holds one that is here and one that no longer is.
+    for name in ["a.txt", "gone.txt"] {
+        store
+            .0
+            .files
+            .lock()
+            .unwrap()
+            .insert(format!("site/job/box/current/{name}"), (b"x".to_vec(), 1));
+    }
     let end = sync(
         &store,
         &Limiter::new(""),
@@ -429,6 +434,7 @@ fn a_file_that_cant_be_sent_fails_the_copy_after_the_others_went() {
         &Filter::default(),
         "site/job/box",
         "2030-01-02/030405",
+        50,
         &mut Sent::default(),
         &mut |_| false,
     );
@@ -460,6 +466,7 @@ fn the_speed_limit_slows_a_copy_and_a_look_still_comes() {
         &Filter::default(),
         "site/job/box",
         "2030-01-02/030405",
+        50,
         &mut Sent::default(),
         &mut |_| {
             looks += 1;
@@ -585,6 +592,7 @@ fn an_empty_folder_never_moves_its_whole_copy_away() {
         &Filter::default(),
         "site/job/box",
         "2030-01-03/030405",
+        50,
         &mut sent,
         &mut |_| false,
     );
@@ -605,6 +613,7 @@ fn an_empty_folder_never_moves_its_whole_copy_away() {
         &Filter::default(),
         "site/job/box",
         "2030-01-03/030406",
+        50,
         &mut sent,
         &mut |_| false,
     );
@@ -684,4 +693,223 @@ fn a_folder_set_to_be_made_is_made_by_a_copy_never_by_a_read() {
     for d in [src, base] {
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+/// [`sync`] of `src` with `percent` to hold back by: what it was refused with, if so.
+fn refused(
+    place: &dyn Place,
+    src: &Path,
+    rules: &[&str],
+    percent: u32,
+    sent: &mut Sent,
+) -> Option<String> {
+    match sync(
+        place,
+        &Limiter::new(""),
+        src,
+        &Filter::new(rules),
+        "site/job/box",
+        "2030-01-03/030405",
+        percent,
+        sent,
+        &mut |_| false,
+    ) {
+        Ok(()) => None,
+        Err(End::Failed(e)) => Some(e.to_string()),
+        Err(End::Cut) => panic!("cut"),
+    }
+}
+
+#[test]
+fn a_folder_without_most_of_its_files_leaves_the_copy_as_it_is() {
+    let d = idn_common::testing::TempDir::new("idn-own-hold-back");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&dest).unwrap();
+    for n in 0..16 {
+        write(&src, &format!("songs/{n}.txt"), &format!("song {n}"), 1_000);
+    }
+    write(&src, ".library/index.cbor", "index", 1_000);
+    let place = folder(&dest);
+    let mut sent = Sent::default();
+    run(&place, &src, &[], "2030-01-02/030405", &mut sent);
+    let base = dest.join("site/job/box");
+    let left = |n: usize| {
+        (0..16)
+            .filter(|i| read(&base.join("current"), &format!("songs/{i}.txt")).is_some())
+            .count()
+            == n
+    };
+    // Its disk not there, a program having begun afresh in the empty mount point: a file
+    // of another name is there, none of those the copy has.
+    let other = d.join("other");
+    write(&other, "readme.txt", "new", 9_000);
+    let why = refused(&place, &other, &[], 50, &mut sent).unwrap();
+    assert!(
+        why.contains("16 of the 16 files") && why.contains("hold_back_percent"),
+        "{why}"
+    );
+    // (A share of 100: held back all the same when all are gone.)
+    assert!(refused(&place, &other, &[], 100, &mut sent).is_some());
+    assert!(left(16) && !base.join("removed").exists());
+    assert_eq!(read(&base.join("current"), "readme.txt"), None);
+    // More than half gone at once: held back, what is new not sent either.
+    for n in 0..10 {
+        std::fs::remove_file(source_path(&src, &format!("songs/{n}.txt"))).unwrap();
+    }
+    write(&src, "new.txt", "new", 9_000);
+    let why = refused(&place, &src, &[], 50, &mut sent).unwrap();
+    assert!(why.contains("10 of the 16 files"), "{why}");
+    assert!(left(16) && !base.join("removed").exists());
+    assert_eq!(read(&base.join("current"), "new.txt"), None);
+    // What the job leaves out isn't counted: of the 10 others none is here.
+    let rules: Vec<String> = (10..16).map(|n| format!("/songs/{n}.*")).collect();
+    let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+    let why = refused(&place, &src, &rules, 100, &mut sent).unwrap();
+    assert!(why.contains("10 of the 10 files"), "{why}");
+    assert!(left(16));
+    // Told a greater share: they go, kept in the run's folder.
+    assert_eq!(refused(&place, &src, &[], 63, &mut sent), None);
+    assert!(left(6));
+    assert_eq!(
+        read(&base.join("removed/2030-01-03/030405"), "songs/0.txt").as_deref(),
+        Some("song 0")
+    );
+    let empty = d.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(refused(&place, &empty, &[], 0, &mut sent).is_some());
+}
+
+/// A copy of a few files may lose all of them at once, each replaced under a new name: the
+/// run goes on. From a set number of files on it is held back; an empty folder always is.
+#[test]
+fn a_folder_of_few_files_may_have_all_of_them_replaced() {
+    let d = idn_common::testing::TempDir::new("idn-own-hold-back-few");
+    let empty = d.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    // `had` files copied, `gone` of them deleted and `new` others made: what the next run
+    // was refused with, and the files its copy has then.
+    let look = |had: usize, gone: usize, new: usize, percent: u32| {
+        let at = d.join(format!("{had}-{gone}-{new}-{percent}"));
+        let (src, dest) = (at.join("src"), at.join("dest"));
+        std::fs::create_dir_all(&dest).unwrap();
+        for n in 0..had {
+            write(&src, &format!("old-{n}.txt"), &format!("old {n}"), 1_000);
+        }
+        let (place, mut sent) = (folder(&dest), Sent::default());
+        run(&place, &src, &[], "2030-01-02/030405", &mut sent);
+        // Its disk not there: held back at any size and with any share.
+        let why = refused(&place, &empty, &[], percent, &mut sent).unwrap();
+        assert!(why.contains(&format!("its copy has {had}")), "{why}");
+        assert_eq!(
+            why.contains("hold_back_percent"),
+            had >= HOLD_BACK_MIN_FILES,
+            "{why}"
+        );
+        for n in 0..gone {
+            std::fs::remove_file(source_path(&src, &format!("old-{n}.txt"))).unwrap();
+        }
+        for n in 0..new {
+            write(&src, &format!("new-{n}.txt"), &format!("newer {n}"), 9_000);
+        }
+        let why = refused(&place, &src, &[], percent, &mut sent);
+        let mut copied = 0;
+        place
+            .files("site/job/box/current", &mut |_| {
+                copied += 1;
+                Ok(())
+            })
+            .unwrap();
+        (why, copied)
+    };
+    assert_eq!(look(2, 2, 2, 50), (None, 2));
+    assert_eq!(look(9, 9, 1, 50), (None, 1));
+    // As many as the least, all gone.
+    let (why, copied) = look(10, 10, 1, 50);
+    assert!(why.unwrap().contains("10 of the 10 files"));
+    assert_eq!(copied, 10);
+    let (why, copied) = look(12, 7, 0, 50);
+    assert!(why.unwrap().contains("7 of the 12 files"));
+    assert_eq!(copied, 12);
+    // No more than the share; and a share of 0, which leaves only the empty folder.
+    assert_eq!(look(12, 6, 0, 50), (None, 6));
+    assert_eq!(look(12, 12, 1, 0), (None, 1));
+}
+
+#[test]
+fn files_moved_to_other_folders_are_not_taken_for_lost() {
+    let d = idn_common::testing::TempDir::new("idn-own-hold-back-moved");
+    let src = d.join("src");
+    for n in 0..12 {
+        write(&src, &format!("a/{n}.txt"), &format!("song {n}"), 1_000 + n);
+    }
+    let dest = d.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let store = Store::default();
+    *store.clock.lock().unwrap() = 50_000;
+    let kept = folder(&dest);
+    let places: [(&dyn Place, Sent); 2] = [
+        (&kept, Sent::default()),
+        (&store, Sent::load(&d.join("sent.json"))),
+    ];
+    let mut at = "a";
+    for (k, (place, mut sent)) in places.into_iter().enumerate() {
+        run(place, &src, &[], "2030-01-02/030405", &mut sent);
+        // All of them, in a folder of another name.
+        let to = ["b", "c"][k];
+        std::fs::rename(src.join(at), src.join(to)).unwrap();
+        at = to;
+        assert_eq!(refused(place, &src, &[], 50, &mut sent), None);
+        let mut names = Vec::new();
+        place
+            .files("site/job/box/current", &mut |e| {
+                names.push(e.path);
+                Ok(())
+            })
+            .unwrap();
+        names.sort();
+        let mut want: Vec<String> = (0..12).map(|n| format!("{to}/{n}.txt")).collect();
+        want.sort();
+        assert_eq!(names, want);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_name_a_copy_cant_keep_is_passed_over_and_named() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let d = idn_common::testing::TempDir::new("idn-own-names");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&dest).unwrap();
+    write(&src, "a.txt", "one", 1_000);
+    write(&src, "songs/b.txt", "two", 1_000);
+    write(&src, "songs/gone.txt", "gone", 1_000);
+    let place = folder(&dest);
+    let mut sent = Sent::default();
+    let p = run(&place, &src, &[], "2030-01-02/030405", &mut sent);
+    assert!(p.skipped.is_empty());
+    // (Names written by a system with another encoding; a folder of such a name whole.)
+    let odd = |b: &[u8]| std::ffi::OsStr::from_bytes(b).to_owned();
+    std::fs::write(src.join("songs").join(odd(b"caf\xe9.wav")), "x").unwrap();
+    std::fs::write(src.join(odd(b"left out \xe9.part")), "x").unwrap();
+    std::fs::write(src.join("a\\b.txt"), "x").unwrap();
+    std::fs::create_dir_all(src.join(odd(b"\xff"))).unwrap();
+    std::fs::write(src.join(odd(b"\xff")).join("in.txt"), "x").unwrap();
+    write(&src, "songs/z.txt", "last", 2_000);
+    std::fs::remove_file(src.join("songs/gone.txt")).unwrap();
+    let p = run(&place, &src, &["*.part"], "2030-01-03/030405", &mut sent);
+    assert_eq!(
+        p.skipped,
+        ["a\\b.txt", "songs/caf\u{fffd}.wav", "\u{fffd}/"]
+    );
+    // The others went, and what is gone was tidied away.
+    assert_eq!(p.files, 1);
+    let base = dest.join("site/job/box");
+    assert_eq!(
+        read(&base.join("current"), "songs/z.txt").as_deref(),
+        Some("last")
+    );
+    assert!(
+        base.join("removed/2030-01-03/030405/songs/gone.txt")
+            .exists()
+    );
 }

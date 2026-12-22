@@ -16,6 +16,10 @@ impl Worker {
             }
         };
         self.last_video = Some(vh.clone());
+        // A first field still waiting: only its second makes a frame of it.
+        if vh.field_id != 2 {
+            self.forget_first_field();
+        }
         if Codec::from_fourcc(vh.fourcc).is_some() || vh.fourcc == crate::regions::FOURCC {
             self.collect_ahead(true); // earlier pictures first
         }
@@ -144,6 +148,20 @@ impl Worker {
             self.stat(|s| s.late += 1);
             return;
         }
+        // A second field whose first never came (or didn't decode): not half a picture.
+        let weave = !self.cfg.raw_fields && matches!(vh.field_id, 1 | 2);
+        if weave
+            && vh.field_id == 2
+            && !self
+                .first_field
+                .as_ref()
+                .is_some_and(|f| one_frame(&f.vh, &vh))
+        {
+            self.forget_first_field();
+            self.more_fields += 1;
+            self.stat(|s| s.fields_unpaired += 1);
+            return;
+        }
         let waiting = self.tx.video_waiting.load(Ordering::Relaxed);
         if self.cfg.skip_late
             && ((vh.field_id == 0 && waiting > 0) || (vh.field_id == 1 && waiting > 1))
@@ -175,7 +193,12 @@ impl Worker {
         self.last_via = via;
         // A decoder bug on hostile or odd input costs this one frame, not the input: a
         // panic here used to end the worker thread for good.
-        let (mode, limits) = (self.shq_mode(&vh), self.cfg.max_picture);
+        let (mode, mut limits) = (self.shq_mode(&vh), self.cfg.max_picture);
+        if weave {
+            // The limit is the frame's: a field has half of it.
+            limits.max_height /= 2;
+            limits.max_pixels /= 2;
+        }
         let (decoded, cpu) = crate::pool::metered(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 decode_shq(&vh.shq_params(), &f.payload, &limits, mode)
@@ -188,10 +211,13 @@ impl Worker {
             Ok(picture) => {
                 self.dec_time += t_dec.elapsed().as_secs_f64();
                 self.dec_n += 1;
-                self.decode_cpu = cpu;
                 // The reference for changed regions (§E.15.4): progressive pictures only.
                 self.reference = (self.cfg.regions && self.regions_peer && vh.field_id == 0)
                     .then(|| picture.pooled_clone());
+                if weave {
+                    return self.on_field(vh, picture, cpu, via, received);
+                }
+                self.decode_cpu = cpu;
                 self.stat(|s| s.video += 1);
                 self.show(vh, picture, via, received);
             }
@@ -199,6 +225,49 @@ impl Worker {
                 self.reference = None;
                 self.decode_failed(&vh, Some(e), f.payload.len(), f.payload.first().copied());
             }
+        }
+    }
+
+    /// A decoded field: the first of a frame waits for the second, which (checked by
+    /// [`Worker::on_video`] to be the same frame's) completes it. The frame has the first
+    /// one's times, metadata and colours: the second's message carries none (§2.4).
+    fn on_field(
+        &mut self,
+        vh: VideoHeader,
+        picture: Picture,
+        cpu: Duration,
+        via: &'static str,
+        received: Instant,
+    ) {
+        if vh.field_id == 1 {
+            self.more_fields += 1;
+            self.first_field = Some(FirstField { vh, picture, cpu });
+            return;
+        }
+        let Some(first) = self.first_field.take() else {
+            return; // (cannot happen: checked before it was decoded)
+        };
+        let whole = weave_fields(&first.picture, &picture);
+        // The fields' memory back to the decoder, for the next ones.
+        first.picture.recycle();
+        picture.recycle();
+        let Some(whole) = whole else {
+            self.more_fields += 1;
+            return self.stat(|s| s.fields_unpaired += 2);
+        };
+        let mut header = first.vh;
+        header.height = header.height.saturating_add(vh.height);
+        header.field_id = VideoHeader::BOTH_FIELDS;
+        self.decode_cpu = first.cpu + cpu;
+        self.stat(|s| s.video += 1);
+        self.show(header, whole, via, received);
+    }
+
+    /// Lets go of a first field whose second didn't come.
+    fn forget_first_field(&mut self) {
+        if let Some(f) = self.first_field.take() {
+            f.picture.recycle();
+            self.stat(|s| s.fields_unpaired += 1);
         }
     }
 
@@ -703,7 +772,13 @@ impl Worker {
         else {
             return false;
         };
-        let (w, h) = (vh.width.max(1) as f64, vh.height.max(1) as f64);
+        // (A field is half its frame's height.)
+        let fields = if matches!(vh.field_id, 1 | 2) {
+            2.0
+        } else {
+            1.0
+        };
+        let (w, h) = (vh.width.max(1) as f64, vh.height.max(1) as f64 * fields);
         (mw as f64 / w).min(mh as f64 / h) <= 0.5
     }
 
@@ -873,6 +948,14 @@ impl Worker {
             }
         }
     }
+}
+
+/// Whether a second field (`h2`) is of the same frame as the first (`h1`): two fields of
+/// one frame share its timestamp (§2.4); from a sender that stamps each, the second's
+/// timecode is within a frame of the first's.
+fn one_frame(h1: &VideoHeader, h2: &VideoHeader) -> bool {
+    let frame = 10_000_000 * i64::from(h1.frame_rate_d.max(1)) / i64::from(h1.frame_rate_n.max(1));
+    h1.timestamp == h2.timestamp || (1..frame).contains(&h2.timecode.saturating_sub(h1.timecode))
 }
 
 /// How a SpeedHQ picture is decoded (`Worker::shq_mode`).

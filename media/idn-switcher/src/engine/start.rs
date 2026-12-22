@@ -366,6 +366,17 @@ impl Drop for StopOnDrop {
 }
 
 impl Switcher {
+    /// What the site sets for this machine now (`options/1`, §E.20): through its own
+    /// membership, else the IDN Node's. `None` outside a site.
+    pub fn site_options(&self) -> Option<idn_open_protocol::trust::Resolved> {
+        let own = self.shared.cfg.secure.as_ref().and_then(|s| s.site.clone());
+        let e = own.or_else(|| {
+            let node = self.shared.routing.node.lock_ok();
+            node.as_ref().map(|n| n.enrollment().clone())
+        })?;
+        Some(e.options().for_device(&e.fingerprint()))
+    }
+
     /// The machine's IDN Node, reached after the start (it wasn't running then; the
     /// program looks for it again, `idn-switcher`): from now on the switcher is its
     /// routable receiver (routes from the matrix and `idn route` come in), the desks'

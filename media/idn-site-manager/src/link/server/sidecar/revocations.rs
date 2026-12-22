@@ -66,7 +66,7 @@ impl SiteManager {
     /// the site CA ever gave it, one it left the site with included) only. `Ok(false)`:
     /// no such machine.
     pub fn revoke_machine(&self, fp: &str, by: &str) -> io::Result<bool> {
-        let known = self.machine(fp).is_some() || self.0.authority.ever_enrolled(fp);
+        let known = self.0.authority.ever_enrolled(fp) || self.find_machine(fp)?.is_some();
         if !known {
             return Ok(false);
         }

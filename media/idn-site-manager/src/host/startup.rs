@@ -72,7 +72,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
         }
     };
     let mut renewed = true;
-    if (restored && store.redb().is_some()) || db_restored {
+    if (restored && !store.is_postgres()) || db_restored {
         match crate::link::server::sidecar::renew_after_restore_store(&store, log_name.as_deref()) {
             Ok(_) => {
                 if db_restored && let Err(e) = store.clear_restored() {

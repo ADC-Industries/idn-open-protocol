@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.47-Beta82`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.48-Beta83`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -108,7 +108,10 @@ out.send(f)?;                  // returns at once
   6.3 (spec §3.10.2). Pass your premultiplied RGBA with `AlphaMode::Premultiplied`; the
   library un-premultiplies. Opaque outputs (`alpha: false`) send SHQ2 and ignore alpha.
 - **Colour.** Limited-range BT.709, the matrix NDI 6.3 uses at every resolution (§3.10.3).
-  Input is treated as sRGB-encoded R′G′B′.
+  Input is treated as sRGB-encoded R′G′B′. For ready planes (`send_planes`) whose colours
+  change, `out.set_color(&color)` changes matrix, transfer and primaries from the next
+  picture; nothing is converted and the range stays. `out.color_info()` returns what is
+  described now.
 - **Audio.** Attach planar float samples for that frame's duration with
   `f.audio = Some(AudioBlock::new(sample_rate, channels))`. Audio and video of one `send`
   stay together, and audio of a frame replaced before it was sent goes out with the next
@@ -145,6 +148,10 @@ out.send(f)?;                  // returns at once
 - **Format changes.** The frame size can change from one frame to the next.
   `out.set_alpha(true)` and `out.set_frame_rate((60, 1))` take effect from the next
   frame. Connected receivers stay connected and just get the new format.
+  `out.set_interlaced(true)` (off at first) says that the pictures of `send_planes` are
+  whole frames of two woven fields, the first on the even lines, at the output's frame
+  rate. Receivers on the network get the two fields one after the other. 4:2:0 pictures and
+  those of `send` go as progressive.
 - **Metadata.** `out.send_metadata(xml)` sends one XML element to the connected
   receivers. `out.recv_metadata()` returns what receivers sent you (tally is handled for
   you).
@@ -246,9 +253,14 @@ loop {
 - **Picture size limit.** Pictures larger than `cfg.max_picture` (default 4096 × 4096,
   at most DCI 4K in pixels) are rejected unread and counted in `stats().video_errors`:
   the size is the sender's claim, and a few bytes can claim a huge one.
-- **Interlaced** sources deliver fields (`header.field_id` 1 and 2). Use
-  `input::weave_fields` to combine them (it returns `None` for two fields that don't
-  belong together; skip that frame), or show each field.
+- **Interlaced** sources deliver whole frames: the input weaves the two fields (even
+  lines the first, odd lines the second) and hands the frame over with the first field's
+  times, colours and metadata, `header.interlaced()` true (`header.field_id` 3) for a
+  program that de-interlaces. A field whose other one was lost is left out
+  (`stats().fields_unpaired`). `InputConfig { raw_fields: true, .. }` gives the fields one
+  by one instead (`header.field_id` 1 and 2, each half the frame's height; only the first
+  carries the colours), for a program that passes them on; `input::weave_fields` combines two (it returns `None` for two that
+  don't belong together).
 - **Control.** `input.set_tally(program, preview)`, `input.set_low_bandwidth(true)` (the
   640-wide proxy stream), `input.send_metadata(xml)`.
 - **Smaller pictures (`adapt/1`).** `InputConfig { max_size: Some((960, 540)), .. }`
@@ -337,6 +349,16 @@ for s in gw.status() { /* target (key hidden), Live / Retrying(why) / …, bytes
   `gw.remove(id)` finishes a recording
   properly (complete file). MP4 recordings are fragmented: a crash loses only the last
   couple of seconds.
+- **When something fails.** A destination whose video encoder is lost is
+  `State::Retrying("no encoder")`, live ones too, until pictures come again (the log has
+  the reason). A recording waits for a slow disk with up to
+  `StreamSettings::file_buffer_mb` in memory (default 256 MB; site option
+  `gateway.file_buffer_mb`). Past it the recording goes on in a new file (`name-2.mp4`),
+  counted in `DestinationStatus::disk_cuts`. A file whose end can't be written is
+  `State::Failed`, not `Done`: it comes back in `status()` after `remove` or `close`, until
+  removed again. Finishing may take `StreamSettings::file_finish` (default 60 s; site option
+  `gateway.file_finish_s`), and `gw.finishing()` counts the files not finished yet. Keep the
+  gateway until it is 0, then read `status()`.
 - **Record an input:** call `gw.send(&frame)` with its pictures (as `TappedFrame`).
 
 Files as sources:
@@ -505,6 +527,9 @@ drop your outputs before exiting. Otherwise a Ctrl+C or a service stop leaves th
 sources listed in every NDI app for up to two minutes. `install` leaves alone any
 signal your app already handles (Windows: a console handler your app sets after it comes
 first); in that case call `shutdown::run_hooks()` from your own handler.
+After a signal the hooks get 2 s. A program whose hook finishes files asks for more with
+`shutdown::allow(Duration::from_secs(6))`; the longest time asked for counts. A second
+Ctrl+C or SIGTERM ends the process at once.
 
 **Control and file channel (site trust only).** Enrolled devices can send each other
 commands, requests and files, with no video connection between them:

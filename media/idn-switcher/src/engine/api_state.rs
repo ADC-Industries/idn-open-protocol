@@ -5,7 +5,19 @@ use super::*;
 use crate::service::state_schema as t;
 
 impl Switcher {
+    /// The state as every client reads it: the secrets in its inputs' addresses (a
+    /// camera's password, a key) hidden, `user:***@`, `token=***`.
     pub fn state(&self) -> Value {
+        self.state_as(false)
+    }
+
+    /// The state for what is kept in the switcher's own folder: addresses whole, and each
+    /// input's `uid`. Never for a client.
+    pub(crate) fn state_to_keep(&self) -> Value {
+        self.state_as(true)
+    }
+
+    fn state_as(&self, to_keep: bool) -> Value {
         let sh = &self.shared;
         let s = sh.state.lock_ok().clone();
         // Tally: what program and preview show, through their scenes (§S.23), by the one
@@ -19,7 +31,7 @@ impl Switcher {
             .inputs
             .lock_ok()
             .values()
-            .map(|i| input_state(sh, i, &on_air, &on_preview))
+            .map(|i| input_state(sh, i, &on_air, &on_preview, to_keep))
             .collect();
         let tiles: Vec<Value> = self
             .multiview_layout()
@@ -200,12 +212,14 @@ impl Switcher {
     }
 }
 
-/// One input as the state has it (`on_air`, `on_preview`: the tally).
+/// One input as the state has it (`on_air`, `on_preview`: the tally); `to_keep`: as
+/// [`Switcher::state_to_keep`] has it.
 fn input_state(
     sh: &Shared,
     i: &Arc<Slot>,
     on_air: &std::collections::BTreeSet<u32>,
     on_preview: &std::collections::BTreeSet<u32>,
+    to_keep: bool,
 ) -> Value {
     let (w, h) = i
         .pics
@@ -213,7 +227,7 @@ fn input_state(
         .lock_ok()
         .as_ref()
         .map_or((0, 0), |f| (f.width, f.height));
-    serde_json::to_value(t::Input {
+    let mut v = serde_json::to_value(t::Input {
         id: i.id,
         label: i.label.lock_ok().clone(),
         source: input_source(sh, i),
@@ -308,7 +322,13 @@ fn input_state(
             .to_owned(),
         summary: None,
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if to_keep {
+        v["uid"] = json!(*i.uid.lock_ok());
+    } else {
+        crate::address::hide_addresses(&mut v);
+    }
+    v
 }
 
 /// Where an input's pictures come from, with what its source is doing now.

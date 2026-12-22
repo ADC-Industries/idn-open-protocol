@@ -14,7 +14,9 @@
 //! stops them too ([`stop`]).
 //!
 //! The Site Manager may also ask for a restore from the copy ([`restore`]): a look at what
-//! it would do, or the restore itself. While a restore runs, the copy is held.
+//! it would do, or the restore itself. While a restore runs, the copy is held. The plan
+//! that comes with one, its sign-in with it, is used for that one and not kept: a machine
+//! that holds nothing yet, sent no plan to keep, can restore all the same.
 
 use idn_cloud::backup::Stopping;
 use idn_cloud::{Backup, Job, Plan, Sealed, Speed};
@@ -75,6 +77,7 @@ fn ended(state: &Path) -> bool {
 /// The Node of `state` starts (again, perhaps, in the same process): its copy may run.
 pub fn begin(state: &Path) {
     ENDED.lock_ok().retain(|d| d != state);
+    restore::clear(state);
 }
 
 /// The Node of `state` stops: its copy and a restore told to stop (each waited for
@@ -147,50 +150,56 @@ pub fn set_service(state: &Path, on: bool) {
 
 /// The folders this machine copies for `library` and `recordings`, those that are here.
 fn jobs(state: &Path, service: bool, library: bool, recordings: bool) -> Vec<Job> {
-    let mut jobs = Vec::new();
-    let media = crate::media::media_dir(state, service);
-    if library && media.is_dir() {
-        jobs.push(Job {
-            name: idn_cloud::backup::LIBRARY_JOB.into(),
-            source: media,
-            exclude: idn_cloud::LIBRARY_EXCLUDE
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-        });
-    }
-    if recordings {
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-        let mut found: Vec<(&str, PathBuf)> = Vec::new();
-        if let Some(h) = home {
-            found.push((
-                "recordings-switcher",
-                PathBuf::from(h).join("Videos").join("IDN Recordings"),
-            ));
-        }
+    let mut jobs = all_jobs(state, service);
+    jobs.retain(|j| {
+        let on = if j.name == idn_cloud::backup::LIBRARY_JOB {
+            library
+        } else {
+            recordings
+        };
+        on && j.source.is_dir()
+    });
+    jobs
+}
+
+/// Every folder a machine may copy, there yet or not: what a restore can bring back here
+/// (it makes the folder).
+fn all_jobs(state: &Path, service: bool) -> Vec<Job> {
+    let mut jobs = vec![Job {
+        name: idn_cloud::backup::LIBRARY_JOB.into(),
+        source: crate::media::media_dir(state, service),
+        exclude: idn_cloud::LIBRARY_EXCLUDE
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+    }];
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let mut found: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(h) = home {
         found.push((
-            "recordings-desk",
-            idn_common::paths::program_dir("mixer").join("recordings"),
+            "recordings-switcher",
+            PathBuf::from(h).join("Videos").join("IDN Recordings"),
         ));
-        for (name, dir) in found {
-            if dir.is_dir() {
-                jobs.push(Job {
-                    name: name.into(),
-                    source: dir,
-                    // (A recording being made: copied once it is done.)
-                    // (And no desk's hold on an open edit list, nor what a restore put
-                    // aside.)
-                    exclude: vec![
-                        "*.part".into(),
-                        "*.tmp".into(),
-                        "edit.*.lock".into(),
-                        "edit.*.held".into(),
-                        "edit.*.ask".into(),
-                        format!("/{}/**", idn_cloud::restore::REPLACED_DIR),
-                    ],
-                });
-            }
-        }
+    }
+    found.push((
+        "recordings-desk",
+        idn_common::paths::program_dir("mixer").join("recordings"),
+    ));
+    for (name, dir) in found {
+        jobs.push(Job {
+            name: name.into(),
+            source: dir,
+            // (A recording being made: copied once it is done.)
+            // (And no desk's hold on an open edit list, nor what a restore put aside.)
+            exclude: vec![
+                "*.part".into(),
+                "*.tmp".into(),
+                "edit.*.lock".into(),
+                "edit.*.held".into(),
+                "edit.*.ask".into(),
+                format!("/{}/**", idn_cloud::restore::REPLACED_DIR),
+            ],
+        });
     }
     jobs
 }
@@ -331,16 +340,20 @@ pub fn site_changed(state: &Path, site: Option<&str>) {
 /// followed, then a copy now when it says so (with the plan it came with: a machine that
 /// had none yet copies too), or only asked how it is doing. The answer: the status, and
 /// what this machine holds that a plan copies ([`has`]), and how a restore is doing
-/// (one asked for with `restore`: [`restore::ask`]).
+/// (one asked for with `restore`, the plan it is to use with it: [`restore::ask`]). A plan
+/// dropped ends a restore that uses the kept one, not one that came with its own.
 /// `site`: the active site's id (the CA's fingerprint), kept with the plan: another
 /// site's taking over deletes it ([`site_changed`]).
 pub fn handle(state: &Path, body: &[u8], site: Option<&str>) -> Result<Value, String> {
     let v: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
     if v.get("plan").is_some() {
         if v["plan"].is_null() {
-            restore::stop(state, STOP_WAIT);
-            idn_cloud::restore::forget_owed(state);
+            restore::stop_kept(state, STOP_WAIT);
             match std::fs::remove_file(state.join(PLAN_FILE)) {
+                // (What a restore under way, or one stopped with no plan kept, still owes
+                // stays known: the copy made once a plan comes mustn't take it for
+                // deleted.)
+                Ok(()) if !restore::restoring(state) => idn_cloud::restore::forget_owed(state),
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),
@@ -473,5 +486,22 @@ mod tests {
         assert!(!library_has_files(&media), "only the library's own folder");
         std::fs::write(media.join("song.mp4"), b"x").unwrap();
         assert!(library_has_files(&media));
+    }
+
+    /// A machine with none of the folders yet copies nothing, and can have each restored.
+    #[test]
+    fn a_folder_not_there_yet_can_be_restored() {
+        let d = idn_common::testing::TempDir::new("idn-node-cloud-new");
+        let names = |jobs: Vec<Job>| jobs.into_iter().map(|j| j.name).collect::<Vec<_>>();
+        assert!(jobs(d.path(), false, true, false).is_empty());
+        let all = names(all_jobs(d.path(), false));
+        for job in [idn_cloud::backup::LIBRARY_JOB, "recordings-desk"] {
+            assert!(all.iter().any(|n| n == job), "{job}: {all:?}");
+        }
+        std::fs::create_dir_all(d.join("media")).unwrap();
+        assert_eq!(
+            names(jobs(d.path(), false, true, false)),
+            [idn_cloud::backup::LIBRARY_JOB]
+        );
     }
 }

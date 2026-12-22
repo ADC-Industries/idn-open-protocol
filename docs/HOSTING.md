@@ -89,6 +89,26 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
   file); a value out of range is refused with a text naming the field
   (`inbox.max_items: 0: items, 1 to …`).
 
+**Voice in the health.** `GET /api/health` has `voice` (null while Voice isn't running),
+whatever the recordings' store: `store` (`waiting`: messages, recordings' entries and SOS
+records not written yet; `failing_since_ms`: since when writing fails, null while it works;
+`lost`: entries and SOS records lost since the start), `settings_unread` (true while the
+site's Voice settings can't be read: Voice runs on the defaults and removes no recording by
+itself), `set_aside` (`files`, `bytes`: recordings' files without an entry, kept in
+`voice/rec/unlisted/`; `moved`: those moved there at this start), `recordings_cut_short`
+(files the disk didn't take whole, since the start) and `problems`, what is wrong now
+(empty: nothing), each `{problem, level, text}`:
+
+| `problem` | `level` | When |
+|---|---|---|
+| `voice_store_failing` | `error` | writing to Voice's store fails now |
+| `voice_entries_lost` | `error` | `store.lost` isn't 0 |
+| `voice_settings_unread` | `warning` | `settings_unread` |
+| `voice_files_set_aside` | `warning` | `set_aside.files` isn't 0 |
+
+No error's text is in it (a store's may name its database): Voice's `GET /api/status` and
+the log have that.
+
 **Where Voice's recordings are kept.** `server.voice_recordings.store` is one of:
 
 - `RecordingsStore::Database` (the default): files in `<dir>/voice/rec/`, copied into the

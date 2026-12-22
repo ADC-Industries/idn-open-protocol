@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// A cue given to `cue_add` or `cue_update`, the addresses it was shown without their
+/// secrets whole again (`own`: the cue it changes).
+fn cue_from(
+    mut v: Value,
+    own: Option<&crate::show::Cue>,
+    cues: &[(Option<usize>, crate::show::Cue)],
+) -> Result<crate::show::Cue, String> {
+    let all: Vec<_> = cues.iter().map(|c| c.1.clone()).collect();
+    super::super::shows::whole_cue(&mut v, own, &all);
+    crate::show::Cue::from_json(&v).map_err(|e| hide_in_text(&e, &v))
+}
+
 impl Service {
     /// A setup saved (§S.28): {"name"}.
     pub(super) fn cmd_setup_save(&self, c: &Call<'_>) -> Result<Value, String> {
@@ -79,9 +91,12 @@ impl Service {
     /// The show as a whole: {"show", "if_version"}.
     pub(super) fn cmd_show_set(&self, c: &Call<'_>) -> Result<Value, String> {
         let v = c.v;
-        let show = crate::show::Show::from_json(&v["show"])?;
-        // (`if_version`: only over the show it was read from.)
         let mut r = self.show.lock_ok();
+        // (Read from the state and sent back: its addresses whole again.)
+        let mut given = v["show"].clone();
+        Self::whole_show(&mut given, &r.show);
+        let show = crate::show::Show::from_json(&given).map_err(|e| hide_in_text(&e, &given))?;
+        // (`if_version`: only over the show it was read from.)
         Self::check_show_version(&r.show, v)?;
         Self::write_state_file(SHOW_FILE, &show.to_json())?;
         r.replace(show);
@@ -94,14 +109,15 @@ impl Service {
     /// end if missing), changed (the keys given), deleted, moved to `to`.
     pub(super) fn cmd_cue_add(&self, c: &Call<'_>) -> Result<Value, String> {
         let v = c.v;
-        let mut cue = match &v["cue"] {
-            Value::Null => crate::show::Cue {
-                kind: "item".into(),
-                ..Default::default()
-            },
-            c => crate::show::Cue::from_json(c)?,
-        };
         self.edit_cues(v, |cues| {
+            let mut cue = match &v["cue"] {
+                Value::Null => crate::show::Cue {
+                    kind: "item".into(),
+                    ..Default::default()
+                },
+                // (A copy of a cue read from the state: its addresses whole again.)
+                c => cue_from(c.clone(), None, cues)?,
+            };
             let at = match v["at"].as_u64() {
                 Some(a) if a >= 1 && a as usize <= cues.len() + 1 => a as usize - 1,
                 Some(_) => return Err(format!("at: 1 to {}", cues.len() + 1)),
@@ -128,11 +144,12 @@ impl Service {
             }
             match cmd {
                 "cue_update" => {
-                    let mut c = cues[n - 1].1.to_json();
+                    let was = cues[n - 1].1.clone();
+                    let mut c = was.to_json();
                     for (k, x) in v["cue"].as_object().ok_or("cue: the keys to change")? {
                         c[k] = x.clone();
                     }
-                    cues[n - 1].1 = crate::show::Cue::from_json(&c)?;
+                    cues[n - 1].1 = cue_from(c, Some(&was), cues)?;
                     Ok(json!({"n": n}))
                 }
                 "cue_delete" => {

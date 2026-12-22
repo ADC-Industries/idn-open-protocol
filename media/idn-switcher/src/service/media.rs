@@ -224,11 +224,30 @@ impl Media {
         Ok((format!("127.0.0.1:{}", p.output().port()), p))
     }
 
+    /// What plays into input `id`, as [`state`](Self::state) lays it out but only its
+    /// addresses, whole (`Null`: nothing plays into it). Never for the state.
+    pub(super) fn to_keep(&self, id: u32) -> Value {
+        if let Some((url, _)) = self.streams_in.lock_ok().get(&id) {
+            return json!({"stream": {"url": url}});
+        }
+        #[cfg(feature = "ffmpeg")]
+        {
+            if let Some((path, _)) = self.players.lock_ok().get(&id) {
+                return json!({ "path": path });
+            }
+            if let Some((made, _)) = self.lists.lock_ok().get(&id) {
+                return json!({"list": {"items": made["items"]}});
+            }
+        }
+        Value::Null
+    }
+
+    /// What plays, by input, for the state: addresses without their secrets (the state
+    /// reaches every client).
     pub(super) fn state(&self) -> Value {
         let mut m = serde_json::Map::new();
         for (id, (raw_url, i)) in self.streams_in.lock_ok().iter() {
             let st = i.status();
-            // Its address without a password (the state reaches every client).
             let url = &hide_password(raw_url);
             // Its state can quote the address (an error opening it).
             let state = st.state.replace(raw_url.as_str(), url);
@@ -252,16 +271,15 @@ impl Media {
                     PlayerState::Ended => ("ended", String::new()),
                     PlayerState::Failed(e) => ("failed", e),
                 };
-                m.insert(
-                    id.to_string(),
-                    json!({"path": path, "state": state, "error": error,
+                let mut entry = json!({"path": path, "state": state, "error": error,
                            "position": st.position.as_secs_f64(),
                            "duration": st.duration.map(|d| d.as_secs_f64()),
                            // How its decoding keeps up (sound gaps under load).
                            "decoder": st.decoder, "decode_ms": (st.decode_ms * 10.0).round() / 10.0,
                            "shifted_ms": st.shifted.as_millis() as u64,
-                           "late_pictures": st.late_pictures, "caught_up": st.caught_up}),
-                );
+                           "late_pictures": st.late_pictures, "caught_up": st.caught_up});
+                hide_addresses(&mut entry);
+                m.insert(id.to_string(), entry);
             }
             for (id, (made, p)) in self.lists.lock_ok().iter() {
                 let st = p.status();
@@ -274,17 +292,16 @@ impl Media {
                     Some(_) => "playing",
                     None => "stopped",
                 };
-                m.insert(
-                    id.to_string(),
-                    json!({"list": {
+                let mut entry = json!({"list": {
                         "items": made["items"], "loop": made["loop"], "shuffle": made["shuffle"],
                         "index": st.index, "count": st.count, "item": st.item,
                         "paused": st.paused, "ended": st.ended, "error": st.error,
                     }, "path": st.item.clone().unwrap_or_default(), "state": state,
                        "error": st.error.clone().unwrap_or_default(),
                        "position": item.map(|i| i.position.as_secs_f64()),
-                       "duration": item.and_then(|i| i.duration).map(|d| d.as_secs_f64())}),
-                );
+                       "duration": item.and_then(|i| i.duration).map(|d| d.as_secs_f64())});
+                hide_addresses(&mut entry);
+                m.insert(id.to_string(), entry);
             }
         }
         Value::Object(m)

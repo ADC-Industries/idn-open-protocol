@@ -1,5 +1,6 @@
 //! The screen's state as the desktop display's screen process keeps it (idn-display.md
-//! §D.8.2, §D.8.4): what it shows (`idle`, `connecting`, `playing`, `lost`, `fallback`),
+//! §D.8.2, §D.8.4): what it shows (`idle`, `connecting`, `playing`, `lost`, `fallback`;
+//! `hidden` while the feed comes and the app, in the background, has no Surface for it),
 //! why, and when the fallback goes up. When is decided by the desktop's own rules
 //! ([`idn_display_proto::fallback`]): `after_s` counts from when the feed was set until it
 //! has played, so a feed that never connects falls back too. What the application draws
@@ -80,6 +81,10 @@ pub struct Screen {
     events: Vec<AppEvent>,
     last_show: Option<AppEvent>,
     last_place: Option<AppEvent>,
+    /// The app has no Surface for the picture (it is in the background).
+    hidden: bool,
+    /// While hidden: the feed's pictures come, though none is shown.
+    unseen: bool,
     /// The state and what is shown, as last decided (none: decided and shown again).
     decided: Option<(State, Showing)>,
 }
@@ -106,6 +111,8 @@ impl Screen {
             events: Vec::new(),
             last_show: None,
             last_place: None,
+            hidden: false,
+            unseen: false,
             decided: None,
         };
         s.update(Instant::now());
@@ -153,6 +160,7 @@ impl Screen {
     fn set_feed_at(&mut self, source: &str, now: Instant) {
         self.feed = source.trim().to_owned();
         self.attempts = 0;
+        self.unseen = false;
         self.why.clear();
         if self.feed.is_empty() {
             self.track = Track::default();
@@ -230,6 +238,38 @@ impl Screen {
         true
     }
 
+    /// Whether there is a Surface to draw on now (`on`): none while the app is in the
+    /// background. The feed playing then is `hidden` until it is back; one that came
+    /// meanwhile and was never seen is reached as a new one from then on (its first
+    /// picture is the feed's next keyframe).
+    pub fn surface(&mut self, on: bool, now: Instant) {
+        if self.hidden != on {
+            return;
+        }
+        self.hidden = !on;
+        if on {
+            if std::mem::take(&mut self.unseen) && !self.track.played {
+                self.track.restart(now);
+            }
+        } else {
+            self.unseen = !self.feed.is_empty() && self.track.out_since.is_none();
+        }
+        self.update(now);
+    }
+
+    /// A picture of the feed came (not that it is shown): with no Surface, that is what
+    /// tells a feed that comes from one that is gone.
+    pub fn received(&mut self, now: Instant) {
+        if !self.hidden || self.unseen || !self.wants_feed() {
+            return;
+        }
+        self.unseen = true;
+        if self.track.played {
+            self.track.back();
+        }
+        self.update(now);
+    }
+
     /// The feed went away (`reason`); being reached again. (A feed that hasn't come yet
     /// keeps counting from when it was set.)
     pub fn lost(&mut self, reason: &str) {
@@ -242,6 +282,10 @@ impl Screen {
             return;
         }
         reason.clone_into(&mut self.why);
+        if std::mem::take(&mut self.unseen) && !self.track.played {
+            // It came, unseen: missing from now, not from when it was set.
+            self.track.restart(now);
+        }
         self.track.out(now);
         self.update(now);
     }
@@ -298,6 +342,8 @@ impl Screen {
                 Idle::Desktop => Showing::Black,
             };
             (State::Idle, showing)
+        } else if self.unseen {
+            (State::Hidden, Showing::Black)
         } else {
             let seen = self.track.seen(true, self.picture.is_some(), now);
             decide(&self.settings.fallback, &seen)
@@ -305,7 +351,7 @@ impl Screen {
         // (Run at every turn with a feed: a string made only when the reason or what
         // shows changes.)
         let reason = match state {
-            State::Idle | State::Playing => "",
+            State::Idle | State::Playing | State::Hidden => "",
             State::Fallback if self.track.gave_up => GAVE_UP,
             State::Connecting | State::Lost | State::Fallback => self.why.as_str(),
         };
@@ -318,6 +364,12 @@ impl Screen {
         }
         if self.decided != Some((state, showing)) {
             self.decided = Some((state, showing));
+            if state == State::Hidden {
+                // Nothing for the app to draw: what it is told stays until its Surface is
+                // back.
+                self.showing = showing;
+                return;
+            }
             let why = if state == State::Idle {
                 "no feed".to_owned()
             } else {
@@ -520,6 +572,69 @@ mod tests {
         s.tick(lost + Duration::from_secs(5));
         assert_eq!(s.status().state, State::Fallback);
         assert_eq!(shows(&mut s), [Showing::Logo]);
+    }
+
+    #[test]
+    fn a_feed_with_no_surface_is_hidden_until_the_surface_is_back() {
+        let mut s = Screen::new((1920, 1080), vec![]);
+        let t0 = Instant::now();
+        let at = |n| t0 + Duration::from_secs(n);
+        s.set_feed_at("BOOTH (Program)", t0);
+        s.picture((1920, 1080), 0);
+        s.take_events();
+        // The app in the background: hidden, however long, nothing for the app to draw.
+        s.surface(false, at(1));
+        assert_eq!(s.state(), State::Hidden);
+        assert_eq!(s.showing(), Showing::Black);
+        s.received(at(2));
+        s.tick(at(600));
+        assert_eq!(s.state(), State::Hidden);
+        assert!(s.take_events().is_empty());
+        // Back: the feed again, at once.
+        s.surface(true, at(601));
+        assert_eq!((s.state(), s.showing()), (State::Playing, Showing::Feed));
+        assert!(s.take_events().is_empty(), "the app was told no different");
+        // Lost while hidden: lost, then the fallback, as ever; back while hidden: hidden.
+        s.surface(false, at(700));
+        s.lost_at("gone", at(701));
+        assert_eq!(s.state(), State::Lost);
+        s.tick(at(706));
+        assert_eq!(s.state(), State::Fallback);
+        s.received(at(710));
+        assert_eq!(s.state(), State::Hidden);
+        assert_eq!(shows(&mut s).last(), Some(&Showing::Logo));
+        s.surface(true, at(711));
+        assert_eq!(s.state(), State::Playing);
+        assert_eq!(shows(&mut s), [Showing::Feed]);
+    }
+
+    #[test]
+    fn a_feed_first_received_with_no_surface_connects_once_it_is_back() {
+        let mut s = Screen::new((1920, 1080), vec![]);
+        let t0 = Instant::now();
+        let at = |n| t0 + Duration::from_secs(n);
+        s.surface(false, t0);
+        assert_eq!(s.state(), State::Idle);
+        s.set_feed_at("BOOTH (Program)", t0);
+        assert_eq!(s.state(), State::Connecting);
+        s.received(at(1));
+        s.tick(at(60));
+        assert_eq!(s.state(), State::Hidden);
+        // Never seen: connecting until its first picture, `after_s` from now.
+        s.surface(true, at(61));
+        assert_eq!(s.state(), State::Connecting);
+        s.tick(at(65));
+        assert_eq!(s.state(), State::Connecting);
+        s.picture((1920, 1080), 0);
+        assert_eq!(s.state(), State::Playing);
+        // One that goes before it is ever seen is missing from then.
+        s.surface(false, at(70));
+        s.set_feed_at("CAM-1 (Camera)", at(70));
+        s.received(at(71));
+        s.lost_at("gone", at(100));
+        assert_eq!(s.state(), State::Connecting);
+        s.tick(at(105));
+        assert_eq!(s.state(), State::Fallback);
     }
 
     #[test]

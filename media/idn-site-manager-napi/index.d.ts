@@ -729,6 +729,8 @@ export interface Health {
   voice_notices_dropped: number;
   /** Where Voice's recordings are kept and how sending them is going; null while Voice isn't running. */
   voice_recordings: VoiceRecordingsHealth | null;
+  /** How Voice keeps its messages, entries and settings, and what is wrong with them; null while Voice isn't running. */
+  voice: VoiceHealth | null;
   /** The QUIC door; null while QUIC is off. */
   door: DoorHealth | null;
 }
@@ -750,6 +752,52 @@ export interface VoiceRecordingsHealth {
    * versioning, or failing at every try), left there, since the start.
    */
   delete_failed: number;
+}
+
+/**
+ * Voice itself in the health (`Health.voice`). It holds no error's text (a store's may name
+ * its database): Voice's `GET /voice/api/status` and the log have it.
+ */
+export interface VoiceHealth {
+  store: VoiceStoreHealth;
+  /**
+   * The site's Voice settings can't be read: Voice runs on the defaults and removes no
+   * recording by itself until they can.
+   */
+  settings_unread: boolean;
+  set_aside: VoiceSetAside;
+  /** Recordings whose file the disk didn't take whole, since the start. */
+  recordings_cut_short: number;
+  /** What is wrong now, of the above; empty: nothing. */
+  problems: VoiceProblem[];
+}
+
+/** How writing to Voice's store goes (`VoiceHealth.store`). */
+export interface VoiceStoreHealth {
+  /** Messages, recordings' entries and SOS records not written yet. */
+  waiting: number;
+  /** Since when writing fails, ms; null while it works. */
+  failing_since_ms: number | null;
+  /** Recordings' entries and SOS records lost since the start: more waited than is kept. */
+  lost: number;
+}
+
+/** Recordings' files that no entry names, kept aside (`VoiceHealth.set_aside`). */
+export interface VoiceSetAside {
+  /** Kept in `voice/rec/unlisted/` now. */
+  files: number;
+  bytes: number;
+  /** Moved there at this start. */
+  moved: number;
+}
+
+/** One thing wrong with Voice (`VoiceHealth.problems`). */
+export interface VoiceProblem {
+  /** `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread` or `voice_files_set_aside`. */
+  problem: string;
+  /** `error` or `warning`. */
+  level: string;
+  text: string;
 }
 
 /** The QUIC door in the health (`Health.door`). */

@@ -25,7 +25,7 @@ const VOICE_STORE_FILE: &str = "voice/voice.redb";
 /// `IDN_STORE` as set).
 pub(crate) fn on_postgres(dir: &Path) -> bool {
     match crate::files::store_of(dir) {
-        Some(s) => s.redb().is_none(),
+        Some(s) => s.is_postgres(),
         None => idn_store::Backend::env_is_postgres(),
     }
 }
@@ -186,7 +186,7 @@ fn voice_copy(dir: &Path, extra: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> 
 /// Postgres. Made through a file of its own in `vdir` (`.part`: never in a backup or a
 /// snapshot), removed after.
 pub(crate) fn voice_store_copy(vdir: &Path) -> io::Result<Option<Vec<u8>>> {
-    let Some(v) = crate::files::voice_store_of(vdir).filter(|s| s.redb().is_some()) else {
+    let Some(v) = crate::files::voice_store_of(vdir).filter(|s| !s.is_postgres()) else {
         return Ok(None);
     };
     let path = vdir.join(format!(

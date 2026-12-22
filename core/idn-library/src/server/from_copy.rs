@@ -3,6 +3,42 @@
 //! the index (facts, thumbnails, preview copies, transcripts).
 
 use super::*;
+use std::collections::BTreeSet;
+
+/// A file of a copy's [`META_DIR`] kept per item.
+enum SideFile<'a> {
+    /// A transcript of the item with this id.
+    Transcript(&'a str),
+    /// A thumbnail or a preview copy, by its item's [`crate::id_hash`].
+    Picture(&'a str),
+    /// The prober's facts, of all items.
+    Facts,
+}
+
+/// The side file `path` of a copy is (from the library's folder), if it is one.
+fn side_file(path: &str) -> Option<SideFile<'_>> {
+    let rest = path.strip_prefix(META_DIR)?.strip_prefix('/')?;
+    if rest == FACTS_FILE {
+        return Some(SideFile::Facts);
+    }
+    let (dir, name) = rest.split_once('/')?;
+    let hash = |ending: &str| {
+        name.strip_suffix(ending)
+            .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(SideFile::Picture)
+    };
+    match dir {
+        // (`ID.LANG.json`.)
+        crate::transcripts::ITEMS_DIR => {
+            let (id, lang) = name.strip_suffix(".json")?.split_once('.')?;
+            (index::is_id(id) && !lang.is_empty() && !lang.contains('/'))
+                .then_some(SideFile::Transcript(id))
+        }
+        crate::THUMBS_DIR => hash(".jpg"),
+        crate::proxy::DIR => hash(".mp4"),
+        _ => None,
+    }
+}
 
 impl LibraryServer {
     /// A free place beside library path `path` (`FOLDER/NAME.EXT`, `/` between folders):
@@ -37,7 +73,9 @@ impl LibraryServer {
     /// The items of a copy of the library expected back with their files
     /// ([`Index::expect_back`]): `readable` is the copy's index in its readable form
     /// ([`index::readable_index`], `.library/index-readable.json` in a backup), `files`
-    /// the files coming, each as (its path in the copy's index, its path here).
+    /// the files coming, each as (its path in the copy's index, its path here). A file
+    /// inside a recording's folder brings the recording back: put its `session.json`
+    /// first, so the folder is a recording to the first look that finds it.
     ///
     /// Call it before the files are in their places. Each item expected comes back as
     /// itself (its id, title, tags, kind, programs' data, SHA-256, when it came in) when a
@@ -46,8 +84,9 @@ impl LibraryServer {
     /// [`ExpectedBack::times`](index::ExpectedBack::times) gives; so write each file under
     /// a name the library doesn't take (a leading `.`, or ending `.part`), give it that
     /// time, then rename it into its place. One found otherwise is a new item, until its
-    /// SHA-256 is worked out: the item's again then, when the copy knew it. Each is
-    /// expected for [`index::GONE_KEPT_S`]; kept in the index's files meanwhile.
+    /// SHA-256 is worked out: the item's again then, when the copy knew it. (A recording is
+    /// itself at its place whatever is in it yet.) Each is expected for
+    /// [`index::EXPECTED_KEPT_S`]; kept in the index's files meanwhile.
     pub fn expect_back(&self, readable: &Value, files: &[(String, String)]) -> index::ExpectedBack {
         let mut ix = self.index.lock_ok();
         let r = ix.expect_back(readable, files, idn_common::epoch::secs());
@@ -73,9 +112,68 @@ impl LibraryServer {
         n
     }
 
+    /// Whether `path` of a copy of the library (from its folder: `.library/…`) is kept per
+    /// item beside the index and may come back with its items
+    /// ([`side_files_wanted`](Self::side_files_wanted)): the items' transcripts, the
+    /// thumbnails, the preview copies and the facts. The rest of [`META_DIR`] is the open
+    /// library's own.
+    pub fn is_side_file(path: &str) -> bool {
+        side_file(path).is_some()
+    }
+
+    /// Which of a copy's side files `paths` ([`is_side_file`](Self::is_side_file)) come
+    /// back, once the items' files are here (looked at now): those of an item that is
+    /// here as the copy's index `readable` has it (its id, with the same bytes: SHA-256,
+    /// or size and time; a recording by its id), not here already. Each with the place
+    /// it is to be put at, from the library's folder (another than its own for the facts,
+    /// which the open library writes itself). Then [`sidecars_changed`](Self::sidecars_changed).
+    pub fn side_files_wanted(&self, readable: &Value, paths: &[String]) -> Vec<(String, String)> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        self.rescan();
+        // (Transcripts of bytes an item no longer has go first: the copy's take their
+        // places.)
+        self.transcripts_tidy();
+        let ids: BTreeSet<String> = {
+            let ix = self.index.lock_ok();
+            readable["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let theirs = Entry::from_json(v)?;
+                    let here = ix.items.get(&theirs.id)?;
+                    let same = here.kind == crate::recording::KIND
+                        || match (&here.sha256, &theirs.sha256) {
+                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                            _ => (here.size, here.mtime) == (theirs.size, theirs.mtime),
+                        };
+                    same.then_some(theirs.id)
+                })
+                .collect()
+        };
+        let hashes: BTreeSet<String> = ids.iter().map(|id| crate::id_hash(id)).collect();
+        paths
+            .iter()
+            .filter_map(|p| {
+                let to = match side_file(p)? {
+                    SideFile::Transcript(id) => ids.contains(id).then(|| p.clone())?,
+                    SideFile::Picture(hash) => hashes.contains(hash).then(|| p.clone())?,
+                    SideFile::Facts => {
+                        (!ids.is_empty()).then(|| format!("{META_DIR}/{COPY_FACTS_FILE}"))?
+                    }
+                };
+                let there = to.split('/').fold(self.dir.clone(), |d, part| d.join(part));
+                (!there.exists()).then(|| (p.clone(), to))
+            })
+            .collect()
+    }
+
     /// What is kept per item in the library's [`META_DIR`] was put there while the library
-    /// is open (a copy's, put back): taken in. The prober's facts in `facts.json` (with
-    /// what they say of each item's thumbnail and preview copy) of each item here or in
+    /// is open (a copy's, put back): taken in. The prober's facts in `facts.json`, and in
+    /// `facts.copy.json` (a copy's, put beside it; removed once taken in), with what they
+    /// say of each item's thumbnail and preview copy, of each item here or in
     /// the trash whose file they are of (the same size and time), and that has none of
     /// that file in memory now; the items' transcripts read again. Call it once the
     /// items' files are back (a [`rescan`](Self::rescan) took them in): facts of items not
@@ -84,7 +182,8 @@ impl LibraryServer {
     /// facts in memory are written to `facts.json` again (those it had and those taken):
     /// call it soon after putting that file in place.
     pub fn sidecars_changed(&self) {
-        let disk = load_facts(&self.dir);
+        let copied = self.dir.join(META_DIR).join(COPY_FACTS_FILE);
+        let disk = facts_in(&copied).into_iter().chain(load_facts(&self.dir));
         let mut taken = Vec::new();
         {
             // (The facts locked before the index, as everywhere.)
@@ -117,6 +216,14 @@ impl LibraryServer {
         // (Written now: the file put in place holds only the copy's.)
         self.work.facts_dirty.store(true, Ordering::Relaxed);
         self.save_facts();
+        if let Err(e) = std::fs::remove_file(&copied)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            idn_open_protocol::log::log(&format!(
+                "library: {}: not removed: {e}",
+                copied.display()
+            ));
+        }
         // Thumbnails and preview copies looked at again, the transcripts read again.
         self.thumbs.thumbs_recheck.store(true, Ordering::Relaxed);
         if let Some(c) = self.previews.copies.get() {

@@ -5,13 +5,50 @@
 /// black, the fallback once `after_s` has passed, the receiver's failed attempts counted
 /// (`InputStats::retries`) and the cap reached.
 mod absent {
-    use crate::proto::{Fallback, Show, Showing, State};
+    use crate::proto::{Fallback, Show, Showing, SoundCardState, State};
     use crate::receive::{self, Latest, Link};
     use idn_common::sync::LockOk as _;
     use idn_display_proto::fallback::{Track, decide};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
+
+    /// A sound card that isn't there (not yet: an HDMI output, a USB card) is said in what
+    /// was seen, with why; the feed goes on being received.
+    #[test]
+    fn a_sound_card_that_isnt_there_is_said() {
+        let (link, stop) = (Arc::new(Link::default()), Arc::new(AtomicBool::new(false)));
+        let t = receive::run(
+            receive::Config {
+                source: "127.0.0.1:9".into(),
+                receiver_name: "test".into(),
+                audio: Some("no such sound card".into()),
+                secure: None,
+                discovery_server: None,
+                gpu: None,
+                gpu_software: false,
+                game: false,
+                sync: None,
+                lead: None,
+            },
+            Arc::new(Latest::default()),
+            link.clone(),
+            stop.clone(),
+            || {},
+        );
+        let start = Instant::now();
+        let mut card = None;
+        while start.elapsed() < Duration::from_secs(30) && card.is_none() {
+            card = link.seen.lock_ok().sound_card.clone();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = t.join();
+        let card = card.expect("the card said");
+        assert_eq!(card.device, "no such sound card");
+        assert_eq!(card.state, SoundCardState::Missing);
+        assert!(card.error.is_some_and(|e| !e.is_empty()));
+    }
 
     #[test]
     fn an_absent_feed_falls_back_and_gives_up_at_its_cap() {

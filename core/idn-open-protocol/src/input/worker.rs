@@ -281,6 +281,8 @@ impl Worker {
             hdr_match: false,
             resolving: false,
             skip_second_field: false,
+            first_field: None,
+            more_fields: 0,
             regions_peer: false,
             reference: None,
             refresh_asked: None,

@@ -120,6 +120,8 @@ struct Shared {
 struct LiveFormat {
     alpha: bool,
     frame_rate: (u32, u32),
+    /// Its planes are two woven fields ([`Output::set_interlaced`]).
+    interlaced: bool,
 }
 
 impl LiveFormat {
@@ -164,9 +166,10 @@ pub struct Output {
     /// (the routing matrix, idn-routing.md §A.3).
     node_channels: std::sync::atomic::AtomicU32,
     audio_labels: Vec<String>,
-    /// Its pictures' colour, as configured ([`OutputConfig::color_info`]): what a recorder
-    /// of its tap tags its files with (an HDR program's BT.2100).
-    color: crate::ext::ColorInfo,
+    /// Its pictures' colour, as configured ([`OutputConfig::color_info`]) or changed since
+    /// ([`Output::set_color`]): what a recorder of its tap tags its files with (an HDR
+    /// program's BT.2100).
+    color: Mutex<crate::ext::ColorInfo>,
 }
 
 /// The longest full name (`HOST (name)`) an output can have, in bytes: one DNS label

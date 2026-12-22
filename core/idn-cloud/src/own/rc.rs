@@ -554,6 +554,39 @@ mod tests {
         }
     }
 
+    /// Before rclone's own sync: a folder whose disk isn't there, or that lost most of
+    /// its files, is refused; one put in another order isn't.
+    #[test]
+    fn a_folder_without_its_files_is_held_back_here_too() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-rc-hold-back");
+        let (root, src) = (d.join("remote"), d.join("media"));
+        let base = "IDN/media/box";
+        for n in 0..12u64 {
+            let body = format!("song {n}");
+            let at = format!("{base}/current/songs/{n}.wav");
+            put(&root, &at, body.as_bytes(), JAN2 + n);
+            put(&src, &format!("songs/{n}.wav"), body.as_bytes(), JAN2 + n);
+        }
+        let r = Stand::default();
+        let stop = AtomicBool::new(false);
+        let p = RcPlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        let ask = |src: &Path, base: &str| {
+            crate::own::hold_back(&p, src, &Filter::default(), base, 50).map_err(|e| e.to_string())
+        };
+        assert_eq!(ask(&src, base), Ok(()));
+        std::fs::rename(src.join("songs"), src.join("sunday")).unwrap();
+        assert_eq!(ask(&src, base), Ok(()));
+        for n in 0..7 {
+            std::fs::remove_file(src.join(format!("sunday/{n}.wav"))).unwrap();
+        }
+        assert!(ask(&src, base).unwrap_err().contains("7 of the 12 files"));
+        let empty = d.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(ask(&empty, base).unwrap_err().contains("has no files"));
+        // No copy yet: nothing to lose.
+        assert_eq!(ask(&empty, "IDN/media/new"), Ok(()));
+    }
+
     #[test]
     fn files_and_folders_with_sizes_and_times() {
         let d = idn_common::testing::TempDir::new("idn-cloud-rc-list");

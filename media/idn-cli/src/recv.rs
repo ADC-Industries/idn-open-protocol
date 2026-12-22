@@ -13,7 +13,7 @@ use idn_common::wav::WavWriter;
 use idn_open_protocol::control;
 use idn_open_protocol::hx;
 use idn_open_protocol::input::{
-    ConnectionState, Input, InputConfig, InputEvent, Transport, VideoHeader, VideoIn, weave_fields,
+    ConnectionState, Input, InputConfig, InputEvent, Transport, VideoHeader, VideoIn,
 };
 use idn_open_protocol::shq::{Fourcc, Picture, Plane};
 use std::fs::File;
@@ -760,7 +760,6 @@ struct Run {
     hx_video: Option<BufWriter<File>>,
     hx_started: bool,
     hx_audio: Option<BufWriter<File>>,
-    pending_field: Option<Picture>,
     first_ppm: bool,
     rgba_written: usize,
     last_pic: Option<Picture>,
@@ -805,7 +804,6 @@ impl Run {
             hx_video: None,
             hx_started: false,
             hx_audio: None,
-            pending_field: None,
             first_ppm: false,
             rgba_written: 0,
             last_pic: None,
@@ -847,7 +845,6 @@ impl Run {
                     }
                 );
                 self.connected_once = true;
-                self.pending_field = None;
                 report("source-name", args.addr.clone());
                 report("source-url", a.to_string());
                 report("connection-state", "connected".into());
@@ -975,7 +972,7 @@ impl Run {
         Ok(())
     }
 
-    /// A picture: counted and checked, fields combined, written as Y4M (or PPM).
+    /// A picture: counted and checked, written as Y4M (or PPM).
     fn video(
         &mut self,
         args: &Args,
@@ -990,10 +987,7 @@ impl Run {
         let (vh, pic) = (&v.header, v.picture);
         Self::report_video(report, vh, &pic);
         self.video_format(vh, &pic);
-        let Some(frame) = self.whole_frame(vh, pic) else {
-            return Ok(());
-        };
-        self.write_frame(args, vh, frame)
+        self.write_frame(args, vh, pic)
     }
 
     /// A picture's timing, arrived `now`: its latency against the sender's clock, and how
@@ -1057,15 +1051,19 @@ impl Run {
 
     /// The picture's format counted (and printed the first time it is seen).
     fn video_format(&mut self, vh: &VideoHeader, pic: &Picture) {
+        let field = match vh.field_id {
+            VideoHeader::BOTH_FIELDS => "fields 1+2".to_owned(),
+            id => format!("field {id}"),
+        };
         let desc = format!(
-            "{} {}x{} {:?} Q{}{} field {} stream {} {}/{}",
+            "{} {}x{} {:?} Q{}{} {} stream {} {}/{}",
             String::from_utf8_lossy(&vh.fourcc),
             vh.width,
             vh.height,
             pic.format,
             pic.quality,
             if pic.short_dc { " shortDC" } else { "" },
-            vh.field_id,
+            field,
             vh.stream,
             vh.frame_rate_n,
             vh.frame_rate_d
@@ -1074,23 +1072,6 @@ impl Run {
             println!("<- video: {desc}; metadata {:?}", vh.metadata);
         }
         *self.formats.entry(desc).or_default() += 1;
-    }
-
-    /// A whole frame (§3.10.1): a progressive picture as it is, the second field woven
-    /// with the first. None while the first field waits, and for fields that don't match
-    /// (the frame skipped).
-    fn whole_frame(&mut self, vh: &VideoHeader, pic: Picture) -> Option<Picture> {
-        match vh.field_id {
-            1 => {
-                self.pending_field = Some(pic);
-                None
-            }
-            2 => {
-                let f1 = self.pending_field.take()?;
-                weave_fields(&f1, &pic)
-            }
-            _ => Some(pic),
-        }
     }
 
     /// A whole frame counted and, up to `--max-frames`, written as Y4M (16-bit with
@@ -1109,8 +1090,8 @@ impl Run {
         };
         let rate = (vh.frame_rate_n, vh.frame_rate_d);
         let p = &frame.planes;
-        self.video_out.interlaced = vh.field_id != 0;
-        self.alpha_out.interlaced = vh.field_id != 0;
+        self.video_out.interlaced = vh.interlaced();
+        self.alpha_out.interlaced = vh.interlaced();
         self.frames += 1;
         if self.frames <= args.max_frames {
             self.written += 1;
@@ -1165,28 +1146,17 @@ impl Run {
             "video-codec",
             String::from_utf8_lossy(&vh.fourcc).to_lowercase(),
         );
-        report(
-            "video-resolution",
-            format!(
-                "{}x{}",
-                vh.width,
-                if vh.field_id == 0 {
-                    vh.height
-                } else {
-                    vh.height * 2
-                }
-            ),
-        );
+        report("video-resolution", format!("{}x{}", vh.width, vh.height));
         report(
             "video-frame-rate",
             format!("{}/{}", vh.frame_rate_n, vh.frame_rate_d),
         );
         report(
             "video-frame-type",
-            if vh.field_id == 0 {
-                "progressive"
-            } else {
+            if vh.interlaced() {
                 "interlaced"
+            } else {
+                "progressive"
             }
             .into(),
         );
@@ -1310,6 +1280,12 @@ impl Run {
             st.late
         );
         println!("  frames (fields combined): {frames}, written: {written}");
+        if st.fields_unpaired > 0 {
+            println!(
+                "  fields left out, the other of their frame missing: {}",
+                st.fields_unpaired
+            );
+        }
         if latency_us.len() > 1 {
             latency_us.sort_unstable();
             let at = |q: f64| latency_us[((latency_us.len() - 1) as f64 * q) as usize] as f64 / 1e3;

@@ -422,6 +422,7 @@ impl SiteManager {
                     delete_failed: s.delete_failed,
                 }
             }),
+            voice: self.voice_found().and_then(|f| f.health()),
             door: self.door_health(),
         };
         serde_json::to_value(health).unwrap_or_default()
@@ -732,6 +733,61 @@ mod tests {
         sm.shutdown().await;
     }
 
+    /// What is wrong with Voice is a problem each, without the store's own error (it may
+    /// name the database); recordings cut short are only counted.
+    #[test]
+    fn voices_health_names_what_is_wrong_without_the_stores_error() {
+        use idn_voice::{hub::SetAside, store::WriteStatus};
+        let of = |w: &WriteStatus, unread, aside, cut| {
+            serde_json::to_value(VoiceHealth::of(w, unread, aside, cut)).unwrap()
+        };
+        let well = of(&WriteStatus::default(), false, SetAside::default(), 3);
+        assert_eq!(well["problems"], serde_json::json!([]));
+        assert_eq!(well["recordings_cut_short"], 3);
+        assert!(well["store"]["failing_since_ms"].is_null());
+        let writes = WriteStatus {
+            waiting: 7,
+            failing_since_ms: Some(1_000),
+            last_error: Some("postgres://idn:hunter2@db.example.com/idn refused".into()),
+            lost: 2,
+        };
+        let aside = SetAside {
+            files: 4,
+            bytes: 900,
+            moved: 1,
+        };
+        let v = of(&writes, true, aside, 0);
+        let problems: Vec<(&str, &str)> = v["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["problem"].as_str().unwrap(), p["level"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            problems,
+            [
+                ("voice_store_failing", "error"),
+                ("voice_entries_lost", "error"),
+                ("voice_settings_unread", "warning"),
+                ("voice_files_set_aside", "warning"),
+            ]
+        );
+        assert_eq!(
+            v["store"],
+            serde_json::json!({"waiting": 7, "failing_since_ms": 1_000, "lost": 2})
+        );
+        assert_eq!(
+            v["set_aside"],
+            serde_json::json!({"files": 4, "bytes": 900, "moved": 1})
+        );
+        assert_eq!(v["settings_unread"], true);
+        let text = v.to_string();
+        assert!(
+            !text.contains("hunter2") && !text.contains("db.example.com"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn voice_notice_types_follow_the_topics() {
         use serde_json::json;
@@ -1017,6 +1073,9 @@ pub(crate) struct Health {
     /// Where Voice's recordings are kept and how sending them is going; `None` while
     /// Voice isn't running.
     pub voice_recordings: Option<VoiceRecordingsHealth>,
+    /// How Voice keeps its messages, entries and settings, and what is wrong with them;
+    /// `None` while Voice isn't running.
+    pub voice: Option<VoiceHealth>,
     /// The QUIC door; `None` while QUIC is off.
     pub door: Option<DoorHealth>,
 }
@@ -1038,6 +1097,132 @@ pub(crate) struct VoiceRecordingsHealth {
     /// Objects a removal couldn't take out of the bucket (refused, as by an object lock,
     /// or failing at every try), left there, since the start.
     pub delete_failed: u64,
+}
+
+/// Voice itself in the health ([`Health::voice`]; the napi binding's `VoiceHealth`, held to
+/// its index.d.ts by `crate::dts`). No error's text: a store's may name its database;
+/// Voice's own status and the log have it.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VoiceHealth {
+    pub store: VoiceStoreHealth,
+    /// The site's Voice settings can't be read: Voice runs on the defaults and removes no
+    /// recording by itself until they can.
+    pub settings_unread: bool,
+    pub set_aside: VoiceSetAside,
+    /// Recordings whose file the disk didn't take whole, since the start.
+    pub recordings_cut_short: u64,
+    /// What is wrong now, of the above; empty: nothing.
+    pub problems: Vec<VoiceProblem>,
+}
+
+/// How writing to Voice's store goes ([`VoiceHealth::store`]; the napi binding's
+/// `VoiceStoreHealth`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VoiceStoreHealth {
+    /// Messages, recordings' entries and SOS records not written yet.
+    pub waiting: u64,
+    /// Since when writing fails (ms); `None` while it works.
+    pub failing_since_ms: Option<i64>,
+    /// Recordings' entries and SOS records lost since the start: more waited than is kept.
+    pub lost: u64,
+}
+
+/// Recordings' files that no entry names, kept aside ([`VoiceHealth::set_aside`]; the napi
+/// binding's `VoiceSetAside`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VoiceSetAside {
+    /// Kept in `voice/rec/unlisted/` now.
+    pub files: u64,
+    pub bytes: u64,
+    /// Moved there at this start.
+    pub moved: u64,
+}
+
+/// One thing wrong with Voice ([`VoiceHealth::problems`]; the napi binding's
+/// `VoiceProblem`), as `idn_web::problems` writes one.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct VoiceProblem {
+    /// `voice_store_failing`, `voice_entries_lost`, `voice_settings_unread` or
+    /// `voice_files_set_aside`.
+    pub problem: &'static str,
+    /// `error` or `warning`.
+    pub level: &'static str,
+    pub text: String,
+}
+
+impl VoiceHealth {
+    /// The health of a Voice whose writing goes as `writes` says.
+    pub(crate) fn of(
+        writes: &idn_voice::store::WriteStatus,
+        settings_unread: bool,
+        aside: idn_voice::hub::SetAside,
+        recordings_cut_short: u64,
+    ) -> VoiceHealth {
+        let mut problems = Vec::new();
+        let mut wrong = |problem, level, text| {
+            problems.push(VoiceProblem {
+                problem,
+                level,
+                text,
+            });
+        };
+        if writes.failing_since_ms.is_some() {
+            wrong(
+                "voice_store_failing",
+                "error",
+                format!(
+                    "Voice can't write to its store: {} entries wait (tried again until it \
+                     works; the log says why)",
+                    writes.waiting
+                ),
+            );
+        }
+        if writes.lost > 0 {
+            wrong(
+                "voice_entries_lost",
+                "error",
+                format!(
+                    "Voice lost {} recordings' entries and SOS records since its start: too \
+                     much waited for its store",
+                    writes.lost
+                ),
+            );
+        }
+        if settings_unread {
+            wrong(
+                "voice_settings_unread",
+                "warning",
+                "Voice's settings can't be read: it runs on the defaults and removes no \
+                 recording by itself"
+                    .into(),
+            );
+        }
+        if aside.files > 0 {
+            wrong(
+                "voice_files_set_aside",
+                "warning",
+                format!(
+                    "{} recordings without an entry are kept in voice/rec/unlisted",
+                    aside.files
+                ),
+            );
+        }
+        VoiceHealth {
+            store: VoiceStoreHealth {
+                waiting: writes.waiting,
+                failing_since_ms: writes.failing_since_ms,
+                lost: writes.lost,
+            },
+            settings_unread,
+            set_aside: VoiceSetAside {
+                files: aside.files,
+                bytes: aside.bytes,
+                moved: aside.moved,
+            },
+            recordings_cut_short,
+            problems,
+        }
+    }
 }
 
 /// The QUIC door in the health (the napi binding's `DoorHealth`, held to its index.d.ts by

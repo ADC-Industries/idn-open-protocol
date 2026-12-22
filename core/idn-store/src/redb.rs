@@ -15,9 +15,102 @@ use ::redb::{
 use std::borrow::Borrow;
 use std::io;
 use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock, TryLockError};
 
 pub(super) fn db_err(e: impl std::fmt::Display) -> io::Error {
     idn_common::err::other(format!("database: {e}"))
+}
+
+/// What redb answers to everything once a read or a write of its file failed (a full
+/// disk, a disk gone for a moment): the file must be closed and opened again.
+const NEEDS_REOPEN: &str = "Previous I/O error";
+
+/// A redb file, opened again by itself after a disk error: redb takes nothing more on a
+/// database whose file failed once, so the first read or write after such an answer
+/// closes it and opens it again (what was committed before is all there; redb repairs
+/// the file as at a start after a crash). While the disk still fails, that opening
+/// fails too and is tried at each next read or write.
+pub(super) struct File {
+    path: PathBuf,
+    /// `None`: closed after a disk error, not opened again yet.
+    db: RwLock<Option<::redb::Database>>,
+    /// The database answered [`NEEDS_REOPEN`]: to be opened again before the next use.
+    failed: AtomicBool,
+}
+
+impl File {
+    /// Opens the file, making it if missing.
+    pub(super) fn open(path: &Path) -> io::Result<File> {
+        let db = ::redb::Database::create(path).map_err(db_err)?;
+        Ok(File {
+            path: path.to_owned(),
+            db: RwLock::new(Some(db)),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Runs `f` on the database, opened again first if its file failed before.
+    pub(super) fn with<T>(
+        &self,
+        f: impl FnOnce(&::redb::Database) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.failed.load(Ordering::Acquire) {
+            self.reopen()?;
+        }
+        let out = {
+            let db = self.db.read().unwrap_or_else(PoisonError::into_inner);
+            match db.as_ref() {
+                Some(db) => f(db),
+                None => return Err(self.closed("it is not open again yet")),
+            }
+        };
+        if let Err(e) = &out
+            && e.to_string().contains(NEEDS_REOPEN)
+        {
+            self.failed.store(true, Ordering::Release);
+        }
+        out
+    }
+
+    fn closed(&self, why: impl std::fmt::Display) -> io::Error {
+        db_err(format!(
+            "{} was closed after a disk error: {why}",
+            self.path.display()
+        ))
+    }
+
+    /// Closes the database and opens it again. Never waits for the reads and writes
+    /// going on (one of them may be this thread's own): while there are any, it is an
+    /// error and tried at the next use.
+    fn reopen(&self) -> io::Result<()> {
+        let mut db = match self.db.try_write() {
+            Ok(db) => db,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(self.closed("it is still in use, opened again once it isn't"));
+            }
+        };
+        // (Another thread did it meanwhile.)
+        if db.is_some() && !self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Closed first: the file's lock is let go of.
+        *db = None;
+        match ::redb::Database::create(&self.path) {
+            Ok(new) => {
+                *db = Some(new);
+                self.failed.store(false, Ordering::Release);
+                idn_common::log::log(&format!(
+                    "store: {} opened again after a disk error",
+                    self.path.display()
+                ));
+                Ok(())
+            }
+            Err(e) => Err(self.closed(format!("opening it again failed ({e})"))),
+        }
+    }
 }
 
 fn def<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
@@ -270,4 +363,75 @@ pub(super) fn remove_keys<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idn_common::testing::TempDir;
+
+    const T: TableDefinition<'static, u32, u32> = TableDefinition::new("t");
+
+    fn put(f: &File, k: u32) -> io::Result<()> {
+        f.with(|db| {
+            let w = db.begin_write().map_err(db_err)?;
+            w.open_table(T)
+                .map_err(db_err)?
+                .insert(k, k)
+                .map_err(db_err)?;
+            w.commit().map_err(db_err)
+        })
+    }
+
+    fn len(f: &File) -> io::Result<u64> {
+        f.with(|db| {
+            use ::redb::ReadableDatabase as _;
+            let r = db.begin_read().map_err(db_err)?;
+            r.open_table(T).map_err(db_err)?.len().map_err(db_err)
+        })
+    }
+
+    #[test]
+    fn the_answer_after_a_disk_error_is_known() {
+        assert!(
+            ::redb::StorageError::PreviousIo
+                .to_string()
+                .contains(NEEDS_REOPEN)
+        );
+    }
+
+    #[test]
+    fn a_file_that_failed_is_opened_again_at_the_next_use() {
+        let d = TempDir::new("kv-reopen");
+        let f = File::open(&d.join("a.redb")).unwrap();
+        put(&f, 1).unwrap();
+        // The database's answer after its file failed: this use fails, the next one
+        // works on the file opened again, with what was committed before.
+        let e = f
+            .with(|_| Err::<(), _>(db_err(::redb::StorageError::PreviousIo)))
+            .unwrap_err();
+        assert!(e.to_string().contains(NEEDS_REOPEN), "{e}");
+        put(&f, 2).unwrap();
+        assert_eq!(len(&f).unwrap(), 2);
+        assert!(!f.failed.load(Ordering::Acquire));
+        // Any other error leaves it open as it is.
+        let _ = f.with(|_| Err::<(), _>(db_err("no")));
+        assert!(!f.failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_file_in_use_is_opened_again_once_it_is_not() {
+        let d = TempDir::new("kv-reopen-used");
+        let f = File::open(&d.join("a.redb")).unwrap();
+        put(&f, 1).unwrap();
+        // Asked inside a use of this thread's own: refused, never waited for.
+        f.with(|_| {
+            f.failed.store(true, Ordering::Release);
+            let e = len(&f).unwrap_err();
+            assert!(e.to_string().contains("still in use"), "{e}");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(len(&f).unwrap(), 1);
+    }
 }

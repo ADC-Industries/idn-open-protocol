@@ -793,12 +793,28 @@ pub(super) struct Puts {
     /// where that is known: an edit list's file is sent as made from that copy, and
     /// refused when the library has another meanwhile.
     lib: BTreeMap<String, (u64, u64)>,
+    /// The copies of each edit list's file this machine may have put in the library: the
+    /// last one it took, and each one given to it since without an answer that it took it
+    /// (it may have, the answer lost on the way). Their SHA-256, the newest last, at most
+    /// [`OURS_MAX`]. Kept in [`OURS`] in the mirror's folder.
+    ours: BTreeMap<String, Vec<String>>,
     last: Option<Instant>,
 }
 
 /// The file in a mirror's folder that keeps which of the desk's files there are as the
 /// library has them (each one's bytes and time when it was last sent or taken).
-const SENT: &str = ".versions-sent.json";
+pub(super) const SENT: &str = ".versions-sent.json";
+
+/// The file in a mirror's folder that keeps which copies of the edit lists' files this
+/// machine gave the library, by their SHA-256 (the last one taken, and those not answered).
+pub(super) const OURS: &str = ".versions-ours.json";
+
+/// How many copies of one file are known as this machine's at most (the oldest forgotten).
+const OURS_MAX: usize = 16;
+
+/// How often one file is given to the library at most in one [`Puts::send`]: again when
+/// the copy the library has turns out to be this machine's own.
+const PUT_TRIES: usize = 3;
 
 /// The library's copy a file sent was made from: `None`: not said (sent whatever the
 /// library has); `Some(None)`: the library had none; else that copy's bytes and time.
@@ -809,6 +825,13 @@ pub type From = Option<Option<(u64, u64)>>;
 /// library's copy from then, when it says so.
 pub type PutFile<'a> =
     dyn FnMut(&str, Option<&[u8]>, From) -> Result<Option<(u64, u64)>, String> + 'a;
+
+/// A file as the library has it now: its bytes and time there, and its contents (of one
+/// longer than a recording takes, [`recording::PUT_MAX`], only its start).
+pub type TheirCopy = ((u64, u64), Vec<u8>);
+
+/// Asks the library for its copy of one file; `None`: it has none.
+pub type LookFile<'a> = dyn FnMut(&str) -> Result<Option<TheirCopy>, String> + 'a;
 
 /// What [`Puts::send`] did.
 #[derive(Debug, Default, PartialEq)]
@@ -826,6 +849,7 @@ impl Puts {
         let p = Puts {
             sent: desk_files(dir),
             lib: BTreeMap::new(),
+            ours: BTreeMap::new(),
             last: None,
         };
         p.keep(dir);
@@ -839,29 +863,10 @@ impl Puts {
     /// removed here ([`dropped`](Self::dropped)); one made, changed or taken away here
     /// since is sent at the next [`send`](Self::send).
     pub fn resume(dir: &Path, listed: &[String], taken: &[String]) -> Puts {
-        // (Each `[bytes, "time"]`, with `[bytes, time]` of the library's copy after
-        // them when that is known.)
-        let kept: Option<BTreeMap<String, Vec<Value>>> = std::fs::read(dir.join(SENT))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        let Some(kept) = kept else {
+        let Some(mut p) = Puts::begun(dir) else {
             return Puts::new(dir);
         };
         let now = desk_files(dir);
-        let mut p = Puts {
-            sent: kept
-                .iter()
-                .filter_map(|(f, v)| {
-                    let t = v.get(1)?.as_str()?.parse().ok()?;
-                    Some((f.clone(), (v.first()?.as_u64()?, t)))
-                })
-                .collect(),
-            lib: kept
-                .iter()
-                .filter_map(|(f, v)| Some((f.clone(), (v.get(2)?.as_u64()?, v.get(3)?.as_u64()?))))
-                .collect(),
-            last: None,
-        };
         for f in taken {
             if let Some(st) = now.get(f) {
                 p.sent.insert(f.clone(), *st);
@@ -876,6 +881,49 @@ impl Puts {
         p.dropped(dir, &unlisted);
         p.keep(dir);
         p
+    }
+
+    /// What an earlier mirror kept in `dir`, gone on from with no mirror there (the
+    /// library away when the desk started, or no desk any more); `None`: no mirror got as
+    /// far as a desk there.
+    pub fn begun(dir: &Path) -> Option<Puts> {
+        // (Each `[bytes, "time"]`, with `[bytes, time]` of the library's copy after
+        // them when that is known.)
+        let b = std::fs::read(dir.join(SENT)).ok()?;
+        let kept: BTreeMap<String, Vec<Value>> = serde_json::from_slice(&b).ok()?;
+        Some(Puts {
+            sent: kept
+                .iter()
+                .filter_map(|(f, v)| {
+                    let t = v.get(1)?.as_str()?.parse().ok()?;
+                    Some((f.clone(), (v.first()?.as_u64()?, t)))
+                })
+                .collect(),
+            lib: kept
+                .iter()
+                .filter_map(|(f, v)| Some((f.clone(), (v.get(2)?.as_u64()?, v.get(3)?.as_u64()?))))
+                .collect(),
+            ours: std::fs::read(dir.join(OURS))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default(),
+            last: None,
+        })
+    }
+
+    /// The desk's files in `dir` that are not in the library as they are here: made or
+    /// changed here and not sent. None where no desk ever ran on the mirror; every one
+    /// when what was sent can't be read.
+    pub fn unsent(dir: &Path) -> Vec<String> {
+        if !dir.join(SENT).exists() {
+            return Vec::new();
+        }
+        let sent = Puts::begun(dir).map_or_else(BTreeMap::new, |p| p.sent);
+        desk_files(dir)
+            .into_iter()
+            .filter(|(f, st)| sent.get(f) != Some(st))
+            .map(|(f, _)| f)
+            .collect()
     }
 
     /// The desk's files an earlier mirror in `dir` had in step with the library that are
@@ -914,6 +962,24 @@ impl Puts {
         if let Ok(b) = serde_json::to_vec(&v) {
             let _ = idn_common::fsutil::write_atomic(&dir.join(SENT), &b);
         }
+        self.keep_ours(dir);
+    }
+
+    /// Which copies are this machine's, written in the folder (no file for none).
+    fn keep_ours(&self, dir: &Path) {
+        let path = dir.join(OURS);
+        if self.ours.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else if let Ok(b) = serde_json::to_vec(&self.ours) {
+            let _ = idn_common::fsutil::write_atomic(&path, &b);
+        }
+    }
+
+    /// `file` no longer counts as sent, or as in step with a copy of the library's.
+    fn forget(&mut self, file: &str) {
+        self.sent.remove(file);
+        self.lib.remove(file);
+        self.ours.remove(file);
     }
 
     /// Whether [`PUT_EVERY`] passed since the last [`send`](Self::send).
@@ -941,13 +1007,9 @@ impl Puts {
                 (Some(here), Some(sent)) if here == sent => {
                     let _ = std::fs::remove_file(dir.join(f));
                     let _ = std::fs::remove_file(dir.join(format!("{f}.bak")));
-                    self.sent.remove(f);
-                    self.lib.remove(f);
+                    self.forget(f);
                 }
-                (None, _) => {
-                    self.sent.remove(f);
-                    self.lib.remove(f);
-                }
+                (None, _) => self.forget(f),
                 _ => {}
             }
         }
@@ -965,6 +1027,7 @@ impl Puts {
             Some(c) => self.lib.insert(file.to_owned(), c),
             None => self.lib.remove(file),
         };
+        self.ours.remove(file);
         self.keep(dir);
     }
 
@@ -989,14 +1052,16 @@ impl Puts {
     /// alone meanwhile). An edit list changed here that the library has another copy of
     /// since is not sent over that one: once it is closed here (not in `open`) it is
     /// kept under a new name, as a list of its own, and the library's is taken again
-    /// under the old. What went; the last error when any didn't (those are tried again
-    /// next time).
+    /// under the old. A copy there that this machine sent itself, its answer lost, is no
+    /// change (`look` asks for it): this machine's is sent as made from it. What went; the
+    /// last error when any didn't (those are tried again next time).
     pub fn send(
         &mut self,
         dir: &Path,
         open: &[String],
         theirs: &BTreeSet<String>,
         put: &mut PutFile<'_>,
+        look: &mut LookFile<'_>,
     ) -> Result<Sent, String> {
         self.last = Some(Instant::now());
         let (mut out, mut failed) = (Sent::default(), None);
@@ -1017,15 +1082,11 @@ impl Puts {
             for file in gone {
                 match put(&file, None, self.from(&file)) {
                     Ok(_) => {
-                        self.sent.remove(&file);
-                        self.lib.remove(&file);
+                        self.forget(&file);
                         out.files += 1;
                     }
                     // (Changed there since: the library's stays, and is taken again.)
-                    Err(e) if since(&e) => {
-                        self.sent.remove(&file);
-                        self.lib.remove(&file);
-                    }
+                    Err(e) if since(&e) => self.forget(&file),
                     Err(e) => failed = Some(e),
                 }
             }
@@ -1038,13 +1099,17 @@ impl Puts {
                 .map_err(|e| format!("{file}: {e}"))
                 .map(|b| fitting(&file, b))
                 .and_then(|b| recording::put_ok(&file, b.len() as u64).map(|()| b))
-                .and_then(|b| put(&file, Some(&b), self.from(&file)));
+                .and_then(|b| self.put_file(dir, &file, &b, put, look));
             match r {
                 Ok(copy) => {
                     match copy {
                         Some(c) => self.lib.insert(file.clone(), c),
                         None => self.lib.remove(&file),
                     };
+                    // (The library has this one now, whatever became of those before.)
+                    if let Some(o) = self.ours.get_mut(&file) {
+                        o.drain(..o.len().saturating_sub(1));
+                    }
                     self.sent.insert(file, stamp);
                     out.files += 1;
                 }
@@ -1072,6 +1137,62 @@ impl Puts {
             Some(e) if out.aside.is_empty() => Err(e),
             _ => Ok(out),
         }
+    }
+
+    /// `file` with `bytes` given to the library as made from the copy it was last in step
+    /// with. Where the library has another one now, that one is asked for: one of this
+    /// machine's own ([`ours`](Self::ours)) is what `bytes` were made from after all, and
+    /// they are sent again as made from it. An error with [`recording::CHANGED_SINCE`]
+    /// only for a copy that is not this machine's.
+    fn put_file(
+        &mut self,
+        dir: &Path,
+        file: &str,
+        bytes: &[u8],
+        put: &mut PutFile<'_>,
+        look: &mut LookFile<'_>,
+    ) -> Result<Option<(u64, u64)>, String> {
+        let mut from = self.from(file);
+        if from.is_some() {
+            // (Noted before it goes: its answer may never come.)
+            self.note_ours(dir, file, bytes);
+        }
+        let mut tries = 1;
+        loop {
+            let refused = match put(file, Some(bytes), from) {
+                Err(e) if e.contains(recording::CHANGED_SINCE) => e,
+                r => return r,
+            };
+            if tries == PUT_TRIES {
+                return Err(refused);
+            }
+            tries += 1;
+            // (Not known what it has: neither sent nor set aside, tried again next time.)
+            match look(file)? {
+                Some((copy, has)) if self.is_ours(file, &has) => from = Some(Some(copy)),
+                _ => return Err(refused),
+            }
+        }
+    }
+
+    /// `bytes` noted as the newest copy of `file` this machine gives the library.
+    fn note_ours(&mut self, dir: &Path, file: &str, bytes: &[u8]) {
+        let sum = idn_open_protocol::hash::sha256_hex(bytes);
+        let o = self.ours.entry(file.to_owned()).or_default();
+        if o.last() == Some(&sum) {
+            return;
+        }
+        o.retain(|s| *s != sum);
+        o.push(sum);
+        o.drain(..o.len().saturating_sub(OURS_MAX));
+        self.keep_ours(dir);
+    }
+
+    /// Whether `bytes` are a copy of `file` this machine gave the library.
+    fn is_ours(&self, file: &str, bytes: &[u8]) -> bool {
+        self.ours
+            .get(file)
+            .is_some_and(|o| o.contains(&idn_open_protocol::hash::sha256_hex(bytes)))
     }
 
     /// The library's copy `file` here was made from, as it is said when it is sent: for
@@ -1104,8 +1225,7 @@ impl Puts {
                 _ => {}
             }
             let _ = std::fs::remove_file(dir.join(format!("{a}.bak")));
-            self.sent.remove(a);
-            self.lib.remove(a);
+            self.forget(a);
         }
         Some(new)
     }
@@ -1166,7 +1286,7 @@ fn desk_files(dir: &Path) -> BTreeMap<String, (u64, u128)> {
 /// their bytes by byte ranges of its links (one a file, asked for again when it stops
 /// answering).
 pub(super) struct LibrarySource {
-    library: lib::Library,
+    library: Arc<lib::Library>,
     /// The recording's library item.
     id: String,
     links: BTreeMap<String, String>,
@@ -1176,7 +1296,7 @@ pub(super) struct LibrarySource {
 }
 
 impl LibrarySource {
-    pub fn new(library: lib::Library, id: &str) -> Self {
+    pub fn new(library: Arc<lib::Library>, id: &str) -> Self {
         LibrarySource {
             library,
             id: id.to_owned(),
@@ -1208,6 +1328,34 @@ impl LibrarySource {
         .map_err(|e| format!("{file}: {e}"))
     }
 
+    /// The library's copy of `file` (a mix version, an edit list or its history) now;
+    /// `None`: it has none.
+    pub fn copy(&self, file: &str) -> Result<Option<TheirCopy>, String> {
+        let v = self
+            .library
+            .recording(&self.id)
+            .map_err(|e| format!("the recording's files: {e}"))?;
+        let Some(f) = v["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| f["file"] == file)
+        else {
+            return Ok(None);
+        };
+        let stamp = f["bytes"]
+            .as_u64()
+            .zip(f["mtime_ms"].as_u64())
+            .ok_or_else(|| format!("{file}: the library doesn't say which copy it has"))?;
+        let url = self
+            .library
+            .recording_link(&self.id, file)
+            .map_err(|e| format!("a link to {file}: {e}"))?;
+        // (One byte over the longest this machine can have sent: a longer one differs.)
+        let bytes = range(&url, file, 0, recording::PUT_MAX + 1)?;
+        Ok(Some((stamp, bytes)))
+    }
+
     /// The library told which edit lists of the recording are `open` on this machine
     /// (again within [`recording::HOLD_FOR`] while they are). The lists held now: each
     /// one's name, the machine it is open on, and whether that is this one.
@@ -1228,6 +1376,21 @@ impl LibrarySource {
             .map_err(|e| format!("a link to {file}: {e}"))?;
         self.links.insert(file.to_owned(), u.clone());
         Ok(u)
+    }
+}
+
+/// Up to `len` bytes (at least one asked for) of `file` from byte `from` on, by its link
+/// `url`; none when nothing is there from `from` on (yet).
+fn range(url: &str, file: &str, from: u64, len: u64) -> Result<Vec<u8>, String> {
+    let range = vec![(
+        "Range".to_owned(),
+        format!("bytes={from}-{}", from + len - 1),
+    )];
+    match idn_web::httpc::request("GET", url, &range, None, false, READ_WAIT) {
+        Ok((206, body)) => Ok(body),
+        Ok((416, _)) => Ok(Vec::new()),
+        Ok((status, _)) => Err(format!("{file}: the library answered {status}")),
+        Err(e) => Err(format!("{file}: {e}")),
     }
 }
 
@@ -1257,21 +1420,14 @@ impl Source for LibrarySource {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let range = vec![(
-            "Range".to_owned(),
-            format!("bytes={from}-{}", from + len - 1),
-        )];
         // (A link that stopped answering, its machine's Node restarted or the link old:
         // a new one asked for, once.)
         let mut last = String::new();
         for fresh in [false, true] {
             let url = self.link(file, fresh)?;
-            match idn_web::httpc::request("GET", &url, &range, None, false, READ_WAIT) {
-                Ok((206, body)) => return Ok(body),
-                // Nothing there from `from` on (yet).
-                Ok((416, _)) => return Ok(Vec::new()),
-                Ok((status, _)) => last = format!("{file}: the library answered {status}"),
-                Err(e) => last = format!("{file}: {e}"),
+            match range(&url, file, from, len) {
+                Ok(body) => return Ok(body),
+                Err(e) => last = e,
             }
         }
         Err(last)

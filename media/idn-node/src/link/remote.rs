@@ -499,7 +499,8 @@ impl Remote {
     }
 
     /// Turns screen and input sessions on or off (a settings reload); stops running
-    /// sessions when turned off.
+    /// sessions when turned off, and one still opening is refused before it runs (the
+    /// switch is looked at again as it is put among the sessions).
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
         if !on {
@@ -793,31 +794,44 @@ impl Remote {
                 size
             }
         };
-        // Stopped while the capture opened: it is closed again.
-        if stopped_early() {
+        let controlling = b.control;
+        // Stopped, or remote support turned off, while the capture opened: it is closed
+        // again. Looked at under the sessions' lock, which turning it off takes to end the
+        // sessions there: this one is either refused here or among those it ends.
+        let refused = {
+            let mut sessions = self.sessions.lock_ok();
+            let refused = if stopped_early() {
+                Some(io::Error::new(io::ErrorKind::ConnectionRefused, early))
+            } else {
+                self.check_enabled().err()
+            };
+            if refused.is_none() {
+                sessions.insert(
+                    session.clone(),
+                    SessionHandle {
+                        stop: stop.clone(),
+                        want_key,
+                        user: user.clone(),
+                        controlling,
+                        notify,
+                        frame_tx: frame_tx.take(),
+                        params: params.take(),
+                    },
+                );
+            }
+            refused
+        };
+        if let Some(e) = refused {
             stop.store(true, Ordering::Relaxed);
             if let Some(w) = self.worker() {
                 w.stop_capture(&session);
             }
             self.banners.lock_ok().remove(&session);
-            self.refused(&via, &session, &user, b.control, early);
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, early));
+            self.refused(&via, &session, &user, controlling, &e.to_string());
+            return Err(e);
         }
         let me = self.clone();
-        let controlling = b.control;
-        let writer_stop = stop.clone();
-        self.sessions.lock_ok().insert(
-            session.clone(),
-            SessionHandle {
-                stop,
-                want_key,
-                user: user.clone(),
-                controlling,
-                notify,
-                frame_tx: frame_tx.take(),
-                params: params.take(),
-            },
-        );
+        let writer_stop = stop;
         self.station
             .session(&session, &user, controlling, notify, true);
         self.audit(&via, "start", &session, &user, controlling, notify);
@@ -1383,6 +1397,56 @@ mod tests {
             ops.iter().any(|o| o == "ask") && ops.iter().any(|o| o == "ask_end"),
             "{ops:?}"
         );
+        node.stop();
+    }
+
+    /// Remote support turned off while a session's capture opens, with nobody asked (the
+    /// site's unattended support on): the session is refused and its capture closed, not
+    /// run on.
+    #[test]
+    fn turned_off_while_the_capture_opens_ends_the_start() {
+        let d = idn_common::testing::TempDir::new("remote-off-opening");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        r.set_unattended(true);
+        let (w, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(w.clone(), false));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let start = r.handle_request(
+            "remote.screen.start",
+            br#"{"session":"s1","user":"op"}"#,
+            Uplink::Link(node.clone()),
+        );
+        let off = async {
+            // (The helper asked for its capture by then; it answers once remote support is
+            // off.)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r.set_enabled(false);
+            w.answer_size("s1", (640, 480));
+        };
+        let (started, ()) = rt.block_on(async {
+            tokio::join!(tokio::time::timeout(Duration::from_secs(5), start), off)
+        });
+        let (status, why) = started.expect("the start ended").unwrap();
+        assert_eq!(status, wire::ST_REFUSED);
+        assert!(String::from_utf8_lossy(&why).contains("remote support is off"));
+        assert!(r.sessions.lock_ok().is_empty());
+        let ops: Vec<String> = WorkerConn::sent(&mut rx)
+            .iter()
+            .map(|v| v["op"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(ops, ["start", "stop"], "its capture closed");
         node.stop();
     }
 

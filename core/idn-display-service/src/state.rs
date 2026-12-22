@@ -152,6 +152,11 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
             ),
         ),
         "recovered" => ("ok", format!("{screen}: {feed} is back")),
+        "hidden" => (
+            "info",
+            format!("{screen}: {feed} not shown: the app is in the background"),
+        ),
+        "shown" => ("info", format!("{screen}: {feed} shown again")),
         "tv" => ("info", crate::tv::tv_words(screen, f)),
         "tv_asked" => ("info", crate::tv::tv_asked_words(screen, f)),
         "format" => ("info", format!("{screen}: {feed} changed its format")),
@@ -238,14 +243,33 @@ pub fn size_and_drop_problems(s: &Value) -> Vec<Value> {
             json!({"screen": id, "dropped_last_min": dropped}),
         ));
     }
+    // Its sound card isn't open: the screen is silent (it is tried again).
+    let card = &s["stats"]["sound_card"];
+    if let Some(state) = card["state"].as_str().filter(|&c| c != "open") {
+        let device = card["device"].as_str().unwrap_or("");
+        let error = card["error"].as_str().unwrap_or("");
+        let what = if state == "lost" {
+            "stopped"
+        } else {
+            "doesn't open"
+        };
+        out.push(problem(
+            "card_lost",
+            "warning",
+            &format!("{id}: the sound card {device} {what}, no sound: {error}"),
+            json!({"screen": id, "device": device, "error": error}),
+        ));
+    }
     out
 }
 
 /// The typed events a status change makes (§D.8.5): `lost` (with its `cause`),
 /// `other_site` (the feed belongs to another site), `reconnecting` (each new attempt),
-/// `fallback`, `recovered`, `playing` (a new feed's first picture), `format` (the feed's
-/// size or frame rate changed), `routed`, `decoder_trouble` (pictures failed to decode, or
-/// decoding fell back from the GPU to the CPU, while it plays).
+/// `fallback`, `recovered`, `playing` (a new feed's first picture), `hidden` (the feed
+/// comes, with nothing to show it on: an app in the background) and `shown` (it is seen
+/// again), `format` (the feed's size or frame rate changed), `routed`, `decoder_trouble`
+/// (pictures failed to decode, or decoding fell back from the GPU to the CPU, while it
+/// plays).
 pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static str, Value)> {
     let mut out = Vec::new();
     let was = before.state;
@@ -264,11 +288,15 @@ pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static s
             "fallback",
             json!({"feed": feed, "show": now.showing, "reason": now.reason, "gave_up": now.gave_up}),
         )),
-        State::Playing if matches!(was, State::Lost | State::Fallback) => {
+        State::Playing | State::Hidden if matches!(was, State::Lost | State::Fallback) => {
             out.push(("recovered", json!({"feed": feed, "after_s": before.for_s})));
         }
+        State::Playing if was == State::Hidden => out.push(("shown", json!({"feed": feed}))),
         State::Playing if was != State::Playing => out.push(("playing", json!({"feed": feed}))),
         _ => {}
+    }
+    if now.state == State::Hidden && was != State::Hidden {
+        out.push(("hidden", json!({"feed": feed})));
     }
     if now.attempts > before.attempts
         && matches!(now.state, State::Lost | State::Fallback | State::Connecting)

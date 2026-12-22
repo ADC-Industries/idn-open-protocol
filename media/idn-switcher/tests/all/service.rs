@@ -140,7 +140,7 @@ fn a_switcher_service_embedded_in_this_process() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     svc.close(Duration::from_secs(1));
     drop(svc);
-    // Started again in its folder: an input's sound offset kept by its label.
+    // Started again in its folder: an input's sound offset kept.
     let svc = Service::start(ServiceConfig {
         switcher: SwitcherConfig {
             name: "ServiceTest2".into(),
@@ -304,7 +304,7 @@ fn files_only_in_its_folders(svc: &std::sync::Arc<Service>, dir: &std::path::Pat
     }
 }
 
-/// Inputs' sound offsets kept by label, and a setup with the program's transition, the
+/// Inputs' sound offsets kept, and a setup with the program's transition, the
 /// stingers, the global layers and the offsets (§S.28); a setup without them leaves them; a
 /// damaged one is refused and set aside.
 fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path) {
@@ -322,19 +322,32 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
     let cmd = |c: &str, v: Value| {
         svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));
     };
+    // The files name an input by its uid, `sources.json` says which.
+    let uid = |label: &str| -> String {
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("sources.json")).unwrap()).unwrap();
+        kept.as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["label"] == label)
+            .and_then(|i| i["uid"].as_str())
+            .unwrap_or_else(|| panic!("no saved input {label}"))
+            .to_owned()
+    };
+    let (blue, green) = (uid("Blue"), uid("Green"));
     let offsets_file = || -> Value {
         std::fs::read(dir.join("audio-offsets.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null)
     };
-    // Kept by label as it changes.
+    // Kept as it changes.
     cmd("input_delay", json!({"id": id("Blue"), "sound_ms": 120}));
     cmd("input_delay", json!({"id": id("Green"), "sound_ms": 80}));
     assert!(
         idn_common::testing::wait_until(Duration::from_secs(5), || {
             let f = offsets_file();
-            f["Blue"]["sound_ms"] == 120 && f["Green"]["sound_ms"] == 80
+            f[&blue]["sound_ms"] == 120 && f[&green]["sound_ms"] == 80
         }),
         "{}",
         offsets_file()
@@ -366,17 +379,18 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
     cmd("setup_save", json!({"name": "Live"}));
     let saved: Value =
         serde_json::from_slice(&std::fs::read(dir.join("setups/Live.json")).unwrap()).unwrap();
-    assert_eq!(saved["transition"]["luma"]["pattern"], "Green", "{saved}");
-    assert_eq!(saved["stingers"][1]["input"], "Blue");
+    assert_eq!(
+        saved["transition"]["luma"]["pattern"],
+        json!(green),
+        "{saved}"
+    );
+    assert_eq!(saved["stingers"][1]["input"], json!(blue));
     assert_eq!(
         saved["files"]["global-layers.json"][0]["source"]["input"],
-        "Green"
+        json!(green)
     );
     assert!(saved["files"]["multiview.json"].is_object());
-    assert_eq!(
-        saved["files"]["audio-offsets.json"]["Blue"]["sound_ms"],
-        120
-    );
+    assert_eq!(saved["files"]["audio-offsets.json"][&blue]["sound_ms"], 120);
     // Everything changed, then the setup loaded: as it was saved, in the state at once.
     cmd("transition", json!({"kind": "mix", "duration": 1.0}));
     cmd("stinger", json!({"n": 2, "input": null}));
@@ -438,7 +452,7 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
     assert!(
         idn_common::testing::wait_until(Duration::from_secs(5), || {
             let f = offsets_file();
-            f["Blue"]["sound_ms"] == 200 && f.get("Green").is_none()
+            f[&blue]["sound_ms"] == 200 && f.get(&green).is_none()
         }),
         "{}",
         offsets_file()
@@ -1416,5 +1430,64 @@ fn a_services_program_recording_gets_its_pictures() {
         "the recording has no pictures: {:?} bytes, {}",
         std::fs::metadata(&file).map(|m| m.len()).ok(),
         svc.state()["streams"]
+    );
+}
+
+/// At a stop every recording is finished, an input's own (ISO) and a mix's too, not only
+/// the program's.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_stop_finishes_every_recording() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-service-stop");
+    let svc = Service::start(ServiceConfig {
+        switcher: SwitcherConfig {
+            name: "ServiceStop".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            data_access: idn_switcher::data::Access {
+                dirs: vec![dir.to_path_buf()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+    })
+    .expect("it starts");
+    let cmd = |c: &str, v: Value| svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));
+    let blue = cmd("add_input", json!({"colour": "#204080", "label": "Blue"}))["id"].clone();
+    let mix = cmd("add_mix", json!({"name": "Side", "format": "320x180"}))["id"].clone();
+    let files = ["program", "iso", "mix"].map(|n| dir.join(format!("{n}.mp4")));
+    let name = |k: usize| files[k].to_string_lossy().into_owned();
+    cmd("stream_add", json!({"file": name(0)}));
+    cmd("iso_add", json!({"input": blue, "file": name(1)}));
+    cmd("stream_add", json!({"file": name(2), "mix": mix}));
+    let size = |f: &std::path::Path| std::fs::metadata(f).map_or(0, |m| m.len());
+    assert!(
+        idn_common::testing::wait_until(Duration::from_secs(20), || {
+            svc.state()["streams"].as_array().is_some_and(|a| {
+                a.len() == 3
+                    && a.iter()
+                        .all(|d| d["state"] == "live" && d["bytes"].as_u64() > Some(1000))
+            })
+        }),
+        "{}",
+        svc.state()["streams"]
+    );
+    svc.close(Duration::from_secs(5));
+    assert_eq!(svc.state()["streams"], json!([]), "all finished");
+    let ended = files.each_ref().map(|f| size(f));
+    assert!(ended.iter().all(|n| *n > 0), "{ended:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        files.each_ref().map(|f| size(f)),
+        ended,
+        "nothing more written"
     );
 }

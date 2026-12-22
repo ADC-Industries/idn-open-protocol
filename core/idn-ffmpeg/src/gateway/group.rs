@@ -402,6 +402,11 @@ impl Group {
         if !(st.venc.as_ref().is_none_or(|v| v.1 != (w, h)) || rate_only) {
             return true;
         }
+        // The encoder failed a moment ago: opened again after a wait, not for each picture
+        // (the sound goes on meanwhile).
+        if !rate_only && st.retry_at.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
         let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
         let cfg = EncoderConfig {
             codec: self.settings.codec,
@@ -441,10 +446,8 @@ impl Group {
             }),
         };
         let opened_hdr = hdr.is_some();
-        if opened.is_ok() && st.enc.opened(opened_hdr, cpu) {
-            for d in self.dests.lock_ok().iter() {
-                d.encoder_trouble(None);
-            }
+        if opened.is_ok() {
+            st.enc.opened(opened_hdr, cpu);
         }
         match opened {
             Ok(e) if rate_only => {
@@ -465,7 +468,15 @@ impl Group {
                 v.2 = wanted; // not tried again until the rate changes again
             }
             Ok(e) => {
-                let (Some(a), Ok(vp)) = (st.aenc.as_ref(), e.parameters()) else {
+                let vp = match e.parameters() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        log(&format!("gateway: the video encoder's parameters: {e}"));
+                        self.video_failed(st, true);
+                        return false;
+                    }
+                };
+                let Some(a) = st.aenc.as_ref() else {
                     return false;
                 };
                 let Ok(ap) = a.parameters() else { return false };
@@ -504,17 +515,26 @@ impl Group {
                     "gateway: {} encoder failed: {e}",
                     self.settings.codec.name()
                 ));
-                if st.enc.open_failed() {
-                    let why = e.to_string();
-                    for d in self.dests.lock_ok().iter() {
-                        d.encoder_trouble(Some(&why));
-                    }
-                }
-                std::thread::sleep(Duration::from_secs(1));
+                self.video_failed(st, true);
                 return false;
             }
         }
         true
+    }
+
+    /// The video encoder failed: to open (`opening`), or on a picture. Several times in a
+    /// row with no picture out, the destinations show that no encoder works; then, and
+    /// after each failed open, it is opened again only after a wait.
+    fn video_failed(&self, st: &mut EncodeState, opening: bool) {
+        let trouble = st.enc.failed();
+        if trouble {
+            for d in self.dests.lock_ok().iter() {
+                d.set_no_encoder(true);
+            }
+        }
+        if opening || trouble {
+            st.retry_at = Some(Instant::now() + ENCODER_RETRY);
+        }
     }
 
     /// One picture into the open video encoder: its pts (90 kHz, rising), a keyframe
@@ -678,7 +698,7 @@ impl Group {
         };
         match result {
             Ok(out) => {
-                st.enc.eight_bit_encoded();
+                st.enc.eight_bit_encoded(!out.is_empty());
                 self.send_video(st, out)
             }
             Err(err) => {
@@ -686,6 +706,8 @@ impl Group {
                 st.venc = None;
                 if st.enc.eight_bit_encode_failed(ff_cpu_fallback) {
                     log("gateway: the GPU's encoder keeps failing: the CPU's instead");
+                } else {
+                    self.video_failed(st, false);
                 }
             }
         }
@@ -704,6 +726,13 @@ impl Group {
     /// encoder's parameter sets in front of the first keyframe after a change of bit
     /// rate.
     fn send_video(&self, st: &mut EncodeState, out: Vec<idn_open_protocol::codec::Encoded>) {
+        // A picture came out: the encoder works (again).
+        if !out.is_empty() && st.enc.picture_out() {
+            st.retry_at = None;
+            for d in self.dests.lock_ok().iter() {
+                d.set_no_encoder(false);
+            }
+        }
         for p in out {
             let pts = match p.pts {
                 // The encoder says which picture it is of: those before it gave nothing
@@ -806,12 +835,17 @@ struct EncodeState {
     headers: Option<Vec<u8>>,
     /// Which video encoder opens and how it falls back.
     enc: Encoding,
+    /// After a failure: the video encoder isn't opened again before this.
+    retry_at: Option<Instant>,
     venc: Option<OpenEncoder>,
 }
 
-/// Encode errors in a row (or failed opens in a row) that move the video on: 10 bits to
-/// 8, the GPU's encoder to the CPU's, the destinations shown as retrying.
+/// Encode errors in a row (or failures of any kind in a row) that move the video on: 10
+/// bits to 8, the GPU's encoder to the CPU's, the destinations shown as retrying.
 const ERRORS_IN_A_ROW: u32 = 3;
+
+/// The wait before a video encoder that failed is opened again.
+const ENCODER_RETRY: Duration = Duration::from_secs(1);
 
 /// A step back in the pictures' stamps (100 ns) past which the output's time carries on
 /// from its latest instead ([`EncodeState::origin`]): the sound's own tolerance (a tenth
@@ -830,8 +864,8 @@ const STEP_FORWARD: i64 = 5_000_000;
 /// - 8 bits go to the GPU's encoder or the CPU's ([`EightBit`]). Once on the CPU it stays
 ///   there; the GPU's moves to the CPU's after [`ERRORS_IN_A_ROW`] encode errors in a
 ///   row, where the CPU's may be used.
-/// - Opens that failed in a row are counted: from [`ERRORS_IN_A_ROW`] the destinations
-///   show the output as retrying.
+/// - Failures in a row, opens and 8-bit encodes, are counted until a picture comes out:
+///   from [`ERRORS_IN_A_ROW`] the destinations show that no encoder works.
 ///
 /// An HDR picture never goes to the GPU encoder path ([`Encoding::may_open_on_gpu`],
 /// [`Encoding::may_draw_on_gpu`]).
@@ -841,8 +875,8 @@ struct Encoding {
     eight_bit: EightBit,
     /// The encoder open is 10-bit (an HDR output's 16-bit pictures, R.24).
     open_is_hdr: bool,
-    /// Encoder opens failed in a row.
-    open_failures: u32,
+    /// Opens and 8-bit encodes failed since a picture last came out.
+    failures: u32,
 }
 
 /// The 10-bit path of an HDR output.
@@ -875,7 +909,7 @@ impl Encoding {
             ten_bit: TenBit::Allowed { errors: 0 },
             eight_bit: EightBit::NotOpened,
             open_is_hdr: false,
-            open_failures: 0,
+            failures: 0,
         }
     }
 
@@ -921,9 +955,9 @@ impl Encoding {
     }
 
     /// An encoder opened: a 10-bit one (`hdr`: the 8-bit side unchanged), else an 8-bit
-    /// one on the CPU (`cpu`) or a GPU (keeping that GPU's errors in a row). Returns
-    /// whether opens had failed before it (the destinations to be told it works again).
-    fn opened(&mut self, hdr: bool, cpu: bool) -> bool {
+    /// one on the CPU (`cpu`) or a GPU (keeping that GPU's errors in a row). That it works
+    /// only a picture out of it shows ([`picture_out`](Self::picture_out)).
+    fn opened(&mut self, hdr: bool, cpu: bool) {
         if !hdr {
             self.eight_bit = match (cpu, self.eight_bit) {
                 (true, _) => EightBit::Cpu,
@@ -931,7 +965,6 @@ impl Encoding {
                 (false, _) => EightBit::Gpu { errors: 0 },
             };
         }
-        std::mem::take(&mut self.open_failures) > 0
     }
 
     /// The encoder just opened (10-bit: `hdr`) is the one in use now.
@@ -939,12 +972,18 @@ impl Encoding {
         self.open_is_hdr = hdr;
     }
 
-    /// An encoder failed to open (not a new bit rate's, not a 10-bit one). Returns
-    /// whether that makes [`ERRORS_IN_A_ROW`] or more in a row (the destinations shown
-    /// as retrying).
-    fn open_failed(&mut self) -> bool {
-        self.open_failures += 1;
-        self.open_failures >= ERRORS_IN_A_ROW
+    /// An encoder failed to open (not a new bit rate's, not a 10-bit one) or failed on a
+    /// picture in 8 bits. Returns whether that makes [`ERRORS_IN_A_ROW`] or more with no
+    /// picture out since (the destinations shown as retrying).
+    fn failed(&mut self) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        self.failures >= ERRORS_IN_A_ROW
+    }
+
+    /// A picture came out of the encoder. Returns whether it had failed before (the
+    /// destinations to be told that it works again).
+    fn picture_out(&mut self) -> bool {
+        std::mem::take(&mut self.failures) > 0
     }
 
     /// A 10-bit encoder failed to open: 8 bits, SDR, from now.
@@ -977,9 +1016,10 @@ impl Encoding {
         }
     }
 
-    /// A picture encoded in 8 bits: a GPU's errors in a row cleared.
-    fn eight_bit_encoded(&mut self) {
-        if let EightBit::Gpu { .. } = self.eight_bit {
+    /// A picture went to the 8-bit encoder: a GPU's errors in a row are cleared once
+    /// packets come out (`packets`; as for 10 bits).
+    fn eight_bit_encoded(&mut self, packets: bool) {
+        if packets && let EightBit::Gpu { .. } = self.eight_bit {
             self.eight_bit = EightBit::Gpu { errors: 0 };
         }
     }
@@ -992,9 +1032,11 @@ impl Encoding {
         let EightBit::Gpu { errors } = self.eight_bit else {
             return false;
         };
-        let errors = errors + 1;
+        let errors = errors.saturating_add(1);
         if errors >= ERRORS_IN_A_ROW && cpu_fallback {
             self.eight_bit = EightBit::Cpu;
+            // (The CPU's encoder has its own tries.)
+            self.failures = 0;
             true
         } else {
             self.eight_bit = EightBit::Gpu { errors };
@@ -1029,6 +1071,7 @@ impl EncodeState {
             aenc: None,
             headers: None,
             enc: Encoding::new(),
+            retry_at: None,
             venc: None,
         }
     }

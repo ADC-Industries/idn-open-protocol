@@ -36,6 +36,7 @@ mod adapt;
 mod dest;
 mod group;
 mod part;
+mod queue;
 
 /// Where a gateway sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,12 +131,22 @@ pub struct StreamSettings {
     /// (default on; `gateway.cut_stops`). Off: the stop stays, as a
     /// stretch with nothing in it. A jump of the clock alone is taken out either way.
     pub cut_stops: bool,
+    /// A recording: the most that waits in memory while its disk is slow or stalled, in
+    /// megabytes (default 256, over five minutes at 6 Mbit/s; `gateway.file_buffer_mb`).
+    /// Past it the file ends with what was waiting, and the recording goes on in a new
+    /// one once the disk caught up ([`DestinationStatus::disk_cuts`]).
+    pub file_buffer_mb: u32,
+    /// A recording: how long finishing its file may take at the end, the MP4's index
+    /// among it (default 60 s; `gateway.file_finish_s`). Past it the recording is
+    /// [`State::Failed`].
+    pub file_finish: Duration,
 }
 
 impl StreamSettings {
     /// Fills in what the site sets for this device (`options/1`, §E.20): `gateway.codec`,
-    /// `gateway.video_mbps`, `gateway.audio_kbps`, `gateway.keyframe_s`. Call it first,
-    /// then set the user's own values: local wins.
+    /// `gateway.video_mbps`, `gateway.audio_kbps`, `gateway.keyframe_s`,
+    /// `gateway.cut_stops`, `gateway.file_buffer_mb`, `gateway.file_finish_s`. Call it
+    /// first, then set the user's own values: local wins.
     pub fn apply_site(&mut self, site: &idn_open_protocol::trust::Resolved) {
         if let Some(c) = site.get("gateway.codec").and_then(Codec::from_name) {
             self.codec = c;
@@ -156,6 +167,26 @@ impl StreamSettings {
         if let Some(c) = site.bool("gateway.cut_stops") {
             self.cut_stops = c;
         }
+        if let Some(mb) = site.f64("gateway.file_buffer_mb").filter(|m| *m >= 1.0) {
+            self.file_buffer_mb = mb as u32;
+        }
+        if let Some(d) = site
+            .f64("gateway.file_finish_s")
+            .filter(|s| *s > 0.0)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        {
+            self.file_finish = d;
+        }
+    }
+
+    /// The same encode as `other`'s: what only says how a file is written aside.
+    fn same_encode(&self, other: &StreamSettings) -> bool {
+        *self
+            == StreamSettings {
+                file_buffer_mb: self.file_buffer_mb,
+                file_finish: self.file_finish,
+                ..other.clone()
+            }
     }
 }
 
@@ -169,6 +200,8 @@ impl Default for StreamSettings {
             keyframe_interval: Duration::from_secs(2),
             audio_tracks: 1,
             cut_stops: true,
+            file_buffer_mb: 256,
+            file_finish: Duration::from_secs(60),
         }
     }
 }
@@ -196,9 +229,12 @@ pub enum State {
     Connecting,
     /// Sending (or recording).
     Live,
-    /// The connection failed; trying again shortly.
+    /// The connection failed; trying again shortly. Or `"no encoder"`: no video encoder
+    /// works, so a stream or recording gets no pictures (one that was live too); opened
+    /// again each second, over with the first picture encoded.
     Retrying(String),
-    /// A recording that couldn't be written; it won't be tried again.
+    /// A recording that couldn't be written, or whose file couldn't be finished (a full
+    /// disk: an MP4 without its index); it won't be tried again.
     Failed(String),
     /// Removed and finished.
     Done,
@@ -219,6 +255,10 @@ pub struct DestinationStatus {
     pub reconnects: u32,
     /// Packets dropped because it was too slow (then it restarts on a keyframe).
     pub dropped: u64,
+    /// A recording: times its file was ended and a new one begun because the disk
+    /// couldn't keep up ([`StreamSettings::file_buffer_mb`]); what came between the two
+    /// files is missing (counted in `dropped`).
+    pub disk_cuts: u32,
     /// Pictures its encoder skipped because it couldn't keep up (every destination of
     /// that encode misses them), and whether any were skipped in the last 10 s.
     pub skipped_pictures: u64,
@@ -244,6 +284,8 @@ pub struct DestinationStatus {
 pub struct Gateway {
     ff: Arc<Ffmpeg>,
     groups: Arc<Mutex<Vec<Arc<Group>>>>,
+    /// Recordings stopped: their files being finished, and those that couldn't be.
+    stopped: Arc<Mutex<Vec<Arc<Dest>>>>,
     default: Mutex<StreamSettings>,
     /// Ctrl+C or a service stop closes the destinations (trailers written) before the
     /// process ends, when `shutdown::install` is in effect: a recording stopped that way
@@ -267,17 +309,19 @@ impl Gateway {
     /// A gateway encoding with `ff`'s GPU (it has no destinations yet).
     pub fn new(ff: Arc<Ffmpeg>) -> Self {
         let groups: Arc<Mutex<Vec<Arc<Group>>>> = Arc::default();
+        let stopped: Arc<Mutex<Vec<Arc<Dest>>>> = Arc::default();
         let on_signal = {
-            let groups = groups.clone();
+            let (groups, stopped) = (groups.clone(), stopped.clone());
             // Within the shutdown hooks' time (2 s): a recording's queue and trailer take
             // well under a second; a stalled network destination is not waited for.
             idn_open_protocol::shutdown::register(move || {
-                close_groups(&groups, Duration::from_millis(1500));
+                close_groups(&groups, &stopped, Duration::from_millis(1500));
             })
         };
         Gateway {
             ff,
             groups,
+            stopped,
             default: Mutex::default(),
             _on_signal: on_signal,
             #[cfg(feature = "gpu")]
@@ -358,7 +402,7 @@ impl Gateway {
         // they were once split always, two video encodes for one setting).
         // (Apart too while the rate isn't known.)
         let apart = self.sound_rate() != Some(48_000);
-        let d = Dest::new(dest, adaptive, opts.via, target);
+        let d = Dest::new(dest, adaptive, opts.via, target, &settings);
         let id = d.id;
         let mut groups = self.groups.lock_ok();
         groups.retain(|g| !g.stop.load(Ordering::Relaxed));
@@ -368,7 +412,7 @@ impl Gateway {
                 .find(|g| {
                     !g.own
                         && !own_encoder
-                        && g.settings == settings
+                        && g.settings.same_encode(&settings)
                         && g.sdr_only == sdr_only
                         && (!apart
                             || if streams {
@@ -456,6 +500,7 @@ impl Gateway {
             None,
             None,
             g.bitrate.load(Ordering::Relaxed),
+            &g.settings,
         );
         let id = d.id;
         {
@@ -477,7 +522,8 @@ impl Gateway {
     /// every `every_s` seconds and/or every `every_mb` megabytes (0 = off for that limit).
     /// A part ends at the first keyframe past the limit, so it can run a little past it;
     /// the next part starts on that keyframe, with the sound packet it falls in, and
-    /// nothing is lost between parts. Streams (RTMP/SRT) ignore this.
+    /// nothing is lost between parts. A number whose file is there already is passed over,
+    /// never written over. Streams (RTMP/SRT) ignore this.
     pub fn set_split(&self, id: u64, every_s: u64, every_mb: u64) {
         for g in self.groups.lock_ok().iter() {
             for d in g.dests.lock_ok().iter() {
@@ -508,16 +554,22 @@ impl Gateway {
     }
 
     /// Stops a destination: a recording is finished properly (its last packets written
-    /// and the file closed).
+    /// and the file closed). It leaves [`status`](Self::status) at once, and comes back
+    /// there as [`State::Failed`] if its file couldn't be finished, until removed again.
     pub fn remove(&self, id: u64) {
+        self.stopped.lock_ok().retain(|d| d.id != id || !d.ended());
         for g in self.groups.lock_ok().iter() {
             let mut ds = g.dests.lock_ok();
             if let Some(i) = ds.iter().position(|d| d.id == id) {
                 let d = ds.remove(i);
-                d.stop.store(true, Ordering::Relaxed);
-                d.ready.notify_all();
+                stop_dest(&d, &self.stopped);
             }
         }
+    }
+
+    /// Recordings stopped whose files aren't finished yet.
+    pub fn finishing(&self) -> usize {
+        self.stopped.lock_ok().iter().filter(|d| !d.ended()).count()
     }
 
     /// Encodes running: one per distinct settings (plus each own-encoder destination).
@@ -529,7 +581,8 @@ impl Gateway {
             .count()
     }
 
-    /// All destinations' status.
+    /// All destinations' status, and that of the recordings stopped whose files couldn't be
+    /// finished.
     pub fn status(&self) -> Vec<DestinationStatus> {
         let mut out: Vec<DestinationStatus> = self
             .groups
@@ -552,6 +605,11 @@ impl Gateway {
                     .collect::<Vec<_>>()
             })
             .collect();
+        {
+            let mut stopped = self.stopped.lock_ok();
+            stopped.retain(|d| !d.done());
+            out.extend(stopped.iter().filter(|d| d.ended()).map(|d| d.status()));
+        }
         out.sort_by_key(|s| s.id);
         out
     }
@@ -610,15 +668,34 @@ impl Gateway {
 impl Gateway {
     /// Stops every destination and waits (at most `timeout`) for each to finish: queued
     /// packets written, recordings closed with their trailer. Dropping the gateway does
-    /// the same with a 3 s wait.
+    /// the same with a 3 s wait. After it, [`status`](Self::status) has the recordings whose
+    /// files couldn't be finished, and [`finishing`](Self::finishing) says how many still
+    /// weren't.
     pub fn close(&self, timeout: Duration) {
-        close_groups(&self.groups, timeout);
+        close_groups(&self.groups, &self.stopped, timeout);
     }
 }
 
+/// Tells a destination taken out of its group to stop; a recording still being written is
+/// kept in `stopped`, to say if its file couldn't be finished.
+fn stop_dest(d: &Arc<Dest>, stopped: &Mutex<Vec<Arc<Dest>>>) {
+    if d.target.is_file() && !d.ended() {
+        let mut s = stopped.lock_ok();
+        s.retain(|d| !d.done());
+        s.push(d.clone());
+    }
+    d.stop.store(true, Ordering::Relaxed);
+    d.ready.notify_all();
+}
+
 /// Stops every destination of `groups` and waits up to `timeout` for their files and
-/// streams to be finished (trailers written).
-fn close_groups(groups: &Mutex<Vec<Arc<Group>>>, timeout: Duration) {
+/// streams to be finished (trailers written), and for the files of the recordings `stopped`
+/// before.
+fn close_groups(
+    groups: &Mutex<Vec<Arc<Group>>>,
+    stopped: &Mutex<Vec<Arc<Dest>>>,
+    timeout: Duration,
+) {
     let dests: Vec<Arc<Dest>> = {
         let groups = groups.lock_ok();
         let mut all = Vec::new();
@@ -626,8 +703,7 @@ fn close_groups(groups: &Mutex<Vec<Arc<Group>>>, timeout: Duration) {
             // Each destination's stop before its group's: a destination that sees only
             // its group's takes it for the encoding failing under it.
             for d in g.dests.lock_ok().drain(..) {
-                d.stop.store(true, Ordering::Relaxed);
-                d.ready.notify_all();
+                stop_dest(&d, stopped);
                 all.push(d);
             }
             g.stop.store(true, Ordering::Relaxed);
@@ -637,9 +713,7 @@ fn close_groups(groups: &Mutex<Vec<Arc<Group>>>, timeout: Duration) {
     };
     let end = Instant::now() + timeout;
     while Instant::now() < end
-        && dests
-            .iter()
-            .any(|d| !matches!(d.status.lock_ok().state, State::Done | State::Failed(_)))
+        && (dests.iter().any(|d| !d.ended()) || stopped.lock_ok().iter().any(|d| !d.ended()))
     {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -718,13 +792,22 @@ const MAX_WAITING_PICTURES: usize = 3;
 /// Frames of any kind waiting, at most: an encoder that can't open must not let audio
 /// pile up without end.
 const MAX_WAITING: usize = 256;
-/// Packets waiting for one destination before it is called too slow.
+/// Packets waiting for a stream before it is called too slow, and for a recording whose file
+/// isn't open yet.
 const MAX_QUEUED: usize = 600;
 /// The longest a stream's packet may wait before the stream skips to the next keyframe.
 const STREAM_MAX_WAIT: Duration = Duration::from_secs(3);
+/// A stream's connection, a write to it: given up after this long.
+const STREAM_IO_WAIT: Duration = Duration::from_secs(10);
+/// A recording's file isn't given up for a slow disk: its write ends when the disk takes it
+/// (it can't be broken off), and one that took longer than a limit was an error for the
+/// packet after it, the recording over. What waits meanwhile has its own limit.
+const FILE_IO_WAIT: Duration = Duration::from_secs(24 * 3600);
 
 /// An AAC-LC frame's samples (each sound packet's length).
 const AAC_FRAME: i64 = 1024;
+
+use queue::Queue;
 
 // Parameter sets with start codes (the group's check; one copy in `h264`).
 use crate::h264::annex_b;
@@ -802,7 +885,11 @@ fn log(m: &str) {
 struct Dest {
     id: u64,
     target: Destination,
-    queue: Mutex<VecDeque<Arc<Pkt>>>,
+    queue: Mutex<Queue>,
+    /// A recording: the most its queue holds, bytes, and how long finishing its file may
+    /// take.
+    file_buffer: usize,
+    file_finish: Duration,
     ready: Condvar,
     status: Mutex<DestinationStatus>,
     stop: AtomicBool,
@@ -817,6 +904,9 @@ struct Dest {
     split_mb: AtomicU64,
     /// A recording paused: packets dropped until resumed, then one file goes on.
     paused: AtomicBool,
+    /// No video encoder works: no pictures come ([`State::Retrying`] with
+    /// [`NO_ENCODER`]), whatever the state of its own file or connection.
+    no_encoder: AtomicBool,
     /// The local address to send from.
     via: Option<IpAddr>,
     /// Packets were dropped for slowness since the writer last looked (adaptive rate).
@@ -826,6 +916,9 @@ struct Dest {
     /// An adaptive stream's rate control (the writer's).
     adapt: Option<Mutex<Adapt>>,
 }
+
+/// The reason shown while no video encoder works.
+const NO_ENCODER: &str = "no encoder";
 
 /// The wait before a stream's next try after `failures` failed ones: 1, 2, 3, then 5 s
 /// (a platform's viewers wait; 30 s was too long, G4).
@@ -869,3 +962,9 @@ mod stretch_tests;
 
 #[cfg(test)]
 mod adapt_tests;
+
+#[cfg(test)]
+mod testing;
+
+#[cfg(test)]
+mod settings_tests;

@@ -78,7 +78,7 @@ fn run_hooks_bounded() {
             let _ = std::panic::catch_unwind(run_hooks);
             let _ = tx.send(());
         });
-    let _ = rx.recv_timeout(HOOK_TIME);
+    let _ = rx.recv_timeout(hook_time());
 }
 
 #[cfg(unix)]
@@ -240,9 +240,44 @@ pub fn install() -> Vec<i32> {
         .clone()
 }
 
-/// How long the stop notices may take after a signal before the process exits anyway.
+/// How long the stop notices may take after a signal before the process exits anyway,
+/// unless a program asked for more with [`allow`].
 #[cfg(any(unix, windows))]
 const HOOK_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest time asked for with [`allow`], in milliseconds.
+static ALLOWED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lets the hooks take up to `time` after a signal (the longest asked for counts; never
+/// less than the 2 s every program has). For a program whose hook finishes files: a
+/// recording's end must reach a slow disk before the process exits. A second Ctrl+C or
+/// SIGTERM still ends the process at once.
+pub fn allow(time: std::time::Duration) {
+    let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    ALLOWED_MS.fetch_max(ms, Ordering::Relaxed);
+}
+
+/// The time the hooks get: [`HOOK_TIME`], or the longest asked for with [`allow`].
+#[cfg(any(unix, windows))]
+fn hook_time() -> std::time::Duration {
+    HOOK_TIME.max(std::time::Duration::from_millis(
+        ALLOWED_MS.load(Ordering::Relaxed),
+    ))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod hook_time_tests {
+    /// A program that finishes files at its stop gets the time it asked for, and asking
+    /// for less never shortens it.
+    #[test]
+    fn the_longest_time_asked_for_counts() {
+        use std::time::Duration;
+        assert!(super::hook_time() >= super::HOOK_TIME);
+        super::allow(Duration::from_secs(7));
+        super::allow(Duration::from_secs(1));
+        assert!(super::hook_time() >= Duration::from_secs(7));
+    }
+}
 
 /// Handles Windows' console control events (Ctrl+C, Ctrl+Break, the console window
 /// closed, log-off, shutdown) and, through a hidden window, the end of the session (log-off

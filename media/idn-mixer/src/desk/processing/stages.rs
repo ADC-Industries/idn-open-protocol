@@ -46,7 +46,7 @@ impl Desk {
         run.extend((0..n).map(|i| active[i] && !self.rest.resting[i]));
         // Noise suppression adds two frames (20 ms): while any channel runs it, the others'
         // input delay grows by as much, so every channel stays in line.
-        let any_denoise = (0..n).any(|i| active[i] && s.channels[s.lead_of(i)].denoise);
+        let any_denoise = any_denoise(s, |i| active[i]);
         self.channel_inputs(input, &active, &run, any_denoise);
         (active, run)
     }

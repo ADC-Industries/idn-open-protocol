@@ -191,6 +191,8 @@ impl SiteManager {
         // [`RESCAN_IDLE`] (items past the hold let go). The fallback's deadline is kept
         // across passes, so traffic doesn't push it back.
         let mut fallback = Fallback::new(std::time::Instant::now());
+        // The store couldn't be read at the last pass, and it was said.
+        let mut unread = false;
         loop {
             // A session that subscribed while every pass found new items: its reading
             // starts now, not once the inbox runs dry.
@@ -212,12 +214,19 @@ impl SiteManager {
                 }
             }
             let me = self.clone();
-            let batch = tokio::task::spawn_blocking(move || me.inbox(cursor, 256))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+            let read = tokio::task::spawn_blocking(move || me.inbox(cursor, 256)).await;
+            let batch = match read {
+                Ok(Ok(batch)) => batch,
+                // (Not an empty inbox: read again soon, from the same place.)
+                Ok(Err(e)) => {
+                    self.delivery_waits(&mut unread, &e);
+                    tokio::time::sleep(READ_AGAIN_AFTER).await;
+                    continue;
+                }
+                Err(_) => Vec::new(),
+            };
             if batch.is_empty() {
+                unread = false;
                 // Every held item read: the reading for a subscription is through.
                 again_upto = 0;
                 let deadline = tokio::time::Instant::from_std(fallback.next);
@@ -240,13 +249,22 @@ impl SiteManager {
             // commits for what persistent sessions keep, and the one commit of those done
             let me = self.clone();
             let handed = tokio::task::spawn_blocking(move || {
-                me.deliver_batch(batch, cursor, published_upto, again_upto)
+                me.deliver_batch(batch, cursor, published_upto, again_upto, &|fp| {
+                    me.find_machine(fp)
+                })
             })
             .await;
             match handed {
-                Ok((c, p)) => {
-                    cursor = c;
-                    published_upto = p;
+                Ok(h) => {
+                    cursor = h.cursor;
+                    published_upto = h.published_upto;
+                    match h.stopped {
+                        None => unread = false,
+                        Some(e) => {
+                            self.delivery_waits(&mut unread, &e);
+                            tokio::time::sleep(READ_AGAIN_AFTER).await;
+                        }
+                    }
                 }
                 Err(e) => {
                     // (As a panic here in the task itself would: delivery ends.)
@@ -257,31 +275,74 @@ impl SiteManager {
         }
     }
 
+    /// The inbox's delivery waits for the store, which can't be read (`e`): said once until
+    /// it can be again (`said`).
+    fn delivery_waits(&self, said: &mut bool, e: &io::Error) {
+        if !std::mem::replace(said, true) {
+            self.log(&format!(
+                "site manager: inbox delivery waits: the store can't be read: {e}"
+            ));
+        }
+    }
+
     /// One batch of the inbox ([`deliver`](Self::deliver)'s) handed to the broker, in
     /// order: each item published unless it was already and no session subscribed since
     /// ([`publish_now`]); those delivered, past the hold, or whose machine is gone marked
-    /// done together in one commit after the batch. The last sequence read and the newest
-    /// published come back.
+    /// done together in one commit after the batch. Each machine's record comes from
+    /// `find`: one that can't be read now ends the batch before that item (it and those
+    /// after it are read again), a damaged one leaves its item in the inbox, as one held,
+    /// and the others go on.
     fn deliver_batch(
         &self,
         batch: Vec<(u64, String, i64, Item)>,
         mut cursor: u64,
         mut published_upto: u64,
         again_upto: u64,
-    ) -> (u64, u64) {
+        find: &dyn Fn(&str) -> io::Result<Option<Machine>>,
+    ) -> HandedOver {
         let mut done = Vec::new();
+        let mut stopped = None;
+        let hold = self.hold_days() as i64;
+        let young = |at: i64| hold == 0 || wire::now_ms() - at < hold * 24 * 3600 * 1000;
         // Each machine's record read once a batch, not for each of its items;
         // one not found is looked for again at its next item, as before.
         let mut machines: HashMap<String, Machine> = HashMap::new();
         for (seq, fp, at, it) in batch {
-            cursor = seq;
             if !machines.contains_key(&fp) {
-                let Some(m) = self.machine(&fp) else {
-                    done.push(seq);
-                    continue;
-                };
-                machines.insert(fp.clone(), m);
+                match find(&fp) {
+                    Ok(Some(m)) => {
+                        machines.insert(fp.clone(), m);
+                    }
+                    Ok(None) => {
+                        cursor = seq;
+                        done.push(seq);
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        cursor = seq;
+                        if !young(at) {
+                            done.push(seq);
+                        }
+                        static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> =
+                            std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
+                                Duration::from_secs(60),
+                            ));
+                        SAID.lock_ok().log(
+                            &named_line(
+                                self.0.cfg.log_name.as_deref(),
+                                &format!("site manager: inbox item {seq} not delivered: {e}"),
+                            ),
+                            "inbox items not delivered",
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        stopped = Some(e);
+                        break;
+                    }
+                }
             }
+            cursor = seq;
             let m = &machines[&fp];
             let again = seq <= published_upto;
             let mut stored = 0;
@@ -296,15 +357,17 @@ impl SiteManager {
                 }
             }
             published_upto = published_upto.max(seq);
-            let hold = self.hold_days() as i64;
-            let young = hold == 0 || wire::now_ms() - at < hold * 24 * 3600 * 1000;
-            let keep = it.op != wire::OP_VALUES && stored == 0 && young;
+            let keep = it.op != wire::OP_VALUES && stored == 0 && young(at);
             if !keep {
                 done.push(seq);
             }
         }
         let _ = self.inbox_done_all(&done);
-        (cursor, published_upto)
+        HandedOver {
+            cursor,
+            published_upto,
+            stopped,
+        }
     }
 
     /// Runs the due fallback: whether the held items are read again from the start now
@@ -902,6 +965,18 @@ fn held_again(e: &io::Error) -> Option<Duration> {
     }
 }
 
+/// What a batch of the inbox handed over came to ([`SiteManager::deliver_batch`]).
+struct HandedOver {
+    /// The last sequence dealt with, and the newest published.
+    cursor: u64,
+    published_upto: u64,
+    /// Why it ended before its last item: the store can't be read now.
+    stopped: Option<io::Error>,
+}
+
+/// The inbox is read again this long after the store couldn't be.
+const READ_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
 /// The held items' fallback reading while a persistent session exists (a session
 /// subscribing reads them at once).
 const RESCAN_EVERY: Duration = Duration::from_secs(300);
@@ -978,6 +1053,100 @@ mod rescan_tests {
         ));
         assert!(fallback_rescan(false, RESCAN_IDLE));
         assert!(fallback_rescan(true, RESCAN_EVERY));
+    }
+
+    /// A machine's record that can't be read is not a machine that is gone: its item, and
+    /// those after it, stay in the inbox and are handed over at the next try. One damaged
+    /// leaves its own item only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_item_stays_when_its_machines_record_cant_be_read() {
+        let d = idn_common::testing::TempDir::new("idn-sm-inbox-unread");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            off_site: OffSite {
+                stun: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // (The delivery of its own ended: the batches here are handed over by hand.)
+        sm.end_tasks();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let me = sm.clone();
+        tokio::task::spawn_blocking(move || {
+            let sm = me;
+            let machine = |fp: &str, name: &str| Machine {
+                fingerprint: fp.to_owned(),
+                name: name.into(),
+                topic: name.into(),
+                tags: BTreeMap::new(),
+                enrolled_ms: 0,
+                last_seen_ms: 0,
+                version: String::new(),
+                carrier: String::new(),
+                revoked: false,
+                left: false,
+                online: None,
+            };
+            let (a, b, gone) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+            for (fp, name) in [(&a, "booth"), (&b, "stage")] {
+                let rec = serde_json::to_vec(&machine(fp, name)).unwrap();
+                sm.0.store
+                    .write(|w| w.insert(MACHINES, fp.as_str(), rec.as_slice()))
+                    .unwrap();
+            }
+            // (Values: done once handed over, whoever listens.)
+            let value = || {
+                let v = r#"[{"name": "line/speed", "value": 1, "time_ms": 1, "quality": "good"}]"#;
+                Item::new(wire::OP_VALUES, "values", v.as_bytes().to_vec())
+            };
+            for fp in [&a, &gone, &b, &a] {
+                sm.store_all(fp, vec![value()]).unwrap();
+            }
+            let inbox = || sm.inbox(0, 256).unwrap();
+            let left = || inbox().iter().map(|i| i.1.clone()).collect::<Vec<_>>();
+            let first = inbox()[0].0;
+            // The connection is lost between the inbox's read and the second machine's.
+            let lost = |fp: &str| {
+                if fp == b {
+                    Err(io::Error::new(io::ErrorKind::ConnectionReset, "lost"))
+                } else {
+                    sm.find_machine(fp)
+                }
+            };
+            let h = sm.deliver_batch(inbox(), 0, 0, 0, &lost);
+            assert!(h.stopped.is_some());
+            assert_eq!((h.cursor, h.published_upto), (first + 1, first));
+            // (The first handed over, the one of a machine that is gone let go.)
+            assert_eq!(left(), [b.clone(), a.clone()]);
+            // Damaged: its item stays, the one after it goes.
+            sm.0.store
+                .write(|w| w.insert(MACHINES, b.as_str(), &b"{"[..]))
+                .unwrap();
+            assert_eq!(
+                sm.find_machine(&b).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(sm.find_machine(&gone).unwrap().is_none());
+            let find = |fp: &str| sm.find_machine(fp);
+            let h2 = sm.deliver_batch(inbox(), h.cursor, h.published_upto, 0, &find);
+            assert!(h2.stopped.is_none());
+            assert_eq!(h2.cursor, first + 3);
+            assert_eq!(left(), std::slice::from_ref(&b));
+            // Read again: handed over.
+            let rec = serde_json::to_vec(&machine(&b, "stage")).unwrap();
+            sm.0.store
+                .write(|w| w.insert(MACHINES, b.as_str(), rec.as_slice()))
+                .unwrap();
+            let h = sm.deliver_batch(inbox(), h.cursor, h.published_upto, 0, &find);
+            assert!(h.stopped.is_none());
+            assert!(left().is_empty());
+        })
+        .await
+        .unwrap();
+        sm.shutdown().await;
     }
 
     /// A held command waiting for an offline machine ends with a stop: it held the Site

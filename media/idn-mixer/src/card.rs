@@ -68,16 +68,9 @@ fn keep_open<T>(
     lost_moved: impl Fn(&T) -> (bool, bool),
     open: impl FnOnce() -> std::io::Result<T>,
 ) -> bool {
-    let (lost, moved) = match r {
-        Ok(x) => lost_moved(x),
-        Err(_) => (true, true),
-    };
-    if !again.due(lost, moved) {
+    if !again.keep(r, lost_moved, open) {
         return false;
     }
-    *r = Err(std::io::Error::other("opening again"));
-    *r = open();
-    again.opened();
     let line = match r {
         Ok(_) => format!("mixer: sound card {what} opened again"),
         Err(e) => format!("mixer: sound card {what}: {e} (tried again later)"),

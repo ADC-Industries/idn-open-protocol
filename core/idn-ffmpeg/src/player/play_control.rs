@@ -3,9 +3,57 @@
 use super::*;
 
 impl Play {
-    /// At the end of a looped file: what the decoders still hold comes out, the file is
-    /// read again from the start, and its times continue after this pass's end, so the
-    /// media keeps flowing through the seam. `false` if the file can't be looped (no
+    /// The file read to its end: what the decoders still hold is queued (pictures wait in
+    /// there for those shown before them, and for the frame threads). Without it a file's
+    /// last pictures were never shown. The decoders are left ready for a new start.
+    pub(super) fn drain_decoders(&mut self) {
+        // To the download helpers like any others when on the GPU (downloading them here
+        // held playback up for about a second at every seam of a loop), queued with the
+        // lateness rule.
+        if let Some(tb) = self.vstream.as_ref().map(|s| s.time_base)
+            && let Some(mut d) = self.vdec.take()
+        {
+            d.drain();
+            loop {
+                let (frame, ts, gpu) = match d.receive_owned() {
+                    Ok(Some(x)) => x,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // Said: a picture lost at the end shows here.
+                        idn_open_protocol::log::log(&format!(
+                            "player: at the end of the file: {e}"
+                        ));
+                        break;
+                    }
+                };
+                let Some(ts) = ts else { continue };
+                let t = Self::us(tb, ts) + self.loop_offset;
+                if t < self.skip_until {
+                    continue; // (from before a seek's place)
+                }
+                // Counted like any picture's time: a one-picture file (a still) has only
+                // this one, and its loop's length comes from it.
+                self.last_video_t = self.last_video_t.max(t);
+                self.take_picture(frame, gpu, t);
+            }
+            d.flush();
+            self.vdec = Some(d);
+        }
+        // The sound too: without it the last AAC frame or two (about 21 ms) went missing, and
+        // at a loop's seam receivers keeping the sound to a sample count heard it a frame
+        // off after it.
+        if let Some(d) = self.adec.as_mut() {
+            d.drain();
+            self.audio_out();
+            if let Some(d) = self.adec.as_mut() {
+                d.flush();
+            }
+        }
+    }
+
+    /// At the end of a looped file (its decoders drained): the file is read again from the
+    /// start, and its times continue after this pass's end, so the media keeps flowing
+    /// through the seam. `false` if the file can't be looped (no
     /// duration and nothing played).
     pub(super) fn loop_around(&mut self) -> io::Result<bool> {
         // A still (a 4K picture file was opened and decoded again every
@@ -20,37 +68,8 @@ impl Play {
             self.queue.insert((t, 0), Item::Video(f));
             return Ok(true);
         }
-        // The decoders' last pictures and sound of this pass: to the download helpers like
-        // any others when on the GPU (downloading them here held playback up for about
-        // a second at every seam), queued with the lateness rule.
-        if let Some(tb) = self.vstream.as_ref().map(|s| s.time_base)
-            && let Some(mut d) = self.vdec.take()
-        {
-            d.drain();
-            loop {
-                let (frame, ts, gpu) = match d.receive_owned() {
-                    Ok(Some(x)) => x,
-                    Ok(None) => break,
-                    Err(e) => {
-                        // Said: a picture lost at the seam shows here.
-                        idn_open_protocol::log::log(&format!(
-                            "player: at the end of the file: {e}"
-                        ));
-                        break;
-                    }
-                };
-                let Some(ts) = ts else { continue };
-                let t = Self::us(tb, ts) + self.loop_offset;
-                // Counted like any picture's time: a one-picture file (a still) has only
-                // this one, and its loop's length comes from it.
-                self.last_video_t = self.last_video_t.max(t);
-                self.take_picture(frame, gpu, t);
-            }
-            d.flush();
-            self.vdec = Some(d);
-        }
-        // The pass's end, from the file's duration or else its last picture (counted
-        // after the drain above: a still's one picture only comes out there).
+        // The pass's end, from the file's duration or else its last picture (a
+        // still's one picture only came out as the decoder was drained).
         let duration = self
             .demux
             .duration_us
@@ -66,16 +85,6 @@ impl Play {
         let Some(end) = duration else {
             return Ok(false);
         };
-        // The sound the decoder still holds plays too: flushed, the pass's last AAC frame or
-        // two (about 21 ms) went missing at every seam, and receivers keeping the sound to
-        // a sample count heard it a frame off after the loop.
-        if let Some(d) = self.adec.as_mut() {
-            d.drain();
-            self.audio_out();
-            if let Some(d) = self.adec.as_mut() {
-                d.flush();
-            }
-        }
         // One picture this pass and no sound: a still, kept from here on.
         if self.pass_pictures == 1 && self.astream.is_none() {
             self.still = self.last_picture.take();

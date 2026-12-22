@@ -82,7 +82,7 @@ impl SiteManager {
     /// `NotFound` when there is none or it is revoked, `WouldBlock` when
     /// [`MAX_WAITING_DOWN`] items already wait for it.
     pub fn down_open(&self, fp: &str) -> io::Result<Machine> {
-        let Some(m) = self.machine(fp).filter(|m| !m.revoked) else {
+        let Some(m) = self.find_machine(fp)?.filter(|m| !m.revoked) else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no such machine"));
         };
         if self.waiting_down(fp) >= MAX_WAITING_DOWN {

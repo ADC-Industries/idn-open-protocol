@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod card;
 mod handlers;
 use handlers::*;
 
@@ -261,6 +262,8 @@ pub struct Seen {
     /// The sound's lane on the card, about once a second while sound comes: whether it
     /// plays by time, its latency, how it is locked to the source.
     pub sound: Option<idn_open_protocol::audio::LaneStats>,
+    /// The sound card, when one is asked for: open, or why not.
+    pub sound_card: Option<idn_display_proto::proto::SoundCardStats>,
 }
 
 /// The sound's latency on the card, ms: by the card's level, as it always was, or by time
@@ -372,8 +375,8 @@ fn receive(
     if cfg.game && !idn_common::rt::audio_this_thread() {
         eprintln!("idn-display: no real-time priority here (an rtprio limit or RealtimeKit)");
     }
-    let playback = start_playback(&cfg.audio);
-    let lane = playback.as_ref().map(|p| p.lane());
+    // The sound card, opened (and again: an HDMI output or a USB card there late).
+    let card = card::Card::keep(&cfg.audio, link);
     // When the lane's figures were last put in what was seen, and when the last
     // sound block came.
     let mut sound_said: Option<std::time::Instant> = None;
@@ -401,8 +404,11 @@ fn receive(
             sound_said = None;
             link.seen.lock_ok().sound = None;
         }
-        // Other channels chosen (or the card didn't start): asked for from now on.
-        let want = channels_asked(lane.is_some(), link.sound.lock_ok().as_ref());
+        // Other channels chosen, or the card closed or opened: asked for from now on.
+        let want = channels_asked(
+            card.as_ref().is_some_and(|c| c.wanted()),
+            link.sound.lock_ok().as_ref(),
+        );
         if want != asked {
             input.set_audio_channels(want.clone());
             asked = want;
@@ -427,7 +433,8 @@ fn receive(
             }
             Some(InputEvent::State(st)) => on_state(st, link),
             Some(InputEvent::Audio(a)) => {
-                on_audio(a, &lane, link, &mut sound_last, &mut sound_said);
+                let lane = card.as_ref().and_then(|c| c.lane());
+                on_audio(a, lane.as_deref(), link, &mut sound_last, &mut sound_said);
             }
             _ => {}
         }

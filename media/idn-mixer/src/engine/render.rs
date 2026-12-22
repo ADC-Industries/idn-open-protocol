@@ -14,12 +14,20 @@
 //! An export is made as edited (§M.37): through the edit list open on the recording, or
 //! another named, as it was when the export was asked for (a later edit doesn't change
 //! it); `from`, `to` and the chapters are then on the list's timeline.
+//!
+//! While an export runs the desk is not changed ([`BUSY`]), nor the edit lists of the
+//! recording exported ([`EDIT_BUSY`]). The desk delays what goes through it (its plugins,
+//! the noise suppression's line-up): a pass runs on past the range's end by that much, and
+//! each file is placed by its own delay, so every file of an export is the range, to the
+//! sample. The exports under way and waiting are kept in a file ([`KEPT`]) while there are
+//! any: those a crash cut short are told at the desk's next start ([`tell_left`]).
 
 use super::edit::{EditAsked, Through};
 use super::{Console, Shared};
 use crate::record::Session;
 use crate::record::edit::{Lane as EditLane, Lengths};
 use crate::record::markers::{Marker, MarkerList};
+use crate::record::moving::changed_within;
 use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
 use crate::render::{Pos, Spec, Store, What, plain_name, to_plain_name};
 use idn_common::sync::LockOk as _;
@@ -43,6 +51,19 @@ const ABOUT: &str = "export.json";
 /// A hidden folder of an export in the library this long untouched was left by a desk
 /// that stopped while it wrote it.
 const PART_STALE: Duration = Duration::from_secs(60);
+/// The exports under way and waiting, in the desk's state folder while there are any.
+const KEPT: &str = "exports-running.json";
+/// Why a change of the desk is refused while an export runs.
+pub(super) const BUSY: &str = "an export is running: the desk can't be changed until it \
+                               ends (render_cancel stops it)";
+/// Why a change of an edit list is refused while an export of its recording runs.
+pub(super) const EDIT_BUSY: &str = "an export of this recording is running: its edit \
+                                    lists can't be changed until it ends (render_cancel \
+                                    stops it)";
+/// What an export a crash cut short is told to have ended with.
+const LEFT: &str = "the desk stopped while the export was made";
+/// …and one that was waiting.
+const LEFT_WAITING: &str = "the desk stopped before the export was started";
 
 /// An export asked for.
 struct Job {
@@ -75,8 +96,9 @@ fn edit_fields(v: &mut Value, edit: Option<&Through>) {
 #[derive(Default)]
 struct Inner {
     queue: VecDeque<Job>,
-    /// The one under way, as its state says it.
+    /// The one under way, as its state says it; the folder it writes in, once made.
     running: Option<Value>,
+    folder: Option<PathBuf>,
     /// How the last one ended.
     last: Option<Value>,
     next_id: u64,
@@ -96,6 +118,29 @@ pub(super) struct Renders {
     done: AtomicU32,
     speed: AtomicU32,
     inner: Mutex<Inner>,
+    /// The folder of the recording an export runs of now ([`Running`]).
+    of: Mutex<Option<PathBuf>>,
+    /// The file [`KEPT`] written by one at a time.
+    keeping: Mutex<()>,
+}
+
+/// An export running, until dropped (however it ends): the desk refuses changes.
+pub(super) struct Running<'a>(&'a Renders);
+
+impl<'a> Running<'a> {
+    /// One of the recording in `dir`, begun between two changes of the desk (a change
+    /// under way is done first).
+    pub(super) fn begin(sh: &'a Shared, dir: &Path) -> Running<'a> {
+        let _turn = sh.editing.lock_ok();
+        *sh.render.of.lock_ok() = Some(dir.to_owned());
+        Running(&sh.render)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.0.of.lock_ok() = None;
+    }
 }
 
 impl Renders {
@@ -105,6 +150,19 @@ impl Renders {
         let hold = self.hold.load(Ordering::Acquire);
         self.parked.store(hold, Ordering::Release);
         hold
+    }
+
+    /// Whether an export runs now: the desk is not changed ([`BUSY`]).
+    pub(super) fn running(&self) -> bool {
+        self.of.lock_ok().is_some()
+    }
+
+    /// Refused while an export of the recording in `dir` runs ([`EDIT_BUSY`]).
+    pub(super) fn not_exported(&self, dir: &Path) -> Result<(), String> {
+        if self.of.lock_ok().as_deref() == Some(dir) {
+            return Err(EDIT_BUSY.into());
+        }
+        Ok(())
     }
 
     /// The desk stops: the export under way given up, its thread ended.
@@ -184,7 +242,8 @@ impl Console {
     /// where), refused at once when the desk has no library. `edit` (§M.37): absent, made
     /// through the edit list open on the recording (when one is; else as recorded);
     /// `false`, as recorded; a name, through that list of the recording (refused when it
-    /// has none). The list is taken as it is now. Answered `{"id", "edit", "edit_rev"}`.
+    /// has none). The list is taken as it is now. While it runs, changes of the desk and
+    /// of the recording's edit lists are refused. Answered `{"id", "edit", "edit_rev"}`.
     pub fn render(&self, v: &Value) -> Result<Value, String> {
         let sh = &self.shared;
         if !sh.cfg.offline {
@@ -283,6 +342,7 @@ impl Console {
             g.thread = Some(t);
         }
         drop(g);
+        keep(sh);
         self.bump();
         Ok(answer)
     }
@@ -305,6 +365,7 @@ impl Console {
             return Err("no such export".into());
         }
         drop(g);
+        keep(&self.shared);
         self.bump();
         Ok(())
     }
@@ -312,7 +373,9 @@ impl Console {
     /// The exports: `{"running": {id, recording, what, format, done, speed} | null,
     /// "queued": [...], "last": {id, ok, …} | null}`; `done` 0 to 1, `speed` in times
     /// real time. Done, `store` says where it went; one stored in the library has
-    /// `library`: `{"folder", "items": [{"what", "file", "path"}]}` (library paths).
+    /// `library`: `{"folder", "items": [{"what", "file", "path"}]}` (library paths). One
+    /// the desk stopped in the middle of (a crash) is the next start's `last`, with
+    /// `interrupted: true` and the `folder` of what it had written.
     pub fn render_state(&self) -> Value {
         self.shared.render.state()
     }
@@ -401,11 +464,15 @@ fn work(sh: &Arc<Shared>) {
             g.running = Some(job.json());
             job
         };
+        keep(sh);
+        let running = Running::begin(sh, &job.dir);
         r.cancel.store(false, Ordering::Relaxed);
         r.done.store(0, Ordering::Relaxed);
         r.speed.store(0, Ordering::Relaxed);
         sh.version.bump();
         let result = pass(sh, &job);
+        // (Before its end is told: who waited for it may change the desk at once.)
+        drop(running);
         let last = match result {
             Ok(mut v) => {
                 v["ok"] = json!(true);
@@ -436,10 +503,94 @@ fn work(sh: &Arc<Shared>) {
         };
         let mut g = r.inner.lock_ok();
         g.running = None;
+        g.folder = None;
         g.last = Some(last);
         drop(g);
+        keep(sh);
         sh.version.bump();
     }
+}
+
+/// The exports under way and waiting written to [`KEPT`] in the desk's state folder (none:
+/// the file removed), for the next start to tell those a crash cut short.
+pub(super) fn keep(sh: &Shared) {
+    let Some(dir) = &sh.cfg.state_dir else {
+        return;
+    };
+    let r = &sh.render;
+    let _one = r.keeping.lock_ok();
+    let kept = {
+        let g = r.inner.lock_ok();
+        let running = g.running.clone().map(|mut v| {
+            if let Some(f) = &g.folder {
+                v["folder"] = json!(f.to_string_lossy());
+            }
+            v
+        });
+        let queued: Vec<Value> = g.queue.iter().map(Job::json).collect();
+        (running.is_some() || !queued.is_empty())
+            .then(|| json!({"running": running, "queued": queued}))
+    };
+    let path = dir.join(KEPT);
+    let done = match kept {
+        Some(v) => std::fs::create_dir_all(dir).and_then(|()| {
+            idn_common::fsutil::write_atomic(&path, &serde_json::to_vec(&v).unwrap_or_default())
+        }),
+        None => match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    if let Err(e) = done {
+        idn_open_protocol::log::log(&format!("mixer: {}: {e}", path.display()));
+    }
+}
+
+/// As a desk starts: the exports the one before had under way and waiting when it
+/// stopped without ending them (a crash, a power cut) told: `render_failed` for each, with
+/// `interrupted: true` and, when some of it was written, its `folder` (left as it is); the
+/// one that was under way is the state's `last`. Their ids are not given again.
+pub(super) fn tell_left(sh: &Shared) {
+    let kept: Value = super::load_state(sh.cfg.state_dir.as_deref(), KEPT, |b| {
+        serde_json::from_slice(b).ok()
+    });
+    let waiting = kept["queued"].as_array().into_iter().flatten();
+    let running = Some(&kept["running"]).filter(|v| v.is_object());
+    let mut last = None;
+    let mut next = 0;
+    for (v, why) in running
+        .map(|v| (v, LEFT))
+        .into_iter()
+        .chain(waiting.map(|v| (v, LEFT_WAITING)))
+    {
+        next = next.max(v["id"].as_u64().unwrap_or(0));
+        let mut v = v.clone();
+        let folder = v["folder"].as_str().map(PathBuf::from);
+        // (Made whole, the desk stopped before it noted so.)
+        if folder.as_ref().is_some_and(|f| f.join(ABOUT).is_file()) {
+            continue;
+        }
+        let mut said = format!("Export of {}: {why}", v["recording"]);
+        match folder.filter(|f| f.is_dir()) {
+            Some(f) => said += &format!(" (what it had written is in {})", f.display()),
+            None => {
+                v.as_object_mut().map(|o| o.remove("folder"));
+            }
+        }
+        v["ok"] = json!(false);
+        v["error"] = json!(why);
+        v["cancelled"] = json!(false);
+        v["interrupted"] = json!(true);
+        idn_open_protocol::log::log(&format!("mixer: {said}"));
+        sh.events.emit("render_failed", "error", &said, v.clone());
+        last.get_or_insert(v);
+    }
+    {
+        let mut g = sh.render.inner.lock_ok();
+        g.next_id = g.next_id.max(next);
+        g.last = last;
+    }
+    keep(sh);
 }
 
 /// Where a lane's sound comes from, each block.
@@ -451,6 +602,16 @@ enum Src {
     Stem(usize),
     /// Desk input `i` as the recording has it.
     Track(usize),
+}
+
+impl Src {
+    /// Its file's channels.
+    fn channels(self) -> usize {
+        match self {
+            Src::Buses(_) => 2,
+            Src::Stem(_) | Src::Track(_) => 1,
+        }
+    }
 }
 
 /// Where a lane's sound goes: straight into its file, or (a mix with a loudness target)
@@ -467,6 +628,32 @@ struct Lane {
     file: String,
     src: Src,
     out: Out,
+    /// The next frame of the recording (or the timeline) it writes.
+    next: u64,
+}
+
+impl Lane {
+    /// `n` frames of `ch` written.
+    fn write(&mut self, ch: &[&[f32]], n: usize) -> Result<(), String> {
+        match &mut self.out {
+            Out::Stream(s) => s.write(ch, n)?,
+            Out::Raw(w) => w.write(ch, n).map_err(|e| e.to_string())?,
+        }
+        self.next += n as u64;
+        Ok(())
+    }
+}
+
+/// What of a block a lane writes that has come to frame `next` of a range ending at `b`:
+/// the block's first frame is the recording's frame `at` (before its start: below 0),
+/// `bs` frames long. First the frames of silence for those the desk passed over (its
+/// delay got shorter in the pass), then the block's own from `skip` to `end`.
+fn due(next: u64, b: u64, at: i64, bs: usize) -> (u64, usize, usize) {
+    let (next, b) = (next as i64, b as i64);
+    let from = next.max(at).min(b);
+    let to = (at + bs as i64).min(b).max(from);
+    let end = (to - at).max(0) as usize;
+    ((from - next) as u64, end - (to - from) as usize, end)
 }
 
 /// Frames `skip..end` of a block's channel; of silence when the channel has none (a
@@ -517,28 +704,6 @@ fn part_busy(part: &Path) -> Option<String> {
             part.display()
         )
     })
-}
-
-/// Whether the folder `dir`, or anything in it (two folders deep), changed within
-/// `within`.
-fn changed_within(dir: &Path, within: Duration, depth: usize) -> bool {
-    let fresh = |m: &std::fs::Metadata| {
-        m.modified()
-            .is_ok_and(|t| t.elapsed().map_or(true, |age| age < within))
-    };
-    if std::fs::metadata(dir).is_ok_and(|m| fresh(&m)) {
-        return true;
-    }
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            e.metadata().is_ok_and(|m| {
-                fresh(&m)
-                    || (m.is_dir() && depth < 2 && changed_within(&e.path(), within, depth + 1))
-            })
-        })
 }
 
 /// The hidden folder `part`, its export done, given the name of the empty folder `to`
@@ -709,6 +874,8 @@ fn pass(sh: &Shared, job: &Job) -> Result<Value, String> {
     } else {
         fresh_dir(&job.root, &name)?
     };
+    sh.render.inner.lock_ok().folder = Some(dir.clone());
+    keep(sh);
     let missing = session.missing();
     let r = fill(sh, job, &mut session, (a, b), &chapters, &dir).and_then(|files| {
         // The folder it ends in (in the library, kept for it now: its name is known).
@@ -802,15 +969,15 @@ fn fill(
         .filter(|i| !gone.contains(i))
         .collect();
     // What each lane is: its file and where its sound comes from.
-    let mut plan: Vec<(What, String, Src, usize)> = Vec::new();
+    let mut plan: Vec<(What, String, Src)> = Vec::new();
     for &w in &spec.what {
         match w {
-            What::Main => plan.push((w, format!("main.{ext}"), Src::Buses(0), 2)),
+            What::Main => plan.push((w, format!("main.{ext}"), Src::Buses(0))),
             What::Bus(n) => {
                 if n > crate::desk::AUX {
                     return Err(format!("bus {n}: the desk has {}", crate::desk::AUX));
                 }
-                plan.push((w, format!("bus {n}.{ext}"), Src::Buses(2 * n), 2));
+                plan.push((w, format!("bus {n}.{ext}"), Src::Buses(2 * n)));
             }
             What::Stems => {
                 for (i, c) in settings.channels.iter().enumerate() {
@@ -820,7 +987,7 @@ fn fill(
                         continue;
                     }
                     let label = to_plain_name(&format!("{:02} {}", i + 1, c.name));
-                    plan.push((w, format!("stems/{}.{ext}", label.trim()), Src::Stem(i), 1));
+                    plan.push((w, format!("stems/{}.{ext}", label.trim()), Src::Stem(i)));
                 }
             }
             What::Tracks => {
@@ -831,7 +998,6 @@ fn fill(
                         w,
                         format!("tracks/{}.{ext}", label.trim()),
                         Src::Track(input),
-                        1,
                     ));
                 }
             }
@@ -849,7 +1015,8 @@ fn fill(
         }
     }
     let mut lanes = Vec::with_capacity(plan.len());
-    for (what, file, src, channels) in plan {
+    for (what, file, src) in plan {
+        let channels = src.channels();
         let dst = dir.join(&file);
         // A mix to a loudness target is measured whole before it is written.
         let out = if what.is_mix() && spec.loudness.is_some() {
@@ -876,6 +1043,7 @@ fn fill(
             file,
             src,
             out,
+            next: a,
         });
     }
     // The desk's pass, the clock standing by.
@@ -893,7 +1061,8 @@ fn fill(
         // ends.
         let list = job.edit.as_ref().map(|t| (&t.list, &t.lengths));
         let mut moves = super::moves::ExportMoves::start(sh, &job.dir, pos, list);
-        while pos < b {
+        // (Past the range's end by the desk's delay: until every file has all of it.)
+        while lanes.iter().any(|l| l.next < b) {
             if r.cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
@@ -919,33 +1088,41 @@ fn fill(
                 f
             });
             d.process_fetched(&planar, &mut out, fetched);
-            // The part of this block in the range.
-            let skip = a.saturating_sub(pos).min(bs as u64) as usize;
-            let end = (b - pos).min(bs as u64) as usize;
-            if end > skip {
-                let n = end - skip;
-                for l in &mut lanes {
-                    let cut = |s| cut(s, &silent, skip, end);
-                    let (one, two);
-                    let ch: &[&[f32]] = match l.src {
-                        Src::Buses(j) => {
-                            two = [cut(d.export_bus(j)), cut(d.export_bus(j + 1))];
-                            &two
-                        }
-                        Src::Stem(i) => {
-                            one = [cut(d.export_stem(i))];
-                            &one
-                        }
-                        Src::Track(i) => {
-                            one = [cut(planar.get(i).map(Vec::as_slice))];
-                            &one
-                        }
-                    };
-                    match &mut l.out {
-                        Out::Stream(s) => s.write(ch, n)?,
-                        Out::Raw(w) => w.write(ch, n).map_err(|e| e.to_string())?,
-                    }
+            // Each lane's part of this block in the range: what comes out now went in as
+            // much before as the desk delays it there.
+            let (stems_late, buses_late) = d.export_latency();
+            for l in lanes.iter_mut().filter(|l| l.next < b) {
+                let late = match l.src {
+                    Src::Buses(_) => buses_late,
+                    Src::Stem(_) => stems_late,
+                    Src::Track(_) => 0,
+                };
+                let (mut gap, skip, end) = due(l.next, b, pos as i64 - late as i64, bs);
+                while gap > 0 {
+                    let n = gap.min(bs as u64) as usize;
+                    l.write(&[&silent[..n]; 2][..l.src.channels()], n)?;
+                    gap -= n as u64;
                 }
+                if end <= skip {
+                    continue;
+                }
+                let cut = |s| cut(s, &silent, skip, end);
+                let (one, two);
+                let ch: &[&[f32]] = match l.src {
+                    Src::Buses(j) => {
+                        two = [cut(d.export_bus(j)), cut(d.export_bus(j + 1))];
+                        &two
+                    }
+                    Src::Stem(i) => {
+                        one = [cut(d.export_stem(i))];
+                        &one
+                    }
+                    Src::Track(i) => {
+                        one = [cut(planar.get(i).map(Vec::as_slice))];
+                        &one
+                    }
+                };
+                l.write(ch, end - skip)?;
             }
             drop(d);
             pos += bs as u64;

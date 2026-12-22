@@ -418,3 +418,124 @@ fn sessions_share_one_socket() {
     assert!(rx1.try_recv().is_err());
     stop.store(true, Ordering::Relaxed);
 }
+
+/// What browsers are sent of a BT.601 source is BT.709's picture, as its video says: from
+/// pictures, and from a source whose own H.264 would have been passed on.
+#[test]
+fn a_bt601_source_is_shown_as_bt709() {
+    use idn_open_protocol::api::{Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig};
+    use idn_open_protocol::codec::{CodecOutput, CodecPolicy, DecoderFactory as _};
+    use idn_open_protocol::color::{ColorConfig, Matrix};
+    use idn_open_protocol::shq::{Fourcc, Plane};
+    let ff = Arc::new(Ffmpeg::probe());
+    if !ff.encoders().iter().any(|e| e.0 == Codec::H264) && ff.cpu_h264().is_none() {
+        eprintln!("no H.264 encoder here: skipped");
+        return;
+    }
+    // BT.601's red.
+    let (w, h) = (320, 180);
+    let plane = |width: usize, v: u8| Plane {
+        width,
+        height: h,
+        data: vec![v; width * h],
+    };
+    let planes = Arc::new(vec![plane(w, 81), plane(w / 2, 90), plane(w / 2, 240)]);
+    let p = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    for own_video in [false, true] {
+        let out = Output::new(
+            &p,
+            OutputConfig {
+                frame_rate: (25, 1),
+                color: ColorConfig {
+                    matrix: Matrix::Bt601,
+                    ..Default::default()
+                },
+                codec: own_video.then(|| CodecOutput {
+                    policy: CodecPolicy::Force,
+                    ..CodecOutput::new(ff.clone())
+                }),
+                ..OutputConfig::new("Red")
+            },
+        )
+        .unwrap();
+        let st = State {
+            cfg: ViewerConfig::default(),
+            ff: ff.clone(),
+            feeds: Default::default(),
+            sessions: Default::default(),
+            browser: None,
+            gate: None,
+            drops: Mutex::default(),
+            stop: Arc::default(),
+            udp: Mutex::default(),
+        };
+        let (tx, rx) = sync_channel(64);
+        let f = Feed {
+            viewers: Mutex::new(vec![tx]),
+            keyframe: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            last_viewer: Mutex::new(Instant::now()),
+        };
+        let mut lumas = Vec::new();
+        std::thread::scope(|s| {
+            let name = format!("127.0.0.1:{}", out.port());
+            let (st, f) = (&st, &f);
+            let feed = s.spawn(move || run_feed(st, &name, f));
+            let mut d = ff.open(Codec::H264).unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut n = 0;
+            while lumas.len() < 10 && Instant::now() < end {
+                let _ = out.send_planes(PlanarFrame {
+                    layout: Fourcc::Shq2,
+                    width: w,
+                    height: h,
+                    planes: planes.clone(),
+                    timestamp: None,
+                    timecode: None,
+                    audio: None,
+                    coded: None,
+                });
+                std::thread::sleep(Duration::from_millis(40));
+                while let Ok(m) = rx.try_recv() {
+                    let Wake::Media(Media::Video { data, .. }) = m else {
+                        continue;
+                    };
+                    // (The first is a keyframe: a decoder skips what comes before one.)
+                    n += 1;
+                    for got in [d.decode(&data, n == 1, n), d.poll()] {
+                        if let Ok(Some(got)) = got {
+                            let y = &got.planes[0];
+                            lumas.push(y.data[y.height / 2 * y.width + y.width / 2]);
+                        }
+                    }
+                }
+            }
+            f.stop.store(true, Ordering::Relaxed);
+            feed.join().unwrap().unwrap();
+        });
+        assert!(lumas.len() >= 10, "own video {own_video}: {lumas:?}");
+        assert!(
+            lumas.iter().all(|y| y.abs_diff(63) <= 4),
+            "own video {own_video}: BT.601's red is 81: {lumas:?}"
+        );
+    }
+}
+
+/// Which of a source's own H.264 goes on to browsers as it came: BT.709 SDR's, said or
+/// not said.
+#[test]
+fn only_plain_colours_pass_through() {
+    assert!(plain_colour(None));
+    assert!(plain_colour(Some("<idn_clock id=\"x\"/>")));
+    for m in [
+        r#"<ndi_color_info primaries="bt_709" transfer="bt_709" matrix="bt_601"/>"#,
+        r#"<ndi_color_info primaries="bt_2020" transfer="bt_2100_pq" matrix="bt_2020"/>"#,
+    ] {
+        assert!(!plain_colour(Some(m)), "{m}");
+    }
+}

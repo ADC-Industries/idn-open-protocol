@@ -799,13 +799,17 @@ impl Console {
                 }
             })
         };
+        // The exports a crash cut short, told.
+        if shared.cfg.offline {
+            render::tell_left(&shared);
+        }
         // (An offline desk has no flow to phones: its hub has no port.)
         let iem_threads = if shared.cfg.offline {
             Vec::new()
         } else {
             iem_link::start(&shared, iem_ends)?
         };
-        Ok(Console {
+        let console = Console {
             iem_threads,
             http_seq: Mutex::default(),
             audit,
@@ -822,7 +826,9 @@ impl Console {
             following: threads.following,
             cards,
             _on_stop: on_stop,
-        })
+        };
+        console.clear_left();
+        Ok(console)
     }
 
     /// Its audit: every change, who made it and from where (§M.25).
@@ -1131,6 +1137,7 @@ impl Drop for Console {
         }
         // An export under way stops with the desk.
         self.shared.render.stop();
+        render::keep(&self.shared);
         // The mix moves being written finished (§M.35).
         self.moves_stop();
         // The edit list open let go: another desk may open it (§M.37).

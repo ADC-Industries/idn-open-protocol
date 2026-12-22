@@ -80,8 +80,15 @@ impl Drop for Slot {
 /// How long a sender tries secure QUIC before falling back to encrypted inline media.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// quinn's send window for media (see `transport_config`), as for NDI QUIC.
-const SEND_WINDOW: u64 = 2 << 20;
+/// What a receiver lets one stream have on the way to it and not yet read (its
+/// flow-control window): the most of the pictures the sender's QUIC holds at a time.
+const STREAM_WINDOW: u32 = 2 << 20;
+
+/// What the sender's QUIC may hold unacknowledged, all streams together: twice a stream's
+/// window, so that the pictures waiting on a slow path (one stream's window at most)
+/// always leave as much room for the sound. With one window for both, the pictures filled
+/// it, the sound waited behind them for room and was dropped.
+const SEND_WINDOW: u64 = 2 * STREAM_WINDOW as u64;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     crate::quic::runtime()
@@ -89,12 +96,11 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
-    // Media streams are long-lived and carry up to ~100 Mbit/s: generous flow control,
-    // a keep-alive well inside the idle timeout.
-    t.stream_receive_window((16u32 << 20).into());
+    // Media streams are long-lived and carry up to ~100 Mbit/s; a keep-alive well inside
+    // the idle timeout. A stream's window is a few frames, so that a receiver behind (a
+    // slow Wi-Fi link) makes the sender skip frames instead of queueing seconds of video.
+    t.stream_receive_window(STREAM_WINDOW.into());
     t.receive_window((32u32 << 20).into());
-    // Bytes quinn may hold unacknowledged: a few frames, so that a receiver behind (a slow
-    // Wi-Fi link) makes the sender skip frames instead of queueing seconds of video.
     t.send_window(SEND_WINDOW);
     t.max_concurrent_uni_streams(8u32.into());
     t.max_concurrent_bidi_streams(0u32.into());
@@ -437,29 +443,34 @@ pub struct SquicSender {
     failed: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     conn: quinn::Connection,
-    /// Bytes queued with `send` and not yet taken by quinn.
+    /// Bytes of video queued with `send` and not yet taken by quinn; of audio.
     pending: Arc<AtomicU64>,
+    pending_audio: Arc<AtomicU64>,
 }
 
 impl SquicSender {
     /// Queues one media message (frame bytes, §2.3.2 adds the length); returns false if
     /// it was skipped. A receiver that is behind loses whole messages, never parts of one:
     /// new video is skipped once about two frames are waiting (at least 512 kB), as on
-    /// the NDI QUIC path, so latency stays at a few frames; audio only far behind.
+    /// the NDI QUIC path, so latency stays at a few frames; audio only far behind. Each is
+    /// judged by its own backlog: audio waiting on a slow path never keeps video skipped.
     pub fn send(&self, is_video: bool, frame_bytes: Vec<u8>) -> bool {
         let len = frame_bytes.len() as u64 + 4;
-        let limit = if is_video {
-            (2 * len).clamp(512 << 10, 16 << 20)
+        let (pending, tx, limit) = if is_video {
+            (
+                &self.pending,
+                &self.video,
+                (2 * len).clamp(512 << 10, 16 << 20),
+            )
         } else {
-            16 << 20
+            (&self.pending_audio, &self.audio, 2 << 20)
         };
-        if self.pending.load(Ordering::Relaxed) >= limit {
+        if pending.load(Ordering::Relaxed) >= limit {
             return false;
         }
-        self.pending.fetch_add(len, Ordering::Relaxed);
-        let tx = if is_video { &self.video } else { &self.audio };
+        pending.fetch_add(len, Ordering::Relaxed);
         if tx.try_send(frame_bytes).is_err() {
-            self.pending.fetch_sub(len, Ordering::Relaxed);
+            pending.fetch_sub(len, Ordering::Relaxed);
             return false;
         }
         true
@@ -510,15 +521,16 @@ pub fn connect(
         let failed: Arc<Mutex<Option<String>>> = Default::default();
         let stop = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicU64::new(0));
-        let open = |id: u32| {
+        let pending_audio = Arc::new(AtomicU64::new(0));
+        let open = |id: u32, priority: i32, pending: Arc<AtomicU64>| {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let (conn, failed, stop, pending) =
-                (conn.clone(), failed.clone(), stop.clone(), pending.clone());
+            let (conn, failed, stop) = (conn.clone(), failed.clone(), stop.clone());
             let mut head = offer.token.to_vec();
             head.extend_from_slice(&stream_token(id));
             tokio::spawn(async move {
                 let r: Result<(), String> = async {
                     let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
+                    let _ = s.set_priority(priority);
                     s.write_all(&head).await.map_err(|e| e.to_string())?;
                     while let Some(m) = rx.recv().await {
                         if stop.load(Ordering::Relaxed) {
@@ -540,8 +552,10 @@ pub fn connect(
             });
             tx
         };
-        let video = open(offer.video_id);
-        let audio = open(offer.audio_id);
+        // Sound goes ahead of pictures, as on the link.
+        use crate::mux::priority::{AUDIO, VIDEO};
+        let video = open(offer.video_id, VIDEO, pending.clone());
+        let audio = open(offer.audio_id, AUDIO, pending_audio.clone());
         // Keep the endpoint alive as long as the connection.
         let ep2 = ep.clone();
         let c2 = conn.clone();
@@ -556,6 +570,7 @@ pub fn connect(
             stop,
             conn,
             pending,
+            pending_audio,
         })
     })
 }

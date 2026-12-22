@@ -652,6 +652,46 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     assert!(!core.adopt_lan(&[]));
 }
 
+/// The options told as the site's are that site's own: what is held of another site (its
+/// version higher) is not given under the new site's name, an empty document is, until the
+/// new site has sent its own.
+#[test]
+fn another_sites_options_are_not_told_as_this_sites() {
+    use crate::link::sites::Joined;
+    use idn_open_protocol::trust::SiteOptions;
+    use idn_open_protocol::trust::pki::{Anchor, Ca, KeyFile};
+    let dir = idn_common::testing::TempDir::new("idn-node-options-site");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
+    let slot = core
+        .join_by_token(&Joined {
+            ca: ca.cert_der(),
+            cert,
+            crl: Vec::new(),
+            urls: vec!["wss://sm.example/link".into()],
+            name: "PC".into(),
+            site_name: None,
+            tags: Default::default(),
+        })
+        .unwrap();
+    let ca_fp = Anchor::new(ca.cert_der()).unwrap().ca_fp;
+    let held = SiteOptions::from_entries(9, []);
+    let told = |from: &str| {
+        let d = core.slot_dir(&slot);
+        std::fs::write(d.join("options.xml"), held.to_xml()).unwrap();
+        std::fs::write(d.join("options.ca"), from).unwrap();
+        core.rebuild_member();
+        let e = core.enrollment().expect("a membership from the slot");
+        assert_eq!(e.options().version, 9, "held");
+        let (site, options) = e.site_options().expect("in a site");
+        assert_eq!(site, ca_fp);
+        options.version
+    };
+    assert_eq!(told(&"ab".repeat(32)), 0, "another site's: not told");
+    assert_eq!(told(&ca_fp), 9, "its own: told");
+}
+
 /// A membership joined on the LAN that the site told its link's addresses is shown over
 /// the link (`both`) only when this Node runs the link (N14, Beta36): a Node with no link
 /// said "on the LAN and over the link" while nothing used it.

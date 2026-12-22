@@ -5,12 +5,16 @@
 //! the planes scaled where needed, and an encoder that errs dropped and opened again with
 //! a keyframe; failures in a row are counted, and too many end the caller's stream. The
 //! callers keep only their transport and their rate policy.
+//!
+//! What comes out is BT.709 SDR, limited range, as the encoders label it: a picture in
+//! other colours (a BT.601 file, an HDR camera) is converted first ([`to_bt709`]).
 
 use crate::encode::{Need, Side, open_video_encoder};
 use crate::failures::FailureRun;
 use crate::ffi::{Frame, Scaler};
 use crate::{Backend, Ffmpeg};
 use idn_open_protocol::codec::{Codec, Encoded, EncoderConfig, VideoEncoder};
+use idn_open_protocol::color::{ColorConfig, is_bt709, to_bt709};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::io;
 
@@ -22,6 +26,10 @@ pub(crate) struct LivePicture<'a> {
     pub height: usize,
     /// Frames a second (numerator, denominator).
     pub fps: (u32, u32),
+    /// What its samples are (an input's [`VideoIn::rgb`]).
+    ///
+    /// [`VideoIn::rgb`]: idn_open_protocol::input::VideoIn::rgb
+    pub color: ColorConfig,
 }
 
 /// One stream's encoder, kept picture after picture.
@@ -161,7 +169,14 @@ impl LiveEncoder {
                 }
             }
         };
-        let planes = scaled.as_deref().unwrap_or(p.planes);
+        // (After the scaling: fewer samples to convert.)
+        let ready = if is_bt709(&p.color) {
+            scaled
+        } else {
+            let planes = scaled.as_deref().unwrap_or(p.planes);
+            Some(to_bt709(planes, size.0, size.1, p.layout, &p.color))
+        };
+        let planes = ready.as_deref().unwrap_or(p.planes);
         let out = self
             .enc
             .as_mut()
@@ -194,3 +209,6 @@ impl LiveEncoder {
 fn log(m: &str) {
     idn_open_protocol::log::log(m);
 }
+
+#[cfg(test)]
+mod tests;

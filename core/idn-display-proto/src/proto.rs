@@ -346,6 +346,9 @@ pub enum State {
     Connecting,
     /// The feed's pictures on the screen.
     Playing,
+    /// The feed's pictures come, but there is nothing to show them on: an Android app in
+    /// the background (its Surface gone). Its sound plays on.
+    Hidden,
     /// The feed gone, being reached again, the last picture held (for `after_s`).
     Lost,
     /// The fallback on the screen (`reason` says why).
@@ -409,6 +412,9 @@ pub struct Stats {
     /// The feed's sound on the screen's sound card, while it plays (§D.8.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<SoundStats>,
+    /// The sound card the feed's sound is set to play on (§D.8.7), when one is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_card: Option<SoundCardStats>,
     /// How a wall's pictures meet their moments (§D.8.7), while the feed is synced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<PictureStats>,
@@ -450,6 +456,30 @@ pub struct PictureStats {
     /// (negative: before it).
     pub mean_ms: f64,
     pub worst_ms: f64,
+}
+
+/// The sound card a screen plays its feed's sound on (§D.8.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SoundCardStats {
+    /// As it was set (`default`: the machine's default card).
+    pub device: String,
+    pub state: SoundCardState,
+    /// Why it isn't open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Whether a screen's sound card plays. One that doesn't is tried again, less and less
+/// often, while the feed is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundCardState {
+    /// Open.
+    Open,
+    /// It stopped taking sound (unplugged, taken by another program).
+    Lost,
+    /// It couldn't be opened (not there yet, in use).
+    Missing,
 }
 
 /// How a screen plays its feed's sound (§D.8.7).
@@ -623,6 +653,8 @@ mod tests {
     fn the_sound_is_reported_only_while_it_plays() {
         let quiet = serde_json::to_value(Stats::default()).unwrap();
         assert!(quiet.get("sound").is_none());
+        // Nor a sound card where none is set.
+        assert!(quiet.get("sound_card").is_none());
         // Nor a wall's pictures off a wall.
         assert!(quiet.get("pictures").is_none());
         let playing = Stats {
@@ -642,5 +674,20 @@ mod tests {
         assert_eq!(j["sound"]["cost"]["push_us_per_s"], 120.5);
         let back: Stats = serde_json::from_value(j).unwrap();
         assert_eq!(back, playing);
+        let late = Stats {
+            sound_card: Some(SoundCardStats {
+                device: "HDMI".into(),
+                state: SoundCardState::Missing,
+                error: Some("no such device".into()),
+            }),
+            ..Default::default()
+        };
+        let j = serde_json::to_value(&late).unwrap();
+        assert_eq!(
+            j["sound_card"],
+            serde_json::json!({"device": "HDMI", "state": "missing", "error": "no such device"})
+        );
+        let back: Stats = serde_json::from_value(j).unwrap();
+        assert_eq!(back, late);
     }
 }

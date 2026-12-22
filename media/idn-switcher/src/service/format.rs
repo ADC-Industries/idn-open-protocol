@@ -1,7 +1,8 @@
 //! The program format changed from the API (a "runtime format", not while live):
 //! kept in the service's folder for the next start, and, run by the IDN Node, the switcher
 //! started again at once with it (the engine's format is set at its start). Its scenes,
-//! setups, shows and settings are saved as they change, so they come back.
+//! setups, shows and settings are saved as they change, so they come back; what is on
+//! program and preview is handed on to that one start.
 
 use super::*;
 
@@ -37,7 +38,8 @@ impl Service {
             .streams
             .state()
             .as_array()
-            .is_some_and(|a| !a.is_empty())
+            // (A recording that failed is listed until it is removed: it is over.)
+            .is_some_and(|a| a.iter().any(|d| d["state"] != "failed"))
         {
             return Err("not while it streams or records: stop them first".into());
         }
@@ -54,16 +56,19 @@ impl Service {
             idn_open_protocol::log::log(&format!(
                 "switcher: the format is now {f}: starting again"
             ));
-            // Streams and recordings started since the check above (another client, a cue)
-            // are finished, not cut off by the exit: an mp4 without its index can't be
-            // played.
+            // Streams and recordings started since the check above (another client, a cue),
+            // the inputs' own and the mixes' too, are finished, not cut off by the exit.
             #[cfg(feature = "ffmpeg")]
-            let gateway = self.streams.gateway.clone();
+            let streams = self.streams.clone();
+            let sw = self.sw.clone();
+            self.save_program();
             // (After the answer has gone.)
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
                 #[cfg(feature = "ffmpeg")]
-                gateway.close(RESTART_CLOSE_WAIT);
+                streams.close(RESTART_CLOSE_WAIT);
+                // (Last: what is on air as it leaves.)
+                super::kept_program::keep_on_air(&sw);
                 std::process::exit(idn_common::supervisor::AGAIN_NOW);
             });
             return Ok(json!({ "restart": true }));

@@ -630,3 +630,147 @@ fn a_list_plays_its_items_in_turn() {
     assert!(back, "blue again after goto(1)");
     assert_eq!(list.status().index, 1);
 }
+
+/// A file that isn't looped is shown to its last picture: the decoder holds that one (it
+/// came with B-frames before it) until it is told that nothing more comes.
+#[test]
+fn the_last_picture_of_a_file_is_shown() {
+    let path_dir = dir("the_last_picture_of_a_fi");
+    let path = path_dir.join("ends-white.mkv");
+    // Black, its last picture white.
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=black:s=320x180:r=25:d=1,drawbox=c=white:t=fill:enable='gte(n,24)'")
+        .args(["-c:v", "mpeg2video", "-bf", "2", "-q:v", "2"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        println!("no ffmpeg here: skipped");
+        return;
+    }
+    let p = publisher();
+    let player = FilePlayer::open(
+        &p,
+        OutputConfig {
+            port: free_port(),
+            ..OutputConfig::new("Ends white")
+        },
+        &path,
+        Arc::new(Ffmpeg::probe()),
+        PlayerConfig {
+            paused: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rx = input(player.output().port(), None);
+    let end = Instant::now() + Duration::from_secs(10);
+    while player.output().receivers() == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    player.resume();
+    let (mut black, mut white) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(10);
+    while white == 0 && Instant::now() < end {
+        if let Some(InputEvent::Video(v)) = rx.recv(Duration::from_millis(50)) {
+            let y = &v.picture.planes[0].data;
+            match y.iter().map(|&b| b as u64).sum::<u64>() / y.len().max(1) as u64 {
+                0..=128 => black += 1,
+                _ => white += 1,
+            }
+        }
+    }
+    println!("{black} black pictures, {white} white");
+    assert!(black > 0, "the file played");
+    assert_eq!(white, 1, "its last picture");
+}
+
+/// Each item of a list goes out described in its own file's colours: an HDR clip, a
+/// BT.601 photo, and BT.709 SDR again for an RGB picture after them.
+#[test]
+fn a_lists_items_keep_their_own_colours() {
+    use idn_ffmpeg::player::{ListConfig, ListItem, ListPlayer};
+    let d = dir("a_lists_items_keep_their");
+    let make = |name: &str, graph: &str, args: &[&str]| {
+        let path = d.join(name);
+        std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", graph])
+            .args(args)
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success())
+            .then(|| path.to_string_lossy().into_owned())
+    };
+    let hdr = make(
+        "hdr.mkv",
+        "color=red:s=320x180:r=25:d=1,format=yuv420p,\
+         setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+        &[
+            "-c:v",
+            "ffv1",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "smpte2084",
+            "-colorspace",
+            "bt2020nc",
+        ],
+    );
+    let photo = make(
+        "photo.jpg",
+        "color=red:s=1280x720",
+        &["-frames:v", "1", "-pix_fmt", "yuvj420p"],
+    );
+    let (Some(hdr), Some(photo)) = (hdr, photo) else {
+        println!("no ffmpeg here: skipped");
+        return;
+    };
+    let rgb = d.join("rgb.bmp");
+    write_bmp(&rgb, [0, 200, 0]);
+    let item = |path: String| ListItem { path, seconds: 1.0 };
+    let p = publisher();
+    let list = ListPlayer::open(
+        &p,
+        OutputConfig {
+            port: free_port(),
+            ..OutputConfig::new("Colours")
+        },
+        vec![
+            item(hdr),
+            item(photo),
+            item(rgb.to_string_lossy().into_owned()),
+        ],
+        Arc::new(Ffmpeg::probe()),
+        ListConfig {
+            looped: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rx = input(list.output().port(), None);
+    // The colours said, in order (a run of the same counted once).
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end && seen.len() < 5 {
+        if let Some(InputEvent::Video(v)) = rx.recv(Duration::from_millis(20)) {
+            let c = (v.color.matrix.clone(), v.color.transfer.clone());
+            if seen.last() != Some(&c) {
+                seen.push(c);
+            }
+        }
+    }
+    // (Whatever was showing when the input connected: from the HDR clip on.)
+    let turn = [
+        ("bt_2020", "bt_2100_pq"),
+        ("bt_601", "bt_709"),
+        ("bt_709", "bt_709"),
+    ];
+    let first = seen.iter().position(|c| c.0 == "bt_2020");
+    let from: Vec<(&str, &str)> = seen[first.expect("the HDR clip said so")..]
+        .iter()
+        .map(|c| (c.0.as_str(), c.1.as_str()))
+        .collect();
+    assert!(from.len() >= 3, "{seen:?}");
+    assert_eq!(from[..3], turn, "{seen:?}");
+}

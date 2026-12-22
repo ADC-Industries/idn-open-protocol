@@ -58,6 +58,7 @@ mod impls;
 mod support;
 mod types;
 // (For the GPU tests; the engine calls it inside support.)
+pub(crate) use api_inputs::UID_OF_LABEL;
 #[cfg(all(feature = "gpu", test))]
 pub(crate) use support::gpu_from;
 #[cfg(feature = "gpu")]
@@ -148,6 +149,14 @@ pub struct SwitcherConfig {
     /// their own are counted, while it goes out 4:2:0 (§S.2a: one such member makes it go
     /// out 4:2:2). Each count walks the output's receivers. Default 1 s.
     pub multicast_check: Duration,
+    /// How long one read of a title's own data source (§S.20) may take before the title
+    /// says it had no answer (its last rows stay); other titles' data and the captions go
+    /// on meanwhile. Default 10 s.
+    pub data_timeout: Duration,
+    /// For the switcher service: after a restart it makes itself (a new format), what was
+    /// on program and preview comes back if the next start comes within this; after any
+    /// other start the program is black. Default 60 s.
+    pub restart_within: Duration,
 }
 
 /// A virtual shot's move under way.
@@ -159,7 +168,8 @@ struct ViewRun {
     secs: f32,
 }
 
-/// A camera's control (§S.21) and the preset it was last sent to.
+/// A camera's control (§S.21) and the preset it was last sent to (`None`: it was moved
+/// since, or may not have got there).
 struct Camera {
     control: crate::ptz::Control,
     visca: Option<Arc<crate::ptz::ViscaLink>>,
@@ -196,6 +206,8 @@ struct DataRun {
     error: Option<String>,
     /// When it was last read (none yet: read soon), and when the row last changed.
     read_at: Option<Instant>,
+    /// Asked to be read again now, and not begun yet (a read under way began before).
+    asked: bool,
     moved_at: Instant,
 }
 
@@ -393,6 +405,9 @@ type DeskLink = (Arc<idn_open_protocol::input::Input>, Option<Instant>);
 struct Slot {
     id: u32,
     label: Mutex<String>,
+    /// What it is known by in the saved files ([`Switcher::add_input_as`]): its own, not
+    /// its label, which another input may have too. Never in the state clients read.
+    uid: Mutex<String>,
     source: Source,
     /// A scene: the desk snapshot recalled when it goes to program (desk source name,
     /// snapshot name; "recall a desk snapshot when live").

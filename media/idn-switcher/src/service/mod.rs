@@ -8,6 +8,7 @@
 // Without FFmpeg there are no files, streams or recordings: their parts go unused.
 #![cfg_attr(not(feature = "ffmpeg"), allow(dead_code, unused_imports))]
 
+use crate::address::{hide_addresses, hide_in_text, hide_password, whole_addresses};
 use crate::frame::Frame;
 use crate::{
     AudioSource, Kind, SlideAction, Slideshow, Source, Switcher, SwitcherConfig, TimerAction,
@@ -37,6 +38,7 @@ pub mod typed;
 pub use typed::{Command, InputRef};
 
 mod files;
+mod kept_program;
 mod lifecycle;
 mod parsing;
 mod report;
@@ -44,27 +46,20 @@ use files::*;
 pub use parsing::parse_format;
 use parsing::*;
 
-/// The mixes as `mixes.json` keeps them: buses by their inputs' labels.
+/// The mixes as `mixes.json` keeps them, from the state to keep: buses by their inputs'
+/// uids.
 fn saved_mixes(st: &Value) -> Value {
-    let label = |id: &Value| {
-        st["inputs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| !id.is_null() && i["id"] == *id)
-            .map(|i| i["label"].clone())
-            .unwrap_or(Value::Null)
-    };
+    let uid = |id: &Value| setups::uid_of(st, id);
     st["mixes"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|m| {
-            // (A wipe's soft edge and a luma wipe, its pattern by label: as the program's.)
-            let t = setups::saved_transition(&m["transition"], &label);
+            // (A wipe's soft edge and a luma wipe, its pattern by uid: as the program's.)
+            let t = setups::saved_transition(&m["transition"], &uid);
             json!({"name": m["name"], "width": m["width"], "height": m["height"],
                 "follow": m["follows_program"],
-                "program": label(&m["program"]), "preview": label(&m["preview"]),
+                "program": uid(&m["program"]), "preview": uid(&m["preview"]),
                 "kind": t["kind"], "duration": t["duration"], "soft": t["soft"], "luma": t["luma"]})
         })
         .collect()
@@ -84,6 +79,10 @@ struct Streams {
     /// ISO recordings by id (their file destination's id): each input's own encoder.
     #[cfg(feature = "ffmpeg")]
     isos: Mutex<std::collections::BTreeMap<u64, Iso>>,
+    /// Own-encoder recordings and streams stopped: kept until their files are finished, and
+    /// one whose file couldn't be until it is removed again (the state shows it).
+    #[cfg(feature = "ffmpeg")]
+    stopped: Mutex<Vec<Stopped>>,
     /// Changes to the streams, for the long poll.
     version: Mutex<u64>,
     /// Backup ingests (§S.30), by id: the stream they back up.
@@ -94,6 +93,9 @@ struct Streams {
     live_since: Mutex<std::collections::BTreeMap<u64, u64>>,
     /// Streams' names for people (`name`, else the server's host), by id.
     names: Mutex<std::collections::BTreeMap<u64, String>>,
+    /// Streams' addresses as given, their keys in them, by id: for `address_whole` only
+    /// (the gateway's status has them masked).
+    urls: Mutex<std::collections::BTreeMap<u64, String>>,
     /// The health watch (§S.30): each stream's and recording's last health.
     watch: Mutex<std::collections::BTreeMap<u64, Watched>>,
     /// The last alerts (§S.30), newest last: the state lists them.
@@ -149,6 +151,14 @@ struct Iso {
     tap: IsoTaps,
 }
 
+/// An own-encoder recording or stream stopped ([`Streams::stopped`]).
+#[cfg(feature = "ffmpeg")]
+struct Stopped {
+    input: Option<u32>,
+    mix: Option<u32>,
+    gateway: Arc<idn_ffmpeg::gateway::Gateway>,
+}
+
 /// What feeds an own-encoder recording.
 #[cfg(feature = "ffmpeg")]
 enum IsoTaps {
@@ -167,16 +177,25 @@ enum IsoTaps {
 pub struct Service {
     sw: Arc<Switcher>,
     /// Saved preset inputs and virtual shots whose camera isn't here yet (§S.21): made
-    /// when an input of its label appears, kept in `sources.json` meanwhile.
+    /// when that input appears, kept in `sources.json` meanwhile.
     pending_shots: Mutex<Vec<Value>>,
     /// Saved inputs that couldn't be made at the start (a video on a drive not there yet):
     /// kept in the saved list, not dropped by the next save.
     unrestored: Mutex<Vec<Value>>,
-    /// Saved scene items whose input isn't here, by the scene's label: kept the same way.
+    /// Saved scene items whose input isn't here, by the scene's uid: kept the same way.
     unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<Value>>>,
     /// Saved global layers whose input isn't here, by id, as saved (§S.5).
     unplaced_globals: Mutex<std::collections::BTreeMap<u64, Value>>,
-    streams: Streams,
+    /// Inputs' saved settings that couldn't be given back (a LUT file not there), by the
+    /// setting's field and the input's id: kept in their file as saved, tried again, and
+    /// shown as a problem, until the input has that setting or it is set by a command.
+    unapplied: Mutex<std::collections::BTreeMap<(&'static str, u32), Unapplied>>,
+    /// Held while a command sets one of these settings or a saved one is tried again: one
+    /// just cleared doesn't come back.
+    applying: Mutex<()>,
+    /// The program's settings as kept (`program.json`).
+    kept_program: kept_program::KeptProgram,
+    streams: Arc<Streams>,
     media: Media,
     /// The streams' and media players' state as last looked at, shared by every long-poll
     /// client.
@@ -200,7 +219,7 @@ pub struct Service {
     /// Undo and redo of the setup's edits (§S.28).
     undo: Mutex<UndoLog>,
     replaying: AtomicBool,
-    /// Counts setups loaded (§S.28): what is kept by label is read again.
+    /// Counts setups loaded (§S.28): what is kept for each input is read again.
     setup_gen: std::sync::atomic::AtomicU64,
     /// The last change applied per client and control over HTTP (per-control sequence
     /// numbers, `X-IDN-Seq`).
@@ -215,6 +234,12 @@ pub struct Service {
     events: Arc<idn_web::problems::Events>,
     /// The failure watch's memory between rounds (§S.37).
     watcher: Mutex<problems::Watcher>,
+}
+
+/// A saved setting not given back: why, and when it was last tried.
+struct Unapplied {
+    error: String,
+    tried: Instant,
 }
 
 /// The errors of cues' actions (§S.27), each with its cue's place, the last few only; and
@@ -279,25 +304,25 @@ const UNDO_STEPS: usize = 100;
 
 /// The scenes, kept in the state directory.
 const SCENES_FILE: &str = "scenes.json";
-/// The global layers (§S.5), their inputs by label.
+/// The global layers (§S.5), their inputs by uid (as every file here names an input).
 const GLOBALS_FILE: &str = "global-layers.json";
 /// The multiview's layout and whether it is sent (§S.7).
 const MULTIVIEW_FILE: &str = "multiview.json";
-/// The inputs kept receiving while not in use (§S.3), by label.
+/// The inputs kept receiving while not in use (§S.3), by uid.
 const KEEP_ACTIVE_FILE: &str = "keep-active.json";
 /// The mixes, kept in the state directory.
 const MIXES_FILE: &str = "mixes.json";
-/// Titles and slideshows, by label (§S.16).
+/// The inputs but the scenes, each with its `uid` and label (§S.28).
 const SOURCES_FILE: &str = "sources.json";
-/// Inputs' filters, by label (§S.17).
+/// Inputs' filters, by uid (§S.17).
 const FILTERS_FILE: &str = "filters.json";
-/// Cameras' control, by label (§S.21).
+/// Cameras' control, by uid (§S.21).
 const CAMERAS_FILE: &str = "cameras.json";
-/// Inputs' delays (`input_delay`: `{picture_ms, sound_ms}`), by label (§S.28). (The file
+/// Inputs' delays (`input_delay`: `{picture_ms, sound_ms}`), by uid (§S.28). (The file
 /// keeps its name from when it held one number per input: a number alone is read as a
 /// sound delay.)
 const AUDIO_OFFSETS_FILE: &str = "audio-offsets.json";
-/// Scenes' desk snapshots recalled as they go live, by label.
+/// Scenes' desk snapshots recalled as they go live, by uid.
 const SCENE_SNAPSHOTS_FILE: &str = "scene-snapshots.json";
 /// Title templates, by name; timers (§S.19).
 const TEMPLATES_FILE: &str = "templates.json";
@@ -328,6 +353,14 @@ const SETUP_FILES: &[&str] = &[
     SCENE_SNAPSHOTS_FILE,
     TIMERS_FILE,
     SHOW_FILE,
+];
+/// The files that keep one setting of each input, by its uid.
+const SETTING_FILES: &[&str] = &[
+    KEEP_ACTIVE_FILE,
+    FILTERS_FILE,
+    CAMERAS_FILE,
+    AUDIO_OFFSETS_FILE,
+    SCENE_SNAPSHOTS_FILE,
 ];
 /// The setup loaded last.
 const SETUP_CURRENT: &str = "setup-current.txt";

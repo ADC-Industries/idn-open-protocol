@@ -1,6 +1,6 @@
 //! Recordings in the archive: a recording's sound files (its tracks, and any other sound
 //! in its folder) go to the bucket, each under the recording's key as
-//! `PREFIX/LIBRARY/PATH/FILE`, checked as an item's file is; what stays in its folder
+//! `PREFIX/LIBRARY/PATH (ID)/FILE`, checked as an item's file is; what stays in its folder
 //! (its manifest, markers, waveforms, edit lists, mix versions, thumbnail) keeps it listed
 //! and drawn, with its facts as they were when it was archived. Never one in use.
 

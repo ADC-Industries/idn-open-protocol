@@ -40,8 +40,16 @@ impl Service {
     }
 
     /// A command run for `who`, written in the audit as theirs (HTTP, the push channel;
-    /// §S.35). Not checked against their scope: their front did that.
+    /// §S.35). Not checked against their scope: their front did that. But `address_whole`,
+    /// which answers a secret, is: a host's own front may not know it is an
+    /// administrator's.
     pub fn command_as(&self, who: &Who, cmd: &str, v: &Value) -> Result<Value, String> {
+        if cmd == crate::show::ADDRESS_WHOLE
+            && let Err(why) = may_run(who, cmd)
+        {
+            self.audit.record(who, cmd, v, Some(&why));
+            return Err(why);
+        }
         let done = self.command(cmd, v);
         self.audit
             .record(who, cmd, v, done.as_ref().err().map(String::as_str));
@@ -169,13 +177,12 @@ impl idn_web::engine::Engine for Service {
     }
 
     /// A read-only caller refused, as everywhere; and the settings that say where the
-    /// switcher connects or who may drive it from outside ([`ADMIN_COMMANDS`]) only from
-    /// this machine, the hosting program or the switcher's own password, never with a
-    /// site token (whose `control` is an operator's: in the Site Manager such settings
-    /// are an admin's).
+    /// switcher connects or who may drive it from outside, and the command that answers an
+    /// address with its secrets ([`ADMIN_COMMANDS`]), only from this machine, the hosting
+    /// program or the switcher's own password, never with a site token (whose `control` is
+    /// an operator's: in the Site Manager such settings are an admin's).
     fn permits(&self, who: &Who, cmd: &str, _body: &Value) -> Result<(), String> {
-        who.may_change().map_err(str::to_owned)?;
-        admin_permits(who, cmd)
+        may_run(who, cmd)
     }
 
     /// The commands and their bodies, as a JSON schema (`GET /api/v1/schema`).
@@ -292,7 +299,9 @@ impl idn_web::engine::Engine for Service {
             ("GET", "/api/v1/title_templates") => {
                 let mut all = rules::builtin_templates();
                 all.extend(this.saved_templates());
-                Response::json(Value::Object(all).to_string()).with("Cache-Control", "no-store")
+                let mut all = Value::Object(all);
+                hide_addresses(&mut all);
+                Response::json(all.to_string()).with("Cache-Control", "no-store")
             }
             // The filters, their settings, ranges and defaults (§S.17).
             ("GET", "/api/v1/filters_schema") => {
@@ -352,6 +361,13 @@ impl idn_web::engine::Engine for Service {
 }
 
 pub(super) use crate::show::ADMIN_COMMANDS;
+
+/// Whether `who` may run `cmd`: a read-only caller none, an administrator's command only as
+/// [`admin_permits`] says.
+fn may_run(who: &Who, cmd: &str) -> Result<(), String> {
+    who.may_change().map_err(str::to_owned)?;
+    admin_permits(who, cmd)
+}
 
 /// Whether `who` may run `cmd` of [`ADMIN_COMMANDS`]: this machine (`local`), the hosting
 /// program and a login with the switcher's own password may; a site token (any scope) may

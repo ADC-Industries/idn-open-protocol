@@ -159,6 +159,11 @@ pub const ALL: &[Switch] = &[
         "off: this program's cloud transfers keep the plan's whole speed limit, not sharing it with the machine's other programs",
     ),
     s(
+        "IDN_CODEC_INGEST_URL",
+        Secret,
+        "idn codec ingest: the stream's address (it may hold a password or a key)",
+    ),
+    s(
         "IDN_COMMAND_WAIT_S",
         Value,
         "Site Manager: seconds a machine has to answer identify or a service's restart, either way (default 5; §SM.7.6)",

@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// The desk's own settings now: while an export plays its moves on the desk, those it is
+/// given back at the end.
+pub(in crate::engine) fn own_settings(sh: &Shared) -> Arc<Settings> {
+    let own = || sh.moves.own.lock_ok().clone();
+    own().unwrap_or_else(|| {
+        let now = sh.desk.lock_ok().settings_arc();
+        // (An export may have begun its moves since.)
+        own().unwrap_or(now)
+    })
+}
+
 /// Moves applied to the desk as any change is (gains ramp as for a hand's), not taken
 /// for new moves; the plugins brought in line when they touch an insert.
 pub(super) fn replay(sh: &Shared, patches: &[Value]) -> Result<(), String> {
@@ -91,10 +102,7 @@ pub(super) fn load_player(
             let kept = sh.moves.fallback.lock_ok().clone();
             match kept.filter(|(d, _)| d == dir) {
                 Some((_, v)) => v,
-                None => {
-                    let now = sh.desk.lock_ok().settings_arc();
-                    mv::value_of(&now)?
-                }
+                None => mv::value_of(&own_settings(sh))?,
             }
         }
         Err(e) => return Err(format!("{file}: {e}")),
@@ -315,12 +323,14 @@ impl<'a> ExportMoves<'a> {
             let _turn = m.turn.lock_ok();
             m.exporting.store(true, Ordering::Release);
         }
+        let saved = sh.desk.lock_ok().settings_arc();
+        *m.own.lock_ok() = Some(saved.clone());
         let mut x = ExportMoves {
             sh,
             player,
             ignore: m.ignore.lock_ok().clone(),
             last: from,
-            saved: sh.desk.lock_ok().settings_arc(),
+            saved,
             recording,
             said: false,
         };
@@ -359,6 +369,7 @@ impl Drop for ExportMoves<'_> {
             Ok(())
         });
         REPLAYING.with(|r| r.set(false));
+        *self.sh.moves.own.lock_ok() = None;
         sync_plugins(self.sh, false);
         self.sh.version.bump();
         self.sh.moves.exporting.store(false, Ordering::Release);

@@ -215,10 +215,16 @@ impl Sender {
         }
     }
 
+    /// The colour description (`ndi_color_info`) of the pictures from the next one on;
+    /// `None`: BT.709 SDR, which needs none.
+    pub fn set_color_info(&self, info: Option<String>) {
+        *self.color_info.lock_ok() = info;
+    }
+
     /// `f` as sent: its colour description added, numbered for the rings.
     pub(super) fn numbered(&self, mut f: MediaFrame) -> Arc<MediaFrame> {
-        if let Some(ci) = &self.color_info
-            && f.width > 0
+        if f.width > 0
+            && let Some(ci) = self.color_info.lock_ok().as_deref()
         {
             f.metadata = Some(crate::ext::with_color_info(f.metadata.as_deref(), ci));
         }

@@ -22,7 +22,7 @@ pub(super) fn compose_mix(
     };
     let (w, h) = (m.width, m.height);
     if m.follow {
-        return compose_following(m, inputs, scenes, drawer, prog);
+        return compose_following(m, inputs, scenes, drawer, views, (at, prog));
     }
     let mut drawn = BTreeMap::new();
     // What `id` shows: a scene drawn at the mix's size, or the input's newest picture.
@@ -47,31 +47,9 @@ pub(super) fn compose_mix(
         p.as_ref()
             .is_some_and(|p| (p.width, p.height) == (w, h) && !p.deferred())
     };
-    // A virtual shot, with the mix on the GPU: its camera's picture as it arrived,
-    // cropped there to the view at this frame's time as the program's is (its worker cut
-    // and scaled a whole 4K picture on the CPU each frame for the mix). Shaped as on the
-    // program, fitted to the mix.
+    // A virtual shot, with the mix on the GPU: shaped as on the program, fitted to the mix.
     let gpu = drawer.on_gpu();
-    let shot = |id: Option<u32>| -> Option<MixLayer> {
-        let slot = inputs.get(&id?).filter(|_| gpu)?;
-        let Source::Virtual { input: cam, .. } = slot.source else {
-            return None;
-        };
-        let pic = shown(inputs.get(&cam)?)?;
-        #[cfg(feature = "gpu")]
-        if !crate::gpu::Gpu::fits(&pic) {
-            return None;
-        }
-        let c = views
-            .get(&slot.id)?
-            .now_on(pic.width, pic.height, prog.0, prog.1, at)
-            .crop(pic.width, pic.height, prog.0, prog.1);
-        Some(MixLayer {
-            pic: Some(pic),
-            opacity: 1.0,
-            crop: Some(((c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32), prog)),
-        })
-    };
+    let shot = |id: Option<u32>| shot_layer(id.filter(|_| gpu)?, inputs, views, (at, prog));
     let (pshot, vshot) = (shot(m.program), if moving { shot(m.preview) } else { None });
     if !moving && pshot.is_none() && exact(&program) {
         return Composed::Shared(program.expect("checked"));
@@ -125,16 +103,49 @@ pub(super) fn compose_mix(
     }
 }
 
+/// The virtual shot `id` as a mix's layer on the GPU: its camera's picture as it arrived,
+/// cropped there to the view at `at` as the program's is (its worker cut and scaled a
+/// whole 4K picture on the CPU each frame for the mix), a picture of the program's shape
+/// (`prog`). `None` for any other input, and for a camera's picture too large for the GPU.
+fn shot_layer(
+    id: u32,
+    inputs: &BTreeMap<u32, Arc<Slot>>,
+    views: &BTreeMap<u32, ViewRun>,
+    (at, prog): (Instant, (usize, usize)),
+) -> Option<MixLayer> {
+    let slot = inputs.get(&id)?;
+    let Source::Virtual { input: cam, .. } = slot.source else {
+        return None;
+    };
+    let pic = shown(inputs.get(&cam)?)?;
+    #[cfg(feature = "gpu")]
+    if !crate::gpu::Gpu::fits(&pic) {
+        return None;
+    }
+    let c = views
+        .get(&id)?
+        .now_on(pic.width, pic.height, prog.0, prog.1, at)
+        .crop(pic.width, pic.height, prog.0, prog.1);
+    Some(MixLayer {
+        pic: Some(pic),
+        opacity: 1.0,
+        crop: Some(((c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32), prog)),
+    })
+}
+
 /// A mix following the program (`follow`): each bus's picture at the program's size (a
 /// scene in use is drawn there already; a pass-through input as it came), the centre of
 /// the program's frame its shape takes cropped out and scaled to it, then the program's
-/// transition between them.
+/// transition between them. On the GPU a virtual shot is cropped there from its camera's
+/// own picture, as on the program: its worker's picture is then only a small one, made now
+/// and then. A frame without such a shot is made on the CPU.
 fn compose_following(
     m: &MixState,
     inputs: &BTreeMap<u32, Arc<Slot>>,
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
     drawer: &mut SceneDrawer,
-    prog: (usize, usize),
+    views: &BTreeMap<u32, ViewRun>,
+    (at, prog): (Instant, (usize, usize)),
 ) -> Composed {
     let (w, h) = (m.width, m.height);
     let mut drawn = BTreeMap::new();
@@ -165,14 +176,66 @@ fn compose_following(
         }
     };
     let moving = m.position > 0.0 && m.kind != Kind::Cut;
-    let program = cut(at_program_size(m.program, drawer));
+    // The virtual shots on the buses, on the GPU: the same part of each cut out of what the
+    // shot shows of its camera, filling the mix.
+    let gpu = drawer.on_gpu();
+    let shot = |id: Option<u32>| -> Option<MixLayer> {
+        let mut l = shot_layer(id.filter(|_| gpu)?, inputs, views, (at, prog))?;
+        l.crop = l.crop.map(|((x0, y0, x1, y1), _)| {
+            let (cw, ch) = (x1 - x0, y1 - y0);
+            let (kx0, ky0, kx1, ky1) = as_f32(crop);
+            let part = (x0 + cw * kx0, y0 + ch * ky0, x0 + cw * kx1, y0 + ch * ky1);
+            (part, (w, h))
+        });
+        Some(l)
+    };
+    let (pshot, vshot) = (shot(m.program), if moving { shot(m.preview) } else { None });
+    if pshot.is_some() || vshot.is_some() {
+        // In one pass there: at rest, a mix (a stinger too) or a fade; the other bus's
+        // picture cut there as well.
+        let mut lay = |s: &Option<MixLayer>, id, opacity, drawer: &mut SceneDrawer| match s {
+            Some(l) => MixLayer {
+                opacity,
+                ..l.clone()
+            },
+            None => MixLayer {
+                pic: at_program_size(id, drawer),
+                opacity,
+                crop: Some((as_f32(crop), (w, h))),
+            },
+        };
+        let t = m.position.clamp(0.0, 1.0);
+        let layers = match m.kind {
+            _ if !moving => Some(vec![lay(&pshot, m.program, 1.0, drawer)]),
+            Kind::Mix | Kind::Stinger(_) => Some(vec![
+                lay(&pshot, m.program, 1.0, drawer),
+                lay(&vshot, m.preview, t, drawer),
+            ]),
+            Kind::Fade if t < 0.5 => Some(vec![lay(&pshot, m.program, 1.0 - 2.0 * t, drawer)]),
+            Kind::Fade => Some(vec![lay(&vshot, m.preview, 2.0 * t - 1.0, drawer)]),
+            _ => None,
+        };
+        if let Some(f) = layers.and_then(|l| drawer.layers(w, h, &l)) {
+            return match Arc::try_unwrap(f) {
+                Ok(f) => Composed::Owned(f),
+                Err(f) => Composed::Shared(f),
+            };
+        }
+    }
+    // Any other transition is made here: a shot's picture cut on the GPU and read back.
+    drawer.keep_mix = false;
+    let mut bus = |s: Option<MixLayer>, id, drawer: &mut SceneDrawer| {
+        s.and_then(|l| drawer.layers(w, h, &[l]))
+            .unwrap_or_else(|| cut(at_program_size(id, drawer)))
+    };
+    let program = bus(pshot, m.program, drawer);
     if !moving {
         return match Arc::try_unwrap(program) {
             Ok(f) => Composed::Owned(f),
             Err(f) => Composed::Shared(f),
         };
     }
-    let preview = cut(at_program_size(m.preview, drawer));
+    let preview = bus(vshot, m.preview, drawer);
     match m.kind {
         Kind::Luma {
             pattern,
@@ -193,6 +256,11 @@ fn compose_following(
         )),
         kind => Composed::Owned(compose::transition(&program, &preview, kind, m.position)),
     }
+}
+
+/// A crop as the GPU's layers take it.
+fn as_f32((x0, y0, x1, y1): (f64, f64, f64, f64)) -> (f32, f32, f32, f32) {
+    (x0 as f32, y0 as f32, x1 as f32, y1 as f32)
 }
 
 /// The part of a `from`-shaped picture, as fractions (x0, y0, x1, y1), that is the

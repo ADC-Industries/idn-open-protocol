@@ -127,12 +127,15 @@ impl Index {
                 let id = e.id.clone();
                 self.put(e);
                 self.note("changed", &id);
-            } else if let Some(mut e) = self.back_from_gone(&path, size, mtime) {
+            } else if let Some(mut e) =
+                self.back_from_gone(&path, size, mtime, recordings.contains(&path))
+            {
                 // An item a look found gone before: its file back (its old place first).
                 if let Some(k) = kind_now(&path, &e.kind) {
                     e.kind = k;
                 }
-                e.path = path;
+                // (A recording from a copy: as much of it as is here by now.)
+                (e.path, e.size, e.mtime) = (path, size, mtime);
                 let id = e.id.clone();
                 self.put(e);
                 self.note("added", &id);
@@ -210,13 +213,24 @@ impl Index {
     /// The item kept aside that a file at `path` with `size` and `mtime` is: the same
     /// size and time at that path first, else anywhere (the latest gone first; not one
     /// expected back from a copy, which is that item only at its own place); taken out of
-    /// those kept aside. Never one whose id is an item now.
-    pub(super) fn back_from_gone(&mut self, path: &str, size: u64, mtime: u64) -> Option<Entry> {
+    /// those kept aside. A `recording` expected back at `path` is that one whatever its
+    /// size and time (its files come one after the other). Never one whose id is an item
+    /// now.
+    pub(super) fn back_from_gone(
+        &mut self,
+        path: &str,
+        size: u64,
+        mtime: u64,
+        recording: bool,
+    ) -> Option<Entry> {
         let fits = |e: &Entry| (e.size, e.mtime) == (size, mtime);
         let i = self
             .gone
             .iter()
-            .rposition(|(e, ..)| fits(e) && e.path == path && !self.items.contains_key(&e.id))
+            .rposition(|(e, _, back)| {
+                let coming = recording && *back && e.kind == crate::recording::KIND;
+                (fits(e) || coming) && e.path == path && !self.items.contains_key(&e.id)
+            })
             .or_else(|| {
                 self.gone
                     .iter()

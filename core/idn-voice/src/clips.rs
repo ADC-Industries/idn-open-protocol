@@ -917,10 +917,10 @@ mod tests {
         let file = r.finish().pop().unwrap();
         let t = transmission(id, channel, from);
         hub.store.put_transmission_when_recorded(move || {
-            let frames = file.wait();
+            let frames = file.wait().frames;
             (frames > 0).then_some(Transmission { frames, ..t })
         });
-        hub.store.flush();
+        hub.store.flush().unwrap();
         id
     }
 

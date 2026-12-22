@@ -34,6 +34,9 @@ pub struct StreamStatus {
 /// How long a stream input's program has to end once its input is closed.
 const GOODBYE: Duration = Duration::from_secs(1);
 
+/// The environment variable `idn-codec ingest` reads the stream's address from.
+const INGEST_URL: &str = "IDN_CODEC_INGEST_URL";
+
 /// One stream input's program, kept running by the shared rules
 /// (`idn_common::supervisor`: started again after a wait that grows while it keeps
 /// ending; back to the first wait once it receives); stopped when dropped.
@@ -54,10 +57,13 @@ impl StreamIn {
             ..Default::default()
         }));
         let st = status.clone();
+        // (The address goes in its environment: everyone on the machine can read a program's
+        // command line, the password or key in it too. Its lines can quote the address: a
+        // password in it stays out of the log.)
+        let (whole, shown) = (url.to_owned(), crate::address::hide_password(url));
         let spec = ChildSpec::new(exe)
             .args([
                 "ingest".to_owned(),
-                url.to_owned(),
                 "--name".to_owned(),
                 name.to_owned(),
                 "--port".to_owned(),
@@ -66,7 +72,9 @@ impl StreamIn {
                 // It ends when this process does, however it ends (its input closes).
                 "--parent-pipe".to_owned(),
             ])
+            .env(INGEST_URL, url)
             .stdin_goodbye(GOODBYE)
+            .mask(move |line| line.replace(&whole, &shown))
             .watch(move |kept, e| match e {
                 Event::Started => {}
                 Event::Line {
@@ -154,5 +162,42 @@ mod tests {
         let starts = std::fs::read_to_string(&count).unwrap().lines().count();
         assert!(starts >= 2, "started {starts} times");
         drop(s);
+    }
+
+    /// The stream's address reaches its program in the environment, never on its command
+    /// line (which everyone on the machine can read).
+    #[test]
+    fn the_address_is_not_on_the_command_line() {
+        let dir = idn_common::testing::TempDir::new("idn-sw-stream-env");
+        let exe = dir.join("fake-codec");
+        let (args, env) = (dir.join("args"), dir.join("env"));
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho \"$IDN_CODEC_INGEST_URL\" > {e}\necho \"$@\" > {a}.new\n\
+                 mv {a}.new {a}\nsleep 5\n",
+                e = env.display(),
+                a = args.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "rtsp://user:secret@10.0.0.9/live";
+        let _s = StreamIn::start(&exe, url, "Stream 1").unwrap();
+        assert!(idn_common::testing::wait_until(
+            Duration::from_secs(5),
+            || args.exists()
+        ));
+        let args = std::fs::read_to_string(&args).unwrap();
+        assert!(
+            args.starts_with("ingest --name Stream 1 --port "),
+            "{args:?}"
+        );
+        assert!(
+            !args.contains("secret") && !args.contains("10.0.0.9"),
+            "{args:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&env).unwrap().trim(), url);
     }
 }

@@ -148,6 +148,23 @@ impl Switcher {
         })
     }
 
+    /// Nothing on program and preview: a start shows black until someone chooses (the
+    /// scenes put back from the saved files don't fill the buses as newly added ones do).
+    pub(crate) fn empty_buses(&self) {
+        let _ = self.edit(|s| {
+            (s.program, s.preview) = (None, None);
+            Ok(())
+        });
+    }
+
+    /// Faded to black at once, with no fade (at a start whose program was).
+    pub(crate) fn black_at_once(&self) {
+        let _ = self.edit(|s| {
+            (s.ftb, s.ftb_level) = (true, 1.0);
+            Ok(())
+        });
+    }
+
     /// A scene's layers (`None` if the input isn't a scene).
     pub fn scene(&self, id: u32) -> Option<Vec<crate::scene::Item>> {
         self.shared.layers.scenes.lock_ok().get(&id).cloned()

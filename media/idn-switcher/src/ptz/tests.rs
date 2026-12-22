@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 #[test]
 fn visca_bytes() {
@@ -253,4 +254,66 @@ fn a_silent_camera_is_not_answering() {
     let s = status_until(&link, |s| s.answering);
     assert!(s.answering);
     assert_eq!(s.last.map(|l| l.0), Some(Reply::Done));
+}
+
+/// A link to `cam` and how often what the camera was told was lost.
+fn link_counting_lost(how: Visca, at: std::net::SocketAddr) -> (ViscaLink, Arc<AtomicUsize>) {
+    let link = ViscaLink::new(how, &at.to_string(), Duration::from_millis(200));
+    let lost = Arc::new(AtomicUsize::new(0));
+    let l = lost.clone();
+    link.on_lost(move || {
+        l.fetch_add(1, Ordering::Relaxed);
+    });
+    (link, lost)
+}
+
+fn comes_to(lost: &AtomicUsize, n: usize) -> bool {
+    idn_common::testing::wait_until(Duration::from_secs(3), || lost.load(Ordering::Relaxed) == n)
+}
+
+/// A command refused, or not answered (each time, not only as the camera goes silent), is
+/// said to be lost; one done isn't.
+#[test]
+fn commands_refused_or_unanswered_are_lost() {
+    let cam = UdpSocket::bind("127.0.0.1:0").unwrap();
+    cam.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (link, lost) = link_counting_lost(Visca::Udp, cam.local_addr().unwrap());
+    let recall = Move::Recall {
+        preset: 2,
+        speed: 1.0,
+    };
+    let mut buf = [0u8; 64];
+    link.send(recall).unwrap();
+    let (_, from) = cam.recv_from(&mut buf).unwrap();
+    cam.send_to(&[0x90, 0x41, 0xFF, 0x90, 0x51, 0xFF], from)
+        .unwrap();
+    status_until(&link, |s| s.last.map(|l| l.0) == Some(Reply::Done));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(lost.load(Ordering::Relaxed), 0, "done");
+    link.send(recall).unwrap();
+    cam.send_to(&[0x90, 0x60, 0x41, 0xFF], from).unwrap();
+    assert!(comes_to(&lost, 1), "refused");
+    link.send(recall).unwrap();
+    assert!(comes_to(&lost, 2), "not answered");
+    assert!(!link.status().answering);
+    link.send(recall).unwrap();
+    assert!(comes_to(&lost, 3), "not answered again");
+}
+
+/// A camera that closes its TCP connection (switched off) has lost what it was told.
+#[test]
+fn a_connection_the_camera_closes_is_lost() {
+    use std::io::Read as _;
+    let cam = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (link, lost) = link_counting_lost(Visca::Tcp, cam.local_addr().unwrap());
+    link.send(Move::Home).unwrap();
+    let (mut conn, _) = cam.accept().unwrap();
+    let mut buf = [0u8; 64];
+    assert!(conn.read(&mut buf).unwrap() > 0);
+    conn.write_all(&[0x90, 0x41, 0xFF, 0x90, 0x51, 0xFF])
+        .unwrap();
+    status_until(&link, |s| s.last.map(|l| l.0) == Some(Reply::Done));
+    assert_eq!(lost.load(Ordering::Relaxed), 0);
+    drop(conn);
+    assert!(comes_to(&lost, 1));
 }

@@ -2,8 +2,11 @@
 //! through rustls with the web's authorities (or, for a plant device with a self-signed
 //! certificate, `insecure`), answers up to 16 MiB, chunked or not. The Node's
 //! polling (idn-node.md §N.47, `http`) and the switcher's data sources (titles from a sheet, a feed)
-//! use it.
+//! use it. Its errors name an address by its scheme and host only ([`url_host_only`]): they
+//! are shown, logged and sent on (a feed's to every receiver), and the rest of an address
+//! may hold a key.
 
+use idn_common::text::url_host_only;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
@@ -213,14 +216,18 @@ pub fn get_with_up_to(
                 let to = resolve(&url, &to);
                 if hop == policy.redirects {
                     return Err(bad(if policy.redirects == 0 {
-                        format!("{url} redirects to {to} (redirects not followed)")
+                        format!(
+                            "{} redirects to {} (redirects not followed)",
+                            url_host_only(&url),
+                            url_host_only(&to)
+                        )
                     } else {
-                        format!("too many redirects (last to {to})")
+                        format!("too many redirects (last to {})", url_host_only(&to))
                     }));
                 }
                 url = to;
             }
-            s => return Err(bad(format!("{s} from {url}"))),
+            s => return Err(bad(format!("{s} from {}", url_host_only(&url)))),
         }
     }
     Err(bad("too many redirects"))
@@ -321,7 +328,7 @@ pub fn redirect_of(url: &str, timeout: Duration) -> io::Result<Option<String>> {
             Ok(Some(resolve(url, &to)))
         }
         200..=299 => Ok(None),
-        s => Err(bad(format!("{s} from {url}"))),
+        s => Err(bad(format!("{s} from {}", url_host_only(url)))),
     }
 }
 
@@ -507,7 +514,7 @@ fn download_inner(
                 continue;
             }
             200 => {}
-            s => return Err(bad(format!("{s} from {url}"))),
+            s => return Err(bad(format!("{s} from {}", url_host_only(&url)))),
         }
         if chunked {
             return Err(bad("a chunked answer (not taken for a download)"));
@@ -516,7 +523,8 @@ fn download_inner(
             && e.size != l
         {
             return Err(bad(format!(
-                "{url}: {l} bytes offered, {} expected (not the pinned file)",
+                "{}: {l} bytes offered, {} expected (not the pinned file)",
+                url_host_only(&url),
                 e.size
             )));
         }
@@ -570,7 +578,10 @@ fn download_inner(
             if expect.is_some_and(|e| got + n as u64 > e.size) {
                 drop(f);
                 let _ = std::fs::remove_file(&part);
-                return Err(bad(format!("{url}: longer than the pinned file")));
+                return Err(bad(format!(
+                    "{}: longer than the pinned file",
+                    url_host_only(&url)
+                )));
             }
             f.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
@@ -594,7 +605,8 @@ fn download_inner(
             if got != e.size || sum != e.sha256 {
                 let _ = std::fs::remove_file(&part);
                 return Err(bad(format!(
-                    "{url}: {got} bytes, SHA-256 {}: not the pinned file ({} bytes, {}); not kept",
+                    "{}: {got} bytes, SHA-256 {}: not the pinned file ({} bytes, {}); not kept",
+                    url_host_only(&url),
                     idn_common::hex::hex(&sum),
                     e.size,
                     idn_common::hex::hex(&e.sha256)

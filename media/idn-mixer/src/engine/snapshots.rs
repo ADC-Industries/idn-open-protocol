@@ -56,7 +56,7 @@ impl Console {
         let name = name.trim();
         check_new(&*self.shared.presets.lock_ok(), name, "preset")?;
         store_states(&self.shared, true);
-        let s = self.settings();
+        let s = super::moves::own_settings(&self.shared);
         // (A pair's second: the pair's, its plugins being on the first.)
         let c = &s.channels[lead_index(&s, n)?];
         self.shared
@@ -117,7 +117,8 @@ impl Console {
     /// and marks with it (a recording's `desk.json`, §M.34).
     pub(super) fn snapshot_form(&self) -> Settings {
         store_states(&self.shared, true);
-        as_snapshot(self.settings(), true)
+        let s = super::moves::own_settings(&self.shared);
+        as_snapshot((*s).clone(), true)
     }
 
     /// Recalls snapshot `name` (gains move over 0.2 s).

@@ -63,7 +63,7 @@ impl Service {
         if let Some(n) = &node {
             events.log.to_node(n.clone());
         }
-        let streams = Streams::make(&sw, &mk, events.clone());
+        let streams = Arc::new(Streams::make(&sw, &mk, events.clone()));
         let media = Media::make(&sw, &cfg, mk);
         // (Should it fail after all, everything made so far stops as it is dropped: the
         // engine, its outputs, the streams' gateway.)
@@ -86,6 +86,9 @@ impl Service {
             unrestored: Mutex::new(Vec::new()),
             unplaced_items: Mutex::new(std::collections::BTreeMap::new()),
             unplaced_globals: Mutex::new(std::collections::BTreeMap::new()),
+            unapplied: Mutex::default(),
+            applying: Mutex::new(()),
+            kept_program: Default::default(),
             streams,
             media,
             outside: Default::default(),
@@ -103,7 +106,7 @@ impl Service {
         api.start_problem_watch();
         #[cfg(feature = "ffmpeg")]
         api.set_picture_loaders();
-        api.restore_saved();
+        api.restore_saved(cfg.restart_within);
         api.start_show_follow();
         api.keep_saved();
         #[cfg(feature = "ffmpeg")]
@@ -147,16 +150,27 @@ impl Service {
     }
 
     /// The titles, slideshows and scenes kept from the last run, once the inputs named on
-    /// the command line exist (titles and slideshows first: scenes show them).
-    fn restore_saved(&self) {
+    /// the command line exist (titles and slideshows first: scenes show them), and the
+    /// program's settings; what was on air only after a restart of the switcher's own
+    /// `restart_within` ago at most.
+    fn restore_saved(&self, restart_within: Duration) {
         self.restore_timers();
         self.restore_monitor();
         self.restore_chroma();
         self.restore_clock();
-        self.restore_sources();
+        let inputs = self.restore_sources();
         self.restore_globals();
-        self.restore_scenes();
+        let scenes = self.restore_scenes();
+        // (Only when both files were read: with one set aside as damaged, its inputs
+        // aren't gone.)
+        if inputs && scenes {
+            self.forget_gone_inputs();
+        }
         self.restore_mixes();
+        self.restore_program();
+        // Black, unless the switcher restarted itself a moment ago.
+        self.sw.empty_buses();
+        self.restore_on_air(restart_within);
         self.restore_multiview(true);
         // Screens last, once the mixes they may show exist.
         self.restore_screens();
@@ -186,30 +200,37 @@ impl Service {
             .expect("a thread");
     }
 
-    /// What is kept saved as it changes: the mixes, the shots waiting for their camera,
-    /// and the inputs' settings kept by label.
+    /// What is kept saved as it changes: the mixes, the program's settings, the shots waiting for their camera,
+    /// and each input's own settings.
     fn keep_saved(self: &Arc<Self>) {
         self.keep_mixes_saved();
+        self.keep_program_saved();
         self.keep_pending_shots();
-        // Inputs' filters (§S.17) and cameras' control (§S.21), by label.
-        self.keep_by_label(FILTERS_FILE, "filters", Value::clone, |sw, id, v| {
+        // Inputs' filters (§S.17) and cameras' control (§S.21).
+        self.keep_by_input(FILTERS_FILE, "filters", Value::clone, |sw, id, v| {
             crate::filter::items_from_json(v).and_then(|f| sw.set_filters(id, f))
         });
-        self.keep_by_label(
+        self.keep_by_input(
             CAMERAS_FILE,
             "camera",
             |v| v["control"].clone(),
-            |sw, id, v| crate::ptz::Control::from_json(v).and_then(|c| sw.set_camera(id, Some(c))),
+            |sw, id, v| {
+                let control = match v {
+                    Value::Null => None,
+                    v => Some(crate::ptz::Control::from_json(v)?),
+                };
+                sw.set_camera(id, control)
+            },
         );
-        // Inputs kept receiving while not in use (§S.3), by label.
-        self.keep_by_label(
+        // Inputs kept receiving while not in use (§S.3).
+        self.keep_by_input(
             KEEP_ACTIVE_FILE,
             "keep_active",
             Value::clone,
             |sw, id, v| sw.keep_active(id, v.as_bool().unwrap_or(false)),
         );
-        // Scenes' desk snapshots recalled as they go live, by label.
-        self.keep_by_label(
+        // Scenes' desk snapshots recalled as they go live.
+        self.keep_by_input(
             SCENE_SNAPSHOTS_FILE,
             "on_air_snapshot",
             Value::clone,
@@ -223,8 +244,8 @@ impl Service {
                 )
             },
         );
-        // Inputs' delays (§S.28), by label.
-        self.keep_by_label(
+        // Inputs' delays (§S.28).
+        self.keep_by_input(
             AUDIO_OFFSETS_FILE,
             "delay",
             super::setups::saved_delay,
@@ -402,11 +423,14 @@ impl Streams {
             ff: mk.ff.clone(),
             #[cfg(feature = "ffmpeg")]
             isos: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "ffmpeg")]
+            stopped: Mutex::default(),
             version: Mutex::new(0),
             pairs: Mutex::default(),
             records: Mutex::default(),
             live_since: Mutex::default(),
             names: Mutex::default(),
+            urls: Mutex::default(),
             watch: Mutex::default(),
             alerts: Mutex::default(),
             history: Mutex::default(),
@@ -484,6 +508,7 @@ impl Service {
     pub(super) fn problems_of(&self, s: &Value) -> Vec<Value> {
         use idn_web::problems::problem;
         let mut out = problems::problems(s);
+        out.extend(self.unapplied_problems(s));
         let w = self.watcher.lock_ok();
         out.extend(w.sources.values().cloned());
         if let Some((since, part)) = w.overloaded {
@@ -543,14 +568,18 @@ impl Service {
             return false;
         }
         self.events.log.to_node(node);
+        // (The program's sound kept as the routed one: possible from now on.)
+        self.place_waiting();
         true
     }
 
-    /// Recordings finish their last fragment and streams close (within `within`): before
-    /// the program ends.
+    /// Every recording finishes its file and every stream closes, the inputs' own (ISO),
+    /// the mixes' and those with extra tracks too, all within `within`: before the program
+    /// ends. The program's settings are saved as they are.
     pub fn close(&self, within: Duration) {
+        self.save_program();
         #[cfg(feature = "ffmpeg")]
-        self.streams.gateway.close(within);
+        self.streams.close(within);
         #[cfg(not(feature = "ffmpeg"))]
         let _ = within;
     }

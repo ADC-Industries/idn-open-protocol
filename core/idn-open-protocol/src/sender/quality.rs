@@ -4,14 +4,21 @@
 use super::*;
 
 impl Regions {
-    /// After a frame: the receiver has its picture if the video was sent.
+    /// After a frame: the receiver has its picture if the video was sent. A picture sent
+    /// that isn't `pending` went another way (16-bit, fields, HX) and is what the receiver
+    /// shows now: the one before is forgotten, so the next goes whole, never as an update
+    /// against a picture the receiver no longer has.
     pub(super) fn commit(&mut self, video_sent: bool) {
-        if let Some(p) = self.pending.take().filter(|_| video_sent) {
-            if p.whole {
-                self.last_whole = Some(Instant::now());
-                self.refresh.store(false, Ordering::Relaxed);
+        match self.pending.take() {
+            Some(p) if video_sent => {
+                if p.whole {
+                    self.last_whole = Some(Instant::now());
+                    self.refresh.store(false, Ordering::Relaxed);
+                }
+                self.sent = Some(p);
             }
-            self.sent = Some(p);
+            None if video_sent => self.sent = None,
+            _ => {}
         }
     }
 }

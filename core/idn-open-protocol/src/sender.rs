@@ -654,7 +654,7 @@ pub struct Sender {
     /// The byes are being sent (§E.4): set before `stop`.
     departing: Arc<AtomicBool>,
     /// `ndi_color_info` for every video frame, if the source is not BT.709 SDR (§E.7).
-    color_info: Option<String>,
+    color_info: Mutex<Option<String>>,
     /// Metadata messages received from receivers (kind 3), with the receiver's name and
     /// how its session was authenticated (a device of our site, `secure/2`; a linked
     /// computer, `pair/1`); the latest [`Sender::METADATA_KEPT`] until taken.

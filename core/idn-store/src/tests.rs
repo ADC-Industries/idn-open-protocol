@@ -283,7 +283,6 @@ fn redb_does_all_the_store_does() {
     let d = TempDir::new("kv-redb");
     let s = Store::open(&Backend::Redb(d.join("site.redb"))).unwrap();
     assert!(!s.is_postgres());
-    assert!(s.redb().is_some());
     exercise(&s);
     // A table made at the start is there while empty (and a snapshot copies it).
     const MADE: Table<u32, [u8]> = Table::new("t_made");
@@ -776,6 +775,56 @@ fn postgres_leaves_a_file_over_the_cap_in_the_folder() {
     // And the next sync takes that stale row out again.
     assert_eq!(s.files_sync(a.path()).unwrap(), 1);
     s.clear_restored().unwrap();
+    drop_schema(&s);
+}
+
+/// A state folder emptied while the program runs (its volume gone, the mount point left):
+/// nothing is taken out of the store, however often it is looked at, and a start writes the
+/// files back. A share set higher lets a large removal through.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_keeps_its_files_when_the_folder_is_emptied() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    let s = Store::open_postgres(&cfg).unwrap();
+    let a = TempDir::new("kv-pg-files-emptied");
+    std::fs::create_dir_all(a.join("authority")).unwrap();
+    let names: Vec<String> = ["authority/ca.key", "authority/ca.crt", "users.json"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((3..12).map(|n| format!("{n}.json")))
+        .collect();
+    for n in &names {
+        std::fs::write(a.join(n), n.as_bytes()).unwrap();
+    }
+    assert_eq!(s.files_start(a.path()).unwrap(), 12);
+    let rows = file_rows(&s);
+    std::fs::remove_dir_all(a.path()).unwrap();
+    std::fs::create_dir_all(a.path()).unwrap();
+    for _ in 0..2 {
+        let e = s.files_sync(a.path()).unwrap_err().to_string();
+        assert!(e.contains("12 of the 12 files"), "{e}");
+    }
+    // A file made there since: neither sent nor taken for the folder being back.
+    std::fs::write(a.join("settings.json"), b"{}").unwrap();
+    assert!(s.files_sync(a.path()).is_err());
+    assert_eq!(file_rows(&s), rows);
+    // A start brings them back, and sends the new one.
+    assert_eq!(s.files_start(a.path()).unwrap(), 13);
+    assert_eq!(
+        std::fs::read(a.join("authority/ca.key")).unwrap(),
+        b"authority/ca.key"
+    );
+    // Seven of thirteen removed: more than half, unless more is allowed.
+    for n in &names[..7] {
+        std::fs::remove_file(a.join(n)).unwrap();
+    }
+    let e = s.files_sync(a.path()).unwrap_err().to_string();
+    assert!(e.contains("7 of the 13 files"), "{e}");
+    s.set_files_hold_back(60);
+    assert_eq!(s.files_sync(a.path()).unwrap(), 7);
+    assert_eq!(file_rows(&s).len(), 6);
     drop_schema(&s);
 }
 

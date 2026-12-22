@@ -98,6 +98,35 @@ fn a_refusal_says_the_status_and_the_stores_code() {
     assert!(refusal(&io::Error::other("x")).is_none());
 }
 
+/// Some stores write a name's characters as numbers (`&#39;` for an apostrophe).
+#[test]
+fn a_listings_numeric_entities_are_read() {
+    let page = parse_list(
+        "<ListBucketResult><IsTruncated>true</IsTruncated>\
+         <NextContinuationToken>a&#43;b&#x3D;</NextContinuationToken>\
+         <Contents><Key>songs/Pastor&#39;s mix.wav</Key>\
+         <ETag>&#34;fba9dede&#34;</ETag><Size>3</Size></Contents>\
+         <Contents><Key>a&#x27;b &#xE9;&#X65E5; &amp; c</Key><Size>1</Size></Contents>\
+         <Contents><Key>named &amp;#39; as text</Key><Size>1</Size></Contents>\
+         <Contents><Key>left &#xD800; &#; &#+39; &what; & é&</Key><Size>1</Size></Contents>\
+         <CommonPrefixes><Prefix>Pastor&#39;s/</Prefix></CommonPrefixes>\
+         </ListBucketResult>",
+    );
+    let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "songs/Pastor's mix.wav",
+            "a'b é日 & c",
+            "named &#39; as text",
+            "left &#xD800; &#; &#+39; &what; & é&",
+        ]
+    );
+    assert_eq!(page.objects[0].etag, "fba9dede");
+    assert_eq!(page.folders, ["Pastor's/"]);
+    assert_eq!(page.next.as_deref(), Some("a+b="));
+}
+
 #[test]
 fn a_listing_gives_times_tags_and_folders() {
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\

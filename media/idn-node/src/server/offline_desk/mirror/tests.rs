@@ -6,7 +6,8 @@ type Got = Result<Option<(u64, u64)>, String>;
 
 /// [`Puts::send`] with no edit list open anywhere: how many files went.
 fn send(p: &mut Puts, dir: &Path, put: &mut PutFile<'_>) -> Result<usize, String> {
-    p.send(dir, &[], &BTreeSet::new(), put).map(|s| s.files)
+    p.send(dir, &[], &BTreeSet::new(), put, &mut |_| Ok(None))
+        .map(|s| s.files)
 }
 
 /// A recording at a fake source, changed by the test as the mirror runs.
@@ -810,6 +811,14 @@ fn library_put(src: &Shared, f: &str, b: Option<&[u8]>, from: From, at: u64) -> 
     }
 }
 
+/// The library's copy of a file, as a test's look sees it.
+fn library_look(src: &Shared, f: &str) -> Result<Option<TheirCopy>, String> {
+    let l = src.0.lock().unwrap();
+    Ok(l.files
+        .get(f)
+        .map(|(b, t)| ((b.len() as u64, *t), b.clone())))
+}
+
 /// One pass as the Node makes it: a step, what the library dropped and what was
 /// taken from it noted, then the lists that may follow the library said.
 fn pass(m: &mut Mirror<Shared>, puts: &mut Puts, dir: &Path, open: &[String]) {
@@ -842,6 +851,7 @@ fn an_edit_list_follows_the_library_unless_it_is_in_use_here() {
     let none: [String; 0] = [];
     let cut = ["cut".to_owned()];
     pass(&mut m, &mut puts, &dir, &none);
+    let mut look = |f: &str| library_look(&src, f);
     let mut sent: Vec<String> = Vec::new();
     let mut put = |f: &str, b: Option<&[u8]>, from: From| -> Got {
         sent.push(f.to_owned());
@@ -857,7 +867,7 @@ fn an_edit_list_follows_the_library_unless_it_is_in_use_here() {
     );
     let all = BTreeSet::new();
     assert_eq!(
-        puts.send(&dir, &none, &all, &mut put).unwrap(),
+        puts.send(&dir, &none, &all, &mut put, &mut look).unwrap(),
         Sent::default()
     );
     // Open here: the library's change is not taken while it is.
@@ -879,15 +889,30 @@ fn an_edit_list_follows_the_library_unless_it_is_in_use_here() {
     // go there.
     std::fs::write(dir.join("edit.cut.json"), b"four, changed here").unwrap();
     let theirs: BTreeSet<String> = cut.iter().cloned().collect();
-    assert_eq!(puts.send(&dir, &none, &theirs, &mut put).unwrap().files, 0);
+    assert_eq!(
+        puts.send(&dir, &none, &theirs, &mut put, &mut look)
+            .unwrap()
+            .files,
+        0
+    );
     assert_eq!(src.bytes("edit.cut.json"), b"three, theirs");
-    assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 1);
+    assert_eq!(
+        puts.send(&dir, &none, &all, &mut put, &mut look)
+            .unwrap()
+            .files,
+        1
+    );
     assert_eq!(src.bytes("edit.cut.json"), b"four, changed here");
     // The copy sent is in step: not taken back, not sent again; what was sent and
     // the library's copy are known to a later mirror in this folder.
     pass(&mut m, &mut puts, &dir, &none);
     pass(&mut m, &mut puts, &dir, &none);
-    assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 0);
+    assert_eq!(
+        puts.send(&dir, &none, &all, &mut put, &mut look)
+            .unwrap()
+            .files,
+        0
+    );
     let later = Puts::resume(&dir, &["edit.cut.json".to_owned()], &[]);
     assert_eq!(later.from("edit.cut.json"), Some(Some((18, 50))));
     assert_eq!(later.from("edit.new.json"), Some(None));
@@ -929,10 +954,16 @@ fn a_list_deleted_just_before_the_mirror_ended_stays_deleted() {
     let mut puts = Puts::resume(&dir, &listed, &taken);
     pass(&mut m, &mut puts, &dir, &none);
     assert!(!dir.join("edit.cut.json").exists());
+    let mut look = |f: &str| library_look(&src, f);
     let mut put =
         |f: &str, b: Option<&[u8]>, from: From| -> Got { library_put(&src, f, b, from, 70) };
     let all = BTreeSet::new();
-    assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 1);
+    assert_eq!(
+        puts.send(&dir, &none, &all, &mut put, &mut look)
+            .unwrap()
+            .files,
+        1
+    );
     assert!(!src.0.lock().unwrap().files.contains_key("edit.cut.json"));
     // Told: nothing more to say, and the other list untouched.
     pass(&mut m, &mut puts, &dir, &none);
@@ -964,6 +995,7 @@ fn an_edit_list_changed_here_and_there_is_kept_twice() {
     let cut = ["cut".to_owned()];
     let all = BTreeSet::new();
     pass(&mut m, &mut puts, &dir, &cut);
+    let mut look = |f: &str| library_look(&src, f);
     let mut put =
         |f: &str, b: Option<&[u8]>, from: From| -> Got { library_put(&src, f, b, from, 60) };
     // Changed here (the list open, the library not reached) and at the library.
@@ -971,13 +1003,15 @@ fn an_edit_list_changed_here_and_there_is_kept_twice() {
     src.put("edit.cut.json", b"theirs", 2);
     pass(&mut m, &mut puts, &dir, &cut);
     // Still open here: refused, nothing renamed under the desk.
-    let e = puts.send(&dir, &cut, &all, &mut put).unwrap_err();
+    let e = puts
+        .send(&dir, &cut, &all, &mut put, &mut look)
+        .unwrap_err();
     assert!(e.contains(recording::CHANGED_SINCE), "{e}");
     assert_eq!(src.bytes("edit.cut.json"), b"theirs");
     assert!(dir.join("edit.cut.json").is_file());
     // Closed: kept as a list of its own with its history, and sent as one.
     pass(&mut m, &mut puts, &dir, &none);
-    let sent = puts.send(&dir, &none, &all, &mut put).unwrap();
+    let sent = puts.send(&dir, &none, &all, &mut put, &mut look).unwrap();
     assert_eq!(sent.aside, [("cut".to_owned(), "cut-kept".to_owned())]);
     assert_eq!(
         std::fs::read(dir.join("edit.cut-kept.json")).unwrap(),
@@ -989,11 +1023,16 @@ fn an_edit_list_changed_here_and_there_is_kept_twice() {
     pass(&mut m, &mut puts, &dir, &none);
     pass(&mut m, &mut puts, &dir, &none);
     assert_eq!(std::fs::read(dir.join("edit.cut.json")).unwrap(), b"theirs");
-    assert_eq!(puts.send(&dir, &none, &all, &mut put).unwrap().files, 2);
+    assert_eq!(
+        puts.send(&dir, &none, &all, &mut put, &mut look)
+            .unwrap()
+            .files,
+        2
+    );
     assert_eq!(src.bytes("edit.cut-kept.json"), b"mine, changed here");
     assert_eq!(src.bytes("edit.cut.json"), b"theirs");
     assert_eq!(
-        puts.send(&dir, &none, &all, &mut put).unwrap(),
+        puts.send(&dir, &none, &all, &mut put, &mut look).unwrap(),
         Sent::default()
     );
     // The names for a copy kept: the next free one, never over a list's longest.
@@ -1002,7 +1041,7 @@ fn an_edit_list_changed_here_and_there_is_kept_twice() {
     // One taken away here that the library changed since stays in the library.
     std::fs::remove_file(dir.join("edit.cut.json")).unwrap();
     src.put("edit.cut.json", b"theirs, again", 3);
-    puts.send(&dir, &none, &all, &mut put).unwrap();
+    puts.send(&dir, &none, &all, &mut put, &mut look).unwrap();
     assert_eq!(src.bytes("edit.cut.json"), b"theirs, again");
     pass(&mut m, &mut puts, &dir, &none);
     pass(&mut m, &mut puts, &dir, &none);
@@ -1010,4 +1049,118 @@ fn an_edit_list_changed_here_and_there_is_kept_twice() {
         std::fs::read(dir.join("edit.cut.json")).unwrap(),
         b"theirs, again"
     );
+}
+
+/// An edit list the library took though its answer never came (its machine stopped
+/// answering just then): what is changed here after that is made from that copy, and
+/// replaces it, also when sent after the desk ended. No second list is made of it. A copy
+/// another machine put there meanwhile is still a change: both are kept.
+#[test]
+fn a_list_the_library_took_without_an_answer_is_not_a_change_there() {
+    let d = idn_common::testing::TempDir::new("idn-node-mirror-edit-unanswered");
+    let src = Shared::default();
+    let dir = d.join("Sunday");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(recording::SESSION), b"{}").unwrap();
+    let none: [String; 0] = [];
+    let open = ["cut".to_owned(), "radio".to_owned()];
+    let all = BTreeSet::new();
+    let files = ["edit.cut.json", "edit.radio.json"];
+    let mut look = |f: &str| library_look(&src, f);
+    let mut puts = Puts::new(&dir);
+    // Two lists made here: both reach the library, neither answer comes back.
+    for f in files {
+        std::fs::write(dir.join(f), b"empty").unwrap();
+    }
+    let mut unanswered = |f: &str, b: Option<&[u8]>, from: From| -> Got {
+        library_put(&src, f, b, from, 10)?;
+        Err("no answer in time".into())
+    };
+    puts.send(&dir, &open, &all, &mut unanswered, &mut look)
+        .unwrap_err();
+    assert_eq!(src.bytes("edit.cut.json"), b"empty");
+    // Changed here, the library away: nothing arrives.
+    for f in files {
+        std::fs::write(dir.join(f), b"empty, then a split").unwrap();
+    }
+    let mut away = |_: &str, _: Option<&[u8]>, _: From| -> Got { Err("away".into()) };
+    puts.send(&dir, &open, &all, &mut away, &mut look)
+        .unwrap_err();
+    // One of them changed at the library by another machine meanwhile.
+    src.put("edit.radio.json", b"theirs", 20);
+    // The desk ended, the library back: gone on from what the folder keeps.
+    let mut puts = Puts::begun(&dir).unwrap();
+    let mut put =
+        |f: &str, b: Option<&[u8]>, from: From| -> Got { library_put(&src, f, b, from, 30) };
+    // While what the library has can't be asked for, nothing is set aside.
+    let mut blind = |_: &str| -> Result<Option<TheirCopy>, String> { Err("no look".into()) };
+    let e = puts
+        .send(&dir, &none, &all, &mut put, &mut blind)
+        .unwrap_err();
+    assert_eq!(e, "no look");
+    assert!(files.iter().all(|f| dir.join(f).is_file()));
+    let sent = puts.send(&dir, &none, &all, &mut put, &mut look).unwrap();
+    assert_eq!(sent.files, 1);
+    assert_eq!(sent.aside, [("radio".to_owned(), "radio-kept".to_owned())]);
+    assert_eq!(src.bytes("edit.cut.json"), b"empty, then a split");
+    assert!(!dir.join("edit.cut-kept.json").exists());
+    assert_eq!(src.bytes("edit.radio.json"), b"theirs");
+    // The one set aside goes as a list of its own; then all is in step.
+    let sent = puts.send(&dir, &none, &all, &mut put, &mut look).unwrap();
+    assert_eq!(sent.files, 1);
+    assert_eq!(src.bytes("edit.radio-kept.json"), b"empty, then a split");
+    assert!(Puts::unsent(&dir).is_empty());
+    assert_eq!(puts.from("edit.cut.json"), Some(Some((19, 30))));
+}
+
+/// Work kept without its recording's sound: the next mirror of the recording takes the
+/// sound again and sends the work.
+#[test]
+fn work_kept_without_the_sound_goes_with_the_next_mirror() {
+    use super::super::kept::{Item, make_room};
+    let d = idn_common::testing::TempDir::new("idn-node-mirror-kept");
+    let src = Shared::default();
+    let vox = wav(480, 480, 1);
+    src.put("01 Vox.wav", &vox, 1);
+    src.put(recording::SESSION, &session(&["01 Vox.wav"]), 1);
+    src.put("mix.radio.jsonl", b"theirs", 1);
+    src.finish();
+    let item = |id: &str, name: &str| Item {
+        id: id.into(),
+        name: name.into(),
+    };
+    let mut away = |_: &Path, _: &str| -> Result<(), String> { Err("away".into()) };
+    let (sunday, monday) = (item("a", "Sunday"), item("b", "Monday"));
+    let (dir, _) = make_room(&d, &sunday, &mut away, &|_| {}).unwrap();
+    {
+        let mut m = mirror(&dir, &src);
+        m.begin().unwrap();
+        settle(&mut m);
+        let (listed, taken) = m.desk_files_listed();
+        Puts::resume(&dir, &listed, &taken);
+    }
+    // Made with the library away, then another recording opened.
+    std::fs::write(dir.join("mix.mine.jsonl"), b"made here").unwrap();
+    let (_, left) = make_room(&d, &monday, &mut away, &|_| {}).unwrap();
+    assert_eq!(left[0].files, ["mix.mine.jsonl"]);
+    assert!(!dir.join("01 Vox.wav").exists());
+    // The first one again.
+    let (again, left) = make_room(&d, &sunday, &mut away, &|_| {}).unwrap();
+    assert!(again == dir && left.is_empty());
+    let mut m = mirror(&dir, &src);
+    m.had_here(Puts::taken_away(&dir));
+    m.begin().unwrap();
+    settle(&mut m);
+    assert!(m.whole());
+    assert_eq!(std::fs::read(dir.join("01 Vox.wav")).unwrap(), vox);
+    let (listed, taken) = m.desk_files_listed();
+    let mut puts = Puts::resume(&dir, &listed, &taken);
+    let mut sent = Vec::new();
+    let mut note = |f: &str, b: Option<&[u8]>, _: From| -> Got {
+        sent.push((f.to_owned(), b.unwrap().to_vec()));
+        Ok(None)
+    };
+    assert_eq!(send(&mut puts, &dir, &mut note).unwrap(), 1);
+    assert_eq!(sent, [("mix.mine.jsonl".to_owned(), b"made here".to_vec())]);
+    assert!(Puts::unsent(&dir).is_empty());
 }

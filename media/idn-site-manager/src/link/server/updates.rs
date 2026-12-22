@@ -304,7 +304,10 @@ impl SiteManager {
     /// newest offer only (an earlier one held for it withdrawn), its pieces served to it,
     /// held until it connects (a day).
     fn hold_offer(&self, fp: &str, r: &Release, when: &str, by: &str) -> Result<(), String> {
-        let m = self.machine(fp).ok_or("no such machine")?;
+        let m = self
+            .find_machine(fp)
+            .map_err(|e| e.to_string())?
+            .ok_or("no such machine")?;
         let b64 = |b: &[u8]| idn_common::text::base64(b);
         let body = serde_json::json!({
             "manifest": b64(&r.manifest_bytes), "signature": b64(&r.signature), "when": when,
@@ -325,7 +328,10 @@ impl SiteManager {
     /// Holds `idn.update.rollback` for machine `fp` (the package it kept, handed to its
     /// carrier), an offer held for it withdrawn.
     fn hold_rollback(&self, fp: &str, by: &str) -> Result<(), String> {
-        let m = self.machine(fp).ok_or("no such machine")?;
+        let m = self
+            .find_machine(fp)
+            .map_err(|e| e.to_string())?
+            .ok_or("no such machine")?;
         self.cancel_updates_for(fp, by);
         self.set_offer(fp, None)
             .map_err(|e| format!("the offer couldn't be withdrawn: {e}"))?;

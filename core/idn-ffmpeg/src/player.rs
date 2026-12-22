@@ -773,6 +773,7 @@ impl Play {
     fn read_one(&mut self) -> io::Result<()> {
         let Some(p) = self.demux.read()? else {
             self.at_end = true;
+            self.drain_decoders();
             return Ok(());
         };
         let is_video = self.vstream.as_ref().is_some_and(|s| s.index == p.stream);

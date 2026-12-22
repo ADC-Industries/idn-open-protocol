@@ -33,7 +33,7 @@ fn passwords_are_hidden() {
     );
     assert_eq!(
         super::hide_password("rtmp://0.0.0.0:1935/live/key"),
-        "rtmp://0.0.0.0:1935/live/key"
+        "rtmp://0.0.0.0:1935/live/***"
     );
     // Other secret keys, any case, each of them.
     assert_eq!(
@@ -44,6 +44,23 @@ fn passwords_are_hidden() {
         super::hide_password("srt://h:9000?passphrase=a&Password=b&passphrase=c&mode=caller"),
         "srt://h:9000?passphrase=***&Password=***&passphrase=***&mode=caller"
     );
+}
+
+/// An input's own label from an address: never its login or a key.
+#[test]
+fn a_label_from_an_address_has_no_secret() {
+    for (url, label) in [
+        ("rtsp://cam:hunter2@10.0.0.9:554/s1", "10.0.0.9 s1"),
+        ("rtsp://cam:hunter2@10.0.0.9", "10.0.0.9"),
+        ("https://h/x.m3u8?mail=a@b&key=hunter2", "h x.m3u8"),
+        ("srt://:9000?mode=listener&passphrase=hunter2", "stream"),
+        ("rtsp://cam:hun/ter2@h/s1", "cam s1"),
+        ("rtmp://0.0.0.0:1935/live/hunter2", "0.0.0.0 live"),
+        ("rtmps://h/live/hunter2/?a=b", "h live"),
+        ("rtmp://h/hunter2", "h"),
+    ] {
+        assert_eq!(super::stream_label(url), label, "{url}");
+    }
 }
 
 #[test]
@@ -235,4 +252,55 @@ fn the_outside_look_is_shared_and_counts_changes() {
     assert_eq!(look.version(t0 + every * 2, seen), 1);
     assert_eq!(look.version(t0 + every * 3, seen), 1);
     assert_eq!(looks.get(), 4);
+}
+
+/// A recording as the gateway reports it, live and well.
+#[cfg(feature = "ffmpeg")]
+fn a_recording() -> idn_ffmpeg::gateway::DestinationStatus {
+    idn_ffmpeg::gateway::DestinationStatus {
+        id: 1,
+        target: "/recordings/program.mp4".into(),
+        state: idn_ffmpeg::gateway::State::Live,
+        bytes: 1_000_000,
+        reconnects: 0,
+        dropped: 0,
+        disk_cuts: 0,
+        skipped_pictures: 0,
+        skipping: false,
+        paused: false,
+        adaptive: false,
+        target_kbps: 6000,
+        video_kbps: 6000,
+        sent_kbps: 6000,
+        lag_ms: 0,
+        via: None,
+    }
+}
+
+/// No encoder isn't a connection made again, and a disk that couldn't keep up is said for
+/// as long as the recording runs.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_recordings_health_says_what_is_wrong() {
+    use idn_ffmpeg::gateway::State;
+    let of = |change: fn(&mut idn_ffmpeg::gateway::DestinationStatus)| {
+        let mut d = a_recording();
+        change(&mut d);
+        health(&d)
+    };
+    assert_eq!(of(|_| ()), ("ok", String::new()));
+    assert_eq!(
+        of(|d| d.state = State::Retrying("no encoder".into())),
+        ("error", "Retrying (no encoder)".to_owned())
+    );
+    assert_eq!(
+        of(|d| d.state = State::Retrying("refused".into())),
+        ("error", "reconnecting (refused)".to_owned())
+    );
+    let (level, why) = of(|d| d.disk_cuts = 2);
+    assert_eq!(level, "warning");
+    assert!(why.contains("disk") && why.contains('2'), "{why}");
+    // Nothing written at all is worse.
+    let (level, _) = of(|d| (d.disk_cuts, d.sent_kbps) = (2, 0));
+    assert_eq!(level, "error");
 }

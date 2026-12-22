@@ -236,7 +236,7 @@ fn record(v: &Voice, channel: Option<u64>, from: &str, start_ms: i64, packets: &
         ..Default::default()
     };
     v.hub.store.put_transmission_when_recorded(move || Some(t));
-    v.hub.store.flush();
+    v.hub.store.flush().unwrap();
     id
 }
 

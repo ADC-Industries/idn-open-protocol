@@ -13,6 +13,9 @@
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
 //! - Sound: `desk_link_lost` (a desk whose feed is taken stopped answering), `desk_link`
 //!   (back).
+//! - Settings: `setting_not_restored` (a problem only): an input's saved filters or other
+//!   setting couldn't be given back (a LUT file that can't be read); kept as saved and
+//!   tried again.
 //! - The engine: `overloaded` (`part` `compositor`: frames late; `encoder`: pictures
 //!   skipped), the same with `over`.
 //! - Streams and recordings (streams.rs): `stream_auth_expired`, `stream_failed`,
@@ -637,7 +640,10 @@ mod tests {
         assert!(e[0].2.contains("1250 ms of 2000 ms"), "{}", e[0].2);
         assert!(transitions(&short, &st(Some("memory"), 1240)).is_empty());
         let p = problems(&short);
-        assert_eq!((p.len(), p[0]["problem"].as_str()), (1, Some("delay_short")));
+        assert_eq!(
+            (p.len(), p[0]["problem"].as_str()),
+            (1, Some("delay_short"))
+        );
         assert!(problems(&full).is_empty());
         let e = transitions(&short, &full);
         assert_eq!((names(&e), e[0].1), (vec!["delay_short"], "ok"));
@@ -665,8 +671,14 @@ mod tests {
         assert_eq!(stream_reason("Broken pipe"), None);
         // The codes only as numbers of their own.
         assert_eq!(stream_reason("HTTP/1.1 401"), Some("auth_expired"));
-        assert_eq!(stream_reason("Permission denied: /rec/Sunday_1403.mp4"), None);
-        assert_eq!(stream_reason("rtmp://host:14031/live: Connection refused"), None);
+        assert_eq!(
+            stream_reason("Permission denied: /rec/Sunday_1403.mp4"),
+            None
+        );
+        assert_eq!(
+            stream_reason("rtmp://host:14031/live: Connection refused"),
+            None
+        );
     }
 
     /// Late frames growing make the switcher overloaded, an encoder skipping too; ten

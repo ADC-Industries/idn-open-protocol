@@ -334,6 +334,16 @@ fn a_restore_says_what_it_cant_do_and_ends_at_a_stop() {
         owed_rules(&d.join("many.json")),
         [r"/songs \[a\]/**", "/top.txt"]
     );
+    // (Of a library's own folder, the folders in it: never the index with them.)
+    let many: Vec<String> = (0..=OWED_EACH)
+        .map(|i| format!(".library/thumbs/{i}.jpg"))
+        .chain([".library/facts.json".to_owned()])
+        .collect();
+    std::fs::write(d.join("side.json"), json!(many).to_string()).unwrap();
+    assert_eq!(
+        owed_rules(&d.join("side.json")),
+        ["/.library/facts.json", "/.library/thumbs/**"]
+    );
     // The days a copy can be restored as of.
     // (The run of the 4th moved files away: the copy as it was at the end of the 3rd.)
     assert_eq!(days(&p, "IDN/media/box").unwrap(), ["2030-01-03"]);

@@ -40,6 +40,7 @@ impl Switcher {
                         advancing: true,
                         error: None,
                         read_at: None,
+                        asked: false,
                         moved_at: Instant::now(),
                     },
                 )),
@@ -87,6 +88,15 @@ impl Switcher {
             .retain(|p, _| used.contains(p));
         drop(setting);
         self.edit(|_| Ok(()))
+    }
+
+    /// Title `id` as it is kept, its addresses whole (`Null`: not a title). Never for a
+    /// client.
+    pub(crate) fn title_to_keep(&self, id: u32) -> serde_json::Value {
+        let titles = self.shared.titling.titles.lock_ok();
+        titles
+            .get(&id)
+            .map_or(serde_json::Value::Null, crate::title::Title::to_json)
     }
 
     /// Changes some of a title's fields (§S.19) — a name, a score — and draws it again;
@@ -185,7 +195,7 @@ impl Switcher {
         let d = data
             .get_mut(&id)
             .ok_or_else(|| format!("input {id} is not a title with data"))?;
-        d.read_at = None;
+        (d.read_at, d.asked) = (None, true);
         Ok(())
     }
 

@@ -51,6 +51,13 @@ test('Voice at /voice on the link port only with the option', { timeout: 60000 }
   assert.equal(info.link, undefined, JSON.stringify(info));
   assert.deepEqual(await off.voiceInfo(), { enabled: false });
 
+  // In the health: nothing wrong with it; null without Voice.
+  const { voice } = await on.health();
+  assert.deepEqual(voice.problems, [], JSON.stringify(voice));
+  assert.equal(voice.settings_unread, false);
+  assert.equal(voice.store.failing_since_ms, null);
+  assert.equal((await off.health()).voice, null);
+
   // Its API in process, the endpoint's key an administrator there.
   const who = await on.request('GET', '/voice/api/me');
   assert.equal(who.admin, true, JSON.stringify(who));

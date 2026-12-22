@@ -85,7 +85,8 @@ impl Service {
             }
             _ => None,
         };
-        done(c.sw.scene_snapshot(c.id("id")?, to))
+        let id = c.id("id")?;
+        self.set_kept("on_air_snapshot", id, || c.sw.scene_snapshot(id, to))
     }
 
     /// The multiview's layout (§S.7): its tiles, or null for the default.

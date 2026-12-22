@@ -501,7 +501,7 @@ impl Worker {
         });
         let st = self.queue.stats.lock_ok().clone();
         self.report_base = [
-            (st.video + st.late) as u64,
+            (st.video + st.late + self.more_fields) as u64,
             st.hx_discarded as u64,
             (st.video_dropped + st.late) as u64,
             st.video_errors as u64,
@@ -525,8 +525,9 @@ impl Worker {
             // Release: the identifiers renewed above are seen with it (the UDP loops).
             g.fetch_add(1, Ordering::Release);
         }
-        // Media queued until now was the last session's.
+        // Media queued until now was the last session's, a field waiting for its second too.
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
+        self.first_field = None;
         // A new session: extensions are renegotiated when the sender's ndi_version arrives.
         self.resume_from = self.peer_instance.take().or(self.resume_from.take());
         self.ext = Default::default();
@@ -890,7 +891,7 @@ impl Worker {
             let r = crate::ext::ReceiverReport {
                 // Pictures received (shown or skipped as late), and those that came too
                 // late to show: skipped, or dropped from the application's queue (§E.5).
-                v_rx: ((st.video + st.late) as u64).saturating_sub(b[0]),
+                v_rx: ((st.video + st.late + self.more_fields) as u64).saturating_sub(b[0]),
                 v_lost: (st.hx_discarded as u64).saturating_sub(b[1]),
                 v_late: ((st.video_dropped + st.late) as u64).saturating_sub(b[2]),
                 v_dec_err: (st.video_errors as u64).saturating_sub(b[3]),
@@ -954,8 +955,9 @@ impl Worker {
         // Its media from now on, and what is queued, belongs to no session: the
         // epoch moves on, and its stream ids too (the UDP loops and QUIC drop the old).
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
-        // Its multicast messages held for a lost one too.
+        // Its multicast messages held for a lost one too, and a field waiting for its second.
         self.mc_seq = Default::default();
+        self.first_field = None;
         if let Some(i) = &self.stream_ids[0] {
             i.renew();
         }

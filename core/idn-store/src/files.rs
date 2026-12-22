@@ -11,6 +11,11 @@
 //! anything it knows wrote files and every little while for the rest
 //! ([`super::Store::files_sync_every`]).
 //!
+//! A sync is refused when the folder has no files left at all or, unless only a few are
+//! kept here, lost all or a large share of those at once ([`held_back`]): a volume that
+//! isn't mounted leaves an empty folder in its place, and the database's copy is then the
+//! only one.
+//!
 //! Databases (`*.redb`) are not files here: a copy of one taken while it is open isn't one
 //! moment. A program's databases are stores of their own (on Postgres, schemas beside
 //! this one, [`super::Backend::sibling`]).
@@ -32,6 +37,53 @@ pub(crate) const MAX_FILE: u64 = 256 << 20;
 /// cap changed while one runs can't have the same file over it and under it.
 fn cap(p: &Pg) -> u64 {
     p.files_cap.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The share (percent) of the files kept that may be gone from the folder at once before a
+/// sync is refused. [`Store::set_files_hold_back`](crate::Store::set_files_hold_back) puts
+/// another in its place.
+pub(crate) const HOLD_BACK_PERCENT: u32 = 50;
+
+/// With fewer files kept than this the share of files gone doesn't count: with a handful
+/// kept, a few removed at once are soon "most of them". A folder with none of the kept
+/// files is held back at any number: a state folder's own files aren't all replaced at
+/// once, and one stray file written into an empty mount point must not let the sync
+/// through.
+const HOLD_BACK_MIN_FILES: u64 = 10;
+
+/// Whether a sync must leave the database as it is: the error saying so when `local` (the
+/// folder `dir`'s files) has none of the files the database keeps (`db`), or, with
+/// [`HOLD_BACK_MIN_FILES`] or more kept, lost more than `percent` in a hundred of them;
+/// `percent` 0: only when the folder has no files at all. Rows never kept
+/// now (under a folder in `skip`, a name left out) don't count.
+fn held_back<L>(
+    dir: &Path,
+    db: &HashMap<String, Vec<u8>>,
+    local: &HashMap<String, L>,
+    skip: &[String],
+    percent: u32,
+) -> io::Result<()> {
+    let (mut known, mut gone) = (0u64, 0u64);
+    for rel in db.keys().filter(|rel| rel_ok(rel, skip)) {
+        known += 1;
+        gone += u64::from(!local.contains_key(rel));
+    }
+    let held = if percent == 0 {
+        known > 0 && local.is_empty()
+    } else {
+        known > 0
+            && (gone == known
+                || (known >= HOLD_BACK_MIN_FILES && gone * 100 > known * u64::from(percent)))
+    };
+    if !held {
+        return Ok(());
+    }
+    Err(idn_common::err::other(format!(
+        "{gone} of the {known} files the database keeps are gone from {}: nothing was sent or \
+         removed (is its volume mounted? A start writes the missing ones back from the \
+         database)",
+        dir.display()
+    )))
 }
 
 /// A size as the log says it: whole megabytes where there are any, else bytes.
@@ -561,7 +613,7 @@ fn put(path: &Path, data: &[u8], mode: i32) -> io::Result<()> {
 }
 
 /// Sends what changed in the folder since the last sync, removes what was removed (see
-/// [`super::Store::files_sync`]).
+/// [`super::Store::files_sync`]); neither when too much is gone at once ([`held_back`]).
 pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
     // One sync at a time: the list of what was sent is held throughout.
     let cap = cap(p);
@@ -571,6 +623,8 @@ pub(super) fn sync(p: &Pg, dir: &Path) -> io::Result<u64> {
     let db = listed(p)?;
     // Rows under a folder kept out aren't in this list: taken out below.
     let local = walk(dir, &skip)?;
+    let percent = p.files_hold_back.load(std::sync::atomic::Ordering::Relaxed);
+    held_back(dir, &db, &local, &skip, percent)?;
     let mut n = 0u64;
     for (rel, (path, m)) in &local {
         if m.len() > cap {
@@ -759,6 +813,70 @@ mod tests {
         let e = walk(&d.join("moved-aside"), &[]).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(walk(d.path(), &[]).unwrap().is_empty(), "an empty one is");
+    }
+
+    /// An empty folder, or one that lost most of the files kept, is held back; a few files
+    /// removed aren't, and rows no longer kept don't count.
+    #[test]
+    fn a_folder_that_lost_its_files_is_held_back() {
+        let db: HashMap<String, Vec<u8>> = (0..10)
+            .map(|n| format!("authority/{n}"))
+            .chain(["voice/rec/1.vfr".to_owned(), "old.tmp".to_owned()])
+            .map(|rel| (rel, Vec::new()))
+            .collect();
+        let skip = ["voice/rec".to_owned()];
+        // The folder with `n` of the ten, and one the database doesn't have.
+        let look = |n: u64, other: bool, percent: u32| {
+            let mut local: HashMap<String, ()> =
+                (0..n).map(|n| (format!("authority/{n}"), ())).collect();
+            if other {
+                local.insert("new.json".into(), ());
+            }
+            held_back(Path::new("/state"), &db, &local, &skip, percent)
+        };
+        for (n, other, percent, ok) in [
+            (10, false, 50, true),
+            (5, false, 50, true),
+            (4, false, 50, false),
+            (0, false, 50, false),
+            (0, true, 50, false),
+            (1, false, 100, true),
+            (0, true, 100, false),
+            (1, false, 0, true),
+            (0, true, 0, true),
+            (0, false, 0, false),
+        ] {
+            let r = look(n, other, percent);
+            assert_eq!(r.is_ok(), ok, "{n} left, {other}, {percent}%: {r:?}");
+        }
+        let e = look(3, false, 50).unwrap_err().to_string();
+        assert!(e.contains("7 of the 10 files"), "{e}");
+        // Few kept: the share gone doesn't count, but a folder with none of them is held
+        // back at any number, a stray new file in it or not.
+        let kept = |n: usize| -> HashMap<String, Vec<u8>> {
+            (0..n).map(|n| (format!("{n}.json"), Vec::new())).collect()
+        };
+        for (known, left, new, ok) in [
+            (2, 0, 2, false),
+            (9, 0, 1, false),
+            (9, 2, 0, true),
+            (10, 0, 1, false),
+            (12, 5, 0, false),
+            (12, 6, 0, true),
+            (1, 0, 0, false),
+            (2, 0, 0, false),
+            (12, 0, 0, false),
+        ] {
+            let local: HashMap<String, ()> = (0..left)
+                .map(|n| (format!("{n}.json"), ()))
+                .chain((0..new).map(|n| (format!("new-{n}.json"), ())))
+                .collect();
+            let r = held_back(Path::new("/state"), &kept(known), &local, &[], 50);
+            assert_eq!(r.is_ok(), ok, "{known} kept, {left} left, {new} new: {r:?}");
+        }
+        // Nothing kept yet: nothing to lose.
+        let none: HashMap<String, ()> = HashMap::new();
+        assert!(held_back(Path::new("/state"), &HashMap::new(), &none, &[], 50).is_ok());
     }
 
     /// A file written just now isn't taken as unchanged by its size and time at the next

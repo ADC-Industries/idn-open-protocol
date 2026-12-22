@@ -79,6 +79,26 @@ struct State {
     decoding: Decoding,
 }
 
+impl State {
+    /// The seek asked for, for the thread to do: what it decoded before counts no more,
+    /// neither an end nor a failure it met while the seek was being asked for.
+    fn take_seek(&mut self) -> Option<Duration> {
+        let t = self.seek.take()?;
+        self.ended = false;
+        self.error = None;
+        Some(t)
+    }
+
+    /// The thread decoded the timeline to its end (or, with `error`, can't go on): said
+    /// only when no seek waits, which leaves that place.
+    fn stopped(&mut self, error: Option<String>) {
+        if self.seek.is_none() {
+            self.ended = true;
+            self.error = error;
+        }
+    }
+}
+
 struct Shared {
     st: Mutex<State>,
     cv: Condvar,
@@ -343,7 +363,7 @@ impl Worker {
                         .unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                st.seek.take()
+                st.take_seek()
             };
             let step = match seek {
                 Some(t) => self.seek(t),
@@ -366,9 +386,7 @@ impl Worker {
                     st.seek = Some(st.want);
                     continue;
                 }
-                let mut st = self.shared.st.lock_ok();
-                st.error = Some(e.to_string());
-                st.ended = true;
+                self.shared.st.lock_ok().stopped(Some(e.to_string()));
                 self.shared.cv.notify_all();
             }
         }
@@ -485,10 +503,85 @@ impl Worker {
             self.held = None;
             self.seek_to = (!self.span.start.is_zero()).then_some(self.span.start);
         } else {
-            let mut st = self.shared.st.lock_ok();
-            st.ended = true;
+            self.shared.st.lock_ok().stopped(None);
             self.shared.cv.notify_all();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader's state at the end of a two-second file, its last picture showing.
+    fn near_the_end() -> State {
+        let ms = Duration::from_millis;
+        State {
+            want: ms(1960),
+            seek: None,
+            queue: VecDeque::from([Arc::new(VideoFrame {
+                width: 0,
+                height: 0,
+                format: PixelFormat::I420,
+                bit_depth: 8,
+                planes: Vec::new(),
+                time: ms(1960),
+                duration: ms(40),
+                file_time: ms(1960),
+                play: 0,
+                matrix: None,
+                transfer: None,
+                primaries: None,
+                full_range: false,
+                rotation: 0,
+            })]),
+            ended: false,
+            error: None,
+            total: Some(ms(2000)),
+            decoding: Decoding::software("chosen"),
+        }
+    }
+
+    /// A seek asked for while the thread is at the file's end: the end is not that of the
+    /// place sought, whether it is met before or after the seek is asked for.
+    #[test]
+    fn a_seek_at_the_files_end_is_not_ended() {
+        let back = Duration::from_millis(100);
+        // The end met with the seek waiting.
+        let mut st = near_the_end();
+        assert!(take_at(&mut st, back).is_none());
+        st.stopped(None);
+        assert!(!st.ended);
+        assert_eq!(st.take_seek(), Some(back));
+        assert!(!st.ended && st.seek.is_none());
+        // The end met first.
+        let mut st = near_the_end();
+        st.stopped(None);
+        assert!(st.ended);
+        st.seek = Some(back);
+        assert_eq!(st.take_seek(), Some(back));
+        assert!(!st.ended);
+        // Without a seek it stays ended.
+        st.stopped(None);
+        assert_eq!(st.take_seek(), None);
+        assert!(st.ended);
+    }
+
+    /// A failure at the place left is not one at the place sought; one with no seek
+    /// waiting is said, until a seek goes elsewhere.
+    #[test]
+    fn a_seek_leaves_a_failure_behind() {
+        let back = Duration::from_millis(100);
+        let mut st = near_the_end();
+        assert!(take_at(&mut st, back).is_none());
+        st.stopped(Some("damaged".into()));
+        assert!(!st.ended && st.error.is_none());
+        assert_eq!(st.take_seek(), Some(back));
+        st.stopped(Some("damaged".into()));
+        assert!(st.ended && st.error.as_deref() == Some("damaged"));
+        st.seek = Some(back);
+        assert_eq!(st.take_seek(), Some(back));
+        assert!(!st.ended && st.error.is_none());
     }
 }

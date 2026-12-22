@@ -23,7 +23,7 @@ default-members = ["core/idn-open-protocol"]
 # One version for every crate (`version.workspace = true`); scripts read it with
 # scripts/workspace-version.sh.
 [workspace.package]
-version = "0.4.47"
+version = "0.4.48"
 
 [profile.dev]
 # Line numbers only: backtraces keep file:line. Full debug info made each test program

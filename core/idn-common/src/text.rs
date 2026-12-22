@@ -32,6 +32,22 @@ pub fn parse_size(s: &str) -> Option<(usize, usize)> {
     ((1..=16384).contains(&w) && (1..=16384).contains(&h)).then_some((w, h))
 }
 
+/// `scheme://host[:port]/…` of an address, for a log, an error or a status others see: no
+/// user, password, path or query (a key is in any of them: `rtmp://…/live2/KEY`,
+/// `https://…?key=KEY`). The one way to name an address there. A text that isn't an address
+/// (no `://`) is given back as it is.
+pub fn url_host_only(s: &str) -> String {
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return s.to_owned();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let more = rest.len() > authority.len() || authority.contains('@');
+    let scheme: String = scheme.chars().take(16).collect();
+    let host: String = host.chars().take(200).collect();
+    format!("{scheme}://{host}{}", if more { "/…" } else { "" })
+}
+
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Base64 (RFC 4648 §4, with padding).
@@ -142,6 +158,24 @@ pub fn percent_decode(s: &str, plus_space: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// An address is named by its scheme and host: nothing that may hold a key is left.
+    #[test]
+    fn an_address_keeps_only_its_host() {
+        use super::url_host_only;
+        assert_eq!(url_host_only("http://host"), "http://host");
+        for (from, to) in [
+            ("https://a.example/f.csv?key=KEY", "https://a.example/…"),
+            ("https://a.example?key=KEY", "https://a.example/…"),
+            ("http://user:KEY@a.example:81/x", "http://a.example:81/…"),
+            ("http://user:KEY@a.example", "http://a.example/…"),
+            ("rtmp://a.example/live2/KEY", "rtmp://a.example/…"),
+            ("https://a.example#KEY", "https://a.example/…"),
+        ] {
+            assert_eq!(url_host_only(from), to);
+        }
+        assert_eq!(url_host_only("/srv/scores.csv"), "/srv/scores.csv");
+    }
+
     #[test]
     fn percent_decoding() {
         use super::percent_decode;

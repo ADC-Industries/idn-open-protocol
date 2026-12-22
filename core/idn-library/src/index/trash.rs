@@ -355,6 +355,70 @@ impl Index {
             .collect()
     }
 
+    /// Whether an item but `id`, here or in the trash, is archived under `key`.
+    pub(crate) fn holds_object(&self, key: &str, id: &str) -> bool {
+        self.items
+            .values()
+            .chain(self.trash.values().map(|t| &t.entry))
+            .any(|e| e.id != id && e.archived.as_ref().is_some_and(|a| a.key == key))
+    }
+
+    /// An id no item here has or had lately.
+    pub(super) fn unused_id(&self) -> String {
+        loop {
+            let id = new_id();
+            if !self.known(&id) && !self.gone.iter().any(|(g, ..)| g.id == id) {
+                return id;
+            }
+        }
+    }
+
+    /// The deleted item `id` in the trash given another id, its own free for the item of
+    /// a copy coming back ([`Index::expect_back`]): restorable from the trash as before,
+    /// with its title, tags and data; what was attached to it and deleted with it is
+    /// attached to it still. Whether it was: not one merged into another item (its id
+    /// answers as that one), nor one whose file can't be moved in the trash now.
+    pub(super) fn free_trashed_id(&mut self, id: &str) -> bool {
+        let Some(t) = self.trash.get(id).filter(|t| t.merged.is_none()).cloned() else {
+            return false;
+        };
+        let new = self.unused_id();
+        let from = self.trashed_at(&t.entry.path, id);
+        if from.exists()
+            && let Err(e) = std::fs::rename(&from, from.with_file_name(&new))
+        {
+            idn_open_protocol::log::log(&format!(
+                "library: {}: not given another id in the trash: {e}",
+                from.display()
+            ));
+            return false;
+        }
+        self.trash.remove(id);
+        for a in self.trash.values_mut() {
+            if a.entry.attached_to.as_deref() == Some(id)
+                && crate::filekinds::went_together(a, t.at, &t.by)
+            {
+                a.entry.attached_to = Some(new.clone());
+            }
+        }
+        let (at, by) = (t.at, t.by);
+        let entry = Entry {
+            id: new.clone(),
+            ..t.entry
+        };
+        self.trash.insert(
+            new.clone(),
+            Trashed {
+                entry,
+                at,
+                by,
+                merged: None,
+            },
+        );
+        self.note("removed", &new);
+        true
+    }
+
     /// The bytes the library's items and trash take (items' bytes kept as versions count
     /// as trash).
     pub fn bytes(&self) -> u64 {

@@ -281,6 +281,28 @@ fn recordings_move_between_places() {
     c.record_stop().unwrap();
 }
 
+/// What a move or a deletion cut short left in the recordings' folder is no recording and
+/// is taken away as a desk starts; the recordings stay.
+#[test]
+fn what_a_move_cut_short_left_is_cleared_at_the_start() {
+    let folder = TempDir::new("mixer-left-folder");
+    let half = |name: &str| {
+        let dir = folder.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::record::SESSION), b"{}").unwrap();
+        // (Its hold, held by nobody.)
+        std::fs::write(dir.join("moving.lock"), b"").unwrap();
+        dir
+    };
+    let (moving, deleting, kept) = (half(".moving-Take"), half(".deleting-Old"), half("Take"));
+    let c = desk("Left test", None, folder.path());
+    idn_common::testing::wait_for("cleared", Duration::from_secs(20), || {
+        !moving.exists() && !deleting.exists()
+    });
+    assert!(kept.is_dir());
+    drop(c);
+}
+
 /// A finished recording of the desk's own folder renamed and deleted; refused while it
 /// is being made or loaded in the soundcheck, for a name taken, and for one in the
 /// library. The one being made is listed (growing), each entry with its tracks' channel

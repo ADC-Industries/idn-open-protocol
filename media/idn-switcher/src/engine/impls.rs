@@ -25,6 +25,8 @@ impl Default for SwitcherConfig {
             hdr: idn_open_protocol::color::Transfer::Sdr,
             rate: super::DEFAULT_RATE,
             multicast_check: Duration::from_secs(1),
+            data_timeout: Duration::from_secs(10),
+            restart_within: Duration::from_secs(60),
             data_access: crate::data::Access::default(),
         }
     }

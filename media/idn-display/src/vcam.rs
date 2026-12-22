@@ -6,12 +6,25 @@
 //! gets the same pictures as raw YUYV, for another program.
 
 use crate::receive;
-#[cfg(any(test, target_os = "linux"))]
-use idn_open_protocol::shq::Plane;
+#[cfg(any(test, target_os = "linux", windows))]
+use idn_open_protocol::color::{self, ColorConfig};
+#[cfg(any(test, target_os = "linux", windows))]
+use idn_open_protocol::shq::{Picture, Plane};
 
 /// Black in limited-range Y'CbCr.
 #[cfg(any(test, target_os = "linux"))]
 const BLACK: (u8, u8) = (16, 128);
+
+/// A picture's planes in the camera's colours: BT.709 SDR, limited range, as the camera
+/// tells the apps its pictures are. One in others (`rgb`: BT.601, full range, HDR) is
+/// converted; one already in them, or with no picture in it, is left as it is.
+#[cfg(any(test, target_os = "linux", windows))]
+fn camera_planes(p: Picture, rgb: &ColorConfig) -> Vec<Plane> {
+    if color::is_bt709(rgb) || p.planes.len() < 3 || p.width == 0 || p.height == 0 {
+        return p.planes;
+    }
+    color::to_bt709(&p.planes, p.width, p.height, p.fourcc, rgb)
+}
 
 /// Packs Y'CbCr planes (any chroma subsampling: 4:2:2, 4:2:0, 4:4:4) as YUYV of
 /// `w × h` (`w` even): the picture fitted with its aspect kept, centred, black around.
@@ -113,10 +126,10 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             if let Some(i) = input.take_identify() {
                 receive::identify(&cfg.source, i);
             }
-            // The newest kept; packed only when it is written (a 60 fps source for a
+            // The newest kept; converted and packed only when it is written (a 60 fps source for a
             // 30 fps camera packed every picture before).
             if let Some(InputEvent::Video(v)) = input.recv(wait) {
-                newest = Some(v.picture.planes);
+                newest = Some((v.picture, v.rgb));
                 last_picture = Instant::now();
             }
             if Instant::now() < next {
@@ -126,8 +139,8 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             if next < Instant::now() {
                 next = Instant::now() + period;
             }
-            if let Some(p) = newest.take() {
-                frame = pack_yuyv(&p, w, h);
+            if let Some((p, rgb)) = newest.take() {
+                frame = pack_yuyv(&camera_planes(p, &rgb), w, h);
             }
             // Gone for a second: black, not the last picture frozen.
             let shown = if last_picture.elapsed() > Duration::from_secs(1) {
@@ -144,7 +157,7 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
 /// DLL, run by Windows' Frame Server) shows what this writes to its shared memory.
 #[cfg(windows)]
 mod mf {
-    use super::{Camera, receive};
+    use super::{Camera, camera_planes, receive};
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
     use idn_vcam::shm;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,7 +375,8 @@ mod mf {
             if let Some(i) = &input
                 && let Some(InputEvent::Video(v)) = i.recv(Duration::from_millis(100))
             {
-                s.write(&shm::pack_nv12(&v.picture.planes, s.width, s.height));
+                let planes = camera_planes(v.picture, &v.rgb);
+                s.write(&shm::pack_nv12(&planes, s.width, s.height));
             }
             // Kept for the program's life: the camera goes with it.
             let _ = &camera;
@@ -592,6 +606,69 @@ mod tests {
         let b = pack_yuyv(&[], 8, 2);
         assert_eq!(b.len(), 32);
         assert!(b.chunks(4).all(|q| q == [16, 128, 16, 128]));
+    }
+
+    /// The camera says its pictures are BT.709 SDR, limited range: one in other colours is
+    /// converted (BT.601 red is BT.709's red, full-range white is 235, HDR's white is
+    /// white), one already in them isn't touched.
+    #[test]
+    fn a_picture_in_other_colours_is_converted_for_the_camera() {
+        use idn_open_protocol::color::{Matrix, Primaries, Transfer};
+        use idn_open_protocol::shq::Fourcc;
+        // One colour, 16×8, as the camera's first pixel pair (Y, Cb, Cr).
+        let seen = |fourcc: Fourcc, ycbcr: [u8; 3], rgb: &ColorConfig| {
+            let planes = fourcc
+                .plane_sizes(16, 8)
+                .into_iter()
+                .zip(ycbcr)
+                .map(|((w, h), v)| plane(w, h, |_, _| v))
+                .collect();
+            let p = Picture {
+                fourcc,
+                width: 16,
+                height: 8,
+                format: idn_open_protocol::shq::Format::New,
+                quality: 90,
+                short_dc: false,
+                high_precision: false,
+                planes,
+                precise: None,
+                coefficients: None,
+            };
+            let out = pack_yuyv(&camera_planes(p, rgb), 16, 8);
+            [out[0], out[1], out[3]]
+        };
+        let near = |got: [u8; 3], want: [u8; 3]| {
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
+                "{got:?} for {want:?}"
+            );
+        };
+        let bt709 = ColorConfig::default();
+        assert_eq!(seen(Fourcc::Shq2, [81, 90, 240], &bt709), [81, 90, 240]);
+        let bt601 = ColorConfig {
+            matrix: Matrix::Bt601,
+            ..Default::default()
+        };
+        for fourcc in [Fourcc::Shq2, Fourcc::Shq0] {
+            near(seen(fourcc, [81, 90, 240], &bt601), [63, 102, 240]);
+        }
+        let full = ColorConfig {
+            limited: false,
+            ..Default::default()
+        };
+        near(seen(Fourcc::Shq2, [255, 128, 128], &full), [235, 128, 128]);
+        // HDR's reference white: 58 % of PQ's range, 75 % of HLG's.
+        for (transfer, y) in [(Transfer::Pq, 143), (Transfer::Hlg, 180)] {
+            let hdr = ColorConfig {
+                matrix: Matrix::Bt2020,
+                primaries: Primaries::Bt2020,
+                transfer,
+                ..Default::default()
+            };
+            let got = seen(Fourcc::Shq2, [y, 128, 128], &hdr);
+            assert!(got[0] >= 228, "{transfer:?}: {got:?}");
+        }
     }
 
     #[test]

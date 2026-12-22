@@ -67,9 +67,13 @@ impl Engine for Console {
         }
         // (`iem_mix_add`, `endpoint_add` answer with the new one's id; `latency_test`
         // with its measurement. An edit list's step on a stale `rev` is a conflict, §M.37:
-        // the client reads the list again.)
+        // the client reads the list again. So is a change refused while an export runs,
+        // §M.33.)
         self.command_answer_as(who, cmd, body).map_err(|e| {
-            if cmd == "edit" && e.starts_with("stale (") {
+            if cmd == "edit" && e.starts_with("stale (")
+                || e.ends_with(render::BUSY)
+                || e == render::EDIT_BUSY
+            {
                 Refusal::new("409 Conflict", e)
             } else {
                 e.into()

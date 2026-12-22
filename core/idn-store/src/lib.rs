@@ -434,7 +434,7 @@ impl Backend {
 }
 
 enum Kept {
-    Redb(::redb::Database),
+    Redb(rb::File),
     #[cfg(feature = "postgres")]
     Pg(Box<pg::Pg>),
 }
@@ -518,14 +518,7 @@ impl Store {
     /// A redb file, made if missing; tables are made as they are first written (or by
     /// [`Write::create_table`]).
     pub fn open_redb(path: &Path) -> io::Result<Store> {
-        let db = ::redb::Database::create(path).map_err(rb::db_err)?;
-        Ok(Store(Open::new(Kept::Redb(db))))
-    }
-
-    /// A redb database the program already opened: for code moving onto the store a part
-    /// at a time, the rest still using the database through [`Store::redb`].
-    pub fn from_redb(db: ::redb::Database) -> Store {
-        Store(Open::new(Kept::Redb(db)))
+        Ok(Store(Open::new(Kept::Redb(rb::File::open(path)?))))
     }
 
     /// An application's Postgres: connects now (one writer, [`pg::READERS`] readers; the
@@ -602,16 +595,6 @@ impl Store {
         }
     }
 
-    /// The redb database underneath, for what is about the file itself (a snapshot's
-    /// copy, a restore's check that it is closed); `None` on Postgres.
-    pub fn redb(&self) -> Option<&::redb::Database> {
-        match &self.0.kept {
-            Kept::Redb(db) => Some(db),
-            #[cfg(feature = "postgres")]
-            Kept::Pg(_) => None,
-        }
-    }
-
     fn id(&self) -> usize {
         Arc::as_ptr(&self.0) as *const () as usize
     }
@@ -631,11 +614,11 @@ impl Store {
     /// Runs `f` on one consistent view of the store.
     pub fn read<T>(&self, f: impl FnOnce(&Read<'_>) -> io::Result<T>) -> io::Result<T> {
         match &self.0.kept {
-            Kept::Redb(db) => {
+            Kept::Redb(file) => file.with(|db| {
                 use ::redb::ReadableDatabase as _;
                 let r = db.begin_read().map_err(rb::db_err)?;
                 f(&Read(Inner::RedbRead(&r)))
-            }
+            }),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.read(|s| f(&Read(Inner::Pg(s)))),
         }
@@ -655,7 +638,7 @@ impl Store {
         WRITING.with(|w| w.borrow_mut().push(id));
         let _mark = WritingMark(id);
         match &self.0.kept {
-            Kept::Redb(db) => {
+            Kept::Redb(file) => file.with(|db| {
                 let w = db.begin_write().map_err(rb::db_err)?;
                 let made = rb::Made::default();
                 // A panic in `f` is caught to abort the transaction first: redb skips the
@@ -681,7 +664,7 @@ impl Store {
                         Err(e)
                     }
                 }
-            }
+            }),
             #[cfg(feature = "postgres")]
             Kept::Pg(p) => p.write(|s| f(&Write(Read(Inner::Pg(s))))),
         }
@@ -708,6 +691,10 @@ impl Store {
     /// Sends what changed in the state folder's files to the store (Postgres), what was
     /// removed removed: after anything that writes files, and every little while for what
     /// the library writes on its own. Returns how many changed. Nothing to do on redb.
+    ///
+    /// An error, with nothing sent or removed, when the folder has none of the files the
+    /// store keeps, or, with 10 or more kept, when more than a set share is gone at once ([`set_files_hold_back`](Self::set_files_hold_back)): a volume
+    /// that isn't mounted leaves an empty folder in its place.
     pub fn files_sync(&self, dir: &Path) -> io::Result<u64> {
         self.not_writing()?;
         match &self.0.kept {
@@ -737,6 +724,25 @@ impl Store {
             Kept::Pg(p) => p
                 .files_cap
                 .store(bytes, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// The share, in percent, of the files the store keeps that may be gone from the state
+    /// folder at once before a sync is refused ([`files_sync`](Self::files_sync)); 50 by
+    /// default, 100 at most; the share counts from 10 files kept. With any share but `0` a
+    /// folder with none of them left is refused too, at any number; `0` refuses only a
+    /// folder with no files at all. Files left out by [`files_skip`](Self::files_skip) don't count. A folder that
+    /// lost its files gets them back at the next [`files_start`](Self::files_start). Nothing
+    /// on redb.
+    pub fn set_files_hold_back(&self, percent: u32) {
+        match &self.0.kept {
+            Kept::Redb(_) => {
+                let _ = percent;
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p
+                .files_hold_back
+                .store(percent.min(100), std::sync::atomic::Ordering::Relaxed),
         }
     }
 

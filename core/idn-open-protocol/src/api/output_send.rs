@@ -9,9 +9,10 @@ impl Output {
         &self.full_name
     }
 
-    /// Its pictures' colour (primaries, transfer, matrix, bits), as configured.
-    pub fn color_info(&self) -> &crate::ext::ColorInfo {
-        &self.color
+    /// Its pictures' colour (primaries, transfer, matrix, bits), as configured or changed
+    /// since ([`set_color`](Self::set_color)).
+    pub fn color_info(&self) -> crate::ext::ColorInfo {
+        self.color.lock_ok().clone()
     }
 
     /// Hands a frame to the output. Never blocks: if the previous frame hasn't been taken
@@ -270,7 +271,7 @@ impl Output {
             *self.shared.size.lock_ok() = (w, h);
             *self.shared.layout.lock_ok() = Some(f.layout);
         }
-        let rate = self.shared.format.lock_ok().frame_rate;
+        let format = *self.shared.format.lock_ok();
         let timecode = f.timecode.unwrap_or_else(|| self.timecode_now());
         let (audio, sample_rate) = match f.audio {
             Some(a) => (a.channels, a.sample_rate),
@@ -283,7 +284,9 @@ impl Output {
             width: w,
             height: h,
             planes: f.planes,
-            frame_rate: rate,
+            frame_rate: format.frame_rate,
+            // (Fields need samples to be taken apart, and 4:2:0 has no fields, §3.10.1.)
+            interlaced: format.interlaced && samples && h > 1 && f.layout != Fourcc::Shq0,
             audio,
             sample_rate,
             timecode,
@@ -419,6 +422,30 @@ impl Output {
     /// new format.
     pub fn set_alpha(&self, alpha: bool) {
         self.shared.format.lock_ok().alpha = alpha;
+    }
+
+    /// Says whether the pictures of [`send_planes`](Self::send_planes) are interlaced, from
+    /// the next one on (not at first): each a whole frame of two woven fields, the first on
+    /// the even lines, at the output's frame rate (frames, not fields, a second). Receivers
+    /// on the network then get the two fields, one after the other, as NDI sends them
+    /// ([`VideoHeader::field_id`](crate::media::VideoHeader::field_id) 1 and 2), and stay
+    /// connected (an [`Input`](crate::input::Input) puts them together again); taps, inputs of this process and receivers of compressed video get the
+    /// whole frame. 4:2:0 pictures and those of [`send`](Self::send) go as progressive.
+    pub fn set_interlaced(&self, interlaced: bool) {
+        self.shared.format.lock_ok().interlaced = interlaced;
+    }
+
+    /// Changes the colours (matrix, transfer, primaries) the pictures are described with,
+    /// from the next one on: for a source of ready planes ([`send_planes`](Self::send_planes))
+    /// whose pictures come from files of different colours, one after another. Nothing is
+    /// converted, and the RGBA of [`send`](Self::send) is still made Y'CbCr as
+    /// [`OutputConfig::color`] says. Receivers stay connected. The range stays the one
+    /// configured: receivers are told it once, as they connect.
+    pub fn set_color(&self, color: &crate::color::ColorConfig) {
+        let mut now = self.color.lock_ok();
+        let new = crate::ext::ColorInfo::from_config(color);
+        (now.matrix, now.transfer, now.primaries) = (new.matrix, new.transfer, new.primaries);
+        self.sender.set_color_info(now.ndi_color_info());
     }
 
     /// Changes the frame rate the stream is labelled with, from the next frame on (see

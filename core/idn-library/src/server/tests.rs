@@ -1292,8 +1292,8 @@ fn a_copy_s_items_come_back_with_their_files() {
     assert!(s.id_of("Sunday/Song.mp3").is_some());
 }
 
-/// A copy's item whose id is used here (an item, one in the trash) is not expected back:
-/// its file comes in as a new item.
+/// A copy's item whose id is an item's here is not expected back: its file comes in as a
+/// new item. One in the trash here is: the trash's entry keeps its file under another id.
 #[test]
 fn a_copy_s_item_whose_id_is_used_here_comes_in_as_a_new_one() {
     let base = idn_common::testing::TempDir::new("lib-copy-in-use");
@@ -1313,8 +1313,9 @@ fn a_copy_s_item_whose_id_is_used_here_comes_in_as_a_new_one() {
             ("b.mp4".into(), "b.mp4".into()),
         ],
     );
-    assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (0, 2, 0, 0));
-    assert!(r.times.is_empty());
+    assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (1, 1, 0, 0));
+    assert_eq!((r.times.len(), r.times[0].0.as_str()), (1, "b.mp4"));
+    assert!(!s.index.lock_ok().trash.contains_key(&b));
     let mtime = s.index.lock_ok().get(&a).unwrap().mtime;
     put_with_time(&dir, "a (2).mp4", b"aaaa", mtime);
     s.rescan();
@@ -1323,11 +1324,218 @@ fn a_copy_s_item_whose_id_is_used_here_comes_in_as_a_new_one() {
     assert_eq!(s.id_of("a.mp4"), Some(a));
 }
 
-/// A copy's archived items (no file in the copy) and recordings are not expected back,
-/// nor one whose place here is another item's or not a library path; the same item
-/// named again once it is.
+/// An item deleted here comes back from a copy as itself, with what was attached to it:
+/// its title, tags, programs' data and place in its set as the copy has them. The trash
+/// keeps what was deleted, under other ids, still put back together.
 #[test]
-fn a_copy_s_archived_items_and_recordings_are_not_expected_back() {
+fn an_item_in_the_trash_comes_back_from_a_copy_as_itself() {
+    let base = idn_common::testing::TempDir::new("lib-copy-trashed");
+    let dir = base.join("library");
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("a/film.mp4"), b"the film").unwrap();
+    std::fs::write(dir.join("a/film.srt"), b"its words").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let film = s.id_of("a/film.mp4").unwrap();
+    let words = s.id_of("a/film.srt").unwrap();
+    s.set_info(&film, "The film", &["easter".into()]).unwrap();
+    {
+        let mut ix = s.index.lock_ok();
+        let e = ix.items.get_mut(&film).unwrap();
+        e.data.insert("show".into(), r#"{"cue":7}"#.into());
+    }
+    s.local(&json!({"op": "attach", "id": words, "to": film, "role": "subtitle"}))
+        .unwrap();
+    let copy = readable_copy(&s);
+    s.delete(&film, "ann", None).unwrap();
+    assert_eq!(s.index.lock_ok().trash.len(), 2);
+    let pair = |p: &str| (p.to_owned(), p.to_owned());
+    let r = s.expect_back(&copy, &[pair("a/film.mp4"), pair("a/film.srt")]);
+    assert_eq!((r.expected, r.in_use, r.skipped), (2, 0, 0));
+    for (path, mtime, _) in &r.times {
+        let bytes: &[u8] = if path.ends_with(".mp4") {
+            b"the film"
+        } else {
+            b"its words"
+        };
+        put_with_time(&dir, path, bytes, *mtime);
+    }
+    s.rescan();
+    {
+        let ix = s.index.lock_ok();
+        let e = ix.by_path("a/film.mp4").unwrap();
+        assert_eq!(
+            (e.id.as_str(), e.title.as_str(), e.tags.clone()),
+            (film.as_str(), "The film", vec!["easter".to_owned()])
+        );
+        assert_eq!(e.data_of("show").unwrap()["cue"], 7);
+        let w = ix.by_path("a/film.srt").unwrap();
+        assert_eq!(
+            (w.id.as_str(), w.attached_to.as_deref()),
+            (words.as_str(), Some(film.as_str()))
+        );
+    }
+    // The trash: both, under other ids; put back together beside those here.
+    let old: Vec<index::Trashed> = s.index.lock_ok().trash();
+    assert_eq!(old.len(), 2);
+    let main = old.iter().find(|t| t.entry.path == "a/film.mp4").unwrap();
+    assert_ne!(main.entry.id, film);
+    assert_eq!(
+        (main.entry.title.as_str(), main.by.as_str()),
+        ("The film", "ann")
+    );
+    assert_eq!(s.restore(&main.entry.id).unwrap().path, "a/film (2).mp4");
+    assert_eq!(
+        std::fs::read(dir.join("a/film (2).srt")).unwrap(),
+        b"its words"
+    );
+    assert!(s.index.lock_ok().trash.is_empty());
+}
+
+/// A recording comes back from a copy as itself once its files come, whatever is there of
+/// it when a look first finds it; its files' times are told from the copy's index.
+#[test]
+fn a_recording_comes_back_from_a_copy_as_itself() {
+    let base = idn_common::testing::TempDir::new("lib-copy-recording");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rec = crate::recording::fake(&dir, "Sunday", 4800);
+    crate::recording::age(&rec, Duration::from_secs(5_000));
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = s.id_of("Recordings/Sunday").unwrap();
+    s.set_info(&id, "Sunday morning", &["10:30".into()])
+        .unwrap();
+    let copy = readable_copy(&s);
+    let sound = s.sound_keys(&id, None).unwrap();
+    let files = crate::recording::files(&rec);
+    let kept: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|(f, _)| (f.clone(), std::fs::read(rec.join(f)).unwrap()))
+        .collect();
+    let pairs: Vec<(String, String)> = files
+        .iter()
+        .map(|(f, _)| {
+            let p = format!("Recordings/Sunday/{f}");
+            (p.clone(), p)
+        })
+        .collect();
+    // Here still: nothing to expect, its files' times told all the same.
+    let r = s.expect_back(&copy, &pairs);
+    assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (0, 0, 0, 0));
+    assert_eq!(r.times.len(), files.len());
+    s.delete(&id, "ann", None).unwrap();
+    let r = s.expect_back(&copy, &pairs);
+    assert_eq!((r.expected, r.in_use, r.unknown, r.skipped), (1, 0, 0, 0));
+    let put = |file: &str| {
+        let path = format!("Recordings/Sunday/{file}");
+        let (_, mtime, size) = r.times.iter().find(|t| t.0 == path).unwrap();
+        let (_, bytes) = kept.iter().find(|(f, _)| f == file).unwrap();
+        assert_eq!(bytes.len() as u64, *size);
+        put_with_time(&dir, &path, bytes, *mtime);
+    };
+    put(crate::recording::SESSION);
+    s.rescan();
+    assert_eq!(s.id_of("Recordings/Sunday"), Some(id.clone()));
+    for (f, _) in files.iter().filter(|(f, _)| f != crate::recording::SESSION) {
+        put(f);
+    }
+    s.rescan();
+    let e = s.index.lock_ok().get(&id).cloned().unwrap();
+    assert_eq!(e.kind, crate::recording::KIND);
+    assert_eq!(
+        (e.title.as_str(), e.tags.clone()),
+        ("Sunday morning", vec!["10:30".to_owned()])
+    );
+    // As it was in the copy: its bytes and its newest file's time.
+    let was = copy["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == json!(id))
+        .unwrap();
+    assert_eq!(
+        (json!(e.size), json!(e.mtime)),
+        (was["size"].clone(), was["mtime"].clone())
+    );
+    assert_eq!(s.index.lock_ok().trash.len(), 1);
+    // Its sound as it was: transcripts made of it are still of it.
+    let now = s.sound_keys(&id, None).unwrap();
+    assert_eq!((now.mix, now.tracks), (sound.mix, sound.tracks));
+}
+
+/// What a copy keeps per item comes back for the items that are here as the copy has
+/// them, and not in the place of what is here; its facts are taken in from beside the
+/// library's own.
+#[test]
+fn a_copy_s_side_files_come_back_with_their_items() {
+    let base = idn_common::testing::TempDir::new("lib-copy-side");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, b) in [("a.wav", "aaaa"), ("b.wav", "bbbb"), ("c.wav", "cccc")] {
+        std::fs::write(dir.join(n), b).unwrap();
+    }
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let id = |n: &str| s.id_of(n).unwrap();
+    let (a, b, c) = (id("a.wav"), id("b.wav"), id("c.wav"));
+    let mut copy = readable_copy(&s);
+    // (The copy has other bytes of `b`.)
+    for v in copy["items"].as_array_mut().unwrap() {
+        if v["id"] == json!(b) {
+            v["size"] = json!(99);
+            v["sha256"] = Value::Null;
+        }
+    }
+    let picture = |i: &str| format!(".library/thumbs/{}.jpg", crate::id_hash(i));
+    std::fs::create_dir_all(dir.join(".library/thumbs")).unwrap();
+    std::fs::write(dir.join(picture(&c)), "here").unwrap();
+    let words = |i: &str| format!(".library/transcripts/{i}.en.json");
+    let there = [
+        words(&a),
+        words(&b),
+        picture(&a),
+        picture(&c),
+        picture("0000000000000000"),
+        format!(".library/proxies/{}.mp4", crate::id_hash(&a)),
+        ".library/facts.json".to_owned(),
+    ];
+    assert!(there.iter().all(|p| LibraryServer::is_side_file(p)));
+    for not in [
+        ".library/index.cbor",
+        ".library/library.json",
+        ".library/transcripts/../x.en.json",
+        ".library/thumbs/x/y.jpg",
+        "thumbs/00.jpg",
+    ] {
+        assert!(!LibraryServer::is_side_file(not), "{not}");
+    }
+    let want: Vec<(String, String)> = [&there[0], &there[2], &there[5]]
+        .into_iter()
+        .map(|p| (p.clone(), p.clone()))
+        .chain([(
+            ".library/facts.json".to_owned(),
+            ".library/facts.copy.json".to_owned(),
+        )])
+        .collect();
+    assert_eq!(s.side_files_wanted(&copy, &there), want);
+    // The copy's facts, in: those of an item as it is here.
+    let e = s.index.lock_ok().get(&a).cloned().unwrap();
+    let facts = json!({
+        a.clone(): {"size": e.size, "mtime": e.mtime, "facts": {"duration": 12.5}},
+        b.clone(): {"size": 99, "mtime": e.mtime, "facts": {"duration": 1.0}},
+    });
+    let copied = dir.join(".library/facts.copy.json");
+    std::fs::write(&copied, facts.to_string()).unwrap();
+    s.sidecars_changed();
+    assert!(!copied.exists());
+    let kept = load_facts(&dir);
+    assert_eq!(kept[&a].2["duration"], 12.5);
+    assert!(!kept.contains_key(&b));
+}
+
+/// A copy's archived items (no file in the copy) and a recording's folder named as a file
+/// are not expected back, nor one whose place here is another item's or not a library
+/// path; the same item named again once it is.
+#[test]
+fn a_copy_s_archived_items_are_not_expected_back() {
     let base = idn_common::testing::TempDir::new("lib-copy-skipped");
     let dir = base.join("library");
     std::fs::create_dir_all(&dir).unwrap();

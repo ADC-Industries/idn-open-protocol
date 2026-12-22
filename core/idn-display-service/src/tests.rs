@@ -660,6 +660,38 @@ fn a_feed_back_after_its_process_restarted_is_recovered() {
     assert_eq!(names(seq), ["lost", "playing"]);
 }
 
+/// A feed with nothing to show it on (an app in the background) is `hidden`, then `shown`:
+/// neither a loss nor a new feed's first picture, and no problem.
+#[test]
+fn a_feed_hidden_and_shown_again_is_not_lost() {
+    let status = |state| Status {
+        state,
+        ..Default::default()
+    };
+    let names = |was, now| -> Vec<&str> {
+        transitions(&status(was), &status(now), "BOOTH (Program)")
+            .iter()
+            .map(|(e, _)| *e)
+            .collect()
+    };
+    assert_eq!(names(State::Playing, State::Hidden), ["hidden"]);
+    assert!(names(State::Hidden, State::Hidden).is_empty());
+    assert_eq!(names(State::Hidden, State::Playing), ["shown"]);
+    assert_eq!(names(State::Hidden, State::Lost), ["lost"]);
+    // Back while hidden; one never seen before it was shown.
+    assert_eq!(
+        names(State::Fallback, State::Hidden),
+        ["recovered", "hidden"]
+    );
+    assert_eq!(names(State::Connecting, State::Hidden), ["hidden"]);
+    assert_eq!(names(State::Connecting, State::Playing), ["playing"]);
+    assert!(state::screen_problems("HDMI", &status(State::Hidden), "").is_empty());
+    assert_eq!(
+        serde_json::to_value(State::Hidden).unwrap(),
+        json!("hidden")
+    );
+}
+
 /// A saved logo removed from the media folder since doesn't block a change to another
 /// setting; a fallback given is still checked.
 #[test]
@@ -1266,6 +1298,26 @@ fn a_smaller_screen_and_dropped_pictures_are_problems() {
     big["stats"]["screen_size"] = json!([1920, 1080]);
     big["dropped_last_min"] = json!(3);
     assert!(size_and_drop_problems(&big).is_empty());
+}
+
+/// A screen whose sound card isn't open is silent: a problem saying which card and why,
+/// gone once the card is open.
+#[test]
+fn a_sound_card_that_isnt_open_is_a_problem() {
+    let with = |card: Value| {
+        size_and_drop_problems(&json!({"id": "DP-1", "status": {"state": "playing"},
+            "stats": {"sound_card": card}}))
+    };
+    for state in ["missing", "lost"] {
+        let p = with(json!({"device": "HDMI", "state": state, "error": "no such device"}));
+        assert_eq!(p.len(), 1, "{state}");
+        assert_eq!(p[0]["problem"], "card_lost");
+        assert_eq!(p[0]["device"], "HDMI");
+        assert_eq!(p[0]["error"], "no such device");
+    }
+    assert!(with(json!({"device": "HDMI", "state": "open"})).is_empty());
+    // No sound card set: nothing to say.
+    assert!(with(Value::Null).is_empty());
 }
 
 /// A screen whose process keeps stopping before its window is up waits 3 s, then twice as

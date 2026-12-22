@@ -113,10 +113,10 @@ impl Worker {
                 ),
                 (
                     "video-frame-type",
-                    if vh.field_id == 0 {
-                        "progressive"
-                    } else {
+                    if vh.interlaced() {
                         "interlaced"
+                    } else {
+                        "progressive"
                     }
                     .into(),
                 ),

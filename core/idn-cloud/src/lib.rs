@@ -42,8 +42,9 @@ use idn_rclone::{Rclone, Remote, rc};
 /// {"library", "recordings"}}`): the plan goes only to a machine holding something it
 /// copies, `{"status": true}` while that isn't known yet. With `"restore": {"do": "look"
 /// | "start" | "stop", "job", "mode"?, "as_of"?}` the machine restores one of its jobs
-/// from the copy ([`restore`]); every answer says how that is going (`"restore":
-/// {"running", "last"}`).
+/// from the copy ([`restore`]); a look or a start may carry the `"plan"` to sign in with,
+/// used for that restore only and not kept; every answer says how that is going
+/// (`"restore": {"running", "last"}`).
 pub const LINK_CLOUD: &str = "idn.cloud";
 
 /// What a library's copy leaves out (rclone's filter rules, from the library's folder):

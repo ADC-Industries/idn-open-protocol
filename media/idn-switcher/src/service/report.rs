@@ -108,6 +108,8 @@ impl Service {
                 .map(|(name, heard)| json!({"name": name, "heard": heard}))
                 .collect();
             status["show"] = r.show.to_json();
+            // (Its cues' addresses without their passwords and stream keys, as the inputs'.)
+            hide_addresses(&mut status);
             s["show"] = status;
             // IDN Data's feeds on the network, for a title's data (§S.20).
             s["data_feeds"] = json!(self.sw.data_feeds());

@@ -140,7 +140,23 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
             );
         }
     }
-    gw.close(Duration::from_secs(10));
+    let failed = || {
+        gw.status().into_iter().find_map(|d| match d.state {
+            idn_ffmpeg::gateway::State::Failed(e) => Some(e),
+            _ => None,
+        })
+    };
+    // Not over before the file's end is written, and said if it isn't (or if the recording
+    // failed just before).
+    let before = failed();
+    gw.close(gw.default_settings().file_finish + Duration::from_secs(10));
+    let failed = before
+        .or_else(failed)
+        .or_else(|| (gw.finishing() > 0).then(|| "the disk still hasn't taken all of it".into()));
+    if let Some(why) = failed {
+        eprintln!("idn codec record: the recording failed: {why}");
+        std::process::exit(3);
+    }
     let bytes = std::fs::metadata(&file).map_or(0, |m| m.len());
     println!(
         "{file}: {pictures} pictures, {:.1} MB in {:.0} s",

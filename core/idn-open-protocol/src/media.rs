@@ -60,7 +60,9 @@ pub struct VideoHeader {
     pub frame_rate_d: u32,
     /// Display aspect ratio, e.g. 1.778 for 16:9.
     pub aspect_ratio: f32,
-    /// 0: progressive frame; 1: first field (even lines); 2: second field (odd lines).
+    /// 0: progressive frame; 1: first field (even lines); 2: second field (odd lines);
+    /// 3: a whole frame of two woven fields, as an [`Input`](crate::input::Input) hands
+    /// an interlaced source's over (on the wire the fields come one by one).
     pub field_id: u32,
     /// 1: the full-quality stream; 0: the low-bandwidth stream.
     pub stream: u32,
@@ -74,6 +76,16 @@ pub struct VideoHeader {
 
 impl VideoHeader {
     pub const FIXED_LEN: usize = 56;
+
+    /// [`field_id`](Self::field_id) of a whole frame of two woven fields.
+    pub const BOTH_FIELDS: u32 = 3;
+
+    /// Whether the picture is an interlaced source's: a whole frame whose even and odd
+    /// lines are two moments half a frame apart (to de-interlace, if wanted), or one field
+    /// ([`InputConfig::raw_fields`](crate::input::InputConfig::raw_fields)).
+    pub fn interlaced(&self) -> bool {
+        self.field_id != 0
+    }
 
     pub fn parse(ext: &[u8]) -> Result<Self, MediaError> {
         if ext.len() < Self::FIXED_LEN {

@@ -10,6 +10,7 @@
 /// GPU failing).
 pub const TOO_LARGE: &str = "too large for the GPU: ";
 
+mod address;
 #[cfg(feature = "card")]
 pub mod card;
 pub mod chroma;
