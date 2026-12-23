@@ -3,6 +3,7 @@
 //! adds the operating-system parts (the listener with its access control, the service
 //! registration) and the panel.
 
+use crate::cloud::CloudCopy;
 use crate::supervisor::BridgeState;
 use idn_common::fsutil::write_private;
 use idn_common::sync::LockOk as _;
@@ -369,6 +370,8 @@ pub struct NodeCore {
     offline: offline_desk::OfflineDesk,
     /// Linked computers (§N.32, idn-extensions.md §E.28).
     pairs: Arc<crate::pairs::Pairs>,
+    /// This machine's part of the site's backup to the cloud (idn-site-manager.md §SM.8.2).
+    cloud: Arc<CloudCopy>,
     /// This Node, weakly: what runs later (a link made) tells programs through it.
     me: std::sync::OnceLock<std::sync::Weak<NodeCore>>,
     /// The programs with sound open in the session (for "Programs' sound"): asked for by

@@ -16,7 +16,7 @@ use crate::downloads::{Downloads, JobState, folder_in};
 use idn_common::sync::LockOk as _;
 use idn_library::index::Index;
 use idn_library::proxy::make::{
-    self, Copies, NO_FFMPEG, ProbeWaits, have_ffmpeg, probe, thumbnail, wants_thumb,
+    self, Copies, ProbeWaits, ffmpeg_here, probe, thumbnail, wants_thumb,
 };
 use idn_library::server::{UPLOADS_DIR, room_for};
 use idn_library::{self as lib, META_DIR, META_FILE};
@@ -221,7 +221,7 @@ impl Library {
         let mut known = lib::read_meta(&self.dir);
         let null = Value::Null;
         let mut fresh: Vec<(String, Value)> = Vec::new();
-        let ffmpeg = have_ffmpeg();
+        let missing = ffmpeg_here().err().map(|m| m.to_string());
         for e in ix.items() {
             // (A recording is a folder of tracks: its facts are the library's own.)
             if e.kind == lib::recording::KIND {
@@ -231,7 +231,7 @@ impl Library {
             // (One looked at without FFmpeg's programs: again once they are there.)
             if k["size"].as_u64() == Some(e.size)
                 && k["modified"].as_u64() == Some(e.mtime)
-                && !(ffmpeg && k["unprobed"].is_string())
+                && !(missing.is_none() && k["unprobed"].is_string())
             {
                 continue;
             }
@@ -267,7 +267,7 @@ impl Library {
                     "duration": p["duration"], "width": p["width"], "height": p["height"],
                     "codec": p["codec"], "thumb": thumb, "alpha": p["alpha"],
                     "audio_tracks": p["audio_tracks"],
-                    "unprobed": (!ffmpeg).then_some(NO_FFMPEG),
+                    "unprobed": missing,
                 }),
             ));
         }

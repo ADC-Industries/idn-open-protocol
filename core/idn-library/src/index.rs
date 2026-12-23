@@ -505,16 +505,11 @@ pub(crate) fn is_sha(sha: &str) -> bool {
 
 /// Whether `path` is a library path that stays inside its folder (`a/b.mp4`, or
 /// `@NAME/a/b.mp4` in an indexed folder): no empty, `.` or `..` part, no backslash, no NUL,
-/// not absolute, and on Windows no drive (`C:`; elsewhere a plain name). Every path read
-/// from a file or a share is held to it.
+/// not absolute, and on Windows no drive (`C:`; elsewhere a plain name): the rule every copy
+/// and folder of IDN's goes by ([`idn_rclone::path::is_safe`]). Every path read from a file
+/// or a share is held to it.
 pub(crate) fn is_safe_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\\', '\0'])
-        && path.split('/').enumerate().all(|(i, p)| {
-            let b = p.as_bytes();
-            let drive = cfg!(windows) && b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
-            !p.is_empty() && p != "." && p != ".." && !(i == 0 && drive)
-        })
+    idn_rclone::path::is_safe(path)
 }
 
 /// The strings of JSON array `v` (others left out).
@@ -632,9 +627,10 @@ pub fn free_place(folder: &Path, name: &str) -> PathBuf {
     if !p.exists() {
         return p;
     }
+    // (A name that begins with a dot and has no other is all stem: ".notes (2)".)
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) => (s.to_owned(), format!(".{e}")),
-        None => (name.to_owned(), String::new()),
+        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+        _ => (name.to_owned(), String::new()),
     };
     (2..)
         .map(|n| folder.join(format!("{stem} ({n}){ext}")))

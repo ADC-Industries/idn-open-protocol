@@ -21,7 +21,7 @@ impl Index {
     /// Members are kept as the copy has them, items not here too: a set keeps any id, and
     /// lists only the items here, so an item whose file comes back later
     /// ([`Index::expect_back`]) is in its sets again. (A change to a set's items drops the
-    /// ids that are neither an item here nor in the trash.)
+    /// ids that are neither an item here, nor in the trash, nor expected back.)
     ///
     /// How many sets were added or replaced.
     pub(crate) fn take_sets(&mut self, copy: &Value, replace: bool, by: &str) -> usize {

@@ -5,12 +5,12 @@
 
 use super::ndi_crypto;
 use super::server::{close_reason, stream_token};
+use crate::carrier::{Backlog, Kind, Writer, message_len};
 use bytes::Bytes;
 use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,10 +18,15 @@ use std::time::Duration;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A PING after this long without traffic keeps a quiet connection alive.
 const KEEPALIVE: Duration = Duration::from_secs(5);
-/// Bytes quinn may hold unacknowledged across streams: a few frames, so a receiver that
-/// is behind makes the sender skip frames (see [`Client::unacked`]) rather than queue
-/// seconds of video.
-const SEND_WINDOW: u64 = 2 << 20;
+/// Bytes quinn may hold unacknowledged across streams: twice what the receiver lets one
+/// stream have ([`super::STREAM_WINDOW`]), as over secure QUIC. The pictures waiting on a
+/// slow path (one stream's window at most: a few frames, so a receiver that is behind makes
+/// the sender skip frames, see [`Client::waiting`]) then always leave as much room for the
+/// sound. With one window of 2 MB for both and 8 MB for a stream, the pictures filled it
+/// and the sound, whole, came seconds late in bursts.
+const SEND_WINDOW: u64 = 2 * super::STREAM_WINDOW as u64;
+/// Sound is skipped only with this much of it waiting.
+const SOUND_LIMIT: u64 = 16 << 20;
 /// How long the receiver may take to grant a media stream.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -37,8 +42,8 @@ fn transport() -> Arc<quinn::TransportConfig> {
 }
 
 struct MediaStream {
-    /// Each message as its length and its frame.
-    tx: tokio::sync::mpsc::UnboundedSender<[Bytes; 2]>,
+    kind: Kind,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -51,7 +56,7 @@ pub struct Client {
     conn: quinn::Connection,
     streams: BTreeMap<u64, MediaStream>,
     /// Bytes queued with `send_message` and not yet taken by quinn.
-    pending: Arc<AtomicU64>,
+    backlog: Arc<Backlog>,
     /// Why a stream write failed, if one did.
     failed: Arc<Mutex<Option<String>>>,
 }
@@ -64,7 +69,9 @@ impl Client {
         } else {
             "[::]:0"
         })?;
-        let _ = socket2::SockRef::from(&sock).set_send_buffer_size(8 << 20);
+        // (The system's own send buffer, as over secure QUIC. With one of 8 MB, what QUIC
+        // had sent waited in it behind a slow hop near this machine, where QUIC's own
+        // limits no longer saw it: seconds of pictures, and the sound among them.)
         let mut ep = quinn::EndpointConfig::default();
         // The client's source connection ID is empty (§4.1).
         ep.cid_generator(|| Box::new(quinn_proto::RandomConnectionIdGenerator::new(0)));
@@ -101,18 +108,19 @@ impl Client {
             endpoint,
             conn,
             streams: BTreeMap::new(),
-            pending: Arc::default(),
+            backlog: Arc::new(Backlog::new(SOUND_LIMIT)),
             failed: Arc::default(),
         })
     }
 
     /// Opens a media stream: stream id `4·n` (client-initiated bidirectional; open video
-    /// before audio) carrying the token for `quic_id` (§2.3.1).
+    /// before audio) carrying the token for `quic_id` (§2.3.1). `n` 1 is the sound's.
     pub fn open_media_stream(&mut self, n: u64, quic_id: u32) -> u64 {
         let id = 4 * n;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<[Bytes; 2]>();
-        let (conn, pending, failed) =
-            (self.conn.clone(), self.pending.clone(), self.failed.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+        let kind = Kind::of(n != 1);
+        let writer = Writer::new(kind, &self.backlog);
+        let (conn, failed) = (self.conn.clone(), self.failed.clone());
         // Streams are opened here, in call order, so that video gets id 0 and audio 4. A
         // receiver that grants no streams fails the connection (see `closed`) instead of
         // blocking the caller forever.
@@ -125,25 +133,24 @@ impl Client {
                 Ok(Err(e)) => return fail(close_reason(&e)),
                 Err(_) => return fail("the receiver granted no media stream".into()),
             };
+            // Sound goes ahead of pictures, as on the other carriers (the order this side
+            // sends in; nothing the receiver sees changes).
+            let _ = send.set_priority(match kind {
+                Kind::Pictures => crate::mux::priority::VIDEO,
+                Kind::Sound => crate::mux::priority::AUDIO,
+            });
             if let Err(e) = send.write_all(&stream_token(quic_id)).await {
                 return fail(e.to_string());
             }
-            while let Some(mut m) = rx.recv().await {
-                let len = (m[0].len() + m[1].len()) as u64;
-                // (The length and the frame in one write, as one message was before.)
-                let r = send.write_all_chunks(&mut m).await;
-                pending.fetch_sub(len, Ordering::Relaxed);
-                if let Err(e) = r {
-                    return fail(e.to_string());
-                }
+            if let Err(e) = writer.run(&mut send, move |cx| rx.poll_recv(cx)).await {
+                return fail(e.to_string());
             }
-            // Closed by `close`: finish the stream and wait for the receiver to have it all
+            // Closed by `close`, the stream finished: wait for the receiver to have it all
             // (`close` bounds the whole wait; a 2 s wait per stream could cut a large
             // last frame on a loaded machine).
-            let _ = send.finish();
             let _ = send.stopped().await;
         });
-        self.streams.insert(id, MediaStream { tx, task });
+        self.streams.insert(id, MediaStream { kind, tx, task });
         id
     }
 
@@ -162,19 +169,28 @@ impl Client {
         let Some(s) = self.streams.get(&stream) else {
             return;
         };
-        let prefix = Bytes::copy_from_slice(&(frame.len() as u32).to_le_bytes());
-        let len = (prefix.len() + frame.len()) as u64;
-        self.pending.fetch_add(len, Ordering::Relaxed);
-        if s.tx.send([prefix, frame]).is_err() {
-            self.pending.fetch_sub(len, Ordering::Relaxed);
+        let len = message_len(&frame);
+        self.backlog.add(s.kind, len);
+        if s.tx.send(frame).is_err() {
+            self.backlog.done(s.kind, len);
         }
     }
 
     /// Bytes queued but not yet handed to quinn (which holds at most `SEND_WINDOW` more,
-    /// not yet acknowledged): not a sign of delivery. Senders skip new frames while this
-    /// is large.
+    /// not yet acknowledged): not a sign of delivery.
     pub fn unacked(&self) -> u64 {
-        self.pending.load(Ordering::Relaxed)
+        self.waiting(Kind::Pictures) + self.waiting(Kind::Sound)
+    }
+
+    /// As [`unacked`](Self::unacked), of `kind` alone: senders skip new pictures while many
+    /// of the pictures' wait.
+    pub(crate) fn waiting(&self, kind: Kind) -> u64 {
+        self.backlog.waiting(kind)
+    }
+
+    /// Whether a sound message goes: it is skipped only far behind.
+    pub(crate) fn takes_sound(&self, frame_bytes: &[u8]) -> bool {
+        self.backlog.takes(Kind::Sound, message_len(frame_bytes))
     }
 
     /// Why the connection ended ("idle timeout" when the receiver went silent).
@@ -264,5 +280,109 @@ mod tests {
             Some("the receiver granted no media stream")
         );
         assert!(t0.elapsed() < Duration::from_secs(7), "{:?}", t0.elapsed());
+    }
+
+    /// On a path far too slow for the pictures, the sound still arrives whole: the pictures
+    /// leave it the room it needs.
+    #[test]
+    fn sound_stays_whole_on_a_path_too_slow_for_the_pictures() {
+        use super::super::server::{Event, MediaKind, Server};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let mut server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            2,
+            crate::frame::Limits::default(),
+        )
+        .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let got: Arc<[AtomicUsize; 2]> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (g, st) = (got.clone(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                for e in server.poll() {
+                    if let Event::Message(k, _) = e {
+                        g[usize::from(k == MediaKind::Video)].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let relay = crate::carrier::testing::slow_relay_to(port, 6_000_000);
+        let relay = SocketAddr::from(([127, 0, 0, 1], relay));
+        let mut c = Client::connect(relay, Duration::from_secs(5)).unwrap();
+        let v = c.open_media_stream(0, 1);
+        let a = c.open_media_stream(1, 2);
+        crate::carrier::testing::sound_stays_whole(
+            |is_video, m| {
+                let goes = if is_video {
+                    c.waiting(Kind::Pictures) < crate::carrier::pictures_limit(m.len() as u64)
+                } else {
+                    c.takes_sound(&m)
+                };
+                if goes {
+                    c.send_message_owned(if is_video { v } else { a }, m);
+                }
+                goes
+            },
+            |pictures| got[usize::from(pictures)].load(Ordering::Relaxed),
+        );
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+    }
+
+    /// On a path too slow for the pictures, with a deep queue, the sound is whole and in time.
+    #[test]
+    fn sound_is_in_time_on_a_path_too_slow_for_the_pictures() {
+        use super::super::server::{Event, MediaKind, Server};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let mut server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            1,
+            2,
+            crate::frame::Limits::default(),
+        )
+        .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let got: Arc<[AtomicUsize; 2]> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (g, st) = (got.clone(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                for e in server.poll() {
+                    if let Event::Message(k, _) = e {
+                        g[usize::from(k == MediaKind::Video)].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let relay = crate::carrier::testing::slow_relay_holding(
+            port,
+            4_000_000,
+            true,
+            Duration::from_millis(600),
+        );
+        let relay = SocketAddr::from(([127, 0, 0, 1], relay));
+        let mut c = Client::connect(relay, Duration::from_secs(5)).unwrap();
+        let v = c.open_media_stream(0, 1);
+        let a = c.open_media_stream(1, 2);
+        let late = crate::carrier::testing::sound_lateness(
+            15,
+            |is_video, m| {
+                let goes = if is_video {
+                    c.waiting(Kind::Pictures) < crate::carrier::pictures_limit(m.len() as u64)
+                } else {
+                    c.takes_sound(&m)
+                };
+                if goes {
+                    c.send_message_owned(if is_video { v } else { a }, m);
+                }
+                goes
+            },
+            |pictures| got[usize::from(pictures)].load(Ordering::Relaxed),
+        );
+        crate::carrier::testing::assert_in_time("plain QUIC", 15, &late);
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
     }
 }

@@ -153,6 +153,9 @@ pub const GET_MAX: usize = 64 << 20;
 /// parts.
 const COPY_MAX: u64 = 5 << 30;
 
+/// The largest object a store takes in parts.
+const OBJECT_MAX: u64 = 5 << 40;
+
 /// A client for one bucket.
 #[derive(Clone)]
 pub struct Client {
@@ -534,11 +537,29 @@ impl Client {
     /// one fails, and each copied only while the source is still the object first
     /// asked for. No object at `from_key`: an error of kind `NotFound`.
     pub fn copy(&self, from_key: &str, to_key: &str) -> io::Result<()> {
-        self.copy_with(from_key, to_key, COPY_MAX)
+        self.copy_with(from_key, to_key, COPY_MAX, &mut || false)
+    }
+
+    /// [`Client::copy`], given up when `stop` says so (asked before each part of a large
+    /// object; the parts copied so far are withdrawn): an error of kind `Interrupted`. A
+    /// copy of a large object takes the store minutes, and nothing else ends it.
+    pub fn copy_unless(
+        &self,
+        from_key: &str,
+        to_key: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        self.copy_with(from_key, to_key, COPY_MAX, stop)
     }
 
     /// [`Client::copy`], in parts above `single_max` bytes.
-    fn copy_with(&self, from_key: &str, to_key: &str, single_max: u64) -> io::Result<()> {
+    fn copy_with(
+        &self,
+        from_key: &str,
+        to_key: &str,
+        single_max: u64,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
         let Some(a) = self.head_answer(from_key)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -579,8 +600,8 @@ impl Client {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let id = self.start_upload(to_key, &carried)?;
-        let part = copy_part_size(self.set.part_mb, head.size);
-        let copied = self.copy_parts(&source, to_key, &id, &head, part);
+        let part = part_size(self.set.part_mb, head.size);
+        let copied = self.copy_parts(&source, to_key, &id, &head, part, stop);
         if copied.is_err() {
             self.abort_upload(to_key, &id);
         }
@@ -594,11 +615,18 @@ impl Client {
         id: &str,
         head: &Head,
         part: u64,
+        stop: &mut dyn FnMut() -> bool,
     ) -> io::Result<()> {
         let quoted = format!("\"{}\"", head.etag);
         let mut tags: Vec<String> = Vec::new();
         let mut start = 0u64;
         while start < head.size {
+            if stop() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "object store: the copy was stopped",
+                ));
+            }
             let end = (start + part).min(head.size) - 1;
             let range = format!("bytes={start}-{end}");
             let number = (tags.len() + 1).to_string();
@@ -714,8 +742,9 @@ impl Client {
     }
 
     /// Puts the file at `path` at `key`: in one request when it is no larger than a part
-    /// ([`Settings::part_mb`]), else in parts, each read and sent in turn (an upload that
-    /// fails is withdrawn, so no parts are left to pay for).
+    /// ([`Settings::part_mb`], larger when the file would need more than 10,000 of them),
+    /// else in parts, each read and sent in turn (an upload that fails is withdrawn, so no
+    /// parts are left to pay for). One part is held in memory at a time.
     ///
     /// `progress` is told the bytes sent so far and the file's size, on this thread, as
     /// the bytes go: after every 64 KiB sent, and once more for an empty file. A caller
@@ -731,7 +760,7 @@ impl Client {
     ) -> io::Result<()> {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
-        let part = u64::from(self.set.part_mb) << 20;
+        let part = part_size(self.set.part_mb, size);
         let extra: &[(&str, &str)] = if content_type.is_empty() {
             &[]
         } else {
@@ -752,8 +781,8 @@ impl Client {
             }
             return Ok(());
         }
-        if size.div_ceil(part) > 10_000 {
-            return Err(bad("the file needs more than 10,000 parts: raise part_mb"));
+        if size > OBJECT_MAX {
+            return Err(bad("the file is larger than 5 TiB, the most a store takes"));
         }
         let id = self.start_upload(key, extra)?;
         let sent = self.send_parts(key, &id, &mut file, size, part, progress);
@@ -1015,9 +1044,9 @@ fn copy_source(bucket: &str, key: &str) -> String {
     format!("/{bucket}/{}", sign::encode(key, true))
 }
 
-/// The size of each part when an object of `size` bytes is copied in parts: `part_mb`
+/// The size of each part when an object of `size` bytes is sent or copied in parts: `part_mb`
 /// MiB, or more (whole MiB) when that would need more than 10,000 parts.
-fn copy_part_size(part_mb: u32, size: u64) -> u64 {
+fn part_size(part_mb: u32, size: u64) -> u64 {
     (u64::from(part_mb) << 20).max(size.div_ceil(10_000).next_multiple_of(1 << 20))
 }
 

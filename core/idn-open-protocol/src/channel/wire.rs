@@ -158,7 +158,7 @@ impl Rx {
     /// Exactly `len` bytes; `None` when the stream ends first.
     pub(super) async fn read_len(&mut self, len: usize) -> Option<Vec<u8>> {
         match self {
-            Rx::Quic(s) => crate::quic::read_len(s, len).await,
+            Rx::Quic(s) => crate::carrier::read_len(s, len).await,
             Rx::Tcp(s, life) => {
                 let mut out = Vec::with_capacity(len.min(256 << 10));
                 life.guard(async {

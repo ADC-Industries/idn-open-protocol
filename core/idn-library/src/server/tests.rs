@@ -388,10 +388,11 @@ fn folders_stay_inside() {
 }
 
 /// Profile: a large library (20 000 files in 200 folders) looked at, listed, one item
-/// asked for. `cargo test -p idn-open-protocol --release -- --ignored large_library
+/// asked for. `cargo test -p idn-library --release -- --ignored large_library
 /// --nocapture`
 #[test]
-#[ignore]
+#[ignore = "a profile that only prints times: writes 20 000 small files into the temporary \
+            folder; up to a few minutes, by the disk"]
 fn large_library() {
     let base = idn_common::testing::TempDir::new("lib-large");
     let dir = base.join("library");
@@ -893,24 +894,31 @@ fn a_missing_ffmpeg_is_named_when_copies_are_turned_on() {
     let s = LibraryServer::open(&dir, "MyLibrary").unwrap();
     s.set_prober(test_prober());
     let e = s.make_previews(true).unwrap_err();
-    assert!(e.starts_with("no ffmpeg in IDN's programs folder"), "{e}");
+    assert!(
+        e.starts_with("ffmpeg not found: looked for in IDN's programs folder"),
+        "{e}"
+    );
     assert_eq!(s.preview_maker(), Some(Err(e.clone())));
     let p = s.space()["previews"].clone();
     assert_eq!(
         (p["made_here"].as_bool(), p["error"].as_str()),
         (Some(true), Some(e.as_str()))
     );
+    assert_eq!(p["code"], "ffmpeg_not_found");
     probed_all(&s);
     std::thread::sleep(Duration::from_millis(1500));
     let id = s.id_of("Talk.mp4").unwrap();
     assert!(proxy_of(&s, &id).is_null());
     // Thumbnails the same: the program named, and none attempted.
     let e = s.make_thumbnails(true).unwrap_err();
-    assert!(e.starts_with("no ffmpeg in IDN's programs folder"), "{e}");
+    assert!(
+        e.starts_with("ffmpeg not found: looked for in IDN's programs folder"),
+        "{e}"
+    );
     assert_eq!(s.thumbnail_maker(), Some(Err(e.clone())));
     assert_eq!(
         s.space()["thumbnails"],
-        json!({"made_here": true, "error": e})
+        json!({"made_here": true, "error": e, "code": "ffmpeg_not_found"})
     );
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!s.item(&id).unwrap().thumb);
@@ -1660,4 +1668,52 @@ fn an_item_put_aside_comes_back_as_itself_with_a_copy_s_file() {
         std::fs::read(dir.join("a/b (2).wav")).unwrap(),
         b"the sound here"
     );
+}
+
+/// A set changed while a restore's files are still coming keeps the items expected back:
+/// they are in it again once their files are here.
+#[test]
+fn a_set_changed_during_a_restore_keeps_the_items_still_coming() {
+    let base = idn_common::testing::TempDir::new("lib-set-coming");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("here.wav"), b"here").unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let here = s.id_of("here.wav").unwrap();
+    let (coming, never) = ("0123456789abcdef", "1123456789abcdef");
+    let set = "2123456789abcdef";
+    let copy = json!({
+        "items": [{"id": coming, "path": "b.wav", "size": 4, "mtime": 1_000_000}],
+        "sets": [{"id": set, "name": "Sunday", "rev": 1, "items": [coming, never]}],
+        "top_sets": [set],
+    });
+    let r = s.expect_back(&copy, &[("b.wav".into(), "b.wav".into())]);
+    assert_eq!(r.expected, 1);
+    assert_eq!(s.take_sets(&copy, false), 1);
+    let op = Caller {
+        machine: String::new(),
+        user: "ann".into(),
+        role: "operator".into(),
+    };
+    let ask = |kind, v: Value| crate::sets::request(&s, &op, kind, &v).unwrap().unwrap();
+    let v = ask(
+        kinds::SET_ITEMS,
+        json!({"id": set, "how": "add", "ids": [here]}),
+    );
+    assert_eq!(v["items"], json!([here]), "only what is here is listed");
+    // (One nothing is expected of is let go of, as ever.)
+    let kept = s.index.lock_ok().sets[set].items.clone();
+    assert!(!kept.iter().any(|i| i == never), "{kept:?}");
+    put_with_time(&dir, "b.wav", b"bbbb", 1_000_000);
+    s.rescan();
+    assert_eq!(s.id_of("b.wav").as_deref(), Some(coming));
+    let items = ask(kinds::SETS, json!({ "id": set }))["items"].clone();
+    let items: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(items.contains(&coming) && items.contains(&here.as_str()));
 }

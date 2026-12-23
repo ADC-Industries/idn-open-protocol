@@ -15,6 +15,7 @@ pub mod compat;
 pub mod edid;
 pub mod epoch;
 pub mod err;
+pub mod ffmpeg;
 pub mod font5x7;
 pub mod fsutil;
 pub mod gpu_load;

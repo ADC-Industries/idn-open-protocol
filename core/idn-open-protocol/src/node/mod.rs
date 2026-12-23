@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 pub mod clock;
 pub mod command;
+pub mod folders;
 pub mod meters;
 pub mod rate;
 pub mod report;

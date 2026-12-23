@@ -2,7 +2,7 @@
 //! IDN that keep files in a bucket ([`idn_s3`]) can keep them in a Google Drive or on an
 //! SMB share instead: the files land there under their own names, in a folder named as
 //! the bucket, readable without IDN. (A folder is reached without rclone:
-//! [`crate::FolderStore`].)
+//! [`crate::FolderPlace`].)
 //!
 //! rclone listens on this machine only (`127.0.0.1`), behind an access key and a secret
 //! made for this run. They, and the remote's sign-in, are given in its environment, not
@@ -102,7 +102,7 @@ fn in_environment(remote: &Remote) -> io::Result<(Vec<(String, String)>, String)
             "an S3 store is reached directly, not served again",
         )),
         Remote::Folder { .. } => Err(idn_common::err::invalid_input(
-            "a folder is reached directly (FolderStore), not served",
+            "a folder is reached directly, not served",
         )),
         Remote::Rclone { .. } => Err(idn_common::err::invalid_input(
             "served as S3: a Google Drive or an SMB share",

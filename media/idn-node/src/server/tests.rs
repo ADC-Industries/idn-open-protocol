@@ -1165,6 +1165,7 @@ fn a_waiting_link_is_told_without_its_code_to_the_nodes_own_programs() {
         services: None,
     };
     let Some(programs) = idn_common::paths::programs_dir() else {
+        idn_common::testing::skip("programs", "IDN's programs have no folder here");
         return;
     };
     let own = programs.join("idn-session").to_string_lossy().into_owned();

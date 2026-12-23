@@ -222,7 +222,8 @@ mod tests {
     #[test]
     fn an_idle_announcer_sleeps() {
         let Ok(a) = ServiceAnnouncer::start("_idn-idle-test._tcp.local") else {
-            return; // (no mDNS socket here)
+            idn_common::testing::skip("network", "no mDNS socket here");
+            return;
         };
         a.set(vec![("Idle test".into(), 9)]);
         std::thread::sleep(Duration::from_millis(300));

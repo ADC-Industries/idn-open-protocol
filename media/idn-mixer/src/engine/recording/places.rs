@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::record::{self, peaks};
+use idn_open_protocol::node::folders::OwnFolder;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -21,6 +22,28 @@ const PEAKS_LEVEL: u32 = peaks::LEVELS[1];
 /// waveform data made (neither changes the desk).
 pub(in crate::engine) fn works_locked(cmd: &str) -> bool {
     matches!(cmd, "recording_desk" | "peaks_make")
+}
+
+/// The desk's own recordings folder, as `c` says ([`Console::folder_recordings`]).
+fn own_recordings(c: &ConsoleConfig) -> PathBuf {
+    c.recordings.clone().unwrap_or_else(|| {
+        c.state_dir
+            .clone()
+            .unwrap_or_else(|| idn_common::paths::program_dir("mixer"))
+            .join("recordings")
+    })
+}
+
+/// What the desk has of its own for the machine's cloud backup: its recordings folder
+/// (without a desk's hold on an open edit list: empty, and held while open) and the daily
+/// copies of its settings. (Recordings in the library are copied with it.)
+fn own_folders(c: &ConsoleConfig) -> Vec<OwnFolder> {
+    let recordings = OwnFolder::recordings("desk", own_recordings(c));
+    let mut own = vec![recordings.without(&["edit.*.lock", "edit.*.held", "edit.*.ask"])];
+    if let Some(d) = &c.state_dir {
+        own.push(OwnFolder::settings("desk", d));
+    }
+    own
 }
 
 /// The library's root, and the background jobs (one at a time each).
@@ -111,13 +134,15 @@ impl Console {
     /// its state folder, else in the desk program's own folder (never the working
     /// directory: a desk embedded without folders recorded wherever its host was started).
     pub fn folder_recordings(&self) -> PathBuf {
+        own_recordings(&self.shared.cfg)
+    }
+
+    /// Tells the machine's Node, with one, the folders the desk has for the cloud backup.
+    pub(in crate::engine) fn tell_folders(&self) {
         let c = &self.shared.cfg;
-        c.recordings.clone().unwrap_or_else(|| {
-            c.state_dir
-                .clone()
-                .unwrap_or_else(|| idn_common::paths::program_dir("mixer"))
-                .join("recordings")
-        })
+        if let Some(node) = &c.node {
+            node.keep_telling_folders(own_folders(c));
+        }
     }
 
     /// Where new recordings go (§M.34): the library's recordings, with a library and
@@ -683,5 +708,44 @@ impl Console {
         self.audit
             .record(who, cmd, v, done.as_ref().err().map(String::as_str));
         Some(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Node is told where this desk's recordings really are, not where a desk's
+    /// usually are.
+    #[test]
+    fn the_desk_says_its_own_folders() {
+        let c = ConsoleConfig {
+            state_dir: Some("/srv/desk".into()),
+            ..Default::default()
+        };
+        let of = |c: &ConsoleConfig| -> Vec<(String, PathBuf)> {
+            let own = own_folders(c);
+            assert!(own[0].leave_out.iter().any(|r| r == "edit.*.lock"));
+            own.into_iter().map(|f| (f.name, f.path)).collect()
+        };
+        let settings = Path::new("/srv/desk").join(idn_common::fsutil::SETTINGS_BACKUPS);
+        assert_eq!(
+            of(&c),
+            [
+                (
+                    "recordings-desk".to_owned(),
+                    Path::new("/srv/desk").join("recordings")
+                ),
+                ("settings-desk".to_owned(), settings),
+            ]
+        );
+        let c = ConsoleConfig {
+            recordings: Some("/mnt/takes".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            of(&c),
+            [("recordings-desk".to_owned(), PathBuf::from("/mnt/takes"))]
+        );
     }
 }

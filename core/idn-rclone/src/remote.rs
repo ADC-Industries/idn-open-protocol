@@ -1,8 +1,9 @@
 //! Where copies go: a cloud store or a folder, as rclone reaches it (a folder is also
-//! reached without rclone, [`crate::FolderStore`]). Each is given to rclone whole in each
+//! reached without rclone, [`crate::FolderPlace`]). Each is given to rclone whole in each
 //! call (an rclone "connection string", `:s3,provider=…:bucket/path`), so no sign-in is
 //! ever written to rclone's own config.
 
+use crate::path::join;
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
@@ -123,17 +124,6 @@ fn masked(key: &str) -> String {
     }
     let last: String = chars[chars.len() - 4..].iter().collect();
     format!("…{last}")
-}
-
-/// `a/b` joined with `c` (either may be empty).
-fn join(a: &str, c: &str) -> String {
-    let a = a.trim_matches('/');
-    let c = c.trim_matches('/');
-    match (a.is_empty(), c.is_empty()) {
-        (true, _) => c.to_owned(),
-        (_, true) => a.to_owned(),
-        _ => format!("{a}/{c}"),
-    }
 }
 
 impl Remote {

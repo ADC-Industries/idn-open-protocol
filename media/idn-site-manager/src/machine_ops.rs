@@ -47,6 +47,10 @@ pub(crate) trait LinkSide: Send + Sync {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<(u8, Vec<u8>)>;
+    /// The library the hosting program serves the machines over the link, while it is open.
+    fn served_library(&self) -> Option<Arc<idn_library::server::LibraryServer>> {
+        None
+    }
     /// Starts a link test of machine `fp` (idn-link.md §L.4.9; `body` may carry
     /// `need_up_kbps`, `need_down_kbps`), answered at once.
     fn link_test(&self, _fp: &str, _body: &Value) -> Result<Value, ApiError> {

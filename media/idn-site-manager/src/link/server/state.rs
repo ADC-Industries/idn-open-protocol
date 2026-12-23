@@ -190,6 +190,9 @@ pub(super) struct Life {
     /// Machine links online whose end (the machine's `Offline`) hasn't run yet: a stop
     /// waits for them too.
     pub(super) links_running: std::sync::atomic::AtomicUsize,
+    /// The library the hosting program serves here ([`SiteManager::serve_library`]), not
+    /// kept open by this: its folder is copied with the site's backup to the cloud (§SM.8.2).
+    pub(super) served_library: Mutex<std::sync::Weak<idn_library::server::LibraryServer>>,
 }
 
 impl Life {
@@ -201,6 +204,7 @@ impl Life {
             journal_rx: Mutex::new(Some(journal_rx)),
             journal_queued: std::sync::atomic::AtomicUsize::new(0),
             links_running: std::sync::atomic::AtomicUsize::new(0),
+            served_library: Mutex::default(),
         }
     }
 }

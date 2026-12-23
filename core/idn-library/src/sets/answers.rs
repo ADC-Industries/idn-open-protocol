@@ -110,13 +110,20 @@ impl Index {
     }
 
     /// A set's items as kept: each through its aliases, once; ids that are no longer an
-    /// item here or in the trash dropped.
+    /// item here or in the trash dropped, but not those of items a restore expects back
+    /// with their files ([`Index::expect_back`]).
     pub(super) fn set_items_kept(&self, items: &[String]) -> Vec<String> {
+        let coming: HashSet<&str> = self
+            .gone
+            .iter()
+            .filter(|(.., back)| *back)
+            .map(|(e, ..)| e.id.as_str())
+            .collect();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for i in items {
             let id = self.resolve(i);
-            if (self.items.contains_key(id) || self.trash.contains_key(id))
+            if (self.items.contains_key(id) || self.trash.contains_key(id) || coming.contains(id))
                 && seen.insert(id.to_owned())
             {
                 out.push(id.to_owned());

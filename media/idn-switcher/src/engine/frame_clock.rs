@@ -1244,10 +1244,12 @@ pub(super) fn iso_frame(inputs: &BTreeMap<u32, Arc<Slot>>, stamps: (i64, i64), p
         if iso.is_empty() {
             continue;
         }
+        let audio = std::mem::take(&mut *slot.rec.iso_audio.lock_ok());
+        // No picture yet: the recording starts with the first one, and so does its sound
+        // (kept until then, up to a second of older sound went with the first picture).
         let Some(pic) = slot.pics.latest.lock_ok().clone() else {
             continue;
         };
-        let audio = std::mem::take(&mut *slot.rec.iso_audio.lock_ok());
         let rate = match slot.rec.iso_rate.load(Ordering::Relaxed) {
             0 => program_rate,
             r => r,

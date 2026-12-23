@@ -419,6 +419,41 @@ impl Frame {
     }
 }
 
+/// What a decoded picture says of itself: its samples' pixel format (a GPU picture's: what
+/// a download of it gives) and its colour description.
+#[derive(Debug, Clone, Copy)]
+pub struct Description {
+    pub format: ff::AVPixelFormat,
+    pub space: ff::AVColorSpace,
+    pub trc: ff::AVColorTransferCharacteristic,
+    pub primaries: ff::AVColorPrimaries,
+    pub height: usize,
+}
+
+impl Frame {
+    /// This picture's [`Description`].
+    pub fn description(&self) -> Description {
+        // SAFETY: a frame of ours; its frames context is checked for null and read while the
+        // frame holds it.
+        unsafe {
+            let f = &*self.0;
+            let frames = f.hw_frames_ctx;
+            let format = if frames.is_null() {
+                super::pix_fmt(f.format)
+            } else {
+                (*((*frames).data as *const ff::AVHWFramesContext)).sw_format
+            };
+            Description {
+                format,
+                space: f.colorspace,
+                trc: f.color_trc,
+                primaries: f.color_primaries,
+                height: f.height.max(0) as usize,
+            }
+        }
+    }
+}
+
 impl Frame {
     /// A GPU (VA-API) frame mapped for reading, in place, with its time, range and colour
     /// description: its planes are in memory the CPU doesn't cache, to be read with

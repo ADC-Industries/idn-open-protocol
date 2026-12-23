@@ -3,7 +3,7 @@ use super::*;
 /// `cargo test --release --lib hdr_bench -- --ignored --nocapture`: the HDR
 /// conversion's time per 2560x1600 frame on the pool, against the SDR one.
 #[test]
-#[ignore]
+#[ignore = "timing"]
 fn time_per_frame() {
     let (w, h) = (2560usize, 1600usize);
     let (cw, ch) = (w / 2, h / 2);

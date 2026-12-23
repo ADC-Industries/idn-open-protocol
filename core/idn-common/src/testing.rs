@@ -36,6 +36,95 @@ pub fn wait_for(what: &str, within: Duration, f: impl FnMut() -> bool) {
     }
 }
 
+/// What a test may need that not every machine has: the names [`skip`] and
+/// `IDN_TEST_REQUIRE` take, and what each stands for.
+pub const NEEDS: &[(&str, &str)] = &[
+    ("avx2", "a processor with AVX2"),
+    (
+        "ffmpeg",
+        "the ffmpeg programs, and FFmpeg's encoders the test uses",
+    ),
+    ("gpu", "a GPU (not a software one)"),
+    ("gpu-encoder", "a hardware video encoder"),
+    (
+        "gpu-feature",
+        "something not every GPU can do (sharing or importing memory)",
+    ),
+    (
+        "host",
+        "a state of the machine (how long it is up, its limits, its settings)",
+    ),
+    ("midi", "a MIDI system with virtual ports"),
+    (
+        "network",
+        "a network that carries multicast, a second one, IPv6",
+    ),
+    ("odbc", "the SQLite ODBC driver (IDN_SQLITE_ODBC)"),
+    ("postgres", "a database to test in (IDN_TEST_POSTGRES)"),
+    (
+        "postgres-tls",
+        "a database with TLS on (IDN_TEST_POSTGRES_TLS)",
+    ),
+    ("programs", "built programs or plugins a variable names"),
+    ("s3", "an object store to test in (IDN_TEST_S3)"),
+];
+
+/// Says that the running test, or a part of it, can't be done here for want of `need` (one
+/// of [`NEEDS`]), and `why`; the caller then returns. One line on stderr,
+/// `SKIPPED(need): the test's name (why)`, which scripts/dev/test-all.sh counts, so a pass
+/// isn't mistaken for a test that ran. With `IDN_TEST_REQUIRE` naming the need (comma
+/// separated, or `all`) it fails the test instead.
+#[track_caller]
+pub fn skip(need: &str, why: impl std::fmt::Display) {
+    assert!(is_need(need), "{need:?} is not in testing::NEEDS");
+    let name = test_name();
+    let wanted = crate::switches::value("IDN_TEST_REQUIRE").unwrap_or_default();
+    if required(&wanted, need) {
+        panic!("{name} needs {need}, which IDN_TEST_REQUIRE asks for: {why}");
+    }
+    let why = why.to_string().replace('\n', " ");
+    eprintln!("SKIPPED({need}): {name} ({why})");
+}
+
+/// The value of the variable `switch`, which names what a test needs (a database's URL);
+/// unset, [`skip`] has been told and the caller returns.
+#[track_caller]
+pub fn need_value(need: &str, switch: &str) -> Option<String> {
+    let v = crate::switches::value(switch);
+    if v.is_none() {
+        skip(need, format_args!("{switch} is not set"));
+    }
+    v
+}
+
+fn is_need(name: &str) -> bool {
+    NEEDS.iter().any(|n| n.0 == name)
+}
+
+/// Whether `wanted` (`IDN_TEST_REQUIRE`) asks for `need`. A name no test knows fails: a
+/// misspelt one would ask for nothing.
+fn required(wanted: &str, need: &str) -> bool {
+    let mut asked = false;
+    for w in wanted.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        assert!(
+            w == "all" || is_need(w),
+            "IDN_TEST_REQUIRE: {w:?} is not one of testing::NEEDS"
+        );
+        asked |= w == "all" || w == need;
+    }
+    asked
+}
+
+/// The running test's name: its thread's, or the calling line's place where the test runs
+/// on a thread without one.
+#[track_caller]
+fn test_name() -> String {
+    match std::thread::current().name() {
+        Some(n) if n != "main" => n.to_owned(),
+        _ => std::panic::Location::caller().to_string(),
+    }
+}
+
 /// A folder of a test's own, empty at the start and removed with all in it when dropped.
 /// Unique per call (the process, a counter and `name`), so tests run side by side, or a
 /// test run again after one that crashed, never share one; under the system's temporary
@@ -107,6 +196,26 @@ mod tests {
         b.sort_unstable();
         b.dedup();
         assert!(b.len() > 40, "{a:?}");
+    }
+
+    #[test]
+    fn needs_are_asked_for_by_name_or_all() {
+        assert!(!required("", "gpu"));
+        assert!(required("postgres, gpu", "gpu"));
+        assert!(!required("postgres,s3", "gpu"));
+        assert!(!required("gpu", "gpu-encoder"), "whole names");
+        assert!(required("all", "midi"));
+        let typo = std::panic::catch_unwind(|| required("postgress", "postgres"));
+        assert!(typo.is_err(), "a misspelt need fails");
+        for w in NEEDS.windows(2) {
+            assert!(w[0].0 < w[1].0, "{} before {}", w[0].0, w[1].0);
+        }
+    }
+
+    #[test]
+    fn a_skipped_test_is_named() {
+        let n = test_name();
+        assert!(n.contains("testing"), "{n}");
     }
 
     #[test]

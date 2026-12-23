@@ -65,11 +65,37 @@ const SECRET_LEAST: usize = 6;
 const SECRETS_MOST: usize = 64;
 
 /// Whether `limit` is a speed as rclone writes it (`5M`, `500k`, `1M:off`), or empty (none).
+///
+/// One speed, or `UP:DOWN`; each a number with at most one unit (`B`, `k`, `M`, `G`, `T`,
+/// `P`, with `i` or not) or `off`. A down side left empty (`5M:`) is none. A word that is
+/// no speed would be no limit at all, silently: it is refused.
 pub fn limit_ok(limit: &str) -> bool {
-    limit
-        .trim()
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':'))
+    let limit = limit.trim();
+    if limit.is_empty() {
+        return true;
+    }
+    let mut sides = limit.split(':');
+    let (up, down) = (sides.next().unwrap_or(""), sides.next());
+    sides.next().is_none() && side_ok(up) && down.is_none_or(|d| d.is_empty() || side_ok(d))
+}
+
+/// One side of a limit: `off`, or a number and at most one unit.
+fn side_ok(side: &str) -> bool {
+    if side == "off" {
+        return true;
+    }
+    let end = side
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(side.len());
+    let (number, unit) = side.split_at(end);
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && number.parse::<f64>().is_ok_and(f64::is_finite)
+        && matches!(
+            unit.strip_suffix('i').unwrap_or(unit),
+            "" | "B" | "b" | "k" | "K" | "M" | "G" | "T" | "P"
+        )
+        && unit != "i"
+        && !unit.eq_ignore_ascii_case("bi")
 }
 
 impl Rclone {
@@ -703,6 +729,17 @@ mod tests {
         assert!(limit_ok("5M"));
         assert!(limit_ok("1M:off"));
         assert!(!limit_ok("5M --config=x"));
+        for ok in [
+            "500k", "1.5M", "5Mi", "5M:", "off", "off:2M", "50M:2M", "0.001G", "100", "8B",
+        ] {
+            assert!(limit_ok(ok), "{ok}");
+        }
+        for no in [
+            "fast", "1G:fast", "-5M", "5MM", "M", ".5M", "5M:2M:1M", ":5M", "5 M", "1e3", "5i",
+            "5Bi", "OFF", "5M,2M",
+        ] {
+            assert!(!limit_ok(no), "{no}");
+        }
         // As `core/bwlimit` takes them: none is "off".
         assert_eq!(rate(""), "off");
         assert_eq!(rate("2.5M"), "2.5M");

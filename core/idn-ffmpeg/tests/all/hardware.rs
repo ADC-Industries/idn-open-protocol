@@ -70,7 +70,10 @@ fn encode_and_decode_1080p_on_the_gpu() {
         DecoderFactory::codecs(&ff)
     );
     if ff.encoders().is_empty() {
-        println!("no hardware encoder here (or no access to the render node): skipped");
+        idn_common::testing::skip(
+            "gpu-encoder",
+            "no hardware encoder here (or no access to the render node)",
+        );
         return;
     }
     let frames: Vec<Vec<Plane>> = (0..90).map(picture).collect();

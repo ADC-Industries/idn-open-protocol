@@ -111,7 +111,7 @@ pub enum RecordingsStore {
     S3(S3Settings),
     /// A Google Drive or an SMB share, as rclone serves it on this machine
     /// ([`idn_rclone::ServeS3`]), or a folder (which may be on a mounted share), written
-    /// directly with no rclone program ([`idn_rclone::FolderStore`]): recordings go there
+    /// directly with no rclone program ([`idn_rclone::FolderPlace`]): recordings go there
     /// as for [`RecordingsStore::S3`], and lie there as plain Ogg Opus files under their
     /// names.
     Remote(RemoteSettings),

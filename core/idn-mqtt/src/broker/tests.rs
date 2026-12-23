@@ -523,7 +523,10 @@ async fn a_session_holds_a_limited_number_of_filters() {
     assert_eq!(a.return_codes.len(), MAX_SUBS + 2);
     assert!(matches!(a.return_codes[0], SubscribeReasonCode::Success(_)));
     assert_eq!(a.return_codes[MAX_SUBS], SubscribeReasonCode::QuotaExceeded);
-    assert!(matches!(a.return_codes[MAX_SUBS + 1], SubscribeReasonCode::Success(_)));
+    assert!(matches!(
+        a.return_codes[MAX_SUBS + 1],
+        SubscribeReasonCode::Success(_)
+    ));
     assert_eq!(b.0.state.lock_ok().sessions["many"].subs.len(), MAX_SUBS);
 }
 
@@ -567,7 +570,8 @@ async fn retained_messages_are_read_no_further_than_the_limit() {
     let d = idn_common::testing::TempDir::new("mqtt-retained-limit");
     let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
     for i in 0..3u8 {
-        b.publish(&Msg::new(&format!("a/{i}"), vec![i; 1000], 0, true)).unwrap();
+        b.publish(&Msg::new(&format!("a/{i}"), vec![i; 1000], 0, true))
+            .unwrap();
     }
     assert_eq!(b.retained("#", usize::MAX).len(), 3);
     // The first one takes it past the limit: the read stops there.
@@ -620,7 +624,8 @@ async fn a_v311_publish_not_kept_closes_the_connection_unacked() {
 #[test]
 fn clients_gone_are_swept_now_and_then() {
     let Some(old) = std::time::Instant::now().checked_sub(Duration::from_secs(700)) else {
-        return; // (a host up for less than that: no time that far back)
+        idn_common::testing::skip("host", "up for less than 700 s");
+        return;
     };
     let fill = |st: &mut State| {
         for i in 0..1100 {

@@ -56,7 +56,7 @@ fn iso_recording_writes_the_input_on_its_own_file() {
     use idn_open_protocol::codec::EncoderFactory;
     let ff = Arc::new(Ffmpeg::probe());
     if EncoderFactory::codecs(&*ff).is_empty() {
-        println!("no hardware encoder here: skipped");
+        idn_common::testing::skip("gpu-encoder", "no hardware encoder here");
         return;
     }
     let sw = Switcher::start(SwitcherConfig {
@@ -128,7 +128,7 @@ fn program_recording_with_sound_tracks() {
     use idn_open_protocol::codec::EncoderFactory;
     let ff = Arc::new(Ffmpeg::probe());
     if EncoderFactory::codecs(&*ff).is_empty() {
-        println!("no hardware encoder here: skipped");
+        idn_common::testing::skip("gpu-encoder", "no hardware encoder here");
         return;
     }
     let sw = Switcher::start(SwitcherConfig {

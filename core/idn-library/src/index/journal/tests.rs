@@ -1,11 +1,8 @@
 use super::*;
 
-fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "idn-libjournal-{tag}-{}-{}",
-        std::process::id(),
-        idn_common::hex::hex(&idn_open_protocol::random::secure_random::<4>())
-    ));
+/// A folder of a test's own with the library's own folder in it, removed with the test.
+fn dir(tag: &str) -> idn_common::testing::TempDir {
+    let d = idn_common::testing::TempDir::new(&format!("idn-libjournal-{tag}"));
     std::fs::create_dir_all(d.join(META_DIR)).unwrap();
     d
 }
@@ -85,7 +82,6 @@ fn changes_go_to_the_journal_and_come_back() {
     let again = Index::load(&d).unwrap();
     assert_eq!(again.items, back.items);
     assert_eq!(again.sets, back.sets);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -116,7 +112,6 @@ fn a_last_line_cut_short_is_left_out() {
     back.put(entry("00000000000000e5", "v.mp4"));
     back.save().unwrap();
     assert!(Index::load(&d).unwrap().get("00000000000000e5").is_some());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A record whose bytes changed (its CRC-32 no longer theirs) is left out, and so is
@@ -140,7 +135,6 @@ fn a_damaged_record_and_those_after_it_are_left_out() {
     let back = Index::load(&d).unwrap();
     assert!(back.get("00000000000000b2").is_some());
     assert!(back.get("00000000000000c3").is_none() && back.get("00000000000000d4").is_none());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A holder's marks: what was added or taken away, not all of them each time.
@@ -178,7 +172,6 @@ fn marks_are_written_as_what_changed() {
     assert_eq!(records(&ix).last(), Some(&json!({"marks_gone": "other"})));
     let back = Index::load(&d).unwrap();
     assert_eq!(back.marks, ix.marks);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -202,7 +195,6 @@ fn read_again_over_a_newer_snapshot_ends_the_same() {
     std::fs::write(journal_path(&ix), j).unwrap();
     let back = Index::load(&d).unwrap();
     assert_eq!(back.items, ix.items);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A set's entries, folders and layout go to the journal and the snapshot and come
@@ -303,7 +295,6 @@ fn a_sets_entries_folders_and_layout_come_back() {
     assert_eq!(o.placed.len(), 2);
     assert!(o.placed.values().chain(o.ordered.values()).all(|t| *t == 0));
     assert_eq!(back.sets[sid], s);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 const SID: &str = "5e70000000000001";
@@ -455,7 +446,6 @@ fn a_sets_parts_come_back_as_the_set_they_were_made_to() {
     let back = Index::load(&d).unwrap();
     assert_eq!(back.sets[SID], want);
     assert!(back.sets == ix.sets);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A change through the set as a whole (nothing noted) is still written: the set is
@@ -507,7 +497,6 @@ fn a_change_that_notes_nothing_is_still_written() {
     ix.save().unwrap();
     assert_eq!(set_records(&ix).last(), Some(&json!({ "set_gone": SID })));
     assert!(Index::load(&d).unwrap().sets.is_empty());
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A journal cut short inside a set's parts' record: read up to the record before it.
@@ -539,7 +528,6 @@ fn a_sets_parts_cut_short_are_left_out() {
     let back = Index::load(&d).unwrap();
     assert_eq!(back.sets[SID], kept);
     assert_eq!(back.sets[SID].entries[&e(2)].name, "Entry 2");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Records older versions wrote, with fields no longer kept (an item's `away`, an entry's

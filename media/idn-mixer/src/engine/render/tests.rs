@@ -209,6 +209,7 @@ fn an_export_to_a_loudness_target() {
 #[test]
 fn a_coded_export_to_a_loudness_target() {
     if idn_common::paths::find_program("ffmpeg", true).is_none() {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
         return;
     }
     let root = TempDir::new("mixer-offline-lufs-coded");

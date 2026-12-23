@@ -230,7 +230,8 @@ fn sources_are_found_on_every_interface_with_its_address() {
         .map(|i| i.addr)
         .find(|a| *a != host.addr && !a.is_loopback())
     else {
-        return; // one network only
+        idn_common::testing::skip("network", "one network only");
+        return;
     };
     host.listing_port = TcpListener::bind("0.0.0.0:0")
         .unwrap()

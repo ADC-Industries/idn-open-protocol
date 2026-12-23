@@ -159,7 +159,7 @@ fn watch(inputs: &[Arc<Input>], secs: f64) -> Vec<(BTreeMap<String, usize>, f64)
 fn an_h264_file_passes_through_and_mpeg2_is_decoded() {
     let ff = Arc::new(Ffmpeg::probe());
     if EncoderFactory::codecs(&*ff).is_empty() {
-        println!("no hardware encoder here: skipped");
+        idn_common::testing::skip("gpu-encoder", "no hardware encoder here");
         return;
     }
     let d = dir("an_h264_file_passes_thro");
@@ -275,8 +275,9 @@ fn an_h264_file_passes_through_and_mpeg2_is_decoded() {
     let os = player.output().stats();
     assert!(os.codec_passed == 0 && os.codec_encoded > 40, "{os:?}");
     assert!(got[1].0.get("SHQ2").copied().unwrap_or(0) > 45, "{got:?}");
-    std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(player.status().state, PlayerState::Ended);
+    idn_common::testing::wait_for("the file's end", Duration::from_secs(10), || {
+        player.status().state == PlayerState::Ended
+    });
 }
 
 /// A 64×36 BMP of one colour (any picture format takes the same one-picture path).
@@ -364,7 +365,7 @@ fn a_looped_file_keeps_sound_with_pictures_across_the_seam() {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        println!("no ffmpeg with libx264 here: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg with libx264 here");
         return;
     }
     let p = publisher();
@@ -461,6 +462,9 @@ fn a_seek_past_the_end_doesnt_stop_the_player() {
         .arg(&raw)
         .status()
         .is_ok_and(|s| s.success());
+    if !made {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg to make the raw stream");
+    }
     for path in [Some(mp4), made.then_some(raw)].into_iter().flatten() {
         let p = publisher();
         let player = FilePlayer::open(
@@ -646,7 +650,7 @@ fn the_last_picture_of_a_file_is_shown() {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        println!("no ffmpeg here: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
         return;
     }
     let p = publisher();
@@ -686,8 +690,8 @@ fn the_last_picture_of_a_file_is_shown() {
     assert_eq!(white, 1, "its last picture");
 }
 
-/// Each item of a list goes out described in its own file's colours: an HDR clip, a
-/// BT.601 photo, and BT.709 SDR again for an RGB picture after them.
+/// Each item of a list goes out described in its own file's colours, and in the bits the player
+/// sends (8, of a 10-bit file too): a 10-bit HDR clip, a BT.601 photo, and BT.709 SDR again for an RGB picture after them.
 #[test]
 fn a_lists_items_keep_their_own_colours() {
     use idn_ffmpeg::player::{ListConfig, ListItem, ListPlayer};
@@ -704,7 +708,7 @@ fn a_lists_items_keep_their_own_colours() {
     };
     let hdr = make(
         "hdr.mkv",
-        "color=red:s=320x180:r=25:d=1,format=yuv420p,\
+        "color=red:s=320x180:r=25:d=1,format=yuv420p10le,\
          setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
         &[
             "-c:v",
@@ -723,7 +727,7 @@ fn a_lists_items_keep_their_own_colours() {
         &["-frames:v", "1", "-pix_fmt", "yuvj420p"],
     );
     let (Some(hdr), Some(photo)) = (hdr, photo) else {
-        println!("no ffmpeg here: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
         return;
     };
     let rgb = d.join("rgb.bmp");
@@ -751,10 +755,13 @@ fn a_lists_items_keep_their_own_colours() {
     let rx = input(list.output().port(), None);
     // The colours said, in order (a run of the same counted once).
     let mut seen: Vec<(String, String)> = Vec::new();
+    // The bits said with each (told beside the pictures: right within a picture or two).
+    let mut with_bits = std::collections::BTreeSet::new();
     let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end && seen.len() < 5 {
         if let Some(InputEvent::Video(v)) = rx.recv(Duration::from_millis(20)) {
             let c = (v.color.matrix.clone(), v.color.transfer.clone());
+            with_bits.insert((c.0.clone(), v.color.bits));
             if seen.last() != Some(&c) {
                 seen.push(c);
             }
@@ -773,4 +780,10 @@ fn a_lists_items_keep_their_own_colours() {
         .collect();
     assert!(from.len() >= 3, "{seen:?}");
     assert_eq!(from[..3], turn, "{seen:?}");
+    for (matrix, bits) in [("bt_2020", 8), ("bt_601", 8), ("bt_709", 8)] {
+        assert!(
+            with_bits.contains(&(matrix.to_owned(), bits)),
+            "{matrix}, {bits} bits: {with_bits:?}"
+        );
+    }
 }

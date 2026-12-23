@@ -825,11 +825,6 @@ pub const ALL: &[Switch] = &[
         "IDN Site Manager: the largest release file it takes (LAN and link), in GiB (default 8)",
     ),
     s(
-        "IDN_REQUIRE_FFMPEG",
-        Test,
-        "HX tests: fail, not skip, without FFmpeg",
-    ),
-    s(
         "IDN_REVOCATIONS_FIRST",
         Value,
         "Site Manager: sidecar: machine links wait after each start until the application applies its revocations (on/off, default on)",
@@ -1081,6 +1076,11 @@ pub const ALL: &[Switch] = &[
         "IDN_TEST_POSTGRES_TLS",
         Test,
         "the store's TLS test: a Postgres URL with TLS on, whose sslrootcert names the server's authority",
+    ),
+    s(
+        "IDN_TEST_REQUIRE",
+        Test,
+        "tests: the needs that must be here, comma separated (postgres, s3, gpu, ffmpeg, ...: testing::NEEDS) or all: a test skipping itself for want of one fails instead",
     ),
     s(
         "IDN_TEST_S3",

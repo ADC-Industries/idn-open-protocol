@@ -1,151 +1,7 @@
 use super::*;
-use idn_common::sync::LockOk as _;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-
-/// A remote that is a folder here, answering rclone's calls as rclone would: jobs
-/// end at once (or never, `hang`), files named in `unreadable` can't be read back.
-/// Every call is kept.
-#[derive(Default)]
-struct FakeRemote {
-    root: PathBuf,
-    hang: bool,
-    unreadable: BTreeSet<String>,
-    jobs: Mutex<BTreeMap<u64, Value>>,
-    calls: Mutex<Vec<(String, Value)>>,
-}
-
-impl FakeRemote {
-    fn new(root: &Path) -> FakeRemote {
-        FakeRemote {
-            root: root.to_owned(),
-            ..Default::default()
-        }
-    }
-
-    fn methods(&self) -> Vec<String> {
-        self.calls
-            .lock_ok()
-            .iter()
-            .map(|(m, _)| m.clone())
-            .collect()
-    }
-
-    /// The files (or folders) under `dir`, as paths from it.
-    fn walk(dir: &Path, prefix: &str, recurse: bool, out: &mut Vec<(String, PathBuf)>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let path = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            out.push((path.clone(), e.path()));
-            if recurse && e.path().is_dir() {
-                FakeRemote::walk(&e.path(), &path, true, out);
-            }
-        }
-    }
-
-    fn run(&self, method: &str, p: &Value) -> Result<Value, String> {
-        match method {
-            "operations/list" => {
-                let dir = PathBuf::from(p["fs"].as_str().unwrap_or(""));
-                if !dir.is_dir() {
-                    return Err("directory not found".into());
-                }
-                let mut all = Vec::new();
-                FakeRemote::walk(&dir, "", p["opt"]["recurse"] == true, &mut all);
-                let list: Vec<Value> = all
-                    .into_iter()
-                    .filter(|(_, f)| {
-                        !(p["opt"]["dirsOnly"] == true && !f.is_dir())
-                            && !(p["opt"]["filesOnly"] == true && f.is_dir())
-                    })
-                    .map(|(path, f)| {
-                        let size = if f.is_dir() {
-                            -1
-                        } else {
-                            std::fs::metadata(&f).unwrap().len() as i64
-                        };
-                        let name = f.file_name().unwrap().to_string_lossy().into_owned();
-                        json!({"Path": path, "Name": name, "Size": size,
-                                "IsDir": f.is_dir()})
-                    })
-                    .collect();
-                Ok(json!({ "list": list }))
-            }
-            "operations/hashsum" => {
-                assert_eq!(p["download"], true);
-                let dir = PathBuf::from(p["fs"].as_str().unwrap_or(""));
-                let mut all = Vec::new();
-                FakeRemote::walk(&dir, "", true, &mut all);
-                let lines: Vec<String> = all
-                    .into_iter()
-                    .filter(|(_, f)| f.is_file())
-                    .map(|(path, f)| {
-                        if self.unreadable.contains(&path) {
-                            format!("{:>64}  {path}", "ERROR")
-                        } else {
-                            format!("{}  {path}", crate::sha256_file(&f).unwrap())
-                        }
-                    })
-                    .collect();
-                Ok(json!({"hashType": p["hashType"], "hashsum": lines}))
-            }
-            "operations/copyfile" => {
-                let from =
-                    Path::new(p["srcFs"].as_str().unwrap()).join(p["srcRemote"].as_str().unwrap());
-                let to =
-                    Path::new(p["dstFs"].as_str().unwrap()).join(p["dstRemote"].as_str().unwrap());
-                std::fs::copy(&from, &to)
-                    .map(|_| json!({}))
-                    .map_err(|_| "object not found".into())
-            }
-            other => Err(format!("not a call the check makes: {other}")),
-        }
-    }
-}
-
-impl Calls for FakeRemote {
-    fn call(&self, method: &str, params: &Value) -> io::Result<Value> {
-        self.calls
-            .lock_ok()
-            .push((method.to_owned(), params.clone()));
-        match method {
-            "operations/fsinfo" => Ok(json!({"Hashes": ["md5", "sha1", "sha256"],
-                    "Features": {"SlowHash": true}})),
-            "job/status" => {
-                let id = params["jobid"].as_u64().unwrap();
-                Ok(self
-                    .jobs
-                    .lock_ok()
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or(json!({"finished": false})))
-            }
-            "job/stop" | "core/stats-delete" => Ok(json!({})),
-            _ if params["_async"] == true => {
-                let mut jobs = self.jobs.lock_ok();
-                let id = jobs.len() as u64 + 1;
-                let status = if self.hang {
-                    json!({"finished": false})
-                } else {
-                    match self.run(method, params) {
-                        Ok(out) => json!({"finished": true, "success": true, "output": out}),
-                        Err(e) => json!({"finished": true, "success": false, "error": e}),
-                    }
-                };
-                jobs.insert(id, status);
-                Ok(json!({ "jobid": id }))
-            }
-            _ => Err(io::Error::other(format!("{method} called without _async"))),
-        }
-    }
-}
+use idn_rclone::testing::Stand;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn put(root: &Path, path: &str, data: &[u8]) {
     let p = root.join(path);
@@ -195,17 +51,24 @@ fn remote(root: &Path) -> Remote {
     }
 }
 
-fn run(fake: &FakeRemote, temp: &Path, only: &Only) -> Report {
+/// The copies under `IDN` in the folder `root` checked through the rclone `r` stands for,
+/// files fetched by way of `temp`.
+fn check(
+    r: &Stand,
+    root: &Path,
+    temp: &Path,
+    only: &Only,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Report {
+    let place = RclonePlace::new(r, &remote(root), temp, stop);
+    verify_place(&place, &Limiter::new(""), "IDN", only, stop, progress)
+}
+
+fn run(r: &Stand, d: &Path, only: &Only) -> Report {
     let stop = AtomicBool::new(false);
-    verify_with(
-        fake,
-        &remote(&fake.root),
-        "IDN",
-        only,
-        temp,
-        &stop,
-        &mut |_, _, _| {},
-    )
+    let (root, temp) = (d.join("remote"), d.join("tmp"));
+    check(r, &root, &temp, only, &stop, &mut |_, _, _| {})
 }
 
 #[test]
@@ -213,16 +76,15 @@ fn a_whole_copy_passes_against_its_index() {
     let d = idn_common::testing::TempDir::new("idn-cloud-verify-whole");
     let root = d.join("remote");
     two_copies(&root);
-    let fake = FakeRemote::new(&root);
+    let fake = Stand::default();
     let temp = d.join("tmp");
     let mut seen = Vec::new();
     let stop = AtomicBool::new(false);
-    let rep = verify_with(
+    let rep = check(
         &fake,
-        &remote(&root),
-        "IDN",
-        &Only::default(),
+        &root,
         &temp,
+        &Only::default(),
         &stop,
         &mut |n, of, f| seen.push((n, of, f.to_owned())),
     );
@@ -243,7 +105,7 @@ fn a_whole_copy_passes_against_its_index() {
     assert_eq!(j["copies"], 2);
     assert_eq!(j["files"], 4);
     // Nothing written in the remote: only listed, read, and the index fetched here.
-    for (m, p) in fake.calls.lock_ok().iter() {
+    for (m, p) in fake.calls() {
         assert!(
             matches!(
                 m.as_str(),
@@ -266,8 +128,8 @@ fn a_whole_copy_passes_against_its_index() {
             );
         }
     }
-    // The temporary folder gone.
-    assert!(!temp.exists());
+    // Nothing left in the temporary folder.
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
 }
 
 #[test]
@@ -290,9 +152,9 @@ fn missing_changed_and_unreadable_files_named() {
         &format!("{lib}/{READABLE_INDEX}"),
         index.to_string().as_bytes(),
     );
-    let mut fake = FakeRemote::new(&root);
+    let mut fake = Stand::default();
     fake.unreadable.insert("site-backup-x.idnsite".to_owned());
-    let rep = run(&fake, &d.join("tmp"), &Only::default());
+    let rep = run(&fake, &d, &Only::default());
     assert!(!rep.ok());
     let lib = rep.copies.iter().find(|c| c.job == "library").unwrap();
     assert_eq!(lib.missing, ["songs/a.wav"]);
@@ -316,10 +178,10 @@ fn an_index_that_cant_be_read_fails_its_copy() {
     let root = d.join("remote");
     let lib = two_copies(&root);
     put(&root, &format!("{lib}/{READABLE_INDEX}"), b"{not json");
-    let fake = FakeRemote::new(&root);
+    let fake = Stand::default();
     let rep = run(
         &fake,
-        &d.join("tmp"),
+        &d,
         &Only {
             job: "library".into(),
             ..Default::default()
@@ -340,10 +202,10 @@ fn only_the_copies_asked_for() {
     let root = d.join("remote");
     two_copies(&root);
     put(&root, "IDN/library/Lobby (cc11dd)/current/a.mp4", b"a");
-    let fake = FakeRemote::new(&root);
+    let fake = Stand::default();
     let rep = run(
         &fake,
-        &d.join("tmp"),
+        &d,
         &Only {
             machine: "Lobby (cc11dd)".into(),
             ..Default::default()
@@ -354,7 +216,7 @@ fn only_the_copies_asked_for() {
     // None there: said, and a failure.
     let rep = run(
         &fake,
-        &d.join("tmp"),
+        &d,
         &Only {
             job: "recordings".into(),
             ..Default::default()
@@ -373,10 +235,11 @@ fn a_check_ends_promptly_at_a_stop() {
     let d = idn_common::testing::TempDir::new("idn-cloud-verify-stop");
     let root = d.join("remote");
     two_copies(&root);
-    let mut fake = FakeRemote::new(&root);
     // rclone's jobs never end.
-    fake.hang = true;
-    let fake = Arc::new(fake);
+    let fake = Stand {
+        hang: true,
+        ..Default::default()
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let t = std::thread::spawn(move || {
@@ -384,13 +247,11 @@ fn a_check_ends_promptly_at_a_stop() {
         s.store(true, Ordering::Relaxed);
     });
     let began = Instant::now();
-    let temp = d.join("tmp");
-    let rep = verify_with(
-        fake.as_ref(),
-        &remote(&root),
-        "IDN",
+    let rep = check(
+        &fake,
+        &root,
+        &d.join("tmp"),
         &Only::default(),
-        &temp,
         &stop,
         &mut |_, _, _| {},
     );
@@ -399,45 +260,37 @@ fn a_check_ends_promptly_at_a_stop() {
     // The job under way told to stop.
     assert!(fake.methods().iter().any(|m| m == "job/stop"));
     t.join().unwrap();
-    assert!(!temp.exists());
 }
 
 #[test]
-fn rclones_answers_read() {
-    let v = json!({"hashType": "sha256", "hashsum": [
-        "ab12  a.mp4",
-        "                                                           ERROR  b.mp4",
-        "UNSUPPORTED  c.mp4",
-        "cd34  songs/two  spaces.wav"
-    ]});
-    let h = hashsums(&v);
-    assert_eq!(h.len(), 2);
-    assert_eq!(h["a.mp4"], "ab12");
-    assert_eq!(h["songs/two  spaces.wav"], "cd34");
-    let l = json!({"list": [
-        {"Path": "a.mp4", "Name": "a.mp4", "Size": 10, "IsDir": false,
-            "Hashes": {"MD5": "aa"}},
-        {"Path": "d", "Name": "d", "Size": -1, "IsDir": true}
-    ]});
-    let got = listing(&l, Some("md5"));
-    assert_eq!(got.len(), 1);
-    assert_eq!(
-        got["a.mp4"],
-        Listed {
-            size: 10,
-            hash: Some("aa".into())
-        }
-    );
+fn an_index_that_isnt_one_is_refused() {
     assert!(index_items(b"[]").is_err());
     assert!(index_items(b"nope").is_err());
+}
+
+#[test]
+fn the_hashes_a_remote_keeps_are_compared_with_what_was_read() {
+    let sums = |h: &str| Sums::from([("a.mp4".to_owned(), h.to_owned())]);
+    let listed = BTreeMap::from([("a.mp4".to_owned(), 10)]);
+    let of = |kept: Option<&Sums>| {
+        let mut cc = CopyCheck::default();
+        compare(&mut cc, &listed, None, &sums("bb"), kept);
+        cc
+    };
     // A file whose kept hash isn't what was read: mismatched.
-    let mut cc = CopyCheck::default();
-    let sums: BTreeMap<String, String> = [("a.mp4".to_owned(), "bb".to_owned())].into();
-    compare(&mut cc, &got, None, &sums, true);
-    assert_eq!(cc.mismatched, ["a.mp4"]);
-    let mut cc = CopyCheck::default();
-    compare(&mut cc, &got, None, &sums, false);
-    assert!(cc.ok());
+    assert_eq!(of(Some(&sums("aa"))).mismatched, ["a.mp4"]);
+    assert!(of(Some(&sums("BB"))).ok() && of(Some(&Sums::new())).ok() && of(None).ok());
+    // Through rclone: of the copy without an index only.
+    let d = idn_common::testing::TempDir::new("idn-cloud-verify-kept");
+    two_copies(&d.join("remote"));
+    let mut fake = Stand::default();
+    fake.kept
+        .insert("site-backup-x.idnsite".into(), "aa".into());
+    fake.kept.insert("intro.mp4".into(), "aa".into());
+    let rep = run(&fake, &d, &Only::default());
+    let site = rep.copies.iter().find(|c| c.job == "site").unwrap();
+    assert_eq!(site.mismatched, ["site-backup-x.idnsite"]);
+    assert!(rep.copies.iter().any(|c| c.job == "library" && c.ok()));
 }
 
 /// [`verify`] of the folder `root`: by this crate's own code, with no rclone.
@@ -531,4 +384,51 @@ fn a_folders_missing_and_changed_files_are_named_without_rclone() {
     );
     assert!(rep.error.contains("no copy found"), "{}", rep.to_json());
     assert!(!d.join("nowhere").exists());
+}
+
+/// A recording kept in a library is a folder of files: each is looked for, the folder is
+/// not taken for a file that is missing.
+#[test]
+fn a_recording_in_the_index_is_its_files() {
+    let index = serde_json::json!({"items": [
+        {"path": "songs/a.wav", "size": 3, "sha256": "AB"},
+        {"path": "Recordings/sunday", "kind": "recording", "size": 0, "files": [
+            {"file": "01 Ch 1.wav", "size": 10, "mtime": 1},
+            {"file": "desk.json", "size": 2, "mtime": 1},
+        ]},
+        {"path": "Recordings/empty", "kind": "recording"},
+        {"path": "@Other/x.wav", "size": 1},
+    ]});
+    let items = index_items(index.to_string().as_bytes()).unwrap();
+    let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "songs/a.wav",
+            "Recordings/sunday/01 Ch 1.wav",
+            "Recordings/sunday/desk.json"
+        ]
+    );
+    // All there (the recording's first file grown since the index was written): whole.
+    let listed: BTreeMap<String, u64> = [
+        ("songs/a.wav", 3),
+        ("Recordings/sunday/01 Ch 1.wav", 99),
+        ("Recordings/sunday/desk.json", 2),
+    ]
+    .into_iter()
+    .map(|(p, n)| (p.to_owned(), n))
+    .collect();
+    let sums: Sums = listed
+        .keys()
+        .map(|p| (p.clone(), "ab".to_owned()))
+        .collect();
+    let mut cc = CopyCheck::default();
+    compare(&mut cc, &listed, Some(&items), &sums, None);
+    assert!(cc.missing.is_empty() && cc.mismatched.is_empty(), "{cc:?}");
+    // One of its files gone from the copy: named.
+    let mut fewer = listed.clone();
+    fewer.remove("Recordings/sunday/desk.json");
+    let mut cc = CopyCheck::default();
+    compare(&mut cc, &fewer, Some(&items), &sums, None);
+    assert_eq!(cc.missing, ["Recordings/sunday/desk.json"]);
 }

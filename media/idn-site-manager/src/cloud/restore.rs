@@ -1,18 +1,20 @@
 //! A restore from the cloud backup (idn-site-manager.md §SM.8.2): `cloud_backup_restore
-//! {do, job, machine?, mode?, as_of?}` brings one copy back ([`idn_cloud::restore`]).
+//! {do, job, machine?, mode?, as_of?}` ([`Asked`]) brings one copy back
+//! ([`idn_cloud::restore`]).
 //!
-//! - **The site's backups** (job `site`): restored here, on a thread of its own, one at a
-//!   time, into the scheduled backups' folder; the files fetched are site backups like any
-//!   other, applied only by a site restore (`POST /api/v1/restore`). What a replace puts
-//!   aside goes into [`REPLACED_DIR`] there, which the copies and the backups' list leave
-//!   out. While it runs, the copy of that folder to the cloud waits ([`Restoring::hold`]).
-//!   The last one is kept in [`RESTORE_FILE`]; its rclone, if one is needed, works in
-//!   [`RESTORE_WORK`], removed after. The Site Manager's stop stops it.
-//! - **A machine's copy** (its library, its recordings): passed on to that machine as a
-//!   [`idn_cloud::LINK_CLOUD`] item `{"restore": {…}}` ([`relay_body`]), which does it
-//!   itself; each answer it gives carries its `restore`, kept with its other answers. The
-//!   item of a look or a start carries the plan, its sign-in with it, for that one alone
-//!   (the machine doesn't keep it): a machine that holds nothing yet was sent none.
+//! - **The site's backups** (job `site`) and the library served here: restored here, by the
+//!   runner ([`idn_cloud::Runner::restore`]: one job at a time, the copy to the cloud held
+//!   meanwhile). The backups go into the scheduled backups' folder; the files fetched are
+//!   site backups like any other, applied only by a site restore (`POST
+//!   /api/v1/restore`). What a replace puts aside goes into
+//!   [`idn_cloud::restore::REPLACED_DIR`] there, which the copies and the backups' list
+//!   leave out.
+//! - **A machine's copy** (its library, its programs' recordings or settings): passed on to
+//!   that machine as a [`idn_cloud::LINK_CLOUD`] item `{"restore": {…}}` ([`relay_body`]),
+//!   which does it itself; each answer it gives carries its `restore`, kept with its other
+//!   answers. The item of a look or a start carries the plan, its sign-in with it, for that
+//!   one alone (the machine doesn't keep it): a machine that holds nothing yet was sent
+//!   none.
 //! - Voice's recordings are not restored this way: Voice only keeps recordings its
 //!   database knows, so they come back with a restore of the site.
 //!
@@ -20,117 +22,16 @@
 //! `cloud_backup_restore_failed` when it couldn't be done or some files couldn't; a look,
 //! or one stopped, is not said.
 
+use super::machines::Machine;
 use super::*;
-use idn_cloud::restore::{Ask, LibraryHost, Mode, Plain, Progress, REPLACED_DIR};
+use idn_cloud::backup::LIBRARY_JOB;
+use idn_cloud::folders::SITE_JOB;
+use idn_cloud::runner::ANSWER_WAIT;
+use idn_cloud::{Act, Asked, Source};
 
-/// The last restore here, in the Site Manager's folder.
-pub(super) const RESTORE_FILE: &str = "cloud-backup-restore.json";
-/// The restore's rclone's working folder in the Site Manager's folder: made for each run
-/// and removed after; left out of site backups (and, by its ending, of the store).
-pub(crate) const RESTORE_WORK: &str = "cloud-restore.tmp";
-/// The job of the site's backups.
-pub(super) const SITE_JOB: &str = "site";
-/// The jobs a machine copies, which it restores itself.
-const MACHINE_JOBS: [&str; 3] = [
-    idn_cloud::backup::LIBRARY_JOB,
-    "recordings-switcher",
-    "recordings-desk",
-];
 /// Why Voice's recordings are not restored here.
 const VOICE_REFUSED: &str = "Voice's recordings come back with a restore of the site: Voice only \
                              keeps recordings its database knows";
-
-/// The `site` job: the scheduled backups' folder `source`, without a backup being written
-/// nor what a restore put aside.
-pub(super) fn site_job(source: PathBuf) -> Job {
-    Job {
-        name: SITE_JOB.into(),
-        source,
-        exclude: vec!["*.part".into(), format!("/{REPLACED_DIR}/**")],
-    }
-}
-
-/// What a restore is asked to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Act {
-    Look,
-    Start,
-    Stop,
-}
-
-impl Act {
-    fn name(self) -> &'static str {
-        match self {
-            Act::Look => "look",
-            Act::Start => "start",
-            Act::Stop => "stop",
-        }
-    }
-}
-
-/// A `cloud_backup_restore` as asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Asked {
-    act: Act,
-    job: String,
-    /// A machine's fingerprint or folder's name; "" none.
-    machine: String,
-    /// Starting only.
-    mode: Option<Mode>,
-    as_of: Option<String>,
-}
-
-/// Whether `s` is a day written `YYYY-MM-DD`.
-fn day_ok(s: &str) -> bool {
-    let b = s.as_bytes();
-    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
-        return false;
-    }
-    if !(digits(0..4) && digits(5..7) && digits(8..10)) {
-        return false;
-    }
-    let m: u32 = s[5..7].parse().unwrap_or(0);
-    let d: u32 = s[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&m) && (1..=31).contains(&d)
-}
-
-/// The command's body read and checked.
-fn parse(v: &Value) -> Result<Asked, String> {
-    let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
-    let act = match text("do").as_str() {
-        "look" => Act::Look,
-        "start" => Act::Start,
-        "stop" => Act::Stop,
-        _ => return Err("do: look, start or stop".into()),
-    };
-    let mode = match act {
-        Act::Start => Some(
-            Mode::from_name(&text("mode"))
-                .ok_or("mode: merge or replace (what becomes of what is here)")?,
-        ),
-        _ => None,
-    };
-    let as_of = match text("as_of") {
-        d if d.is_empty() => None,
-        d if day_ok(&d) => Some(d),
-        _ => return Err("as_of: a day, written YYYY-MM-DD".into()),
-    };
-    let job = text("job");
-    if job.is_empty() && act != Act::Stop {
-        return Err(format!(
-            "job: the copy to restore ({SITE_JOB}, {})",
-            MACHINE_JOBS.join(", ")
-        ));
-    }
-    Ok(Asked {
-        act,
-        job,
-        machine: text("machine"),
-        mode,
-        as_of,
-    })
-}
 
 /// Whether `a` is done here (the site's backups, the library served with the Site
 /// Manager) rather than by a machine.
@@ -138,19 +39,18 @@ fn is_here(a: &Asked) -> Result<bool, String> {
     if a.job == SITE_JOB || (a.job.is_empty() && a.machine.is_empty()) {
         return Ok(true);
     }
-    if a.job == "recordings-voice" {
+    if a.job == VOICE_JOB {
         return Err(VOICE_REFUSED.into());
     }
-    if !a.job.is_empty() && !MACHINE_JOBS.contains(&a.job.as_str()) {
+    if !a.job.is_empty() && Part::of(&a.job).is_none() {
         return Err(format!(
-            "job: {} is no copy that can be restored ({SITE_JOB}, {})",
-            a.job,
-            MACHINE_JOBS.join(", ")
+            "job: {} is no copy that can be restored (site, library, recordings-…, settings-…)",
+            a.job
         ));
     }
     if a.machine.is_empty() {
         // (A library with no machine named: the one served with the Site Manager.)
-        if a.job == idn_cloud::backup::LIBRARY_JOB {
+        if a.job == LIBRARY_JOB {
             return Ok(true);
         }
         return Err(
@@ -176,12 +76,7 @@ fn machine_of(machines: &BTreeMap<String, String>, name: &str) -> Option<(String
 /// The item a machine is sent for `a`; `plan`: where the copy is, with the sign-in, for a
 /// look or a start (`None`: the machine uses the plan it holds).
 fn relay_body(a: &Asked, plan: Option<&Plan>) -> Value {
-    let mut r = match a.act {
-        Act::Look => json!({"do": "look", "job": a.job, "as_of": a.as_of}),
-        Act::Start => json!({"do": "start", "job": a.job,
-            "mode": a.mode.map(Mode::name), "as_of": a.as_of}),
-        Act::Stop => json!({"do": "stop"}),
-    };
+    let mut r = a.to_json();
     if a.act != Act::Stop
         && let Some(p) = plan
     {
@@ -307,7 +202,10 @@ fn event_of(
 
 /// `cloud.restore` for the status: `{"site": the one here, "machines": {folder: that
 /// machine's restore}}`, only machines that say one.
-fn status_of<'a>(site: Value, machines: impl Iterator<Item = (String, &'a Value)>) -> Value {
+pub(super) fn status_of<'a>(
+    site: Value,
+    machines: impl Iterator<Item = (String, &'a Value)>,
+) -> Value {
     let m: serde_json::Map<String, Value> = machines
         .filter_map(|(folder, answer)| {
             let r = answer.get("restore").filter(|r| r.is_object())?;
@@ -317,189 +215,22 @@ fn status_of<'a>(site: Value, machines: impl Iterator<Item = (String, &'a Value)
     json!({ "site": site, "machines": m })
 }
 
-/// The restore `ask` of job `job` here (`act` look or start, begun at `started`), into
-/// the open `library` when it is one's: its `last` as the status says it. `stop` ends it
-/// promptly.
-#[allow(clippy::too_many_arguments)]
-fn run_here(
-    work: &Path,
-    ask: &Ask,
-    job: &str,
-    library: Option<&LibraryServer>,
-    act: Act,
-    started: u64,
-    stop: &AtomicBool,
-    progress: &Mutex<Progress>,
-) -> Value {
-    let mut last = json!({"do": act.name(), "job": job,
-        "mode": (act == Act::Start).then(|| ask.mode.name()), "as_of": ask.as_of,
-        "started": started, "ended": 0, "stopped": false, "error": "", "preview": null,
-        "days": null, "done": null});
-    let (library_host, plain);
-    let r = match act {
-        Act::Look => idn_cloud::restore::look(work, ask, stop).map(|(p, days)| {
-            last["preview"] = p.to_json();
-            last["days"] = json!(days);
-        }),
-        _ => idn_cloud::restore::run(
-            work,
-            ask,
-            match library {
-                Some(l) => {
-                    library_host = LibraryHost::new(l, "cloud restore");
-                    &library_host
-                }
-                None => {
-                    plain = Plain::new(&ask.target);
-                    &plain
-                }
-            },
-            stop,
-            &mut |p: &Progress| {
-                *progress.lock_ok() = p.clone();
-            },
-        )
-        .map(|d| {
-            last["preview"] = d.preview.to_json();
-            last["stopped"] = json!(d.stopped);
-            last["done"] = d.to_json();
-        }),
-    };
-    if let Err(e) = r {
-        if e.kind() == io::ErrorKind::Interrupted || stop.load(Ordering::Relaxed) {
-            last["stopped"] = json!(true);
-        } else {
-            last["error"] = json!(ask.remote.hide(&e.to_string()));
-        }
-    }
-    let _ = std::fs::remove_dir_all(work);
-    last["ended"] = json!(idn_common::epoch::secs());
-    last
-}
-
-/// A restore here and the last one's `last`, and the hold on the copy of the site's
-/// backups.
-pub(super) struct Restoring {
-    run: Option<Run>,
-    last: Option<Value>,
-    /// Set while a restore of the site's backups runs: the copy of that folder waits.
-    pub(super) hold: Arc<AtomicBool>,
-    /// When this Site Manager started (Unix seconds): a machine's restore that ended
-    /// before it, first heard of since, is not said.
-    pub(super) since: u64,
-}
-
-impl Default for Restoring {
-    fn default() -> Self {
-        Restoring {
-            run: None,
-            last: None,
-            hold: Arc::default(),
-            since: idn_common::epoch::secs(),
-        }
-    }
-}
-
-/// A restore running here.
-struct Run {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    act: Act,
-    job: String,
-    mode: Option<Mode>,
-    as_of: Option<String>,
-    started: u64,
-    progress: Arc<Mutex<Progress>>,
-    done: Arc<Mutex<Option<Value>>>,
-}
-
-/// The hold on the copy of the site's backups, let go of when dropped.
-struct Held(Arc<AtomicBool>);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
-    }
-}
-
-/// Before the copy of the site's backups runs (the backup's own thread): waits while a
-/// restore of that folder runs.
-pub(super) fn wait_while_held(hold: &AtomicBool) {
-    while hold.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
-/// A restore told to stop ([`Restoring::stop`]), still ending.
-pub(super) struct RestoreStopping(Option<std::thread::JoinHandle<()>>);
-
-impl RestoreStopping {
-    /// Waits up to `most` for its end: whether it ended.
-    pub(super) fn wait_for(mut self, most: Duration) -> bool {
-        let end = std::time::Instant::now() + most;
-        loop {
-            let finished = match self.0.as_ref() {
-                None => return true,
-                Some(t) => t.is_finished(),
-            };
-            if finished {
-                if let Some(t) = self.0.take() {
-                    let _ = t.join();
-                }
-                return true;
-            }
-            if std::time::Instant::now() >= end {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Restoring {
-    /// One that ended: its `last` taken.
-    fn settle(&mut self) {
-        let ended = self
-            .run
-            .as_ref()
-            .is_some_and(|r| r.thread.as_ref().is_none_or(|t| t.is_finished()));
-        if !ended {
-            return;
-        }
-        if let Some(mut r) = self.run.take() {
-            if let Some(t) = r.thread.take() {
-                let _ = t.join();
-            }
-            if let Some(l) = r.done.lock_ok().take() {
-                self.last = Some(l);
-            }
-        }
-    }
-
-    /// The one running told to stop (the Site Manager stopping), not waited for.
-    pub(super) fn stop(&mut self) -> Option<RestoreStopping> {
-        let mut r = self.run.take()?;
-        r.stop.store(true, Ordering::Relaxed);
-        Some(RestoreStopping(r.thread.take()))
-    }
-}
-
 impl State {
     /// `cloud_backup_restore {do, job, machine?, mode?, as_of?}` (admins): a copy looked at
     /// or restored (or that stopped), here for the site's backups, else by the machine:
     /// `{"ok": true, "restore": {running, last}}`.
     pub(crate) fn cloud_backup_restore(&self, v: &Value) -> Result<Value, String> {
-        let a = parse(v)?;
+        let a = Asked::parse(v)?;
         let here = is_here(&a)?;
-        let s = load(&self.dir, self.log_name.as_deref());
+        let s = self.cloud_settings();
         if a.act != Act::Stop && s.sealed.is_empty() {
-            return Err("no remote set (cloud_backup's remote, or a Google Drive sign-in)".into());
+            return Err(NO_REMOTE.into());
         }
-        if self.cloud.lock_ok().stopped {
+        if self.cloud.running.lock_ok().stopped {
             return Err("the Site Manager is stopping".into());
         }
         if here {
-            self.restore_here(&s, a)
+            self.restore_here(&s, &a)
         } else {
             self.restore_on_machine(&s, &a)
         }
@@ -534,22 +265,18 @@ impl State {
                 .remote_of(s)
                 .ok()
                 .flatten()
-                .map(|r| plan_with(s, r, folder.clone())),
+                .map(|r| s.plan(r, folder.clone())),
         };
         let answer = relay(link.as_ref(), &fp, &relay_body(a, plan.as_ref()))?;
         let news = {
-            let mut c = self.cloud.lock_ok();
-            let since = c.restore.since;
+            let mut c = self.cloud.running.lock_ok();
+            let since = c.since;
             let m = c.machines.entry(fp.clone()).or_default();
             take_answer(m, answer.clone());
             let news = restore_news(&mut m.restore_seen, since, &m.answer);
             // (Followed soon while it runs.)
             if restore_running(&answer) {
-                let now = idn_common::epoch::secs();
-                let at = now + ASK_WHILE_RESTORING;
-                if c.ask_at <= now || c.ask_at > at {
-                    c.ask_at = at;
-                }
+                c.follow_restore();
             }
             news
         };
@@ -575,20 +302,17 @@ impl State {
         }
     }
 
-    /// `a` for the site's backups, here.
-    fn restore_here(&self, s: &Settings, a: Asked) -> Result<Value, String> {
+    /// `a` for the site's backups, or the library served here.
+    fn restore_here(&self, s: &Settings, a: &Asked) -> Result<Value, String> {
+        let runner = &self.cloud.runner;
+        let state = || Ok(json!({"ok": true, "restore": runner.restore_state()}));
         if a.act == Act::Stop {
-            let mut c = self.cloud.lock_ok();
-            c.restore.settle();
-            if let Some(r) = &c.restore.run {
-                r.stop.store(true, Ordering::Relaxed);
-            }
-            let st = self.restore_site_state(&mut c.restore);
-            return Ok(json!({"ok": true, "restore": st}));
+            runner.stop_restore(ANSWER_WAIT);
+            return state();
         }
-        let of_library = a.job == idn_cloud::backup::LIBRARY_JOB;
+        let of_library = a.job == LIBRARY_JOB;
         let library = match of_library {
-            true => Some(served_library(&self.dir).ok_or(
+            true => Some(self.served_library().ok_or(
                 "no library is served with this Site Manager (a machine's library: name the \
                  machine)",
             )?),
@@ -612,125 +336,18 @@ impl State {
         } else {
             return Err("machine: a Site Manager's folder's name in the remote".into());
         };
-        let remote = self
-            .remote_of(s)?
-            .ok_or("no remote set (cloud_backup's remote, or a Google Drive sign-in)")?;
-        let job = match &library {
-            Some(l) => Job {
-                name: idn_cloud::backup::LIBRARY_JOB.into(),
-                source: l.dir().to_owned(),
-                // (With the recordings being made, left as they are.)
-                exclude: idn_cloud::LIBRARY_EXCLUDE
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .chain(idn_cloud::restore::library_skips(l))
-                    .collect(),
-            },
-            None => site_job(self.backups_folder()),
+        let remote = self.remote_of(s)?.ok_or(NO_REMOTE)?;
+        let folder = match &library {
+            Some(l) => Folder::library(l.dir().to_owned()),
+            None => Folder::site(self.backups_folder()),
         };
-        let plan = Plan {
-            folder: s.folder.clone(),
-            machine,
-            ..Default::default()
+        let from = Source {
+            plan: s.plan(remote, machine),
+            job: folder.job,
+            library,
+            kept_plan: true,
         };
-        let folder = idn_cloud::backup::job_folders(std::slice::from_ref(&job))
-            .pop()
-            .unwrap_or_else(|| job.name.clone());
-        let ask = Ask {
-            remote,
-            base: plan.job_path(&folder),
-            target: job.source.clone(),
-            exclude: job.exclude.clone(),
-            mode: a.mode.unwrap_or(Mode::Merge),
-            as_of: a.as_of.clone(),
-            limit: s.limit.clone(),
-            owed: Some(idn_cloud::restore::owed_file(&self.dir, &job.name)),
-        };
-        let mut c = self.cloud.lock_ok();
-        if c.stopped {
-            return Err("the Site Manager is stopping".into());
-        }
-        c.restore.settle();
-        if c.restore.run.is_some() {
-            return Err("a restore is running here (the status's cloud.restore.site)".into());
-        }
-        let copying = c.backup.as_ref().is_some_and(|(_, b)| {
-            b.status()["jobs"].as_array().is_some_and(|j| {
-                j.iter()
-                    .any(|j| j["name"] == job.name.as_str() && j["running"] == true)
-            })
-        });
-        if a.act == Act::Start && copying {
-            return Err(format!(
-                "{} being copied to the cloud: start the restore once that ends",
-                if of_library {
-                    "the library is"
-                } else {
-                    "the site's backups are"
-                }
-            ));
-        }
-        // (Held from here: the copy of the folder waits until the thread lets go.)
-        let held = (a.act == Act::Start).then(|| {
-            c.restore.hold.store(true, Ordering::Relaxed);
-            Held(c.restore.hold.clone())
-        });
-        let started = idn_common::epoch::secs();
-        let stop = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new(Progress::default()));
-        let done = Arc::new(Mutex::new(None));
-        let thread = {
-            let (stop, progress, done) = (stop.clone(), progress.clone(), done.clone());
-            let dir = self.dir.clone();
-            let log_name = self.log_name.clone();
-            let events = self.watch.events.clone();
-            let (act, job_name) = (a.act, job.name.clone());
-            std::thread::Builder::new()
-                .name("idn-cloud-restore".into())
-                .spawn(move || {
-                    let _held = held;
-                    let last = run_here(
-                        &dir.join(RESTORE_WORK),
-                        &ask,
-                        &job_name,
-                        library.as_deref(),
-                        act,
-                        started,
-                        &stop,
-                        &progress,
-                    );
-                    let r = serde_json::to_vec_pretty(&last)
-                        .map_err(io::Error::other)
-                        .and_then(|b| {
-                            idn_common::fsutil::write_private(&dir.join(RESTORE_FILE), &b)
-                        });
-                    match r {
-                        Ok(()) => crate::files::changed(&dir),
-                        Err(e) => crate::link::server::log_as(
-                            log_name.as_deref(),
-                            &format!("cloud backup: {RESTORE_FILE}: {e}"),
-                        ),
-                    }
-                    if let Some((name, level, text, fields)) = event_of(&last, "", "") {
-                        events.emit(name, level, &text, fields);
-                    }
-                    *done.lock_ok() = Some(last);
-                })
-                .map_err(|e| format!("the restore couldn't start: {e}"))?
-        };
-        c.restore.run = Some(Run {
-            stop,
-            thread: Some(thread),
-            act: a.act,
-            job: job.name.clone(),
-            mode: a.mode,
-            as_of: a.as_of.clone(),
-            started,
-            progress,
-            done,
-        });
-        let st = self.restore_site_state(&mut c.restore);
-        drop(c);
+        runner.restore(a, from)?;
         self.log(&format!(
             "cloud backup: a restore {} of {} began{}",
             a.act.name(),
@@ -739,124 +356,47 @@ impl State {
             } else {
                 "the site's backups"
             },
-            a.mode
+            a.act
+                .mode()
                 .map(|m| format!(" ({})", m.name()))
                 .unwrap_or_default()
         ));
-        Ok(json!({"ok": true, "restore": st}))
-    }
-
-    /// The restore here for the status: `{running: null | {do, job, mode, as_of, started,
-    /// bytes, file}, last}`.
-    pub(super) fn restore_site_state(&self, r: &mut Restoring) -> Value {
-        r.settle();
-        let last = r
-            .last
-            .get_or_insert_with(|| {
-                idn_common::fsutil::load_json::<Value>(&self.dir.join(RESTORE_FILE))
-                    .ok()
-                    .flatten()
-                    .unwrap_or(Value::Null)
-            })
-            .clone();
-        let running = r.run.as_ref().map(|r| {
-            let p = r.progress.lock_ok().clone();
-            json!({"do": r.act.name(), "job": r.job, "mode": r.mode.map(Mode::name),
-                "as_of": r.as_of, "started": r.started, "bytes": p.bytes, "file": p.file})
-        });
-        json!({ "running": running, "last": last })
-    }
-
-    /// `cloud.restore` for the status (`members`: the site's machines, revoked ones left
-    /// out).
-    pub(super) fn restore_state(
-        &self,
-        c: &mut Running,
-        s: &Settings,
-        members: &BTreeMap<String, bool>,
-    ) -> Value {
-        let site = self.restore_site_state(&mut c.restore);
-        let machines = c
-            .machines
-            .iter()
-            .filter(|(fp, _)| members.contains_key(*fp))
-            .map(|(fp, m)| {
-                let folder = s.machines.get(fp).cloned().unwrap_or_else(|| fp.clone());
-                (folder, &m.answer)
-            });
-        status_of(site, machines)
+        state()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
-
-    fn put(dir: &Path, rel: &str, body: &str, modified: u64) {
-        let p = dir.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, body).unwrap();
-        let f = std::fs::File::options().write(true).open(&p).unwrap();
-        f.set_modified(UNIX_EPOCH + Duration::from_secs(modified))
-            .unwrap();
-    }
-
-    /// 2030-01-02 00:00:00, in seconds.
-    const JAN2: u64 = 21_916 * 86_400;
 
     #[test]
-    fn a_restore_is_asked_plainly() {
-        let a = parse(
-            &json!({"do": "start", "job": "library", "machine": "Stage PC (3fa9c1)",
-            "mode": "replace", "as_of": "2030-01-02"}),
-        )
-        .unwrap();
+    fn a_restore_is_done_here_or_by_its_machine() {
+        let here = |v: Value| is_here(&Asked::parse(&v).unwrap());
         assert_eq!(
-            (a.act, a.mode, a.as_of.as_deref()),
-            (Act::Start, Some(Mode::Replace), Some("2030-01-02"))
-        );
-        assert_eq!(is_here(&a), Ok(false));
-        // A start says what becomes of what is here: no mode, no start.
-        assert!(parse(&json!({"do": "start", "job": "site"})).is_err());
-        assert!(
-            parse(&json!({"do": "start", "job": "site", "mode": "both"}))
-                .unwrap_err()
-                .starts_with("mode:")
-        );
-        assert!(parse(&json!({"do": "go", "job": "site"})).is_err());
-        assert!(
-            parse(&json!({"do": "look"}))
-                .unwrap_err()
-                .starts_with("job:")
-        );
-        for bad in ["last week", "2030-13-01", "2030-1-2", "20300102"] {
-            assert!(
-                parse(&json!({"do": "look", "job": "site", "as_of": bad})).is_err(),
-                "{bad}"
-            );
-        }
-        // A look needs no mode; the site's backups are here.
-        let a = parse(&json!({"do": "look", "job": "site", "as_of": ""})).unwrap();
-        assert_eq!((a.mode, a.as_of.clone()), (None, None));
-        assert_eq!(is_here(&a), Ok(true));
-        assert_eq!(is_here(&parse(&json!({"do": "stop"})).unwrap()), Ok(true));
-        assert_eq!(
-            is_here(&parse(&json!({"do": "stop", "machine": "ab"})).unwrap()),
+            here(
+                json!({"do": "start", "job": "library", "machine": "Stage PC (3fa9c1)",
+                "mode": "replace", "as_of": "2030-01-02"})
+            ),
             Ok(false)
         );
+        // The site's backups are here.
+        assert_eq!(here(json!({"do": "look", "job": "site"})), Ok(true));
+        assert_eq!(here(json!({"do": "stop"})), Ok(true));
+        assert_eq!(here(json!({"do": "stop", "machine": "ab"})), Ok(false));
         // Voice's recordings: with the site; a machine's job needs the machine.
-        let e = is_here(&parse(&json!({"do": "look", "job": "recordings-voice"})).unwrap());
-        assert!(e.unwrap_err().contains("restore of the site"));
-        let e = is_here(&parse(&json!({"do": "look", "job": "recordings-desk"})).unwrap());
-        assert!(e.unwrap_err().starts_with("machine:"));
+        let e = here(json!({"do": "look", "job": "recordings-voice"})).unwrap_err();
+        assert!(e.contains("restore of the site"), "{e}");
+        let e = here(json!({"do": "look", "job": "recordings-desk"})).unwrap_err();
+        assert!(e.starts_with("machine:"), "{e}");
+        // Whatever folder a program says it has; the machine's Node knows which.
+        for job in ["recordings-extra", "settings-switcher"] {
+            let v = json!({"do": "look", "job": job, "machine": "ab"});
+            assert_eq!(here(v), Ok(false), "{job}");
+        }
         // A library with no machine: the one served with the Site Manager.
-        assert_eq!(
-            is_here(&parse(&json!({"do": "look", "job": "library"})).unwrap()),
-            Ok(true)
-        );
-        let e = is_here(&parse(&json!({"do": "look", "job": "x", "machine": "ab"})).unwrap());
-        assert!(e.unwrap_err().contains("no copy that can be restored"));
+        assert_eq!(here(json!({"do": "look", "job": "library"})), Ok(true));
+        let e = here(json!({"do": "look", "job": "x", "machine": "ab"})).unwrap_err();
+        assert!(e.contains("no copy that can be restored"), "{e}");
     }
 
     #[test]
@@ -873,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_machine_is_sent_the_restore_as_written() {
-        let body = |v: Value| relay_body(&parse(&v).unwrap(), None);
+        let body = |v: Value| relay_body(&Asked::parse(&v).unwrap(), None);
         assert_eq!(
             body(json!({"do": "look", "job": "library", "machine": "ab"})),
             json!({"restore": {"do": "look", "job": "library", "as_of": null}})
@@ -900,8 +440,7 @@ mod tests {
             "bucket": "copies", "path": "", "access_key": "AKIAEXAMPLEKEY7890",
             "secret_key": "s3-secret-example-0123456789"});
         let s = Settings::from_json(&json!({"folder": "Church"}));
-        let plan = plan_with(
-            &s,
+        let plan = s.plan(
             Remote::from_json(&remote).unwrap(),
             "Stage PC (3fa9c1)".into(),
         );
@@ -909,13 +448,13 @@ mod tests {
             json!({"do": "look", "job": "library", "machine": "ab"}),
             json!({"do": "start", "job": "library", "machine": "ab", "mode": "merge"}),
         ] {
-            let sent = relay_body(&parse(&v).unwrap(), Some(&plan));
+            let sent = relay_body(&Asked::parse(&v).unwrap(), Some(&plan));
             assert_eq!(
                 Plan::from_json(&sent["restore"]["plan"]).as_ref(),
                 Ok(&plan)
             );
         }
-        let stop = parse(&json!({"do": "stop", "job": "library", "machine": "ab"})).unwrap();
+        let stop = Asked::parse(&json!({"do": "stop", "job": "library", "machine": "ab"})).unwrap();
         assert_eq!(
             relay_body(&stop, Some(&plan)),
             json!({"restore": {"do": "stop"}})
@@ -1072,267 +611,5 @@ mod tests {
             ["Stage PC (3fa9c1)"]
         );
         assert_eq!(st["machines"]["Stage PC (3fa9c1)"], a["restore"]);
-    }
-
-    /// The library served here restored from its copy: a file missing here comes in as
-    /// an item of the open library.
-    #[test]
-    fn the_library_served_here_merged_from_its_copy() {
-        let d = idn_common::testing::TempDir::new("idn-sm-restore-library");
-        let dir = d.join("library");
-        put(&dir, "a/here.wav", "here", JAN2);
-        let library = LibraryServer::open(&dir, "Lib").unwrap();
-        let dest = d.join("dest");
-        let base = "IDN/library/Office (aaaaaa)";
-        put(&dest.join(base), "current/a/here.wav", "here", JAN2);
-        put(&dest.join(base), "current/a/lost.wav", "lost!", JAN2 - 10);
-        put(&dest.join(base), "current/.library/facts.json", "{}", JAN2);
-        let ask = Ask {
-            remote: Remote::Folder {
-                path: dest.to_string_lossy().into_owned(),
-                mount: None,
-                create: false,
-            },
-            base: base.into(),
-            target: dir.clone(),
-            exclude: idn_cloud::restore::library_skips(&library),
-            mode: Mode::Merge,
-            as_of: None,
-            limit: String::new(),
-            owed: None,
-        };
-        let (stop, progress) = (AtomicBool::new(false), Mutex::new(Progress::default()));
-        let last = run_here(
-            &d.join("work"),
-            &ask,
-            "library",
-            Some(&library),
-            Act::Start,
-            7,
-            &stop,
-            &progress,
-        );
-        assert_eq!(last["error"], "", "{last}");
-        assert_eq!(last["done"]["fetched"], 1, "{last}");
-        // (Looked at when the restore ended: an item at once.)
-        assert!(library.id_of("a/lost.wav").is_some());
-        // (The library's own folder in the copy is not fetched.)
-        assert!(!dir.join(".library/facts.json").exists());
-    }
-
-    /// The site's backups' copy (`BASE/current`, a day's `removed`) and a folder here.
-    fn site_copy(d: &Path) -> (Ask, PathBuf) {
-        let dest = d.join("dest");
-        let base = "IDN/site/Office (aaaaaa)";
-        let b = dest.join(base);
-        put(&b, "current/site-backup-a.idnsite", "one", JAN2 - 10);
-        put(
-            &b,
-            "current/site-backup-b.idnsite",
-            "two!!",
-            JAN2 + 2 * 86_400,
-        );
-        put(
-            &b,
-            "removed/2030-01-04/030405/site-backup-b.idnsite",
-            "2",
-            JAN2 - 20,
-        );
-        let target = d.join("backups");
-        put(&target, "site-backup-b.idnsite", "mine!", JAN2 + 9 * 86_400);
-        put(&target, "site-backup-c.idnsite", "c", JAN2 + 9 * 86_400);
-        let job = site_job(target.clone());
-        let ask = Ask {
-            remote: Remote::Folder {
-                path: dest.to_string_lossy().into_owned(),
-                mount: None,
-                create: false,
-            },
-            base: base.into(),
-            target: target.clone(),
-            exclude: job.exclude,
-            mode: Mode::Merge,
-            as_of: None,
-            limit: String::new(),
-            owed: None,
-        };
-        (ask, target)
-    }
-
-    #[test]
-    fn the_site_backups_looked_at_and_merged_here() {
-        let d = idn_common::testing::TempDir::new("idn-sm-cloud-restore-merge");
-        let (ask, target) = site_copy(&d);
-        let stop = AtomicBool::new(false);
-        let progress = Mutex::new(Progress::default());
-        let work = d.join(RESTORE_WORK);
-        let last = run_here(&work, &ask, SITE_JOB, None, Act::Look, 7, &stop, &progress);
-        assert_eq!(last["error"], "", "{last}");
-        assert_eq!(
-            (last["do"].as_str(), last["mode"].is_null()),
-            (Some("look"), true)
-        );
-        let p = &last["preview"];
-        assert_eq!(
-            (
-                &p["copy_files"],
-                &p["here_files"],
-                &p["missing"],
-                &p["differing"],
-                &p["only_here"]
-            ),
-            (&json!(2), &json!(2), &json!(1), &json!(1), &json!(1))
-        );
-        assert_eq!(last["days"], json!(["2030-01-03"]));
-        assert!(last["ended"].as_u64().unwrap() > 0);
-        // A look changes nothing; it is no restore to say.
-        assert!(!target.join("site-backup-a.idnsite").exists());
-        assert!(event_of(&last, "", "").is_none());
-        // Merged: the missing one fetched, the differing one beside the one here.
-        let last = run_here(&work, &ask, SITE_JOB, None, Act::Start, 7, &stop, &progress);
-        assert_eq!(last["error"], "", "{last}");
-        assert_eq!(last["mode"], "merge");
-        assert_eq!(last["done"]["fetched"], 2);
-        assert_eq!(
-            std::fs::read_to_string(target.join("site-backup-a.idnsite")).unwrap(),
-            "one"
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.join("site-backup-b.idnsite")).unwrap(),
-            "mine!"
-        );
-        assert_eq!(
-            std::fs::read_to_string(target.join("site-backup-b (2).idnsite")).unwrap(),
-            "two!!"
-        );
-        assert!(!work.exists());
-        assert!(progress.lock_ok().bytes >= 8);
-        let (name, _, _, f) = event_of(&last, "", "").unwrap();
-        assert_eq!(name, "cloud_backup_restored");
-        assert_eq!(
-            (f["machine"].as_str(), f["beside_count"].as_u64()),
-            (Some(""), Some(1))
-        );
-    }
-
-    #[test]
-    fn the_site_backups_replaced_here_keep_what_they_replace() {
-        let d = idn_common::testing::TempDir::new("idn-sm-cloud-restore-replace");
-        let (mut ask, target) = site_copy(&d);
-        ask.mode = Mode::Replace;
-        ask.as_of = Some("2030-01-02".into());
-        let stop = AtomicBool::new(false);
-        let progress = Mutex::new(Progress::default());
-        let last = run_here(
-            &d.join(RESTORE_WORK),
-            &ask,
-            SITE_JOB,
-            None,
-            Act::Start,
-            7,
-            &stop,
-            &progress,
-        );
-        assert_eq!(last["error"], "", "{last}");
-        assert_eq!(last["done"]["aside"], 2);
-        // As of the end of the 2nd: the b of then.
-        assert_eq!(
-            std::fs::read_to_string(target.join("site-backup-b.idnsite")).unwrap(),
-            "2"
-        );
-        assert!(!target.join("site-backup-c.idnsite").exists());
-        // What it replaced: kept aside, which the next look leaves out.
-        assert!(target.join(REPLACED_DIR).is_dir());
-        ask.mode = Mode::Merge;
-        let last = run_here(
-            &d.join(RESTORE_WORK),
-            &ask,
-            SITE_JOB,
-            None,
-            Act::Look,
-            7,
-            &stop,
-            &progress,
-        );
-        assert_eq!(last["preview"]["only_here"], 0, "{last}");
-        assert_eq!(last["preview"]["same"], 2, "{last}");
-    }
-
-    #[test]
-    fn a_restore_here_that_cant_be_done_says_why() {
-        let d = idn_common::testing::TempDir::new("idn-sm-cloud-restore-none");
-        let (mut ask, _) = site_copy(&d);
-        ask.base = "IDN/site/Other (bbbbbb)".into();
-        let stop = AtomicBool::new(false);
-        let progress = Mutex::new(Progress::default());
-        let last = run_here(
-            &d.join(RESTORE_WORK),
-            &ask,
-            SITE_JOB,
-            None,
-            Act::Start,
-            7,
-            &stop,
-            &progress,
-        );
-        assert!(
-            last["error"].as_str().unwrap().contains("no copy"),
-            "{last}"
-        );
-        let (name, level, _, _) = event_of(&last, "", "").unwrap();
-        assert_eq!((name, level), ("cloud_backup_restore_failed", "error"));
-        // Stopped before it began: stopped, not said.
-        ask.base = "IDN/site/Office (aaaaaa)".into();
-        stop.store(true, Ordering::Relaxed);
-        let last = run_here(
-            &d.join(RESTORE_WORK),
-            &ask,
-            SITE_JOB,
-            None,
-            Act::Start,
-            7,
-            &stop,
-            &progress,
-        );
-        assert_eq!(last["stopped"], true, "{last}");
-        assert!(event_of(&last, "", "").is_none());
-    }
-
-    #[test]
-    fn the_hold_on_the_copy_is_let_go_of() {
-        let hold = Arc::new(AtomicBool::new(true));
-        let h = Held(hold.clone());
-        let waiter = {
-            let hold = hold.clone();
-            std::thread::spawn(move || wait_while_held(&hold))
-        };
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(!waiter.is_finished());
-        drop(h);
-        waiter.join().unwrap();
-        assert!(!hold.load(Ordering::Relaxed));
-        // Stopping one that runs ends it.
-        let mut r = Restoring::default();
-        assert!(r.stop().is_none());
-        let stop = Arc::new(AtomicBool::new(false));
-        let s = stop.clone();
-        let t = std::thread::spawn(move || {
-            while !s.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        r.run = Some(Run {
-            stop: stop.clone(),
-            thread: Some(t),
-            act: Act::Start,
-            job: SITE_JOB.into(),
-            mode: Some(Mode::Merge),
-            as_of: None,
-            started: 1,
-            progress: Default::default(),
-            done: Default::default(),
-        });
-        assert!(r.stop().unwrap().wait_for(Duration::from_secs(5)));
-        assert!(stop.load(Ordering::Relaxed));
     }
 }

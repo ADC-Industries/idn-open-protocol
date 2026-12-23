@@ -131,7 +131,7 @@ fn a_receiver_through_the_ring_wants_samples_only_there() {
 fn a_receiver_here_keeps_the_ring_beside_one_the_gpu_encodes_for() {
     use idn_open_protocol::gpu::{GpuPicture, open_device, slot_layout};
     let Some(hand) = open_device("test", false) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let publisher = Publisher::new(PublisherConfig {
@@ -232,7 +232,7 @@ fn an_idle_recorder_on_the_gpu_gets_no_empty_pictures() {
     use idn_open_protocol::gpu::{GpuPicture, open_device, slot_layout};
     use std::sync::atomic::AtomicUsize;
     let Some(hand) = open_device("test", false) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let publisher = Publisher::new(PublisherConfig {
@@ -311,7 +311,7 @@ fn a_picture_on_the_gpu_with_its_compressed_one_keeps_its_gpu_picture() {
     use idn_open_protocol::gpu::{GpuPicture, open_device, slot_layout};
     use std::sync::atomic::AtomicUsize;
     let Some(hand) = open_device("test", false) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let publisher = Publisher::new(PublisherConfig {

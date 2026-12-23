@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn decoded_planes_are_made_planar_on_the_gpu_as_on_the_cpu() {
         let Some(hand) = idn_open_protocol::gpu::open_device("gpu_convert test", false) else {
-            eprintln!("no GPU here: not tested");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         use wgpu::TextureFormat::{R8Unorm, Rg8Unorm, Rgba8Unorm};

@@ -63,6 +63,7 @@ impl Sender {
             cfg.link = None;
         }
         let color_info = cfg.color.ndi_color_info();
+        let color = Arc::new(Mutex::new(cfg.color.clone()));
         let clients: Arc<Mutex<Vec<ClientSlot>>> = Default::default();
         let tally_hub: Arc<TallyHub> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
@@ -122,7 +123,7 @@ impl Sender {
                 cache.clone(),
                 totals.clone(),
             );
-            let identify_in = identify_in.clone();
+            let (identify_in, color) = (identify_in.clone(), color.clone());
             let by_ip: Arc<Mutex<BTreeMap<IpAddr, usize>>> = Default::default();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -194,6 +195,7 @@ impl Sender {
                         link: Mutex::new(link.as_ref().map(|l| l.conn.clone())),
                         tally_hub: tally_hub.clone(),
                         identify_in: identify_in.clone(),
+                        color: color.clone(),
                         ..Default::default()
                     });
                     tally_hub.join(&shared);
@@ -269,6 +271,7 @@ impl Sender {
             stop,
             departing,
             color_info: Mutex::new(color_info),
+            color,
             metadata,
             identify_in,
             identify_out: std::sync::OnceLock::new(),

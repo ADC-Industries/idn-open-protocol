@@ -18,7 +18,7 @@ fn make(path: &Path, args: &[&str]) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        println!("no ffmpeg (or encoder) here: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg (or encoder) here");
     }
     ok
 }
@@ -629,7 +629,7 @@ fn a_file_that_cant_be_finished_is_a_failed_conversion() {
     std::fs::write(&probe_file, b"x").unwrap();
     locked(&probe_file).unwrap();
     if std::fs::File::open(&probe_file).is_ok() {
-        println!("files without permissions open here (root): skipped");
+        idn_common::testing::skip("host", "files without permissions open here (root)");
         let _ = std::fs::remove_dir_all(&d);
         return;
     }

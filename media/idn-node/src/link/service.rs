@@ -22,6 +22,7 @@
 //! off Windows, `session/worker.token`. The link's site is a slot under `sites/` with the
 //! Node's one `device.key` ([`crate::link::sites`]).
 
+use crate::cloud::CloudCopy;
 use crate::link::client::{LinkClient, LinkConfig};
 use crate::link::modules::Supervisor;
 use crate::link::sites::SiteStore;
@@ -229,7 +230,8 @@ fn say(m: &str) {
 /// local MQTT endpoint (when on) and the local API on `listen` (`None`: no local API),
 /// their files in the Node's state folder `state`. `name`: the Node's name. `service`:
 /// the Node runs as the machine's service (updates stop and start it so; on Windows the
-/// desktop worker is kept running).
+/// desktop worker is kept running). `cloud`: the Node's part of the site's cloud backup,
+/// which runs with the modules.
 ///
 /// Started on a thread of its own: the Node's endpoint takes its programs meanwhile. The
 /// link's start opens its outbox database and writes the API's tokens; on a busy disk that
@@ -242,6 +244,7 @@ pub fn start(
     name: Option<String>,
     listen: Option<SocketAddr>,
     service: bool,
+    cloud: Arc<CloudCopy>,
 ) -> io::Result<Running> {
     if let Some(a) = listen {
         check_listen(a)?;
@@ -264,7 +267,7 @@ pub fn start(
     std::thread::Builder::new()
         .name("idn-link-start".into())
         .spawn(move || {
-            let r = start_now(&state, sites, name, listen, service);
+            let r = start_now(&state, sites, name, listen, service, cloud);
             let mut g = to.lock_ok();
             match r {
                 Ok(s) if !g.stopped => g.started = Some(s),
@@ -286,6 +289,7 @@ fn start_now(
     name: Option<String>,
     listen: Option<SocketAddr>,
     service: bool,
+    cloud: Arc<CloudCopy>,
 ) -> io::Result<Started> {
     let node = LinkClient::start(LinkConfig {
         state_dir: state.to_owned(),
@@ -337,7 +341,7 @@ fn start_now(
     }
     // The modules, restarted when their settings change; their commands taken first, the
     // rest to the local API.
-    let sup = Supervisor::start_as(node.clone(), state.to_owned(), service);
+    let sup = Supervisor::start_as(node.clone(), state.to_owned(), service, cloud);
     sup.remote().set_interactive(interactive(service));
     // Remote support over the trust connection too, for a machine with no link
     // (idn-site-manager.md §SM.10.7).

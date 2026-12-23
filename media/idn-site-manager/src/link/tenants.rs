@@ -193,7 +193,13 @@ impl Tenants {
             kept.stopping = true;
             kept.by_host.values().map(|t| t.sm.clone()).collect()
         };
-        futures::future::join_all(all.iter().map(|sm| sm.shutdown())).await;
+        // (Each a task of its own: one that blocks holds up neither the others nor the
+        // caller's clock.)
+        futures::future::join_all(
+            all.into_iter()
+                .map(|sm| tokio::spawn(async move { sm.shutdown().await })),
+        )
+        .await;
     }
 
     /// The one router for every tenant: `/healthz` answered here for any host (a

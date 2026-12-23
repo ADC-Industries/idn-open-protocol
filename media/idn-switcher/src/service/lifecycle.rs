@@ -62,6 +62,7 @@ impl Service {
         let events = idn_web::problems::Events::new();
         if let Some(n) = &node {
             events.log.to_node(n.clone());
+            tell_folders(n, &dir);
         }
         let streams = Arc::new(Streams::make(&sw, &mk, events.clone()));
         let media = Media::make(&sw, &cfg, mk);
@@ -567,6 +568,7 @@ impl Service {
         if !self.sw.attach_node(node.clone()) {
             return false;
         }
+        tell_folders(&node, &self.folder());
         self.events.log.to_node(node);
         // (The program's sound kept as the routed one: possible from now on.)
         self.place_waiting();

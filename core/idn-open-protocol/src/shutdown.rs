@@ -438,10 +438,14 @@ mod tests {
     /// (Not an empty function: in an optimised test build, where nothing installs the
     /// pipe, [`on_signal`] comes down to a bare return, and the two were made one
     /// function with one address: the test took the application's handler for ours.)
+    /// (And what it stores is read by the test: a store nothing reads was dropped as well,
+    /// and the two were one function again.)
     extern "C" fn apps_own(sig: libc::c_int) {
-        static SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-        SEEN.store(sig, Ordering::Relaxed);
+        SEEN.store(std::hint::black_box(sig), Ordering::Relaxed);
     }
+
+    /// The signal [`apps_own`] last got.
+    static SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
     fn handler(sig: libc::c_int) -> usize {
         // SAFETY: a sigaction struct of our own to read the disposition into.
@@ -479,5 +483,7 @@ mod tests {
         assert_ne!(ours, theirs, "two handlers, to tell them apart");
         assert_eq!(one, libc::SIG_DFL);
         assert_eq!(two, theirs);
+        // (Nothing sent either signal.)
+        assert_eq!(std::hint::black_box(&SEEN).load(Ordering::Relaxed), 0);
     }
 }

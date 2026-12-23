@@ -474,7 +474,14 @@ impl Switcher {
                 }
             })
             .map_err(|e| e.to_string())?;
-        slot.rec.iso.lock_ok().push((tap, tx, Vec::new()));
+        {
+            let mut iso = slot.rec.iso.lock_ok();
+            if iso.is_empty() {
+                // What the recording before left: not this one's sound.
+                slot.rec.iso_audio.lock_ok().clear();
+            }
+            iso.push((tap, tx, Vec::new()));
+        }
         Ok(InputTap {
             shared: Arc::downgrade(&self.shared),
             input: id,

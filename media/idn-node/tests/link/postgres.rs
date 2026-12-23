@@ -41,7 +41,7 @@ fn stop(rt: tokio::runtime::Runtime, sm: SiteManager) {
 
 #[test]
 fn a_redb_folder_moves_into_postgres() {
-    let Some(url) = idn_common::switches::value("IDN_TEST_POSTGRES") else {
+    let Some(url) = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES") else {
         return;
     };
     let d = dir("pg-move");
@@ -96,7 +96,7 @@ fn a_redb_folder_moves_into_postgres() {
 /// holds unseen by the other, and still there after a restart.
 #[test]
 fn two_in_one_process_each_have_their_own_named_store() {
-    let Some(url) = idn_common::switches::value("IDN_TEST_POSTGRES") else {
+    let Some(url) = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES") else {
         return;
     };
     let d = dir("pg-named");

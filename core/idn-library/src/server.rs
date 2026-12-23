@@ -1010,6 +1010,11 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                     None => make::thumbnail(&j.path, j.kind, j.duration, &to, &stop),
                 };
                 let Some(s) = lib.upgrade() else { return };
+                // (Its program went away meanwhile: not kept as an item without one, but
+                // waited for as when it was missing from the start.)
+                if !made && s.thumbs_ready().is_err() {
+                    continue;
+                }
                 // (Stopped part way: made at the next start.)
                 if !stop.load(Ordering::Relaxed) {
                     s.thumb_made(&j.id, j.file, made);

@@ -144,7 +144,7 @@ fn probe(path: &Path) -> (Vec<(String, u32, u32)>, f64) {
 
 fn has_gpu(ff: &Ffmpeg) -> bool {
     if EncoderFactory::codecs(ff).is_empty() {
-        println!("no hardware encoder here: skipped");
+        idn_common::testing::skip("gpu-encoder", "no hardware encoder here");
         return false;
     }
     true
@@ -825,7 +825,7 @@ const THROTTLE_KBPS: u64 = 2000;
 fn an_hdr_output_records_in_ten_bits() {
     let ff = Arc::new(Ffmpeg::probe());
     if !EncoderFactory::codecs(&*ff).contains(&idn_open_protocol::codec::Codec::Hevc) {
-        println!("no hardware HEVC encoder here: skipped");
+        idn_common::testing::skip("gpu-encoder", "no hardware HEVC encoder here");
         return;
     }
     let p = Publisher::new(PublisherConfig {

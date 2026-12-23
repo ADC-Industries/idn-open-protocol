@@ -4,12 +4,12 @@
 //! flow control, idle timeouts and connection limits.
 
 use super::ndi_crypto;
-use crate::frame::{Frame, HEADER_LEN, Header, Limits};
-use idn_common::sync::LockOk as _;
+use crate::carrier::{Place, PlaceRules, Places, Taken, read_length, read_rest};
+use crate::frame::{Frame, Limits};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 /// The server's connection ID length (§4.1).
@@ -27,6 +27,15 @@ const MAX_PER_ADDRESS: usize = 4;
 /// that opened closes its address's oldest for room (forged Initials
 /// closed the real sender's connection, then kept it out until they went idle).
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
+/// Each address's oldest connection goes as a new one opens at its limit: a sender restarted
+/// a few times left connections that counted until idle (30 s), and its next one fell back
+/// from QUIC. No address is asked to prove itself by a Retry.
+const PLACES: PlaceRules = PlaceRules {
+    all: MAX_CONNECTIONS,
+    per_address: MAX_PER_ADDRESS + MAX_HANDSHAKES_PER_ADDRESS,
+    open_per_address: MAX_PER_ADDRESS,
+    unproven: usize::MAX,
+};
 /// A handshake not finished by then is given up, and its place freed.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Events waiting for the input; when it falls behind, flow control slows the senders.
@@ -113,8 +122,9 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // Senders open two bidirectional streams (§2.3.1) and no unidirectional ones (§4.4).
     t.max_concurrent_bidi_streams(4u32.into());
     t.max_concurrent_uni_streams(0u32.into());
-    // Room for a few large video frames in flight per stream.
-    t.stream_receive_window((8u32 << 20).into());
+    // Room for a few video frames in flight per stream, and no more: half of what the
+    // sender may hold for the connection, so the pictures never take the sound's room.
+    t.stream_receive_window(super::STREAM_WINDOW.into());
     t.receive_window((16u32 << 20).into());
     t.keep_alive_interval(None);
     Arc::new(t)
@@ -173,82 +183,15 @@ impl Server {
         let ids = StreamIds::default();
         ids.set(video_id, audio_id);
         let (ep, served) = (endpoint.clone(), ids.clone());
-        let active = Arc::new(AtomicUsize::new(0));
-        let per_address: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>> =
-            Default::default();
-        // Each address's connections, oldest first: when an address is at its limit, its
-        // oldest goes as a new one opens (a sender restarted a few times left connections
-        // that counted for 30 s, until idle, and its next one fell back from QUIC; a bug
-        // round).
-        let open: Live = Default::default();
+        let places = Places::new(PLACES);
         super::runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
-                let ip = incoming.remote_address().ip();
-                {
-                    let mut by_ip = per_address.lock_ok();
-                    let mine = by_ip.entry(ip).or_default();
-                    if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS
-                        || *mine >= MAX_PER_ADDRESS + MAX_HANDSHAKES_PER_ADDRESS
-                    {
-                        if *mine == 0 {
-                            by_ip.remove(&ip);
-                        }
-                        incoming.refuse();
-                        continue;
+                match places.take(incoming.remote_address().ip(), false) {
+                    Taken::Place(place) => {
+                        tokio::spawn(serve(incoming, place, served.clone(), limits, tx.clone()));
                     }
-                    *mine += 1;
+                    Taken::Prove | Taken::Full => incoming.refuse(),
                 }
-                let (tx, active, per_address) = (tx.clone(), active.clone(), per_address.clone());
-                let ids = served.clone();
-                active.fetch_add(1, Ordering::Relaxed);
-                let open = open.clone();
-                tokio::spawn(async move {
-                    static SERIAL: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-                    let opened = serve(incoming, ids, limits, tx, |c| {
-                        // Its address at the limit: the oldest goes for it (counted down
-                        // now; its own task finds it no longer listed).
-                        let oldest = {
-                            let mut o = open.lock_ok();
-                            let v = o.entry(ip).or_default();
-                            let oldest = (v.len() >= MAX_PER_ADDRESS).then(|| v.remove(0));
-                            v.push((serial, c));
-                            oldest
-                        };
-                        if let Some((_, oldest)) = oldest {
-                            oldest.close(0u32.into(), b"replaced by a newer connection");
-                            if let Some(n) = per_address.lock_ok().get_mut(&ip) {
-                                *n = n.saturating_sub(1);
-                            }
-                        }
-                    })
-                    .await;
-                    // Counted down once: here, unless it was evicted for a newer one (taken
-                    // out of the list and counted down then). One that never opened was
-                    // never listed.
-                    let listed = {
-                        let mut o = open.lock_ok();
-                        let v = o.entry(ip).or_default();
-                        let before = v.len();
-                        v.retain(|(n, _)| *n != serial);
-                        let was = v.len() != before;
-                        if v.is_empty() {
-                            o.remove(&ip);
-                        }
-                        was
-                    };
-                    active.fetch_sub(1, Ordering::Relaxed);
-                    if listed || !opened {
-                        let mut by_ip = per_address.lock_ok();
-                        if let Some(n) = by_ip.get_mut(&ip) {
-                            *n = n.saturating_sub(1);
-                            if *n == 0 {
-                                by_ip.remove(&ip);
-                            }
-                        }
-                    }
-                });
             }
         });
         Ok(Server {
@@ -310,24 +253,22 @@ impl Drop for Server {
     }
 }
 
-/// Each address's open connections (a serial number each), oldest first.
-type Live = Arc<
-    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, Vec<(u64, quinn::Connection)>>>,
->;
-
-/// One sender's connection: its media streams, then how it ended. `opened`: the
-/// connection once it is up. Whether it came up.
+/// One sender's connection: its media streams, then how it ended. It holds its `place`
+/// until then.
 async fn serve(
     incoming: quinn::Incoming,
+    mut place: Place<quinn::Connection>,
     ids: StreamIds,
     limits: Limits,
     tx: tokio::sync::mpsc::Sender<Event>,
-    opened: impl FnOnce(quinn::Connection),
-) -> bool {
+) {
     let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
-        return false;
+        return;
     };
-    opened(conn.clone());
+    // Its address at the limit: the oldest goes for it.
+    if let Some(oldest) = place.open(conn.clone()) {
+        oldest.close(0u32.into(), b"replaced by a newer connection");
+    }
     let peer = conn.remote_address();
     let _ = tx.send(Event::Connected(peer)).await;
     // Its streams' readers, so `Closed` comes after the last message they had (a reader
@@ -358,7 +299,6 @@ async fn serve(
     .await;
     readers.abort_all();
     let _ = tx.send(Event::Closed(peer, why)).await;
-    true
 }
 
 /// A media stream: its token (§2.3.1), then messages (§2.3.2) until it ends.
@@ -376,7 +316,7 @@ async fn read_stream(
         return;
     }
     let now = ids.get();
-    // Compared in constant time (refactor 2026-12-02).
+    // Compared in constant time.
     let (kind, which) = if crate::trust::proto::same(&tok, &stream_token(now.0)) {
         (MediaKind::Video, 0)
     } else if crate::trust::proto::same(&tok, &stream_token(now.1)) {
@@ -394,44 +334,25 @@ async fn read_stream(
     };
     let mine = if which == 0 { now.0 } else { now.1 };
     loop {
-        let mut len = [0u8; 4];
-        if rs.read_exact(&mut len).await.is_err() {
+        let Some(len) = read_length(&mut rs).await else {
             return; // the stream (or connection) ended
-        }
+        };
         // A session since: this stream was for an earlier one.
         let current = ids.get();
         if (if which == 0 { current.0 } else { current.1 }) != mine {
             let _ = rs.stop(0u32.into());
             return;
         }
-        let msg_len = u32::from_le_bytes(len) as usize;
-        let mut hb = [0u8; HEADER_LEN];
-        if rs.read_exact(&mut hb).await.is_err() {
-            return;
-        }
-        let h = Header::parse(&hb);
-        let body_len = match h.check(&limits) {
-            Ok(n) if HEADER_LEN + n == msg_len => n,
-            Ok(_) => {
-                let e = format!("msg_len {msg_len} does not match header {h:?}");
-                let _ = tx.send(Event::StreamError(kind, e)).await;
-                let _ = rs.stop(1u32.into());
-                return;
-            }
-            Err(e) => {
+        let f = match read_rest(&mut rs, len, &limits).await {
+            None => return,
+            Some(Ok(f)) => f,
+            Some(Err(e)) => {
                 let _ = tx.send(Event::StreamError(kind, e.to_string())).await;
                 let _ = rs.stop(1u32.into());
                 return;
             }
         };
-        let Some(body) = crate::quic::read_len(&mut rs, body_len).await else {
-            return;
-        };
-        if tx
-            .send(Event::Message(kind, Frame::from_wire(h, body)))
-            .await
-            .is_err()
-        {
+        if tx.send(Event::Message(kind, f)).await.is_err() {
             return; // the server was dropped
         }
     }

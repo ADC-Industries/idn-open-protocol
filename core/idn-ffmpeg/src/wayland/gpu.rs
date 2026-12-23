@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn rgb_made_planar_on_the_gpu_as_on_the_cpu() {
         let Some(hand) = idn_open_protocol::gpu::open_device("wayland_gpu test", false) else {
-            eprintln!("no GPU");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let mods = idn_open_protocol::gpu::dmabuf_modifiers(&hand, wgpu::TextureFormat::Bgra8Unorm);

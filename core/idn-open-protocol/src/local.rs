@@ -190,7 +190,8 @@ fn whole_field_id(interlaced: bool) -> u32 {
 
 /// An output's frame as the input's events: its picture (unless `picture` is false),
 /// then its sound (the channels `want` asks for).
-fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
+/// `bits`: the bits a sample the output says, as a receiver on the network is told them.
+fn events(m: &MediaFrame, want: &Want, picture: bool, bits: u8) -> Vec<InputEvent> {
     let mut ev = Vec::with_capacity(2);
     let received = Instant::now();
     #[allow(unused_mut)]
@@ -198,7 +199,10 @@ fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
     // On the GPU (§E.27): handed over as it is, at its size (no samples here to shrink).
     #[cfg(feature = "gpu")]
     if picture && let Some(g) = &m.gpu {
-        let mut color = crate::ext::ColorInfo::default();
+        let mut color = crate::ext::ColorInfo {
+            bits,
+            ..Default::default()
+        };
         let named = color.apply_frame_metadata(m.metadata.as_deref());
         let rgb = crate::input::conversion_config(
             &crate::color::ColorConfig::default(),
@@ -254,7 +258,10 @@ fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
         picture_taken = true;
     }
     if picture && m.width > 0 && !m.planes.is_empty() && !picture_taken {
-        let mut color = crate::ext::ColorInfo::default();
+        let mut color = crate::ext::ColorInfo {
+            bits,
+            ..Default::default()
+        };
         let named = color.apply_frame_metadata(m.metadata.as_deref());
         let rgb = crate::input::conversion_config(
             &crate::color::ColorConfig::default(),
@@ -395,16 +402,16 @@ pub(crate) fn run(
         if !want.video {
             // Sound only: the output's pictures need not be brought back from its GPU
             // for this input.
-            return s.tap_while(Arc::new(|| false), f);
+            return (s.tap_while(Arc::new(|| false), f), s.color());
         }
         let id = tap_pictures(&s, f, &want);
         // As a receiver over the network that didn't say `x_idn_420` (§E.16.4).
         if !want.takes_420 {
             s.tap_needs_422(id);
         }
-        id
+        (id, s.color())
     });
-    let Some(tap) = tap else {
+    let Some((tap, color)) = tap else {
         return push(InputEvent::State(ConnectionState::Lost(
             "the output closed".into(),
         )));
@@ -454,7 +461,8 @@ pub(crate) fn run(
                         }
                     }
                 }
-                for e in events(&m, &want, picture) {
+                let bits = color.lock_ok().bits;
+                for e in events(&m, &want, picture, bits) {
                     stat(if matches!(e, InputEvent::Video(_)) {
                         Counted::Video
                     } else {

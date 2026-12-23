@@ -5,7 +5,7 @@
 //! order or shuffled. Items are cut from one to the next, sent as SpeedHQ (no pass-through:
 //! one list holds files of different codecs).
 
-use super::passthrough::stream_colour;
+use super::passthrough::{describe, stream_description};
 use super::{Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus};
 use crate::Ffmpeg;
 use crate::ffi::Demuxer;
@@ -256,8 +256,9 @@ fn start(
         // none of its pictures goes out under this one's.
         if own_colour {
             let mut c = ColorConfig::default();
-            stream_colour(&demux.streams[v], &mut c);
+            let bits = describe(&stream_description(&demux.streams[v]), &mut c);
             out.set_color(&c);
+            out.set_bits(bits.min(super::SENT_BITS));
         }
     }
     let ctl = Arc::new(Control {
@@ -297,6 +298,7 @@ fn start(
         .name("idn-list-item".into())
         .spawn(move || {
             let mut p = Play::new(demux, video, audio, None, o, c.clone(), cfg, f);
+            p.describe = own_colour;
             if let Err(e) = p.run() {
                 c.status.lock_ok().state = PlayerState::Failed(e.to_string());
             }

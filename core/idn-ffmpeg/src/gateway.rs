@@ -20,7 +20,7 @@
 
 use crate::Ffmpeg;
 use crate::ffi::{self, Frame, Params, Scaler};
-use crate::mux::{AacEncoder, Muxer, StreamSpec, redact};
+use crate::mux::{AacEncoder, FILL_MOST_S, Muxer, StreamSpec, redact};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, Samples, Tap, TappedFrame};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};

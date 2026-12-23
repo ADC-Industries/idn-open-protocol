@@ -447,7 +447,7 @@ mod speed {
     /// The area scaler on a 1080p luma plane, to an exact quarter and to a multiview
     /// tile's size (`--release --ignored --nocapture`).
     #[test]
-    #[ignore]
+    #[ignore = "timing"]
     fn area_speed() {
         let p = crate::shq::Plane {
             width: 1920,

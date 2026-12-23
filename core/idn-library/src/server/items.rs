@@ -285,7 +285,8 @@ impl LibraryServer {
 
     /// The library's size, the disk's free and total bytes, and its settings; while it
     /// makes its thumbnails here ([`make_thumbnails`](Self::make_thumbnails)),
-    /// `"thumbnails": {"made_here": true, "error"?}` (`error`: the program missing).
+    /// `"thumbnails": {"made_here": true, "error"?, "code"?}` (`error`: the
+    /// program missing; `code`: [`idn_common::ffmpeg::NOT_FOUND`]).
     pub fn space(&self) -> Value {
         let (free, total) = idn_open_protocol::diag::free_space(&self.dir).unwrap_or((0, 0));
         let ix = self.index.lock_ok();
@@ -295,10 +296,11 @@ impl LibraryServer {
             "previews": self.previews_json(&ix)});
         v["archive"] = self.archive_status_of(&ix);
         if let Some(r) = self.thumbnail_maker() {
-            v["thumbnails"] = json!({"made_here": true});
+            let mut t = json!({"made_here": true});
             if let Err(e) = r {
-                v["thumbnails"]["error"] = json!(e);
+                t["error"] = json!(e);
             }
+            v["thumbnails"] = idn_common::ffmpeg::with_code(t);
         }
         v
     }

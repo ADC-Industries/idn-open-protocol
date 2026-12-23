@@ -126,16 +126,15 @@ pub(super) async fn receive_media(
             if head[0] == STREAM_REPAIR {
                 // Handed to the input unparsed: it checks and orders them (§E.17.6).
                 loop {
-                    let mut len = [0u8; 4];
-                    if rs.read_exact(&mut len).await.is_err() {
+                    let Some(n) = read_length(&mut rs).await else {
                         return;
-                    }
-                    let n = u32::from_le_bytes(len) as usize;
+                    };
+                    let n = n as usize;
                     if n < 1 || n > limits.max_data_len as usize + 65_536 {
                         let _ = rs.stop(code::PROTOCOL.into());
                         return;
                     }
-                    let Some(payload) = crate::quic::read_len(&mut rs, n).await else {
+                    let Some(payload) = read_len(&mut rs, n).await else {
                         return;
                     };
                     let kind = if payload[0] == 2 {
@@ -179,52 +178,15 @@ pub(super) async fn receive_media(
                 }
                 return;
             }
-            loop {
-                let mut len = [0u8; 4];
-                if rs.read_exact(&mut len).await.is_err() {
+            while let Some(f) = read_message(&mut rs, &limits).await {
+                let bad = f.is_err();
+                sink(kind, "link", f);
+                if bad {
                     return;
                 }
-                let msg_len = u32::from_le_bytes(len) as usize;
-                let mut hb = [0u8; HEADER_LEN];
-                if msg_len < HEADER_LEN || rs.read_exact(&mut hb).await.is_err() {
-                    return;
-                }
-                let h = Header::parse(&hb);
-                let body_len = match h.check(&limits) {
-                    Ok(n) if HEADER_LEN + n == msg_len => n,
-                    Ok(_) => return sink(kind, "link", Err(crate::frame::FrameError::BadText)),
-                    Err(e) => return sink(kind, "link", Err(e)),
-                };
-                let Some(body) = crate::quic::read_len(&mut rs, body_len).await else {
-                    return;
-                };
-                sink(kind, "link", Ok(Frame::from_wire(h, body)));
             }
         });
     }
-}
-
-/// One §2.3.2 message from a stream; `None` at its end, or when it was reset.
-pub(super) async fn read_message(
-    rs: &mut quinn::RecvStream,
-    limits: &Limits,
-) -> Option<Result<Frame, crate::frame::FrameError>> {
-    let mut len = [0u8; 4];
-    rs.read_exact(&mut len).await.ok()?;
-    let msg_len = u32::from_le_bytes(len) as usize;
-    let mut hb = [0u8; HEADER_LEN];
-    if msg_len < HEADER_LEN {
-        return None;
-    }
-    rs.read_exact(&mut hb).await.ok()?;
-    let h = Header::parse(&hb);
-    let body_len = match h.check(limits) {
-        Ok(n) if HEADER_LEN + n == msg_len => n,
-        Ok(_) => return Some(Err(crate::frame::FrameError::BadText)),
-        Err(e) => return Some(Err(e)),
-    };
-    let body = crate::quic::read_len(rs, body_len).await?;
-    Some(Ok(Frame::from_wire(h, body)))
 }
 
 /// Sends one video message on `s`, a stream of its own (§E.13.2); returns false if its
@@ -233,14 +195,14 @@ pub(super) async fn read_message(
 pub(super) async fn send_frame(
     mut s: quinn::SendStream,
     priority: i32,
-    m: &[u8],
+    m: bytes::Bytes,
+    backlog: &Backlog,
     end: tokio::time::Instant,
 ) -> bool {
     let _ = s.set_priority(priority);
     let sent = tokio::time::timeout_at(end, async {
         s.write_all(&[STREAM_FRAME, 0, 0, 0]).await?;
-        s.write_all(&(m.len() as u32).to_le_bytes()).await?;
-        s.write_all(m).await?;
+        write_message(&mut s, Media::Pictures, m, backlog).await?;
         s.finish()?;
         // Done once the receiver has it all.
         let _ = s.stopped().await;

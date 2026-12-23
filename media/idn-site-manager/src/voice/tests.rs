@@ -38,6 +38,7 @@ fn dropped_inside_async_code_without_a_panic() {
 #[test]
 fn the_https_port_follows_the_api_on_both_ip_versions() {
     if idn_common::switches::value("IDN_VOICE_HTTPS").is_some() {
+        idn_common::testing::skip("host", "IDN_VOICE_HTTPS is set");
         return;
     }
     let a = crate::config::voice_https(None).unwrap().unwrap();

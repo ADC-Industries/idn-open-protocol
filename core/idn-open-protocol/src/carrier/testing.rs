@@ -1,0 +1,190 @@
+//! A slow path, and media too much for it, for the carriers' tests.
+
+use crate::frame::{Frame, kind};
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
+/// A relay to the server on `port` that passes `bits_per_s` towards it at most, like a
+/// slow upload: packets wait their turn, those that would wait over 150 ms are lost.
+pub(crate) fn slow_relay_to(port: u16, bits_per_s: u64) -> u16 {
+    slow_relay(port, bits_per_s, true)
+}
+
+/// As [`slow_relay_to`], slow from the server to the client: for a carrier whose sender is
+/// the server.
+pub(crate) fn slow_relay_from(port: u16, bits_per_s: u64) -> u16 {
+    slow_relay(port, bits_per_s, false)
+}
+
+fn slow_relay(port: u16, bits_per_s: u64, slow_to_server: bool) -> u16 {
+    slow_relay_holding(port, bits_per_s, slow_to_server, Duration::from_millis(150))
+}
+
+/// [`slow_relay_to`] or [`slow_relay_from`] whose queue holds `holds` of packets (a
+/// router's deep queue: what waits longer is lost).
+pub(crate) fn slow_relay_holding(
+    port: u16,
+    bits_per_s: u64,
+    slow_to_server: bool,
+    holds: Duration,
+) -> u16 {
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+    back.connect(("127.0.0.1", port)).unwrap();
+    for s in [&front, &back] {
+        s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+    }
+    let relay_port = front.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut client = None;
+        let mut buf = vec![0u8; 65536];
+        let mut waiting: std::collections::VecDeque<(Instant, Vec<u8>)> = Default::default();
+        let mut last = Instant::now();
+        // The slow way: a packet's turn, or its loss.
+        let mut queue = |waiting: &mut std::collections::VecDeque<_>, packet: &[u8]| {
+            let now = Instant::now();
+            if last.saturating_duration_since(now) <= holds {
+                let takes = Duration::from_micros(packet.len() as u64 * 8_000_000 / bits_per_s);
+                last = last.max(now) + takes;
+                waiting.push_back((last, packet.to_vec()));
+            }
+        };
+        loop {
+            while let Ok((n, from)) = front.recv_from(&mut buf) {
+                client = Some(from);
+                if slow_to_server {
+                    queue(&mut waiting, &buf[..n]);
+                } else {
+                    let _ = back.send(&buf[..n]);
+                }
+            }
+            while let Ok(n) = back.recv(&mut buf) {
+                if !slow_to_server {
+                    queue(&mut waiting, &buf[..n]);
+                } else if let Some(to) = client {
+                    let _ = front.send_to(&buf[..n], to);
+                }
+            }
+            while waiting.front().is_some_and(|w| w.0 <= Instant::now()) {
+                let packet = waiting.pop_front().unwrap().1;
+                if slow_to_server {
+                    let _ = back.send(&packet);
+                } else if let Some(to) = client {
+                    let _ = front.send_to(&packet, to);
+                }
+            }
+        }
+    });
+    relay_port
+}
+
+/// Four seconds of media given to `send` (whether a picture, the frame; its answer: taken or
+/// skipped): 20 Mbit/s of pictures, 30 of 83 kB a second, and 3 Mbit/s of sound, 50 messages
+/// of 7.7 kB a second. No sound may be skipped, all of it is there (`arrived`: whether
+/// pictures, how many) within two seconds of its end, and some pictures came.
+pub(crate) fn sound_stays_whole(
+    mut send: impl FnMut(bool, Vec<u8>) -> bool,
+    arrived: impl Fn(bool) -> usize,
+) {
+    let message = |kind: u16, bytes: usize| {
+        Frame {
+            kind,
+            scrambled: true,
+            version: 0,
+            ext: vec![1; 20],
+            payload: vec![7; bytes],
+        }
+        .encode()
+    };
+    let (mut sound, mut sound_refused, mut pictures) = (0, 0, 0);
+    let start = Instant::now();
+    for i in 0..400u32 {
+        if i % 10 == 0 || i % 10 == 3 || i % 10 == 7 {
+            pictures += u32::from(send(true, message(kind::VIDEO, 83_000)));
+        }
+        if i % 2 == 0 {
+            if send(false, message(kind::AUDIO, 7_700)) {
+                sound += 1;
+            } else {
+                sound_refused += 1;
+            }
+        }
+        let due = start + Duration::from_millis(10 * (u64::from(i) + 1));
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    assert_eq!(sound_refused, 0, "sound refused ({sound} taken)");
+    let end = Instant::now() + Duration::from_secs(2);
+    while arrived(false) < sound && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(arrived(false), sound, "sound arrived");
+    let came = arrived(true);
+    assert!(came >= 10, "{came} pictures arrived of {pictures} taken");
+}
+
+/// `secs` seconds of the media of [`sound_stays_whole`] given to `send`: how late each
+/// sound message arrived (`arrived`: whether pictures, how many), in order; those that
+/// hadn't two seconds after the end are left out.
+pub(crate) fn sound_lateness(
+    secs: u32,
+    mut send: impl FnMut(bool, Vec<u8>) -> bool,
+    arrived: impl Fn(bool) -> usize,
+) -> Vec<Duration> {
+    let message = |kind: u16, bytes: usize| {
+        Frame {
+            kind,
+            scrambled: true,
+            version: 0,
+            ext: vec![1; 20],
+            payload: vec![7; bytes],
+        }
+        .encode()
+    };
+    let mut sent: Vec<Instant> = Vec::new();
+    let mut late: Vec<Duration> = Vec::new();
+    let note = |sent: &[Instant], late: &mut Vec<Duration>| {
+        let n = arrived(false).min(sent.len());
+        while late.len() < n {
+            late.push(sent[late.len()].elapsed());
+        }
+    };
+    let start = Instant::now();
+    for i in 0..secs * 100 {
+        if i % 10 == 0 || i % 10 == 3 || i % 10 == 7 {
+            send(true, message(kind::VIDEO, 83_000));
+        }
+        if i % 2 == 0 && send(false, message(kind::AUDIO, 7_700)) {
+            sent.push(Instant::now());
+        }
+        let due = start + Duration::from_millis(10 * (u64::from(i) + 1));
+        while Instant::now() < due {
+            note(&sent, &mut late);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    while late.len() < sent.len() && Instant::now() < end {
+        note(&sent, &mut late);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    late
+}
+
+/// The sound of [`sound_lateness`] is whole and, once the path has settled (after four
+/// seconds), no later than the path's queue makes it: half of it within 1.5 s (0.6 s on a
+/// quiet machine, with a queue of that length).
+pub(crate) fn assert_in_time(carrier: &str, secs: u32, late: &[Duration]) {
+    assert_eq!(late.len(), secs as usize * 50, "{carrier}: sound arrived");
+    let mut settled: Vec<u128> = late[200..].iter().map(|d| d.as_millis()).collect();
+    settled.sort_unstable();
+    let median = settled[settled.len() / 2];
+    let by_second: Vec<String> = late
+        .chunks(50)
+        .map(|c| c.iter().max().map_or(0, |d| d.as_millis()).to_string())
+        .collect();
+    assert!(
+        median < 1500,
+        "{carrier}: sound {median} ms late (each second's latest: {})",
+        by_second.join(" ")
+    );
+}

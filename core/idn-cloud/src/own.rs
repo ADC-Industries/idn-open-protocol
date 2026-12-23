@@ -1,6 +1,8 @@
 //! Copies to a folder or an S3 store by this crate's own code, with no rclone program:
 //! what [`crate::backup`] does for a [`Remote::Folder`] and a [`Remote::S3`]
-//! ([`Place`], [`sync`], [`prune`]). The other kinds of destination go through rclone.
+//! ([`Place`], [`sync`], [`prune`]). The other kinds of destination go through rclone; what
+//! is asked before its copy ([`hold_back`]) and what is tidied after it ([`prune`]) is the
+//! same code.
 //!
 //! What is left in the destination is what rclone's copy left there, so one made by
 //! either is carried on by the other: `…/current/…` the files under their real names,
@@ -22,119 +24,19 @@
 //!   stays as it was ([`held_back`]).
 
 pub(crate) mod filter;
-pub(crate) mod folder;
 pub(crate) mod limit;
-pub(crate) mod rc;
-pub(crate) mod s3;
 
-use crate::Remote;
 use crate::backup::HOLD_BACK_MIN_FILES;
 pub(crate) use filter::Filter;
-pub(crate) use folder::PARTIAL;
+use idn_rclone::path::{join, under};
+use idn_rclone::place::{Entry, PARTIAL, Place, PutAs, Trouble, trouble};
+use idn_rclone::walk::{Found, walk};
 pub(crate) use limit::Limiter;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
-
-/// A file in a destination.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Entry {
-    /// Its path from the folder listed, parts separated by `/`.
-    pub path: String,
-    pub size: u64,
-    /// When it was last changed (a folder) or put there (an S3 store), Unix seconds; 0
-    /// when the destination didn't say.
-    pub modified: u64,
-}
-
-/// A destination reached by this crate's own code. Every path is from the destination's
-/// top (the folder's path, the bucket's prefix), parts separated by `/`.
-pub(crate) trait Place: Send + Sync {
-    /// Whether it can be reached and used now, `folder` (the plan's, "" the top) looked
-    /// at: a refused sign-in or a share that isn't mounted is the error.
-    fn reach(&self, folder: &str) -> io::Result<()>;
-
-    /// Every file under `dir`, at any depth, given to `each`; none when `dir` isn't
-    /// there. An error from `each` ends the listing and is returned.
-    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()>;
-
-    /// The names of the folders directly in `dir`; none when `dir` isn't there.
-    fn folders(&self, dir: &str) -> io::Result<Vec<String>>;
-
-    /// The file `from` put at `path`, whole or not at all, its time `modified` kept
-    /// where the destination keeps one. `moved` is told the bytes sent so far and the
-    /// file's size, often; `false` from it stops the copy (an error of kind
-    /// `Interrupted`).
-    fn put(
-        &self,
-        path: &str,
-        from: &Path,
-        modified: u64,
-        moved: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<()>;
-
-    /// The file at `from` moved to `to` inside the destination (one already at `to` is
-    /// replaced).
-    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
-
-    /// The file at `path` removed; one already gone is no error.
-    fn remove(&self, path: &str) -> io::Result<()>;
-
-    /// Everything under `dir` removed, and `dir`.
-    fn remove_all(&self, dir: &str) -> io::Result<()>;
-
-    /// The file at `path` read whole into `sink`: its length, `None` when it isn't
-    /// there.
-    fn read(
-        &self,
-        path: &str,
-        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<Option<u64>>;
-
-    /// Whether a file keeps the time it is put with ([`Entry::modified`] is then the
-    /// file's own); else it is when the file was put there.
-    fn keeps_times(&self) -> bool;
-}
-
-/// The place `remote` is, when it is one of the kinds this crate reaches itself: `None`
-/// for those that go through rclone.
-pub(crate) fn place(remote: &Remote) -> io::Result<Option<Box<dyn Place>>> {
-    match remote {
-        Remote::Folder { .. } => Ok(Some(Box::new(folder::FolderPlace::new(remote.clone())))),
-        Remote::S3 { .. } => Ok(Some(Box::new(s3::S3Place::new(remote)?))),
-        _ => Ok(None),
-    }
-}
-
-/// `a/b` from `a` and `b`, either of which may be empty; no `/` at either end.
-pub(crate) fn join(a: &str, b: &str) -> String {
-    let (a, b) = (a.trim_matches('/'), b.trim_matches('/'));
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_owned(),
-        (_, true) => a.to_owned(),
-        _ => format!("{a}/{b}"),
-    }
-}
-
-/// Whether `path` may name a file in a destination: parts separated by `/`, none empty,
-/// `.` or `..`, no `\` and no NUL.
-pub(crate) fn path_ok(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\\', '\0'])
-        && path
-            .split('/')
-            .all(|p| !p.is_empty() && p != "." && p != "..")
-}
-
-/// A file of the folder being copied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Local {
-    path: String,
-    size: u64,
-    modified: u64,
-}
+use std::time::{Duration, Instant};
 
 /// What a copy has done so far, told to its caller at every look ([`sync`]).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -259,13 +161,13 @@ pub(crate) fn sync(
     if look(&progress) {
         return Err(End::Cut);
     }
-    let (local, skipped) = walk(source, filter)?;
+    let (local, skipped) = files_here(source, filter)?;
     progress.skipped = skipped;
     // What the destination has now.
     let mut there: HashMap<String, (u64, u64)> = HashMap::new();
     let mut leftovers: Vec<String> = Vec::new();
     place.files(&current, &mut |e| {
-        if e.path.ends_with(folder::PARTIAL) {
+        if e.path.ends_with(PARTIAL) {
             leftovers.push(e.path);
         } else {
             there.insert(e.path, (e.size, e.modified));
@@ -318,8 +220,14 @@ pub(crate) fn sync(
         }
         let to = join(&current, &f.path);
         if had.is_some()
-            && let Err(e) = place.rename(&to, &join(&removed, &f.path))
+            && let Err(e) = move_away(place, &to, &join(&removed, &f.path), &mut || {
+                look(&progress)
+            })
         {
+            if trouble(&e) == Trouble::Stopped {
+                sent.save();
+                return Err(End::Cut);
+            }
             failed(&f.path, &e, &mut errors);
             if place.reach("").is_err() {
                 break;
@@ -330,8 +238,12 @@ pub(crate) fn sync(
         let began = Instant::now();
         let mut cut = false;
         let mut counted = 0u64;
-        let from = source_path(source, &f.path);
-        let put = place.put(&to, &from, f.modified, &mut |so_far, size| {
+        let from = under(source, &f.path);
+        let with = PutAs {
+            modified: Some(f.modified),
+            content_type: "application/octet-stream",
+        };
+        let put = place.put(&to, &from, with, &mut |so_far, size| {
             let mut wait = limit.owe(so_far.saturating_sub(counted));
             counted = so_far;
             progress.bytes = before + so_far;
@@ -391,7 +303,14 @@ pub(crate) fn sync(
                 sent.save();
                 return Err(End::Cut);
             }
-            if let Err(e) = place.rename(&join(&current, p), &join(&removed, p)) {
+            let moved = move_away(place, &join(&current, p), &join(&removed, p), &mut || {
+                look(&progress)
+            });
+            if let Err(e) = moved {
+                if trouble(&e) == Trouble::Stopped {
+                    sent.save();
+                    return Err(End::Cut);
+                }
                 failed(p, &e, &mut errors);
                 if place.reach("").is_err() {
                     break;
@@ -430,7 +349,7 @@ pub(crate) fn sync(
 /// lost: a folder put in another order is copied as ever.
 fn held_back(
     source: &Path,
-    local: &[Local],
+    local: &[Entry],
     there: &HashMap<String, (u64, u64)>,
     filter: &Filter,
     percent: u32,
@@ -512,10 +431,28 @@ pub(crate) fn hold_back(
     if there.is_empty() {
         return Ok(());
     }
-    let (local, _) = walk(source, filter)?;
+    let (local, _) = files_here(source, filter)?;
     let exact = place.keeps_times();
     held_back(source, &local, &there, filter, percent, &|_, t| {
         exact.then_some(t)
+    })
+}
+
+/// A file of the copy moved away inside the place, given up at a `look` that says so (a
+/// store copies a large file part by part, for minutes: asked every half second at most).
+fn move_away(
+    place: &dyn Place,
+    from: &str,
+    to: &str,
+    look: &mut dyn FnMut() -> bool,
+) -> io::Result<()> {
+    let mut last = Instant::now();
+    place.rename_unless(from, to, &mut || {
+        if last.elapsed() < LOOK_EVERY {
+            return false;
+        }
+        last = Instant::now();
+        look()
     })
 }
 
@@ -523,7 +460,19 @@ pub(crate) fn hold_back(
 /// says so. What can't be listed or deleted is logged and left for the next time.
 pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn Fn() -> bool) {
     let removed = join(base, "removed");
-    let days = match place.folders(&removed) {
+    // (Looked for first: `removed` is made only when a run first moves something there, and
+    // rclone logs a list of a folder that isn't there as an error.)
+    let days = place.folders(base).and_then(|l| {
+        if l.iter().any(|n| n == "removed") {
+            place.folders(&removed)
+        } else {
+            Ok(Vec::new())
+        }
+    });
+    if stopped() {
+        return;
+    }
+    let days = match days {
         Ok(d) => d,
         Err(e) => {
             idn_open_protocol::log::log(&format!("backup: {removed}: {e}"));
@@ -537,73 +486,28 @@ pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn
         }
         if crate::backup::days_since_1970(&name).is_some_and(|day| day * 86_400 < keep)
             && let Err(e) = place.remove_all(&join(&removed, &name))
+            && !stopped()
         {
             idn_open_protocol::log::log(&format!("backup: {removed}/{name}: {e}"));
         }
     }
 }
 
-/// The file `rel` of `source`, as a path of this machine.
-fn source_path(source: &Path, rel: &str) -> PathBuf {
-    rel.split('/')
-        .fold(source.to_owned(), |p, part| p.join(part))
-}
-
 /// Every file of `source` that `filter` doesn't leave out, sorted by path, and those a
-/// copy can't hold because of their names (not UTF-8, or not a path of a destination:
-/// [`path_ok`]), as they can be shown; a folder with such a name whole, ending in `/`.
-/// Links and special files are skipped, and so is a folder the filter leaves out whole.
-fn walk(source: &Path, filter: &Filter) -> io::Result<(Vec<Local>, Vec<String>)> {
+/// copy can't hold because of their names ([`Found::Odd`]), as they can be shown; a folder
+/// with such a name whole, ending in `/`. A folder the filter leaves out whole isn't
+/// looked into.
+fn files_here(source: &Path, filter: &Filter) -> io::Result<(Vec<Entry>, Vec<String>)> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
-    let mut todo: Vec<(PathBuf, String)> = vec![(source.to_owned(), String::new())];
-    while let Some((dir, rel)) = todo.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            // (A folder deleted since its parent was read.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !rel.is_empty() => continue,
-            Err(e) => {
-                return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display())));
-            }
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let path = join(&rel, &name.to_string_lossy());
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let good = name.to_str().is_some() && path_ok(&path);
-            if kind.is_dir() {
-                if filter.excludes_folder(&path) {
-                    continue;
-                }
-                if good {
-                    todo.push((entry.path(), path));
-                } else {
-                    skipped.push(format!("{path}/"));
-                }
-            } else if kind.is_file() && !filter.excludes(&path) {
-                if !good {
-                    skipped.push(path);
-                    continue;
-                }
-                let Ok(m) = entry.metadata() else {
-                    continue;
-                };
-                let modified = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs());
-                out.push(Local {
-                    path,
-                    size: m.len(),
-                    modified,
-                });
-            }
+    walk(source, &|dir| !filter.excludes_folder(dir), &mut |f| {
+        match f {
+            Found::File(e) if !filter.excludes(&e.path) => out.push(e),
+            Found::Odd(p) if p.ends_with('/') || !filter.excludes(&p) => skipped.push(p),
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     skipped.sort();
     Ok((out, skipped))

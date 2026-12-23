@@ -7,20 +7,9 @@ pub mod server;
 pub mod stub;
 pub mod wire;
 
-/// `len` bytes of a stream, the buffer grown as they come, not made at the length a peer
-/// says before a byte of it has arrived (64 MB a stream, many streams at once: gigabytes
-/// committed by one hostile peer). `None`: the stream ended or was reset
-/// first.
-pub(crate) async fn read_len(rs: &mut quinn::RecvStream, len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(len.min(256 << 10));
-    while out.len() < len {
-        match rs.read_chunk(len - out.len(), true).await {
-            Ok(Some(c)) => out.extend_from_slice(&c.bytes),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
+/// What a receiver lets one media stream have on the way to it and not yet read (its
+/// flow-control window): the most of the pictures the sender's QUIC holds at a time.
+pub(crate) const STREAM_WINDOW: u32 = 2 << 20;
 
 /// The small private tokio runtime quinn runs on, for both the NDI QUIC profile and
 /// secure QUIC (`squic`). The rest of the crate is thread-based and uses blocking and

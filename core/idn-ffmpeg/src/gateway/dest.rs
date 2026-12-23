@@ -626,7 +626,7 @@ mod end_tests {
     /// FFmpeg has no AAC encoder.
     fn writing(d: &Arc<Dest>) -> Option<(Arc<Group>, std::thread::JoinHandle<()>)> {
         let Ok(aac) = AacEncoder::open(48_000, 128, true) else {
-            eprintln!("no AAC encoder in this FFmpeg: skipped");
+            idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
             return None;
         };
         let g = testing::group(vec![d.clone()]);

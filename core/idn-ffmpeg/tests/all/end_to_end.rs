@@ -58,7 +58,7 @@ type Seen = Arc<Mutex<BTreeMap<i64, ([u8; 4], Vec<u8>, Instant)>>>;
 fn a_remote_room_input_gets_h264_from_the_gpu() {
     let ff = Arc::new(Ffmpeg::probe());
     if EncoderFactory::codecs(&*ff).is_empty() {
-        println!("no hardware encoder here: skipped");
+        idn_common::testing::skip("gpu-encoder", "no hardware encoder here");
         return;
     }
     let p = Publisher::new(PublisherConfig {

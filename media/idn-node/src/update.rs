@@ -924,6 +924,62 @@ mod tests {
         check_new(&state, &offer(&dir, &key, "example-player", "2.0.0"), None).unwrap();
     }
 
+    /// While a new offer is fetched, its progress is what is said, not the result an
+    /// earlier update left; a failed fetch is said as failed, and forgotten once asked.
+    #[test]
+    fn a_new_fetch_is_said_before_an_earlier_result() {
+        let dir = tmp("fetching");
+        let state = dir.join("state");
+        let key = dir.join("carrier.key");
+        let public = release::keygen(&key, None).unwrap();
+        set_carrier(&state, Some(&carrier_of("example-player", &public))).unwrap();
+        std::fs::create_dir_all(up::dir(&state)).unwrap();
+        up::install_failed(&state, "1.5.0", "an earlier one").unwrap();
+        let said = || {
+            let p = fetching(&state).or_else(|| from_files(&state)).unwrap();
+            (p.state, p.version)
+        };
+        assert_eq!(said(), ("failed".into(), "1.5.0".into()));
+        let proof = offer(&dir, &key, "example-player", "2.0.0");
+        let (manifest, package) = check_new(&state, &proof, None).unwrap();
+        // The Site Manager's piece doesn't come until the test lets it fail.
+        let (fail, failed) = std::sync::mpsc::channel::<()>();
+        let (told_tx, told) = std::sync::mpsc::channel();
+        run_offer(
+            &state,
+            false,
+            Offer {
+                manifest,
+                package,
+                proof,
+                now: true,
+            },
+            OfferWay {
+                piece: Box::new(move |_: u64, _: usize| -> io::Result<Vec<u8>> {
+                    let _ = failed.recv();
+                    Err(io::Error::other("no piece"))
+                }),
+                fetch: up::FetchOptions {
+                    tries: 1,
+                    ..Default::default()
+                },
+                tell: Box::new(move |p: &Progress| {
+                    let _ = told_tx.send(p.state.clone());
+                }),
+                log: Box::new(|_: &str| {}),
+            },
+        )
+        .unwrap();
+        let next = || told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next(), "downloading");
+        assert_eq!(said(), ("downloading".into(), "2.0.0".into()));
+        fail.send(()).unwrap();
+        assert_eq!(next(), "failed");
+        assert_eq!(said(), ("failed".into(), "2.0.0".into()));
+        forget_fetching(&state);
+        assert_eq!(said(), ("failed".into(), "1.5.0".into()));
+    }
+
     #[test]
     fn the_carriers_command_runs_and_the_next_registration_decides() {
         let dir = tmp("install");

@@ -32,7 +32,7 @@ fn two_devices() -> Option<(GpuHandIn, GpuHandIn)> {
 #[test]
 fn pictures_go_gpu_to_gpu_and_samples_stay_out_of_shared_memory() {
     let Some((a, b)) = two_devices() else {
-        eprintln!("no Vulkan GPU here: not tested");
+        idn_common::testing::skip("gpu", "no Vulkan GPU here");
         return;
     };
     let (w, h) = (320usize, 180usize);
@@ -169,7 +169,7 @@ fn pictures_go_gpu_to_gpu_and_samples_stay_out_of_shared_memory() {
 fn a_picture_shrinks_on_the_gpu_as_on_the_cpu() {
     use idn_open_protocol::gpu::{GpuPicture, PlaneShrink, open_device, slot_layout};
     let Some(hand) = open_device("test", false) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let shrink = PlaneShrink::new(&hand.device);
@@ -232,7 +232,7 @@ fn a_picture_shrinks_on_the_gpu_as_on_the_cpu() {
 fn a_picture_shrinks_to_any_smaller_size_on_the_gpu() {
     use idn_open_protocol::gpu::{GpuPicture, PlaneShrink, open_device, slot_layout};
     let Some(hand) = open_device("test", false) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let shrink = PlaneShrink::new(&hand.device);

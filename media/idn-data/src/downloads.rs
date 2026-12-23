@@ -2,9 +2,10 @@
 //! offered in plain words, then the chosen one fetched by yt-dlp ([`crate::ytdlp`]) into
 //! the media folder as an MP4 (video and sound joined by FFmpeg), with its progress.
 
-use idn_common::sync::LockOk as _;
+use crate::ytdlp::YtDlp;
 use idn_common::cmd::RunWithin as _;
-use crate::ytdlp::{YtDlp, ffmpeg_program};
+use idn_common::ffmpeg::{Missing, Program, with_code};
+use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -293,7 +294,13 @@ impl Downloads {
         let out = Command::new(prog)
             // (No config file read: one planted in the folder or the account's config
             // could add `--exec`.)
-            .args(["--ignore-config", "-J", "--no-playlist", "--no-warnings", "--no-colors"])
+            .args([
+                "--ignore-config",
+                "-J",
+                "--no-playlist",
+                "--no-warnings",
+                "--no-colors",
+            ])
             .arg(url)
             .stdin(Stdio::null())
             // (A minute at most: a hanging site held the panel's thread for good.)
@@ -333,16 +340,17 @@ impl Downloads {
             let mut jobs = self.inner.jobs.lock_ok();
             // Two of the same would write the same file (not yet started counts: it went
             // through before yt-dlp was running).
-            if jobs
-                .iter()
-                .any(|j| !j.state.finished() && j.url == url && j.choice == choice && j.folder == out)
-            {
+            if jobs.iter().any(|j| {
+                !j.state.finished() && j.url == url && j.choice == choice && j.folder == out
+            }) {
                 return Err("that download is already running".into());
             }
             // A few at once (a program asking for hundreds started hundreds of
             // yt-dlp).
             if jobs.iter().filter(|j| !j.state.finished()).count() >= MAX_RUNNING {
-                return Err(format!("{MAX_RUNNING} downloads are running: wait for one to end"));
+                return Err(format!(
+                    "{MAX_RUNNING} downloads are running: wait for one to end"
+                ));
             }
             jobs.push(Job {
                 id,
@@ -462,7 +470,7 @@ impl Downloads {
                     }
                     JobState::Cancelled => v["state"] = json!("cancelled"),
                 }
-                v
+                with_code(v)
             })
             .collect();
         drop(jobs);
@@ -484,7 +492,7 @@ impl Downloads {
             "downloads": list,
             "yt_dlp": {"path": t.path, "version": t.version, "checked": t.checked,
                        "error": t.error, "managed": t.managed},
-            "ffmpeg": ffmpeg_program(),
+            "ffmpeg": Program::Ffmpeg.find().ok(),
             "media": {"folder": self.inner.media, "files": files.iter()
                 .map(|(n, s)| json!({"name": n, "size": s})).collect::<Vec<_>>()},
         })
@@ -591,6 +599,17 @@ fn last_error(stderr: &str) -> String {
     }
 }
 
+/// yt-dlp's `error`, with FFmpeg's program said to be missing first when it is (`missing`)
+/// and the error is about it (video and sound to be joined, sound to be converted).
+fn explained(error: String, missing: Option<&Missing>) -> String {
+    match missing {
+        Some(m) if ["ffmpeg", "ffprobe"].iter().any(|p| error.contains(p)) => {
+            format!("{m} ({error})")
+        }
+        _ => error,
+    }
+}
+
 /// Stops a yt-dlp and what it started: its process group (Unix), its process tree
 /// (Windows).
 fn stop(child: &mut Child) {
@@ -688,7 +707,10 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
     // Its own process group, all stopped together ([`stop`]).
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    if let Some(ff) = ffmpeg_program() {
+    // (It joins video and sound with it. Without one a video that needs no joining is
+    // still fetched: the failure of one that does says so, [`explained`].)
+    let ffmpeg = Program::Ffmpeg.find();
+    if let Ok(ff) = &ffmpeg {
         cmd.arg("--ffmpeg-location").arg(ff);
     }
     let child = cmd
@@ -730,7 +752,9 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
         });
     }
     let (mut part, mut last_done, mut file) = (0u32, u64::MAX, None::<PathBuf>);
-    let mut said = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    let mut said = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
     if let Some(out) = out {
         for l in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some((done, total, speed, eta)) = progress(&l) {
@@ -788,7 +812,10 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             }
         }
         (Ok(s), _) if s.success() => JobState::Failed("yt-dlp named no file".into()),
-        _ => JobState::Failed(last_error(&errors.lock_ok())),
+        _ => JobState::Failed(explained(
+            last_error(&errors.lock_ok()),
+            ffmpeg.err().as_ref(),
+        )),
     };
     set(inner, id, st);
 }
@@ -796,6 +823,24 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A download that failed for want of ffmpeg says so, with its code; any other error
+    /// stays as yt-dlp said it.
+    #[test]
+    fn a_download_without_ffmpeg_names_it() {
+        let missing = Program::Ffmpeg.missing();
+        let said = "Postprocessing: ffprobe and ffmpeg not found. Please install";
+        let e = explained(said.into(), Some(&missing));
+        assert_eq!(
+            idn_common::ffmpeg::code_of(&e),
+            Some(idn_common::ffmpeg::NOT_FOUND),
+            "{e}"
+        );
+        assert!(e.contains(said), "{e}");
+        assert_eq!(explained(said.into(), None), said);
+        let other = "HTTP Error 404: Not Found";
+        assert_eq!(explained(other.into(), Some(&missing)), other);
+    }
 
     #[test]
     fn folders_are_plain_names_inside() {
@@ -808,7 +853,16 @@ mod tests {
         let long = "a".repeat(101);
         // (A trailing dot or space and device names too, as everywhere else: Windows
         // drops the first and opens the second.)
-        for bad in ["a/../b", ".hidden", "x.", "x ", "con", "a:b", "a\\b", long.as_str()] {
+        for bad in [
+            "a/../b",
+            ".hidden",
+            "x.",
+            "x ",
+            "con",
+            "a:b",
+            "a\\b",
+            long.as_str(),
+        ] {
             assert_eq!(
                 folder_in(m, bad).unwrap_err(),
                 format!("folder {bad:?}: plain names, / between them"),

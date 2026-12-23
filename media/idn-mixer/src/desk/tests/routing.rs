@@ -523,7 +523,6 @@ fn bus_channels_are_numbered_in_order() {
     let s = Settings::new(4);
     let l = s.output_labels();
     assert_eq!(l.len(), OUTPUTS);
-    assert_eq!(OUTPUTS, 86);
     assert!(l[2].starts_with(&s.aux[0].name), "{}", l[2]);
     assert_eq!(l[MONITOR], format!("{} L", s.monitor.name));
     assert_eq!(l[group_out(0)], format!("{} L", s.groups[0].name));
@@ -537,7 +536,10 @@ fn bus_channels_are_numbered_in_order() {
     );
     assert!(s.outputs[matrix_out(0)].is_empty());
     assert_eq!(matrix_out(0), 52, "as many patched by default as before");
-    assert_eq!(Tap::parse("bus:85"), Tap::Bus(85));
+    assert_eq!(
+        Tap::parse(&format!("bus:{}", OUTPUTS - 1)),
+        Tap::Bus(OUTPUTS - 1)
+    );
     assert_eq!(Tap::parse(&format!("bus:{OUTPUTS}")), Tap::None);
 }
 

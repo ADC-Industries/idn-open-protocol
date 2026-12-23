@@ -19,8 +19,8 @@ impl SiteManager {
     /// is no longer served then.
     pub fn serve_library(&self, library: &Arc<LibraryServer>) -> io::Result<()> {
         // (Its folder copied with the site's backup to the cloud, §SM.8.2.)
-        crate::cloud::library_served(self.data_dir(), library);
         let library = Arc::downgrade(library);
+        *self.0.life.served_library.lock_ok() = library.clone();
         let rt = self.0.rt.clone();
         let log_name = self.0.cfg.log_name.clone();
         self.serve_streams(SERVICE, Class::Normal, move |inc| {

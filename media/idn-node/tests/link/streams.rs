@@ -700,7 +700,7 @@ fn cpu_now() -> Duration {
 /// machine (relayed): throughput and the CPU of both ends (one process) per GB.
 /// `IDN_LIBRARY_BENCH_MB` (default 512).
 #[test]
-#[ignore]
+#[ignore = "a profile"]
 fn library_over_the_link_speed() {
     let mb: usize = std::env::var("IDN_LIBRARY_BENCH_MB")
         .ok()

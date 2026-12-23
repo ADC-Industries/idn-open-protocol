@@ -10,6 +10,7 @@ use crate::index::{self, Archived, ArchivedFile, Entry};
 use crate::recording as rec;
 use crate::server::LibraryServer;
 use idn_common::sync::LockOk as _;
+use idn_rclone::place::PutAs;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -127,22 +128,21 @@ impl LibraryServer {
         let mut before = 0u64;
         for (i, f) in files.iter().enumerate() {
             let k = format!("{key}/{}", f.file);
-            let sent = bucket.put_file(
-                &k,
-                &dir.join(&f.file),
-                object_type(&f.file),
-                &mut |done, _| {
-                    keep_rate(set.rate, before + done, start);
-                    self.progress(
-                        "archive_progress",
-                        &want.id,
-                        before + done,
-                        total,
-                        &mut told,
-                    );
-                    !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
-                },
-            );
+            let with = PutAs {
+                modified: None,
+                content_type: object_type(&f.file),
+            };
+            let sent = bucket.put(&k, &dir.join(&f.file), with, &mut |done, _| {
+                keep_rate(set.rate, before + done, start);
+                self.progress(
+                    "archive_progress",
+                    &want.id,
+                    before + done,
+                    total,
+                    &mut told,
+                );
+                !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
+            });
             if let Err(e) = sent {
                 let e = JobError::of(&e);
                 if matches!(e, JobError::Fail(_)) {
@@ -150,7 +150,7 @@ impl LibraryServer {
                 }
                 return Err(e);
             }
-            match bucket.head(&k) {
+            match bucket.size(&k) {
                 Ok(Some(n)) if n == f.size => {}
                 Ok(_) => {
                     take_back(bucket, key, &files[..=i]);
@@ -247,18 +247,17 @@ impl LibraryServer {
             // (Fetched whole by an earlier try: only checked again.)
             let fetched = std::fs::metadata(&tmp).is_ok_and(|m| m.len() == f.size);
             if !fetched {
-                let got =
-                    bucket.get_to_file(&format!("{}/{}", a.key, f.file), &tmp, &mut |done, _| {
-                        keep_rate(set.rate, before + done, start);
-                        self.progress(
-                            "restore_progress",
-                            &want.id,
-                            before + done,
-                            total,
-                            &mut told,
-                        );
-                        !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
-                    });
+                let got = bucket.fetch(&format!("{}/{}", a.key, f.file), &tmp, &mut |done, _| {
+                    keep_rate(set.rate, before + done, start);
+                    self.progress(
+                        "restore_progress",
+                        &want.id,
+                        before + done,
+                        total,
+                        &mut told,
+                    );
+                    !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
+                });
                 match got {
                     Ok(true) => {}
                     Ok(false) => {
@@ -338,7 +337,7 @@ impl LibraryServer {
         for f in &a.files {
             let k = format!("{}/{}", a.key, f.file);
             self.archive.reader.forget(&k);
-            if let Err(e) = bucket.delete(&k) {
+            if let Err(e) = bucket.remove(&k) {
                 self.delete_refused(&now.id, &k, &e, set.delete_tries, true);
             }
         }
@@ -351,7 +350,7 @@ impl LibraryServer {
 fn take_back(bucket: &Arc<dyn Bucket>, key: &str, files: &[ArchivedFile]) {
     for f in files {
         let k = format!("{key}/{}", f.file);
-        if let Err(e) = bucket.delete(&k) {
+        if let Err(e) = bucket.remove(&k) {
             idn_open_protocol::log::log(&format!(
                 "library: {k}: sent for a recording not archived, not deleted from the bucket: {}",
                 said(&e)

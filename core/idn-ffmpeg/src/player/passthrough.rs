@@ -105,46 +105,68 @@ pub(super) fn codec_name(id: ff::AVCodecID) -> String {
         .into_owned()
 }
 
-/// A video stream's colour description into an output's: the matrix (unstated: BT.601
-/// below 720 lines, else BT.709, as FFmpeg assumes), PQ/HLG and BT.2020 primaries.
-/// Pictures go out with the file's own Y'CbCr (only resampled, and full range made
-/// limited), so this is what they are. RGB files (converted here) keep the defaults. An
-/// HLG phone video was labelled BT.709 SDR, and an SD file got the HD matrix.
-pub(super) fn stream_colour(
-    s: &crate::ffi::StreamInfo,
-    c: &mut idn_open_protocol::color::ColorConfig,
-) {
+/// A video stream's [`Description`], as the file states it.
+pub(super) fn stream_description(s: &StreamInfo) -> Description {
+    Description {
+        format: crate::ffi::pix_fmt(s.pix_fmt),
+        space: s.color_space,
+        trc: s.color_trc,
+        primaries: s.color_primaries,
+        height: s.height,
+    }
+}
+
+/// `d` (a decoded picture's own) with what it leaves unsaid taken from its stream's.
+pub(super) fn or_stream(d: Description, stream: &Description) -> Description {
+    use ff::AVColorPrimaries::AVCOL_PRI_UNSPECIFIED as NO_PRIMARIES;
+    use ff::AVColorSpace::AVCOL_SPC_UNSPECIFIED as NO_SPACE;
+    use ff::AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED as NO_TRC;
+    let said = |own: bool| if own { &d } else { stream };
+    Description {
+        format: said(d.format != ff::AVPixelFormat::AV_PIX_FMT_NONE).format,
+        space: said(d.space != NO_SPACE).space,
+        trc: said(d.trc != NO_TRC).trc,
+        primaries: said(d.primaries != NO_PRIMARIES).primaries,
+        height: said(d.height > 0).height,
+    }
+}
+
+/// A video's description into an output's: the matrix (unstated: BT.601 below 720 lines,
+/// else BT.709, as FFmpeg assumes), PQ/HLG and BT.2020 primaries; returns its bits a
+/// sample. Pictures go out with the file's own Y'CbCr (only resampled, and full range made
+/// limited), so this is what they are. RGB files (converted here, to 8 bits) keep the
+/// defaults, and so does a format not known yet. An HLG phone video was labelled BT.709
+/// SDR, and an SD file got the HD matrix.
+pub(super) fn describe(d: &Description, c: &mut idn_open_protocol::color::ColorConfig) -> u8 {
     use ff::AVColorPrimaries as P;
-    use ff::AVColorSpace as S;
     use ff::AVColorTransferCharacteristic as T;
     use idn_open_protocol::color::{Matrix, Primaries, Transfer};
-    let fmt = crate::ffi::pix_fmt(s.pix_fmt);
     // SAFETY: a descriptor lookup (null for an unknown format, checked below).
-    let desc = unsafe { ff::av_pix_fmt_desc_get(fmt) };
-    if s.pix_fmt < 0
-        || desc.is_null()
+    let desc = unsafe { ff::av_pix_fmt_desc_get(d.format) };
+    if desc.is_null()
         // SAFETY: `desc` checked non-null just before.
         || unsafe { (*desc).flags } & ff::AV_PIX_FMT_FLAG_RGB as u64 != 0
     {
-        return;
+        return 8;
     }
-    c.matrix = match s.color_space {
-        S::AVCOL_SPC_BT470BG | S::AVCOL_SPC_SMPTE170M => Matrix::Bt601,
-        S::AVCOL_SPC_BT2020_NCL | S::AVCOL_SPC_BT2020_CL => Matrix::Bt2020,
-        S::AVCOL_SPC_BT709 => Matrix::Bt709,
-        _ if s.height > 0 && s.height < 720 => Matrix::Bt601,
-        _ => Matrix::Bt709,
+    // (The decoders' mapping: a file played and the same pictures received say the same.)
+    let (_, matrix) = crate::ffi::ycbcr_colour(0, d.space as std::ffi::c_int, d.format);
+    c.matrix = match matrix.and_then(Matrix::from_name) {
+        Some(m) => m,
+        None if d.height > 0 && d.height < 720 => Matrix::Bt601,
+        None => Matrix::Bt709,
     };
-    c.transfer = match s.color_trc {
+    c.transfer = match d.trc {
         T::AVCOL_TRC_SMPTE2084 => Transfer::Pq,
         T::AVCOL_TRC_ARIB_STD_B67 => Transfer::Hlg,
         _ => Transfer::Sdr,
     };
-    c.primaries = match s.color_primaries {
+    c.primaries = match d.primaries {
         P::AVCOL_PRI_BT2020 => Primaries::Bt2020,
         _ => Primaries::Bt709,
     };
     c.limited = true;
+    crate::media::depth_of(d.format).0.max(8)
 }
 
 /// avcC / hvcC (MP4, MKV): the NAL length size and the parameter sets in Annex B.

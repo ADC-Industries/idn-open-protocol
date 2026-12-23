@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn buffers_of_two_sizes_asked_in_turn_are_kept() {
         let Some(hand) = open_device("test", true) else {
-            eprintln!("no GPU here: not tested");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let mut p = Buffers::new("test", wgpu::BufferUsages::COPY_SRC, 2);

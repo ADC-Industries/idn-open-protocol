@@ -33,7 +33,7 @@ fn a_waiting_pacer_sees_a_stop() {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        eprintln!("no ffmpeg program: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg program");
         return;
     }
     let demux = Demuxer::open(file.to_str().unwrap()).unwrap();
@@ -140,7 +140,7 @@ fn publisher() -> Publisher {
 #[test]
 fn an_rtmp_server_listens_again_after_a_silent_caller() {
     if !have_ffmpeg() {
-        eprintln!("no ffmpeg program: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg program");
         return;
     }
     let p = publisher();
@@ -166,7 +166,7 @@ fn an_rtmp_server_listens_again_after_a_silent_caller() {
 #[test]
 fn a_push_outlasts_its_listen_round() {
     if !have_ffmpeg() {
-        eprintln!("no ffmpeg program: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg program");
         return;
     }
     let p = publisher();

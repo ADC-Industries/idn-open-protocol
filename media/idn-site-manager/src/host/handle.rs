@@ -1,6 +1,7 @@
 //! The running Site Manager's [`Handle`]: what it tells and does, and its stop.
 
 use super::*;
+use std::time::Instant;
 
 /// The Site Manager running in this process; stopped with [`Handle::stop`] or when dropped.
 pub struct Handle {
@@ -539,18 +540,28 @@ impl Handle {
     /// at once: a part still ending is waited for ([`STORE_CLOSE_MOST`] at most, and
     /// said in the log when it took over a second). A handle only dropped stops the same
     /// without that wait.
+    ///
+    /// Every part of the stop is waited for only so long (the link, then the others
+    /// [`PARTS_MOST`] in all): one held up, by a database that doesn't answer or a call
+    /// to another program, is said in the log and left to end by itself.
     pub fn stop(self) {
         let dir = self.dir.clone();
         let name = self.log_name.clone();
         let redb = crate::files::store_of(&dir).is_some_and(|s| !s.is_postgres());
         drop(self);
         if redb {
-            wait_closed(&dir.join(crate::site_lists::STORE_FILE), name.as_deref());
+            // (One wait for both.)
+            let until = Instant::now() + STORE_CLOSE_MOST;
+            wait_closed(
+                &dir.join(crate::site_lists::STORE_FILE),
+                until,
+                name.as_deref(),
+            );
             // Voice's own beside it, where there is one (its tick may hold it a moment
             // longer).
             let voice = dir.join("voice").join("voice.redb");
             if voice.exists() {
-                wait_closed(&voice, name.as_deref());
+                wait_closed(&voice, until, name.as_deref());
             }
         }
     }
@@ -560,35 +571,121 @@ impl Handle {
         // Whatever waits for a machine's answer stops waiting: such a wait, on a thread of
         // its own, kept the site's files open for its whole timeout.
         self.authority.close();
+        // The API and the cloud copy told now: they end while the link does.
+        if let Some(p) = &self.api {
+            p.tell_stop();
+        }
         // The link first: its machines' links closed and its store settled while the
         // broker it shares with the API is still there.
+        let name = self.log_name.clone();
+        // (A part that took its time is named: a slow stop says what it waited for.)
+        let slow = |what: &str, began: Instant| {
+            let took = began.elapsed();
+            if took >= PART_SLOW {
+                crate::link::server::log_as(
+                    name.as_deref(),
+                    &format!(
+                        "site manager: stopping: {what} took {:.1} s to end",
+                        took.as_secs_f32()
+                    ),
+                );
+            }
+        };
         if let Some(l) = self.link.take() {
+            let began = Instant::now();
             l.stop();
+            slow("the link", began);
         }
-        self.voice.take();
-        self.api.take();
+        let until = Instant::now() + PARTS_MOST;
+        let part = |what: &str, f: Box<dyn FnOnce() + Send>| {
+            let began = Instant::now();
+            if done_by(until, f) {
+                slow(what, began);
+            } else {
+                crate::link::server::log_as(
+                    name.as_deref(),
+                    &format!(
+                        "site manager: stopping: {what} still not ended; going on (it ends \
+                         by itself)"
+                    ),
+                );
+            }
+        };
+        // (Its writer finishes what it was handed: a write to a database that doesn't
+        // answer took as long as the database's own timeouts.)
+        if let Some(v) = self.voice.take() {
+            part("Voice", Box::new(move || drop(v)));
+        }
         self._announcer.take();
         self.server.take();
-        if let Some(t) = self.events.take() {
-            let _ = t.join();
-        }
+        // (The events thread holds the API too: whichever lets go of it last waits for its
+        // connections and the cloud copy. That thread may be in a call to the store.)
+        let (api, events) = (self.api.take(), self.events.take());
+        part(
+            "the API and the events",
+            Box::new(move || {
+                drop(api);
+                if let Some(t) = events {
+                    let _ = t.join();
+                }
+            }),
+        );
         // What changed in the folder since the last sync sent to the store, then its last
         // handle here (the link's gone with it): the database closes.
-        crate::files::changed(&self.dir);
+        let dir = self.dir.clone();
+        part(
+            "the folder's last changes sent to the store",
+            Box::new(move || crate::files::changed(&dir)),
+        );
         crate::files::unregister(&self.dir);
     }
 }
 
-/// The most [`Handle::stop`] waits for the database to close.
+/// The most a stop waits for its parts after the link (Voice, the API with the cloud
+/// copy, the events, the folder's last sync), together: a web connection has 3 s and the
+/// cloud copy 5 s of their own in it.
+pub const PARTS_MOST: Duration = Duration::from_secs(10);
+
+/// A part of the stop that took this long or longer is named in the log.
+const PART_SLOW: Duration = Duration::from_secs(1);
+
+/// The least each part gets, the parts before it having used up [`PARTS_MOST`].
+const PART_LEAST: Duration = Duration::from_millis(500);
+
+/// Runs `f` on a thread of its own and waits for its end until `until` ([`PART_LEAST`] at
+/// least); whether it ended. One that didn't goes on by itself.
+pub(super) fn done_by(until: Instant, f: Box<dyn FnOnce() + Send>) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let started = std::thread::Builder::new()
+        .name("idn-sm-stop".into())
+        .spawn(move || {
+            // (Dropped as it ends, by a panic too: that ends the wait.)
+            let _ended = tx;
+            f();
+        });
+    // (No thread to be had: what `f` held was let go of with it, here.)
+    if started.is_err() {
+        return true;
+    }
+    let most = until
+        .saturating_duration_since(Instant::now())
+        .max(PART_LEAST);
+    !matches!(
+        rx.recv_timeout(most),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    )
+}
+
+/// The most [`Handle::stop`] waits for its databases to close, together.
 pub const STORE_CLOSE_MOST: Duration = Duration::from_secs(15);
 
 /// Waits until the stopped Site Manager's database `file` can be opened again (every
-/// part that held it has ended), [`STORE_CLOSE_MOST`] at most. Said in the log when it
-/// took over a second, with the process's threads then (their names say which part),
-/// after `log_name` when there is one.
-pub(super) fn wait_closed(file: &std::path::Path, log_name: Option<&str>) {
+/// part that held it has ended), until `until` at most. Said in the log when it took over
+/// a second, with the process's threads then (their names say which part), after
+/// `log_name` when there is one.
+pub(super) fn wait_closed(file: &std::path::Path, until: Instant, log_name: Option<&str>) {
     let say = |msg: &str| crate::link::server::log_as(log_name, msg);
-    let from = std::time::Instant::now();
+    let from = Instant::now();
     let mut said = false;
     loop {
         match idn_store::Store::open_redb(file) {
@@ -604,10 +701,10 @@ pub(super) fn wait_closed(file: &std::path::Path, log_name: Option<&str>) {
                 thread_names().join(", ")
             ));
         }
-        if waited >= STORE_CLOSE_MOST {
+        if Instant::now() >= until {
             say(&format!(
-                "site manager: its database still held {} s after the stop; going on",
-                STORE_CLOSE_MOST.as_secs()
+                "site manager: its database still held {:.1} s after the stop; going on",
+                waited.as_secs_f64()
             ));
             return;
         }

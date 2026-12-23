@@ -105,6 +105,7 @@ mod tests {
     fn the_defaults_are_set_on_glibc() {
         let ours = ["IDN_MALLOC_TUNE", "IDN_MALLOC_MMAP_KB", "IDN_MALLOC_ARENAS"];
         if ours.iter().any(|n| std::env::var_os(n).is_some()) {
+            crate::testing::skip("host", "an IDN_MALLOC_ variable is set");
             return;
         }
         let got = super::tune();

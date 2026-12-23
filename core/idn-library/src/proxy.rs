@@ -125,12 +125,14 @@ pub struct Proxy {
     pub size: Option<u64>,
     /// Ready: its lines.
     pub height: Option<u32>,
-    /// Failed: why.
+    /// Failed: why (its code, for a missing FFmpeg program:
+    /// [`idn_common::ffmpeg::code_of`]).
     pub error: Option<String>,
 }
 
 impl Proxy {
-    /// As the catalog sends it: `{"state", "size"?, "height"?, "error"?}`.
+    /// As the catalog sends it: `{"state", "size"?, "height"?, "error"?, "code"?}`
+    /// (`code`: a missing FFmpeg program, [`idn_common::ffmpeg::NOT_FOUND`]).
     pub fn to_json(&self) -> Value {
         let mut v = json!({ "state": self.state });
         if let Some(s) = self.size {
@@ -142,7 +144,7 @@ impl Proxy {
         if let Some(e) = &self.error {
             v["error"] = json!(e);
         }
-        v
+        idn_common::ffmpeg::with_code(v)
     }
 
     /// From the catalog's `proxy`, or from IDN Data's facts (their own fields left out);

@@ -4,6 +4,7 @@
 //! and writes a WAV or has the `ffmpeg` program encode it, with tags and chapters.
 
 use super::{Fades, Format, Target};
+use idn_common::ffmpeg::Program;
 /// The limiter, the chapters as comments, dB: shared with IDN Voice's exports
 /// (`idn_dsp::finish`).
 pub use idn_dsp::finish::Chapter;
@@ -424,10 +425,6 @@ fn curve(x: f64) -> f32 {
     (0.5 - 0.5 * (std::f64::consts::PI * x.clamp(0.0, 1.0)).cos()) as f32
 }
 
-/// Said when an encoded format is asked for and the program isn't there.
-const NO_FFMPEG: &str =
-    "this format needs the ffmpeg program in IDN's programs folder (or on the PATH)";
-
 /// An error if sound of `raw`'s shape, `bytes` a sample, is more than one WAV file holds.
 fn too_long_for_wav(raw: &Raw, bytes: usize) -> Result<(), String> {
     if raw.frames * raw.channels as u64 * bytes as u64 > idn_common::wav::MAX_DATA {
@@ -471,7 +468,7 @@ fn to_encoded(
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
 ) -> Result<(), String> {
-    let ffmpeg = job.ffmpeg.ok_or(NO_FFMPEG)?;
+    let ffmpeg = job.ffmpeg.ok_or_else(|| Program::Ffmpeg.missing())?;
     // The sound as it will be, raw, beside the file; and its tags and chapters.
     let sound = dst.with_extension("part.f32");
     let meta = dst.with_extension("part.ffmeta");
@@ -513,7 +510,7 @@ fn to_encoded(
 /// Runs `cmd` to its end: an error with what it said if it fails, takes longer than
 /// `limit`, or `cancel` is set (it is stopped then).
 fn run(mut cmd: Command, limit: Duration, cancel: &AtomicBool) -> Result<(), String> {
-    let mut child = cmd.spawn().map_err(|e| format!("ffmpeg: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| Program::Ffmpeg.not_started(&e))?;
     // (Its errors read as they come: a full pipe would stop it.)
     let said = child.stderr.take().map(|mut e| {
         std::thread::spawn(move || {
@@ -738,7 +735,7 @@ impl Stream {
                 (Sink::Wav(Box::new(w)), None)
             }
             _ => {
-                let ffmpeg = job.ffmpeg.ok_or(NO_FFMPEG)?;
+                let ffmpeg = job.ffmpeg.ok_or_else(|| Program::Ffmpeg.missing())?;
                 let meta = dst.with_extension("part.ffmeta");
                 std::fs::write(&meta, ffmeta(job.tags, job.chapters, shape.seconds()))
                     .map_err(|e| said(&meta, &e))?;
@@ -750,7 +747,7 @@ impl Stream {
                 idn_common::cmd::gently(&mut cmd);
                 let child = cmd.spawn().map_err(|e| {
                     let _ = std::fs::remove_file(&meta);
-                    format!("ffmpeg: {e}")
+                    Program::Ffmpeg.not_started(&e)
                 })?;
                 (Sink::Encoder(child), Some(meta))
             }

@@ -108,7 +108,7 @@ impl Group {
             // the pictures, and a little after them.
             let heard = *st.last_audio.get_or_insert_with(Instant::now);
             let rate = self.sound_rate(&mut st, &sound);
-            self.open_sound_early(&mut st, &f, rate);
+            self.open_sound_early(&mut st, &f, t0, rate);
             if !self.encode_audio(&mut st, &f, &sound, t0, heard, rate) {
                 continue;
             }
@@ -230,11 +230,21 @@ impl Group {
     /// as it is known), so the pictures can start the file; waiting for the sound or the
     /// silence a second later, a source without sound lost its first second. Sound at
     /// another rate opens it again.
-    fn open_sound_early(&self, st: &mut EncodeState, f: &TappedFrame, rate: u32) {
+    ///
+    /// The sound track starts with this picture (`t0` the output's origin): sound that
+    /// begins later is preceded by silence from here on, as after a stop of the sound
+    /// (its clock started with the first sound instead, and a recording whose sound came
+    /// 0.9 s after its pictures began with a hole of that length).
+    fn open_sound_early(&self, st: &mut EncodeState, f: &TappedFrame, t0: i64, rate: u32) {
         if st.aenc.is_none()
             && !f.planes.is_empty()
-            && let Ok((a, more)) = self.open_aac(st.tracks, rate)
+            && let Ok((mut a, mut more)) = self.open_aac(st.tracks, rate)
         {
+            let start = in_samples(f.timestamp - t0, rate);
+            a.sync_to(start, 0);
+            for e in &mut more {
+                e.sync_to(start, 0);
+            }
             st.aenc = Some(a);
             st.extra = more;
         }
@@ -270,7 +280,7 @@ impl Group {
                 }
             }
         }
-        let pts = (f.timestamp + sound.shift - t0).max(0) * rate as i64 / 10_000_000;
+        let pts = in_samples(f.timestamp + sound.shift - t0, rate);
         // No sound from the output for a second: silence, so platforms get audio.
         let silence;
         let mut eased: Vec<Vec<f32>> = Vec::new();
@@ -765,13 +775,18 @@ impl Group {
     }
 }
 
+/// A time since the output's origin (100 ns; before it, the origin) in samples at `rate`.
+fn in_samples(t: i64, rate: u32) -> i64 {
+    t.max(0) * rate as i64 / 10_000_000
+}
+
 /// Silence starting where the sound stopped a while ago: the samples missed since, to
 /// fill in before it (the sample clock `drift` samples ahead of the silence's time: behind
-/// it by more than the 100 ms its timestamps may jitter, and by 3 s at most), else 0 (the
+/// it by more than the 100 ms its timestamps may jitter, and by [`FILL_MOST_S`] at most), else 0 (the
 /// clock not lined up yet, in step, or further off: lined up by a jump).
 fn gap_to_fill(synced: bool, drift: i64, rate: u32) -> usize {
     let behind = -drift;
-    if synced && behind > rate as i64 / 10 && behind <= 3 * rate as i64 {
+    if synced && behind > rate as i64 / 10 && behind <= FILL_MOST_S * rate as i64 {
         behind as usize
     } else {
         0

@@ -7,7 +7,8 @@
 //! quinn is asynchronous; it runs on a small private tokio runtime, and this module
 //! offers blocking/channel interfaces to the thread-based rest of the crate.
 
-use crate::frame::{Frame, HEADER_LEN, Header, Limits};
+use crate::carrier::{Kind, MediaQueue, PlaceRules, Places, Taken, read_length, read_rest};
+use crate::frame::Limits;
 use crate::quic::server::{MediaKind, stream_token};
 use crate::random::secure_random;
 use crate::secure::Creds;
@@ -15,7 +16,7 @@ use crate::transport::receiver::Sink;
 use idn_common::sync::LockOk as _;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,46 +37,17 @@ pub fn simulate_udp_blocked(on: bool) {
 const MAX_CONNECTIONS: usize = 16;
 const MAX_PER_ADDRESS: usize = 4;
 
-#[derive(Default)]
-struct Held {
-    total: usize,
-    by_ip: std::collections::HashMap<std::net::IpAddr, usize>,
-}
-
-/// One connection's place in [`Held`], given back when dropped.
-struct Slot {
-    held: Arc<Mutex<Held>>,
-    ip: std::net::IpAddr,
-}
-
-impl Slot {
-    fn take(held: &Arc<Mutex<Held>>, ip: std::net::IpAddr) -> Option<Slot> {
-        let mut h = held.lock_ok();
-        let mine = h.by_ip.get(&ip).copied().unwrap_or(0);
-        if h.total >= MAX_CONNECTIONS || mine >= MAX_PER_ADDRESS {
-            return None;
-        }
-        h.total += 1;
-        h.by_ip.insert(ip, mine + 1);
-        Some(Slot {
-            held: held.clone(),
-            ip,
-        })
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut h = self.held.lock_ok();
-        h.total = h.total.saturating_sub(1);
-        if let Some(n) = h.by_ip.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                h.by_ip.remove(&self.ip);
-            }
-        }
-    }
-}
+/// An address is proven (a QUIC Retry answered) before it takes a place: made-up first
+/// packets claiming an address hold none of its places. The sender's quinn follows the Retry
+/// by itself.
+const PLACES: PlaceRules = PlaceRules {
+    all: MAX_CONNECTIONS,
+    per_address: MAX_PER_ADDRESS,
+    open_per_address: usize::MAX,
+    unproven: 0,
+};
+/// Sound is skipped only with this much of it waiting.
+const SOUND_LIMIT: u64 = 2 << 20;
 
 /// How long a sender tries secure QUIC before falling back to encrypted inline media.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -235,31 +207,31 @@ impl SquicServer {
             old: Vec::new(),
         }));
         let (ep, tok) = (endpoint.clone(), token.clone());
-        let held: Arc<Mutex<Held>> = Arc::default();
+        let places: Arc<Places> = Places::new(PLACES);
         runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 if SIMULATE_BLOCKED.load(Ordering::Relaxed) {
                     incoming.ignore();
                     continue;
                 }
-                // An address is proven (a QUIC Retry answered) before it takes a place:
-                // made-up first packets claiming an address hold none of its places. The
-                // sender's quinn follows the Retry by itself.
-                if !incoming.remote_address_validated() {
-                    let _ = incoming.retry();
-                    continue;
-                }
-                // As the plain QUIC receiver's: so many at once, in all and from one
-                // address, before the handshake (a LAN host flooding handshakes, or one
-                // site device opening connections without end, can't fill it).
+                // So many at once, in all and from one address, before the handshake (a LAN
+                // host flooding handshakes, or one site device opening connections without
+                // end, can't fill it).
                 let ip = incoming.remote_address().ip();
-                let Some(slot) = Slot::take(&held, ip) else {
-                    incoming.refuse();
-                    continue;
+                let place = match places.take(ip, incoming.remote_address_validated()) {
+                    Taken::Place(p) => p,
+                    Taken::Prove => {
+                        let _ = incoming.retry();
+                        continue;
+                    }
+                    Taken::Full => {
+                        incoming.refuse();
+                        continue;
+                    }
                 };
                 let (tok, sink) = (tok.clone(), sink.clone());
                 tokio::spawn(async move {
-                    let _slot = slot;
+                    let _place = place;
                     // A peer without the site certificate fails here, inside rustls.
                     let Ok(conn) = incoming.await else { return };
                     while let Ok(rs) = conn.accept_uni().await {
@@ -371,7 +343,7 @@ async fn read_stream(
         return;
     }
     let st: [u8; 16] = head[16..].try_into().unwrap();
-    // Compared in constant time, as the session token above (refactor 2026-12-02).
+    // Compared in constant time, as the session token above.
     let kind = if crate::trust::proto::same(&st, &stream_token(ids.0)) {
         MediaKind::Video
     } else if crate::trust::proto::same(&st, &stream_token(ids.1)) {
@@ -382,35 +354,22 @@ async fn read_stream(
     };
     loop {
         // A later session's token makes this stream stale.
-        let mut len = [0u8; 4];
-        if rs.read_exact(&mut len).await.is_err() {
+        let Some(len) = read_length(&mut rs).await else {
             return;
-        }
+        };
         // (In constant time too, as at the start.)
         if !crate::trust::proto::same(&head[..16], &token.lock_ok().current) {
             let _ = rs.stop(1u32.into());
             return;
         }
-        let msg_len = u32::from_le_bytes(len) as usize;
-        let mut hb = [0u8; HEADER_LEN];
-        if msg_len < HEADER_LEN || rs.read_exact(&mut hb).await.is_err() {
+        let Some(f) = read_rest(&mut rs, len, &limits).await else {
+            return;
+        };
+        let bad = f.is_err();
+        sink(kind, "squic", f);
+        if bad {
             return;
         }
-        let h = Header::parse(&hb);
-        let body_len = match h.check(&limits) {
-            Ok(n) if HEADER_LEN + n == msg_len => n,
-            Ok(_) => {
-                crate::log::log(&format!(
-                    "secure QUIC {kind:?}: msg_len {msg_len} does not match header; stream abandoned"
-                ));
-                return;
-            }
-            Err(e) => return sink(kind, "squic", Err(e)),
-        };
-        let Some(body) = crate::quic::read_len(&mut rs, body_len).await else {
-            return;
-        };
-        sink(kind, "squic", Ok(Frame::from_wire(h, body)));
     }
 }
 
@@ -438,14 +397,8 @@ impl std::fmt::Display for ConnectError {
 
 /// An open secure media connection: queue messages with [`SquicSender::send`].
 pub struct SquicSender {
-    video: tokio::sync::mpsc::Sender<Vec<u8>>,
-    audio: tokio::sync::mpsc::Sender<Vec<u8>>,
-    failed: Arc<Mutex<Option<String>>>,
-    stop: Arc<AtomicBool>,
+    media: MediaQueue,
     conn: quinn::Connection,
-    /// Bytes of video queued with `send` and not yet taken by quinn; of audio.
-    pending: Arc<AtomicU64>,
-    pending_audio: Arc<AtomicU64>,
 }
 
 impl SquicSender {
@@ -455,36 +408,17 @@ impl SquicSender {
     /// the NDI QUIC path, so latency stays at a few frames; audio only far behind. Each is
     /// judged by its own backlog: audio waiting on a slow path never keeps video skipped.
     pub fn send(&self, is_video: bool, frame_bytes: Vec<u8>) -> bool {
-        let len = frame_bytes.len() as u64 + 4;
-        let (pending, tx, limit) = if is_video {
-            (
-                &self.pending,
-                &self.video,
-                (2 * len).clamp(512 << 10, 16 << 20),
-            )
-        } else {
-            (&self.pending_audio, &self.audio, 2 << 20)
-        };
-        if pending.load(Ordering::Relaxed) >= limit {
-            return false;
-        }
-        pending.fetch_add(len, Ordering::Relaxed);
-        if tx.try_send(frame_bytes).is_err() {
-            pending.fetch_sub(len, Ordering::Relaxed);
-            return false;
-        }
-        true
+        self.media.send(Kind::of(is_video), frame_bytes)
     }
 
     /// Why the connection failed, once it has.
     pub fn failed(&self) -> Option<String> {
-        self.failed.lock_ok().clone()
+        self.media.failed()
     }
 }
 
 impl Drop for SquicSender {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         self.conn.close(0u32.into(), b"done");
     }
 }
@@ -518,44 +452,14 @@ pub fn connect(
             Ok(Err(e)) => return Err(ConnectError::Rejected(e.to_string())),
             Ok(Ok(c)) => c,
         };
-        let failed: Arc<Mutex<Option<String>>> = Default::default();
-        let stop = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(AtomicU64::new(0));
-        let pending_audio = Arc::new(AtomicU64::new(0));
-        let open = |id: u32, priority: i32, pending: Arc<AtomicU64>| {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let (conn, failed, stop) = (conn.clone(), failed.clone(), stop.clone());
-            let mut head = offer.token.to_vec();
-            head.extend_from_slice(&stream_token(id));
-            tokio::spawn(async move {
-                let r: Result<(), String> = async {
-                    let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
-                    let _ = s.set_priority(priority);
-                    s.write_all(&head).await.map_err(|e| e.to_string())?;
-                    while let Some(m) = rx.recv().await {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        s.write_all(&(m.len() as u32).to_le_bytes())
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        s.write_all(&m).await.map_err(|e| e.to_string())?;
-                        pending.fetch_sub(m.len() as u64 + 4, Ordering::Relaxed);
-                    }
-                    let _ = s.finish();
-                    Ok(())
-                }
-                .await;
-                if let Err(e) = r {
-                    failed.lock_ok().get_or_insert(e);
-                }
-            });
-            tx
-        };
-        // Sound goes ahead of pictures, as on the link.
-        use crate::mux::priority::{AUDIO, VIDEO};
-        let video = open(offer.video_id, VIDEO, pending.clone());
-        let audio = open(offer.audio_id, AUDIO, pending_audio.clone());
+        let (media, mut pictures, mut sound) = MediaQueue::new(SOUND_LIMIT);
+        let head = |id: u32| [offer.token, stream_token(id)].concat();
+        media.stream(&conn, Kind::Pictures, head(offer.video_id), move |cx| {
+            pictures.poll_recv(cx)
+        });
+        media.stream(&conn, Kind::Sound, head(offer.audio_id), move |cx| {
+            sound.poll_recv(cx)
+        });
         // Keep the endpoint alive as long as the connection.
         let ep2 = ep.clone();
         let c2 = conn.clone();
@@ -563,15 +467,7 @@ pub fn connect(
             let _ = c2.closed().await;
             ep2.wait_idle().await;
         });
-        Ok(SquicSender {
-            video,
-            audio,
-            failed,
-            stop,
-            conn,
-            pending,
-            pending_audio,
-        })
+        Ok(SquicSender { media, conn })
     })
 }
 

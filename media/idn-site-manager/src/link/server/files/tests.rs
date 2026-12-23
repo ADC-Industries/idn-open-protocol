@@ -429,7 +429,7 @@ fn no_watches_left(dir: &Path) -> bool {
     match Watch::new(dir) {
         Ok(_) => false,
         Err(e) => {
-            eprintln!("skipped: the folder can't be watched on this machine: {e}");
+            idn_common::testing::skip("host", format!("the folder can't be watched: {e}"));
             true
         }
     }
@@ -666,7 +666,7 @@ fn an_overflow_of_the_watch_walks_the_folder_whole() {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|m| *m <= 65_536)
     else {
-        eprintln!("skipped: the system's inotify queue is too long to fill here");
+        idn_common::testing::skip("host", "the system's inotify queue is too long to fill");
         return;
     };
     let d = idn_common::testing::TempDir::new("idn-sm-files-index-overflow");

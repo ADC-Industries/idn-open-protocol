@@ -828,6 +828,7 @@ impl Console {
             _on_stop: on_stop,
         };
         console.clear_left();
+        console.tell_folders();
         Ok(console)
     }
 

@@ -30,6 +30,7 @@ use crate::record::markers::{Marker, MarkerList};
 use crate::record::moving::changed_within;
 use crate::render::finish::{self, Chapter, Plan, RawWriter, Stream};
 use crate::render::{Pos, Spec, Store, What, plain_name, to_plain_name};
+use idn_common::ffmpeg::{Program, with_code};
 use idn_common::sync::LockOk as _;
 use idn_library::index::EXPORTS;
 use serde_json::{Value, json};
@@ -303,11 +304,8 @@ impl Console {
                 )
             })?;
         }
-        if spec.format.encoded() && ffmpeg().is_none() {
-            return Err(
-                "this format needs the ffmpeg program in IDN's programs folder (or on the PATH)"
-                    .into(),
-            );
+        if spec.format.encoded() {
+            Program::Ffmpeg.find()?;
         }
         let root = self.export_root(spec.store)?;
         // (Told when asked, for a name given: one made up is checked when it is made.)
@@ -372,7 +370,8 @@ impl Console {
 
     /// The exports: `{"running": {id, recording, what, format, done, speed} | null,
     /// "queued": [...], "last": {id, ok, …} | null}`; `done` 0 to 1, `speed` in times
-    /// real time. Done, `store` says where it went; one stored in the library has
+    /// real time. One that failed has its `error`, and a `code` when FFmpeg's program was
+    /// missing ([`idn_common::ffmpeg::NOT_FOUND`]). Done, `store` says where it went; one stored in the library has
     /// `library`: `{"folder", "items": [{"what", "file", "path"}]}` (library paths). One
     /// the desk stopped in the middle of (a crash) is the next start's `last`, with
     /// `interrupted: true` and the `folder` of what it had written.
@@ -445,10 +444,6 @@ fn library_path(lib: &Path, p: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn ffmpeg() -> Option<PathBuf> {
-    idn_common::paths::find_program("ffmpeg", true)
-}
-
 /// The exports' thread: each waiting one in turn, until none waits.
 fn work(sh: &Arc<Shared>) {
     let r = &sh.render;
@@ -492,6 +487,7 @@ fn work(sh: &Arc<Shared>) {
                 v["ok"] = json!(false);
                 v["error"] = json!(e);
                 v["cancelled"] = json!(e == "cancelled");
+                let v = with_code(v);
                 sh.events.emit(
                     "render_failed",
                     if e == "cancelled" { "info" } else { "error" },
@@ -951,7 +947,8 @@ fn fill(
     let rate = session.rate;
     let frames = b - a;
     let ffmpeg = if spec.format.encoded() {
-        ffmpeg()
+        // (Looked for again: it was there when the export was asked for.)
+        Some(Program::Ffmpeg.find()?)
     } else {
         None
     };

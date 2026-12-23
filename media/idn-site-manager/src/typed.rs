@@ -278,8 +278,9 @@ pub enum SiteCommand {
     /// back when more than this share of a copy's files are gone here at once, or all of
     /// them, the copy having 10 or more; 0, or a smaller copy: only when the folder here has
     /// no files at all); `overdue_days` (0: not
-    /// looked at); what is copied (`site`, `library`, `recordings`); `on` (needs a remote
-    /// first).
+    /// looked at); what is copied (`site`, `library`, `recordings`: on by default; `settings`, the
+    /// daily copies the machines' programs keep of their settings, off by default: they may
+    /// hold sign-ins of their own); `on` (needs a remote first).
     CloudBackup {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
@@ -305,6 +306,8 @@ pub enum SiteCommand {
         library: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recordings: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings: Option<bool>,
     },
     /// A cloud copy now, outside the hours too: here and on every machine.
     CloudBackupNow {},
@@ -321,8 +324,9 @@ pub enum SiteCommand {
     /// first without changing anything (`do` "look": what it would do, and the days it
     /// can be restored as of), or stopped (`do` "stop"). `job` "site" (the Site Manager's
     /// own backups, into the scheduled backups' folder; `machine` another Site Manager's
-    /// folder, if not its own) or a machine's (`library`, `recordings-switcher`,
-    /// `recordings-desk`, with `machine`: a fingerprint or its folder). `as_of`: the copy
+    /// folder, if not its own) or a machine's (`library`, or one its programs said:
+    /// `recordings-switcher`, `recordings-desk`, `settings-…`; with `machine`: a
+    /// fingerprint or its folder). `as_of`: the copy
     /// as it was at the end of that day (`YYYY-MM-DD`). Answered at once with `{ok,
     /// restore: {running, last}}`; how it goes in the status's `cloud.restore`.
     CloudBackupRestore {
@@ -475,6 +479,7 @@ mod tests {
                     site: None,
                     library: Some(true),
                     recordings: None,
+                    settings: None,
                 },
                 json!({"on": true, "remote": {"kind": "folder", "path": "/srv/copies"},
                        "from_hour": 1, "to_hour": 5, "hold_back_percent": 80, "overdue_days": 3,

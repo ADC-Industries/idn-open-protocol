@@ -17,6 +17,25 @@ fn target_dir() -> PathBuf {
     exe.parent().unwrap().parent().unwrap().to_owned()
 }
 
+/// The test plugin as a `.clap` file beside the build's own files: one copy for every test
+/// process, put there whole (written beside its place, then renamed), and again when the
+/// plugin was built anew. Nothing is left in the system's temporary folder.
+fn clap_copy(built: &std::path::Path) -> PathBuf {
+    let dir = built.parent().unwrap().join("test-clap");
+    std::fs::create_dir_all(&dir).unwrap();
+    let to = dir.join("test-gain.clap");
+    let changed = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let fresh = std::fs::metadata(&to)
+        .is_ok_and(|m| m.len() == std::fs::metadata(built).unwrap().len())
+        && changed(&to) >= changed(built);
+    if !fresh {
+        let part = dir.join(format!("test-gain.{}.part", std::process::id()));
+        std::fs::copy(built, &part).unwrap();
+        std::fs::rename(&part, &to).unwrap();
+    }
+    to
+}
+
 fn setup() -> (PathBuf, String) {
     let dir = target_dir();
     let host = dir.join(if cfg!(windows) {
@@ -37,10 +56,8 @@ fn setup() -> (PathBuf, String) {
         "build idn-plugin-host's program and examples first ({})",
         dir.display()
     );
-    let plugins = std::env::temp_dir().join(format!("idn-mixer-plugins-{}", std::process::id()));
-    std::fs::create_dir_all(&plugins).unwrap();
-    let clap = plugins.join("test-gain.clap");
-    std::fs::copy(&built, &clap).unwrap();
+    let clap = clap_copy(&built);
+    let plugins = clap.parent().unwrap().to_owned();
     // A plugin folder, as a site would add one: the desk loads plugins only from those
     // or its last scan. (Every test sets the same value.)
     // SAFETY: called first in each test, before it starts threads, and the tests run one per

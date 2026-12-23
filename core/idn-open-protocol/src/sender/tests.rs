@@ -308,6 +308,38 @@ fn quic_skips_region_updates_after_a_skipped_picture_until_a_whole_one() {
     assert!(super::video_goes(10_000, 0, None, &mut need_key));
 }
 
+/// After a path took long to open, the newest picture goes and the sound queued meanwhile
+/// doesn't; HX dropped so is told.
+#[test]
+fn a_late_path_goes_on_from_the_newest_picture() {
+    let frame = |tc: i64, hx: bool, sound: bool| {
+        Arc::new(MediaFrame {
+            timecode: tc,
+            hx_video: hx.then(|| (*b"H264", false, vec![1])),
+            audio: if sound {
+                crate::samples::Samples::share(vec![vec![0.0; 480]])
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    let q = FrameQueue::default();
+    let newest = |first, rest: Vec<Arc<MediaFrame>>| {
+        for f in rest {
+            q.push(f).unwrap();
+        }
+        let (f, dropped_hx) = q.newest(first);
+        assert!(q.recv_timeout(std::time::Duration::ZERO).is_none());
+        (f.timecode, dropped_hx)
+    };
+    let (hx, sound) = (|tc| frame(tc, true, false), |tc| frame(tc, false, true));
+    assert_eq!(newest(sound(0), vec![]), (0, false), "nothing waited");
+    assert_eq!(newest(sound(0), vec![sound(1), sound(2)]), (2, false));
+    assert_eq!(newest(sound(0), vec![hx(1), sound(2)]), (1, false));
+    assert_eq!(newest(hx(0), vec![sound(1), hx(2), sound(3)]), (2, true));
+}
+
 #[test]
 fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
     let hx = |n: usize, key: bool| MediaFrame {

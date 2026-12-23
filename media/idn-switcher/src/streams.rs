@@ -129,6 +129,7 @@ impl StreamIn {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use idn_common::testing::wait_for;
 
     /// A stand-in for idn-codec: prints two status lines, then ends with a reason.
     #[test]
@@ -150,17 +151,20 @@ mod tests {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let s = StreamIn::start(&exe, "srt://:9000?mode=listener", "Stream 1").unwrap();
         assert!(s.address().starts_with("127.0.0.1:"));
-        std::thread::sleep(Duration::from_millis(500));
+        let within = Duration::from_secs(10);
+        wait_for("the first status line", within, || {
+            s.status().state == "receiving"
+        });
         let st = s.status();
-        assert_eq!(st.state, "receiving");
         assert_eq!(st.video.as_deref(), Some("h264 1280x720"));
         assert_eq!((st.pictures, st.reconnects, st.receivers), (25, 1, 1));
-        std::thread::sleep(Duration::from_millis(1500));
-        assert_eq!(s.status().state, "stopped: the stream ended");
+        wait_for("its end, with the reason", within, || {
+            s.status().state == "stopped: the stream ended"
+        });
         // Started again after the first wait (it was receiving).
-        std::thread::sleep(idn_common::supervisor::RESTART_FIRST + Duration::from_secs(1));
-        let starts = std::fs::read_to_string(&count).unwrap().lines().count();
-        assert!(starts >= 2, "started {starts} times");
+        wait_for("a second start", within, || {
+            std::fs::read_to_string(&count).unwrap().lines().count() >= 2
+        });
         drop(s);
     }
 

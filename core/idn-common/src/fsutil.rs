@@ -862,7 +862,8 @@ fn utc_date(secs: u64) -> String {
 }
 
 /// [`daily_settings_copy`] of `dir` on a thread of its own, looked at every hour (and at
-/// once), keeping 14 days.
+/// once), keeping 14 days. While the day has no copy yet (a program just installed, with
+/// nothing set), every minute: its first settings are copied soon after they are made.
 pub fn keep_daily_settings_copies(dir: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("idn-settings-copy".into())
@@ -871,7 +872,11 @@ pub fn keep_daily_settings_copies(dir: PathBuf) {
                 if let Err(e) = daily_settings_copy(&dir, 14) {
                     crate::log::log_or_stderr(&format!("settings copy in {}: {e}", dir.display()));
                 }
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+                let today = dir
+                    .join(SETTINGS_BACKUPS)
+                    .join(utc_date(crate::epoch::now().as_secs()));
+                let wait = if today.exists() { 3600 } else { 60 };
+                std::thread::sleep(std::time::Duration::from_secs(wait));
             }
         });
 }

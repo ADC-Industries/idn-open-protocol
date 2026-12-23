@@ -1,27 +1,5 @@
 use super::*;
-use crate::frame::kind;
-
-#[test]
-fn connections_are_capped_in_all_and_per_address() {
-    let held: Arc<Mutex<Held>> = Arc::default();
-    let a: std::net::IpAddr = [10, 0, 0, 1].into();
-    let mine: Vec<_> = (0..MAX_PER_ADDRESS)
-        .map(|_| Slot::take(&held, a).expect("under the limit"))
-        .collect();
-    assert!(Slot::take(&held, a).is_none(), "the address's limit");
-    let others: Vec<_> = (0..MAX_CONNECTIONS - MAX_PER_ADDRESS)
-        .map(|i| Slot::take(&held, [10, 0, 1, i as u8].into()).expect("under the limit"))
-        .collect();
-    assert!(
-        Slot::take(&held, [10, 0, 2, 1].into()).is_none(),
-        "the total"
-    );
-    drop(mine);
-    drop(others);
-    assert_eq!(held.lock_ok().total, 0);
-    assert!(held.lock_ok().by_ip.is_empty());
-    assert!(Slot::take(&held, a).is_some());
-}
+use crate::frame::{Frame, kind};
 
 #[test]
 fn offer_attrs_roundtrip() {
@@ -340,7 +318,7 @@ fn a_stalled_link_skips_video_instead_of_queueing_it() {
         (3..=15).contains(&accepted),
         "{accepted} of 100 frames queued"
     );
-    assert!(tx.pending.load(Ordering::Relaxed) <= 2 * 300_004 + 300_004);
+    assert!(tx.media.backlog().waiting(Kind::Pictures) <= 2 * 300_004 + 300_004);
 }
 
 /// Sound waiting on a stalled path doesn't keep pictures skipped: each kind is judged by
@@ -362,9 +340,9 @@ fn waiting_sound_does_not_skip_video() {
         !tx.send(false, vec![7u8; 200_000])
     });
     assert!(refused, "the sound is bounded");
-    let waiting = tx.pending_audio.load(Ordering::Relaxed);
+    let waiting = tx.media.backlog().waiting(Kind::Sound);
     assert!(waiting > 512 << 10, "{waiting} bytes of sound waiting");
-    assert_eq!(tx.pending.load(Ordering::Relaxed), 0);
+    assert_eq!(tx.media.backlog().waiting(Kind::Pictures), 0);
     assert!(tx.send(true, vec![7u8; 50_000]), "the picture is taken");
 }
 
@@ -401,46 +379,6 @@ fn waiting_sound_goes_ahead_of_video() {
     assert_eq!(order, [MediaKind::Audio, MediaKind::Video]);
 }
 
-/// A relay to the server on `port` that passes `bits_per_s` towards it at most, like a
-/// slow upload: packets wait their turn, those that would wait over 150 ms are lost.
-fn slow_relay_to(port: u16, bits_per_s: u64) -> u16 {
-    use std::net::UdpSocket;
-    use std::time::Instant;
-    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let back = UdpSocket::bind("127.0.0.1:0").unwrap();
-    back.connect(("127.0.0.1", port)).unwrap();
-    for s in [&front, &back] {
-        s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
-    }
-    let relay_port = front.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        let mut client = None;
-        let mut buf = vec![0u8; 65536];
-        let mut waiting: std::collections::VecDeque<(Instant, Vec<u8>)> = Default::default();
-        let mut last = Instant::now();
-        loop {
-            while let Ok((n, from)) = front.recv_from(&mut buf) {
-                client = Some(from);
-                let now = Instant::now();
-                if last.saturating_duration_since(now) > Duration::from_millis(150) {
-                    continue;
-                }
-                last = last.max(now) + Duration::from_micros(n as u64 * 8_000_000 / bits_per_s);
-                waiting.push_back((last, buf[..n].to_vec()));
-            }
-            while waiting.front().is_some_and(|w| w.0 <= Instant::now()) {
-                let _ = back.send(&waiting.pop_front().unwrap().1);
-            }
-            while let Ok(n) = back.recv(&mut buf) {
-                if let Some(to) = client {
-                    let _ = front.send_to(&buf[..n], to);
-                }
-            }
-        }
-    });
-    relay_port
-}
-
 /// On a path far too slow for the pictures, the sound still arrives whole: the pictures
 /// waiting never take the room the sound needs.
 #[test]
@@ -450,44 +388,48 @@ fn sound_stays_whole_on_a_path_too_slow_for_the_pictures() {
     let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
     let offer = server.new_session();
     // 6 Mbit/s for 20 Mbit/s of pictures and 3 Mbit/s of sound.
-    let port = slow_relay_to(server.port(), 6_000_000);
+    let port = crate::carrier::testing::slow_relay_to(server.port(), 6_000_000);
     let o = Offer { port, ..offer };
     let tx = connect(&key, Ipv4Addr::LOCALHOST.into(), &o, CONNECT_TIMEOUT).unwrap();
-    let message = |kind: u16, bytes: usize| {
-        Frame {
-            kind,
-            scrambled: true,
-            version: 0,
-            ext: vec![1; 20],
-            payload: vec![7; bytes],
-        }
-        .encode()
-    };
-    // Four seconds: 30 pictures of 83 kB and 50 sound messages of 7.7 kB a second.
-    let (mut sound, mut sound_refused, mut pictures) = (0, 0, 0);
-    let start = std::time::Instant::now();
-    for i in 0..400u32 {
-        if i % 10 == 0 || i % 10 == 3 || i % 10 == 7 {
-            pictures += u32::from(tx.send(true, message(kind::VIDEO, 83_000)));
-        }
-        if i % 2 == 0 {
-            if tx.send(false, message(kind::AUDIO, 7_700)) {
-                sound += 1;
+    crate::carrier::testing::sound_stays_whole(
+        |is_video, m| tx.send(is_video, m),
+        |pictures| {
+            let want = if pictures {
+                MediaKind::Video
             } else {
-                sound_refused += 1;
-            }
-        }
-        let due = start + Duration::from_millis(10 * (u64::from(i) + 1));
-        std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
-    }
-    assert_eq!(sound_refused, 0, "sound refused ({sound} taken)");
-    // All of the sound is there within two seconds of its end; some pictures came.
-    let count = |k: MediaKind| got.lock_ok().iter().filter(|(g, _)| *g == k).count();
-    let end = std::time::Instant::now() + Duration::from_secs(2);
-    while count(MediaKind::Audio) < sound && std::time::Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(count(MediaKind::Audio), sound, "sound arrived");
-    let came = count(MediaKind::Video);
-    assert!(came >= 10, "{came} pictures arrived of {pictures} taken");
+                MediaKind::Audio
+            };
+            got.lock_ok().iter().filter(|(k, _)| *k == want).count()
+        },
+    );
+}
+
+/// On a path too slow for the pictures, with a deep queue, the sound is whole and in time.
+#[test]
+fn sound_is_in_time_on_a_path_too_slow_for_the_pictures() {
+    let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("slow path").unwrap());
+    let (sink, got) = collecting_sink();
+    let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
+    let offer = server.new_session();
+    let port = crate::carrier::testing::slow_relay_holding(
+        server.port(),
+        4_000_000,
+        true,
+        Duration::from_millis(600),
+    );
+    let o = Offer { port, ..offer };
+    let tx = connect(&key, Ipv4Addr::LOCALHOST.into(), &o, CONNECT_TIMEOUT).unwrap();
+    let late = crate::carrier::testing::sound_lateness(
+        15,
+        |is_video, m| tx.send(is_video, m),
+        |pictures| {
+            let want = if pictures {
+                MediaKind::Video
+            } else {
+                MediaKind::Audio
+            };
+            got.lock_ok().iter().filter(|(k, _)| *k == want).count()
+        },
+    );
+    crate::carrier::testing::assert_in_time("secure QUIC", 15, &late);
 }

@@ -7,63 +7,32 @@ impl LinkConn {
     /// Opens the video and audio streams (§E.11.5). With `per_frame`, each video message
     /// goes on a stream of its own with a deadline instead (`frames/1`, §E.13.2).
     pub fn media(&self, per_frame: bool) -> LinkMedia {
-        let failed: Arc<Mutex<Option<String>>> = Default::default();
-        let pending = Arc::new(AtomicU64::new(0));
+        let (queue, mut pictures, mut sound) = MediaQueue::new(SOUND_LIMIT);
         let deadline_us = Arc::new(AtomicU64::new(66_667));
         let resets = Arc::new(AtomicU64::new(0));
         let _g = crate::quic::runtime().enter();
-        let pending_audio = Arc::new(AtomicU64::new(0));
-        let open = |ty: u8, priority: i32, pending: Arc<AtomicU64>| {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let (conn, failed) = (self.0.clone(), failed.clone());
-            tokio::spawn(async move {
-                let r: Result<(), String> = async {
-                    let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
-                    let _ = s.set_priority(priority);
-                    s.write_all(&[ty, 0, 0, 0])
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    while let Some(m) = rx.recv().await {
-                        let r = async {
-                            s.write_all(&(m.len() as u32).to_le_bytes()).await?;
-                            s.write_all(&m).await
-                        }
-                        .await;
-                        pending.fetch_sub(m.len() as u64 + 4, Ordering::Relaxed);
-                        r.map_err(|e| e.to_string())?;
-                    }
-                    let _ = s.finish();
-                    Ok(())
-                }
-                .await;
-                if let Err(e) = r {
-                    failed.lock_ok().get_or_insert(e);
-                }
-            });
-            tx
-        };
-        let video = if per_frame {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let (conn, pending, deadline_us, resets) = (
+        if per_frame {
+            let (conn, backlog, deadline_us, resets) = (
                 self.0.clone(),
-                pending.clone(),
+                queue.backlog().clone(),
                 deadline_us.clone(),
                 resets.clone(),
             );
             tokio::spawn(async move {
                 // Newer frames get higher priority, so a backlog never delays the current
                 // one (§E.13.2).
-                use crate::mux::priority::FRAMES_FROM;
+                // Always below the sound's.
+                use crate::mux::priority::{FRAMES_FROM, next_frame};
                 let mut priority: i32 = FRAMES_FROM;
-                while let Some(m) = rx.recv().await {
-                    priority = priority.wrapping_add(1).max(FRAMES_FROM);
+                while let Some(m) = pictures.recv().await {
+                    priority = next_frame(priority);
                     // Never under four round trips: each lost packet costs a round trip
                     // to repair, and two frame periods is less than that on a WAN (at
                     // 30 ms RTT nearly every frame was abandoned).
                     let deadline = Duration::from_micros(deadline_us.load(Ordering::Relaxed))
                         .max(conn.rtt() * 4);
                     let end = tokio::time::Instant::now() + deadline;
-                    let len = m.len() as u64 + 4;
+                    let len = message_len(&m);
                     // Each frame's stream opened here, one after the other, so stream numbers
                     // follow frame order (§E.13.2): the receiver takes the higher number as
                     // the newer frame. Opened by each frame's own task, frames waiting for
@@ -75,36 +44,38 @@ impl LinkConn {
                         Ok(Ok(s)) => s,
                         _ => {
                             resets.fetch_add(1, Ordering::Relaxed);
-                            pending.fetch_sub(len, Ordering::Relaxed);
+                            backlog.done(Media::Pictures, len);
                             continue;
                         }
                     };
-                    let (pending, resets) = (pending.clone(), resets.clone());
+                    let (backlog, resets) = (backlog.clone(), resets.clone());
                     tokio::spawn(async move {
-                        if !send_frame(s, priority, &m, end).await {
+                        if !send_frame(s, priority, m, &backlog, end).await {
                             resets.fetch_add(1, Ordering::Relaxed);
                         }
-                        pending.fetch_sub(len, Ordering::Relaxed);
+                        backlog.done(Media::Pictures, len);
                     });
                 }
             });
-            tx
         } else {
-            open(STREAM_VIDEO, crate::mux::priority::VIDEO, pending.clone())
-        };
+            queue.stream(
+                &self.0,
+                Media::Pictures,
+                vec![STREAM_VIDEO, 0, 0, 0],
+                move |cx| pictures.poll_recv(cx),
+            );
+        }
+        queue.stream(
+            &self.0,
+            Media::Sound,
+            vec![STREAM_AUDIO, 0, 0, 0],
+            move |cx| sound.poll_recv(cx),
+        );
         LinkMedia {
-            video,
-            audio: open(
-                STREAM_AUDIO,
-                crate::mux::priority::AUDIO,
-                pending_audio.clone(),
-            ),
+            queue,
             conn: self.0.clone(),
             rtt_floor: Mutex::new(RttFloor::new(Instant::now())),
             pace: Mutex::new((0.0, Instant::now())),
-            failed,
-            pending,
-            pending_audio,
             deadline_us,
             resets,
         }
@@ -117,7 +88,7 @@ impl LinkConn {
 
     /// The stream for re-sending lost multicast messages (§E.17.6).
     pub fn repairs(&self) -> LinkRepairs {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(256);
         let conn = self.0.clone();
         let _g = crate::quic::runtime().enter();
         tokio::spawn(async move {
@@ -130,9 +101,7 @@ impl LinkConn {
                 return;
             }
             while let Some(m) = rx.recv().await {
-                if s.write_all(&(m.len() as u32).to_le_bytes()).await.is_err()
-                    || s.write_all(&m).await.is_err()
-                {
+                if write_framed(&mut s, m).await.is_err() {
                     return;
                 }
             }
@@ -161,7 +130,7 @@ impl LinkRepairs {
         let mut m = Vec::with_capacity(1 + message.len());
         m.push(stream);
         m.extend_from_slice(message);
-        self.tx.try_send(m).is_ok()
+        self.tx.try_send(m.into()).is_ok()
     }
 }
 
@@ -170,21 +139,8 @@ impl LinkMedia {
     /// other QUIC paths, new video is skipped while about two frames are waiting (at
     /// least 512 kB), audio only far behind: drop frames, never stall.
     pub fn send(&self, is_video: bool, frame_bytes: Vec<u8>) -> bool {
-        let len = frame_bytes.len() as u64 + 4;
-        // Each kind is judged by its own backlog: one counter for both let audio waiting
-        // on a slow link (audio goes first, and uncompressed stereo alone is 3 Mbit/s)
-        // keep every video frame skipped, so a narrow link showed sound and no picture
-        // at all. Audio is dropped only far behind (about 2 s).
-        let (pending, tx, limit) = if is_video {
-            (
-                &self.pending,
-                &self.video,
-                (2 * len).clamp(512 << 10, 16 << 20),
-            )
-        } else {
-            (&self.pending_audio, &self.audio, 2 << 20)
-        };
-        if pending.load(Ordering::Relaxed) >= limit {
+        let kind = Media::of(is_video);
+        if !self.queue.backlog().takes(kind, message_len(&frame_bytes)) {
             return false;
         }
         // A receiver behind on a saturated path shows as queueing delay: the round trip
@@ -192,7 +148,10 @@ impl LinkMedia {
         // queues or in retransmission (seconds behind live, nothing
         // in the sender's own queue). Video is skipped in proportion as the delay grows
         // past its allowance (two frame periods, at least 150 ms), all of it at twice
-        // that; audio is dropped past half a second. Skipping every frame while the delay
+        // that. Sound is never left out for the delay, only for its own backlog, as on the
+        // other carriers: it is what makes room on the path that is skipped, the pictures
+        // (left out past half a second of delay, the sound had gaps of seconds on a path
+        // whose queue held more than that). Skipping every frame while the delay
         // is above a line halved the frame rate the link had room for and left gaps of
         // 1.5 s, since the audio alone kept the delay near the line.
         let rtt_us = self.conn.rtt().as_micros() as u64;
@@ -212,20 +171,13 @@ impl LinkMedia {
             }
             p.0 = p.0.min(1.0);
             p.1 = Instant::now();
-        } else if delay > 500_000 {
-            return false;
         }
-        pending.fetch_add(len, Ordering::Relaxed);
-        if tx.try_send(frame_bytes).is_err() {
-            pending.fetch_sub(len, Ordering::Relaxed);
-            return false;
-        }
-        true
+        self.queue.send(kind, frame_bytes)
     }
 
     /// Why a media stream failed, once one has.
     pub fn failed(&self) -> Option<String> {
-        self.failed.lock_ok().clone()
+        self.queue.failed()
     }
 
     /// Per-frame streams (§E.13.2): how long a frame may take before it is abandoned.
@@ -244,6 +196,14 @@ impl LinkMedia {
 /// address (a QUIC Retry): half of [`MAX_HANDSHAKES`], so forged first packets can hold
 /// no more than half the places.
 pub(super) const PROVE_FROM: usize = MAX_HANDSHAKES / 2;
+
+/// A connection holds its place while it is being set up; what is open isn't counted.
+const PLACES: PlaceRules = PlaceRules {
+    all: MAX_HANDSHAKES,
+    per_address: usize::MAX,
+    open_per_address: usize::MAX,
+    unproven: PROVE_FROM,
+};
 
 impl LinkServer {
     /// Listens on UDP `port`. Each accepted session is handed to `on_accept` (on a
@@ -267,10 +227,11 @@ impl LinkServer {
         secure: Option<SecureConfig>,
         on_accept: impl Fn(Accepted) + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        // One socket serves every receiver: room for bursts to all of them, so that one
-        // slow path's queued datagrams don't hold the others back.
+        // One socket serves every receiver: room for what arrives in bursts from all of
+        // them. What is sent keeps the system's own buffer, as over secure QUIC: in one of
+        // 8 MB, media QUIC had sent waited behind a slow hop near this machine, seconds of
+        // it, where the sender's rules no longer saw it.
         let _ = socket2::SockRef::from(&sock).set_recv_buffer_size(8 << 20);
-        let _ = socket2::SockRef::from(&sock).set_send_buffer_size(8 << 20);
         let port = sock.local_addr()?.port();
         let first = Arc::new(Local::new(&link, secure.as_ref()));
         let endpoint = {
@@ -284,9 +245,7 @@ impl LinkServer {
         };
         let ep = endpoint.clone();
         let on_accept = Arc::new(on_accept);
-        let busy = Arc::new(AtomicUsize::new(0));
-        // Of those, the ones from addresses not proven by a Retry.
-        let unproven = Arc::new(AtomicUsize::new(0));
+        let places: Arc<Places> = Places::new(PLACES);
         crate::quic::runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 if SIMULATE_BLOCKED.load(Ordering::Relaxed) {
@@ -298,36 +257,31 @@ impl LinkServer {
                 // place for the 10 s of a handshake and real receivers were refused. The
                 // receiver's quinn follows the Retry by itself; without pressure, no extra
                 // round trip. The Retry key is the endpoint's, kept for its life.
-                let proven = incoming.remote_address_validated();
-                if !proven && unproven.load(Ordering::Relaxed) >= PROVE_FROM {
-                    let _ = incoming.retry();
-                    continue;
-                }
-                if busy.load(Ordering::Relaxed) >= MAX_HANDSHAKES {
-                    incoming.refuse();
-                    continue;
-                }
+                let ip = incoming.remote_address().ip();
+                let place = match places.take(ip, incoming.remote_address_validated()) {
+                    Taken::Place(p) => p,
+                    Taken::Prove => {
+                        let _ = incoming.retry();
+                        continue;
+                    }
+                    Taken::Full => {
+                        incoming.refuse();
+                        continue;
+                    }
+                };
                 let local = Arc::new(Local::new(&link, secure.as_ref()));
                 let Ok(cfg) = server_config(&local) else {
                     incoming.refuse();
                     continue;
                 };
-                let (on_accept, busy, unproven) =
-                    (on_accept.clone(), busy.clone(), unproven.clone());
-                busy.fetch_add(1, Ordering::Relaxed);
-                if !proven {
-                    unproven.fetch_add(1, Ordering::Relaxed);
-                }
+                let on_accept = on_accept.clone();
                 tokio::spawn(async move {
                     let slow = SIMULATE_SLOW_MS.load(Ordering::Relaxed);
                     if slow > 0 {
                         tokio::time::sleep(Duration::from_millis(slow)).await;
                     }
                     let r = accept(incoming, cfg, &local).await;
-                    busy.fetch_sub(1, Ordering::Relaxed);
-                    if !proven {
-                        unproven.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    drop(place);
                     match r {
                         Ok(a) => on_accept(a),
                         Err(e) => crate::log::log(&format!("link: {e}")),

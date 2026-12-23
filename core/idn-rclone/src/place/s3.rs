@@ -1,26 +1,26 @@
-//! An S3 store as a copy's destination, through IDN's own S3 client ([`S3Place`]).
+//! A bucket of an S3-compatible store, or a folder in one, as a place ([`S3Place`]), through
+//! IDN's own S3 client.
 
-use super::{Entry, Place, join, path_ok};
+use super::{Entry, PassedOver, Place, PutAs, Trouble, told, top_kept};
 use crate::Remote;
+use crate::path::{is_path, join};
 use std::io;
 use std::path::Path;
 
-/// What every file is put as: a copy keeps files under their names, whatever they hold.
-const CONTENT_TYPE: &str = "application/octet-stream";
-
-/// A [`Remote::S3`]: the bucket, and the folder in it everything goes under.
-pub(crate) struct S3Place {
+/// A bucket, and the folder in it everything goes under.
+#[derive(Debug, Clone)]
+pub struct S3Place {
     client: idn_s3::Client,
     /// The folder in the bucket ("" its top), no `/` at either end.
     prefix: String,
 }
 
-/// The client's settings for the S3 destination `remote`.
+/// The client's settings for the S3 destination `remote`, and the folder in its bucket.
 /// - No address: Amazon's own for the region (`us-east-1` when none is named), the
 ///   bucket in the host name as Amazon asks.
 /// - An address: used as given (`https://` when it names no scheme), the bucket in the
 ///   path, as the stores people run themselves take it.
-pub(crate) fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)> {
+fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)> {
     let Remote::S3 {
         endpoint,
         region,
@@ -60,23 +60,28 @@ pub(crate) fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)
 }
 
 impl S3Place {
-    /// The store `remote` names (only its settings are checked: nothing is asked of it
-    /// yet).
-    pub(crate) fn new(remote: &Remote) -> io::Result<S3Place> {
+    /// The store `remote` names (a [`Remote::S3`]). Only its settings are checked: nothing
+    /// is asked of it yet.
+    pub fn new(remote: &Remote) -> io::Result<S3Place> {
         let (settings, prefix) = settings(remote)?;
-        Ok(S3Place {
-            client: idn_s3::Client::new(settings)?,
-            prefix,
-        })
+        Ok(S3Place::over(idn_s3::Client::new(settings)?, &prefix))
+    }
+
+    /// The folder `prefix` ("" the top) of the bucket `client` reaches.
+    pub fn over(client: idn_s3::Client, prefix: &str) -> S3Place {
+        S3Place {
+            client,
+            prefix: prefix.trim_matches('/').to_owned(),
+        }
     }
 
     /// The key of the file at `path`.
     fn key(&self, path: &str) -> io::Result<String> {
-        let path = path.trim_matches('/');
-        if !path_ok(path) {
-            return Err(idn_common::err::invalid_input(format!(
-                "{path}: not a path in the destination"
-            )));
+        if !is_path(path) {
+            return Err(told(
+                Trouble::BadPath,
+                format!("{path}: not a path in the destination"),
+            ));
         }
         Ok(join(&self.prefix, path))
     }
@@ -109,17 +114,24 @@ impl Place for S3Place {
 
     fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
         let under = self.under(dir);
-        self.client.list_all(&under, &mut |o| {
+        let mut odd = PassedOver::default();
+        let listed = self.client.list_all(&under, &mut |o| {
             match o.key.strip_prefix(&under) {
-                // (A key ending in `/` is a folder's marker, not a file.)
-                Some(path) if !path.is_empty() && !path.ends_with('/') => each(Entry {
+                Some(path) if is_path(path) => each(Entry {
                     path: path.to_owned(),
                     size: o.size,
                     modified: o.modified.unwrap_or(0),
                 }),
+                // (A key ending in `/` is a folder's marker, not a file.)
+                Some(path) if !path.is_empty() && !path.ends_with('/') => {
+                    odd.note(path);
+                    Ok(())
+                }
                 _ => Ok(()),
             }
-        })
+        });
+        odd.say(&under);
+        listed
     }
 
     fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
@@ -128,15 +140,19 @@ impl Place for S3Place {
         Ok(names)
     }
 
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.client.head(&self.key(path)?)
+    }
+
     fn put(
         &self,
         path: &str,
         from: &Path,
-        _modified: u64,
+        with: PutAs<'_>,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
         self.client
-            .put_file(&self.key(path)?, from, CONTENT_TYPE, moved)
+            .put_file(&self.key(path)?, from, with.content_type, moved)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -145,15 +161,32 @@ impl Place for S3Place {
         self.client.delete(&a)
     }
 
+    fn rename_unless(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        let (a, b) = (self.key(from)?, self.key(to)?);
+        let mut cut = false;
+        let copied = self.client.copy_unless(&a, &b, &mut || {
+            cut = stop();
+            cut
+        });
+        match copied {
+            Err(_) if cut => Err(super::stopped()),
+            Err(e) => Err(e),
+            Ok(()) => self.client.delete(&a),
+        }
+    }
+
     fn remove(&self, path: &str) -> io::Result<()> {
         self.client.delete(&self.key(path)?)
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
         if dir.trim_matches('/').is_empty() {
-            return Err(idn_common::err::invalid_input(
-                "the destination's top is never removed",
-            ));
+            return Err(top_kept());
         }
         let mut keys = Vec::new();
         self.client.list_all(&self.under(dir), &mut |o| {
@@ -177,10 +210,25 @@ impl Place for S3Place {
     fn keeps_times(&self) -> bool {
         false
     }
+
+    fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+        self.client.get_range(&self.key(path)?, start, len)
+    }
+
+    /// (A `.part` an earlier try left is carried on from where it stopped.)
+    fn fetch(
+        &self,
+        path: &str,
+        to: &Path,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<bool> {
+        self.client.get_to_file(&self.key(path)?, to, moved)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::trouble;
     use super::*;
 
     fn remote(endpoint: &str, region: &str, path: &str) -> Remote {
@@ -224,9 +272,14 @@ mod tests {
         assert_eq!(p.key("a/b.txt").unwrap(), "idn/a/b.txt");
         assert_eq!(p.under("a"), "idn/a/");
         assert_eq!(p.under(""), "idn/");
-        assert!(p.key("a/../b").is_err());
+        for bad in ["a/../b", "", "a//b", "/a", "a\\b"] {
+            assert_eq!(trouble(&p.key(bad).unwrap_err()), Trouble::BadPath, "{bad}");
+        }
+        assert_eq!(trouble(&p.remove_all("/").unwrap_err()), Trouble::BadPath);
         let top = S3Place::new(&remote("http://store:3900", "garage", "")).unwrap();
         assert_eq!(top.key("a").unwrap(), "a");
         assert_eq!(top.under(""), "");
+        // Its secret key is never shown.
+        assert!(!format!("{p:?}").contains("a-secret-key"));
     }
 }

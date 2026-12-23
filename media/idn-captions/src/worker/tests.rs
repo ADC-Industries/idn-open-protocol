@@ -557,7 +557,7 @@ fn the_idn_program_serves_as_a_worker() {
     let Some(program) = idn_common::switches::value("IDN_CAPTIONS_WORKER")
         .filter(|v| !idn_common::switches::says_off(v))
     else {
-        eprintln!("skipped: IDN_CAPTIONS_WORKER (the built idn) not set");
+        idn_common::testing::skip("programs", "IDN_CAPTIONS_WORKER (the built idn) is not set");
         return;
     };
     let programs = [PathBuf::from(program)];

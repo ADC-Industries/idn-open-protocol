@@ -5,6 +5,7 @@
 mod child;
 
 pub use idn_display_service::*;
+use idn_open_protocol::node::folders::OwnFolder;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -83,7 +84,10 @@ pub fn main(args: Vec<String>) {
     );
     // Failure events to the Site Manager's log through the Node (§N.41).
     if let Some(n) = node {
-        svc.log.to_node(Arc::new(n));
+        let n = Arc::new(n);
+        // (And what it has for the machine's cloud backup.)
+        n.keep_telling_folders(vec![OwnFolder::settings("display", &dir)]);
+        svc.log.to_node(n);
     }
     let _tender = svc.start();
     // The screens' settings copied once a day, 14 days kept (idn-node.md §N.42).

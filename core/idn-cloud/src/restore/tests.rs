@@ -1,9 +1,10 @@
 use super::*;
 use crate::Remote;
-use crate::own::folder::FolderPlace;
+use idn_rclone::FolderPlace;
+use std::time::Duration;
 
 fn put(dir: &Path, rel: &str, body: &str, modified: u64) {
-    let p = local_path(dir, rel);
+    let p = under(dir, rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(&p, body).unwrap();
     let f = std::fs::File::options().write(true).open(&p).unwrap();
@@ -12,15 +13,16 @@ fn put(dir: &Path, rel: &str, body: &str, modified: u64) {
 }
 
 fn read(dir: &Path, rel: &str) -> Option<String> {
-    std::fs::read_to_string(local_path(dir, rel)).ok()
+    std::fs::read_to_string(under(dir, rel)).ok()
 }
 
 fn place(dest: &Path) -> FolderPlace {
-    FolderPlace::new(Remote::Folder {
+    FolderPlace::new(&Remote::Folder {
         path: dest.to_string_lossy().into_owned(),
         mount: None,
         create: false,
     })
+    .unwrap()
 }
 
 fn entry(path: &str, size: u64, modified: u64) -> Entry {
@@ -33,6 +35,65 @@ fn entry(path: &str, size: u64, modified: u64) -> Entry {
 
 /// 2030-01-02 00:00:00, in seconds.
 const JAN2: u64 = 21_916 * 86_400;
+
+/// A copy in a store, made on the 3rd at 10:00 and changed by a run at 15:00 the same day.
+/// As of the 2nd (the day offered for that run) it is the copy as the first run made it,
+/// not only the files the second moved away.
+#[test]
+fn a_stores_copy_made_and_changed_within_a_day_is_whole_as_of_the_day_before() {
+    let (ten, three) = (JAN2 + 86_400 + 10 * 3600, JAN2 + 86_400 + 15 * 3600);
+    let current = vec![
+        entry("same.txt", 3, ten + 5),
+        // Sent again by the second run, and one that came with it.
+        entry("changed.txt", 6, three + 20),
+        entry("new.txt", 1, three + 21),
+    ];
+    let removed = vec![
+        entry("2030-01-03/150000/changed.txt", 5, three + 1),
+        entry("2030-01-03/150000/gone.txt", 2, three + 2),
+    ];
+    let then = state_at(
+        current.clone(),
+        removed.clone(),
+        Some("2030-01-02"),
+        false,
+        0,
+    );
+    assert_eq!(
+        then.keys().collect::<Vec<_>>(),
+        ["changed.txt", "gone.txt", "same.txt"]
+    );
+    assert_eq!(
+        then["changed.txt"].at,
+        "removed/2030-01-03/150000/changed.txt"
+    );
+    assert_eq!(then["same.txt"].at, "current/same.txt");
+    // A clock five hours behind the world's: the stamp is 10:00 there, 15:00 in the world.
+    let behind = vec![
+        entry("2030-01-03/100000/changed.txt", 5, three + 1),
+        entry("2030-01-03/100000/gone.txt", 2, three + 2),
+    ];
+    let then = state_at(
+        current.clone(),
+        behind,
+        Some("2030-01-02"),
+        false,
+        -5 * 3600,
+    );
+    assert!(then.contains_key("same.txt") && !then.contains_key("new.txt"));
+    // As of a day with no run on the next: the end of the day, as before.
+    let then = state_at(
+        current.clone(),
+        removed.clone(),
+        Some("2030-01-01"),
+        false,
+        0,
+    );
+    assert_eq!(then.keys().collect::<Vec<_>>(), ["changed.txt", "gone.txt"]);
+    // A folder keeps each file's own time: nothing changes there.
+    let then = state_at(current, removed, Some("2030-01-02"), true, 0);
+    assert!(!then.contains_key("same.txt"));
+}
 
 #[test]
 fn the_copy_as_it_is_now_and_as_it_was_at_the_end_of_a_day() {
@@ -138,9 +199,9 @@ struct Trash<'a> {
 impl Host for Trash<'_> {
     fn aside(&self, p: &str, _coming: bool) -> io::Result<()> {
         self.aside.lock().unwrap().push(p.to_owned());
-        let to = local_path(&self.target.join(".library/trash"), p);
+        let to = under(&self.target.join(".library/trash"), p);
         std::fs::create_dir_all(to.parent().unwrap())?;
-        std::fs::rename(local_path(self.target, p), to)
+        std::fs::rename(under(self.target, p), to)
     }
 
     fn free(&self, p: &str) -> String {
@@ -404,4 +465,451 @@ fn a_whole_restore_of_a_plain_folder_puts_what_it_replaces_in_its_own_folder() {
     let (p, _) = look(&d.join("work"), &ask, &stop).unwrap();
     assert_eq!((p.same, p.missing, p.differing, p.only_here), (2, 0, 0, 0));
     assert_eq!(done.to_json()["fetched"], 2);
+}
+
+/// A copy brought back through rclone, for the destinations it reaches.
+#[test]
+fn a_copy_restored_through_rclone() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-rclone");
+    let root = d.join("remote");
+    let box_ = "IDN/media/box";
+    put(
+        &root,
+        &format!("{box_}/current/intro.mp4"),
+        "video bytes",
+        JAN2,
+    );
+    put(
+        &root,
+        &format!("{box_}/current/songs/a.wav"),
+        "sound",
+        JAN2 + 60,
+    );
+    let gone = format!("{box_}/removed/2030-01-03/030405/songs/a.wav");
+    put(&root, &gone, "old", JAN2 - 60);
+    let target = d.join("here");
+    // Here already: the same intro, another a.wav, a file of its own.
+    put(&target, "intro.mp4", "video bytes", JAN2);
+    put(&target, "songs/a.wav", "mine!", JAN2 + 600);
+    put(&target, "notes.txt", "n", JAN2);
+    let r = idn_rclone::testing::Stand::default();
+    let stop = AtomicBool::new(false);
+    let temp = d.join("tmp");
+    let p = RclonePlace::new(&r, place(&root).remote(), &temp, &stop);
+    let filter = Filter::new(&["/.library/trash/**"]);
+    let pv = look_through(&p, box_, &target, &filter, None, &|| false).unwrap();
+    assert_eq!(
+        (
+            pv.copy_files,
+            pv.here_files,
+            pv.same,
+            pv.missing,
+            pv.differing,
+            pv.only_here
+        ),
+        (2, 3, 1, 0, 1, 1)
+    );
+    // Merged: the copy's a.wav comes in beside the one here, with its time, and its bytes
+    // are told.
+    let mut came = 0;
+    let done = restore(
+        &p,
+        box_,
+        &target,
+        &filter,
+        Mode::Merge,
+        None,
+        &Plain::new(&target),
+        &mut |_, n| {
+            came += n;
+            Ok(())
+        },
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert_eq!((done.fetched, came), (1, 5));
+    assert_eq!(
+        done.beside,
+        [("songs/a.wav".to_owned(), "songs/a (2).wav".to_owned())]
+    );
+    assert_eq!(read(&target, "songs/a (2).wav").as_deref(), Some("sound"));
+    let m = std::fs::metadata(target.join("songs/a (2).wav")).unwrap();
+    assert_eq!(modified_of(&m), JAN2 + 60);
+    assert_eq!(read(&target, "songs/a.wav").as_deref(), Some("mine!"));
+    // As of the 2nd: a.wav as the 3rd's run moved it away.
+    let other = d.join("then");
+    let done = restore(
+        &p,
+        box_,
+        &other,
+        &filter,
+        Mode::Merge,
+        Some("2030-01-02"),
+        &Plain::new(&other),
+        &mut |_, _| Ok(()),
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(done.fetched, 2, "{:?}", done.failed);
+    assert_eq!(read(&other, "songs/a.wav").as_deref(), Some("old"));
+    // Each written where it goes: nothing by way of the temporary folder.
+    assert!(!temp.exists());
+}
+
+/// A place that keeps no file's own time, as a store: each file's time is when it got it.
+struct Store(FolderPlace);
+
+impl Place for Store {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.0.reach(folder)
+    }
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.0.files(dir, each)
+    }
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.0.folders(dir)
+    }
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.0.size(path)
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &Path,
+        _: idn_rclone::place::PutAs<'_>,
+        _: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        panic!("a restore writes nothing there")
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        panic!("a restore moves nothing there")
+    }
+    fn remove(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        self.0.read(path, sink)
+    }
+    fn keeps_times(&self) -> bool {
+        false
+    }
+}
+
+/// From a store, as of a past day: a file changed since without a change of size is the
+/// copy's of that day again, not left at its newer content. (The store's times are when it
+/// got each file: the version moved away has the time of the move, later than the file
+/// here, which looked the same.)
+#[test]
+fn from_a_store_a_file_changed_since_at_the_same_size_is_restored_as_of_the_day() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-store-day");
+    let dest = d.join("dest");
+    let base = dest.join("IDN/media/box");
+    let (first, second) = (JAN2 + 86_400 + 3600, JAN2 + 86_400 + 7200);
+    // Sent by the first run of the 3rd; `song` changed at 01:30 and sent again at 02:00,
+    // its version before moved away by that run.
+    put(&base, "current/kept.txt", "kept", first);
+    put(&base, "current/song.txt", "new!", second + 5);
+    put(
+        &base,
+        "removed/2030-01-03/020000/song.txt",
+        "old!",
+        second + 1,
+    );
+    // Changed in that run too, but the one here is still the day's (its time says so).
+    put(&base, "current/other.txt", "NEW?", second + 6);
+    put(
+        &base,
+        "removed/2030-01-03/020000/other.txt",
+        "old?",
+        second + 2,
+    );
+    let target = d.join("media");
+    put(&target, "kept.txt", "kept", first - 100);
+    // (Changed on the 3rd, wherever this machine's clock puts the end of the 2nd.)
+    put(&target, "song.txt", "new!", second + 14 * 3600);
+    put(&target, "other.txt", "old?", JAN2 - 86_400);
+    let store = Store(place(&dest));
+    let look = |as_of| {
+        let p = look_through(
+            &store,
+            "IDN/media/box",
+            &target,
+            &Filter::default(),
+            as_of,
+            &|| false,
+        )
+        .unwrap();
+        (p.copy_files, p.same, p.missing, p.differing)
+    };
+    assert_eq!(look(None).0, 3);
+    assert_eq!(look(Some("2030-01-02")), (3, 2, 0, 1));
+    let done = restore(
+        &store,
+        "IDN/media/box",
+        &target,
+        &Filter::default(),
+        Mode::Replace,
+        Some("2030-01-02"),
+        &Plain::new(&target),
+        &mut |_, _| Ok(()),
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert_eq!(read(&target, "song.txt").as_deref(), Some("old!"));
+    assert_eq!(read(&target, "kept.txt").as_deref(), Some("kept"));
+    // What that restore fetched is known again: nothing to do a second time.
+    assert_eq!(read(&target, "other.txt").as_deref(), Some("old?"));
+    assert_eq!(look(Some("2030-01-02")), (3, 3, 0, 0));
+}
+
+/// A folder that goes away: after `reads` files read (the one then under way cut), until
+/// it was asked for `asks` times more.
+struct Leaves {
+    place: FolderPlace,
+    state: std::sync::Mutex<Left>,
+}
+
+struct Left {
+    reads: u32,
+    asks: u32,
+    away: bool,
+}
+
+impl Leaves {
+    fn after(dest: &Path, reads: u32, asks: u32) -> Leaves {
+        Leaves {
+            place: place(dest),
+            state: std::sync::Mutex::new(Left {
+                reads,
+                asks,
+                away: false,
+            }),
+        }
+    }
+
+    fn gone() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionReset, "it went away")
+    }
+}
+
+impl Place for Leaves {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.place.reach(folder)
+    }
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.place.files(dir, each)
+    }
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        let mut s = self.state.lock().unwrap();
+        if s.away {
+            if s.asks > 0 {
+                s.asks -= 1;
+                return Err(Leaves::gone());
+            }
+            s.away = false;
+            s.reads = u32::MAX;
+        }
+        drop(s);
+        self.place.folders(dir)
+    }
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.place.size(path)
+    }
+    fn put(
+        &self,
+        _: &str,
+        _: &Path,
+        _: idn_rclone::place::PutAs<'_>,
+        _: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        panic!("a restore writes nothing there")
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        panic!("a restore moves nothing there")
+    }
+    fn remove(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn remove_all(&self, _: &str) -> io::Result<()> {
+        panic!("a restore removes nothing there")
+    }
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.reads == 0 {
+                s.away = true;
+                drop(s);
+                sink(b"x")?;
+                return Err(Leaves::gone());
+            }
+            s.reads -= 1;
+        }
+        self.place.read(path, sink)
+    }
+    fn keeps_times(&self) -> bool {
+        self.place.keeps_times()
+    }
+}
+
+/// A destination that goes away under a restore is waited for, and the file that was cut
+/// fetched again; one that stays away ends the restore, said once, the rest still owed.
+#[test]
+fn a_destination_that_goes_away_is_waited_for_and_then_given_up_once() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-away");
+    let dest = d.join("dest");
+    let base = dest.join("IDN/media/box/current");
+    for n in ["a", "b", "c", "d"] {
+        put(&base, &format!("{n}.txt"), n, JAN2);
+    }
+    let owed = d.join("owed.json");
+    let run = |place: &dyn Place, target: &Path, total: Duration| {
+        restore_with(
+            place,
+            "IDN/media/box",
+            target,
+            &Filter::default(),
+            Mode::Replace,
+            None,
+            &Plain::new(target),
+            &mut |_, _| Ok(()),
+            &|| false,
+            Some(&owed),
+            Patience {
+                first: Duration::from_millis(1),
+                most: Duration::from_millis(5),
+                total,
+            },
+        )
+        .unwrap()
+    };
+    // Back after a few tries: nothing is missing, and nothing said to have failed.
+    let target = d.join("back");
+    let done = run(
+        &Leaves::after(&dest, 1, 3),
+        &target,
+        Duration::from_secs(60),
+    );
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert_eq!((done.fetched, done.owed, done.stopped), (4, 0, false));
+    assert_eq!(read(&target, "b.txt").as_deref(), Some("b"));
+    // Not back in time.
+    let target = d.join("gone");
+    let done = run(
+        &Leaves::after(&dest, 1, u32::MAX),
+        &target,
+        Duration::from_millis(20),
+    );
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert!(done.failed[0].contains("run the restore again"));
+    assert_eq!((done.fetched, done.owed, done.stopped), (1, 3, false));
+    assert_eq!(owed_rules(&owed), ["/b.txt", "/c.txt", "/d.txt"]);
+    // Run again: the rest.
+    let done = run(&place(&dest), &target, Duration::ZERO);
+    assert_eq!((done.fetched, done.owed), (3, 0), "{:?}", done.failed);
+}
+
+/// A host whose `film.mp4` takes `film.srt` with it, as a library's item does those
+/// attached to it.
+struct Attached<'a>(&'a Path);
+
+impl Host for Attached<'_> {
+    fn aside(&self, p: &str, _coming: bool) -> io::Result<()> {
+        std::fs::remove_file(under(self.0, p))?;
+        if p == "film.mp4" {
+            std::fs::remove_file(under(self.0, "film.srt"))?;
+        }
+        Ok(())
+    }
+
+    fn free(&self, p: &str) -> String {
+        beside(self.0, p)
+    }
+}
+
+/// A file that was here as in the copy and went with one put aside is brought back.
+#[test]
+fn a_file_that_went_with_one_put_aside_comes_back() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-attached");
+    let (dest, target) = (d.join("dest"), d.join("media"));
+    put(
+        &dest,
+        "IDN/media/box/current/film.srt",
+        "what is said",
+        JAN2,
+    );
+    put(&target, "film.srt", "what is said", JAN2);
+    put(&target, "film.mp4", "only here", JAN2);
+    let done = restore(
+        &place(&dest),
+        "IDN/media/box",
+        &target,
+        &Filter::default(),
+        Mode::Replace,
+        None,
+        &Attached(&target),
+        &mut |_, _| Ok(()),
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert_eq!((done.preview.same, done.aside, done.fetched), (1, 1, 1));
+    assert_eq!(done.owed, 0);
+    assert_eq!(read(&target, "film.srt").as_deref(), Some("what is said"));
+}
+
+/// Of a limit for each way, a restore goes by the download's.
+#[test]
+fn a_restore_is_held_to_the_download_limit() {
+    for (limit, down) in [
+        ("", ""),
+        ("5M", "5M"),
+        ("10M:2M", "2M"),
+        ("1M:off", "off"),
+        ("off: 1M ", "1M"),
+    ] {
+        assert_eq!(download_side(limit), down, "{limit:?}");
+    }
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-limit");
+    let (dest, target) = (d.join("dest"), d.join("media"));
+    // (A minute and more at the upload's byte a second.)
+    let body = "x".repeat(100);
+    put(&dest, "IDN/media/box/current/a.txt", &body, JAN2);
+    let ask = Ask {
+        remote: place(&dest).remote().clone(),
+        base: "IDN/media/box".into(),
+        target: target.clone(),
+        exclude: Vec::new(),
+        mode: Mode::Merge,
+        as_of: None,
+        limit: "1B:off".into(),
+        owed: None,
+    };
+    let began = Instant::now();
+    let done = super::run(
+        &d.join("work"),
+        &ask,
+        &Plain::new(&target),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(done.fetched, 1, "{:?}", done.failed);
+    assert!(began.elapsed() < Duration::from_secs(50));
 }

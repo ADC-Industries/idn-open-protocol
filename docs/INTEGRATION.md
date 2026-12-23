@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.48-Beta83`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.49-Beta84`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -110,8 +110,8 @@ out.send(f)?;                  // returns at once
 - **Colour.** Limited-range BT.709, the matrix NDI 6.3 uses at every resolution (§3.10.3).
   Input is treated as sRGB-encoded R′G′B′. For ready planes (`send_planes`) whose colours
   change, `out.set_color(&color)` changes matrix, transfer and primaries from the next
-  picture; nothing is converted and the range stays. `out.color_info()` returns what is
-  described now.
+  picture; nothing is converted and the range stays. `out.set_bits(10)` does the same for
+  the source's bits a sample. `out.color_info()` returns what is described now.
 - **Audio.** Attach planar float samples for that frame's duration with
   `f.audio = Some(AudioBlock::new(sample_rate, channels))`. Audio and video of one `send`
   stay together, and audio of a frame replaced before it was sent goes out with the next

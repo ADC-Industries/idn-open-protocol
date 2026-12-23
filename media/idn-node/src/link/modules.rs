@@ -13,6 +13,7 @@
 //! to the machine's program (the local API). Each write and each action is reported to the
 //! Site Manager as a message (`audit.modbus`, `audit.action`).
 
+use crate::cloud::CloudCopy;
 use crate::link::client::{Command, LinkClient};
 use idn_common::sync::LockOk as _;
 /// The settings' types (shared with the Site Manager, which checks what it pushes).
@@ -355,6 +356,8 @@ pub struct Supervisor {
     /// The Node runs as the system's service (an update's helper stops and starts it so):
     /// [`Supervisor::set_service`].
     service: AtomicBool,
+    /// This machine's part of the site's backup to the cloud.
+    cloud: Arc<CloudCopy>,
     /// [`Supervisor::stop`] was called.
     stopped: AtomicBool,
     /// The same, for what runs across reloads (the updates' watch).
@@ -367,22 +370,28 @@ impl Supervisor {
     pub fn set_service(&self, on: bool) {
         self.service.store(on, Ordering::Relaxed);
         // (The media folder is the service's own: the backup follows it.)
-        let state = self.state.clone();
-        std::thread::spawn(move || crate::cloud::set_service(&state, on));
+        self.cloud.set_service(on);
     }
 
     /// Starts the modules from the files in `state` (the Node's state folder), restarted when
     /// they change or the Site Manager pushes others; a Node of one user
     /// ([`Supervisor::start_as`]).
     pub fn start(node: LinkClient, state: PathBuf) -> Arc<Supervisor> {
-        Supervisor::start_as(node, state, false)
+        let cloud = CloudCopy::new(&state);
+        Supervisor::start_as(node, state, false, cloud)
     }
 
     /// [`Supervisor::start`], `service` saying whether the Node runs as the system's
     /// service: known before the backup to the cloud first looks for the media folder,
     /// which is another one for the service. (Said only after, a copy begun meanwhile
     /// would take the other folder, empty, for the library and move its whole copy away.)
-    pub fn start_as(node: LinkClient, state: PathBuf, service: bool) -> Arc<Supervisor> {
+    /// `cloud`: the Node's part of the site's backup, begun here.
+    pub fn start_as(
+        node: LinkClient,
+        state: PathBuf,
+        service: bool,
+        cloud: Arc<CloudCopy>,
+    ) -> Arc<Supervisor> {
         let station = Arc::new(crate::link::remote::LogStation::default());
         let enabled = load(&state).settings.remote.is_some_and(|r| r.enabled);
         let remote = crate::link::remote::Remote::new(
@@ -402,16 +411,13 @@ impl Supervisor {
             started,
             restart_said: Mutex::new(None),
             service: AtomicBool::new(service),
+            cloud,
             stopped: AtomicBool::new(false),
             ended: Arc::new(AtomicBool::new(false)),
         });
         s.reload();
         // This machine's part of the site's backup to the cloud, as last sent.
-        {
-            crate::cloud::begin(&s.state);
-            let state = s.state.clone();
-            std::thread::spawn(move || crate::cloud::set_service(&state, service));
-        }
+        s.cloud.begin(service);
         // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
         // in the Node's own updates folder.
         crate::link::update::watch(s.node.clone(), s.state.clone(), s.ended.clone());
@@ -440,8 +446,8 @@ impl Supervisor {
         s.node.set_on_site(move || {
             me.remote.set_unattended(false);
             {
-                let (state, site) = (me.state.clone(), me.node.status().site);
-                std::thread::spawn(move || crate::cloud::site_changed(&state, site.as_deref()));
+                let (cloud, site) = (me.cloud.clone(), me.node.status().site);
+                std::thread::spawn(move || cloud.site_changed(site.as_deref()));
             }
             match write_pushed(&me.state, &serde_json::json!({})) {
                 Ok(true) => me.reload(),
@@ -464,9 +470,8 @@ impl Supervisor {
             old.stop.store(true, Ordering::Relaxed);
         }
         self.remote.set_enabled(false);
-        // The cloud backup's copy, with its rclone, and the look at the site's membership:
-        // they live in the process, not in the modules, and would outlive the Node.
-        crate::cloud::stop(&self.state);
+        // The cloud backup's copy, with its rclone, and a restore.
+        self.cloud.stop();
     }
 
     /// Stops the modules and starts them again from the files.
@@ -707,13 +712,11 @@ impl Supervisor {
         }
         // This machine's part of the site's backup to the cloud (§SM.8.2).
         if c.kind == idn_cloud::LINK_CLOUD {
-            let (state, payload) = (self.state.clone(), c.payload.clone());
+            let (cloud, payload) = (self.cloud.clone(), c.payload.clone());
             let site = self.node.status().site;
-            let r = tokio::task::spawn_blocking(move || {
-                crate::cloud::handle(&state, &payload, site.as_deref())
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            let r = tokio::task::spawn_blocking(move || cloud.handle(&payload, site.as_deref()))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
                 Err(e) => c.answer(false, e.into_bytes()),

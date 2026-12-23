@@ -149,7 +149,7 @@ fn lan_ip() -> Option<std::net::IpAddr> {
 #[test]
 fn a_receiver_elsewhere_is_given_an_address_it_can_reach() {
     let Some(ip) = lan_ip() else {
-        eprintln!("no network address here: skipped");
+        idn_common::testing::skip("network", "no network address here");
         return;
     };
     let publisher = Publisher::new(PublisherConfig {
@@ -292,7 +292,10 @@ fn a_routed_input_whose_target_restarts_follows_the_next_route() {
     let a = Arc::new(Output::new(&publisher, cfg_a.clone()).unwrap());
     let b = Arc::new(Output::new(&publisher, OutputConfig::new("Cam B")).unwrap());
     let pb = b.port();
-    let (stop_a, stop_b) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (stop_a, stop_b) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let feed_a = feed(a.clone(), black, stop_a.clone());
     let feed_b = feed(b, white, stop_b.clone());
     let router = Router::new(&publisher, "Restarts").unwrap();
@@ -324,7 +327,10 @@ fn a_routed_input_whose_target_restarts_follows_the_next_route() {
     assert!(wait_for(&input, 16, &mut routed), "on A again");
     // Switched: the input, through the router again, follows.
     router.route(Some(&format!("127.0.0.1:{pb}")));
-    assert!(wait_for(&input, 235, &mut routed), "followed the router to B");
+    assert!(
+        wait_for(&input, 235, &mut routed),
+        "followed the router to B"
+    );
     for s in [&stop_a, &stop_b] {
         s.store(true, Ordering::Relaxed);
     }

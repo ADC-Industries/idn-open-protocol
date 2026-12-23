@@ -2,6 +2,7 @@
 //! source's session (§1.8).
 
 use super::*;
+use crate::carrier::{Kind, pictures_limit};
 
 /// Chooses the transport the way NDI 6.3 senders do (§6.1): QUIC, then multi-TCP (with
 /// UDP also offered), then UDP unicast, else the control connection. A transport that
@@ -102,7 +103,8 @@ pub(in crate::sender) fn open_quic(
                             .sum();
                         let was = need_key;
                         let key = frame.hx_key.or(frame.regions_whole);
-                        let send_video = video_goes(video, c.unacked(), key, &mut need_key);
+                        let send_video =
+                            video_goes(video, c.waiting(Kind::Pictures), key, &mut need_key);
                         if video > 0 && !send_video {
                             client.skipped.fetch_add(1, Ordering::Relaxed);
                             // The session had counted it as the receiver's picture: the
@@ -122,7 +124,7 @@ pub(in crate::sender) fn open_quic(
                             if is_video && !send_video {
                                 continue;
                             }
-                            if is_video || c.unacked() < 16 << 20 {
+                            if is_video || c.takes_sound(&m) {
                                 c.send_message_owned(if is_video { v } else { a }, m);
                             }
                         }
@@ -146,11 +148,9 @@ pub(in crate::sender) fn open_quic(
     })
 }
 
-/// Whether the QUIC driver sends a frame's `video` bytes with `unacked` bytes still
-/// waiting. Bounds the backlog: while the receiver is behind, new video is skipped once
-/// about two frames are waiting (at least 512 kB), so latency stays at a few frames instead
-/// of growing to seconds (16 MB of 1 MB frames was 5–10 s under load). A frame's video goes
-/// whole or not at all; audio is small and skipped only far behind. A picture based on the
+/// Whether the QUIC driver sends a frame's `video` bytes with `unacked` bytes of video still
+/// waiting: the carriers' one rule ([`pictures_limit`]). A frame's video goes whole or not
+/// at all. A picture based on the
 /// one before (`key` `Some(false)`: HX, or a region update) is skipped too after one was
 /// (`need_key`), until a whole one (`Some(true)`) goes.
 pub(in crate::sender) fn video_goes(
@@ -159,8 +159,7 @@ pub(in crate::sender) fn video_goes(
     key: Option<bool>,
     need_key: &mut bool,
 ) -> bool {
-    let limit = (2 * video).clamp(512 << 10, 16 << 20);
-    let mut send_video = video == 0 || unacked < limit;
+    let mut send_video = video == 0 || unacked < pictures_limit(video);
     if let Some(key) = key {
         if key {
             *need_key = false;
@@ -448,8 +447,7 @@ pub(in crate::sender) fn start_multicast(
                             .iter()
                             .map(|p| g.seal(stream, p))
                             .collect();
-                        crate::transport::send_batch(&sock, to, &sealed)
-                            .map(|()| m.len())
+                        crate::transport::send_batch(&sock, to, &sealed).map(|()| m.len())
                     }
                 };
                 // Counted for the receivers on the stream as it went out (

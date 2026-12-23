@@ -94,8 +94,11 @@ fn a_scene_carries_its_inputs_sound() {
     let fourth = sw.scene(sc).unwrap()[3].id;
     sw.scene_item_sound(sc, LayerRef::Id(fourth), None, Some(true))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(150));
-    let h = heard();
+    let mut h = Vec::new();
+    wait_until(Duration::from_secs(5), || {
+        h = heard();
+        h.len() == 3 && h[..2] == [(a, 0.0), (b, -3.0)] && h[2].1 <= -100.0
+    });
     assert_eq!(h[..2], [(a, 0.0), (b, -3.0)]);
     assert_eq!(h[2].0, c);
     assert!(h[2].1 <= -100.0, "muted: {h:?}");
@@ -114,8 +117,11 @@ fn a_scene_carries_its_inputs_sound() {
     );
     // An input alone in its scene on program: itself alone.
     sw.program(scene_of(&sw, b)).unwrap();
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(heard(), vec![(b, 0.0)]);
+    wait_for(
+        "B alone in the program's sound",
+        Duration::from_secs(5),
+        || heard() == [(b, 0.0)],
+    );
 }
 
 /// An input's sound sync offset is kept per input, capped at 500 ms, and shown in the state.

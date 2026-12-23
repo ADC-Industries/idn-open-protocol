@@ -2,11 +2,12 @@
 //! share is served as an S3 store by rclone on this machine ([`idn_rclone::ServeS3`]) and
 //! reached with the object store client as any bucket; rclone is started on the archive's
 //! thread ([`Bucket::start`]), kept while the library has this bucket, and stopped with
-//! it. A folder is written directly ([`idn_rclone::FolderStore`]): no rclone program,
+//! it. A folder is written directly ([`idn_rclone::FolderPlace`]): no rclone program,
 //! nothing to start.
 
 use super::Bucket;
 use idn_common::sync::LockOk as _;
+use idn_rclone::place::{Entry, FolderPlace, Place, PutAs, S3Place, reworded};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,17 +15,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// rclone serving the destination, and the client that reaches it.
-type Up = (Arc<idn_rclone::ServeS3>, Arc<idn_s3::Client>);
+/// rclone serving the destination, and the store it serves.
+type Up = (Arc<idn_rclone::ServeS3>, Arc<S3Place>);
 
 /// A destination reached through rclone, or a folder written directly, as the archive's
 /// bucket.
 pub(crate) struct RemoteBucket {
     remote: idn_rclone::Remote,
     bucket: String,
-    /// The folder's store, for a folder destination (then nothing else here is used but
+    /// The folder, for a folder destination (then nothing else here is used but
     /// `halted`).
-    folder: Option<idn_rclone::FolderStore>,
+    folder: Option<Arc<FolderPlace>>,
     /// rclone's work folder (its cache).
     work: PathBuf,
     /// The longest one call may take (at least what rclone's store is given).
@@ -35,24 +36,6 @@ pub(crate) struct RemoteBucket {
     why: Mutex<String>,
     /// Stopped for good: nothing is started again.
     halted: AtomicBool,
-}
-
-/// What a call goes to: the folder written directly, or the client of rclone's store.
-enum To<'a> {
-    Folder(&'a idn_rclone::FolderStore),
-    Served(Arc<idn_s3::Client>),
-}
-
-/// A folder's error as the archive classes it ([`super::unreachable`]): one the system
-/// refused (`PermissionDenied`) a refusal ([`super::Refused`]), not tried again as a
-/// bucket that doesn't answer; every other kind as it is (its share not mounted, the
-/// folder not there, a disk failing: tried again later; a bad key: refused).
-fn folder_error(e: io::Error) -> io::Error {
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        io::Error::new(e.kind(), super::Refused(e.to_string()))
-    } else {
-        e
-    }
 }
 
 /// (No sign-in is shown.)
@@ -76,12 +59,10 @@ impl RemoteBucket {
         timeout: Duration,
     ) -> RemoteBucket {
         let (folder, why) = match &remote {
-            idn_rclone::Remote::Folder { .. } => {
-                match idn_rclone::FolderStore::new(&remote, bucket) {
-                    Ok(f) => (Some(f), String::new()),
-                    Err(e) => (None, format!("the folder can't be used: {e}")),
-                }
-            }
+            idn_rclone::Remote::Folder { .. } => match FolderPlace::bucket(&remote, bucket) {
+                Ok(f) => (Some(Arc::new(f)), String::new()),
+                Err(e) => (None, format!("the folder can't be used: {e}")),
+            },
             _ => (None, "starting".to_owned()),
         };
         RemoteBucket {
@@ -96,39 +77,46 @@ impl RemoteBucket {
         }
     }
 
-    /// What a call goes to now: the folder (unless stopped), or rclone's store's client
-    /// ([`RemoteBucket::client`]).
-    fn to(&self) -> io::Result<To<'_>> {
-        if let idn_rclone::Remote::Folder { .. } = self.remote {
-            if self.halted.load(Ordering::Relaxed) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "the folder's store was stopped",
-                ));
-            }
-            return match &self.folder {
-                Some(f) => Ok(To::Folder(f)),
-                None => Err(idn_common::err::invalid_input(self.why.lock_ok().clone())),
-            };
+    /// The folder written directly, unless stopped; `None`: the destination isn't one.
+    fn folder(&self) -> Option<io::Result<Arc<FolderPlace>>> {
+        if !matches!(self.remote, idn_rclone::Remote::Folder { .. }) {
+            return None;
         }
-        self.client().map(To::Served)
+        Some(if self.halted.load(Ordering::Relaxed) {
+            Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the folder's store was stopped",
+            ))
+        } else {
+            self.folder
+                .clone()
+                .ok_or_else(|| idn_common::err::invalid_input(self.why.lock_ok().clone()))
+        })
+    }
+
+    /// `call` made of what the bucket is now: the folder, or the store rclone serves
+    /// ([`RemoteBucket::served`]).
+    fn with<T>(&self, call: impl FnOnce(&dyn Place) -> io::Result<T>) -> io::Result<T> {
+        let place: Arc<dyn Place> = match self.folder() {
+            Some(folder) => folder?,
+            None => self.served()?,
+        };
+        call(place.as_ref()).map_err(|e| self.hidden(e))
     }
 
     /// An error said without the destination's sign-in. A store's refusal is kept as it
     /// is (it carries only its status and code), so it is still told from no answer.
     fn hidden(&self, e: io::Error) -> io::Error {
-        if idn_s3::refusal(&e).is_some() {
-            return e;
-        }
-        io::Error::new(e.kind(), self.remote.hide(&e.to_string()))
+        let text = self.remote.hide(&e.to_string());
+        reworded(e, text)
     }
 
-    /// The client, once rclone answers (its bucket made again after rclone was started
+    /// The store, once rclone answers (its bucket made again after rclone was started
     /// again): asked before every call. An error otherwise (taken as the bucket not
     /// answering).
-    fn client(&self) -> io::Result<Arc<idn_s3::Client>> {
+    fn served(&self) -> io::Result<Arc<S3Place>> {
         let up = self.up.lock_ok().clone();
-        let Some((serve, client)) = up else {
+        let Some((serve, store)) = up else {
             let why = self.why.lock_ok().clone();
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -136,7 +124,7 @@ impl RemoteBucket {
             ));
         };
         serve.ready().map_err(|e| self.hidden(e))?;
-        Ok(client)
+        Ok(store)
     }
 
     /// The destination in a few words.
@@ -149,69 +137,79 @@ impl RemoteBucket {
     }
 }
 
-impl Bucket for RemoteBucket {
-    fn put_file(
+impl Place for RemoteBucket {
+    fn reach(&self, folder: &str) -> io::Result<()> {
+        self.with(|p| p.reach(folder))
+    }
+
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+        self.with(|p| p.files(dir, each))
+    }
+
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.with(|p| p.folders(dir))
+    }
+
+    fn size(&self, path: &str) -> io::Result<Option<u64>> {
+        self.with(|p| p.size(path))
+    }
+
+    fn put(
         &self,
-        key: &str,
-        path: &Path,
-        content_type: &str,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        match self.to()? {
-            To::Folder(f) => f
-                .put_file(key, path, content_type, progress)
-                .map_err(folder_error),
-            To::Served(c) => c
-                .put_file(key, path, content_type, progress)
-                .map_err(|e| self.hidden(e)),
-        }
+        self.with(|p| p.put(path, from, with, moved))
     }
 
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
-        match self.to()? {
-            To::Folder(f) => f.get_range(key, start, len).map_err(folder_error),
-            To::Served(c) => c.get_range(key, start, len).map_err(|e| self.hidden(e)),
-        }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.with(|p| p.rename(from, to))
     }
 
-    fn get_to_file(
+    fn remove(&self, path: &str) -> io::Result<()> {
+        self.with(|p| p.remove(path))
+    }
+
+    fn remove_all(&self, dir: &str) -> io::Result<()> {
+        self.with(|p| p.remove_all(dir))
+    }
+
+    fn read(
         &self,
-        key: &str,
-        path: &Path,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        self.with(|p| p.read(path, sink))
+    }
+
+    fn keeps_times(&self) -> bool {
+        matches!(self.remote, idn_rclone::Remote::Folder { .. })
+    }
+
+    fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+        self.with(|p| p.read_range(path, start, len))
+    }
+
+    fn fetch(
+        &self,
+        path: &str,
+        to: &Path,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<bool> {
-        match self.to()? {
-            To::Folder(f) => f.get_to_file(key, path, progress).map_err(folder_error),
-            To::Served(c) => c
-                .get_to_file(key, path, progress)
-                .map_err(|e| self.hidden(e)),
-        }
+        self.with(|p| p.fetch(path, to, moved))
     }
+}
 
-    fn head(&self, key: &str) -> io::Result<Option<u64>> {
-        match self.to()? {
-            To::Folder(f) => f.head(key).map_err(folder_error),
-            To::Served(c) => c.head(key).map_err(|e| self.hidden(e)),
-        }
-    }
-
-    fn delete(&self, key: &str) -> io::Result<()> {
-        match self.to()? {
-            To::Folder(f) => f.delete(key).map_err(folder_error),
-            To::Served(c) => c.delete(key).map_err(|e| self.hidden(e)),
-        }
-    }
-
+impl Bucket for RemoteBucket {
     /// A folder: nothing to start, only asked whether it can be used now (its share
     /// mounted, the folder there). A Drive or a share: rclone started when it isn't
     /// running (or gave up after stopping too often); blocks until it answers or its start
     /// fails (rclone missing or not the version IDN ships, the destination refusing).
     fn start(&self) -> io::Result<()> {
-        if let idn_rclone::Remote::Folder { .. } = self.remote {
-            return match self.to()? {
-                To::Folder(f) => f.ready().map_err(folder_error),
-                To::Served(_) => Ok(()),
-            };
+        if let Some(folder) = self.folder() {
+            return folder?.ready();
         }
         if self.halted.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -238,10 +236,10 @@ impl Bucket for RemoteBucket {
                 let mut set = serve.settings().clone();
                 set.timeout = set.timeout.max(self.timeout);
                 let client = idn_s3::Client::new(set)?;
-                Ok((Arc::new(serve), Arc::new(client)))
+                Ok((Arc::new(serve), Arc::new(S3Place::over(client, ""))))
             });
         match started {
-            Ok((serve, client)) => {
+            Ok((serve, store)) => {
                 // (Stopped while it started: stopped again.)
                 if self.halted.load(Ordering::Relaxed) {
                     serve.halt();
@@ -250,7 +248,7 @@ impl Bucket for RemoteBucket {
                         "rclone's store was stopped",
                     ));
                 }
-                *self.up.lock_ok() = Some((serve, client));
+                *self.up.lock_ok() = Some((serve, store));
                 self.why.lock_ok().clear();
                 Ok(())
             }
@@ -274,11 +272,8 @@ impl Bucket for RemoteBucket {
     /// `{"remote": its public form, "bucket", "running", "why"}` (`why`: why it isn't up;
     /// a folder is up while it can be used: its share mounted, the folder there).
     fn state(&self) -> Value {
-        if let idn_rclone::Remote::Folder { .. } = self.remote {
-            let (running, why) = match self.to().and_then(|t| match t {
-                To::Folder(f) => f.ready(),
-                To::Served(_) => Ok(()),
-            }) {
+        if let Some(folder) = self.folder() {
+            let (running, why) = match folder.and_then(|f| f.ready()) {
                 Ok(()) => (true, String::new()),
                 Err(e) => (false, e.to_string()),
             };
@@ -322,7 +317,7 @@ mod tests {
             &base.join("rclone"),
             Duration::from_secs(30),
         );
-        let e = b.head("a/b").unwrap_err();
+        let e = b.size("a/b").unwrap_err();
         assert!(super::super::unreachable(&e), "{e}");
         assert!(e.to_string().contains("isn't up"), "{e}");
         let st = b.state().to_string();
@@ -354,29 +349,34 @@ mod tests {
         assert_eq!(b.state()["running"], true, "{}", b.state());
         let src = base.join("clip.bin");
         std::fs::write(&src, b"0123456789").unwrap();
-        b.put_file("Lib/Sunday/clip.bin", &src, "video/mp4", &mut |_, _| true)
-            .unwrap();
+        b.put(
+            "Lib/Sunday/clip.bin",
+            &src,
+            PutAs::default(),
+            &mut |_, _| true,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(dest.join("idn-library/Lib/Sunday/clip.bin")).unwrap(),
             b"0123456789"
         );
-        assert_eq!(b.head("Lib/Sunday/clip.bin").unwrap(), Some(10));
+        assert_eq!(b.size("Lib/Sunday/clip.bin").unwrap(), Some(10));
         assert_eq!(
-            b.get_range("Lib/Sunday/clip.bin", 2, 3).unwrap(),
+            b.read_range("Lib/Sunday/clip.bin", 2, 3).unwrap(),
             Some((b"234".to_vec(), 10))
         );
         let to = base.join("back.bin");
         assert!(
-            b.get_to_file("Lib/Sunday/clip.bin", &to, &mut |_, _| true)
+            b.fetch("Lib/Sunday/clip.bin", &to, &mut |_, _| true)
                 .unwrap()
         );
         assert_eq!(std::fs::read(&to).unwrap(), b"0123456789");
-        b.delete("Lib/Sunday/clip.bin").unwrap();
-        assert_eq!(b.head("Lib/Sunday/clip.bin").unwrap(), None);
+        b.remove("Lib/Sunday/clip.bin").unwrap();
+        assert_eq!(b.size("Lib/Sunday/clip.bin").unwrap(), None);
         assert!(!dest.join("idn-library/Lib").exists());
         assert!(!base.join("rclone").exists(), "no rclone work folder");
         b.halt();
-        let e = b.head("Lib/Sunday/clip.bin").unwrap_err();
+        let e = b.size("Lib/Sunday/clip.bin").unwrap_err();
         assert!(super::super::unreachable(&e), "{e}");
         assert!(b.start().is_err());
         assert_eq!(b.state()["running"], false);
@@ -410,27 +410,35 @@ mod tests {
         for b in [&unmounted, &gone] {
             let e = b.start().unwrap_err();
             assert!(super::super::unreachable(&e), "{e}");
-            let e = b.head("a/b").unwrap_err();
+            let e = b.size("a/b").unwrap_err();
             assert!(super::super::unreachable(&e), "{e}");
             let st = b.state();
             assert_eq!(st["running"], false);
             assert_ne!(st["why"], "", "{st}");
         }
         assert!(!base.join("gone").exists(), "nothing made");
-        let refused = folder_error(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "folder /srv/x: permission denied",
-        ));
-        assert!(!super::super::unreachable(&refused));
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(refused.to_string(), "folder /srv/x: permission denied");
-        for kind in [io::ErrorKind::NotConnected, io::ErrorKind::NotFound] {
-            assert!(super::super::unreachable(&folder_error(io::Error::new(
-                kind, "x"
-            ))));
+        // (A path that is none is no bucket that doesn't answer either.)
+        let e = unmounted.size("a/../b").unwrap_err();
+        assert!(!super::super::unreachable(&e), "{e}");
+    }
+
+    /// One the system refuses is a refusal: not tried again as a bucket that doesn't
+    /// answer.
+    #[test]
+    fn a_refusal_is_told_from_no_answer() {
+        use idn_rclone::place::{Trouble, told};
+        for (trouble, waited_for) in [
+            (Trouble::NotMounted, true),
+            (Trouble::NotReached, true),
+            (Trouble::NotThere, true),
+            (Trouble::Other, true),
+            (Trouble::Refused, false),
+            (Trouble::BadPath, false),
+            (Trouble::Stopped, false),
+        ] {
+            let e = told(trouble, "folder /srv/x: why");
+            assert_eq!(super::super::unreachable(&e), waited_for, "{trouble:?}");
+            assert_eq!(e.to_string(), "folder /srv/x: why");
         }
-        assert!(!super::super::unreachable(&folder_error(
-            idn_common::err::invalid_input("bad key")
-        )));
     }
 }

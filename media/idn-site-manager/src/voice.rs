@@ -648,7 +648,7 @@ fn clip_store(
     match set {
         RecordingsStore::Database | RecordingsStore::Folder => Ok(None),
         RecordingsStore::Remote(r) if matches!(r.to, idn_rclone::Remote::Folder { .. }) => {
-            let store = idn_rclone::FolderStore::new(&r.to, &r.sending.bucket)?;
+            let store = idn_rclone::FolderPlace::bucket(&r.to, &r.sending.bucket)?;
             Ok(Some(Arc::new(InFolder(Arc::new(store)))))
         }
         RecordingsStore::Remote(r) => Ok(Some(Arc::new(Served(Arc::new(ServedInner {
@@ -712,16 +712,16 @@ impl idn_voice::ClipStore for Bucket {
 }
 
 /// A folder destination as Voice's bucket, written directly with no rclone program
-/// ([`idn_rclone::FolderStore`]). Before every call the folder's mount (if it names one)
+/// ([`idn_rclone::FolderPlace`]). Before every call the folder's mount (if it names one)
 /// is asked for and the folder must be there, so nothing lands on the disk under a share
 /// that dropped: such a call fails and Voice tries it again later, as with any bucket
 /// that can't be reached. The disk waits, so each call runs where waiting is allowed.
-struct InFolder(Arc<idn_rclone::FolderStore>);
+struct InFolder(Arc<idn_rclone::FolderPlace>);
 
 impl InFolder {
     fn off<T: Send + 'static>(
         &self,
-        call: impl FnOnce(&idn_rclone::FolderStore) -> std::io::Result<T> + Send + 'static,
+        call: impl FnOnce(&idn_rclone::FolderPlace) -> std::io::Result<T> + Send + 'static,
     ) -> idn_voice::ClipFuture<'_, T> {
         let store = self.0.clone();
         Box::pin(async move {
@@ -736,9 +736,10 @@ impl InFolder {
 }
 
 impl idn_voice::ClipStore for InFolder {
-    fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> idn_voice::ClipFuture<'_, ()> {
-        let (key, content_type) = (key.to_owned(), content_type.to_owned());
-        self.off(move |f| f.put(&key, &body, &content_type))
+    /// (A folder keeps no type.)
+    fn put(&self, key: &str, body: Vec<u8>, _content_type: &str) -> idn_voice::ClipFuture<'_, ()> {
+        let key = key.to_owned();
+        self.off(move |f| f.put_bytes(&key, &body))
     }
 
     fn get(&self, key: &str) -> idn_voice::ClipFuture<'_, Option<Vec<u8>>> {
@@ -748,7 +749,7 @@ impl idn_voice::ClipStore for InFolder {
 
     fn delete(&self, key: &str) -> idn_voice::ClipFuture<'_, ()> {
         let key = key.to_owned();
-        self.off(move |f| f.delete(&key))
+        self.off(move |f| idn_rclone::Place::remove(f, &key))
     }
 }
 

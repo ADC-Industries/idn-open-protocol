@@ -61,6 +61,10 @@ Use these; don't write another. Below the library, in `idn_common`:
   the program never saves (`asio.json`): `fsutil::load_json_readonly`, never moved, the
   `Err` (file, line, column) logged and the defaults used. A secret's file cleared:
   `fsutil::remove_set_asides` too.
+- **Tests**: one that can't run here (no GPU, no database, no ffmpeg) says so with
+  `testing::skip(need, why)` and returns (`testing::need_value` for a variable that names
+  what it needs), never a silent `return` or an `eprintln!`; `testing::wait_until` /
+  `wait_for` in place of a fixed sleep before an assertion.
 - **Network**: `net::local_addr_towards(peer)` / `local_v4_towards` (the address a peer
   reaches this machine by: reply and advertise with it), `net::outgoing_ip()`.
   `host:port` as typed: `net::split_host`, `with_default_port`, `resolve_with_default`

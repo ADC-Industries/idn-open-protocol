@@ -69,6 +69,9 @@ const REQUESTS: &[Request] = &[
     // The media folder's index changed by a program here (IDN Data: titles, moves,
     // deletes into the trash, uploads; §N.26).
     Request { name: "library", access: Approved, run: NodeCore::req_library },
+    // A program's own folders for the machine's cloud backup (idn-site-manager.md
+    // §SM.8.2). (Copied with the Node's rights, to where the site's backup goes.)
+    Request { name: "folders", access: Approved, run: NodeCore::req_folders },
     // The offline desk on a recording, here or on a machine of the site (§N.49).
     Request { name: "offline_desk", access: Approved, run: NodeCore::req_offline_desk },
     // The machine, its identity and its site.
@@ -262,6 +265,16 @@ impl NodeCore {
         };
         match index.local(&v) {
             Ok(r) => rq.ok().with_attr("json", &r.to_string()),
+            Err(e) => rq.error("bad", &e),
+        }
+    }
+
+    /// The folders a program has for the machine's cloud backup
+    /// ([`idn_open_protocol::node::folders`]).
+    fn req_folders(&self, rq: &Req<'_>) -> Element {
+        let told = idn_open_protocol::node::folders::from_element(rq.m);
+        match self.cloud().told(told) {
+            Ok(()) => rq.ok(),
             Err(e) => rq.error("bad", &e),
         }
     }
@@ -755,6 +768,7 @@ mod tests {
             "displays",
             "encoders",
             "endpoint",
+            "folders",
             "get_levels",
             "key_answer",
             "key_request",

@@ -224,6 +224,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         site: None,
         library: Some(true),
         recordings: None,
+        settings: None,
     };
     assert_eq!(site.run("admin", &set).unwrap()["ok"], true);
     let c = site.cloud_status().expect("with the API");
@@ -257,6 +258,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         site: None,
         library: None,
         recordings: None,
+        settings: None,
     };
     assert!(site.run("admin", &bad).unwrap_err().contains("0 to 23"));
     let state = &site.api.as_ref().expect("its API serves").state;
@@ -303,6 +305,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         site: None,
         library: None,
         recordings: None,
+        settings: None,
     };
     assert_eq!(site.run("admin", &s3).unwrap()["ok"], true);
     let c = site.cloud_status().expect("with the API").to_string();
@@ -3044,4 +3047,24 @@ fn a_machine_with_nothing_is_handed_the_sign_in_with_its_restore() {
         "a plan to keep: {sent:?}"
     );
     site.stop();
+}
+
+/// A part of the stop that is held up is waited for only so long, and goes on by itself;
+/// one that ends is not waited for longer than it takes, a panic in it included.
+#[test]
+fn a_part_held_up_does_not_hold_the_stop() {
+    use super::handle::done_by;
+    use std::time::Instant;
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let from = Instant::now();
+    let part = Box::new(move || {
+        let _ = held.recv();
+    });
+    assert!(!done_by(from, part));
+    assert!(from.elapsed() < Duration::from_secs(10));
+    drop(go);
+    let until = Instant::now() + Duration::from_secs(60);
+    assert!(done_by(until, Box::new(|| {})));
+    assert!(done_by(until, Box::new(|| panic!("a part that panics"))));
+    assert!(Instant::now() < until);
 }

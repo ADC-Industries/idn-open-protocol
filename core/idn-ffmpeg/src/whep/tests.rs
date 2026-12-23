@@ -429,7 +429,7 @@ fn a_bt601_source_is_shown_as_bt709() {
     use idn_open_protocol::shq::{Fourcc, Plane};
     let ff = Arc::new(Ffmpeg::probe());
     if !ff.encoders().iter().any(|e| e.0 == Codec::H264) && ff.cpu_h264().is_none() {
-        eprintln!("no H.264 encoder here: skipped");
+        idn_common::testing::skip("ffmpeg", "no H.264 encoder here");
         return;
     }
     // BT.601's red.

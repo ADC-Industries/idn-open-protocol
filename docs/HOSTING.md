@@ -143,7 +143,7 @@ the log have that.
 - `RecordingsStore::Remote(RemoteSettings)`: a Google Drive or an SMB share, which
   rclone serves as a bucket on this machine (`idn_rclone::ServeS3`: `127.0.0.1` only,
   keys made for each run, every sign-in in rclone's environment and never on a command
-  line), or a folder, written directly by IDN's own code (`idn_rclone::FolderStore`: no
+  line), or a folder, written directly by IDN's own code (`idn_rclone::FolderPlace`: no
   rclone program needed). `RemoteSettings` has `to` (an `idn_rclone::Remote` of kind `drive`,
   `smb` or `folder`) and `sending` (an `S3Settings` of which `bucket`, the folder in the
   destination, default `voice`, `prefix`, `site` and the sender's settings are used).

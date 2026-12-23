@@ -837,7 +837,7 @@ mod tests {
         let g = match crate::gpu::Gpu::new(w, h) {
             Ok(g) => g,
             Err(e) => {
-                eprintln!("skipped: {e}");
+                idn_common::testing::skip("gpu", e);
                 return;
             }
         };
@@ -957,7 +957,7 @@ mod tests {
         let g = match crate::gpu::Gpu::new(w, h) {
             Ok(g) => g,
             Err(e) => {
-                eprintln!("skipped: {e}");
+                idn_common::testing::skip("gpu", e);
                 return;
             }
         };

@@ -12,7 +12,7 @@ fn ids_and_paths_from_files_stay_inside_the_library() {
         "a.mp4",
         "Sunday/Welcome.mp4",
         "@NAS/x/y.wav",
-        "Sunday/a:b.mp4",
+        "Sunday/take:1.mp4",
     ] {
         assert!(is_safe_path(ok), "{ok}");
     }
@@ -29,7 +29,9 @@ fn ids_and_paths_from_files_stay_inside_the_library() {
         assert!(!is_safe_path(bad), "{bad:?}");
     }
     // (A drive on Windows; a plain name elsewhere.)
-    assert_eq!(is_safe_path("C:x"), !cfg!(windows));
+    for drive in ["C:x", "Sunday/a:b.mp4"] {
+        assert_eq!(is_safe_path(drive), !cfg!(windows), "{drive}");
+    }
     // An entry naming a place outside, or an id that isn't one: not taken.
     let e = |id: &str, path: &str| Entry::from_json(&json!({"id": id, "path": path}));
     assert!(e("0123456789abcdef", "a.mp4").is_some());
@@ -793,4 +795,19 @@ fn items_expected_back_are_kept_beside_the_most_kept_aside() {
     assert_eq!(ix.gone.len(), GONE_KEPT_MAX + 1);
     assert!(ix.gone[0].2, "the one expected back kept");
     assert_eq!(ix.gone[1].0.id, format!("{:016x}", 6));
+}
+
+/// A free name keeps a file's ending; a name that only begins with a dot is all stem.
+#[test]
+fn a_free_name_beside_a_file_that_is_there() {
+    let d = dir("free-name");
+    for (name, next) in [
+        ("a.wav", "a (2).wav"),
+        (".notes", ".notes (2)"),
+        ("plain", "plain (2)"),
+    ] {
+        assert_eq!(free_place(&d, name), d.join(name));
+        std::fs::write(d.join(name), b"x").unwrap();
+        assert_eq!(free_place(&d, name), d.join(next));
+    }
 }

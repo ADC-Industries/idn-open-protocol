@@ -10,7 +10,10 @@ struct Mem {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
     down: AtomicBool,
     refuse_deletes: AtomicBool,
-    /// Bytes given out by `get_to_file` (what a resumed fetch didn't ask again).
+    /// Fetches wait while it is set; how many were begun.
+    hold_fetches: AtomicBool,
+    fetches: AtomicU64,
+    /// Bytes given out by `fetch` (what a resumed fetch didn't ask again).
     fetched: AtomicU64,
     /// The type each object was sent with.
     types: Mutex<BTreeMap<String, String>>,
@@ -31,12 +34,38 @@ impl Mem {
     }
 }
 
-impl Bucket for Mem {
-    fn put_file(
+impl Bucket for Mem {}
+
+impl Place for Mem {
+    fn reach(&self, _folder: &str) -> io::Result<()> {
+        self.check()
+    }
+    fn files(
+        &self,
+        dir: &str,
+        each: &mut dyn FnMut(idn_rclone::place::Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.check()?;
+        let under = format!("{dir}/");
+        for (k, b) in self.objects.lock_ok().iter() {
+            if let Some(path) = k.strip_prefix(under.trim_start_matches('/')) {
+                each(idn_rclone::place::Entry {
+                    path: path.to_owned(),
+                    size: b.len() as u64,
+                    modified: 0,
+                })?;
+            }
+        }
+        Ok(())
+    }
+    fn folders(&self, _dir: &str) -> io::Result<Vec<String>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn put(
         &self,
         key: &str,
         path: &Path,
-        content_type: &str,
+        with: PutAs<'_>,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
         self.check()?;
@@ -48,10 +77,10 @@ impl Bucket for Mem {
         self.objects.lock_ok().insert(key.to_owned(), b);
         self.types
             .lock_ok()
-            .insert(key.to_owned(), content_type.to_owned());
+            .insert(key.to_owned(), with.content_type.to_owned());
         Ok(())
     }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+    fn read_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
         self.check()?;
         Ok(self.objects.lock_ok().get(key).map(|b| {
             let from = (start as usize).min(b.len());
@@ -59,7 +88,7 @@ impl Bucket for Mem {
             (b[from..to].to_vec(), b.len() as u64)
         }))
     }
-    fn get_to_file(
+    fn fetch(
         &self,
         key: &str,
         path: &Path,
@@ -69,6 +98,10 @@ impl Bucket for Mem {
         let Some(b) = self.objects.lock_ok().get(key).cloned() else {
             return Ok(false);
         };
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        idn_common::testing::wait_for("the fetch let go on", Duration::from_secs(60), || {
+            !self.hold_fetches.load(Ordering::Relaxed)
+        });
         // (As the store's client: carried on after what `PATH.part` holds.)
         let mut name = path.file_name().unwrap().to_os_string();
         name.push(".part");
@@ -85,11 +118,32 @@ impl Bucket for Mem {
         std::fs::rename(&part, path)?;
         Ok(true)
     }
-    fn head(&self, key: &str) -> io::Result<Option<u64>> {
+    fn size(&self, key: &str) -> io::Result<Option<u64>> {
         self.check()?;
         Ok(self.objects.lock_ok().get(key).map(|b| b.len() as u64))
     }
-    fn delete(&self, key: &str) -> io::Result<()> {
+    fn rename(&self, _from: &str, _to: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn remove_all(&self, _dir: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn read(
+        &self,
+        key: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        self.check()?;
+        let Some(b) = self.objects.lock_ok().get(key).cloned() else {
+            return Ok(None);
+        };
+        sink(&b)?;
+        Ok(Some(b.len() as u64))
+    }
+    fn keeps_times(&self) -> bool {
+        false
+    }
+    fn remove(&self, key: &str) -> io::Result<()> {
         self.check()?;
         if self.refuse_deletes.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -288,6 +342,40 @@ fn an_archived_item_plays_and_fetches_from_the_bucket() {
     assert_eq!(std::fs::read(&p).unwrap(), bytes);
     assert_eq!(p.file_name().unwrap(), "clip.mp4");
     assert!(s.is_archived(&id), "still archived");
+}
+
+/// Two opens of an archived item at once: it is fetched once, and both get it whole.
+#[test]
+fn an_archived_item_opened_twice_at_once_is_fetched_once() {
+    let mem = Arc::new(Mem::default());
+    let (_base, s, id, bytes) = library("lib-archive-twice", &mem, 5000, None);
+    s.archive_one(&id, &AtomicBool::new(false)).unwrap();
+    let before = mem.fetches.load(Ordering::Relaxed);
+    mem.hold_fetches.store(true, Ordering::Relaxed);
+    let open = || {
+        let (s, id) = (s.clone(), id.clone());
+        std::thread::spawn(move || s.staged(&id, None))
+    };
+    let both = [open(), open()];
+    // (The list's own hold on the fetch, and one for each open.)
+    idn_common::testing::wait_for("both opens at the fetch", Duration::from_secs(30), || {
+        let staging = s.archive.staging.lock_ok();
+        staging.values().any(|t| Arc::strong_count(t) == 3)
+    });
+    mem.hold_fetches.store(false, Ordering::Relaxed);
+    for t in both {
+        let p = t.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(p).unwrap(), bytes);
+    }
+    assert_eq!(mem.fetches.load(Ordering::Relaxed), before + 1);
+    assert!(s.archive.staging.lock_ok().is_empty());
+    // One that failed is tried again by the next to ask.
+    let staged = s.staged(&id, None).unwrap();
+    std::fs::remove_file(staged).unwrap();
+    mem.down.store(true, Ordering::Relaxed);
+    assert!(s.staged(&id, None).is_err());
+    mem.down.store(false, Ordering::Relaxed);
+    assert!(s.staged(&id, None).is_ok());
 }
 
 /// Restored: the file back at its place with its bytes and time, the entry no longer
@@ -651,6 +739,10 @@ fn settings_are_checked_and_the_secret_never_shown() {
         },
         ArchiveSettings {
             store: s3("ftp://x", "media"),
+            ..settings()
+        },
+        ArchiveSettings {
+            prefix: "site/../other".into(),
             ..settings()
         },
         ArchiveSettings {

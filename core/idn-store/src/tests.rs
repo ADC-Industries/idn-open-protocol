@@ -431,19 +431,19 @@ fn the_backend_comes_from_the_environment() {
     }
 }
 
-/// The database the Postgres tests use, if any.
+/// The database the Postgres tests use; none: the test skips.
 #[cfg(feature = "postgres")]
 fn test_postgres() -> Option<PgConfig> {
-    let url = idn_common::switches::value("IDN_TEST_POSTGRES")?;
+    let url = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES")?;
     let schema = format!("idn_test_{}", idn_open_protocol::random::token_hex(6));
     Some(PgConfig::new(&url, &schema).unwrap().migrate(true))
 }
 
-/// A database with TLS on to test against, if any (`IDN_TEST_POSTGRES_TLS`, a URL whose
-/// `sslrootcert` names the server's authority).
+/// A database with TLS on to test against (`IDN_TEST_POSTGRES_TLS`, a URL whose
+/// `sslrootcert` names the server's authority); none: the test skips.
 #[cfg(feature = "postgres")]
 fn test_postgres_tls() -> Option<String> {
-    idn_common::switches::value("IDN_TEST_POSTGRES_TLS")
+    idn_common::testing::need_value("postgres-tls", "IDN_TEST_POSTGRES_TLS")
 }
 
 /// `url` with its TLS parameters replaced by these.

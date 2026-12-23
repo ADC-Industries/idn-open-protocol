@@ -1096,7 +1096,7 @@ mod fallback_tests {
     fn a_file_output_without_a_gpu_encoder_takes_the_cpus() {
         let mut ff = Ffmpeg::probe();
         if !ff.cpu_encoders.iter().any(|e| e.0 == Codec::H264) {
-            eprintln!("no CPU H.264 encoder in this FFmpeg: nothing to check");
+            idn_common::testing::skip("ffmpeg", "no CPU H.264 encoder in this FFmpeg");
             return;
         }
         ff.encoders.retain(|e| e.0 != Codec::H264);

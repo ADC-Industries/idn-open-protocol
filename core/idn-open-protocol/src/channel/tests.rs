@@ -101,7 +101,10 @@ fn the_tcp_retry_setting_is_kept_within_a_second_and_a_day() {
         Duration::from_secs(24 * 3600)
     );
     assert_eq!(clamp_tcp_retry(Duration::ZERO), Duration::from_secs(1));
-    assert_eq!(clamp_tcp_retry(Duration::MAX), Duration::from_secs(24 * 3600));
+    assert_eq!(
+        clamp_tcp_retry(Duration::MAX),
+        Duration::from_secs(24 * 3600)
+    );
     // (No overflow panic, however long.)
     let now = Instant::now();
     assert!(later_by(Duration::MAX) >= now);
@@ -131,14 +134,18 @@ fn a_request_goes_again_only_to_endpoints_it_never_reached() {
 fn a_connection_moving_a_file_is_not_idle() {
     // Used longer ago than the idle close: a transfer over 5 minutes.
     let Some(long_ago) = Instant::now().checked_sub(IDLE_CLOSE + Duration::from_secs(1)) else {
-        return; // (A machine up for less than that: nothing to show.)
+        idn_common::testing::skip("host", "up for less than the idle close");
+        return;
     };
     let transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last_used = Arc::new(Mutex::new(long_ago));
     assert!(is_idle(*last_used.lock_ok(), 0));
     let busy = Transfer::new(transfers.clone(), last_used.clone());
     assert_eq!(transfers.load(Ordering::Relaxed), 1);
-    assert!(!is_idle(*last_used.lock_ok(), transfers.load(Ordering::Relaxed)));
+    assert!(!is_idle(
+        *last_used.lock_ok(),
+        transfers.load(Ordering::Relaxed)
+    ));
     // Done: no longer counted, and used just now.
     drop(busy);
     assert_eq!(transfers.load(Ordering::Relaxed), 0);

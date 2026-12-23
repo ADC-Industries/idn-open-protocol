@@ -4,11 +4,11 @@ use crate::color::tests::{
 };
 use crate::color::{AlphaMode, Matrix, planes_to_rgba_into};
 
-/// This machine's GPU (not a software one), or none: the tests then pass saying so.
+/// This machine's GPU (not a software one), or none: the tests then skip.
 fn gpu() -> Option<GpuHandIn> {
     let g = open_device("tone map test", false);
     if g.is_none() {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
     }
     g
 }
@@ -168,7 +168,7 @@ fn what_it_cannot_take_is_refused() {
 /// way (read back, tone-mapped on the CPU's pool, RGBA uploaded to a texture) against
 /// the GPU's (tone-mapped there, copied into the texture), each waited for.
 #[test]
-#[ignore]
+#[ignore = "timing"]
 fn tone_map_bench() {
     let Some(g) = gpu() else { return };
     let mut t = GpuToneMap::new(&g).expect("the pipeline");

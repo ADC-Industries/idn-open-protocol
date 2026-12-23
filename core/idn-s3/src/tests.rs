@@ -305,13 +305,13 @@ fn keys_are_encoded_in_the_path_the_signature_and_a_copys_source() {
 }
 
 #[test]
-fn a_large_copy_stays_under_ten_thousand_parts() {
-    assert_eq!(copy_part_size(8, 6 << 30), 8 << 20);
+fn a_large_object_stays_under_ten_thousand_parts() {
+    assert_eq!(part_size(8, 6 << 30), 8 << 20);
     let big = 100u64 << 30;
-    assert_eq!(copy_part_size(8, big), 11 << 20);
-    assert!(big.div_ceil(copy_part_size(8, big)) <= 10_000);
+    assert_eq!(part_size(8, big), 11 << 20);
+    assert!(big.div_ceil(part_size(8, big)) <= 10_000);
     let most = 5u64 << 40;
-    let p = copy_part_size(64, most);
+    let p = part_size(64, most);
     assert!(most.div_ceil(p) <= 10_000 && p.is_multiple_of(1 << 20) && p <= 5 << 30);
 }
 
@@ -477,6 +477,51 @@ fn a_body_goes_in_slices_and_an_answer_is_handed_on_as_it_comes() {
     assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
 }
 
+/// A large object's copy inside the store is given up between two parts when told, and
+/// what was copied is withdrawn.
+#[test]
+fn a_copy_in_parts_stops_when_told() {
+    let size = 1u64 << 40;
+    let xml = |body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let (endpoint, got) = local_server(vec![
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: \"e\"\r\n\r\n").into_bytes(),
+        xml(
+            "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>",
+        ),
+        xml("<CopyPartResult><ETag>&quot;p1&quot;</ETag></CopyPartResult>"),
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    let mut asked = 0;
+    let e = c
+        .copy_unless("big", "moved/big", &mut || {
+            asked += 1;
+            asked > 1
+        })
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{e}");
+    assert_eq!(asked, 2, "asked before each part");
+    let heads: Vec<String> = got.iter().take(4).map(|(h, _)| h).collect();
+    assert!(heads[0].starts_with("HEAD "), "{}", heads[0]);
+    assert!(heads[1].starts_with("POST ") && heads[1].contains("uploads"));
+    assert!(heads[2].starts_with("PUT ") && heads[2].contains("partNumber=1"));
+    assert!(
+        heads[3].starts_with("DELETE ") && heads[3].contains("uploadId=u1"),
+        "{}",
+        heads[3]
+    );
+}
+
 #[test]
 fn a_transfer_tells_its_progress_often_and_stops_when_told() {
     let size = 200usize << 10;
@@ -553,9 +598,41 @@ fn a_transfer_tells_its_progress_often_and_stops_when_told() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A file that would need more than 10,000 parts of the size set is sent in larger ones.
+/// (Not on Windows, where a file made long takes its room on the disk.)
+#[cfg(unix)]
+#[test]
+fn a_very_large_file_is_sent_in_larger_parts() {
+    let xml = "<R><UploadId>u1</UploadId></R>";
+    let begun = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    )
+    .into_bytes();
+    let refused = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let withdrawn = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let (endpoint, got) = local_server(vec![begun, refused, withdrawn]);
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    let tmp = idn_common::testing::TempDir::new("s3-very-large");
+    let file = tmp.join("multitrack.wav");
+    File::create(&file).unwrap().set_len(100 << 30).unwrap();
+    // (Refused at its first part: its size is what is looked at.)
+    let e = c.put_file("big", &file, "", &mut |_, _| true).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    let wait = Duration::from_secs(10);
+    assert!(got.recv_timeout(wait).unwrap().0.starts_with("POST "));
+    let (head, body) = got.recv_timeout(wait).unwrap();
+    assert!(head.contains("partNumber=1"), "{head}");
+    assert_eq!(body.len(), 11 << 20);
+}
+
 /// A store to test in, when `IDN_TEST_S3` names one.
 fn live() -> Option<Client> {
-    let v = idn_common::switches::value("IDN_TEST_S3")?;
+    let v = idn_common::testing::need_value("s3", "IDN_TEST_S3")?;
     let p: Vec<&str> = v.split(',').map(str::trim).collect();
     assert_eq!(
         p.len(),
@@ -744,7 +821,7 @@ fn a_large_file_goes_in_parts_and_comes_back_in_ranges() {
     assert!(!tmp.join("to.bin.part").exists());
     // A copy in parts (forced here for an object under the one-request limit).
     let key3 = unique("copied");
-    c.copy_with(&key, &key3, 0).unwrap();
+    c.copy_with(&key, &key3, 0, &mut || false).unwrap();
     let head = c.head_object(&key3).unwrap().unwrap();
     assert_eq!(head.size, size as u64);
     let mut back = Vec::new();

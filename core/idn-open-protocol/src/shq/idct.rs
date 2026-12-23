@@ -592,7 +592,7 @@ mod bench {
     /// `cargo test --release --lib idct::bench -- --ignored --nocapture`: the inverse DCT's
     /// cost per 4K 4:2:2 picture (259 200 blocks) on one thread.
     #[test]
-    #[ignore]
+    #[ignore = "timing"]
     fn per_4k_picture() {
         let blocks = 3840 * 2160 * 2 / 64;
         let mut seed = 1u32;

@@ -70,18 +70,32 @@ impl Class {
 /// the queue whatever carries it.
 pub mod priority {
     /// Re-sent multicast messages (§E.17.6): only useful soon (realtime).
-    pub const REPAIR: i32 = 10;
+    pub const REPAIR: i32 = AUDIO + 9;
     /// A session's control stream (§E.11.5): before its media (realtime).
-    pub const CONTROL: i32 = 2;
+    pub const CONTROL: i32 = AUDIO + 1;
+    /// Sound: before pictures, those on per-frame streams too (realtime). Above every
+    /// per-frame priority: numbered from 2 upwards, the pictures' streams went ahead of the
+    /// sound, and on a path too slow for the pictures the sound was held back behind them.
+    pub const AUDIO: i32 = FRAMES_TO + 1;
+    /// The highest of the per-frame video streams' priorities: after it they start again
+    /// from [`FRAMES_FROM`] (a year of pictures at 30 a second).
+    pub const FRAMES_TO: i32 = 1_000_000_000;
     /// The lowest of the per-frame video streams' rising priorities, newer frames higher
     /// (realtime).
-    pub const FRAMES_FROM: i32 = 2;
-    /// Sound: before pictures (realtime).
-    pub const AUDIO: i32 = 1;
+    pub const FRAMES_FROM: i32 = 1;
     /// Pictures on one stream (normal).
     pub const VIDEO: i32 = 0;
     /// Files (§E.12.5): when nothing else waits (bulk).
     pub const FILES: i32 = -10;
+
+    /// The priority of the per-frame stream after one of `p`.
+    pub fn next_frame(p: i32) -> i32 {
+        if (FRAMES_FROM..FRAMES_TO).contains(&p) {
+            p + 1
+        } else {
+            FRAMES_FROM
+        }
+    }
 }
 
 /// Each stream's class, by yamux stream id, as its sending half set it.
@@ -534,6 +548,22 @@ mod tests {
         // Nothing of it waits now: its frames take their class again.
         p.take(&frame(1, 3, &[]));
         assert_eq!(p.queues[Class::Normal as usize].len(), 1);
+    }
+
+    /// Sound goes ahead of every picture, the per-frame streams' too, and control and
+    /// repairs ahead of sound.
+    #[test]
+    fn sound_is_above_every_frame_stream() {
+        use super::priority::*;
+        assert!(VIDEO < FRAMES_FROM && FRAMES_TO < AUDIO && AUDIO < CONTROL && CONTROL < REPAIR);
+        assert_eq!(next_frame(FRAMES_FROM), FRAMES_FROM + 1);
+        assert_eq!(next_frame(FRAMES_TO - 1), FRAMES_TO);
+        // Started again at the top: never the sound's.
+        assert_eq!(next_frame(FRAMES_TO), FRAMES_FROM);
+        assert_eq!(next_frame(i32::MAX), FRAMES_FROM);
+        for p in [FRAMES_FROM, FRAMES_TO, AUDIO, CONTROL, REPAIR] {
+            assert_eq!(Class::of_priority(p), Class::Realtime);
+        }
     }
 
     #[test]

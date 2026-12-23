@@ -121,6 +121,7 @@ impl NodeCore {
             service: AtomicBool::new(false),
             panel_running: AtomicBool::new(false),
             pairs: crate::pairs::Pairs::load(dir.join("pairs.xml")),
+            cloud: CloudCopy::new(dir),
             me: std::sync::OnceLock::new(),
         });
         let _ = core.me.set(Arc::downgrade(&core));
@@ -155,7 +156,10 @@ impl NodeCore {
         core.apply_library();
         core.restart_clock();
         // A machine its site revokes stops using the site's cloud backup plan.
-        crate::cloud::watch_membership(dir, &core);
+        core.cloud.set_revoked({
+            let weak = Arc::downgrade(&core);
+            move || weak.upgrade().is_some_and(|c| c.dropped_by_site())
+        });
         let weak = Arc::downgrade(&core);
         std::thread::Builder::new()
             .name("idn-node-watch".into())
@@ -174,6 +178,11 @@ impl NodeCore {
         self.pairs.stop();
         self.clock.lock_ok().0 = None;
         *self.member.write_ok() = Member::default();
+    }
+
+    /// This machine's part of the site's backup to the cloud.
+    pub(crate) fn cloud(&self) -> &Arc<CloudCopy> {
+        &self.cloud
     }
 
     /// The state directory (keys, settings, the panel's certificate).
@@ -593,7 +602,7 @@ impl NodeCore {
         self.pause_auto_switch();
         // The site's cloud backup plan goes too: its sign-in is the site's, and the copy
         // through it stops.
-        crate::cloud::forget_plan(&self.dir);
+        self.cloud.forget_plan();
         self.log("site: left the site (its certificates and settings forgotten)");
         Ok(())
     }

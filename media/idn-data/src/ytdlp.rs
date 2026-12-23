@@ -218,9 +218,8 @@ impl YtDlp {
         let path = self.dir.join(local_name());
         let have = std::fs::read(&path).ok().map(|b| sha256_hex(&b));
         if have.as_deref() != Some(want.as_str()) {
-            let body =
-                idn_web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
-                    .map_err(|e| net(file, e.to_string()))?;
+            let body = idn_web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
+                .map_err(|e| net(file, e.to_string()))?;
             let got = sha256_hex(&body);
             if got != want {
                 return Err((
@@ -278,12 +277,6 @@ fn local_name() -> &'static str {
     } else {
         "yt-dlp"
     }
-}
-
-/// The `ffmpeg` program yt-dlp joins video and sound with: in IDN's programs folder (the
-/// Windows installer puts it there), else the system's.
-pub fn ffmpeg_program() -> Option<PathBuf> {
-    idn_common::paths::find_program("ffmpeg", true)
 }
 
 /// Whether `p` is a program that answers `--version` (for checking a system yt-dlp).

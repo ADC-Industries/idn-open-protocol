@@ -2,7 +2,7 @@ use super::*;
 use crate::compose;
 use crate::frame::Ycc;
 
-/// A GPU, or the test passes saying there is none (`IDN_SWITCHER_SOFTWARE_GPU`: a
+/// A GPU, or none: the test then skips (`IDN_SWITCHER_SOFTWARE_GPU`: a
 /// software one will do).
 fn gpu(w: usize, h: usize) -> Option<Gpu> {
     match Gpu::new(w, h) {
@@ -11,7 +11,7 @@ fn gpu(w: usize, h: usize) -> Option<Gpu> {
             Some(g)
         }
         Err(e) => {
-            eprintln!("skipped: {e}");
+            idn_common::testing::skip("gpu", e);
             None
         }
     }
@@ -845,7 +845,10 @@ fn the_gpu_makes_the_hdr_program_the_cpu_makes() {
             g.compose(&scene).unwrap();
             let Some((gpu, is_420)) = g.take_hdr() else {
                 // (Its 16-bit pictures more than this GPU's buffers take: made on the CPU.)
-                eprintln!("{w}x{h} {transfer:?}: no HDR program on this GPU: not tested");
+                idn_common::testing::skip(
+                    "gpu-feature",
+                    format!("{w}x{h} {transfer:?}: no HDR program on this GPU"),
+                );
                 continue;
             };
             assert!(!is_420, "P216 unless asked for 4:2:0");
@@ -897,7 +900,10 @@ fn the_hdr_program_in_420_is_p216_averaged_down() {
                 let eight = g.compose(scene).unwrap();
                 assert_eq!(eight.sampling, Sampling::S422, "the 8-bit pass");
                 let Some((p216, false)) = g.take_hdr() else {
-                    eprintln!("{w}x{h} {transfer:?}: no HDR program on this GPU: not tested");
+                    idn_common::testing::skip(
+                        "gpu-feature",
+                        format!("{w}x{h} {transfer:?}: no HDR program on this GPU"),
+                    );
                     return;
                 };
                 g.hdr_420 = true;

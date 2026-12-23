@@ -2,7 +2,7 @@ use super::*;
 /// Per-stage cost over every block of a 1080p luma plane of moving-picture content
 /// (run with --release --ignored --nocapture, pinned to one core).
 #[test]
-#[ignore]
+#[ignore = "timing"]
 fn per_block_breakdown() {
     let (w, h) = (1920, 1080);
     let y: Vec<u8> = (0..w * h)

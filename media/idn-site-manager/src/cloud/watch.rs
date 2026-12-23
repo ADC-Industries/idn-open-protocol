@@ -166,25 +166,21 @@ impl Record {
 pub(super) struct Wanted {
     /// The plan's folder in the remote; `None`: the backup is off.
     pub folder: Option<String>,
-    /// The settings' `library` and `recordings`.
-    pub library: bool,
-    pub recordings: bool,
+    /// The kinds of folder they copy.
+    pub parts: Parts,
     /// Each machine's folder by fingerprint (this Site Manager's under the site's).
     pub machines: BTreeMap<String, String>,
 }
 
 impl Wanted {
-    /// Whether the settings copy `s`, at `folder` (`FOLDER/JOB/MACHINE`): a library or
-    /// recordings job turned on, in the plan's folder and its machine's.
+    /// Whether the settings copy `s`, at `folder` (`FOLDER/JOB/MACHINE`): a job of a kind
+    /// turned on (but the site's backups: none there is said in the status), in the plan's
+    /// folder and its machine's.
     fn wants(&self, s: &Seen, folder: &str) -> bool {
         let Some(top) = &self.folder else {
             return false;
         };
-        let on = if s.job == idn_cloud::backup::LIBRARY_JOB {
-            self.library
-        } else {
-            s.job.starts_with("recordings") && self.recordings
-        };
+        let on = Part::of(&s.job).is_some_and(|p| p != Part::Site && self.parts.has(p));
         on && self.machines.get(&s.fingerprint).is_some_and(|m| {
             let p = Plan {
                 folder: top.clone(),
@@ -318,7 +314,7 @@ fn sign_in_step(rec: &mut Record, broken: Option<&str>) -> Option<Said> {
 /// here: it holds files the settings copy (`s`) and makes no copy, having no plan (none can
 /// be sent it), not having lost its files.
 fn without_plan(answer: &Value, s: &Settings) -> bool {
-    answer["backup"].is_null() && needs_plan(&answer["has"], s) == Some(true)
+    answer["backup"].is_null() && machines::needs_plan(&answer["has"], s) == Some(true)
 }
 
 /// What was said of copy `s` (at `folder`) ended, it being let go of (`why`).
@@ -351,6 +347,55 @@ fn drop_empty_library(makes: &mut Vec<Observed>, answer: &Value) {
     if answer["has"]["library"] == false {
         makes.retain(|o| o.job != idn_cloud::backup::LIBRARY_JOB);
     }
+}
+
+/// The parts (`recordings`, `settings`) a machine's status says it has nothing to copy of
+/// because no program there has said where its folders are: its jobs with a `note` and no
+/// folder.
+fn untold_parts(status: &Value) -> Vec<String> {
+    status["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|j| {
+            j["folder"].as_str().is_none_or(str::is_empty)
+                && j["note"].as_str().is_some_and(|n| !n.is_empty())
+        })
+        .filter_map(|j| j["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The copies of `rec` let go of that a machine can't make for now for want of a program's
+/// word (`untold`: a machine's fingerprint and the part, whose jobs are `PART-PROGRAM`):
+/// the machine says so itself in its status, which is not "its files are gone". What is at
+/// the destination stays.
+fn let_go_untold(rec: &mut Record, untold: &[(String, String)]) -> Vec<Said> {
+    let mut said = Vec::new();
+    let of = |s: &Seen| {
+        untold.iter().any(|(fp, part)| {
+            *fp == s.fingerprint
+                && s.job
+                    .strip_prefix(part.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+        })
+    };
+    let gone: Vec<String> = rec
+        .copies
+        .iter()
+        .filter(|(_, s)| of(s))
+        .map(|(f, _)| f.clone())
+        .collect();
+    for f in gone {
+        if let Some(s) = rec.copies.remove(&f) {
+            let_go(
+                &s,
+                &f,
+                "no program on its machine has said where these files are",
+                &mut said,
+            );
+        }
+    }
+    said
 }
 
 /// Whether machine `fp` makes a copy at `folder`, as it says (in `known`); `None` when it
@@ -551,10 +596,21 @@ pub(super) fn step(
 }
 
 impl State {
+    /// What the copies did, read once from [`WATCH_FILE`].
+    pub(super) fn cloud_record(&self) {
+        if self.cloud.running.lock_ok().record.is_some() {
+            return;
+        }
+        // (Read outside the lock, which the status waits for.)
+        let rec = load_record(&self.dir, self.log_name.as_deref());
+        self.cloud.running.lock_ok().record.get_or_insert(rec);
+    }
+
     /// Every few seconds ([`State::cloud_poll`]): what the copies say now, here and on
-    /// each machine, looked at ([`step`]); what changed is kept and said as events.
-    pub(super) fn cloud_watch(&self) {
-        let s = load(&self.dir, self.log_name.as_deref());
+    /// each machine, looked at ([`step`]); what changed is kept and said as events. `s` the
+    /// settings now, `broken` why their sign-in can't be opened here, if it can't.
+    pub(super) fn cloud_watch(&self, s: &Settings, broken: Option<&str>) {
+        self.cloud_record();
         let now = idn_common::epoch::secs();
         let own = self.authority.ca_fingerprint();
         let devices: Vec<(String, String)> = self
@@ -566,32 +622,28 @@ impl State {
             .collect();
         let mut members: BTreeSet<String> = devices.iter().map(|(fp, _)| fp.clone()).collect();
         members.insert(own.clone());
-        let plan = self.plan_of(&s);
-        let broken = plan.broken();
         let mut wanted = Wanted {
             // (As set, also when the sign-in can't be opened here: still wanted.)
-            folder: s.on.then(|| s.folder.clone()),
-            library: s.library,
-            recordings: s.recordings,
+            folder: s.on.then(|| s.rules.folder.clone()),
+            parts: s.parts,
             machines: s.machines.clone(),
         };
-        wanted.machines.insert(own.clone(), self.own_folder(&s));
+        wanted.machines.insert(own.clone(), self.own_folder(s));
         let host = idn_open_protocol::discovery::hostname();
+        // (The copy here is known once it followed the settings: none before that is not
+        // "none made". Nor is one that can't be started without its sign-in.)
+        let followed = self.cloud.runner.followed();
+        let here = observed(&self.cloud.runner.status(), &own, &host, now);
         let (said, changed) = {
-            let mut c = self.cloud.lock_ok();
+            let mut c = self.cloud.running.lock_ok();
             if c.stopped {
                 return;
             }
+            // (Machines' parts no program there has told the folders of.)
+            let mut untold: Vec<(String, String)> = Vec::new();
             let mut known: Vec<(String, Vec<Observed>)> = Vec::new();
-            // (The copy here is known once it followed the settings: none before that is
-            // not "none made". Nor is one that can't be started without its sign-in.)
-            if c.ticked > 0 && (broken.is_none() || c.backup.is_some()) {
-                let here = c.backup.as_ref().map(|(_, b)| b.status());
-                known.push((
-                    own.clone(),
-                    here.map(|h| observed(&h, &own, &host, now))
-                        .unwrap_or_default(),
-                ));
+            if followed && (broken.is_none() || !here.is_empty()) {
+                known.push((own.clone(), here));
             }
             for (fp, m) in &c.machines {
                 // (Only an answer saying how its copy does: not one that failed.)
@@ -607,7 +659,7 @@ impl State {
                 if copy_held(&m.answer) {
                     continue;
                 }
-                if broken.is_some() && without_plan(&m.answer, &s) {
+                if broken.is_some() && without_plan(&m.answer, s) {
                     continue;
                 }
                 let name = devices
@@ -619,12 +671,20 @@ impl State {
                 let mut makes = observed(b, fp, &name, now);
                 drop_empty_library(&mut makes, &m.answer);
                 known.push((fp.clone(), makes));
+                untold.extend(untold_parts(b).into_iter().map(|p| (fp.clone(), p)));
             }
-            let rec = c
-                .record
-                .get_or_insert_with(|| load_record(&self.dir, self.log_name.as_deref()));
+            let rec = c.record.get_or_insert_default();
             let before = rec.clone();
-            let mut said = step(rec, &known, &members, &wanted, s.on, now, s.overdue_days);
+            let mut said = let_go_untold(rec, &untold);
+            said.extend(step(
+                rec,
+                &known,
+                &members,
+                &wanted,
+                s.on,
+                now,
+                s.overdue_days,
+            ));
             said.extend(sign_in_step(rec, broken));
             let changed = (*rec != before).then(|| rec.to_json());
             (said, changed)
@@ -671,6 +731,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_no_program_has_told_the_folder_of_is_let_go_not_failing() {
+        let status = json!({"jobs": [
+            {"name": "recordings", "folder": "", "note": "nothing to copy: no program"},
+            {"name": "library", "folder": "IDN/library/Stage PC (3fa9c1)", "last_ok": 5}]});
+        assert_eq!(untold_parts(&status), ["recordings"]);
+        assert!(untold_parts(&json!({"jobs": [{"name": "library", "folder": "x"}]})).is_empty());
+        let mut rec = Record::default();
+        for (job, failing) in [
+            ("recordings-desk", true),
+            ("library", false),
+            ("recordings", false),
+        ] {
+            let folder = format!("IDN/{job}/Stage PC (3fa9c1)");
+            let s = Seen::from_json(&json!({"job": job, "machine": "Stage PC",
+                "fingerprint": FP, "last_ok": 5, "failing": failing}));
+            rec.copies.insert(folder, s);
+        }
+        let untold = [(FP.to_owned(), "recordings".to_owned())];
+        let said = let_go_untold(&mut rec, &untold);
+        let left: Vec<&str> = rec.copies.values().map(|s| s.job.as_str()).collect();
+        assert_eq!(left, ["library", "recordings"], "only that part's jobs");
+        // What was said of it failing is ended.
+        assert_eq!(said.len(), 1);
+        assert_eq!((said[0].name, said[0].level), (FAILED, "ok"));
+        assert_eq!(said[0].fields["gone"], true);
+        // Another machine's are kept.
+        assert!(let_go_untold(&mut rec, &[("other".to_owned(), "library".to_owned())]).is_empty());
+        assert_eq!(rec.copies.len(), 2);
+    }
+
+    #[test]
     fn a_copy_held_for_a_restore_is_not_one_with_no_files() {
         let held = json!({"backup": null, "restore": {"running": {"do": "start",
             "job": "library", "mode": "replace"}, "last": null}});
@@ -702,8 +793,7 @@ mod tests {
     fn wanted() -> Wanted {
         Wanted {
             folder: Some("IDN".into()),
-            library: true,
-            recordings: true,
+            parts: Parts::default(),
             machines: [(FP.to_owned(), "Stage PC (3fa9c1)".to_owned())].into(),
         }
     }
@@ -860,7 +950,10 @@ mod tests {
         // It says it no longer makes that copy, the settings no longer copying its
         // library: what was said ends, `gone`.
         let off = Wanted {
-            library: false,
+            parts: Parts {
+                library: false,
+                ..Default::default()
+            },
             ..wanted()
         };
         let said = holds_nothing(&mut rec, &off, t + 2 * DAY + 5, 2);
@@ -962,7 +1055,10 @@ mod tests {
         // ended.
         for w in [
             Wanted {
-                library: false,
+                parts: Parts {
+                    library: false,
+                    ..Default::default()
+                },
                 ..wanted()
             },
             Wanted {
@@ -1017,10 +1113,7 @@ mod tests {
     /// the sign-in can't be opened, and its files aren't gone.
     #[test]
     fn a_machine_without_a_plan_has_not_lost_its_files() {
-        let s = Settings {
-            library: true,
-            ..Default::default()
-        };
+        let s = Settings::default();
         assert!(without_plan(
             &json!({"backup": null, "has": {"library": true}}),
             &s
@@ -1053,7 +1146,10 @@ mod tests {
         assert!(!w.wants(&copy("library", "bbbbbbbb"), FOLDER));
         assert!(!w.wants(&copy("site", FP), "IDN/site/Stage PC (3fa9c1)"));
         let off = Wanted {
-            recordings: false,
+            parts: Parts {
+                recordings: false,
+                ..Default::default()
+            },
             ..wanted()
         };
         assert!(!off.wants(

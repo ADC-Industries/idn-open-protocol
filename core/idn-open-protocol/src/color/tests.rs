@@ -428,6 +428,7 @@ fn opaque_output_ignores_the_alpha_plane() {
 #[test]
 fn avx2_rows_match_the_scalar_ones() {
     if !std::arch::is_x86_feature_detected!("avx2") {
+        idn_common::testing::skip("avx2", "no AVX2 here");
         return;
     }
     // Alpha: 65536 pixels, colour c in every channel (rotated), alpha a.

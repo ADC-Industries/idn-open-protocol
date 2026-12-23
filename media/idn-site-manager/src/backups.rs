@@ -219,7 +219,13 @@ pub(super) struct Schedule {
     pub folder: String,
     #[serde(default)]
     pub passphrase: String,
-    /// The last run: when (seconds since 1970), its file, why it failed.
+    /// The last backup made (seconds since 1970; 0 none).
+    #[serde(default)]
+    pub last_ok: u64,
+    /// The runs that failed since.
+    #[serde(default)]
+    pub tries: u32,
+    /// The last run, made or failed: when, its file, why it failed.
     #[serde(default)]
     pub last_at: u64,
     #[serde(default)]
@@ -244,6 +250,8 @@ impl Default for Schedule {
             keep: week(),
             folder: String::new(),
             passphrase: String::new(),
+            last_ok: 0,
+            tries: 0,
             last_at: 0,
             last_file: String::new(),
             last_error: String::new(),
@@ -360,18 +368,128 @@ fn prune(folder: &Path, own: &str, keep: usize) {
     }
 }
 
-/// Whether a scheduled backup is due at `now` (seconds since 1970). A last run in the
-/// future (made while the clock was set ahead) counts as due: else none ran until the
-/// clock caught up with it.
+/// Whether a scheduled backup is due at `now` (seconds since 1970): `every_hours` after the
+/// last one made, and after one that failed not before a wait that grows with each
+/// ([`idn_cloud::backup::retry_wait`]; never longer than `every_hours`). A time in the
+/// future (noted while the clock was set ahead) counts as long ago: else none ran until
+/// the clock caught up with it.
 fn is_due(s: &Schedule, now: u64) -> bool {
-    s.on && (s.last_at > now || now - s.last_at >= u64::from(s.every_hours) * 3600)
+    let every = u64::from(s.every_hours) * 3600;
+    let passed = |at: u64, wait: u64| at > now || now - at >= wait;
+    let wait = match s.tries {
+        0 => 0,
+        n => idn_cloud::backup::retry_wait(n).as_secs().min(every),
+    };
+    s.on && passed(s.last_ok, every) && passed(s.last_at, wait)
+}
+
+/// The event of a scheduled backup failing.
+const FAILED: &str = "site_backup_failed";
+
+/// What a run (`made`: its file's name, or why it failed) at `now` changes in the schedule,
+/// and what is said of it: a failure once, until a backup is made again.
+fn ended(
+    s: &mut Schedule,
+    made: Result<&str, &str>,
+    now: u64,
+) -> Option<(&'static str, String, serde_json::Value)> {
+    s.last_at = now;
+    match made {
+        Ok(name) => {
+            let failed = std::mem::take(&mut s.tries) > 0;
+            s.last_ok = now;
+            s.last_file = name.to_owned();
+            s.last_error.clear();
+            failed.then(|| {
+                (
+                    "ok",
+                    format!("site backup: made again ({name})"),
+                    serde_json::json!({"over": true, "last_ok": now, "file": name}),
+                )
+            })
+        }
+        Err(why) => {
+            s.tries = s.tries.saturating_add(1);
+            s.last_error = why.to_owned();
+            (s.tries == 1).then(|| {
+                (
+                    "error",
+                    format!("site backup failed: {why}"),
+                    serde_json::json!({"error": why, "last_ok": s.last_ok}),
+                )
+            })
+        }
+    }
+}
+
+/// What keeps a Site Manager's scheduled backups in order.
+#[derive(Default)]
+pub(super) struct Backups {
+    /// One backup made at a time (the schedule's and the API's wrote over each other).
+    making: Mutex<()>,
+    /// The schedule read, changed and written back by one at a time.
+    schedule: Mutex<()>,
+}
+
+/// Looks whether a scheduled backup is due, once a minute, on a thread of its own (a backup
+/// takes as long as its folder does), until `stop`.
+pub(super) fn begin(state: &Arc<State>, stop: Arc<AtomicBool>) -> io::Result<()> {
+    const STEP: Duration = Duration::from_secs(2);
+    const LOOK: Duration = Duration::from_secs(60);
+    let state = Arc::downgrade(state);
+    std::thread::Builder::new()
+        .name("idn-site-backups".into())
+        .spawn(move || {
+            let mut looked = std::time::Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(STEP);
+                let Some(s) = state.upgrade() else { return };
+                // (Not begun once the site is stopping: it holds the store for as long as
+                // the folder takes.)
+                if looked.elapsed() >= LOOK
+                    && !stop.load(Ordering::Relaxed)
+                    && !s.authority.closing()
+                {
+                    s.backup_tick();
+                    looked = std::time::Instant::now();
+                }
+            }
+        })
+        .map(drop)
 }
 
 impl State {
     /// `backup_schedule {on?, every_hours?, keep?, folder?, passphrase?}` (admins): the
     /// fields given; a passphrase is needed (at least 8 characters) to turn it on.
     pub(super) fn backup_schedule(&self, v: &serde_json::Value) -> Result<(), String> {
+        // (Checked, and its folder made, before the schedule is changed: a slow share holds
+        // up nothing.)
         let mut s = load(&self.dir, self.log_name.as_deref());
+        self.schedule_change(&mut s, v)?;
+        let folder = folder_of(&self.dir, &s);
+        if s.on {
+            std::fs::create_dir_all(&folder)
+                .map_err(|e| format!("folder {}: {e}", folder.display()))?;
+        }
+        let s = {
+            let _one = self.backups.schedule.lock_ok();
+            let mut s = load(&self.dir, self.log_name.as_deref());
+            self.schedule_change(&mut s, v)?;
+            store(&self.dir, &s).map_err(|e| e.to_string())?;
+            s
+        };
+        self.log(&format!(
+            "backups: {} every {} h, keeping {}, in {}",
+            if s.on { "on" } else { "off" },
+            s.every_hours,
+            s.keep,
+            folder_of(&self.dir, &s).display()
+        ));
+        Ok(())
+    }
+
+    /// The fields of `v` changed in `s`, checked ([`State::backup_schedule`]).
+    fn schedule_change(&self, s: &mut Schedule, v: &serde_json::Value) -> Result<(), String> {
         if let Some(h) = v["every_hours"].as_u64() {
             if !(1..=168).contains(&h) {
                 return Err("every_hours: 1 to 168".into());
@@ -421,28 +539,13 @@ impl State {
             }
             s.on = on;
         }
-        let folder = folder_of(&self.dir, &s);
-        if s.on {
-            std::fs::create_dir_all(&folder)
-                .map_err(|e| format!("folder {}: {e}", folder.display()))?;
-        }
-        store(&self.dir, &s).map_err(|e| e.to_string())?;
-        self.log(&format!(
-            "backups: {} every {} h, keeping {}, in {}",
-            if s.on { "on" } else { "off" },
-            s.every_hours,
-            s.keep,
-            folder.display()
-        ));
         Ok(())
     }
 
     /// Makes a backup now into the schedule's folder (with its passphrase), the oldest
     /// beyond `keep` removed: the file's name.
     pub(super) fn backup_now(&self) -> Result<String, String> {
-        // One at a time (the tick and the API at once wrote over each other).
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock_ok();
+        let _one = self.backups.making.lock_ok();
         let s = load(&self.dir, self.log_name.as_deref());
         if s.passphrase.is_empty() {
             return Err("no passphrase set for the backups (backup_schedule)".into());
@@ -480,24 +583,31 @@ impl State {
             // The oldest beyond `keep` (ours only, by name: the folder may be shared).
             prune(&folder, &own, s.keep as usize);
             Ok(name)
-        })();
+        })()
+        .map_err(|e| e.to_string());
+        match &made {
+            Ok(name) => self.log(&format!("backups: {name} made")),
+            Err(e) => self.log(&format!("backups: failed: {e}")),
+        }
         // The schedule as it is now (changed meanwhile, perhaps: turned off, another
         // folder): only what this backup says is written back.
-        let mut s = load(&self.dir, self.log_name.as_deref());
-        s.last_at = idn_common::epoch::secs();
-        match &made {
-            Ok(name) => {
-                s.last_file = name.clone();
-                s.last_error.clear();
-                self.log(&format!("backups: {name} made"));
+        let said = {
+            let _one = self.backups.schedule.lock_ok();
+            let mut s = load(&self.dir, self.log_name.as_deref());
+            let said = ended(
+                &mut s,
+                made.as_deref().map_err(String::as_str),
+                idn_common::epoch::secs(),
+            );
+            if let Err(e) = store(&self.dir, &s) {
+                self.log(&format!("backups: {SCHEDULE_FILE}: {e}"));
             }
-            Err(e) => {
-                s.last_error = e.to_string();
-                self.log(&format!("backups: failed: {e}"));
-            }
+            said
+        };
+        if let Some((level, text, fields)) = said {
+            self.watch.events.emit(FAILED, level, &text, fields);
         }
-        let _ = store(&self.dir, &s);
-        made.map_err(|e| e.to_string())
+        made
     }
 
     /// The folder the scheduled backups go to.
@@ -505,8 +615,8 @@ impl State {
         folder_of(&self.dir, &load(&self.dir, self.log_name.as_deref()))
     }
 
-    /// Once a minute: a backup when one is due.
-    pub(super) fn backup_tick(&self) {
+    /// Once a minute ([`begin`]): a backup when one is due.
+    fn backup_tick(&self) {
         // (On Postgres the application backs up its database: none made here.)
         if on_postgres(&self.dir) {
             return;
@@ -573,6 +683,7 @@ mod tests {
         let now = 1_765_000_000;
         let s = |last_at| Schedule {
             on: true,
+            last_ok: last_at,
             last_at,
             ..Schedule::default()
         };
@@ -580,10 +691,45 @@ mod tests {
         assert!(is_due(&s(now - 24 * 3600), now), "a day ago");
         assert!(is_due(&s(now + 180 * 24 * 3600), now), "half a year ahead");
         let off = Schedule {
+            last_ok: now + 3600,
             last_at: now + 3600,
             ..Schedule::default()
         };
         assert!(!is_due(&off, now), "off is off");
+    }
+
+    /// A backup that failed is tried again soon, not a whole period later, and the failure
+    /// is said once, as is its end.
+    #[test]
+    fn a_failed_backup_is_tried_again_soon() {
+        let now = 1_765_000_000;
+        let mut s = Schedule {
+            on: true,
+            ..Schedule::default()
+        };
+        assert!(ended(&mut s, Ok("a.idnsite"), now - 25 * 3600).is_none());
+        assert!(is_due(&s, now));
+        let (level, text, f) = ended(&mut s, Err("the share is away"), now).unwrap();
+        assert_eq!(level, "error");
+        assert!(text.contains("the share is away"), "{text}");
+        assert_eq!(f["last_ok"], now - 25 * 3600);
+        assert_eq!((s.last_file.as_str(), s.tries), ("a.idnsite", 1));
+        let first = idn_cloud::backup::retry_wait(1).as_secs();
+        assert!(!is_due(&s, now + first - 1), "not at once");
+        assert!(is_due(&s, now + first), "soon");
+        // Failing again: not said again, and a longer wait.
+        assert!(ended(&mut s, Err("the share is away"), now + first).is_none());
+        assert!(!is_due(&s, now + 2 * first), "a longer wait");
+        // Never longer than the period itself.
+        s.tries = 1000;
+        s.every_hours = 1;
+        assert!(is_due(&s, now + first + 3600));
+        // Made: its end said, and none due until the period has passed.
+        let at = now + 7200;
+        let (level, _, f) = ended(&mut s, Ok("b.idnsite"), at).unwrap();
+        assert_eq!((level, &f["over"]), ("ok", &serde_json::json!(true)));
+        assert_eq!((s.tries, s.last_error.as_str()), (0, ""));
+        assert!(!is_due(&s, at + 3599) && is_due(&s, at + 3600));
     }
 
     /// A shared folder: only this site's own backups on this host are pruned, never another

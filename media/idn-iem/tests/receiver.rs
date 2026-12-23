@@ -1000,9 +1000,12 @@ fn multicast_and_auto() {
             (Some(true), Some(false))
         );
     } else {
-        eprintln!(
-            "multicast: no audio by multicast on this host ({:?}); skipped",
-            rx.status().error
+        idn_common::testing::skip(
+            "network",
+            format!(
+                "no audio by multicast on this host ({:?})",
+                rx.status().error
+            ),
         );
     }
     drop(rx);
@@ -1020,7 +1023,10 @@ fn multicast_and_auto() {
     // The phone picks unicast now: a switch only from multicast (auto already fell back
     // to unicast here would make the switch a no-op that tests nothing).
     if st.transport != Transport::Multicast {
-        eprintln!("auto fell back to unicast on this host; the switch to unicast skipped");
+        idn_common::testing::skip(
+            "network",
+            "auto fell back to unicast on this host: no switch to it",
+        );
         return;
     }
     rx.set_transport(Transport::Unicast).unwrap();
@@ -1367,7 +1373,7 @@ fn the_talkback_c_abi() {
 /// What decoding and mixing 24 channels costs (run with `--release -- --ignored`): the
 /// share of one core the audio thread spends.
 #[test]
-#[ignore]
+#[ignore = "timing"]
 fn the_cost_of_24_channels() {
     use idn_iem::codec::{Decoder, Encoder};
     let frames = 2000; // 10 s

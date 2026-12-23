@@ -240,12 +240,15 @@ impl Response {
     }
 
     /// An error as JSON, `{"ok": false, "error": e}`, with `status`: what every panel's
-    /// API answers a refused or failed request with.
+    /// API answers a refused or failed request with. A missing FFmpeg program has its
+    /// `"code"` beside it ([`idn_common::ffmpeg::NOT_FOUND`]).
     pub fn json_err(status: &'static str, e: &str) -> Self {
+        let code = idn_common::ffmpeg::code_of(e)
+            .map_or_else(String::new, |c| format!(r#","code":{}"#, json_str(c)));
         Response::new(
             status,
             "application/json",
-            format!(r#"{{"ok":false,"error":{}}}"#, json_str(e)),
+            format!(r#"{{"ok":false,"error":{}{code}}}"#, json_str(e)),
         )
     }
 

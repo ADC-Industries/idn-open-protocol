@@ -9,7 +9,11 @@
 //! a loopback TCP pair, as `secure` does for TLS, so the session code works on a
 //! `TcpStream` whatever carries it.
 
-use crate::frame::{Frame, HEADER_LEN, Header, Limits};
+use crate::carrier::{
+    Backlog, Kind as Media, MediaQueue, PlaceRules, Places, Taken, message_len, read_len,
+    read_length, read_message, write_framed, write_message,
+};
+use crate::frame::{Frame, Limits};
 use crate::quic::server::MediaKind;
 use crate::secure::{Creds, SecureConfig, SiteKey};
 use crate::transport::receiver::Sink;
@@ -25,7 +29,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -35,9 +39,9 @@ mod tls;
 pub use conn::*;
 use tls::*;
 
+mod handoff;
 mod identity;
 mod media;
-mod handoff;
 mod site_bytes;
 pub mod site_media;
 pub use handoff::*;
@@ -60,8 +64,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshakes in progress on one sender at once; more are refused.
 const MAX_HANDSHAKES: usize = 64;
-/// Bytes quinn may hold unacknowledged (as `squic`): a receiver behind skips frames.
+/// Bytes quinn may hold unacknowledged: a receiver behind skips frames.
 const SEND_WINDOW: u64 = 2 << 20;
+/// Sound is skipped only with this much of it waiting.
+const SOUND_LIMIT: u64 = 2 << 20;
 /// Media stream types (§E.11.5).
 const STREAM_VIDEO: u8 = 1;
 const STREAM_AUDIO: u8 = 2;
@@ -240,18 +246,12 @@ pub struct LinkConn(quinn::Connection);
 
 /// The repair stream of one link (§E.17.6).
 pub struct LinkRepairs {
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
 }
 
 /// The media streams of one link: queue messages with [`LinkMedia::send`].
 pub struct LinkMedia {
-    video: tokio::sync::mpsc::Sender<Vec<u8>>,
-    audio: tokio::sync::mpsc::Sender<Vec<u8>>,
-    failed: Arc<Mutex<Option<String>>>,
-    /// Bytes queued and not yet taken by quinn.
-    pending: Arc<AtomicU64>,
-    /// Audio bytes queued and not yet written to the connection.
-    pending_audio: Arc<AtomicU64>,
+    queue: MediaQueue,
     conn: quinn::Connection,
     /// The lowest smoothed round trip seen on this connection lately (µs): the path's
     /// delay without queueing, which [`queueing`] measures against.

@@ -57,7 +57,7 @@ mod real {
     use serde_json::json;
 
     fn driver() -> Option<String> {
-        std::env::var("IDN_SQLITE_ODBC").ok()
+        idn_common::testing::need_value("odbc", "IDN_SQLITE_ODBC")
     }
 
     /// A database with a few loads, made through ODBC directly (the module never writes).
@@ -84,7 +84,6 @@ mod real {
     #[test]
     fn rows_come_back_typed_and_parameters_bind() {
         let Some((conn, db)) = database("typed") else {
-            eprintln!("IDN_SQLITE_ODBC not set: skipped");
             return;
         };
         let mut w = worker();

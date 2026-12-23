@@ -33,7 +33,163 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
-## [Unreleased]
+## [v0.4.49-Beta84] — 2026-12-23 (pre-release)
+
+### Added
+
+- **`ffmpeg_not_found`: a clear answer when the FFmpeg programs are missing.** What runs
+  `ffmpeg` or `ffprobe` (the library's previews and thumbnails, the mixer's mix-downs, IDN
+  Data's downloads) says which program is missing and that it was looked for in IDN's
+  programs folder and on the PATH, with `"code": "ffmpeg_not_found"` beside the `error`.
+  IDN Data's state lists it under `problems`. The programs are found in one place now
+  (`idn_common::ffmpeg`); `have_ffmpeg` and `NO_FFMPEG` of the library's previews (now
+  `ffmpeg_here`) and `idn_data::ytdlp::ffmpeg_program` are gone.
+- **`Output::set_bits`**: changes the bits a sample an output's pictures are described with;
+  connected receivers are told.
+
+### Changed
+
+- **Tests say when they skip themselves.** A test that can't run on this machine (no GPU, no
+  ffmpeg, no database to test in) prints `SKIPPED(need): its name`, and
+  `IDN_TEST_REQUIRE=postgres,gpu` (or `all`) makes that a failure. It takes the place of
+  `IDN_REQUIRE_FFMPEG`, which is gone (`IDN_TEST_REQUIRE=ffmpeg`).
+- **One set of rules for media over plain QUIC, secure QUIC and the IDN link.** The three
+  share their connection limits, the rule for skipping, the stream writer and the message
+  reader. What is on the wire is unchanged. What differs from before:
+  - Pictures waiting on a slow path leave the room to the sound on all three, not only over
+    secure QUIC: the sound no longer waits behind them.
+  - Over plain QUIC the sound's stream is sent ahead of the pictures' too.
+  - Over plain QUIC, waiting sound no longer makes the sender skip pictures.
+  - Over secure QUIC and the link, waiting sound is limited by its size (2 MB), no longer
+    also to 8 messages: small sound packets were dropped after some tens of milliseconds.
+  - A message with a wrong length is reported as an input error with its own text
+    (`FrameError::BadLength`) on all three. Secure QUIC only logged it.
+  - A sender whose media path took over 100 ms to open goes on from the newest picture
+    whatever the path, instead of sending the sound queued meanwhile as a burst.
+- **One way to every place files go (`idn_rclone::Place`).** The cloud backup, its restore, its
+  check and the media library's archive now reach a folder, an S3 store and a remote behind
+  rclone through one interface (`FolderPlace`, `S3Place`, `RclonePlace`), with one writer of
+  a folder, one walk of one and one set of rules for paths (`idn_rclone::path`). It takes the
+  place of `idn_rclone::FolderStore` (`FolderPlace::bucket`), of `idn_library::Bucket`'s own
+  calls (`Bucket` is now a `Place` with `start`, `halt` and `state`) and of
+  `idn_cloud::verify::{Calls, verify_with}`. An error says what kind of trouble it is
+  (`idn_rclone::place::trouble`: not mounted, not reached, refused, not there, not a path).
+  What copies look like at a destination is unchanged. What is different:
+  - A file brought back through rclone is written once, beside its place, with its progress
+    told as it comes, not first whole into a temporary folder.
+  - Every restore path is checked before it is joined to a folder here; a file of the copy
+    whose name this system can't hold (`C:`, `CON` or `a?b` on Windows) is named in the
+    restore's `failed` and stays owed, the others come back. The library refuses a part that
+    begins as a drive anywhere in a path on Windows, not only at its start.
+  - A file whose name no copy can hold (not UTF-8, a `\` in it) is passed over by every
+    listing and said in the log, and is no longer put aside by a restore that replaces.
+  - What is on its way into a folder is named `NAME.RANDOM.partial`, for Voice's recordings
+    and the archive too.
+  - `ArchiveSettings::prefix` is refused when it isn't a path (`a//b`, `..`).
+- **One runner of the cloud backup, in the Node and the Site Manager alike
+  (`idn_cloud::Runner`).** The copy, its restores and its checks are run by one object that a
+  program makes for itself, with one thread that looks at what is wanted and nothing shared
+  between two in one process. A program says what it wants copied and which folders it has
+  (`idn_cloud::Program`); the settings' defaults and ranges are in one place
+  (`idn_cloud::Rules`, `Parts`). It takes the place of `Backup::start_with` and
+  `Backup::start_sharing`, and of the Node's and the Site Manager's own threads and checks.
+  What a copy looks like at a destination is unchanged. What is different:
+  - **Fixed: recordings ticked in the cloud backup's settings were not copied** when the desk
+    or the switcher kept them anywhere but where the Node looked for them. The programs now
+    say where their folders are themselves (`idn_open_protocol::node::folders`: `<folders>`
+    on the Node's IPC, from an approved program), and the Node keeps that and copies them
+    also while the program doesn't run. A machine none has told says so in its status (a job
+    with a `note`), and restoring a program's folder needs the program run there once.
+  - New setting `settings` (off by default) for the daily copies the desk, the switcher and
+    the display service keep of their settings: jobs `settings-desk`, `settings-switcher`,
+    `settings-display`; a machine's `has.settings` says it holds some.
+  - A setting given wrong (a number out of its range or not a number, a tick that isn't true
+    or false, a `limit` rclone wouldn't read) is refused, also while the backup is off, and
+    nothing of that change is taken.
+  - One look, restore or check at a time in each program. While a restore runs its copies
+    are held, one under way ending first: a restore is no longer refused because its folder
+    is being copied.
+  - A program started again within the backup's hours doesn't copy again what the night
+    already has, and a job's `last_ok` outlives a restart. A copy asked for now after the
+    night's no longer has the night run again.
+  - A plan the Node keeps but can't read is said (`plan_error` in its answer) and doesn't stop
+    the copy running. A folder that can't be read fails its copy with the reason.
+  - A restore's `days` is an empty list when there are none, not `null`.
+  - The Site Manager asks several machines at once how their copies do
+    (`IDN_UPDATE_SENDS`, 16 by default), so a slow one no longer delays the others.
+- **Scheduled site backups are made on a thread of their own, and tried again when they
+  fail.** A slow folder no longer stops the Site Manager's monitoring. After a failure the
+  next try comes after a minute, then after a wait doubled each time (at most 15 minutes),
+  not a whole period later, and the event `site_backup_failed` is emitted once until a backup
+  is made again. A change of the schedule and the end of a backup no longer overwrite each
+  other in `backup-schedule.json`.
+
+### Fixed
+
+- **A check of the cloud backup no longer calls a recording kept in a library missing.**
+  Such an item is a folder; the check looked for it as one file, failed, and sent
+  `cloud_backup_verify_failed` with every file in the copy. Each of its files is looked
+  for now.
+- **A cloud backup turned off or stopped also ends a large file's move inside an S3
+  store.** A file over 5 GiB changed or deleted is moved to `removed` by the store part
+  by part, for minutes; that went on after the stop. It ends between two parts now, and
+  the parts copied are withdrawn.
+- **Sound in time over plain QUIC and the IDN link on a path too slow for the pictures.**
+  Both senders asked the system for a send buffer of 8 MB. Behind a slow hop near the
+  sending machine, seconds of media waited in it, where the sender's own limits no longer
+  saw them: the sound, whole, came seconds late and in bursts. They keep the system's own
+  buffer now, as secure QUIC does.
+- **Sound stays whole over the IDN link on a path too slow for the pictures.** Pictures
+  on per-frame streams went ahead of waiting sound, and sound was left out once the path's
+  delay passed half a second: on a narrow path the sound had gaps of seconds. Sound now
+  goes ahead of every picture and is left out only at its own backlog's limit, as over
+  secure QUIC.
+- **A program's first settings are in its daily copy within a minute.** A program started
+  with nothing set looked again only an hour later, so its settings copy (and the cloud
+  backup's `settings` jobs) had nothing until then.
+- **A cloud backup speed limit that is no speed is refused.** A word (`fast`, `1G:fast`)
+  was kept as the limit, and the copy then ran with no limit and no error. A limit is a
+  number with a unit (`5M`, `500k`, `5Mi`), `off`, or two of them as `UP:DOWN`.
+- **A restore as of a past day from an S3 store has the whole copy of that day.** When the
+  copy was made and then changed within one day, a restore as of the day before saw only
+  the files the later run had moved to `removed`; the files sent before that run, and
+  still in the copy, were left out (a replace then put the rest of the library aside).
+  They now belong to the day. And a file changed since that day without a change of size
+  was taken for the same as its version of the day and left at its newer content: it is
+  now fetched. Folders and SMB shares were not affected. (A limit stays: a file made and
+  deleted after the day comes back from a store, which keeps no file times.)
+- **A restore outlives a short outage of the destination.** A fetch that is cut is tried
+  again, and a destination that goes away is waited for (up to 5 minutes). One that stays
+  away ends the restore with one line in `failed`, the rest kept as owed, instead of a
+  failure for each file left.
+- **A replace brings back files that went with an item put aside.** A subtitle or side file
+  that was the same as the copy's went to the trash with the item it was attached to and
+  was not fetched again.
+- **A restore and a check go by the download's side of an `up:down` speed limit** when the
+  copies are in a folder or an S3 store. They were held to the upload's.
+- **Files over 78 GiB go to an S3 store.** The parts of a large upload grow with the file, up
+  to the 5 TiB a store takes, instead of the file being refused for needing too many.
+- **A set changed during a restore keeps the items still on their way.** Any change to the
+  set dropped the ids of items whose files weren't back yet.
+- **An archived item opened twice at once is fetched once**, not twice into the same file;
+  the second open waits for the first.
+- **A free name for a file such as `.notes` is `.notes (2)`** everywhere in the library, not
+  ` (2).notes`.
+- **A Site Manager stops in time when something it uses doesn't answer.** A database, a
+  store held by a backup, or Voice's store could hold the stop for over a minute. The parts
+  stop together, within 10 s (`host::PARTS_MOST`) before they are left behind and named in
+  the log; the cloud copies' and the links' stops share one limit too. A stop signal that
+  comes while it is still starting is acted on once it has started: it was lost (and, as a
+  container's first process, ignored).
+- **A recording's sound starts with its pictures.** Sound that began up to a second after
+  the first picture (an input recorded on its own) left a hole of that length at the start
+  of the sound track, and a source without sound a hole of a second: silence fills it now.
+  Sound from before an input's first picture no longer goes with that picture.
+- **Files and playlist items are described in their pictures' colours.** They come from the
+  file's pixel format and, where the container leaves something out, from its first decoded
+  picture, for every item: a BT.601 item could be described as `bt_709`. `bits` stays 8, of
+  a 10-bit file too: the player sends 8-bit pictures. Inputs of the same process are told
+  an output's bits.
 
 ## [v0.4.48-Beta83] — 2026-12-22 (pre-release)
 

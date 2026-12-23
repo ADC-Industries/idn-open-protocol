@@ -19,13 +19,13 @@ fn a_surface_moves_the_desk_and_follows_it() {
         midir::MidiOutput::new("surface"),
         midir::MidiInput::new("surface"),
     ) else {
-        eprintln!("no MIDI system here: skipped");
+        idn_common::testing::skip("midi", "no MIDI system here");
         return;
     };
     let mut to_desk = match out.create_virtual(&name) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("no virtual MIDI ports here ({e}): skipped");
+            idn_common::testing::skip("midi", format!("no virtual MIDI ports here ({e})"));
             return;
         }
     };

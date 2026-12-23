@@ -665,10 +665,12 @@ fn a_slow_answer_keeps_a_live_connection() {
         .unwrap();
         sees(&a, &fb);
         let t = Duration::from_secs(5);
-        assert!(matches!(
-            a.request(&fb, "test.echo", b"", t),
-            Ok(Reply::Ok(_))
-        ));
+        let first = a.request(&fb, "test.echo", b"", t);
+        assert!(
+            matches!(first, Ok(Reply::Ok(_))),
+            "tcp_only {tcp_only}: {first:?} over {:?}",
+            a.transports(&fb)
+        );
         let before = a.transports(&fb);
         let e = a
             .request(&fb, "test.slow", b"", Duration::from_millis(300))
@@ -679,10 +681,11 @@ fn a_slow_answer_keeps_a_live_connection() {
             before,
             "tcp_only {tcp_only}: still connected"
         );
-        assert!(matches!(
-            a.request(&fb, "test.echo", b"", t),
-            Ok(Reply::Ok(_))
-        ));
+        let after = a.request(&fb, "test.echo", b"", t);
+        assert!(
+            matches!(after, Ok(Reply::Ok(_))),
+            "tcp_only {tcp_only}: {after:?}"
+        );
         drop(a);
     }
     drop(b);

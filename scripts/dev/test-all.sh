@@ -5,6 +5,9 @@
 # the memory and the CPU), then runs.
 #   test-all.sh [seq|par]   seq (default, reliable): debug's tests, then release's; par: both at
 #   once (half the time; a doubled load still upsets a test now and then)
+#   IDN_TEST_REQUIRE=postgres,s3 test-all.sh   a test that would skip itself for want of one
+#   of these needs fails instead (all: any need; the names: idn_common::testing::NEEDS). What
+#   the tests themselves read (IDN_TEST_POSTGRES, IDN_TEST_S3, …) goes through as well.
 # Logs and the summary: build-kit/test-all/ (summary.txt; per-test times in
 # target/nextest/default/junit.xml, the last profile run). Exit 0 only when all passed.
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/common.sh"
@@ -32,6 +35,7 @@ export IDN_STATE_DIR=$out/state
 rm -rf "$IDN_STATE_DIR"; mkdir -p "$IDN_STATE_DIR"
 say() { echo "$*" | tee -a "$out/summary.txt"; }
 start=$(date +%s)
+[ -n "${IDN_TEST_REQUIRE:-}" ] && say "required: $IDN_TEST_REQUIRE"
 
 # Build: the test programs of both profiles (nextest's run then only checks they're there).
 # Gently (a full rebuild pegged the host): TA_JOBS jobs (default 4, 4 at most) at
@@ -51,19 +55,30 @@ for p in debug release; do
   say "$p: built in $(( $(date +%s) - t )) s"
 done
 
+# The tests of a nextest log that skipped themselves, wholly or in part, by need: the lines
+# `SKIPPED(need): test (why)` of idn_common::testing::skip.
+skipped() { # log
+  grep -oE '^ *SKIPPED\([a-z0-9-]+\)' "$1" | sed 's/.*(\(.*\))/\1/' | sort | uniq -c \
+    | awk '{ s = s (NR > 1 ? ", " : "") $1 " " $2 } END { print "  skipped:", (s ? s : "none") }'
+}
+
 run() { # profile
   local p=$1 flag=() t rc=0
   [ "$p" = release ] && flag=(--release)
   t=$(date +%s)
   # (No CPU ceiling while tests run: the real-time audio tests would be throttled into
   # false failures. Compiling is capped, capped.sh's CAP_CPU.)
-  CAP_CPU=1600% "$cap" ta-$p 16G 12 nextest run --workspace --no-fail-fast "${flag[@]}" > "$out/nextest-$p.log" 2>&1 || rc=1
+  # Passing tests' output goes into the log too: a test that skipped itself says so there.
+  # (So the summary's greps ask for the `[` of nextest's own lines, not a test's words.)
+  CAP_CPU=1600% "$cap" ta-$p 16G 12 nextest run --workspace --no-fail-fast \
+    --success-output immediate "${flag[@]}" > "$out/nextest-$p.log" 2>&1 || rc=1
   nice -n 10 "$cap" ta-doc-$p 16G "$jobs" test --workspace --doc "${flag[@]}" > "$out/doc-$p.log" 2>&1 || rc=1
   {
     echo "== $p ($(( $(date +%s) - t )) s)"
-    grep -E "^ +Summary " "$out/nextest-$p.log" || echo "no nextest summary (nextest-$p.log)"
-    grep -E "^ +(FAIL|TIMEOUT|SIGSEGV|SIGABRT|LEAK)" "$out/nextest-$p.log" | sort -u
-    grep -E "^ +SLOW" "$out/nextest-$p.log" | sort -u | head -10
+    grep -E "^ +Summary \[" "$out/nextest-$p.log" || echo "no nextest summary (nextest-$p.log)"
+    grep -E "^ +(FAIL|TIMEOUT|SIGSEGV|SIGABRT|LEAK)[^[]*\[ *[0-9.]+s\]" "$out/nextest-$p.log" | sort -u
+    grep -E "^ +SLOW \[" "$out/nextest-$p.log" | sort -u | head -10
+    skipped "$out/nextest-$p.log"
     grep "^test result" "$out/doc-$p.log" | awk '{p+=$4; f+=$6} END {print "  doc tests: passed", p+0, "failed", f+0}'
     grep -E "^test .* FAILED" "$out/doc-$p.log"
   } > "$out/part-$p.txt"

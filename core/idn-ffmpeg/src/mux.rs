@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// The longest hole in the sound filled with silence, seconds: further behind, the clock
+/// jumps.
+pub(crate) const FILL_MOST_S: i64 = 3;
+
 /// An AAC encoder (FFmpeg's own, LGPL): planar float in, 1024-sample frames.
 pub struct AacEncoder {
     ctx: *mut ff::AVCodecContext,
@@ -139,13 +143,13 @@ impl AacEncoder {
 
     /// Lines the next pushed sample up with `pts` exactly, never going back on what is
     /// queued or encoded: sound that comes late against the count is preceded by silence
-    /// (up to a second; more, the clock jumps), early sound loses its first samples, and
+    /// (up to [`FILL_MOST_S`]; more, the clock jumps), early sound loses its first samples, and
     /// how many is returned (to skip from the next push). For the first sound, and sound
     /// after silence was filled in.
     pub fn align(&mut self, pts: i64) -> usize {
         let queued = self.fifo[0].len() as i64;
         let next_in = self.next_pts + queued;
-        if !self.synced || pts - next_in > self.rate as i64 {
+        if !self.synced || pts - next_in > FILL_MOST_S * self.rate as i64 {
             self.next_pts = pts - queued;
             self.synced = true;
             0
@@ -570,11 +574,30 @@ mod aac_tests {
     #[test]
     fn uneven_channels_are_evened() {
         let Ok(mut e) = AacEncoder::open(48_000, 128, false) else {
-            eprintln!("no AAC encoder in this FFmpeg: skipped");
+            idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
             return;
         };
         let _ = e.push(&[vec![0.1f32; 4096], vec![0.1f32; 10]]).unwrap();
         let _ = e.push(&[vec![0.1f32; 100], vec![0.1f32; 5000]]).unwrap();
         assert_eq!(e.fifo[0].len(), e.fifo[1].len());
+    }
+
+    /// Sound that begins 0.9 s after the track's start is preceded by silence from there;
+    /// a clock not started yet begins with the sound.
+    #[test]
+    fn late_first_sound_is_preceded_by_silence() {
+        let open = || AacEncoder::open(48_000, 128, false);
+        let (Ok(mut e), Ok(mut unstarted)) = (open(), open()) else {
+            idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+            return;
+        };
+        e.sync_to(0, 0);
+        assert_eq!(e.align(43_200), 0);
+        assert_eq!((e.next_pts, e.fifo[0].len()), (0, 43_200));
+        assert!(e.fifo[0].iter().all(|v| *v == 0.0));
+        assert_eq!(e.drift(43_200), 0);
+
+        assert_eq!(unstarted.align(43_200), 0);
+        assert_eq!((unstarted.next_pts, unstarted.fifo[0].len()), (43_200, 0));
     }
 }

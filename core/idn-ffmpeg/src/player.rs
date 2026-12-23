@@ -27,7 +27,7 @@ pub use list::{ListConfig, ListItem, ListPlayer, ListStatus};
 
 use crate::Ffmpeg;
 use crate::ffi::{
-    Demuxer, FileDecoder, Frame, FrameRef, ReadPacket, Resampler, Scaler, StreamInfo,
+    Demuxer, Description, FileDecoder, Frame, FrameRef, ReadPacket, Resampler, Scaler, StreamInfo,
 };
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
@@ -49,6 +49,11 @@ mod memory;
 mod passthrough;
 mod pick;
 use crate::Way;
+
+/// The bits a sample of the pictures the player sends: it hands on 8-bit planes whatever
+/// the file holds, so receivers are never told more (a sender that says more feeds its
+/// encoder full-precision samples).
+pub(crate) const SENT_BITS: u8 = 8;
 pub use convert::*;
 use memory::*;
 pub(crate) use passthrough::*;
@@ -226,9 +231,11 @@ impl FilePlayer {
             }
         }
         // The file's colour, so receivers convert (and tone-map HDR) as it was made.
-        if let Some(v) = video {
-            stream_colour(&demux.streams[v], &mut out_cfg.color);
-        }
+        // (A description of the application's own stands.)
+        let own_colour = out_cfg.color_info.is_none();
+        let bits = video.map_or(8, |v| {
+            describe(&stream_description(&demux.streams[v]), &mut out_cfg.color)
+        });
         let policy = out_cfg.codec.as_ref().map(|c| c.policy).unwrap_or_default();
         let mbps = out_cfg.codec.as_ref().map_or(8.0, |c| c.mbps_1080p);
         out_cfg.codec = cfg.compressed.then(|| CodecOutput {
@@ -242,6 +249,9 @@ impl FilePlayer {
             fixed: false,
         });
         let out = Arc::new(Output::new(publisher, out_cfg)?);
+        if own_colour {
+            out.set_bits(bits.min(SENT_BITS));
+        }
         let vinfo = video.map(|v| {
             let s = &demux.streams[v];
             format!("{} {}x{}", codec_name(s.codec_id), s.width, s.height)
@@ -274,6 +284,7 @@ impl FilePlayer {
             .name("idn-file-player".into())
             .spawn(move || {
                 let mut p = Play::new(demux, video, audio, pass.ok(), o, c.clone(), cfg, ff);
+                p.describe = own_colour;
                 if let Err(e) = p.run() {
                     c.status.lock_ok().state = PlayerState::Failed(e.to_string());
                 }
@@ -452,6 +463,9 @@ struct Play {
     pass_pictures: usize,
     last_picture: Option<PlanarFrame>,
     still: Option<PlanarFrame>,
+    /// The output is still to be described as the first decoded picture says
+    /// ([`Play::say_colour`]).
+    describe: bool,
 }
 
 /// Decoding behind a file's sound ([`Play::picture_late`]).
@@ -630,6 +644,7 @@ impl Play {
             pass_pictures: 0,
             last_picture: None,
             still: None,
+            describe: false,
         }
     }
 

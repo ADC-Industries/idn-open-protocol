@@ -230,13 +230,12 @@ mod surface_probe {
     use super::*;
 
     /// A VA-API encoder's input surface as DMA-BUF: its layers, formats, modifiers and
-    /// pitches (for writing it from the GPU). Run by hand: `--ignored --nocapture`.
+    /// pitches (for writing it from the GPU; `--nocapture` prints them).
     #[test]
-    #[ignore]
     fn vaapi_encoder_surface_layout() {
         let ff = Ffmpeg::probe();
         let Some(&(codec, backend)) = ff.encoders.iter().find(|(_, b)| *b == Backend::Vaapi) else {
-            eprintln!("no VA-API encoder");
+            idn_common::testing::skip("gpu-feature", "no VA-API encoder here");
             return;
         };
         let cfg = EncoderConfig {
@@ -293,9 +292,9 @@ mod gpu_encode_tests {
     use idn_open_protocol::gpu::{GpuHandIn, GpuPicture, slot_layout};
 
     /// A picture on the GPU drawn into a VA-API encoder's surface (§E.27) comes out of the
-    /// decoder as it went in: at its size, and scaled to half. Needs a GPU (`--ignored`).
+    /// decoder as it went in: at its size, and scaled to half. Skipped without such
+    /// a GPU.
     #[test]
-    #[ignore]
     fn a_picture_on_the_gpu_is_encoded_as_it_is() {
         let ff = Ffmpeg::probe();
         // Every way here a picture on the GPU goes into an encoder: VA-API's surfaces,
@@ -311,16 +310,22 @@ mod gpu_encode_tests {
             .map(|e| e.1)
             .collect();
         if backends.is_empty() {
-            eprintln!("no H.264 encoder that takes pictures on the GPU");
+            idn_common::testing::skip(
+                "gpu-feature",
+                "no H.264 encoder that takes pictures on the GPU",
+            );
             return;
         }
         let mut d = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         d.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(d);
-        let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+        let Ok(adapter) = block_on(instance.request_adapter(&Default::default())) else {
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
+            return;
+        };
         let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
         if !idn_open_protocol::gpu::imports_dmabuf(&device) {
-            eprintln!("no DMA-BUF import");
+            idn_common::testing::skip("gpu-feature", "no DMA-BUF import");
             return;
         }
         let hand = GpuHandIn { device, queue };

@@ -2,6 +2,7 @@
 //! and waiting for a change of the state.
 
 use super::*;
+use idn_open_protocol::node::folders::OwnFolder;
 
 /// The recordings folder: Videos\IDN Recordings in the user's home (`None` without a
 /// home). Started from the Start menu, the switcher runs in its install folder, which it
@@ -12,6 +13,22 @@ pub(super) fn recordings_dir() -> Option<std::path::PathBuf> {
             .join("Videos")
             .join("IDN Recordings")
     })
+}
+
+/// What the switcher has of its own for the machine's cloud backup: its recordings folder
+/// and the daily copies of its settings, in `dir`.
+fn own_folders(dir: &std::path::Path) -> Vec<OwnFolder> {
+    let mut own = vec![OwnFolder::settings("switcher", dir)];
+    if let Some(rec) = recordings_dir() {
+        own.insert(0, OwnFolder::recordings("switcher", rec));
+    }
+    own
+}
+
+/// Tells the machine's Node the folders the switcher (its own folder `dir`) has for the
+/// cloud backup.
+pub(super) fn tell_folders(node: &Arc<idn_open_protocol::node::Node>, dir: &std::path::Path) {
+    node.keep_telling_folders(own_folders(dir));
 }
 
 /// Why a local file or folder is refused (§S.17a).
@@ -367,5 +384,22 @@ pub(super) fn wait_change_weak(
         if v != version || left.is_zero() {
             return Some(v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switcher_says_its_own_folders() {
+        let dir = std::path::Path::new("/srv/switcher");
+        let own = own_folders(dir);
+        let of = |name: &str| own.iter().find(|f| f.name == name).map(|f| f.path.clone());
+        assert_eq!(of("recordings-switcher"), recordings_dir());
+        assert_eq!(
+            of("settings-switcher"),
+            Some(dir.join(idn_common::fsutil::SETTINGS_BACKUPS))
+        );
     }
 }

@@ -141,11 +141,11 @@ mod tests {
     #[test]
     fn a_picture_goes_from_one_device_to_another() {
         let Some((a, b)) = two_devices() else {
-            eprintln!("no Vulkan GPU here: not tested");
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
             return;
         };
         if !vk_share::can_share(&a.device) {
-            eprintln!("this GPU can't share memory: not tested");
+            idn_common::testing::skip("gpu-feature", "this GPU can't share memory");
             return;
         }
         assert_eq!(device_id(&a.device), device_id(&b.device));
@@ -211,11 +211,11 @@ mod tests {
     #[test]
     fn no_exportable_buffer_without_the_extension() {
         let Some((a, _)) = two_devices() else {
-            eprintln!("no Vulkan GPU here: not tested");
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
             return;
         };
         if vk_share::extension_enabled(&a.device) {
-            eprintln!("this device has the extension enabled: not tested");
+            idn_common::testing::skip("gpu-feature", "this device has the extension enabled");
             return;
         }
         let Err(e) = exportable_buffer(&a, 1 << 16) else {
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn no_import_past_the_storage_binding_limit() {
         let Some(hand) = open_device("test", true) else {
-            eprintln!("no GPU here: not tested");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let lim = hand.device.limits();
@@ -255,7 +255,10 @@ mod tests {
             let big = unsafe { import_host(&hand.device, mem, n) };
             assert!(matches!(big, Ok(None)), "imported past the limit: {big:?}");
         } else {
-            eprintln!("this GPU can't import memory ({small:?}): not tested");
+            idn_common::testing::skip(
+                "gpu-feature",
+                format!("this GPU can't import memory ({small:?})"),
+            );
         }
         // SAFETY: as above.
         unsafe { libc::munmap(mem as *mut _, n) };

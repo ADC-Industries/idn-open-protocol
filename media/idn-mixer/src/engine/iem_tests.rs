@@ -370,8 +370,9 @@ fn phones_need_a_token_and_a_place() {
     // The desk no longer allowing control tokens: the control session ends,
     // the others go on.
     c.desk(&serde_json::json!({"iem_control": false})).unwrap();
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(c.state()["iem"]["phones"].as_array().unwrap().len(), 2);
+    wait_for("the control session's end", || {
+        c.state()["iem"]["phones"].as_array().unwrap().len() == 2
+    });
     // Its phone is told why at once.
     assert_eq!(x.reply().status, Status::NotAllowed);
     c.desk(&serde_json::json!({"iem_control": true})).unwrap();

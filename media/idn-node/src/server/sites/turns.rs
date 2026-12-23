@@ -85,6 +85,10 @@ impl NodeCore {
                     &format!("the site {} revoked this machine", r.shown_name()),
                     serde_json::json!({"site": r.id, "server": r.server}),
                 );
+                // Its cloud backup's plan, with the site's sign-in, goes now. (On a thread
+                // of its own: a restore under way ends first.)
+                let cloud = self.cloud().clone();
+                std::thread::spawn(move || cloud.forget_plan());
             }
         } else if let Some(id) = e.ca_id() {
             r.id = id.clone();

@@ -73,7 +73,7 @@ fn a_bt601_source_is_encoded_as_bt709() {
     use idn_open_protocol::codec::DecoderFactory as _;
     let ff = Ffmpeg::probe_device(None);
     if ff.cpu_h264().is_none() {
-        eprintln!("no CPU H.264 encoder in this FFmpeg");
+        idn_common::testing::skip("ffmpeg", "no CPU H.264 encoder in this FFmpeg");
         return;
     }
     let (w, h) = (320, 180);

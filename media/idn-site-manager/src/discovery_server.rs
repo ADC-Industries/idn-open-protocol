@@ -223,6 +223,11 @@ fn run(standalone: bool) -> std::io::Result<()> {
     } else {
         None
     };
+    // The stop signals are listened for from before the start: one that comes while it
+    // starts (slow, with a database that takes its time) is acted on once it has, not
+    // lost, and not ignored as a first process of a container ignores a signal nobody
+    // listens for.
+    let rx = inputs(true);
     let site = crate::host::start(
         crate::host::Config {
             passphrase,
@@ -241,7 +246,6 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // Operator commands on stdin. Without a console (stdin closed), it keeps serving
     // until SIGTERM or Ctrl-C, then stops: the link's machines told, its store closed
     // (§SM.2.5).
-    let rx = inputs(true);
     console(&a, &site, &dir, &rx);
     // (The authority's handle let go first: it holds the site's database, which the stop
     // waits to see closed.)

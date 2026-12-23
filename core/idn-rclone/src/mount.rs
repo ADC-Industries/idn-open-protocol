@@ -2,6 +2,7 @@
 //! folder behind: what is written there lands on this machine's own disk, hidden again
 //! when the share is back, and what is read there isn't the share's.
 
+use crate::place::{Trouble, told};
 use std::io;
 use std::path::Path;
 
@@ -48,8 +49,8 @@ pub fn check(mount: &str) -> io::Result<()> {
     if mounted(Path::new(mount)) {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotConnected,
+    Err(told(
+        Trouble::NotMounted,
         format!("the share at {mount} isn't mounted: nothing is written or read until it is back"),
     ))
 }

@@ -1,0 +1,604 @@
+//! A place files go ([`Place`]): a folder ([`FolderPlace`]), a bucket of an S3-compatible
+//! store or a prefix in one ([`S3Place`]), or a remote reached through a running rclone
+//! ([`RclonePlace`]). The copy to the cloud, its restore and its check, and the media
+//! library's archive all reach their files through it, so there is one writer of a folder
+//! ([`write_whole`]), one walk of one ([`crate::walk`]) and one set of rules for paths
+//! ([`crate::path`]).
+//!
+//! Every path is from the place's top, names joined by `/` ([`crate::path::is_path`]).
+//! A call that fails says what kind of trouble it was ([`trouble`]).
+
+mod folder;
+mod rclone;
+mod s3;
+
+pub use folder::{FolderPlace, PARTIAL};
+pub use rclone::{Calls, RclonePlace, days_from_civil, wait_unless_stopped};
+pub use s3::S3Place;
+
+use crate::Remote;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+/// A file in a place or a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Its path from the folder listed, parts separated by `/`.
+    pub path: String,
+    pub size: u64,
+    /// When it was last changed, or put there in a place that keeps no file's own time
+    /// ([`Place::keeps_times`]), Unix seconds; 0 when the place didn't say.
+    pub modified: u64,
+}
+
+/// What a file is put with ([`Place::put`]): each kept by the places that keep it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PutAs<'a> {
+    /// Its time (Unix seconds), kept by a folder; `None`: when it is put.
+    pub modified: Option<u64>,
+    /// Its type, kept by an S3 store; "": the store's own default.
+    pub content_type: &'a str,
+}
+
+/// The SHA-256 (or another hash) of files, in hex, by their paths.
+pub type Sums = BTreeMap<String, String>;
+
+/// A place files are kept in. Each call blocks.
+pub trait Place: Send + Sync {
+    /// Whether it can be reached and used now, `folder` ("" the top) looked at: a refused
+    /// sign-in or a share that isn't mounted is the error ([`trouble`]). Asked before
+    /// writing: a folder set to be made is made here.
+    fn reach(&self, folder: &str) -> io::Result<()>;
+
+    /// Every file under `dir`, at any depth, given to `each`, however many pages the place
+    /// lists them in; none when `dir` isn't there. An error from `each` ends the listing
+    /// and is returned. A file whose name no path can hold is passed over, and the log says
+    /// so.
+    fn files(&self, dir: &str, each: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()>;
+
+    /// The names of the folders directly in `dir`, sorted; none when `dir` isn't there.
+    fn folders(&self, dir: &str) -> io::Result<Vec<String>>;
+
+    /// The size of the file at `path`; `None` when there is none.
+    fn size(&self, path: &str) -> io::Result<Option<u64>>;
+
+    /// The file `from` of this machine put at `path`, whole or not at all, in the place of
+    /// one already there. `moved` is told the bytes sent so far and the file's size, often;
+    /// `false` from it stops the copy (an error of kind `Interrupted`).
+    fn put(
+        &self,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()>;
+
+    /// The file at `from` moved to `to` inside the place (one already at `to` is replaced).
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+
+    /// [`Place::rename`], given up when `stop` says so, where the place can (a store
+    /// copies a large file part by part, for minutes): the file stays at `from`, and the
+    /// error is [`stopped`]'s.
+    fn rename_unless(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        let _ = stop;
+        self.rename(from, to)
+    }
+
+    /// The file at `path` removed; one already gone is no error.
+    fn remove(&self, path: &str) -> io::Result<()>;
+
+    /// Everything under `dir` removed, and `dir`; never the place's top.
+    fn remove_all(&self, dir: &str) -> io::Result<()>;
+
+    /// The file at `path` read whole into `sink`: its length, `None` when it isn't there.
+    /// An error from `sink` ends the read and is returned.
+    fn read(
+        &self,
+        path: &str,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Option<u64>>;
+
+    /// Whether a file keeps the time it is put with ([`Entry::modified`] is then the
+    /// file's own); else it is when the file was put there.
+    fn keeps_times(&self) -> bool;
+
+    /// Up to `len` bytes (at most [`idn_s3::GET_MAX`]) of the file at `path` from `start`,
+    /// and its whole size; `None` when it isn't there. A `start` at or past the end gives
+    /// no bytes. (Unless a place has a better way: the file read whole.)
+    fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
+        let end = start.saturating_add(len.min(idn_s3::GET_MAX as u64));
+        let (mut at, mut out) = (0u64, Vec::new());
+        let size = self.read(path, &mut |b| {
+            let within = |n: u64| n.saturating_sub(at).min(b.len() as u64) as usize;
+            out.extend_from_slice(&b[within(start)..within(end)]);
+            at += b.len() as u64;
+            Ok(())
+        })?;
+        Ok(size.map(|n| (out, n)))
+    }
+
+    /// The file at `path` written into the file `to` of this machine (made anew; its folder
+    /// is there): its length, `None` when it isn't there. `got` is told the bytes that came
+    /// since it was last told; an error from it ends the read and is returned. What an
+    /// error leaves at `to` is the caller's to remove.
+    fn read_into(
+        &self,
+        path: &str,
+        to: &Path,
+        got: &mut dyn FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<Option<u64>> {
+        let mut out = File::create(to)?;
+        self.read(path, &mut |b| {
+            out.write_all(b)?;
+            got(b.len())
+        })
+    }
+
+    /// The file at `path` brought into the file `to` of this machine, moved there when
+    /// whole from `NAME.part` beside it; `false`: it isn't in the place. `moved` is told the
+    /// bytes here so far and the file's size; `false` from it stops the fetch (an error of
+    /// kind `Interrupted`). A place that can goes on from a `.part` an earlier try left.
+    fn fetch(
+        &self,
+        path: &str,
+        to: &Path,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<bool> {
+        let Some(size) = self.size(path)? else {
+            return Ok(false);
+        };
+        let mut there = true;
+        let done = write_whole(to, &beside(to, ".part")?, None, true, &mut |part| {
+            let mut done = 0u64;
+            let n = self.read_into(path, part, &mut |n| {
+                done += n as u64;
+                if moved(done, size.max(done)) {
+                    Ok(())
+                } else {
+                    Err(stopped())
+                }
+            })?;
+            there = n.is_some();
+            if n == Some(0) {
+                moved(0, 0);
+            }
+            n.map(drop).ok_or_else(|| {
+                told(
+                    Trouble::NotThere,
+                    format!("{path}: gone while it was fetched"),
+                )
+            })
+        });
+        match done {
+            Err(_) if !there => Ok(false),
+            other => other.map(|()| true),
+        }
+    }
+
+    /// The hashes the place itself keeps for the files under `dir`, where it has them
+    /// without reading the files: their kind (`md5`) and each file's. `None`: it keeps
+    /// none.
+    fn kept_sums(&self, dir: &str) -> io::Result<Option<(String, Sums)>> {
+        let _ = dir;
+        Ok(None)
+    }
+
+    /// Every file under `dir` read back whole by the place's own program, which gives the
+    /// hash of kind `kind` of each it could read. `None`: the place has no such call, and
+    /// each file is read with [`Place::read`].
+    fn read_sums(&self, dir: &str, kind: &str) -> io::Result<Option<Sums>> {
+        let _ = (dir, kind);
+        Ok(None)
+    }
+}
+
+/// The place `remote` is, when it is one of the kinds IDN reaches by its own code (a folder,
+/// an S3 store); `None` for those that go through rclone ([`RclonePlace`]). Only its
+/// settings are checked.
+pub fn open(remote: &Remote) -> io::Result<Option<Box<dyn Place>>> {
+    match remote {
+        Remote::Folder { .. } => Ok(Some(Box::new(FolderPlace::new(remote)?))),
+        Remote::S3 { .. } => Ok(Some(Box::new(S3Place::new(remote)?))),
+        _ => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// What went wrong.
+
+/// What kind of trouble a place's error is ([`trouble`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// The share the folder is on isn't mounted now.
+    NotMounted,
+    /// The place didn't answer, or is failing itself (busy, no connection).
+    NotReached,
+    /// The sign-in or the access was refused.
+    Refused,
+    /// The place, or what was asked for in it, isn't there.
+    NotThere,
+    /// Not a path the place can hold a file at.
+    BadPath,
+    /// The caller stopped it.
+    Stopped,
+    /// Anything else (a disk that is full or failing).
+    Other,
+}
+
+/// An error that says which [`Trouble`] it is.
+#[derive(Debug)]
+struct Told {
+    trouble: Trouble,
+    text: String,
+}
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Told {}
+
+/// An error of the kind of trouble `trouble`, saying `text`.
+pub fn told(trouble: Trouble, text: impl Into<String>) -> io::Error {
+    let kind = match trouble {
+        Trouble::NotMounted | Trouble::NotReached => io::ErrorKind::NotConnected,
+        Trouble::Refused => io::ErrorKind::PermissionDenied,
+        Trouble::NotThere => io::ErrorKind::NotFound,
+        Trouble::BadPath => io::ErrorKind::InvalidInput,
+        Trouble::Stopped => io::ErrorKind::Interrupted,
+        Trouble::Other => io::ErrorKind::Other,
+    };
+    let text = text.into();
+    io::Error::new(kind, Told { trouble, text })
+}
+
+/// What kind of trouble the error `e` of a place's call is.
+pub fn trouble(e: &io::Error) -> Trouble {
+    if let Some(t) = e.get_ref().and_then(|i| i.downcast_ref::<Told>()) {
+        return t.trouble;
+    }
+    if let Some(r) = idn_s3::refusal(e) {
+        return match r.status {
+            404 => Trouble::NotThere,
+            500.. => Trouble::NotReached,
+            _ => Trouble::Refused,
+        };
+    }
+    match e.kind() {
+        io::ErrorKind::NotConnected
+        | io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::UnexpectedEof => Trouble::NotReached,
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Trouble::NotThere,
+        io::ErrorKind::InvalidInput => Trouble::BadPath,
+        io::ErrorKind::Interrupted => Trouble::Stopped,
+        // (An access refused is told where it is met: one with nothing said is a
+        // connection this machine doesn't allow, or a file here.)
+        _ => Trouble::Other,
+    }
+}
+
+/// The error `e` saying `text` instead, still of its kind and [`Trouble`]. A store's own
+/// refusal ([`idn_s3::Refusal`]) is given back as it is: it says only a status and a code.
+pub fn reworded(e: io::Error, text: String) -> io::Error {
+    if idn_s3::refusal(&e).is_some() {
+        return e;
+    }
+    match e.get_ref().and_then(|i| i.downcast_ref::<Told>()) {
+        Some(t) => io::Error::new(
+            e.kind(),
+            Told {
+                trouble: t.trouble,
+                text,
+            },
+        ),
+        None => io::Error::new(e.kind(), text),
+    }
+}
+
+/// The error a call ends with when its caller stopped it.
+pub fn stopped() -> io::Error {
+    told(Trouble::Stopped, "stopped")
+}
+
+/// The refusal to remove a place's top.
+fn top_kept() -> io::Error {
+    told(Trouble::BadPath, "the destination's top is never removed")
+}
+
+/// What a listing passed over because no path can hold its name: said once in the log at
+/// its end.
+#[derive(Default)]
+struct PassedOver {
+    first: String,
+    count: usize,
+}
+
+impl PassedOver {
+    fn note(&mut self, path: &str) {
+        if self.count == 0 {
+            self.first = path.replace(char::is_control, "\u{fffd}");
+        }
+        self.count += 1;
+    }
+
+    fn say(self, dir: &str) {
+        if self.count > 0 {
+            idn_open_protocol::log::log(&format!(
+                "copies: {dir}: {} with a name no path can hold passed over ({} the first)",
+                self.count, self.first
+            ));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Writing a file.
+
+/// The longest a temporary name keeps of the file's own (bytes): a system takes 255 for a
+/// whole name.
+const TEMP_NAME_MOST: usize = 230;
+
+/// A name beside `file` for what is on its way to it: `NAME.RANDOM` and `ending`, a long
+/// name cut short.
+fn temp_for(file: &Path, ending: &str) -> PathBuf {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let mut most = TEMP_NAME_MOST.min(name.len());
+    while !name.is_char_boundary(most) {
+        most -= 1;
+    }
+    file.with_file_name(format!(
+        "{}.{}{ending}",
+        &name[..most],
+        idn_open_protocol::random::token_hex(4)
+    ))
+}
+
+/// The file beside `file` named as it is with `ending` after it.
+pub fn beside(file: &Path, ending: &str) -> io::Result<PathBuf> {
+    let mut name = file
+        .file_name()
+        .ok_or_else(|| idn_common::err::invalid_input("the file to write has no name"))?
+        .to_os_string();
+    name.push(ending);
+    Ok(file.with_file_name(name))
+}
+
+/// The entries of the folder `dir` written to the disk (where the system can do it): a
+/// rename in it outlives a power cut.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
+
+/// The file `file` of this machine written whole or not at all: `fill` makes the file `temp`
+/// (in the same folder, made when missing), which is given the time `modified`, flushed to
+/// the disk and moved to `file`. A reader never sees part of it. `over`: in the place of
+/// one already there; else one there by then is kept, and the error is of kind
+/// `AlreadyExists`. An error leaves nothing at `temp`.
+pub fn write_whole(
+    file: &Path,
+    temp: &Path,
+    modified: Option<u64>,
+    over: bool,
+    fill: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let folder = file
+        .parent()
+        .ok_or_else(|| idn_common::err::invalid_input("the file to write has no folder"))?;
+    let mut tries = 0;
+    let filled = loop {
+        std::fs::create_dir_all(folder)?;
+        match fill(temp) {
+            // (A removal may take away an emptied folder between the folder made and the
+            // file made in it: made again.)
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tries < 3 && !folder.is_dir() => {
+                tries += 1;
+            }
+            other => break other,
+        }
+    };
+    let written = filled.and_then(|()| {
+        let out = File::options().write(true).open(temp)?;
+        if let Some(m) = modified {
+            out.set_modified(UNIX_EPOCH + Duration::from_secs(m))?;
+        }
+        out.sync_all()?;
+        drop(out);
+        if !over && file.symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "a file was made at its place meanwhile; run the restore again",
+            ));
+        }
+        std::fs::rename(temp, file)
+    });
+    match written {
+        Ok(()) => {
+            sync_dir(folder);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(temp);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_says_what_kind_of_trouble_it_is() {
+        for t in [
+            Trouble::NotMounted,
+            Trouble::NotReached,
+            Trouble::Refused,
+            Trouble::NotThere,
+            Trouble::BadPath,
+            Trouble::Stopped,
+            Trouble::Other,
+        ] {
+            let e = told(t, "what happened");
+            assert_eq!((trouble(&e), e.to_string().as_str()), (t, "what happened"));
+            // Said in other words, still the same.
+            let e = reworded(e, "in other words".into());
+            assert_eq!((trouble(&e), e.to_string().as_str()), (t, "in other words"));
+        }
+        let store = |status: u16| {
+            io::Error::other(idn_s3::Refusal {
+                status,
+                code: Some("Code".into()),
+            })
+        };
+        assert_eq!(trouble(&store(403)), Trouble::Refused);
+        assert_eq!(trouble(&store(404)), Trouble::NotThere);
+        assert_eq!(trouble(&store(503)), Trouble::NotReached);
+        assert!(idn_s3::refusal(&reworded(store(403), "x".into())).is_some());
+        let of = |k: io::ErrorKind| trouble(&io::Error::new(k, "x"));
+        assert_eq!(of(io::ErrorKind::ConnectionRefused), Trouble::NotReached);
+        assert_eq!(of(io::ErrorKind::NotFound), Trouble::NotThere);
+        assert_eq!(of(io::ErrorKind::Interrupted), Trouble::Stopped);
+        assert_eq!(of(io::ErrorKind::StorageFull), Trouble::Other);
+    }
+
+    #[test]
+    fn a_file_is_written_whole_or_not_at_all() {
+        let d = idn_common::testing::TempDir::new("place-whole");
+        let file = d.join("a/b/clip.bin");
+        let temp = beside(&file, ".part").unwrap();
+        write_whole(&file, &temp, Some(1_000), true, &mut |t| {
+            assert_eq!(t, temp);
+            std::fs::write(t, b"first")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        let m = std::fs::metadata(&file).unwrap();
+        assert_eq!(crate::walk::modified_of(&m), 1_000);
+        // One that fails half way: the file as it was, nothing beside it.
+        let e = write_whole(&file, &temp, None, true, &mut |t| {
+            std::fs::write(t, b"ha")?;
+            Err(io::Error::other("disk"))
+        })
+        .unwrap_err();
+        assert_eq!(e.to_string(), "disk");
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        assert!(!temp.exists());
+        // Not over one that is there.
+        let e = write_whole(&file, &temp, None, false, &mut |t| std::fs::write(t, b"2"));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        assert!(!temp.exists());
+        write_whole(&file, &temp, None, true, &mut |t| std::fs::write(t, b"2")).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"2");
+    }
+
+    #[test]
+    fn a_long_names_temporary_name_still_fits() {
+        let long = "é".repeat(127);
+        let t = temp_for(Path::new("/x").join(&long).as_path(), PARTIAL);
+        let name = t.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= 255 && name.ends_with(PARTIAL), "{name}");
+        assert!(name.starts_with("éé"));
+        assert_ne!(t, temp_for(Path::new("/x").join(&long).as_path(), PARTIAL));
+    }
+
+    /// A place with only what every one must have: the rest works on those.
+    struct Least(Vec<u8>);
+
+    impl Place for Least {
+        fn reach(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn files(&self, _: &str, _: &mut dyn FnMut(Entry) -> io::Result<()>) -> io::Result<()> {
+            Ok(())
+        }
+        fn folders(&self, _: &str) -> io::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn size(&self, path: &str) -> io::Result<Option<u64>> {
+            Ok((path == "a").then_some(self.0.len() as u64))
+        }
+        fn put(
+            &self,
+            _: &str,
+            _: &Path,
+            _: PutAs<'_>,
+            _: &mut dyn FnMut(u64, u64) -> bool,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove_all(&self, _: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn read(
+            &self,
+            path: &str,
+            sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        ) -> io::Result<Option<u64>> {
+            if path != "a" {
+                return Ok(None);
+            }
+            self.0.chunks(4).try_for_each(sink)?;
+            Ok(Some(self.0.len() as u64))
+        }
+        fn keeps_times(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn ranges_and_fetches_by_reading_whole() {
+        let p = Least(b"0123456789".to_vec());
+        let range = |start, len| p.read_range("a", start, len).unwrap().unwrap();
+        assert_eq!(range(2, 5), (b"23456".to_vec(), 10));
+        assert_eq!(range(8, 50), (b"89".to_vec(), 10));
+        assert_eq!(range(10, 5), (Vec::new(), 10));
+        assert_eq!(range(3, 0), (Vec::new(), 10));
+        assert_eq!(p.read_range("b", 0, 1).unwrap(), None);
+        let d = idn_common::testing::TempDir::new("place-least");
+        let to = d.join("a");
+        let mut seen = Vec::new();
+        assert!(
+            p.fetch("a", &to, &mut |done, of| {
+                seen.push((done, of));
+                true
+            })
+            .unwrap()
+        );
+        assert_eq!(seen, [(4, 10), (8, 10), (10, 10)]);
+        assert_eq!(std::fs::read(&to).unwrap(), b"0123456789");
+        assert!(!p.fetch("b", &d.join("b"), &mut |_, _| true).unwrap());
+        let e = p.fetch("a", &d.join("c"), &mut |_, _| false).unwrap_err();
+        assert_eq!(trouble(&e), Trouble::Stopped);
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1);
+    }
+}

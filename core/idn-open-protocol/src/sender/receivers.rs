@@ -156,7 +156,22 @@ impl TallyHub {
 /// leaves the stream cut mid-message: the connection is shut, not written on after it (the
 /// receiver read the next message from the middle of this one).
 pub(super) fn send_text(s: &Mutex<TcpStream>, k: u16, xml: &str) -> io::Result<()> {
+    write_text(&mut s.lock_ok(), k, xml)
+}
+
+/// The colour description (`x_idn_color`) as it is once the connection is free to write,
+/// so that the last message a receiver gets is the latest; returns what was sent.
+pub(super) fn send_color(
+    s: &Mutex<TcpStream>,
+    color: &Mutex<crate::ext::ColorInfo>,
+) -> io::Result<crate::ext::ColorInfo> {
     let mut w = s.lock_ok();
+    let now = color.lock_ok().clone();
+    write_text(&mut w, kind::CONTROL, &now.to_xml())?;
+    Ok(now)
+}
+
+fn write_text(w: &mut TcpStream, k: u16, xml: &str) -> io::Result<()> {
     let r = w.write_all(&Frame::text(k, 0, xml).encode());
     if r.is_err() {
         let _ = w.shutdown(std::net::Shutdown::Both);

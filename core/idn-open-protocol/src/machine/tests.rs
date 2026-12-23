@@ -68,7 +68,7 @@ fn picture(seq: u64) -> Shared {
 #[test]
 fn planes_copied_by_the_gpu_out_of_imported_memory() {
     let Some(hand) = crate::gpu::open_device("test", true) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let n = 1 << 20;
@@ -110,7 +110,10 @@ fn planes_copied_by_the_gpu_out_of_imported_memory() {
                 assert_eq!(b, &p.data);
             }
         }
-        other => eprintln!("this GPU can't import memory ({other:?}): not tested"),
+        other => idn_common::testing::skip(
+            "gpu-feature",
+            format!("this GPU can't import memory ({other:?})"),
+        ),
     }
     // SAFETY: as above.
     unsafe { libc::munmap(mem as *mut _, n) };
@@ -147,7 +150,7 @@ fn a_picture_filled_in_place_reads_as_one_put() {
 #[test]
 fn a_picture_goes_from_the_ring_to_the_gpu() {
     let Some(hand) = crate::gpu::open_device("test", true) else {
-        eprintln!("no GPU here: not tested");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let ring = Ring::create(
@@ -210,7 +213,7 @@ fn a_picture_goes_from_the_ring_to_the_gpu() {
                 assert_eq!(b, &want.data, "through the imported ring");
             }
         }
-        None => eprintln!("this GPU can't read shared memory: not tested"),
+        None => idn_common::testing::skip("gpu-feature", "this GPU can't read shared memory"),
     }
     drop(host);
     // Gone from its slot: none.

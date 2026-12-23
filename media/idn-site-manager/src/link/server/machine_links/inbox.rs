@@ -365,6 +365,10 @@ impl crate::machine_ops::LinkSide for LinkCommands {
         self.rt.block_on(sm.command(fp, kind, payload, timeout))
     }
 
+    fn served_library(&self) -> Option<Arc<idn_library::server::LibraryServer>> {
+        self.sm.upgrade()?.0.life.served_library.lock_ok().upgrade()
+    }
+
     fn link_test(
         &self,
         fp: &str,

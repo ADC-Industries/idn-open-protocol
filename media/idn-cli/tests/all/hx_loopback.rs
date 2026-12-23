@@ -15,15 +15,10 @@ use std::time::Duration;
 
 use std::process::Command;
 
-/// A test that can't run without ffmpeg or one of its encoders. With
-/// `IDN_REQUIRE_FFMPEG=1` (CI, the lab) that is a failure; otherwise the skip is reported,
-/// so that a pass isn't mistaken for a test that ran.
+/// A test (or a part of it) that can't run without ffmpeg or one of its encoders.
+#[track_caller]
 fn skip(what: &str) {
-    let msg = format!("SKIPPED: {what} unavailable (set IDN_REQUIRE_FFMPEG=1 to fail instead)");
-    if idn_common::switches::on("IDN_REQUIRE_FFMPEG") {
-        panic!("{msg}");
-    }
-    eprintln!("{msg}");
+    idn_common::testing::skip("ffmpeg", format!("no {what} here"));
 }
 
 fn ffmpeg(args: &[&str]) -> bool {

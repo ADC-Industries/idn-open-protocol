@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn the_gpu_converts_as_the_cpu_does() {
         let Some(hand) = crate::gpu::open_device("test", true) else {
-            eprintln!("no GPU here: not tested");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let mut conv = RgbToPlanes::new(&hand);

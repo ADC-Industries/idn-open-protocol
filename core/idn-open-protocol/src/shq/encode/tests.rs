@@ -398,6 +398,7 @@ fn decode_with(
 #[test]
 fn avx2_transform_equals_sse() {
     if !has_avx2() {
+        idn_common::testing::skip("avx2", "no AVX2 here");
         return;
     }
     let mut seed = 0x2545_f491_4f6c_dd1du64;

@@ -144,6 +144,7 @@ pub mod access;
 pub mod api;
 pub mod audio;
 pub mod backup;
+mod carrier;
 pub mod cea608;
 pub mod channel;
 pub mod choose;

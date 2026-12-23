@@ -838,7 +838,7 @@ fn pictures_only_on_the_gpu_are_encoded_from_there() {
         idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     }
     let Some(hand) = idn_open_protocol::gpu::open_device("codec test", false) else {
-        eprintln!("no GPU");
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let p = Publisher::new(PublisherConfig {

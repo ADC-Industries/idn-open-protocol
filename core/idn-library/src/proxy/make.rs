@@ -12,6 +12,7 @@
 use super::{Previews, SOUND_KBPS};
 use crate::index::Index;
 use idn_common::backoff::Backoff;
+use idn_common::ffmpeg::{Missing, Program};
 use idn_common::sync::{CondvarOk as _, LockOk as _};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -22,41 +23,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// A program in IDN's programs folder (the Windows installer puts FFmpeg's there), else
-/// the system's.
-fn program(name: &str) -> Option<PathBuf> {
-    idn_common::paths::find_program(name, true)
-}
-
-/// What an item's facts keep (`unprobed`) when this machine lacked FFmpeg's programs as it
-/// was looked at: looked at again once both are there.
-pub const NO_FFMPEG: &str = "no ffmpeg and ffprobe on this machine";
-
-/// Whether FFmpeg's `ffmpeg` and `ffprobe` programs are there.
-pub fn have_ffmpeg() -> bool {
-    program("ffprobe").is_some() && program("ffmpeg").is_some()
-}
-
-/// Said when FFmpeg's program `name` is in neither IDN's programs folder nor the `PATH`.
-fn missing(name: &str) -> String {
-    match idn_common::paths::programs_dir() {
-        Some(d) => format!(
-            "no {name} in IDN's programs folder ({}) or on the PATH",
-            d.display()
-        ),
-        None => format!("no {name} in IDN's programs folder or on the PATH"),
-    }
+/// Whether FFmpeg's `ffmpeg` and `ffprobe` programs are there; else the one missing. An
+/// item looked at without them keeps its text with its facts (`unprobed`), and is looked
+/// at again once both are there.
+pub fn ffmpeg_here() -> Result<(), Missing> {
+    Program::Ffprobe.find()?;
+    Program::Ffmpeg.find()?;
+    Ok(())
 }
 
 /// Whether copies can be made on this machine: `ffmpeg` with an H.264 encoder, and
 /// `ffprobe` too when `ffprobe` (no other way to read a video's facts). Why not, naming
 /// the program missing.
 pub fn can_make(ffprobe: bool) -> Result<(), String> {
-    let Some(ff) = program("ffmpeg") else {
-        return Err(missing("ffmpeg"));
-    };
-    if ffprobe && program("ffprobe").is_none() {
-        return Err(missing("ffprobe"));
+    let ff = Program::Ffmpeg.find()?;
+    if ffprobe {
+        Program::Ffprobe.find()?;
     }
     match h264_encoder(&ff) {
         Some(_) => Ok(()),
@@ -100,7 +82,7 @@ static NEVER: AtomicBool = AtomicBool::new(false);
 /// of time: [`probe_timed_out`]).
 pub fn probe(path: &Path) -> Option<Value> {
     forget_probe_timeout();
-    let mut c = Command::new(program("ffprobe")?);
+    let mut c = Command::new(Program::Ffprobe.find().ok()?);
     c.args([
         "-v",
         "error",
@@ -209,11 +191,9 @@ impl ProbeWaits {
 /// Whether thumbnails can be made on this machine: `ffmpeg`, and `ffprobe` too when
 /// `ffprobe` (no other way to read a file's facts). Why not, naming the program missing.
 pub fn can_thumb(ffprobe: bool) -> Result<(), String> {
-    if program("ffmpeg").is_none() {
-        return Err(missing("ffmpeg"));
-    }
-    if ffprobe && program("ffprobe").is_none() {
-        return Err(missing("ffprobe"));
+    Program::Ffmpeg.find()?;
+    if ffprobe {
+        Program::Ffprobe.find()?;
     }
     Ok(())
 }
@@ -245,7 +225,7 @@ pub fn thumbnail(
     to: &Path,
     stop: &AtomicBool,
 ) -> bool {
-    let Some(ff) = program("ffmpeg") else {
+    let Ok(ff) = Program::Ffmpeg.find() else {
         return false;
     };
     if std::fs::create_dir_all(to.parent().unwrap_or(Path::new("."))).is_err() {
@@ -312,12 +292,10 @@ pub fn make_copy(
     plan: &CopyPlan,
     stop: &AtomicBool,
 ) -> Result<(), CopyFailed> {
-    let Some(ff) = program("ffmpeg") else {
-        return Err(CopyFailed {
-            error: missing("ffmpeg"),
-            again: true,
-        });
-    };
+    let ff = Program::Ffmpeg.find().map_err(|m| CopyFailed {
+        error: m.to_string(),
+        again: true,
+    })?;
     let Some(encoder) = h264_encoder(&ff) else {
         return Err(CopyFailed {
             error: NO_H264.into(),
@@ -390,7 +368,10 @@ pub fn make_copy(
             })
         }
         Err(e) => Err(CopyFailed {
-            error: e.to_string(),
+            error: match e.kind() {
+                io::ErrorKind::NotFound => Program::Ffmpeg.not_started(&e),
+                _ => e.to_string(),
+            },
             again: true,
         }),
     }
@@ -519,7 +500,7 @@ fn pick_h264(list: &str) -> Option<&'static str> {
 }
 
 /// What to do about an item's preview copy ([`copy_need`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyNeed {
     /// Nothing now.
     Nothing,
@@ -529,7 +510,7 @@ enum CopyNeed {
     Make,
     /// It can't be made: why (it fails, tried again when the file changes or the item is
     /// looked at again).
-    Cannot(&'static str),
+    Cannot(String),
 }
 
 /// What to do about the preview copy of a video whose facts are `m` (as a [`CopyStore`]
@@ -564,8 +545,12 @@ fn copy_need(m: &Value, file: (u64, u64), set: &Previews, have: bool, now: u64) 
             // Its length but no picture: sound alone, its own preview.
             (None, Some(_)) => CopyNeed::None,
             // Not looked at without FFmpeg's programs, or the probe found nothing.
-            _ if m["unprobed"].is_string() => CopyNeed::Cannot(NO_FFMPEG),
-            _ => CopyNeed::Cannot("ffprobe can't read this file"),
+            _ => CopyNeed::Cannot(
+                m["unprobed"]
+                    .as_str()
+                    .unwrap_or("ffprobe can't read this file")
+                    .to_owned(),
+            ),
         };
     };
     if set.small_enough(h.min(u32::MAX as u64) as u32, file.0, d) {

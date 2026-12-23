@@ -3,7 +3,7 @@
 #[test]
 fn a_desk_snapshot_goes_to_an_ipv6_osc_address() {
     let Ok(desk) = std::net::UdpSocket::bind("[::1]:0") else {
-        eprintln!("skipped: no IPv6 loopback");
+        idn_common::testing::skip("network", "no IPv6 loopback");
         return;
     };
     desk.set_read_timeout(Some(std::time::Duration::from_secs(2)))

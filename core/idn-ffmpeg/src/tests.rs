@@ -88,7 +88,7 @@ fn split_and_copy_match_plain_loops() {
 fn the_cpu_h264_encoder_encodes() {
     let ff = Ffmpeg::probe_device(None);
     let Some(b) = ff.cpu_h264() else {
-        eprintln!("no CPU H.264 encoder in this FFmpeg");
+        idn_common::testing::skip("ffmpeg", "no CPU H.264 encoder in this FFmpeg");
         return;
     };
     let mut e = open_encoder(&None, b, &test_config(Codec::H264)).unwrap();
@@ -301,7 +301,7 @@ fn damaged_access_units_never_crash_a_decoder() {
     use idn_open_protocol::codec::DecoderFactory;
     let ff = Ffmpeg::probe_device(None);
     let Some(b) = ff.cpu_h264() else {
-        eprintln!("no CPU H.264 encoder in this FFmpeg");
+        idn_common::testing::skip("ffmpeg", "no CPU H.264 encoder in this FFmpeg");
         return;
     };
     let mut e = open_encoder(&None, b, &test_config(Codec::H264)).unwrap();

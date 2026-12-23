@@ -460,6 +460,7 @@ mod tests {
     #[test]
     fn an_adopted_device_matches_an_opened_one() {
         let Some(owned) = Gpu::shared() else {
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let adopted = Arc::new(Gpu::adopt(owned.device.clone(), owned.queue.clone()));
@@ -479,7 +480,7 @@ mod tests {
     #[test]
     fn kept_on_the_gpu_as_read_back() {
         let Some(gpu) = Gpu::shared() else {
-            eprintln!("no GPU: test skipped");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let hand = idn_open_protocol::gpu::GpuHandIn {
@@ -509,7 +510,7 @@ mod tests {
     #[test]
     fn read_back_samples_are_the_cpus() {
         let Some(gpu) = Gpu::shared() else {
-            eprintln!("no GPU: test skipped");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let mut r = Reconstructor::new(gpu.clone());
@@ -550,6 +551,7 @@ mod tests {
     #[ignore = "timing"]
     fn per_2160p_picture() {
         let Some(gpu) = Gpu::shared() else {
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let c = coefficients(3840, 2160, Fourcc::Shq2);

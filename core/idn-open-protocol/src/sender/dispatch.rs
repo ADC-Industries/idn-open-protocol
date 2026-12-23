@@ -221,6 +221,37 @@ impl Sender {
         *self.color_info.lock_ok() = info;
     }
 
+    /// The colour description as receivers are told it (`x_idn_color`), as it is now.
+    pub(crate) fn color(&self) -> Arc<Mutex<crate::ext::ColorInfo>> {
+        self.color.clone()
+    }
+
+    /// The bits a sample of the pictures from now on (`x_idn_color`, §E.7): receivers with
+    /// `color/1` are told when it changes. Never blocks: a thread does the writing.
+    pub fn set_color_bits(&self, bits: u8) {
+        if std::mem::replace(&mut self.color.lock_ok().bits, bits) == bits {
+            return;
+        }
+        let writers: Vec<_> = self
+            .clients
+            .lock_ok()
+            .iter()
+            .filter(|c| c.shared.ext.lock_ok().has("color"))
+            .filter_map(|c| c.shared.writer.lock_ok().clone())
+            .collect();
+        if writers.is_empty() {
+            return;
+        }
+        let color = self.color.clone();
+        let _ = std::thread::Builder::new()
+            .name("idn-color".into())
+            .spawn(move || {
+                for w in writers {
+                    let _ = send_color(&w, &color);
+                }
+            });
+    }
+
     /// `f` as sent: its colour description added, numbered for the rings.
     pub(super) fn numbered(&self, mut f: MediaFrame) -> Arc<MediaFrame> {
         if f.width > 0

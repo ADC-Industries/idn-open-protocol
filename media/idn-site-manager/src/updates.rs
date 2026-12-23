@@ -77,7 +77,7 @@ pub const SENDS_AT_ONCE: usize = 16;
 
 /// Machines sent a release at once: `IDN_UPDATE_SENDS` (1 to 256), else
 /// [`SENDS_AT_ONCE`].
-fn sends_at_once() -> usize {
+pub(crate) fn sends_at_once() -> usize {
     idn_common::switches::value("IDN_UPDATE_SENDS")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| (1..=256).contains(n))

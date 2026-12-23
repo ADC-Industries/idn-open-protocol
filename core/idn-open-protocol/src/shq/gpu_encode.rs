@@ -921,6 +921,9 @@ mod tests {
         d.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(d);
         let adapter = block_on(instance.request_adapter(&Default::default())).ok()?;
+        if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
         let (device, queue) = block_on(adapter.request_device(&Default::default())).ok()?;
         Some(GpuHandIn { device, queue })
     }
@@ -1003,12 +1006,11 @@ mod tests {
     /// The GPU's bitstream decodes as the CPU's does: 4:2:2 and 4:2:0, short DC on and
     /// off, three qualities, odd sizes (partial blocks and MBs, blocks outside the
     /// picture), rows of more MBs than the rows pass has invocations, and flat pictures
-    /// (skip runs). Needs a GPU (`--ignored`).
+    /// (skip runs). Skipped without a GPU.
     #[test]
-    #[ignore]
     fn the_gpu_encodes_as_the_cpu_does() {
         let Some(hand) = hand() else {
-            eprintln!("no GPU");
+            idn_common::testing::skip("gpu", "no Vulkan GPU here");
             return;
         };
         let mut gpu = GpuShqEncoder::new(&hand).unwrap();

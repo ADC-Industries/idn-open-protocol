@@ -229,9 +229,9 @@ pub const BACKUP_SKIP: &[&str] = &[
     backups::DEFAULT_FOLDER,
     // Backup to the cloud: rclone's own files, and this machine's key its sign-ins are
     // sealed with (a restore to another machine signs in again).
-    cloud::CLOUD_WORK,
-    cloud::VERIFY_WORK,
-    cloud::RESTORE_WORK,
+    idn_cloud::runner::COPY_WORK,
+    idn_cloud::runner::CHECK_WORK,
+    idn_cloud::runner::RESTORE_WORK,
     // (A working folder older versions kept another rclone in: it may hold a sign-in's
     // cache.)
     "sync-rclone",
@@ -556,9 +556,18 @@ impl SiteManagerPanel {
     }
 }
 
+impl SiteManagerPanel {
+    /// Told to stop, not waited for: its server takes no more, its rounds end and the
+    /// cloud copy ends at its next look. Dropped, it is waited for.
+    pub(crate) fn tell_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.state.cloud_tell_stop();
+    }
+}
+
 impl Drop for SiteManagerPanel {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.tell_stop();
         if let Some(t) = self.served.take() {
             let _ = t.join();
         }
@@ -654,7 +663,8 @@ impl SiteManagerPanel {
             voice: Mutex::new(None),
             revoker: Mutex::new(None),
             link_side: Mutex::new(None),
-            cloud: Mutex::default(),
+            backups: Default::default(),
+            cloud: cloud::Cloud::new(dir),
             log_name,
         });
         // The Site Manager's own typed events (§N.41) into the site's log, with the
@@ -753,14 +763,8 @@ impl SiteManagerPanel {
                         s.follow_command_line();
                         // The network audio pools' unused channels let go (K.12), every 30 s.
                         rounds = rounds.wrapping_add(1);
-                        // A scheduled backup when one is due (§N.42), once a minute.
-                        // (Not begun once the site is stopping: it holds the store for as
-                        // long as the folder takes.)
-                        if rounds.is_multiple_of(12) && !s.authority.closing() {
-                            s.backup_tick();
-                        }
-                        // Backup to the cloud (§SM.8.2): the copy here once a minute, the
-                        // machines told and asked when due (a "now" within seconds).
+                        // Backup to the cloud (§SM.8.2): the machines told and asked when
+                        // due (a "now" within seconds).
                         if !s.authority.closing() {
                             s.cloud_poll();
                         }
@@ -794,6 +798,10 @@ impl SiteManagerPanel {
                     }
                 })?;
         }
+        // The scheduled site backups (§N.42), and what is copied to the cloud from here
+        // (§SM.8.2), each on a thread of its own.
+        backups::begin(&state, stop.clone())?;
+        state.cloud.begin(&state);
         Ok(SiteManagerPanel {
             state,
             stop,
@@ -866,8 +874,10 @@ struct State {
     /// With the link component: its side of the machines for the commands
     /// ([`machine_ops`]: a machine reached only on the link is sent them there).
     link_side: Mutex<Option<Arc<dyn machine_ops::LinkSide>>>,
-    /// Backup to the cloud: what runs ([`cloud`]).
-    cloud: Mutex<cloud::Running>,
+    /// The scheduled site backups ([`backups`]).
+    backups: backups::Backups,
+    /// Backup to the cloud ([`cloud`]).
+    cloud: cloud::Cloud,
     /// The name its lines in the process's log start with (the link server's
     /// `Config::log_name`, [`SiteParts::log_name`]), when it has one.
     log_name: Option<String>,

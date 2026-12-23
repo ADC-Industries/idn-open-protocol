@@ -3,8 +3,8 @@ use crate::gpu::block_on;
 use crate::shq::encode::{EncodeInput, EncodeOptions, encode};
 use crate::shq::{Fourcc, Limits, Plane, VideoParams, decode, decode_coefficients};
 
-/// A device with f64 shaders if the GPU has them; `None` (the test passes, saying
-/// so) without a GPU.
+/// A device with f64 shaders if the GPU has them; `None` (the test then skips)
+/// without a GPU.
 fn device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -14,7 +14,6 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::Features)> {
     }))
     .ok()?;
     if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
-        eprintln!("no GPU: test skipped");
         return None;
     }
     let features = adapter.features() & wgpu::Features::SHADER_F64;
@@ -91,6 +90,7 @@ fn coded(w: usize, h: usize, quality: u8, fourcc: Fourcc) -> (VideoParams, Vec<u
 #[test]
 fn the_gpu_reconstructs_what_the_cpu_decodes() {
     let Some((device, queue, features)) = device() else {
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     for (w, h, q) in [(1920usize, 1080usize, 92u8), (723, 301, 60)] {
@@ -171,6 +171,7 @@ fn the_gpu_reconstructs_what_the_cpu_decodes() {
 #[test]
 fn four_two_zero_chroma_fills_two_rows() {
     let Some((device, queue, features)) = device() else {
+        idn_common::testing::skip("gpu", "no GPU here");
         return;
     };
     let precision = if features.contains(wgpu::Features::SHADER_F64) {

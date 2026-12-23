@@ -462,6 +462,10 @@ fn service() -> std::io::Result<()> {
 
 /// Link-only Site Managers: a sidecar (`IDN_SIDECAR`) or tenants (`IDN_TENANTS`).
 async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io::Result<()> {
+    // Listened for from before the start: a stop that comes while it starts is acted on
+    // once it has, not lost (and not ignored, as a container's first process ignores a
+    // signal nobody listens for).
+    let stop = stop_asked(stop);
     let data = data_dir();
     let config = SmConfig::load(&data, &config::CommandLine::default(), true)?;
     let http = config.http.value;
@@ -537,14 +541,14 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
             .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     };
     let stopping = async {
-        match stop {
-            Some(rx) => {
-                let _ = rx.await;
-            }
-            None => stopped().await,
-        }
+        stop.await;
         say("stopping");
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), sm.shutdown()).await;
+        // (As a task of its own: a step that blocks holds up a worker, not this clock.)
+        let ending = {
+            let sm = sm.clone();
+            tokio::spawn(async move { sm.shutdown().await })
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), ending).await;
         let _ = go.send(true);
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         say("stopped (connections still open were cut)");
@@ -555,19 +559,34 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     }
 }
 
-/// Ctrl+C, or SIGTERM (what `docker stop` and Kubernetes send).
-async fn stopped() {
+/// Resolves when a stop is asked for.
+type Stop = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The stop asked for: the service's (`stop`), else Ctrl+C or SIGTERM (what `docker stop`
+/// and Kubernetes send). The signals are listened for from this call on, not from the
+/// first wait. (On the runtime.)
+fn stop_asked(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> Stop {
+    if let Some(rx) = stop {
+        return Box::pin(async move {
+            let _ = rx.await;
+        });
+    }
     #[cfg(unix)]
     {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        Box::pin(async move {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
+        })
     }
     #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    Box::pin(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
 }
 
 /// `healthcheck` (a container's): the link component's `GET /healthz` answers 200 on
@@ -1085,11 +1104,7 @@ mod tenants {
         std::future::pending::<()>().await
     }
 
-    pub(super) async fn run(
-        file: &Path,
-        http: SocketAddr,
-        stop: Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> io::Result<()> {
+    pub(super) async fn run(file: &Path, http: SocketAddr, stop: super::Stop) -> io::Result<()> {
         // Shared by every tenant: STUN servers and the link's timings; never a tenant's
         // forwarded QUIC port (each sets its own).
         let base = Config::default().link_from_env()?;
@@ -1145,12 +1160,7 @@ mod tenants {
             door.clone(),
         );
         let stopping = async {
-            match stop {
-                Some(rx) => {
-                    let _ = rx.await;
-                }
-                None => stopped().await,
-            }
+            stop.await;
             say("stopping");
             // Then the shared door: its mapping on the router deleted, and closed.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {

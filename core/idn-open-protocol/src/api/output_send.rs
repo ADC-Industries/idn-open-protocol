@@ -448,6 +448,15 @@ impl Output {
         self.sender.set_color_info(now.ndi_color_info());
     }
 
+    /// Changes the bits a sample the pictures are described with
+    /// ([`ColorInfo::bits`](crate::ext::ColorInfo::bits)), as [`set_color`](Self::set_color)
+    /// does the colours. Receivers connected are told, those that connect later too. Never
+    /// blocks.
+    pub fn set_bits(&self, bits: u8) {
+        self.color.lock_ok().bits = bits;
+        self.sender.set_color_bits(bits);
+    }
+
     /// Changes the frame rate the stream is labelled with, from the next frame on (see
     /// [`OutputConfig::frame_rate`]). Receivers stay connected. A zero numerator or
     /// denominator is ignored.

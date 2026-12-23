@@ -315,7 +315,12 @@ fn cancelled_leaves_nothing() {
         &go(),
         &|_| {},
     );
-    assert!(e.unwrap_err().contains("ffmpeg"));
+    let e = e.unwrap_err();
+    assert_eq!(
+        idn_common::ffmpeg::code_of(&e),
+        Some(idn_common::ffmpeg::NOT_FOUND),
+        "{e}"
+    );
 }
 
 /// Tags and chapters as the metadata file has them; times as chapter comments do.
@@ -369,6 +374,7 @@ fn encoded_with_tags_and_chapters() {
         idn_common::paths::find_program("ffmpeg", true),
         idn_common::paths::find_program("ffprobe", true),
     ) else {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg or ffprobe here");
         return;
     };
     let d = TempDir::new("finish-encode");
@@ -436,11 +442,15 @@ fn encoded_with_tags_and_chapters() {
             .unwrap_or(-1.0);
         assert!((at - 2.891).abs() < 0.002, "{format:?}: chapter at {at}");
     }
-    // What ffmpeg can't do is said with its own words.
+    // A path given with no program at it: the same answer as a missing one.
     let bad = Job {
         ffmpeg: Some(Path::new("/nowhere/ffmpeg")),
         ..job(Plan::AS_IT_IS, Format::Flac)
     };
     let e = finish(&r, &d.path().join("x.flac"), &bad, &go(), &|_| {}).unwrap_err();
-    assert!(e.contains("ffmpeg"), "{e}");
+    assert_eq!(
+        idn_common::ffmpeg::code_of(&e),
+        Some(idn_common::ffmpeg::NOT_FOUND),
+        "{e}"
+    );
 }

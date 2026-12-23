@@ -90,7 +90,7 @@ fn a_screen_that_takes_control_is_announced_as_one() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let (Some(s), Some(p)) = (s, p) else {
-        eprintln!("mDNS not answered here: not tested");
+        idn_common::testing::skip("network", "mDNS not answered here");
         return;
     };
     assert!(s.takes_control(), "{:?}", s.idn_ext);

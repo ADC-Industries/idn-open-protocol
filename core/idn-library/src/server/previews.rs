@@ -149,7 +149,8 @@ impl LibraryServer {
 
     /// The preview copies' settings as [`space`](Self::space) tells them: `{"on",
     /// "height", "kbps"}`, and while this library makes them itself `"made_here": true`
-    /// and, while a program is missing, `"error"` naming it.
+    /// and, while a program is missing, `"error"` naming it with its `"code"`
+    /// ([`idn_common::ffmpeg::NOT_FOUND`]).
     pub(super) fn previews_json(&self, ix: &Index) -> Value {
         let mut p = ix.previews().to_json();
         if let Some(r) = self.preview_maker() {
@@ -158,7 +159,7 @@ impl LibraryServer {
                 p["error"] = json!(e);
             }
         }
-        p
+        idn_common::ffmpeg::with_code(p)
     }
 
     /// [`kinds::PROXY`] for a library that makes its copies here or serves links:

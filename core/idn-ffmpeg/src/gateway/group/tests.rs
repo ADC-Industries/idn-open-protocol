@@ -398,3 +398,35 @@ fn silence_keeps_to_the_pictures_timestamps() {
     assert_eq!(silence_len(rate, fps, 5_000), 0);
     assert_eq!(silence_len(rate, fps, -5_000), 1602);
 }
+
+/// The sound track starts with the first picture though its sound comes later: the clock
+/// is at that picture's time, every track's, for the sound to be preceded by silence.
+#[test]
+fn the_sound_track_starts_with_the_first_picture() {
+    let g = testing::group(Vec::new());
+    let mut st = EncodeState::new(2);
+    let mut f = frame();
+    f.audio = Vec::new();
+    f.timestamp = 50_000_000;
+    let t0 = st.origin(&f, false, Instant::now());
+    g.open_sound_early(&mut st, &f, t0, 48_000);
+    let Some(first) = st.aenc.as_ref() else {
+        idn_common::testing::skip("ffmpeg", "no AAC encoder in this FFmpeg");
+        return;
+    };
+    // Sound (or silence) 0.9 s later is that far behind: all of it is filled.
+    let at = 48_000 * 9 / 10;
+    for a in std::iter::once(first).chain(&st.extra) {
+        assert!(a.synced());
+        assert_eq!(a.drift(at), -at);
+        assert_eq!(gap_to_fill(a.synced(), a.drift(at), 48_000), at as usize);
+    }
+    // The sound itself, then: in step with its timestamp.
+    let mut later = frame().with_audio(vec![vec![0.25; 480]; 2], 48_000);
+    later.timestamp = f.timestamp + 9_000_000;
+    let sound = g.to_48k(&mut st, &later);
+    assert!(g.encode_audio(&mut st, &later, &sound, t0, Instant::now(), 48_000));
+    for a in st.aenc.iter().chain(&st.extra) {
+        assert_eq!(a.drift(at + 480), 0);
+    }
+}

@@ -551,7 +551,7 @@ mod tests {
         let gpu = match crate::gpu::Gpu::new(64, 64) {
             Ok(g) => g,
             Err(e) => {
-                eprintln!("no GPU here ({e}): skipped");
+                idn_common::testing::skip("gpu", e);
                 return;
             }
         };
@@ -668,6 +668,7 @@ mod tests {
         // Inputs filtered at once, each on a runner of its own (at most `RUNNERS`): each
         // picture as one runner alone gives it, every runner given back.
         if idn_common::switches::on("IDN_SWITCHER_FILTERS_CPU") {
+            idn_common::testing::skip("host", "IDN_SWITCHER_FILTERS_CPU is set");
             return;
         }
         let pool = GpuFilters::default();

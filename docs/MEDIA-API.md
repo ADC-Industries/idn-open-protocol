@@ -206,6 +206,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | Site Manager | `join_code_expired` | id |
 | Site Manager | `site_link_slow` | machine, fingerprint, reasons (`rtt`, `loss`, `test_up`, `test_down`), rtt_ms, bandwidth: a machine's link to the Site Manager counts as slow, once as it starts (`warning`) and once as it ends (`ok`, `over`) |
 | Site Manager | `site_link_tested` | machine, fingerprint, transport, test: a link test ended (`info`; `warning` under what was needed; `error` failed) |
+| Site Manager | `site_backup_failed` | error, last_ok: a scheduled site backup failed, once until one is made again (`ok`, `over`, with `file`) |
 | Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok, no_files?: a cloud backup copy failed after its last finished run, once until it finishes again (`over` then; `gone` when the copy is no longer made); `no_files: true` when its machine holds no files for it now (a disk not attached, a folder emptied) |
 | Site Manager | `cloud_backup_sign_in_failed` | error: the cloud backup is on and its sign-in can't be opened here; set the remote again (`ok`, `over` when it can, or isn't needed) |
 | Site Manager | `cloud_backup_overdue` | machine, fingerprint, job, folder, last_ok, days, since: a copy not finished for `overdue_days` (`over` when it finishes; `gone` as above) |
@@ -833,8 +834,9 @@ IDN source of that mix (nothing takes it in by itself). `render {recording?, fro
 what, format, loudness?, fades?, name?, tags?, chapters?}` (`Console::render`,
 `Command::Render`) makes an export in a new folder of the exports folder, faster than real
 time: `what` is one or a list of `"main"`, `{"bus": n}`, `"stems"`, `"tracks"`; `format`
-`"wav"`, `"mp3"`, `"opus"`, `"flac"` (the last three need the `ffmpeg` program in IDN's
-programs folder); `from`/`to` are seconds or `{"marker": id}`. Progress: `GET
+`"wav"`, `"mp3"`, `"opus"`, `"flac"` (the last three need the `ffmpeg` program, in IDN's
+programs folder or on the `PATH`: without it `render` is refused with `"code":
+"ffmpeg_not_found"` beside the `error`, as is an export's end when it went meanwhile); `from`/`to` are seconds or `{"marker": id}`. Progress: `GET
 /api/v1/render` or `Console::render_state()`; end: events `render_done` / `render_failed`;
 `render_cancel {id?}` gives one up. Every file is the range to the sample, whatever the
 desk's plugins and noise suppression delay. While an export runs, changes of the desk
@@ -1571,7 +1573,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     When a program is missing, `make_previews(true)` returns an error naming it (an
     `ffmpeg` without an H.264 encoder too); copies stay on, none is attempted until the
     program is there (looked for again every 20 s), and `space()`'s `previews` says so:
-    `{"on", "height", "kbps", "made_here": true, "error"?}` (`lib.preview_maker()`: `None`
+    `{"on", "height", "kbps", "made_here": true, "error"?, "code"?}` (`code`: `ffmpeg_not_found`; also in an
+    item's `proxy` that failed for it) (`lib.preview_maker()`: `None`
     not made here, `Some(Err(why))` waiting). The copies' states are kept with the
     prober's facts (`.library/facts.json`) and shown in `Item::proxy` as above. Without
     links served (below) such a library gives no play links: the host serves a copy
@@ -1601,7 +1604,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     there is none). The host reads one itself from `lib.thumbnail_file(id)`. A program
     missing: `make_thumbnails(true)` returns an error naming it, thumbnails stay on and
     none is attempted until it is there (looked for again every 20 s), and `space()` says
-    so: `"thumbnails": {"made_here": true, "error"?}` (absent while thumbnails aren't made
+    so: `"thumbnails": {"made_here": true, "error"?, "code"?}` (absent while thumbnails aren't made
     here; `lib.thumbnail_maker()`: `None` not made here, `Some(Err(why))` waiting). The
     states are kept with the prober's facts. An item IDN Data has looked at is left to
     IDN Data.
@@ -1641,7 +1644,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       mounted on it, `mount` naming it so nothing is written while it is down; `create`
       true: a folder that isn't there is made at the first write, once its mount is
       mounted, and reads as empty until then), written directly by IDN's
-      own code (`idn_rclone::FolderStore`: no rclone program). The files land in the
+      own code (`idn_rclone::FolderPlace`: no rclone program). The files land in the
       folder `bucket` (default `idn-library`) at the destination as plain files under
       their keys, readable without IDN. For a Drive or a share, rclone is started on the
       archive's thread, not as the library opens, kept while the library has this bucket
@@ -2413,9 +2416,13 @@ Leaving the site, or cancelling a join still waiting (idn-node.md §N.42):
 
 Scheduled backups (§N.42): the Site Manager's `backup_schedule {on, every_hours, keep,
 folder, passphrase}` and `backup_now` (admins); the status's `backups` (never the
-passphrase). Backup to the cloud (idn-site-manager.md §SM.8.2): `cloud_backup {on,
-remote, folder, from_hour, to_hour, limit, keep_days, hold_back_percent, site, library,
-recordings}`,
+passphrase). A scheduled backup that fails is tried again after 1 minute, then after a wait
+doubled each time (at most 15 minutes), and emits `site_backup_failed` once.
+Backup to the cloud (idn-site-manager.md §SM.8.2): `cloud_backup {on, remote, folder,
+from_hour, to_hour, limit, keep_days, hold_back_percent, overdue_days, site, library,
+recordings, settings}` (each field checked whenever it is given, also with the backup off:
+hours 0–23, `keep_days` 1–3650, `hold_back_percent` 0–100, `overdue_days` 0–365, the
+others text or true/false; one that is wrong is refused and nothing is changed),
 `cloud_backup_now`, and for Google Drive signed in as a person `cloud_drive_start` →
 `{url}` then `cloud_drive_finish {url}` (the address the browser ends on, pasted back;
 scope `drive.file`: only what IDN made), or as a Google service account with no sign-in:
@@ -2423,8 +2430,9 @@ scope `drive.file`: only what IDN made), or as a Google service account with no 
 text>", "folder", "shared_drive"}}` (scope `drive`: what is shared with that account; one
 of `token` and `service_account`, never both; the key kept sealed as a token is, the
 status showing only `"service_account": true` and its `client_email`); the status's
-`cloud` (never a sign-in). The site's backups, each machine's media library and its
-recordings are copied each night inside the hours set: to a folder or an S3 store by
+`cloud` (never a sign-in). The site's backups, each machine's media library, its
+recordings and (with `settings`, off by default: they may hold sign-ins such as a stream's
+key) the daily copies its programs keep of their settings are copied each night inside the hours set: to a folder or an S3 store by
 IDN's own code (no rclone program needed), to a Google Drive, an SMB share or a raw
 rclone remote through the rclone shipped beside the programs. A folder destination's
 `path` must be there as a folder (`{"kind": "folder", "path", "mount", "create"}`): it is
@@ -2439,8 +2447,9 @@ fewer than 10 files, only a folder with no files at all is held back. `limit`
 (written as rclone writes a rate: `5M`, `500k`; no unit: KiB/s) is shared on each
 machine by the copies sending there; a
 change of it holds for transfers under way, without starting a copy again. A machine is sent the plan, and the sign-in with it, only when its
-answer says it holds something to copy (files in its media library, recordings; the
-status's `cloud.machines[fp].answer.has`); one holding
+answer says it holds something to copy (files in its media library, recordings, copies of
+settings; the status's `cloud.machines[fp].answer.has`: `library`, `recordings`,
+`settings`); one holding
 nothing is sent none and drops one it had (a copy of it that finished before stays
 watched, failing: see below). Each machine's copies go to `<folder>/<job>/<machine name
 (fingerprint)>/current`, removed files to `…/removed/<date>/<time>`; the library's copy
@@ -2451,9 +2460,21 @@ can't be opened here ("" when it can): set the remote again; meanwhile machines 
 plan they hold, and `cloud_backup_now` and settings changes other than turning the backup
 off are refused. Each job may carry a `warning` (a file that can't be sent within the
 hours; files passed over for a name a copy can't keep, not UTF-8 or with a `\`), also
-after a run that finished; the `site` job a `note` when there is nothing to
-copy (no site backups yet, or the state in Postgres). Each job's `failed_at` is when its
+after a run that finished; a job with a `note` (and an empty `folder`) says why there is
+nothing to copy for it (no site backups yet, or the state in Postgres; on a machine, a
+folder that isn't there, or no program that has said where its recordings are). Each job's `failed_at` is when its
 last run failed (0: it didn't; `last_error` says why).
+
+The folders a machine's programs have for the cloud backup are said by the programs
+themselves, not looked for: on its Node's IPC, `<folders>` with a `<folder name="…"
+path="…"/>` each (`idn_open_protocol::node::folders`, `Node::keep_telling_folders`), from an
+approved program. The mixer (`recordings-desk`, `settings-desk`), the switcher
+(`recordings-switcher`, `settings-switcher`) and the display service (`settings-display`)
+say theirs as they start; a program of your own may say others under `recordings-…` or
+`settings-…` names. The Node keeps them, so they are copied while the program doesn't run
+too. A machine whose programs haven't run with this Node yet has no recordings to copy, and
+its status says so (`note`). A machine's answer also has `plan_error`: why the plan it keeps
+can't be used ("" when it can).
 
 Cloud backup that tells people: the Site Manager watches every copy (its own and each
 machine's) and emits `cloud_backup_failed` (level `error`, with the copy's reason) once
@@ -2480,7 +2501,8 @@ fingerprint, last_ok, failed_at, last_error, failing, overdue, since, no_files}]
 
 A restore rehearsal: `cloud_backup_verify {job?, machine?}` (admins) reads the copies in
 the remote back without restoring them, on a thread of its own, and answers at once
-(`{"ok": true, "started"}`; refused while one runs or with no remote set). Every copy
+(`{"ok": true, "started"}`; refused while a check, a look or a restore runs there, or with
+no remote set). Every copy
 under the plan's folder is checked (or those of one job's folder, `library`, or one
 machine's folder, its name as in the remote or its fingerprint): its files listed, each
 read back whole (one that can't be read is `unreadable`), and a library's copy checked
@@ -2508,7 +2530,7 @@ A restore from the cloud: `cloud_backup_restore {do, job, machine?, mode?, as_of
 - `look`: what a restore would do, changing nothing. Its `preview`: `copy_files`,
   `copy_bytes` (in the copy), `here_files` (here now), `same`, `missing`,
   `missing_bytes` (to fetch), `differing`, `differing_bytes` (here with other content),
-  `only_here` (here, not in the copy); and `days`, the days `as_of` gives another result than now for (the day before each day a run changed the copy).
+  `only_here` (here, not in the copy); and `days` (a list, empty when there are none), the days `as_of` gives another result than now for (the day before each day a run changed the copy).
 - `start`: the restore, with `mode` (required, no default): `merge` brings in what is
   missing; a file that differs comes in beside the one here as "NAME (2).EXT"; nothing
   here is changed. `replace` first puts aside what differs or isn't in the copy (a
@@ -2521,21 +2543,27 @@ what later runs moved to `removed/`; without it, the copy as it is now. A file m
 `look` first, show the preview, and when `here_files` > 0 ask merge or replace before
 `start`.
 
+When the destination goes away during a restore, it is waited for (up to 5 minutes, `stop`
+ends the wait) and the restore goes on. If it stays away the restore ends, with one line
+about it in `failed`; run it again later for the files left.
+
 `job` `site` is the Site Manager's own backups: restored here, one at a time, into the
 scheduled backups' folder (`machine`: another Site Manager's folder in the remote, for a
 machine taking over; default its own). The files fetched are site backups like any
 other: nothing applies by itself; apply one with a site restore (`POST
 /api/v1/restore`), before the next scheduled backup, which keeps only the newest
-`keep` files there. While it runs, the copy of that folder to the cloud waits; it is
-refused while that copy runs. `job` `library` with no `machine` is the library served
+`keep` files there. While it runs, the Site Manager's copies to the cloud wait: one under
+way ends first, and goes on after. `job` `library` with no `machine` is the library served
 with the Site Manager (its host program's): restored here into the open library, in the
-same way and under the same rules as a machine's. `job` `library`, `recordings-switcher`
-or `recordings-desk` with `machine` (its fingerprint or its folder's name) is passed on to
+same way and under the same rules as a machine's. `job` `library`, `recordings-…`
+(`recordings-switcher`, `recordings-desk`) or `settings-…`
+with `machine` (its fingerprint or its folder's name) is passed on to
 that machine, which must be connected and does the restore itself; a refusal comes back
 as the command's error. The Site Manager sends the plan, with its sign-in, with the
 request: the machine uses it for that restore only and does not keep it. So a machine
 restores also with no plan of its own, with the backup turned off (a remote must be set),
-for a folder not ticked in the settings, and into a folder that isn't there yet. A library's items come back as the same items (ids, titles,
+for a folder not ticked in the settings, and into a folder that isn't there yet (a
+program's folder once that program has run there with its Node: it says where it is). A library's items come back as the same items (ids, titles,
 tags, programs' data, sets) from the index the copy carries, recordings among them. An
 item that is in the trash here comes back under its own id, and the trash entry takes a
 new one; in a `merge`, an item only moved here still comes in as a second item at its old
@@ -2544,7 +2572,8 @@ copies and facts that aren't here. Items whose files are in the archive tier are
 alone, archived recordings too. The machine's backup waits while its restore runs. Voice's recordings
 (`recordings-voice`) are not restored this way: Voice only keeps recordings its database
 knows, so they come back with a restore of the site. Refused with no remote set, while
-the Site Manager stops, for an unknown job or machine, and while one runs here.
+the Site Manager stops, for an unknown job or machine, and while a restore, a look or a
+check of the copies runs here.
 
 The answer is at once: `{"ok": true, "restore": {running, last}}`. The status's
 `cloud.restore` is `{site: {running, last}, machines: {FOLDER: {running, last}}}` (only
@@ -2766,7 +2795,9 @@ membership of the test's own. Several sites run side by side in one process.
   token (engine `data`); on the network, port 29221 (HTTPS) takes site tokens only. Then
   `GET /api/v1/state`, `library`, `thumb`, `proxy`, `audit`, `POST upload` and `POST
   /api/v1/<command>` (feeds, downloads, the library, sending to machines). It has no push
-  channel. Its library is the Node's media folder with the Node's index (the same
+  channel. The state's `problems` has `ffmpeg_not_found` (`program`: which one) while
+  `ffmpeg` or `ffprobe` is missing, and a download that failed for it has that as its
+  `code`. Its library is the Node's media folder with the Node's index (the same
   lasting ids as `idn.library.*`): `thumb?id=`, `proxy?id=` and
   `lib_item`/`lib_move`/`lib_delete` take those ids; `GET proxy?id=` (and `HEAD`) is the
   item's preview copy (`video/mp4`) with byte ranges: a range asked for: `206` with `Content-Range`, at most

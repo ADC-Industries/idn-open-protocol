@@ -179,10 +179,16 @@ impl Reader {
                         .store(e.attr("x_idn_ext").is_none(), Ordering::Relaxed);
                     let hevc = e.attr("sdk").is_some_and(|v| sdk_at_least(v, [4, 2]));
                     client.hevc_ok.store(hevc, Ordering::Relaxed);
-                    if active.has("color") {
-                        let _ = send_text(&w, kind::CONTROL, &cfg.color.to_xml());
-                    }
+                    let color = active.has("color");
+                    let said = color.then(|| send_color(&w, &client.color));
                     *client.ext.lock_ok() = active;
+                    // Changed meanwhile: whoever changed it didn't know of this receiver.
+                    let now = client.color.lock_ok().clone();
+                    if let Some(Ok(said)) = said
+                        && said != now
+                    {
+                        let _ = send_color(&w, &client.color);
+                    }
                 }
                 // Extension messages: only acted on when the extension is active (§E.3).
                 "x_idn_resume" if ext_on("resume") => {

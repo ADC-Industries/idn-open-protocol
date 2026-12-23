@@ -492,3 +492,65 @@ fn per_frame_streams_keep_frame_order_when_stream_credit_runs_out() {
         "out of frame order: {order:?}"
     );
 }
+
+/// On a path far too slow for the pictures, the sound still arrives whole: the pictures
+/// leave it the room it needs.
+#[test]
+fn sound_stays_whole_on_a_path_too_slow_for_the_pictures() {
+    let (s, rx) = server(None);
+    let (snk, got) = sink();
+    // The sender's media goes from the server to the client: the relay is slow that way.
+    let port = crate::carrier::testing::slow_relay_from(s.port(), 6_000_000);
+    let mut c = dial(port, None, snk).unwrap();
+    c.control.write_all(b"x").unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let media = a.conn.media(false);
+    crate::carrier::testing::sound_stays_whole(
+        |is_video, m| media.send(is_video, m),
+        |pictures| {
+            let want = if pictures {
+                MediaKind::Video
+            } else {
+                MediaKind::Audio
+            };
+            got.lock_ok().iter().filter(|(k, _)| *k == want).count()
+        },
+    );
+}
+
+fn lateness_over_the_link(per_frame: bool) -> Vec<Duration> {
+    let (s, rx) = server(None);
+    let (snk, got) = sink();
+    let port = crate::carrier::testing::slow_relay_holding(
+        s.port(),
+        4_000_000,
+        false,
+        Duration::from_millis(600),
+    );
+    let mut c = dial(port, None, snk).unwrap();
+    c.control.write_all(b"x").unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let media = a.conn.media(per_frame);
+    crate::carrier::testing::sound_lateness(
+        15,
+        |is_video, m| media.send(is_video, m),
+        |pictures| {
+            let want = if pictures {
+                MediaKind::Video
+            } else {
+                MediaKind::Audio
+            };
+            got.lock_ok().iter().filter(|(k, _)| *k == want).count()
+        },
+    )
+}
+
+/// On a path too slow for the pictures, with a deep queue, the sound is whole and in time.
+#[test]
+fn sound_is_in_time_on_a_path_too_slow_for_the_pictures() {
+    for per_frame in [false, true] {
+        let late = lateness_over_the_link(per_frame);
+        let carrier = format!("the link (a stream for each picture: {per_frame})");
+        crate::carrier::testing::assert_in_time(&carrier, 15, &late);
+    }
+}

@@ -517,7 +517,7 @@ fn with_the_built_in_database_the_marks_stay_in_the_folder() {
 #[cfg(feature = "postgres")]
 #[test]
 fn beside_a_postgres_store_the_marks_reach_the_site_manager() {
-    let Some(url) = idn_common::switches::value("IDN_TEST_POSTGRES") else {
+    let Some(url) = idn_common::testing::need_value("postgres", "IDN_TEST_POSTGRES") else {
         return;
     };
     let schema = format!("idn_sm_test_{}", idn_open_protocol::random::token_hex(6));

@@ -279,7 +279,8 @@ fn unread_changes_merge_per_source() {
 fn a_browser_picks_up_interfaces_that_come_up_later() {
     let real = mdns_interfaces(&BrowseOptions { interface: None });
     if real == [Ipv4Addr::UNSPECIFIED] {
-        return; // no multicast interface on this machine
+        idn_common::testing::skip("network", "no multicast interface here");
+        return;
     }
     let mut q = MdnsQuerier::open(&BrowseOptions { interface: None }).unwrap();
     // As at boot, before DHCP: nothing but the placeholder.

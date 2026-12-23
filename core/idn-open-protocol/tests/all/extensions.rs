@@ -769,6 +769,51 @@ fn p016_hdr_source_goes_out_420_at_high_precision() {
     }
 }
 
+/// An output's bits a sample changed while a receiver is connected: it is told, over the
+/// network and in the same process alike.
+#[test]
+fn changed_bits_are_told_to_receivers() {
+    for local in [false, true] {
+        let publisher = Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let port = free_port();
+        let out = Arc::new(
+            Output::new(
+                &publisher,
+                OutputConfig {
+                    port,
+                    ..OutputConfig::new("Bits")
+                },
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let f = feed(out.clone(), stop.clone());
+        let input = Input::open(InputConfig {
+            local,
+            ..InputConfig::new(&format!("127.0.0.1:{port}"))
+        })
+        .unwrap();
+        for bits in [8, 10, 8] {
+            out.set_bits(bits);
+            assert_eq!(out.color_info().bits, bits);
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut said = false;
+            while Instant::now() < end && !said {
+                if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(100)) {
+                    said = v.color.bits == bits;
+                }
+            }
+            assert!(said, "{bits} bits, local {local}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        f.join().unwrap();
+    }
+}
+
 /// color/1 high precision and HDR (§E.7, §3.9.5, §3.10.4): a P216 source with PQ
 /// signalling. Flat stripes 100 + k/8 arrive exactly; the colour space arrives as NDI's
 /// ndi_color_info, the bit depth as x_idn_color.

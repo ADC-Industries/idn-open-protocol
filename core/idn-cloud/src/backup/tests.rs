@@ -287,7 +287,7 @@ fn a_failed_copy_says_when() {
     // Tried again once (a "now"), then done for the round.
     assert!(js.retry.is_some());
     failed(&mut js, "the remote: unreachable", true, None, "now-1");
-    assert_eq!(js.done_night, "now-1");
+    assert!(js.is_done("now-1") && js.done_night.is_empty());
     assert!(js.failed_at > 0);
 }
 
@@ -485,7 +485,7 @@ fn a_round_to_a_folder_runs_without_rclone() {
 /// sent before is still remembered, and the next round sends only the file cut off.
 #[test]
 fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
-    let Some(v) = idn_common::switches::value("IDN_TEST_S3") else {
+    let Some(v) = idn_common::testing::need_value("s3", "IDN_TEST_S3") else {
         return;
     };
     let p: Vec<String> = v.split(',').map(|s| s.trim().to_owned()).collect();
@@ -546,10 +546,11 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     b.run_now();
     let j = finished(&b, 0);
     assert_eq!(j["last_error"], "", "{j}");
+    let first_ok = j["last_ok"].as_u64().unwrap();
     assert_eq!(remembered(), 5);
     drop(b);
     // When the store got each file.
-    let place = own::place(&plan("").remote).unwrap().unwrap();
+    let place = idn_rclone::place::open(&plan("").remote).unwrap().unwrap();
     let put_at = || {
         let mut at = std::collections::BTreeMap::new();
         place
@@ -577,7 +578,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     // The next round: only the file cut off goes.
     let b = Backup::start(d.join("work"), plan(""));
     b.run_now();
-    let j = finished(&b, 0);
+    let j = finished(&b, first_ok);
     assert_eq!(j["last_error"], "", "{j}");
     assert_eq!(remembered(), 6);
     drop(b);
@@ -587,4 +588,126 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
         assert_eq!(after.get(path), Some(at), "{path} was sent again");
     }
     place.remove_all("IDN").unwrap();
+}
+
+/// A copy to a folder of `d` of what is in `d`'s `media`, all day.
+fn all_day(d: &idn_common::testing::TempDir) -> Plan {
+    let (src, dest) = (d.join("media"), d.join("dest"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(src.join("a.txt"), "one").unwrap();
+    Plan {
+        remote: Remote::Folder {
+            path: dest.to_string_lossy().into_owned(),
+            mount: None,
+            create: false,
+        },
+        machine: "box".into(),
+        jobs: vec![Job {
+            name: "media".into(),
+            source: src,
+            exclude: Vec::new(),
+        }],
+        from_hour: 0,
+        to_hour: 0,
+        ..Default::default()
+    }
+}
+
+/// A program started again in its hours doesn't copy again what this night has, and says
+/// when that was from its start.
+#[test]
+fn a_night_copied_is_not_copied_again_after_a_restart() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-restart");
+    let plan = all_day(&d);
+    let last_ok = |b: &Backup| b.status()["jobs"][0]["last_ok"].as_u64().unwrap();
+    let night = || night(0, 0, &idn_open_protocol::localtime::now());
+    let tonight = night();
+    let b = Backup::start(d.join("work"), plan.clone());
+    idn_common::testing::wait_for("the night's copy", Duration::from_secs(20), || {
+        last_ok(&b) > 0
+    });
+    let ok = last_ok(&b);
+    drop(b);
+    let count = Arc::new(Mutex::new(0));
+    let runs = count.clone();
+    let start = |plan: Plan| {
+        let runs = runs.clone();
+        Backup::start_after(
+            None,
+            d.join("work"),
+            plan,
+            Arc::new(move |_: &Job| {
+                *runs.lock_ok() += 1;
+                Vec::new()
+            }),
+            Speed::new(""),
+            Arc::default(),
+        )
+    };
+    let b = start(plan.clone());
+    assert_eq!(last_ok(&b), ok);
+    // (It looks at the night before it runs the "now", and after: only the "now" ran.)
+    b.run_now();
+    let ran = || *count.lock_ok();
+    idn_common::testing::wait_for("the copy asked for", Duration::from_secs(20), || ran() > 0);
+    idn_common::testing::wait_until(Duration::from_millis(300), || ran() > 1);
+    drop(b);
+    if night() == tonight {
+        assert_eq!(ran(), 1);
+    }
+    // Another folder under the same name: this night doesn't have it.
+    let mut other = plan;
+    other.jobs[0].source = d.join("media2");
+    std::fs::create_dir_all(d.join("media2")).unwrap();
+    std::fs::write(d.join("media2/a.txt"), "two").unwrap();
+    let before = ran();
+    let b = start(other);
+    idn_common::testing::wait_for("the other folder", Duration::from_secs(20), || {
+        ran() > before
+    });
+    drop(b);
+}
+
+/// A copy held by a restore doesn't run, and does once it is let go, with nothing said to
+/// have failed.
+#[test]
+fn a_copy_waits_for_a_restore() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-held");
+    let plan = all_day(&d);
+    let gate: Arc<Gate> = Arc::default();
+    let hold = gate.hold();
+    let b = Backup::start_after(
+        None,
+        d.join("work"),
+        plan,
+        Arc::new(|_: &Job| Vec::new()),
+        Speed::new(""),
+        gate.clone(),
+    );
+    b.run_now();
+    let job = || b.status()["jobs"][0].clone();
+    assert!(!idn_common::testing::wait_until(
+        Duration::from_millis(300),
+        || job()["last_ok"] != 0
+    ));
+    drop(hold);
+    idn_common::testing::wait_for("the copy", Duration::from_secs(20), || {
+        job()["last_ok"] != 0
+    });
+    let j = job();
+    assert!(j["last_error"] == "" && j["failed_at"] == 0, "{j}");
+}
+
+/// One copy at a time works in a folder, whoever runs the other.
+#[test]
+fn the_working_folder_is_one_copys_at_a_time() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-lock");
+    let stop = AtomicBool::new(false);
+    let mine = lock_work(d.path(), &stop);
+    assert!(matches!(mine, Some(Some(_))));
+    stop.store(true, Ordering::Relaxed);
+    assert!(lock_work(d.path(), &stop).is_none());
+    drop(mine);
+    assert!(lock_work(d.path(), &stop).is_some());
 }

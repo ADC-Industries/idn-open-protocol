@@ -23,12 +23,25 @@ fn test_plugin() -> PathBuf {
         "build the examples first: {}",
         built.display()
     );
-    // One folder for the process's tests (a static: never removed while they run).
-    static DIR: std::sync::OnceLock<idn_common::testing::TempDir> = std::sync::OnceLock::new();
-    let to = DIR
-        .get_or_init(|| idn_common::testing::TempDir::new("idn-plugins"))
-        .join("test-gain.clap");
-    std::fs::copy(&built, &to).unwrap();
+    clap_copy(&built)
+}
+
+/// The test plugin as a `.clap` file beside the build's own files: one copy for every test
+/// process, put there whole (written beside its place, then renamed), and again when the
+/// plugin was built anew. Nothing is left in the system's temporary folder.
+fn clap_copy(built: &std::path::Path) -> PathBuf {
+    let dir = built.parent().unwrap().join("test-clap");
+    std::fs::create_dir_all(&dir).unwrap();
+    let to = dir.join("test-gain.clap");
+    let changed = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let fresh = std::fs::metadata(&to)
+        .is_ok_and(|m| m.len() == std::fs::metadata(built).unwrap().len())
+        && changed(&to) >= changed(built);
+    if !fresh {
+        let part = dir.join(format!("test-gain.{}.part", std::process::id()));
+        std::fs::copy(built, &part).unwrap();
+        std::fs::rename(&part, &to).unwrap();
+    }
     to
 }
 
@@ -177,7 +190,8 @@ fn a_clap_chain_processes_and_keeps_its_state() {
 #[test]
 #[ignore = "needs IDN_REAL_PLUGINS"]
 fn real_plugins() {
-    let Some(dir) = idn_common::switches::value("IDN_REAL_PLUGINS").map(std::ffi::OsString::from)
+    let Some(dir) = idn_common::testing::need_value("programs", "IDN_REAL_PLUGINS")
+        .map(std::ffi::OsString::from)
     else {
         return;
     };
@@ -347,7 +361,8 @@ fn close_window(window: u32) {
 #[test]
 #[ignore = "needs IDN_REAL_PLUGINS and an X display"]
 fn real_plugin_windows() {
-    let Some(dir) = idn_common::switches::value("IDN_REAL_PLUGINS").map(std::ffi::OsString::from)
+    let Some(dir) = idn_common::testing::need_value("programs", "IDN_REAL_PLUGINS")
+        .map(std::ffi::OsString::from)
     else {
         return;
     };
@@ -460,8 +475,9 @@ fn real_plugin_windows() {
 #[ignore = "needs IDN_AUDIO_PLUGINS and IDN_NODE"]
 fn idn_audio_plugins_plugins() {
     let (Some(dir), Some(endpoint)) = (
-        idn_common::switches::value("IDN_AUDIO_PLUGINS").map(std::ffi::OsString::from),
-        idn_common::switches::value("IDN_NODE"),
+        idn_common::testing::need_value("programs", "IDN_AUDIO_PLUGINS")
+            .map(std::ffi::OsString::from),
+        idn_common::testing::need_value("programs", "IDN_NODE"),
     ) else {
         return;
     };

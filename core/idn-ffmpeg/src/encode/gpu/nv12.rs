@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn nv12_is_drawn_on_the_gpu_as_the_cpu_scales() {
         let Some(hand) = open_device("nv12 test", false) else {
-            eprintln!("no GPU here: not tested");
+            idn_common::testing::skip("gpu", "no GPU here");
             return;
         };
         let draw = Nv12Draw::new(&hand);

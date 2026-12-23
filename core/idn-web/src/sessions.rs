@@ -448,14 +448,12 @@ mod password_rule_tests {
 
     #[test]
     fn one_minimum_for_new_passwords() {
-        assert_eq!(MIN_PASSWORD, 8);
         assert!(check_password_rules("").is_err());
         assert!(check_password_rules("seven77").is_err());
         assert!(check_password_rules("eight888").is_ok());
         // Characters, not bytes: 7 two-byte letters are still too few.
         assert!(check_password_rules("ééééééé").is_err());
         assert!(check_password_rules("éééééééé").is_ok());
-        assert_eq!(PasswordGate::MIN_PASSWORD, MIN_PASSWORD);
         // The gate refuses a short one, takes a long one.
         let t = Duration::from_secs(60);
         let e = PasswordGate::new("door", t, "c", "X-C").err().unwrap();

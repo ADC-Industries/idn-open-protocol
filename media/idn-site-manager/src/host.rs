@@ -44,7 +44,7 @@ use events::*;
 mod handle;
 mod services;
 mod startup;
-pub use handle::{Handle, STORE_CLOSE_MOST};
+pub use handle::{Handle, PARTS_MOST, STORE_CLOSE_MOST};
 use services::*;
 pub use startup::start;
 #[cfg(test)]
@@ -147,7 +147,10 @@ impl LinkRunning {
         let name = sm.log_name();
         let http_stop = self.http_stop.take();
         let stopping = async move {
-            let _ = tokio::time::timeout(LINK_SHUTDOWN_MOST, sm.shutdown()).await;
+            // (As a task of its own: a step that blocks, a lock held by a thread in a call
+            // to the store, then holds up a worker, not this wait's clock.)
+            let ending = tokio::spawn(async move { sm.shutdown().await });
+            let _ = tokio::time::timeout(LINK_SHUTDOWN_MOST, ending).await;
             if let Some(tx) = http_stop {
                 let _ = tx.send(true);
             }

@@ -5,7 +5,7 @@
 //!
 //! - **The store** ([`ArchiveStore`]): an S3-compatible store reached directly, a
 //!   folder (on this machine, or on a share mounted on it) written directly
-//!   ([`idn_rclone::FolderStore`], no rclone program), or a Google Drive or an SMB share
+//!   ([`idn_rclone::FolderPlace`], no rclone program), or a Google Drive or an SMB share
 //!   reached through rclone on this machine ([`idn_rclone::ServeS3`]), the files kept there
 //!   as plain files under their paths. rclone is started on the archive's thread, not as
 //!   the library opens; until it answers (and while a folder's share isn't mounted, or the
@@ -55,6 +55,8 @@ use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
 use crate::{Item, Library, META_DIR, kinds};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::channel::Peer;
+use idn_rclone::path::is_path;
+use idn_rclone::place::{Place, PutAs, S3Place, Trouble, trouble};
 use idn_web::Response;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -62,7 +64,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// What a call that needs an archived item's file here is refused with (then why).
@@ -163,7 +165,7 @@ pub enum ArchiveStore {
     /// A Google Drive or an SMB share, reached through rclone on this machine
     /// ([`idn_rclone::ServeS3`]), or a folder (on this machine, or on a share mounted on
     /// it: its `mount` named, so nothing is written while that share is down), written
-    /// directly with no rclone program ([`idn_rclone::FolderStore`]). The files land in a
+    /// directly with no rclone program ([`idn_rclone::FolderPlace`]). The files land in a
     /// folder named `bucket` at the destination, under their keys as plain files.
     Remote {
         remote: idn_rclone::Remote,
@@ -440,6 +442,13 @@ impl ArchiveSettings {
         if self.prefix.chars().any(char::is_control) || self.library.chars().any(char::is_control) {
             return Err("archive: prefix and library: no control characters".into());
         }
+        let prefix = self.prefix.trim().trim_matches('/');
+        if !(prefix.is_empty() || is_path(prefix)) {
+            return Err(
+                "archive: prefix: names joined by /, none empty, . or .., with no \\ in them"
+                    .into(),
+            );
+        }
         within("after_days", u64::from(self.after_days), 0, 3650)?;
         within(
             "recordings_after_days",
@@ -642,7 +651,7 @@ impl ArchiveSettings {
                 }
             })
             .collect();
-        let lib = if lib.trim().is_empty() {
+        let lib = if !is_path(lib.trim()) {
             "library".to_owned()
         } else {
             lib.trim().to_owned()
@@ -684,33 +693,11 @@ fn with_id(path: &str, id: &str, folder: bool) -> String {
 // ---------------------------------------------------------------------------------------
 // The bucket.
 
-/// What the archive asks of its bucket: [`idn_s3::Client`]'s calls (another store, or a
-/// stand-in in tests, may be given: [`LibraryServer::set_archive_bucket`]). Each blocks;
-/// an error that carries no [`idn_s3::Refusal`] is taken as the bucket not answering.
-pub trait Bucket: Send + Sync {
-    /// The file at `path` put at `key`, sent as `content_type` ("": the store's default);
-    /// `progress(sent, size)` returning `false` stops it (`Interrupted`).
-    fn put_file(
-        &self,
-        key: &str,
-        path: &Path,
-        content_type: &str,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<()>;
-    /// Up to `len` bytes from `start`, and the object's size; `None`: no such object.
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>>;
-    /// The object into the file at `path` (by `PATH.part`, carried on from what an earlier
-    /// try left); `false`: no such object.
-    fn get_to_file(
-        &self,
-        key: &str,
-        path: &Path,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<bool>;
-    /// The object's size; `None`: no such object.
-    fn head(&self, key: &str) -> io::Result<Option<u64>>;
-    /// The object deleted (none there is no error).
-    fn delete(&self, key: &str) -> io::Result<()>;
+/// The archive's bucket: a place its files go ([`Place`]: a store, a folder; another one, or a
+/// stand-in in tests, may be given: [`LibraryServer::set_archive_bucket`]), an object's key
+/// being its path there, and what the library does with it as it opens and closes. An error
+/// of a call that isn't a refusal is taken as the bucket not answering.
+pub trait Bucket: Place {
     /// The store brought up when it isn't (a program that serves it started): called on
     /// the archive's thread before its work, so it may take a while. An error: it doesn't
     /// answer yet (waited for, as a bucket that doesn't answer). A store reached directly
@@ -727,62 +714,23 @@ pub trait Bucket: Send + Sync {
     }
 }
 
-impl Bucket for idn_s3::Client {
-    fn put_file(
-        &self,
-        key: &str,
-        path: &Path,
-        content_type: &str,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<()> {
-        idn_s3::Client::put_file(self, key, path, content_type, progress)
-    }
-    fn get_range(&self, key: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
-        idn_s3::Client::get_range(self, key, start, len)
-    }
-    fn get_to_file(
-        &self,
-        key: &str,
-        path: &Path,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<bool> {
-        idn_s3::Client::get_to_file(self, key, path, progress)
-    }
-    fn head(&self, key: &str) -> io::Result<Option<u64>> {
-        idn_s3::Client::head(self, key)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        idn_s3::Client::delete(self, key)
-    }
-}
-
-/// A refusal by a store that gives no answer of a server's (a folder the system won't let
-/// IDN read or write): taken as a store's refusal is, not tried again as a store that
-/// doesn't answer. Carried inside the `io::Error` of a failed call.
-#[derive(Debug)]
-pub(crate) struct Refused(pub(crate) String);
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
+/// (A store reached directly.)
+impl Bucket for S3Place {}
 
 /// Whether a bucket call's error is the bucket not answering (no answer at all, or a
 /// store busy or failing: 5xx; a folder whose share dropped or that isn't there), to be
-/// tried again later, rather than a refusal ([`idn_s3::Refusal`] below 500, [`Refused`]).
+/// tried again later, rather than a refusal ([`Trouble::Refused`]: a store's own below 500, a
+/// folder the system won't let IDN read or write).
 pub(crate) fn unreachable(e: &io::Error) -> bool {
-    if e.get_ref().is_some_and(|inner| inner.is::<Refused>()) {
-        return false;
-    }
     match idn_s3::refusal(e) {
         Some(r) => r.status >= 500,
-        None => !matches!(
-            e.kind(),
-            io::ErrorKind::Interrupted | io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-        ),
+        None => {
+            e.kind() != io::ErrorKind::InvalidData
+                && !matches!(
+                    trouble(e),
+                    Trouble::Refused | Trouble::BadPath | Trouble::Stopped
+                )
+        }
     }
 }
 
@@ -862,7 +810,7 @@ impl Reader {
             .bucket()
             .ok_or_else(|| io::Error::other("the library has no bucket set"))?;
         let got = bucket
-            .get_range(key, n * RANGE, RANGE)
+            .read_range(key, n * RANGE, RANGE)
             .map_err(|e| io::Error::new(e.kind(), said(&e)))?;
         let Some((bytes, total)) = got else {
             return Err(io::Error::new(
@@ -1092,7 +1040,14 @@ pub(crate) struct Archive {
     /// exported, and is not archived meanwhile. Shared with the browser's playing
     /// ([`crate::play`]), which notes its reads itself.
     pub(crate) reads: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// The copies being fetched to be served over the file channel, by their files here
+    /// ([`LibraryServer::staged`]).
+    staging: Mutex<BTreeMap<PathBuf, Staging>>,
 }
+
+/// One such fetch: how it ended, once it has. Whoever asks for the same file meanwhile
+/// waits for it.
+type Staging = Arc<OnceLock<Result<(), String>>>;
 
 impl Archive {
     pub(crate) fn new() -> Archive {
@@ -1103,6 +1058,7 @@ impl Archive {
             worker: Mutex::new(None),
             listened: crate::listened::Log::default(),
             reads: Arc::new(Mutex::new(BTreeMap::new())),
+            staging: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1219,10 +1175,9 @@ impl LibraryServer {
                 let bucket: Arc<dyn Bucket> = match &s.store {
                     ArchiveStore::S3 { .. } => {
                         let set = s.store.s3(s.timeout).unwrap_or_default();
-                        Arc::new(
-                            idn_s3::Client::new(set)
-                                .map_err(|e| s.store.hide(&format!("archive: {e}")))?,
-                        )
+                        let client = idn_s3::Client::new(set)
+                            .map_err(|e| s.store.hide(&format!("archive: {e}")))?;
+                        Arc::new(S3Place::over(client, ""))
                     }
                     ArchiveStore::Remote { remote, bucket } => Arc::new(remote::RemoteBucket::new(
                         remote.clone(),
@@ -1439,7 +1394,8 @@ impl LibraryServer {
     /// Archived item `id` (with `file`: that file of an archived recording) fetched into
     /// the archive's folder to be served over the file channel (a fetch, resumed from
     /// where it stopped): its file there. Blocks while it comes (a fetch from the bucket
-    /// starts slower). Refused when it isn't archived or the bucket doesn't give it
+    /// starts slower); asked for by several at once, it is fetched once, and all are
+    /// answered with how that went. Refused when it isn't archived or the bucket doesn't give it
     /// ([`BUCKET_UNREACHABLE`] while it doesn't answer).
     pub(crate) fn staged(&self, id: &str, file: Option<&str>) -> Result<PathBuf, String> {
         let (key, size, sha, name, real_id) = {
@@ -1472,14 +1428,49 @@ impl LibraryServer {
             .join("stage")
             .join(&real_id)
             .join(&name);
-        let fresh = std::fs::metadata(&to).is_ok_and(|m| m.len() == size);
+        let turn = self
+            .archive
+            .staging
+            .lock_ok()
+            .entry(to.clone())
+            .or_default()
+            .clone();
+        let done = turn
+            .get_or_init(|| self.stage(&key, &to, size, sha.as_deref(), &real_id))
+            .clone();
+        {
+            // (Over: the next to ask looks at the file again.)
+            let mut staging = self.archive.staging.lock_ok();
+            if staging.get(&to).is_some_and(|t| Arc::ptr_eq(t, &turn)) {
+                staging.remove(&to);
+            }
+        }
+        done?;
+        // (Its last use: kept for the archive's `stage_keep` after it.)
+        if let Ok(f) = std::fs::File::options().write(true).open(&to) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Ok(to)
+    }
+
+    /// The object at `key` (of `size` bytes, its SHA-256 `sha` when known; item
+    /// `real_id`'s) in the file `to`, unless it is there already: fetched and checked.
+    fn stage(
+        &self,
+        key: &str,
+        to: &Path,
+        size: u64,
+        sha: Option<&str>,
+        real_id: &str,
+    ) -> Result<(), String> {
+        let fresh = std::fs::metadata(to).is_ok_and(|m| m.len() == size);
         if !fresh {
             let bucket =
                 self.archive.reader.bucket().ok_or_else(|| {
                     format!("{BUCKET_UNREACHABLE}: the library has no bucket set")
                 })?;
             let got = std::fs::create_dir_all(to.parent().unwrap_or(&self.dir))
-                .and_then(|()| bucket.get_to_file(&key, &to, &mut |_, _| true));
+                .and_then(|()| bucket.fetch(key, to, &mut |_, _| true));
             match got {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1499,12 +1490,12 @@ impl LibraryServer {
                 }
             }
             // (Checked whole once, as it came: what the channel serves is the item.)
-            let ok = std::fs::metadata(&to).is_ok_and(|m| m.len() == size)
-                && sha.as_ref().is_none_or(|s| {
-                    index::sha256_of(&to, 0).is_ok_and(|h| h.eq_ignore_ascii_case(s))
+            let ok = std::fs::metadata(to).is_ok_and(|m| m.len() == size)
+                && sha.is_none_or(|s| {
+                    index::sha256_of(to, 0).is_ok_and(|h| h.eq_ignore_ascii_case(s))
                 });
             if !ok {
-                let _ = std::fs::remove_file(&to);
+                let _ = std::fs::remove_file(to);
                 idn_open_protocol::log::log(&format!(
                     "library: {real_id}: its archived copy isn't the item's (size or SHA-256)"
                 ));
@@ -1513,11 +1504,7 @@ impl LibraryServer {
                 ));
             }
         }
-        // (Its last use: kept for the archive's `stage_keep` after it.)
-        if let Ok(f) = std::fs::File::options().write(true).open(&to) {
-            let _ = f.set_modified(std::time::SystemTime::now());
-        }
-        Ok(to)
+        Ok(())
     }
 
     /// What a read that needs archived item `id`'s bytes here is answered (a fetch over
@@ -1890,17 +1877,20 @@ impl LibraryServer {
         // Sent, its progress told now and then.
         let start = Instant::now();
         let mut told = Instant::now();
-        let ctype = object_type(&want.path);
-        let sent = bucket.put_file(&key, &file, ctype, &mut |done, total| {
+        let with = PutAs {
+            modified: None,
+            content_type: object_type(&want.path),
+        };
+        let sent = bucket.put(&key, &file, with, &mut |done, total| {
             keep_rate(set.rate, done, start);
             self.progress("archive_progress", &want.id, done, total, &mut told);
             !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
         });
         sent.map_err(|e| JobError::of(&e))?;
-        match bucket.head(&key) {
+        match bucket.size(&key) {
             Ok(Some(n)) if n == want.size => {}
             Ok(_) => {
-                let _ = bucket.delete(&key);
+                let _ = bucket.remove(&key);
                 return Err(fail("the bucket holds another size than was sent"));
             }
             Err(e) => return Err(JobError::of(&e)),
@@ -1929,7 +1919,7 @@ impl LibraryServer {
             .is_ok_and(|m| (m.len(), index::mtime_of(&m)) == (want.size, want.mtime));
         if !same || !still {
             drop(ix);
-            let _ = bucket.delete(&key);
+            let _ = bucket.remove(&key);
             return Err(fail("it changed while it was sent: not archived"));
         }
         let at = idn_common::epoch::secs();
@@ -2001,7 +1991,7 @@ impl LibraryServer {
             .map_err(|e| JobError::Fail(e.to_string()))?;
         let start = Instant::now();
         let mut told = Instant::now();
-        let got = bucket.get_to_file(&key, &tmp, &mut |done, total| {
+        let got = bucket.fetch(&key, &tmp, &mut |done, total| {
             keep_rate(set.rate, done, start);
             self.progress("restore_progress", &want.id, done, total, &mut told);
             !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
@@ -2059,7 +2049,7 @@ impl LibraryServer {
         let _ = std::fs::remove_dir(tmp.parent().unwrap_or(&self.dir));
         self.archive.reader.forget(&key);
         // The object is no longer needed: deleted (a refusal is counted, as the trash's).
-        if let Err(e) = bucket.delete(&key) {
+        if let Err(e) = bucket.remove(&key) {
             self.delete_refused(&now.id, &key, &e, set.delete_tries, true);
         }
         Ok(())
@@ -2118,7 +2108,7 @@ impl LibraryServer {
             };
             let mut gone = true;
             for key in &keys {
-                match bucket.delete(key) {
+                match bucket.remove(key) {
                     Ok(()) => self.archive.reader.forget(key),
                     Err(e) => {
                         if unreachable(&e) {

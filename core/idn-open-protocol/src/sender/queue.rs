@@ -190,6 +190,21 @@ impl FrameQueue {
         self.ready.notify_all();
     }
 
+    /// Empties the queue: of `f` and what waited behind it, the newest with a picture (a
+    /// source that holds still may not send another soon), or the newest if none has one;
+    /// and whether HX was dropped, so that its stream must start again on a keyframe.
+    pub(super) fn newest(&self, mut f: Arc<MediaFrame>) -> (Arc<MediaFrame>, bool) {
+        let picture = |f: &MediaFrame| !f.planes.is_empty() || f.hx_video.is_some();
+        let mut dropped_hx = false;
+        while let Some(n) = self.recv_timeout(Duration::ZERO) {
+            if picture(&n) || !picture(&f) {
+                dropped_hx |= f.hx_video.is_some();
+                f = n;
+            }
+        }
+        (f, dropped_hx)
+    }
+
     pub(super) fn recv_timeout(&self, t: Duration) -> Option<Arc<MediaFrame>> {
         let mut g = self.q.lock_ok();
         let end = Instant::now() + t;

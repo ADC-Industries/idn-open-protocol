@@ -1,0 +1,145 @@
+//! The folders of its own a program has for the machine's cloud backup
+//! ([`Node::tell_folders`], idn-site-manager.md §SM.8.2): its recordings, the daily copies
+//! of its settings. Only the program knows where they are (its settings say), so it tells
+//! the Node, which keeps them and copies them when the site's backup is to
+//! (`idn_cloud::folders`): also while the program doesn't run.
+//!
+//! The request (approved programs): `<folders><folder name path><leave_out>RULE</leave_out>…
+//! </folder>…</folders>`.
+
+use super::Node;
+use crate::xml::Element;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A program's folders are told again this long after the Node didn't take them (not
+/// allowed yet, just gone)…
+const AGAIN: Duration = Duration::from_secs(60);
+/// …and this long after it did: a Node whose state was cleared since learns them too.
+const STILL: Duration = Duration::from_secs(3600);
+
+/// A folder a program has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnFolder {
+    /// `recordings-PROGRAM` or `settings-PROGRAM` (small letters, digits, `-`): its folder's
+    /// name in the backup.
+    pub name: String,
+    /// Its full path, there yet or not.
+    pub path: PathBuf,
+    /// What in it isn't copied, beside files being written (`*.part`, `*.tmp`): rclone's
+    /// filter rules.
+    pub leave_out: Vec<String>,
+}
+
+impl OwnFolder {
+    /// The recordings of `program`, in `path`.
+    pub fn recordings(program: &str, path: impl Into<PathBuf>) -> OwnFolder {
+        OwnFolder {
+            name: format!("recordings-{program}"),
+            path: path.into(),
+            leave_out: Vec::new(),
+        }
+    }
+
+    /// The daily copies of the settings `program` keeps in `dir`
+    /// ([`idn_common::fsutil::keep_daily_settings_copies`]).
+    pub fn settings(program: &str, dir: &Path) -> OwnFolder {
+        OwnFolder {
+            name: format!("settings-{program}"),
+            path: dir.join(idn_common::fsutil::SETTINGS_BACKUPS),
+            leave_out: Vec::new(),
+        }
+    }
+
+    /// With `rules` left out too.
+    pub fn without(mut self, rules: &[&str]) -> OwnFolder {
+        self.leave_out.extend(rules.iter().map(|r| (*r).to_owned()));
+        self
+    }
+}
+
+/// The request that tells `folders`.
+pub fn element(folders: &[OwnFolder]) -> Element {
+    folders.iter().fold(Element::new("folders"), |e, f| {
+        let one = Element::new("folder")
+            .with_attr("name", &f.name)
+            .with_attr("path", &f.path.to_string_lossy());
+        e.with_child(f.leave_out.iter().fold(one, |one, rule| {
+            one.with_child(Element::new("leave_out").with_text(rule))
+        }))
+    })
+}
+
+/// The folders a request tells.
+pub fn from_element(e: &Element) -> Vec<OwnFolder> {
+    e.children_named("folder")
+        .map(|f| OwnFolder {
+            name: f.attr("name").unwrap_or("").to_owned(),
+            path: PathBuf::from(f.attr("path").unwrap_or("")),
+            leave_out: f
+                .children_named("leave_out")
+                .map(|r| r.text.clone())
+                .collect(),
+        })
+        .collect()
+}
+
+impl Node {
+    /// Tells the Node the folders this program has for the machine's cloud backup.
+    pub fn tell_folders(&self, folders: &[OwnFolder]) -> io::Result<()> {
+        self.request(element(folders)).map(drop)
+    }
+
+    /// [`Node::tell_folders`] on a thread of its own, now and as long as the connection is
+    /// kept: a program waiting to be allowed is heard once it is. (A path that isn't text
+    /// can't be told: left out.)
+    pub fn keep_telling_folders(self: &Arc<Self>, folders: Vec<OwnFolder>) {
+        let folders: Vec<OwnFolder> = folders
+            .into_iter()
+            .filter(|f| f.path.to_str().is_some())
+            .collect();
+        let me = Arc::downgrade(self);
+        let told = std::thread::Builder::new()
+            .name("idn-node-folders".into())
+            .spawn(move || {
+                let mut said = String::new();
+                while let Some(node) = me.upgrade() {
+                    let told = node.tell_folders(&folders);
+                    drop(node);
+                    // (Why not, said once: it is tried again.)
+                    if let Err(e) = &told
+                        && said != e.to_string()
+                    {
+                        said = e.to_string();
+                        crate::log::log(&format!(
+                            "the IDN Node wasn't told this program's folders to back up: {said}"
+                        ));
+                    }
+                    std::thread::sleep(if told.is_ok() { STILL } else { AGAIN });
+                }
+            });
+        if let Err(e) = told {
+            crate::log::log(&format!("this program's folders to back up: {e}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_are_read_back_as_told() {
+        let folders = [
+            OwnFolder::recordings("desk", "/srv/a & b/recordings").without(&["edit.*.lock"]),
+            OwnFolder::settings("desk", Path::new("/srv/desk")),
+        ];
+        assert_eq!(folders[1].name, "settings-desk");
+        assert!(folders[1].path.starts_with("/srv/desk"));
+        let sent = crate::xml::parse(&element(&folders).to_xml()).unwrap();
+        assert_eq!(from_element(&sent), folders);
+        assert!(from_element(&Element::new("folders")).is_empty());
+    }
+}

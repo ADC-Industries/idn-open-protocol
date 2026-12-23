@@ -552,9 +552,12 @@ pub(super) fn choose_codec(
     }
 }
 
+/// A path that took this long to open, a few frames, goes on from the newest frame.
+const CONNECTED_LATE: Duration = Duration::from_millis(100);
+
 /// The receiver's media path opened again, when the transports it asked for changed: the
 /// link's streams or multicast (§E.11.5), secure QUIC or media inline (§E.8.4), or QUIC,
-/// UDP, TCP or multicast (§6). Gives the frame to go on with (after connecting securely,
+/// UDP, TCP or multicast (§6). Gives the frame to go on with (after connecting took long,
 /// the newest), and whether HX frames queued before it were dropped.
 pub(super) fn open_media(
     cx: &Ctx,
@@ -577,6 +580,9 @@ pub(super) fn open_media(
         secure,
         ..
     } = *cx;
+    let started = Instant::now();
+    // Frames refused while connecting are expected, not "skipped" (§E.5).
+    let skipped = client.skipped.load(Ordering::Relaxed);
     if let Some(lc) = link_conn {
         // The link's media streams, or multicast if the receiver asked for it and
         // this output sends it (§E.11.5).
@@ -622,8 +628,6 @@ pub(super) fn open_media(
                 let key = session_creds
                     .as_ref()
                     .expect("an encrypted session has credentials");
-                // Frames refused while connecting are expected, not "skipped" (§E.5).
-                let skipped = client.skipped.load(Ordering::Relaxed);
                 let r = crate::squic::connect(key, peer.ip(), offer, crate::squic::CONNECT_TIMEOUT);
                 client.skipped.store(skipped, Ordering::Relaxed);
                 match r {
@@ -651,21 +655,6 @@ pub(super) fn open_media(
             }
         });
     }
-    // Connecting may have taken up to 2 s: continue with the newest frame instead of
-    // sending the backlog as a burst. (Not on a link, nor media inline without a secure
-    // QUIC offer: nothing was connected, and the queued sound must go.)
-    // Whether HX was dropped so: the receiver's stream then starts again on a keyframe.
-    let mut dropped_hx = false;
-    let f = if secure && link_conn.is_none() && wn.squic.is_some() {
-        let mut f = f;
-        while let Some(n) = frames.0.recv_timeout(Duration::ZERO) {
-            dropped_hx |= f.hx_video.is_some();
-            f = n;
-        }
-        f
-    } else {
-        f
-    };
     if !secure {
         // Encrypted mode sends no plain copy: others get unicast (§E.17.1).
         let ann = multicast_announcement
@@ -680,9 +669,17 @@ pub(super) fn open_media(
             }
             _ => {
                 set_mc(None);
-                open_path(peer.ip(), wn, client)?
+                let p = open_path(peer.ip(), wn, client)?;
+                client.skipped.store(skipped, Ordering::Relaxed);
+                p
             }
         });
     }
-    Ok((f, dropped_hx))
+    // Connecting may have taken seconds (a handshake or probes not answered): go on with the
+    // newest frame instead of sending the backlog as a burst of late sound, whatever the path.
+    // One opened at once loses nothing.
+    if started.elapsed() < CONNECTED_LATE {
+        return Ok((f, false));
+    }
+    Ok(frames.0.newest(f))
 }

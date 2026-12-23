@@ -566,6 +566,8 @@ pub struct ClientShared {
     tally_hub: Arc<TallyHub>,
     /// The sender's totals, shared by all its receivers.
     totals: Arc<SendTotals>,
+    /// The sender's colour description, shared by all its receivers.
+    color: Arc<Mutex<crate::ext::ColorInfo>>,
     writer: Mutex<Option<Arc<Mutex<TcpStream>>>>,
     /// Its link (§E.11), when it came over one: closed with `GOING_AWAY` on departure.
     link: Mutex<Option<crate::link::LinkConn>>,
@@ -655,6 +657,9 @@ pub struct Sender {
     departing: Arc<AtomicBool>,
     /// `ndi_color_info` for every video frame, if the source is not BT.709 SDR (§E.7).
     color_info: Mutex<Option<String>>,
+    /// The colour description receivers are told as they connect, and when its bits change
+    /// (`x_idn_color`, §E.7).
+    color: Arc<Mutex<crate::ext::ColorInfo>>,
     /// Metadata messages received from receivers (kind 3), with the receiver's name and
     /// how its session was authenticated (a device of our site, `secure/2`; a linked
     /// computer, `pair/1`); the latest [`Sender::METADATA_KEPT`] until taken.

@@ -37,6 +37,9 @@ pub enum FrameError {
     /// `hdr_len` or `data_len` exceeds the configured limit. The stream cannot be
     /// resynchronised; the connection must be closed (§1.9).
     TooLarge { hdr_len: u32, data_len: u32 },
+    /// A media message's length (§2.3.2) isn't the one its header needs: `said` bytes for
+    /// `needs`. The stream cannot be resynchronised.
+    BadLength { said: u32, needs: usize },
     /// A kind-1/3 payload lacks its terminating NUL or is not UTF-8.
     BadText,
 }
@@ -49,6 +52,9 @@ impl fmt::Display for FrameError {
                     f,
                     "frame too large (hdr_len {hdr_len}, data_len {data_len})"
                 )
+            }
+            FrameError::BadLength { said, needs } => {
+                write!(f, "message length {said}, where its header needs {needs}")
             }
             FrameError::BadText => write!(f, "text payload missing NUL or not UTF-8"),
         }
@@ -391,7 +397,9 @@ mod tests {
     fn decode_copies_payload_exactly() {
         // The payload is its own exact copy, not the whole body shifted down.
         let f = Frame::text(kind::METADATA, 7, &"x".repeat(1000));
-        let (d, _) = Frame::decode(&f.encode(), &Limits::default()).unwrap().unwrap();
+        let (d, _) = Frame::decode(&f.encode(), &Limits::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(d, f);
         assert_eq!(d.payload.capacity(), d.payload.len());
     }

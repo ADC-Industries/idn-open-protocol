@@ -271,7 +271,7 @@ fn stills_are_bt709_with_their_alpha() {
         ok.then_some(out)
     };
     let Some(red) = make("red.png", "0xFD0000", "rgb24") else {
-        eprintln!("no ffmpeg program: skipped");
+        idn_common::testing::skip("ffmpeg", "no ffmpeg program");
         return;
     };
     let at = |p: &PlanarFrame| {
@@ -364,7 +364,7 @@ fn moving_pictures_keep_their_alpha() {
 /// 4:2:2 planes; a file's NV12): BT.709 for RGB, and its time a picture.
 ///   cargo test --release -p idn-ffmpeg --lib -- --ignored --nocapture to_planar_time
 #[test]
-#[ignore]
+#[ignore = "timing"]
 fn to_planar_time() {
     use ff::AVPixelFormat::*;
     for (fmt, name) in [
@@ -452,4 +452,64 @@ fn mp4_configuration_and_nal_units_become_annex_b() {
         parse_config(Codec::H264, &[0, 0, 0, 1, 0x67]).unwrap().0,
         None
     );
+}
+
+/// A file's description comes from its real pixel format and colours: BT.601 however it is
+/// named, 10 bits for a 10-bit HDR file, and what the container leaves out from the first
+/// decoded picture; RGB (converted here) stays BT.709 in 8 bits.
+#[test]
+fn a_file_is_described_as_its_pictures_are() {
+    use ff::AVColorPrimaries as P;
+    use ff::AVColorSpace as S;
+    use ff::AVColorTransferCharacteristic as T;
+    use ff::AVPixelFormat as F;
+    use idn_open_protocol::color::{ColorConfig, Matrix, Primaries, Transfer};
+    let of = |d: &Description| {
+        let mut c = ColorConfig::default();
+        let bits = describe(d, &mut c);
+        (c.matrix, c.transfer, c.primaries, bits)
+    };
+    let unsaid = Description {
+        format: F::AV_PIX_FMT_YUV420P,
+        space: S::AVCOL_SPC_UNSPECIFIED,
+        trc: T::AVCOL_TRC_UNSPECIFIED,
+        primaries: P::AVCOL_PRI_UNSPECIFIED,
+        height: 1080,
+    };
+    let sdr = |m: Matrix| (m, Transfer::Sdr, Primaries::Bt709, 8);
+    assert_eq!(of(&unsaid), sdr(Matrix::Bt709));
+    let sd = Description {
+        height: 480,
+        ..unsaid
+    };
+    assert_eq!(of(&sd), sdr(Matrix::Bt601));
+    for space in [
+        S::AVCOL_SPC_BT470BG,
+        S::AVCOL_SPC_SMPTE170M,
+        S::AVCOL_SPC_SMPTE240M,
+    ] {
+        assert_eq!(of(&Description { space, ..unsaid }), sdr(Matrix::Bt601));
+    }
+    let hdr = Description {
+        format: F::AV_PIX_FMT_YUV420P10LE,
+        space: S::AVCOL_SPC_BT2020_NCL,
+        trc: T::AVCOL_TRC_SMPTE2084,
+        primaries: P::AVCOL_PRI_BT2020,
+        height: 2160,
+    };
+    let hdr_is = (Matrix::Bt2020, Transfer::Pq, Primaries::Bt2020, 10);
+    assert_eq!(of(&hdr), hdr_is);
+    let rgb = Description {
+        format: F::AV_PIX_FMT_BGR24,
+        ..sd
+    };
+    assert_eq!(of(&rgb), sdr(Matrix::Bt709));
+    // The container says nothing: the picture's own, and the other way round.
+    let nothing = Description {
+        format: F::AV_PIX_FMT_NONE,
+        ..unsaid
+    };
+    assert_eq!(of(&nothing), sdr(Matrix::Bt709));
+    assert_eq!(of(&or_stream(hdr, &nothing)), hdr_is);
+    assert_eq!(of(&or_stream(nothing, &hdr)), hdr_is);
 }

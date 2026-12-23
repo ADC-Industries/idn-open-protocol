@@ -5,9 +5,10 @@
 //! thumbnails, preview copies and facts. The rest of the library's own folder is not
 //! restored: the open library writes it.
 
-use super::{Host, Mode, Plain, local_path};
+use super::{Host, Mode, Plain};
 use idn_library::server::LibraryServer;
 use idn_library::{recording, transcripts};
+use idn_rclone::path::under;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
@@ -55,7 +56,7 @@ impl Host for LibraryHost<'_> {
     /// item attached to another goes to the trash with it) is done.
     fn aside(&self, path: &str, coming: bool) -> io::Result<()> {
         let Some(id) = self.library.id_at(path) else {
-            let gone = local_path(self.library.dir(), path)
+            let gone = under(self.library.dir(), path)
                 .symlink_metadata()
                 .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
             return if gone {
@@ -476,7 +477,7 @@ mod tests {
         crate::backup::put_readable_index(dir, idn_library::index::readable_index(dir));
         let remote = ask(dest, dir, Mode::Merge).remote;
         crate::own::sync(
-            crate::own::place(&remote).unwrap().unwrap().as_ref(),
+            idn_rclone::place::open(&remote).unwrap().unwrap().as_ref(),
             &crate::own::Limiter::new(""),
             dir,
             &crate::own::Filter::new(crate::LIBRARY_EXCLUDE),

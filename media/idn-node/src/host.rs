@@ -227,8 +227,9 @@ async fn serve_with(
             let listen = cfg.local_api;
             // (The core's word on it, the one kept.)
             let service = core.runs_as_service();
+            let cloud = core.cloud().clone();
             match tokio::task::spawn_blocking(move || {
-                crate::link::service::start(&state, sites, name, listen, service)
+                crate::link::service::start(&state, sites, name, listen, service, cloud)
             })
             .await
             {

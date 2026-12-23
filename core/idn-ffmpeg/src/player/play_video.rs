@@ -212,9 +212,28 @@ impl Play {
         }
     }
 
+    /// The output described as the file's first decoded picture says it is, before that
+    /// picture goes out: the container (all there is until then) may leave the pixel
+    /// format or the colours out, or say others than the pictures' own, and the output
+    /// kept its description of BT.709 in 8 bits.
+    fn say_colour(&mut self, frame: &Frame) {
+        if !std::mem::take(&mut self.describe) {
+            return;
+        }
+        let Some(s) = self.vstream.as_ref() else {
+            return;
+        };
+        let d = or_stream(frame.description(), &stream_description(s));
+        let mut c = idn_open_protocol::color::ColorConfig::default();
+        let bits = describe(&d, &mut c);
+        self.out.set_color(&c);
+        self.out.set_bits(bits.min(super::SENT_BITS));
+    }
+
     /// A decoded picture of time `t`: to the download helpers when it is on the GPU and
     /// they run, else downloaded (if need be) and converted here; queued either way.
     pub(super) fn take_picture(&mut self, frame: Frame, gpu: bool, t: i64) {
+        self.say_colour(&frame);
         // Warm: decoded, but left where it is while nothing needs it.
         if self.cfg.idle == IdleDecode::Warm
             && !self.needed()

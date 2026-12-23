@@ -378,6 +378,22 @@ fn node_media_dir(node: Option<&idn_open_protocol::node::Node>) -> Option<PathBu
     Some(dir)
 }
 
+/// What is wrong now, for the state's `problems`: an FFmpeg program missing (no lengths,
+/// thumbnails or preview copies for the library's new items until it is there).
+fn ffmpeg_problems(missing: Option<idn_common::ffmpeg::Missing>) -> Vec<Value> {
+    missing
+        .map(|m| {
+            web::problems::problem(
+                m.code(),
+                "warning",
+                &m.to_string(),
+                json!({"program": m.program.name()}),
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
 /// The Node's media state: the site's machines and the files to and from them.
 fn node_media(node: Option<&idn_open_protocol::node::Node>) -> Value {
     let Some(r) = node.and_then(|n| n.request(Element::new("media")).ok()) else {
@@ -484,6 +500,9 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
                 o.extend(d);
             }
             s["site"] = node_media(app.node.as_deref());
+            s["problems"] = json!(ffmpeg_problems(
+                idn_library::proxy::make::ffmpeg_here().err()
+            ));
             // The library's catalog is its own request (it can be large): its version.
             s["library_version"] = json!(app.library.version());
             s["version"] = json!(app.version());
@@ -696,6 +715,16 @@ mod tests {
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
     use idn_web::{SiteKeys, TokenCheck};
+
+    /// A missing FFmpeg program is one of the state's problems, named.
+    #[test]
+    fn a_missing_ffmpeg_is_a_problem() {
+        assert!(ffmpeg_problems(None).is_empty());
+        let p = ffmpeg_problems(Some(idn_common::ffmpeg::Program::Ffprobe.missing()));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["problem"], idn_common::ffmpeg::NOT_FOUND);
+        assert_eq!(p[0]["program"], "ffprobe");
+    }
 
     fn request(method: &str, path: &str, auth: Option<&str>, body: Value) -> Request {
         let mut headers: std::collections::HashMap<String, String> =

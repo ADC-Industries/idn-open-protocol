@@ -1,6 +1,6 @@
 [package]
 name = "idn-rclone"
-description = "rclone as IDN uses it (shipped with IDN, run as its own program): the pinned program, its remote-control API, destinations and their sign-ins, a Google Drive or an SMB share served as an S3 store, a folder as an object store by its own code"
+description = "rclone as IDN uses it (shipped with IDN, run as its own program): the pinned program, its remote-control API, destinations and their sign-ins, a Google Drive or an SMB share served as an S3 store; and the one way to every place files go (a folder and an S3 store by its own code, the others through rclone)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
 version.workspace = true

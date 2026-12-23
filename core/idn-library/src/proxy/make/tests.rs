@@ -31,8 +31,8 @@ fn what_a_video_needs_for_its_preview_copy() {
         CopyNeed::None
     );
     assert_eq!(
-        need(&json!({"size": 40_000_000, "modified": 1000, "unprobed": NO_FFMPEG})),
-        CopyNeed::Cannot(NO_FFMPEG)
+        need(&json!({"size": 40_000_000, "modified": 1000, "unprobed": "no ffmpeg"})),
+        CopyNeed::Cannot("no ffmpeg".into())
     );
     assert!(matches!(
         need(&json!({"size": 40_000_000, "modified": 1000})),
@@ -171,12 +171,18 @@ fn the_h264_encoder_picked() {
     assert_eq!(pick_h264(" V....D h264_nvenc  NVIDIA"), None);
 }
 
-/// A program missing is named, with where it was looked for.
+/// A copy that failed for want of ffmpeg says so in the catalog with its code; one
+/// ffmpeg refused has no code.
 #[test]
-fn a_missing_program_is_named() {
-    let m = missing("ffmpeg");
-    assert!(m.starts_with("no ffmpeg in IDN's programs folder"), "{m}");
-    assert!(m.ends_with("or on the PATH"), "{m}");
+fn a_missing_program_has_its_code_in_the_catalog() {
+    let of = |e: String| {
+        let kept = json!({"state": "failed", "error": e, "tries": 1, "retry_at": null});
+        crate::proxy::Proxy::from_json(&kept).unwrap().to_json()
+    };
+    let v = of(Program::Ffmpeg.missing().to_string());
+    assert_eq!(v["code"], idn_common::ffmpeg::NOT_FOUND, "{v}");
+    let v = of("ffmpeg: Invalid data found when processing input".into());
+    assert!(v.get("code").is_none(), "{v}");
 }
 
 /// A program that runs too long, or is told to stop, is stopped at once; its errors'
@@ -216,7 +222,7 @@ fn a_copy_is_stopped_when_told() {
 /// ffmpeg's reason, not to be tried again.
 #[test]
 fn a_real_copy_with_ffmpeg() {
-    let Some(ff) = program("ffmpeg") else {
+    let Ok(ff) = Program::Ffmpeg.find() else {
         return;
     };
     let dir = idn_common::testing::TempDir::new("lib-copy-real");
