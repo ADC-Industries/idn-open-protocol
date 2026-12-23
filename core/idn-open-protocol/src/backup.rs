@@ -72,11 +72,18 @@ fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Vec<(String, PathBuf)>> {
             }) {
                 continue;
             }
+            // (Not a file on its way or set aside: an upload half done, a save's temporary
+            // file, a database moved elsewhere.)
+            if rel
+                .last()
+                .is_some_and(|n| crate::state_table::temporary_name(n))
+            {
+                continue;
+            }
             let t = e.file_type()?;
             if t.is_dir() {
                 stack.push(p);
-            } else if t.is_file() && !rel.last().is_some_and(|n| n.ends_with(".part")) {
-                // (Not an upload or a download half done.)
+            } else if t.is_file() {
                 out.push((rel.join("/"), p));
             }
         }

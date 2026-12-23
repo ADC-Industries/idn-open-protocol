@@ -34,8 +34,18 @@ pub struct Config {
     /// idn-site-manager-sidecar.md §SC.4.1), in every mode; empty: snapshots refused.
     pub snapshot_dirs: Vec<PathBuf>,
     /// Where Voice's recordings are kept: with the other state files in the store (the
-    /// default), in the state folder alone, or in an S3-compatible bucket.
+    /// default), or in a storage location.
     pub voice_recordings: VoiceRecordings,
+    /// The folders a storage location of kind `folder` may lie in when it is made or changed
+    /// over an endpoint's HTTP API (`/api/storage`, [`Self::endpoint`]), and a certificate
+    /// file (`ca`) one names; empty: no folder locations over it. Each a full path, best
+    /// written by this program alone, and never one the state folder is in. The program's own
+    /// calls ([`HostCall`](crate::link::http::HostCall), [`idn_storage::Storage`]) aren't held
+    /// to it.
+    pub storage_folders: Vec<PathBuf>,
+    /// Whether a location of kind `rclone` (any rclone remote, as rclone writes one: this
+    /// machine's files too) may be made over that API; off unless set.
+    pub storage_raw_rclone: bool,
 }
 
 /// The door of a Site Manager: its UDP port for QUIC links.
@@ -648,6 +658,12 @@ impl Config {
             within(field, b.what, v, b.lo, Some(b.hi))?;
         }
         self.voice_recordings.check()?;
+        if let Some(f) = self.storage_folders.iter().find(|f| !f.is_absolute()) {
+            return Err(idn_common::err::invalid_input(format!(
+                "storage_folders: {}: a full path",
+                f.display()
+            )));
+        }
         Ok(())
     }
 
@@ -656,8 +672,10 @@ impl Config {
     /// ([`OffSite::from_env`]), the inbox's ([`InboxLimits::from_env`]), the links'
     /// ([`LinkLimits::from_env`]), where Voice's recordings are kept
     /// ([`VoiceRecordings::from_env`]), `IDN_TOKENS_PER_USER` (one user's most login tokens
-    /// in the record, 10 to 10000) and `IDN_SNAPSHOT_DIR` (the folders snapshots may be
-    /// written into, comma separated). A value out of range is refused, naming its
+    /// in the record, 10 to 10000), `IDN_SNAPSHOT_DIR` (the folders snapshots may be
+    /// written into, comma separated), `IDN_STORAGE_FOLDERS` (the folders storage locations
+    /// made over an endpoint's API may lie in, comma separated) and
+    /// `IDN_STORAGE_RAW_RCLONE` (`on`: raw rclone remotes too). A value out of range is refused, naming its
     /// variable.
     pub fn link_from_env(mut self) -> io::Result<Config> {
         self.files.from_env()?;
@@ -680,13 +698,21 @@ impl Config {
         }
         // (Read where a token is recorded; refused here when out of range.)
         crate::tokens::per_user_from_env()?;
-        if let Some(v) = idn_common::switches::value("IDN_SNAPSHOT_DIR") {
-            self.snapshot_dirs = v
-                .split(',')
+        let folders = |v: String| -> Vec<PathBuf> {
+            v.split(',')
                 .map(str::trim)
                 .filter(|d| !d.is_empty())
                 .map(PathBuf::from)
-                .collect();
+                .collect()
+        };
+        if let Some(v) = idn_common::switches::value("IDN_SNAPSHOT_DIR") {
+            self.snapshot_dirs = folders(v);
+        }
+        if let Some(v) = idn_common::switches::value("IDN_STORAGE_FOLDERS") {
+            self.storage_folders = folders(v);
+        }
+        if idn_common::switches::value("IDN_STORAGE_RAW_RCLONE").is_some() {
+            self.storage_raw_rclone = idn_common::switches::on("IDN_STORAGE_RAW_RCLONE");
         }
         Ok(self)
     }
@@ -977,22 +1003,23 @@ mod tests {
             },
             "files.index_names",
         );
-        let e = refused(
+        refused(
             Config {
                 voice_recordings: VoiceRecordings {
-                    store: RecordingsStore::S3(S3Settings {
-                        endpoint: "https://s3.example.com".into(),
-                        access_key: "AKID".into(),
-                        secret_key: "very-secret-text".into(),
-                        ..Default::default()
-                    }),
+                    store: RecordingsStore::Location(Default::default()),
                     ..Default::default()
                 },
                 ..Default::default()
             },
-            "voice_recordings.s3.bucket",
+            "voice_recordings.location",
         );
-        assert!(!e.contains("very-secret-text"), "{e}");
+        refused(
+            Config {
+                storage_folders: vec!["copies".into()],
+                ..Default::default()
+            },
+            "storage_folders",
+        );
     }
 
     /// A tenant's own limits, as the tenants file gives them: set over the process's,

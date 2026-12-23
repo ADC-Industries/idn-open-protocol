@@ -170,6 +170,7 @@ pub mod samples;
 pub mod secure;
 pub mod shutdown;
 pub mod simple;
+pub mod state_table;
 pub mod sync;
 pub mod text;
 pub mod trust;

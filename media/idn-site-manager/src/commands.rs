@@ -84,14 +84,38 @@ impl State {
             // Scheduled backups (§N.42): the schedule, and one now.
             "backup_schedule" => self.cmd_backup_schedule(body),
             // Backup to the cloud (§SM.8.2): the settings, a copy now, a check of the
-            // copies (read back, not restored), a restore of one, a Google Drive sign-in
-            // (its consent page, then the address pasted back).
+            // copies (read back, not restored), a restore of one.
             "cloud_backup"
             | "cloud_backup_now"
             | "cloud_backup_verify"
-            | "cloud_backup_restore"
-            | "cloud_drive_start"
-            | "cloud_drive_finish" => self.cmd_cloud_backup(cmd, body),
+            | "cloud_backup_restore" => self.cmd_cloud_backup(cmd, body),
+            // The storage locations (crate::storage): the list, one added, changed, removed
+            // or tested, the recovery file, transfers paused or slowed while live, a Google
+            // Drive sign-in (its consent page, then the address pasted back).
+            "storage.locations"
+            | "storage.location_add"
+            | "storage.location_change"
+            | "storage.location_remove"
+            | "storage.location_test"
+            | "storage.recovery_export"
+            | "storage.live"
+            | "storage.drive_start"
+            | "storage.drive_finish" => {
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                match self.storage_command(cmd, &v) {
+                    Ok(v) => Response::json(v.to_string()),
+                    Err(e) => Response::json_err("400 Bad Request", &e),
+                }
+            }
+            // A restore onto a new machine (§SM.8.2), in the order it is made: what a
+            // destination holds, a look at one copy, the lost Site Manager's site staged
+            // here, the items of a library that come first, a lost machine's folder given
+            // to the one in its place.
+            "restore/sources" => self.cmd_restore(self.restore_sources(&json_of(body))),
+            "restore/preview" => self.cmd_restore(self.restore_preview(&json_of(body))),
+            "restore/take_place" => self.cmd_restore(self.restore_take_place(&json_of(body))),
+            "restore/first" => self.cmd_restore(self.restore_first(&json_of(body))),
+            "restore/adopt_machine" => self.cmd_restore(self.restore_adopt_machine(&json_of(body))),
             // A link test of a machine, answered at once, and what the site needs of a
             // machine's link (idn-link.md §L.4.9): the link component's.
             "link_test" | "link_need" => self.cmd_link(cmd, body),
@@ -378,7 +402,7 @@ impl State {
     }
 
     /// The cloud backup's commands (`cloud_backup`, `cloud_backup_now`, `cloud_backup_verify`,
-    /// `cloud_backup_restore`, `cloud_drive_start`, `cloud_drive_finish`), by `cmd`.
+    /// `cloud_backup_restore`), by `cmd`.
     fn cmd_cloud_backup(&self, cmd: &str, body: &[u8]) -> Response {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let r = match cmd {
@@ -389,12 +413,16 @@ impl State {
                 .cloud_backup_now()
                 .map(|()| serde_json::json!({"ok": true})),
             "cloud_backup_verify" => self.cloud_backup_verify(&v),
-            "cloud_backup_restore" => self.cloud_backup_restore(&v),
-            "cloud_drive_start" => self.cloud_drive_start(&v),
-            _ => self
-                .cloud_drive_finish(&v)
-                .map(|()| serde_json::json!({"ok": true})),
+            _ => self.cloud_backup_restore(&v),
         };
+        match r {
+            Ok(v) => Response::json(v.to_string()),
+            Err(e) => Response::json_err("400 Bad Request", &e),
+        }
+    }
+
+    /// What a call of a restore onto a new machine answered.
+    fn cmd_restore(&self, r: Result<serde_json::Value, String>) -> Response {
         match r {
             Ok(v) => Response::json(v.to_string()),
             Err(e) => Response::json_err("400 Bad Request", &e),
@@ -598,6 +626,11 @@ const NODE_KEYS: &[&str] = &[
     "lan_password",
     "lan_off",
 ];
+
+/// A command's body as JSON (`null` when it isn't).
+fn json_of(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(body).unwrap_or_default()
+}
 
 /// Whether `k` is a key of the `node` command.
 fn node_key(k: &str) -> bool {

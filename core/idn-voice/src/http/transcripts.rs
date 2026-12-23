@@ -12,7 +12,9 @@ use super::{admin, asked_here, bad, err, not_here};
 use crate::Voice;
 use crate::model::{model_name_form, transcript_language_form};
 use crate::store::Transmission;
-use crate::transcripts::{NO_TRANSCRIBER, TextMatch, Transcriber, Transcript, TranscriptJob};
+use crate::transcripts::{
+    NO_TRANSCRIBER, TextMatch, Transcriber, Transcript, TranscriptJob, bulk_room,
+};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -134,7 +136,8 @@ pub(super) struct MakeBody {
 
 /// `POST BASE/api/recordings/{id}/transcript`: its transcript in the language asked, kept
 /// (200, at once) or being made (202 with its job; one under way already is given, not
-/// started twice), audited. 400 for a language or model the host's transcriber hasn't
+/// started twice), audited. It goes before those of calls for many, and moves up a job of
+/// one still waiting. 400 for a language or model the host's transcriber hasn't
 /// (the reason lists those it has), 404 for no such recording, 429 with the queue full,
 /// 501 without a transcriber.
 pub(super) async fn make(
@@ -168,7 +171,7 @@ pub(super) async fn make(
         let (language, model) = t
             .resolve(&language, model.as_deref())
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        one(&v2, id, &language, &model, b.again, &name)
+        one(&v2, id, &language, &model, b.again, &name, true)
     })
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
@@ -188,7 +191,8 @@ pub(super) async fn make(
 }
 
 /// One recording's transcript asked for (resolved): kept, the job under way, or a job
-/// queued (and handed over when there is room). On a thread that may wait.
+/// queued (and handed over when there is room). Asked by itself (`single`) it goes before
+/// those of calls for many, which leave it room in the queue. On a thread that may wait.
 fn one(
     v: &Voice,
     id: u64,
@@ -196,6 +200,7 @@ fn one(
     model: &str,
     again: bool,
     by: &str,
+    single: bool,
 ) -> Result<Made, (StatusCode, String)> {
     let five = |e: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let Some(rec) = v.hub.store.transmission(id).map_err(five)? else {
@@ -205,15 +210,21 @@ fn one(
     if !again && let Some(t) = kept(v, &rec, language).map_err(five)? {
         return Ok(Made::Kept(t));
     }
-    if let Some(j) = jobs.active(id, Some(language)) {
+    let under_way = if single {
+        jobs.move_up(id, language)
+    } else {
+        jobs.active(id, Some(language))
+    };
+    if let Some(j) = under_way {
         return Ok(Made::Job(j));
     }
-    let most = v.hub.settings().transcript_queue as usize;
+    let queue = v.hub.settings().transcript_queue as usize;
+    let most = if single { queue } else { bulk_room(queue) };
     let waiting = jobs.waiting();
     if waiting >= most {
         return Ok(Made::Full(waiting));
     }
-    let j = jobs.enqueue(id, language, model, by);
+    let j = jobs.enqueue(id, language, model, by, single);
     jobs.pump();
     Ok(Made::Queued(jobs.job(j.job).unwrap_or(j)))
 }
@@ -362,8 +373,9 @@ pub(super) struct BulkBody {
 /// call, audited. By `ids` (at most the site's `transcript_bulk_max`): each queued, kept
 /// already, under way already or missing. By a range: those in it with none kept in the
 /// language (any kept, for `auto`) and none under way, the newest `limit` of them, queued
-/// oldest first; `more` says others are left (ask again once these are queued). `full`:
-/// the queue filled before all were queued.
+/// oldest first; `more` says others are left (ask again once these are queued). They wait
+/// behind recordings asked by themselves, and leave those some of the queue
+/// ([`bulk_room`]). `full`: that room was taken before all were queued.
 pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes) -> Response {
     if !asked_here(&headers) {
         return not_here();
@@ -450,7 +462,7 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
             }
         };
         for id in ids {
-            match one(&v2, id, &language, &model, b.again, &name)? {
+            match one(&v2, id, &language, &model, b.again, &name, false)? {
                 Made::Kept(_) => kept_ids.push(id),
                 Made::Queued(j) => queued.push(j),
                 Made::Job(_) => already.push(id),
@@ -488,8 +500,8 @@ pub(super) async fn bulk(State(v): State<Voice>, headers: HeaderMap, body: Bytes
     }
 }
 
-/// `GET BASE/api/recordings/transcripts/jobs`: the jobs (those not ended in their order,
-/// then the last ended, newest first), how many wait or run, the site's limits and
+/// `GET BASE/api/recordings/transcripts/jobs`: the jobs (those not ended in the order
+/// they run, then the last ended, newest first), how many wait or run, the site's limits and
 /// defaults, and the models the host has installed. 501 without a transcriber.
 pub(super) async fn jobs(State(v): State<Voice>, headers: HeaderMap) -> Response {
     if let Err(e) = admin(&v, &headers) {

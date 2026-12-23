@@ -66,7 +66,9 @@ fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]
     if api_key_given(app, h) {
         return not_a_person();
     }
-    let Caller { role, name: sub } = c;
+    let Caller {
+        role, name: sub, ..
+    } = c;
     if sub.starts_with("key:") {
         return not_a_person();
     }

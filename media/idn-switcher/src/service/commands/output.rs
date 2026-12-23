@@ -60,7 +60,7 @@ impl Service {
 
     /// One input recorded on its own.
     pub(super) fn cmd_iso_add(&self, c: &Call<'_>) -> Result<Value, String> {
-        // No file: the input's label as its name (in Videos/IDN Recordings).
+        // No file: the input's label as its name (in the recordings folder).
         let mut v = c.v.clone();
         if v["file"].as_str().is_none_or(|f| f.trim().is_empty()) {
             let input = v["input"].as_u64().ok_or("input: an input id")?;

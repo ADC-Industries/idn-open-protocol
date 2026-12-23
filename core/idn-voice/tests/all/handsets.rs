@@ -192,7 +192,7 @@ pub(crate) async fn provision(addr: SocketAddr, admin: &str, name: &str) -> (Str
 }
 
 /// Waits for what Voice publishes on `topic` with `event`.
-async fn published(told: &Told, topic: &str, event: &str) -> Value {
+pub(crate) async fn published(told: &Told, topic: &str, event: &str) -> Value {
     for _ in 0..60 {
         if let Some((_, v)) = told
             .published
@@ -725,7 +725,7 @@ async fn sos_reaches_dispatch_once_until_acknowledged() {
     let mut b = Client::connect(addr, &bob, "").await;
     let mut h = handset(addr, &cred, "").await;
 
-    // Only a handset sends one.
+    // Not from a site user: only a handset, or a person the program signed in.
     b.send(json!({"t": "sos"})).await;
     assert_eq!(b.wait("error").await["what"], "sos");
 
@@ -737,6 +737,7 @@ async fn sos_reaches_dispatch_once_until_acknowledged() {
     let s = a.wait("sos").await;
     assert_eq!(s["sos"]["id"].as_u64(), Some(id));
     assert_eq!(s["sos"]["handset"]["name"], "Truck 3");
+    assert!(s["sos"]["person"].is_null());
     assert_eq!(s["sos"]["position"]["lat"], 53.35);
     // Pressed again at once: the same alert, not sent to dispatch again.
     h.send(json!({"t": "sos"})).await;

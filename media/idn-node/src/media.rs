@@ -11,8 +11,10 @@
 //! (`idn_library`).
 
 use idn_common::sync::LockOk as _;
+use idn_library::proxy::make;
 use idn_library::{self as lib, kinds};
 use idn_open_protocol::channel::{FileInfo, FileSink, Handler, PathSink, Peer, Reply, Served};
+use idn_storage::Storage;
 use idn_web::{Request, Response};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
@@ -225,6 +227,9 @@ impl MediaNow {
 pub struct Media {
     me: Weak<Media>,
     dir: Mutex<PathBuf>,
+    /// The machine's storage locations: where the library's archive is kept, when one is
+    /// named.
+    storage: Arc<Storage>,
     transfers: Mutex<VecDeque<Transfer>>,
     /// The folder is the site's library (§N.26).
     library: AtomicBool,
@@ -289,10 +294,12 @@ fn link_host_without_route() -> Option<String> {
 }
 
 impl Media {
-    pub fn new(dir: PathBuf) -> Arc<Media> {
+    /// The media folder `dir`; its library's archive goes to one of `storage`'s locations.
+    pub fn new(dir: PathBuf, storage: Arc<Storage>) -> Arc<Media> {
         let media = Arc::new_cyclic(|me| Media {
             me: me.clone(),
             dir: Mutex::new(dir),
+            storage,
             transfers: Mutex::new(VecDeque::new()),
             library: AtomicBool::new(false),
             name: Mutex::new(String::new()),
@@ -339,7 +346,7 @@ impl Media {
                     if let Some(t) = self.transcriber.lock_ok().clone() {
                         x.set_transcriber(Some(t));
                     }
-                    library_from_env(&x);
+                    library_from_env(&x, &self.storage);
                     *s = Some(x)
                 }
                 Err(e) => {
@@ -682,21 +689,20 @@ impl Media {
 }
 
 /// The library's archive tier and listened-to log as the environment sets them
-/// (`IDN_LIBRARY_ARCHIVE_STORE`: `s3` with `IDN_LIBRARY_S3_…`, or `remote` with
-/// `IDN_LIBRARY_ARCHIVE_REMOTE` and `_BUCKET`: a Google Drive, an SMB share or a folder
-/// through rclone; the rule's and the open's `IDN_LIBRARY_ARCHIVE_…`;
+/// (`IDN_LIBRARY_ARCHIVE_LOCATION`: the id of one of `storage`'s locations, with `_FOLDER`,
+/// `_NAME`, and the rule's and the open's `IDN_LIBRARY_ARCHIVE_…`;
 /// `IDN_LIBRARY_LISTENED`, `IDN_LIBRARY_LISTENED_KEEP_DAYS`): nothing set, none
-/// ([`lib::ArchiveSettings::from_env`]). A setting refused is said in the log (never a
-/// sign-in), and the library runs without a bucket. The playing of recordings in browsers
-/// as `IDN_LIBRARY_PLAY_…` sets it ([`lib::PlaySettings::from_env`]); refused, its
-/// defaults.
-fn library_from_env(server: &Arc<lib::server::LibraryServer>) {
+/// ([`lib::ArchiveSettings::from_env`]). A setting refused is said in the log, and the
+/// library runs without an archive; a location not there yet is waited for. The playing of
+/// recordings in browsers as `IDN_LIBRARY_PLAY_…` sets it
+/// ([`lib::PlaySettings::from_env`]); refused, its defaults.
+fn library_from_env(server: &Arc<lib::server::LibraryServer>, storage: &Arc<Storage>) {
     match lib::ArchiveSettings::from_env().and_then(|s| match s {
-        Some(s) => server.set_archive(Some(s)),
+        Some(s) => server.set_archive(s, storage),
         None => Ok(()),
     }) {
         Ok(()) => {}
-        Err(e) => idn_open_protocol::log::log(&format!("library: its bucket: {e}")),
+        Err(e) => idn_open_protocol::log::log(&format!("library: its archive: {e}")),
     }
     // Recordings played in browsers: the segments' length, coding and keeping.
     if let Err(e) = lib::PlaySettings::from_env().and_then(|s| server.set_play_settings(s)) {
@@ -796,7 +802,7 @@ impl Handler for Media {
             // (Kept by the item's lasting id: it goes with the item when moved.)
             kinds::THUMB => match known() {
                 true => std::fs::read(lib::thumb_file(&dir, &id()))
-                    .map_err(|_| "no thumbnail".to_owned()),
+                    .map_err(|_| make::no_thumbnail(&dir, &id(), &make::ffmpeg_missing())),
                 false => Err("no such item".into()),
             },
             // A link to its preview copy (IDN Data makes it, by the item's lasting id).
@@ -1180,7 +1186,10 @@ mod tests {
     #[test]
     fn transfers_in_flight_keep_their_own_names_and_states() {
         let tmp = idn_common::testing::TempDir::new("idn-media-inflight");
-        let m = Media::new(tmp.path().to_path_buf());
+        let m = Media::new(
+            tmp.path().to_path_buf(),
+            Storage::at(&tmp.path().join("state")),
+        );
         let peer = |n: &str| Peer {
             fingerprint: format!("fp-{n}"),
             name: n.into(),

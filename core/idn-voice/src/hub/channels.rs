@@ -27,7 +27,7 @@ impl Hub {
             .map(|(id, _)| *id)
             .collect();
         for id in out {
-            self.leave_locked(&mut st, id, c.id, "access changed");
+            self.leave_locked(&mut st, id, c.id, reason::talk::ACCESS_CHANGED);
         }
         // Talk rights may have changed: each member's own.
         let ids: Vec<Sid> = st
@@ -43,7 +43,7 @@ impl Hub {
             }
             // Talk taken away (or the channel made IEM): a talk there ends now.
             if !talk {
-                self.talk_taken_locked(&mut st, id, c.id, "access changed");
+                self.talk_taken_locked(&mut st, id, c.id, reason::talk::ACCESS_CHANGED);
             }
         }
         self.datagrams_used_now(&st);
@@ -96,7 +96,18 @@ impl Hub {
         // (`low_jitter_start_ms` too: a channel's own jitter start is capped by it.)
         let sound = |s: &Settings| (s.latency, s.link(), s.low_jitter_start_ms);
         let sound_changed = sound(&st.settings) != sound(&s);
+        let dispatch_changed = st.settings.dispatch != s.dispatch;
         st.settings = s;
+        // Who has the dispatch permission is in the presence and member lists: sent again.
+        if dispatch_changed {
+            Self::presence_changed(&mut st);
+            let joined: BTreeSet<u32> = st
+                .sessions
+                .values()
+                .flat_map(|s| s.channels.keys().copied())
+                .collect();
+            st.members_dirty.extend(joined);
+        }
         self.datagrams_used_now(&st);
         // The latency mode or the jitter advice changed: every session is told (a
         // `settings` message, then its channels with their modes, frame lengths and
@@ -227,18 +238,12 @@ impl Hub {
         Self::members_changed(st, channel);
         // The one joining has the list at once; the others at the next tick.
         if let Some(s) = st.sessions.get(&id) {
-            send(s, Self::members_message(st, channel));
-        }
-        let talkers = Self::talkers(st, channel);
-        if let Some(s) = st.sessions.get(&id) {
+            send(s, Self::members_message(st, channel, &s.who));
             send(
                 s,
                 json!({"t": "joined", "channel": channel, "may_talk": talk}),
             );
-            send(
-                s,
-                json!({"t": "talkers", "channel": channel, "talkers": talkers}),
-            );
+            send(s, Self::talkers_message(st, channel, &s.who));
         }
         Ok(talk)
     }
@@ -380,6 +385,8 @@ impl Hub {
         // allow now (a role change kicked password members, and a
         // talk right taken away stayed).
         for c in mine {
+            // (Whether it has the dispatch permission is in the member list.)
+            Self::members_changed(st, c);
             let now = st.channels.get(&c).and_then(|ch| may(&who, ch, true));
             let Some(talk) = now else {
                 self.leave_locked(st, id, c, "your role changed");
@@ -415,15 +422,7 @@ impl Hub {
             if let Some(t) = st.sessions.get_mut(&id).and_then(|s| s.talk.as_mut()) {
                 t.reach.remove(&channel);
             }
-            let talkers = Self::talkers(st, channel);
-            let m = json!({"t": "talkers", "channel": channel, "talkers": talkers});
-            for s in st
-                .sessions
-                .values()
-                .filter(|s| s.channels.contains_key(&channel))
-            {
-                send(s, m.clone());
-            }
+            Self::send_talkers(st, channel);
         }
     }
 
@@ -479,41 +478,55 @@ impl Hub {
         // An all-call that reached this channel goes on elsewhere: its members are told
         // their talkers now, as its end won't reach them.
         if all_call {
-            let talkers = Self::talkers(st, channel);
-            let m = json!({"t": "talkers", "channel": channel, "talkers": talkers});
-            for s in st
-                .sessions
-                .values()
-                .filter(|s| s.channels.contains_key(&channel))
-            {
-                send(s, m.clone());
-            }
+            Self::send_talkers(st, channel);
         }
     }
 
-    fn members_changed(st: &mut State, channel: u32) {
+    pub(super) fn members_changed(st: &mut State, channel: u32) {
         st.members_dirty.insert(channel);
     }
 
-    pub(super) fn members_message(st: &State, channel: u32) -> Value {
-        let names: Vec<&str> = st
+    /// Whether a session is told who others are for good (their keys): signed in, or one of
+    /// the site's own programs (a channel's feed, talk source or IDN source). Not a guest,
+    /// which has given a name alone and gets no presence either.
+    pub(super) fn sees_keys(who: &Who) -> bool {
+        who.user || who.feed.is_some()
+    }
+
+    /// Who is in `channel`, as `to` is told it, an entry a session: `members` their names,
+    /// `who` the same sessions in the same order as `{name, key, dispatch}` (`key` as in
+    /// [`Self::talkers_message`], null for a guest). One that may not see keys
+    /// ([`Self::sees_keys`]) is told the names alone: each `key` null, no `dispatch`.
+    pub(super) fn members_message(st: &State, channel: u32, to: &Who) -> Value {
+        let (names, who): (Vec<&str>, Vec<Value>) = st
             .sessions
             .values()
             .filter(|s| s.channels.contains_key(&channel) && s.who.feed.is_none())
-            .map(|s| s.who.name.as_str())
-            .collect();
-        json!({"t": "members", "channel": channel, "members": names})
+            .map(|s| {
+                let w = &s.who;
+                let mut v = json!({"name": w.name, "key": null});
+                if Self::sees_keys(to) {
+                    v["key"] = json!(w.user.then(|| w.key()));
+                    v["dispatch"] = json!(is_dispatch(w, &st.settings));
+                }
+                (w.name.as_str(), v)
+            })
+            .unzip();
+        json!({"t": "members", "channel": channel, "members": names, "who": who})
     }
 
     /// The changed channels' member lists, to their members.
     pub(super) fn send_members(st: &mut State) {
         for channel in std::mem::take(&mut st.members_dirty) {
-            let m = Self::members_message(st, channel);
+            // One for those who see the keys, one for guests: each made once.
+            let mut made: [Option<Value>; 2] = [None, None];
             for s in st
                 .sessions
                 .values()
                 .filter(|s| s.channels.contains_key(&channel))
             {
+                let m = made[usize::from(Self::sees_keys(&s.who))]
+                    .get_or_insert_with(|| Self::members_message(st, channel, &s.who));
                 send(s, m.clone());
             }
         }

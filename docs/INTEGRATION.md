@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.49-Beta84`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.50-Beta85`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -375,6 +375,11 @@ player.pause(); player.seek(Duration::from_secs(30)); player.resume();
   without re-encoding (`player.status().pass_through` says why not otherwise). To make
   files that pass through: H.264, no B-frames, 2 s keyframes (e.g. what the gateway
   records).
+- A file of 10 bits or more (HEVC Main 10, ProRes) goes out in 10 bits, 12-bit ones as 10:
+  a receiver with `InputConfig.precise` gets them (section 5), the others their 8-bit
+  rounding. `PlayerConfig::ten_bit = false` (a list: `ListConfig::ten_bit`), or
+  `IDN_PLAYER_10BIT=0` for the whole program, sends 8 bits as an 8-bit file does: less CPU,
+  memory and network. Files with alpha and RGB files go out in 8 bits.
 - `output().stats().codec_passed` / `codec_encoded` show what the GPU did.
 - Sound: AAC files (MP4, MKV) pass their AAC through too, to the inputs that get
   compressed video and have the `idn-ffmpeg` decoder; they still hand your app float
@@ -484,7 +489,9 @@ let sc = SecureConfig::with_site(me.clone());          // use it like any Secure
 
 **10-bit and HDR sources.** Send `VideoFrame::p216(w, h, data)` (16-bit 4:2:2 Y'CbCr,
 NDI's P216 layout; `Pixels::P216`) instead of RGBA, or `VideoFrame::p016` for 4:2:0.
-Then describe the source:
+A program that has the planes ready sends them with `Output::send_planes_precise` (the
+16-bit planes, and their 8-bit rounding for the receivers that take no more). Then
+describe the source:
 
 ```rust
 cfg.color_info = Some(ColorInfo { bits: 10, primaries: "bt_2020".into(),
@@ -493,7 +500,11 @@ cfg.color_info = Some(ColorInfo { bits: 10, primaries: "bt_2020".into(),
 
 The colour space is sent the way NDI 6 does it (`ndi_color_info`), so NDI HDR receivers
 understand it. On the receiving side, set `InputConfig.precise = true` to get
-`picture.precise`, the planes with 3 extra fraction bits (P216 convention). Then use
+`picture.precise`, the planes with 3 extra fraction bits (P216 convention). The input tells
+an IDN source that it wants them. A source on the same machine then puts its 16-bit planes
+in shared memory beside the 8-bit ones, and `picture.precise` has them as they were sent; an
+input that doesn't ask takes the 8-bit planes from there. Neither costs an encode.
+`picture.high_precision` and `v.color.bits` tell of the source, asked or not. Then use
 `v.color` (primaries, transfer, matrix, range, bits) for the display conversion.
 Smooth areas keep about 11 bits, enough to avoid banding in gradients and lighting
 washes. Fine detail is still limited by the quality setting.

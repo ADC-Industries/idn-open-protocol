@@ -378,10 +378,11 @@ fn node_media_dir(node: Option<&idn_open_protocol::node::Node>) -> Option<PathBu
     Some(dir)
 }
 
-/// What is wrong now, for the state's `problems`: an FFmpeg program missing (no lengths,
+/// What is wrong now, for the state's `problems`: each FFmpeg program missing (no lengths,
 /// thumbnails or preview copies for the library's new items until it is there).
-fn ffmpeg_problems(missing: Option<idn_common::ffmpeg::Missing>) -> Vec<Value> {
+fn ffmpeg_problems(missing: &[idn_common::ffmpeg::Missing]) -> Vec<Value> {
     missing
+        .iter()
         .map(|m| {
             web::problems::problem(
                 m.code(),
@@ -390,7 +391,6 @@ fn ffmpeg_problems(missing: Option<idn_common::ffmpeg::Missing>) -> Vec<Value> {
                 json!({"program": m.program.name()}),
             )
         })
-        .into_iter()
         .collect()
 }
 
@@ -500,9 +500,7 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
                 o.extend(d);
             }
             s["site"] = node_media(app.node.as_deref());
-            s["problems"] = json!(ffmpeg_problems(
-                idn_library::proxy::make::ffmpeg_here().err()
-            ));
+            s["problems"] = json!(ffmpeg_problems(&idn_library::proxy::make::ffmpeg_missing()));
             // The library's catalog is its own request (it can be large): its version.
             s["library_version"] = json!(app.library.version());
             s["version"] = json!(app.version());
@@ -517,8 +515,9 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
         // The audit (§D.9): newest first.
         ("GET", "/api/v1/audit") => web::audit::answer(&app.audit, &r),
         ("GET", "/api/v1/thumb") => match app.library.thumb(&param(&r, "id")) {
-            Some(b) => Response::ok("image/jpeg", b),
-            None => Response::json_err("404 Not Found", "no thumbnail"),
+            Ok(b) => Response::ok("image/jpeg", b),
+            // (With the code of a missing FFmpeg program, when that is why.)
+            Err(e) => Response::json_err("404 Not Found", &e),
         },
         // An item's preview copy (MP4), with byte ranges: a player opens it and seeks.
         ("GET" | "HEAD", "/api/v1/proxy") => match app.library.proxy(&param(&r, "id")) {
@@ -716,14 +715,24 @@ mod tests {
     use idn_open_protocol::trust::token::{self, Claims, Scope};
     use idn_web::{SiteKeys, TokenCheck};
 
-    /// A missing FFmpeg program is one of the state's problems, named.
+    /// Each missing FFmpeg program is one of the state's problems, named.
     #[test]
     fn a_missing_ffmpeg_is_a_problem() {
-        assert!(ffmpeg_problems(None).is_empty());
-        let p = ffmpeg_problems(Some(idn_common::ffmpeg::Program::Ffprobe.missing()));
-        assert_eq!(p.len(), 1);
-        assert_eq!(p[0]["problem"], idn_common::ffmpeg::NOT_FOUND);
-        assert_eq!(p[0]["program"], "ffprobe");
+        use idn_common::ffmpeg::{NOT_FOUND, Program};
+        assert!(ffmpeg_problems(&[]).is_empty());
+        for missing in [
+            &[Program::Ffprobe][..],
+            &[Program::Ffmpeg, Program::Ffprobe][..],
+        ] {
+            let there: Vec<_> = missing.iter().map(|p| p.missing()).collect();
+            let p = ffmpeg_problems(&there);
+            assert_eq!(p.len(), missing.len());
+            for (said, program) in p.iter().zip(missing) {
+                assert_eq!(said["problem"], NOT_FOUND);
+                assert_eq!(said["program"], program.name());
+                assert!(said["text"].as_str().unwrap().starts_with(program.name()));
+            }
+        }
     }
 
     fn request(method: &str, path: &str, auth: Option<&str>, body: Value) -> Request {
@@ -887,6 +896,23 @@ mod tests {
             handle(&app, q)
         };
         assert!(proxy(None).status.starts_with("404"));
+        // Its thumbnail, looked at without FFmpeg's programs: the answer has their code
+        // while one is missing.
+        let meta = dir.join("media").join(idn_library::META_DIR);
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(
+            meta.join(idn_library::META_FILE),
+            json!({"items": {id: {"unprobed": "ffmpeg not found"}}}).to_string(),
+        )
+        .unwrap();
+        let mut q = request("GET", "/api/v1/thumb", Some(&read), Value::Null);
+        q.query = format!("id={id}");
+        let r = handle(&app, q);
+        assert!(r.status.starts_with("404"), "{}", r.status);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        let missing = !idn_library::proxy::make::ffmpeg_missing().is_empty();
+        let code = missing.then_some(idn_common::ffmpeg::NOT_FOUND);
+        assert_eq!(v["code"].as_str(), code, "{v}");
         let at = idn_library::proxy_file(&dir.join("media"), id);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(&at, b"0123456789").unwrap();

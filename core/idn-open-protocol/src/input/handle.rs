@@ -62,7 +62,7 @@ impl Input {
                 video: cfg.receive_video,
                 max_size: cfg.max_size,
                 // (A local sender's 16-bit planes come with an HDR or deep picture only.)
-                precise: cfg.precise || cfg.precise_hdr.is_some(),
+                precise: cfg.wants_precise(),
                 picture_rate: cfg.picture_rate,
                 every: cfg
                     .picture_every

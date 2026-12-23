@@ -89,6 +89,7 @@ impl NodeCore {
                 // of its own: a restore under way ends first.)
                 let cloud = self.cloud().clone();
                 std::thread::spawn(move || cloud.forget_plan());
+                self.storage().forget_site();
             }
         } else if let Some(id) = e.ca_id() {
             r.id = id.clone();

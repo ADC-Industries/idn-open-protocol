@@ -352,3 +352,23 @@ fn a_set_aside_plugin_shows_with_the_errors_but_does_not_refuse_new_ones() {
     assert_eq!(load.len(), 1);
     assert_eq!(load[0]["strip"], strip_name(5));
 }
+
+/// A host that stops with no plugin in use is let go of by the next look at the settings,
+/// though they ask for nothing: held on to, it was said to have stopped again and again.
+#[cfg(unix)]
+#[test]
+fn an_idle_host_that_stopped_is_let_go_of() {
+    // (A program that ends at once: a host that has stopped.)
+    let p = Plugins::new(idn_plugin_host::host_program_at(PathBuf::from("true")));
+    let s = Settings::new(2);
+    assert!(!any_wanted(&s));
+    let _ = p.apply(&s, false);
+    assert!(p.as_applied(&s));
+    *p.host.lock_ok() = Some(Arc::new(Host::spawn(&p.program).unwrap()));
+    idn_common::testing::wait_for("the host's end", Duration::from_secs(10), || p.stopped());
+    assert!(!p.as_applied(&s), "the stopped host is still held");
+    let _ = p.apply(&s, false);
+    assert!(!p.stopped());
+    assert!(p.host.lock_ok().is_none());
+    assert!(p.as_applied(&s));
+}

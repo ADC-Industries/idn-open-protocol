@@ -46,9 +46,11 @@ command -v x86_64-w64-mingw32-gcc >/dev/null || {
 # shellcheck source=lock.sh
 source "$IMPL/scripts/lock.sh"
 heavy_lock build-node-windows
+# shellcheck source=remap.sh
+source "$IMPL/scripts/remap.sh"
 cd "$IMPL"
 CARGO_TARGET_DIR="$IMPL/target/node-windows" \
-  cargo build --release --locked --target "$TARGET" -p idn-node --bin idn-node
+  remapped "$TARGET" cargo build --release --locked --target "$TARGET" -p idn-node --bin idn-node
 cp "$IMPL/target/node-windows/$TARGET/release/idn-node.exe" "$OUT/"
 (cd "$OUT" && sha256sum idn-node.exe > SHA256SUMS && cat SHA256SUMS)
 echo "build-node-windows: idn-node $("$IMPL/scripts/workspace-version.sh") (${IDN_BUILD:-no tag}) in $OUT"

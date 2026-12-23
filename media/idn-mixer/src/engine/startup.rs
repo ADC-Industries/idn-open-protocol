@@ -221,6 +221,12 @@ pub(super) fn shared(
         afv: Mutex::default(),
         recorder: Mutex::new(None),
         recording_busy: std::sync::atomic::AtomicUsize::new(0),
+        channels_saved: std::sync::atomic::AtomicUsize::new(
+            cfg.state_dir
+                .as_deref()
+                .and_then(saved_channel_count)
+                .unwrap_or(0),
+        ),
         places: recording::Places::new(cfg.library.clone()),
         restart_wanted: AtomicBool::new(false),
         round_trip_last: Mutex::new(None),

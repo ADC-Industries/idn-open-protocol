@@ -57,11 +57,11 @@ pub struct TappedFrame {
     /// samples. The tap's own copy.
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuPicture>,
-    /// The picture above 8 bits, when the output sent one ([`Pixels::P216`] or
-    /// [`Pixels::P016`]: HDR or 10-bit): 16-bit Y, Cb, Cr (4:2:2, or 4:2:0 with
-    /// `layout` SHQ0; an 8-bit value v as v × 256), beside `planes`.
-    /// What a recorder of an HDR program encodes in 10 bits (`Output::color_info` says its
-    /// transfer).
+    /// The picture above 8 bits, when the output sent one ([`Pixels::P216`],
+    /// [`Pixels::P016`] or [`Output::send_planes_precise`]: HDR or 10-bit): 16-bit Y, Cb,
+    /// Cr (4:2:2, or 4:2:0 with `layout` SHQ0; an 8-bit value v as v × 256), beside
+    /// `planes`. What a recorder of an HDR program encodes in 10 bits
+    /// (`Output::color_info` says its transfer).
     pub precise: Option<Arc<Vec<crate::shq::Plane16>>>,
 }
 

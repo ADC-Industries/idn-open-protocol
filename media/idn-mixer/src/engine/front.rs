@@ -73,6 +73,8 @@ impl Engine for Console {
             if cmd == "edit" && e.starts_with("stale (")
                 || e.ends_with(render::BUSY)
                 || e == render::EDIT_BUSY
+                || e == render::RECORDING
+                || e == render::NO_RECORDING
             {
                 Refusal::new("409 Conflict", e)
             } else {

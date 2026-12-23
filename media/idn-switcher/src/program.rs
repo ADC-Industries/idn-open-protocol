@@ -8,7 +8,7 @@
 //!   idn-switcher [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [--hdr pq|hlg]
 //!                [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
 //!                [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
-//!                [--local-feeds] [--local-cue-web]
+//!                [--local-feeds] [--local-cue-web] [--recordings DIR]
 
 use crate::SwitcherConfig;
 use crate::service::{Service, ServiceConfig, parse_format};
@@ -84,7 +84,7 @@ const USAGE: &str = "\
 usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [--hdr pq|hlg]
                     [--port N] [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
                     [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
-                    [--local-feeds] [--local-cue-web]
+                    [--local-feeds] [--local-cue-web] [--recordings DIR]
 
   A video switcher for livestreaming: IDN and NDI-Compatible inputs (no fixed limit; each
   received only while in use), scenes of layers (global layers such as a logo in every
@@ -116,8 +116,10 @@ usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1
   A cue's web request and OSC message (the show's http and osc actions) never go to this
   machine itself unless --local-cue-web (a presentation program on the same PC).
   Local files and folders (file inputs, lists, slideshows, title pictures, recordings)
-  only in the switcher's folder, the machine's media folder or Videos/IDN Recordings;
+  only in the switcher's folder, the machine's media folder or the recordings folder;
   network addresses (rtsp://, srt://, http(s)://, …) as before.
+  --recordings: the folder recordings go in (default: Videos/IDN Recordings in the
+  user's home), on this machine; the machine's cloud backup copies it.
   On this machine a request carrying a site token runs as its holder, with its scope;
   the saved-destination and Planning Center settings, and address_whole (an address with
   its stream key or password), need this machine (no token) or the network password, not
@@ -244,6 +246,7 @@ fn run(args: Vec<String>) {
     let (mut port, mut inputs, mut use_node) = (idn_common::ports::SWITCHER, Vec::new(), true);
     let (mut lan_password, mut lan_port) = (None::<String>, idn_common::ports::SWITCHER_LAN);
     let mut no_lan = false;
+    let mut recordings = None::<std::path::PathBuf>;
     // Its sound's rate (§N.40): its own (`--rate`), else the machine's (`--machine-rate`
     // from its Node service, else asked of the Node), else 48 kHz.
     let (mut own_rate, mut machine_rate) = (None::<u32>, None::<u32>);
@@ -294,6 +297,7 @@ fn run(args: Vec<String>) {
             "--local-cue-web" => {
                 crate::show::LOCAL_CUE_WEB.store(true, std::sync::atomic::Ordering::Relaxed)
             }
+            "--recordings" => recordings = Some(it.value::<String>(&a).into()),
             "--lan-port" => lan_port = it.value(&a),
             "--no-lan" => no_lan = true,
             // Never on the command line itself: process listings show it.
@@ -374,6 +378,7 @@ fn run(args: Vec<String>) {
         node,
         rate: own_rate,
         machine_rate,
+        recordings,
     })
     .unwrap_or_else(|e| {
         eprintln!("idn-switcher: {e}");

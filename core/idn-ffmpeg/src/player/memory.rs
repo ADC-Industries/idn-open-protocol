@@ -58,7 +58,7 @@ pub(super) fn remembered(key: &str) -> Option<bool> {
 }
 
 /// The per-machine memory of the decoder measured best for a codec, size, rate and bit
-/// rate: one `v4 codec WxH Nfps ≤NM software|hardware` per line in the library's state
+/// rate: one `v4 codec WxH Nfps ≤NM [10bit] software|hardware` per line in the library's state
 /// directory (Windows included: `%LOCALAPPDATA%`).
 pub(super) fn memory_path() -> Option<std::path::PathBuf> {
     Some(idn_common::paths::state_dir_or_temp().join("decoders.txt"))
@@ -73,7 +73,9 @@ pub(super) fn memory_path() -> Option<std::path::PathBuf> {
 /// `v2`: since the receive side's faster download, perf queue 1; before that, without
 /// the frame rate in the key, a 4K60 measurement moved 4K30 files to software decoding
 /// at 2.5 times the CPU) are ignored.
-pub(super) fn decoder_key(s: &StreamInfo) -> String {
+/// Pictures sent in 10 bits (`ten_bit` and the file's own depth, [`sent_bits`]) have lines
+/// of their own, ending in `10bit`: they cost more to bring down and make ready.
+pub(super) fn decoder_key(s: &StreamInfo, ten_bit: bool) -> String {
     let fps = s.frame_rate.0 as f64 / s.frame_rate.1.max(1) as f64;
     let mbit = s.params.bit_rate() as f64 / 1e6;
     let rate = if mbit > 0.0 {
@@ -81,8 +83,12 @@ pub(super) fn decoder_key(s: &StreamInfo) -> String {
     } else {
         "?M".to_owned()
     };
+    let deep = match sent_bits(crate::ffi::pix_fmt(s.pix_fmt), ten_bit) {
+        10 => " 10bit",
+        _ => "",
+    };
     format!(
-        "v4 {} {}x{} {}fps {rate}",
+        "v4 {} {}x{} {}fps {rate}{deep}",
         codec_name(s.codec_id),
         s.width,
         s.height,

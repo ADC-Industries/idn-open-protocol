@@ -61,6 +61,13 @@ pub(super) const BUSY: &str = "an export is running: the desk can't be changed u
 pub(super) const EDIT_BUSY: &str = "an export of this recording is running: its edit \
                                     lists can't be changed until it ends (render_cancel \
                                     stops it)";
+/// Why an export is refused while the desk records: a pass takes the desk from its clock,
+/// and the recording would miss that time.
+pub(super) const RECORDING: &str = "this desk is recording: stop the recording before an \
+                                    export (an export takes the desk while it runs)";
+/// Why a recording is refused while an export runs or waits.
+pub(super) const NO_RECORDING: &str = "an export is running or waiting: the desk can't \
+                                       record until it ends (render_cancel stops it)";
 /// What an export a crash cut short is told to have ended with.
 const LEFT: &str = "the desk stopped while the export was made";
 /// …and one that was waiting.
@@ -158,6 +165,12 @@ impl Renders {
         self.of.lock_ok().is_some()
     }
 
+    /// Whether an export runs or waits its turn.
+    pub(super) fn pending(&self) -> bool {
+        let g = self.inner.lock_ok();
+        g.running.is_some() || !g.queue.is_empty()
+    }
+
     /// Refused while an export of the recording in `dir` runs ([`EDIT_BUSY`]).
     pub(super) fn not_exported(&self, dir: &Path) -> Result<(), String> {
         if self.of.lock_ok().as_deref() == Some(dir) {
@@ -244,7 +257,8 @@ impl Console {
     /// through the edit list open on the recording (when one is; else as recorded);
     /// `false`, as recorded; a name, through that list of the recording (refused when it
     /// has none). The list is taken as it is now. While it runs, changes of the desk and
-    /// of the recording's edit lists are refused. Answered `{"id", "edit", "edit_rev"}`.
+    /// of the recording's edit lists are refused. Refused while this desk records, as a
+    /// recording is while an export runs or waits. Answered `{"id", "edit", "edit_rev"}`.
     pub fn render(&self, v: &Value) -> Result<Value, String> {
         let sh = &self.shared;
         if !sh.cfg.offline {
@@ -314,6 +328,11 @@ impl Console {
             && let Some(busy) = part_busy(&part_dir(&root, n))
         {
             return Err(busy);
+        }
+        // (No recording starts between this look and the export's place in the queue.)
+        let _no_start = super::recording::STARTING.lock_ok();
+        if sh.recorder.lock_ok().is_some() {
+            return Err(RECORDING.into());
         }
         let mut g = sh.render.inner.lock_ok();
         if g.queue.len() >= QUEUE_MAX {

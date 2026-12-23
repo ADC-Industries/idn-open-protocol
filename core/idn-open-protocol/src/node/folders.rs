@@ -6,6 +6,9 @@
 //!
 //! The request (approved programs): `<folders><folder name path><leave_out>RULE</leave_out>…
 //! </folder>…</folders>`.
+//!
+//! And restores of them, and of the media library, from a backup's destination onto this
+//! machine ([`Node::restore`]).
 
 use super::Node;
 use crate::xml::Element;
@@ -19,6 +22,9 @@ use std::time::Duration;
 const AGAIN: Duration = Duration::from_secs(60);
 /// …and this long after it did: a Node whose state was cleared since learns them too.
 const STILL: Duration = Duration::from_secs(3600);
+
+/// A restore's answer is waited for this long: the Node lists for 2 s before it answers.
+const RESTORE_WAIT: Duration = Duration::from_secs(15);
 
 /// A folder a program has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +93,20 @@ pub fn from_element(e: &Element) -> Vec<OwnFolder> {
 }
 
 impl Node {
+    /// What a backup's destination holds and a restore from it onto this machine, with no
+    /// site needed (approved programs): `ask` has `"op"` (`sources`, `preview`, `start`,
+    /// `first`, `stop`, `state`) and its fields (docs/MEDIA-API.md, "Restore onto a new
+    /// machine"); the answer, `{"sources", "restore"}`, how each is going. A list that takes
+    /// longer is told by `state`.
+    pub fn restore(&self, ask: &serde_json::Value) -> io::Result<serde_json::Value> {
+        let r = self.request_for(
+            Element::new("restore").with_attr("json", &ask.to_string()),
+            RESTORE_WAIT,
+        )?;
+        serde_json::from_str(r.attr("json").unwrap_or(""))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     /// Tells the Node the folders this program has for the machine's cloud backup.
     pub fn tell_folders(&self, folders: &[OwnFolder]) -> io::Result<()> {
         self.request(element(folders)).map(drop)

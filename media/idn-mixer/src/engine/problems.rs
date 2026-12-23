@@ -684,14 +684,17 @@ pub(super) fn look(sh: &Shared) -> Look {
             e["error"].as_str().unwrap_or("").to_owned(),
         );
     }
-    l.record = sh.recorder.lock_ok().as_ref().map(|r| {
-        let st = r.status();
-        RecordLook {
-            folder: s(&st, "folder").to_owned(),
-            path: r.dir.to_string_lossy().into_owned(),
-            error: st["error"].as_str().map(str::to_owned),
-            free: None,
-        }
+    // (Its two names and its error alone: its whole status copies every marker with the
+    // recorder held, which the clock takes every block.)
+    l.record = sh.recorder.lock_ok().as_ref().map(|r| RecordLook {
+        folder: r
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: r.dir.to_string_lossy().into_owned(),
+        error: r.error(),
+        free: None,
     });
     // (The disk asked with the recorder let go.)
     if let Some(r) = &mut l.record {

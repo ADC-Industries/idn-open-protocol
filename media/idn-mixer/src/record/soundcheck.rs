@@ -349,6 +349,18 @@ impl Soundcheck {
         }
     }
 
+    /// Where it is, in samples at `rate`, and whether it plays: the two numbers alone
+    /// (the whole status built to read them held this lock, which the desk's clock
+    /// takes every block, for as long as the JSON took).
+    pub fn place(&self, rate: u32) -> (u64, bool) {
+        let (played, playing) = {
+            let g = self.st.0.lock_ok();
+            (g.played, g.playing)
+        };
+        let at = played as f64 / f64::from(self.rate) * f64::from(rate);
+        (at.round() as u64, playing)
+    }
+
     pub fn status(&self) -> Value {
         let g = self.st.0.lock_ok();
         let secs = |f: u64| f as f64 / self.rate as f64;

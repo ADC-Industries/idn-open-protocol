@@ -30,3 +30,6 @@ folder.
 
 **The library**: `GET /api/v1/library`, `thumb`, `POST /api/v1/upload`, and the commands
 `lib_item` (title, tags), `lib_move`, `lib_delete`, `lib_folder`, `lib_folder_remove`.
+The library's list holds the items whose files are here. While a restore still brings
+others back, its `coming` (`{of, here, coming, owed_bytes}`) says how many are on their way;
+without one there is no `coming`.

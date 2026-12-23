@@ -16,6 +16,7 @@ idn-open-protocol = { path = "../idn-open-protocol" }
 idn-rclone = { path = "../idn-rclone" }
 # (rclone's remote-control API over HTTP on this machine.)
 idn-web = { path = "../idn-web", features = ["http-client"] }
-# (Sign-ins sealed with this machine's key.)
+# (Sign-ins sealed with this machine's key, speeds shared, limits.)
+idn-storage = { path = "../idn-storage" }
 ring = "0.17"
 serde_json = "1"

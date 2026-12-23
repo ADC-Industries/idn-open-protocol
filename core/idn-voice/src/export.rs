@@ -1,4 +1,4 @@
-//! Recordings of a time range as one file (§V.7): their sound decoded and mixed on one
+//! Recordings of a time range, or named by their ids, as one file (§V.7): their sound decoded and mixed on one
 //! 48 kHz mono timeline, as it happened (`real`: the gaps kept) or close together
 //! (`packed`: each gap shortened, talks over each other kept so), each talk brought toward
 //! the site's loudness target from its own loudness, a limiter under the ceiling, and a
@@ -168,6 +168,14 @@ pub fn plan(
         clips: out,
         samples,
     }
+}
+
+/// When the first talk of `clips` starts and the last one ends (ms since 1970); none
+/// without any.
+pub fn ends(clips: &[Transmission]) -> Option<(i64, i64)> {
+    let from = clips.iter().map(|t| t.start_ms).min()?;
+    let until = clips.iter().map(|t| t.end_ms).max()?;
+    Some((from, until))
 }
 
 /// What [`write`] made.
@@ -372,7 +380,8 @@ pub fn stamp(ms: i64) -> String {
     )
 }
 
-/// An export's file name: `voice-FROM-to-UNTIL.wav` (or `.opus`), the range's ends.
+/// An export's file name: `voice-FROM-to-UNTIL.wav` (or `.opus`), the range's ends (of
+/// recordings named by their ids, [`ends`]).
 pub fn file_name(since_ms: i64, until_ms: i64, format: Format) -> String {
     format!(
         "voice-{}-to-{}.{}",
@@ -479,6 +488,18 @@ mod tests {
             plan(vec![quiet], Mode::Real, 250, &off, false, |_| String::new()).clips[0].gain,
             1.0
         );
+    }
+
+    /// From the first start to the last end, whatever the order.
+    #[test]
+    fn the_ends_of_some_talks() {
+        let clips = [
+            talk(3, "cy", 5_000, 6_000),
+            talk(1, "ann", 1_000, 9_000),
+            talk(2, "bob", 2_000, 3_000),
+        ];
+        assert_eq!(ends(&clips), Some((1_000, 9_000)));
+        assert_eq!(ends(&[]), None);
     }
 
     #[test]

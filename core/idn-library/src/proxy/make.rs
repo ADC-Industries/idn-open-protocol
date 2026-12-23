@@ -32,6 +32,39 @@ pub fn ffmpeg_here() -> Result<(), Missing> {
     Ok(())
 }
 
+/// FFmpeg's programs missing here, each of `ffmpeg` and `ffprobe` that is; none: both are
+/// there.
+pub fn ffmpeg_missing() -> Vec<Missing> {
+    [Program::Ffmpeg, Program::Ffprobe]
+        .into_iter()
+        .filter_map(|p| p.find().err())
+        .collect()
+}
+
+/// What is said of item `id` of the library in `dir`, which has no thumbnail, while FFmpeg's
+/// programs `missing` aren't there: "no thumbnail", with each program named when that is why
+/// (the item was looked at without them, or not yet), so the answer has their code
+/// ([`idn_common::ffmpeg::code_of`]). For a library whose facts IDN Data keeps.
+pub fn no_thumbnail(dir: &Path, id: &str, missing: &[Missing]) -> String {
+    let waits = || match crate::read_meta(dir).get(id) {
+        Some(facts) => facts["unprobed"].is_string(),
+        None => Index::load(dir).is_ok_and(|ix| {
+            ix.get(id).is_some_and(|e| {
+                let name = e.path.rsplit('/').next().unwrap_or(&e.path);
+                crate::kind_of(name).is_some()
+            })
+        }),
+    };
+    if missing.is_empty() || !waits() {
+        return NO_THUMB.into();
+    }
+    let named: Vec<String> = missing.iter().map(ToString::to_string).collect();
+    format!("{NO_THUMB}: {}", named.join("; "))
+}
+
+/// What is said of an item without a thumbnail.
+pub(crate) const NO_THUMB: &str = "no thumbnail";
+
 /// Whether copies can be made on this machine: `ffmpeg` with an H.264 encoder, and
 /// `ffprobe` too when `ffprobe` (no other way to read a video's facts). Why not, naming
 /// the program missing.

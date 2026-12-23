@@ -33,6 +33,319 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.50-Beta85] — 2026-12-23 (pre-release)
+
+### Added
+
+- **The longest gap a desk's recording fills with silence** is the desk setting
+  `record_gap_max_s` (1 to 3600 s, 60 by default; `Settings`, `Command::Desk`,
+  `record::Setup::gap_max_s`). A longer one, as after the machine slept, ends the recording
+  with its files finished; `record.error` and `recorder_failed` say why. It could have
+  filled the disk with hours of silence.
+- **`PlayerConfig::read_ahead_mb`** (256 MB by default): the most memory a file player's
+  pictures waiting for their time take, two pictures at least. A 2160p60 file of 10 bits
+  held three times what one of 8 bits does.
+- **File player: files with 10-bit pictures are played out as 10-bit (12-bit as 10-bit); a
+  setting keeps 8-bit.** The setting is `ten_bit` of `PlayerConfig` and `ListConfig` (on by
+  default), `idn-codec play --8-bit`, or `IDN_PLAYER_10BIT=0` for a whole program. Pictures
+  with alpha and RGB ones still go out as 8-bit. The switcher's own files are played in
+  10-bit into an HDR program only: an SDR program's inputs take 8 bits.
+- **`Output::send_planes_precise`**: ready planes above 8 bits (4:2:2 or 4:2:0), with their
+  8-bit rounding beside them.
+- **The cloud backup clears what runs cut short left behind.** At the start of a round,
+  half-sent files in a destination folder and unfinished uploads in an S3 store that nothing
+  came to for 24 hours are removed, only in the backup's own folders. The hours are the new
+  setting `leftover_hours` (1 to 8760; `Rules`, `Plan`, `SiteCommand::CloudBackup`).
+- **The switcher's recordings folder can be set**: `--recordings DIR`, or
+  `ServiceConfig::recordings` (a new field: add `recordings: None` where you build one). The
+  default is still `Videos/IDN Recordings` in the user's home. The cloud backup is told the
+  folder in use. Refused at start: a folder on another computer, and the switcher's own
+  folder or one around it.
+- **Storage locations**: the places files are kept in (a folder, an S3 store, an SMB share, a
+  Google Drive, any rclone remote), each set up once under a name. The site has one list,
+  each sign-in sealed and never shown; a machine is sent only the ones it uses (its own, the
+  cloud backup's where there is something to copy, and those its features name, within about
+  40 seconds), and loses one it no longer uses. New commands
+  `storage.locations`, `storage.location_add`, `_change`, `_remove` and `_test`,
+  `storage.recovery_export` (every sign-in in one file, encrypted with a passphrase) and
+  `storage.live` (transfers paused or slowed while the site is live, lifting by itself after
+  6 hours unless set otherwise); the status's `storage`; the events
+  `storage_location_failed` and `storage_location_working`; `/storage/…` on the Node's local
+  API for a machine in no site; `/api/storage` on the link server of an embedded Site Manager
+  and `storageLocations`, `addStorageLocation`, `changeStorageLocation`,
+  `removeStorageLocation`, `testStorageLocation` in the Node.js binding. docs/MEDIA-API.md,
+  "Storage locations".
+- **A restore from the recovery file alone**: the `restore/…` calls take `{recovery,
+  passphrase, name | id}` or `{location}` beside `{remote}`. `restore/take_place` with one
+  leaves nothing to type in again.
+- **`idn-storage`**, the crate under it: `Storage`, `Locations`, `Opened` (one kind of place to
+  use whatever the location is), `Health`, the recovery file. `Sealed`, `Speed` and `machine`
+  moved there from `idn-cloud`, which still has `Sealed` under its old name. `Speed::new`,
+  `on` and `with` and `Machine::count` take the location's id first: the programs of a machine
+  count their transfers for each location by itself.
+- `idn-rclone`: `Place::space` (the room used, free and in all, where the place can tell),
+  `RclonePlace::shared`, `FolderPlace::under`, `Remote::under`, and `path_style` and `ca` in
+  `Remote::S3` (new fields: add `path_style: None, ca: None` where you build one).
+  `place::Calls` now asks for `Send` too.
+- `idn-s3`: `put_file_with_sum` and `Head::sha256`, `list_uploads`, `last_part` and
+  `abort_upload`. `idn-rclone`: `PutAs::sum`, `Place::kept_sha256` and
+  `Place::clear_unfinished`.
+
+- **Restore onto a new machine.** From a backup's destination and its sign-in alone, given
+  with the call and not kept (docs/MEDIA-API.md, "Restore onto a new machine"):
+  - `restore/sources` lists the copies a destination holds, before any site is set up;
+    `restore/preview` says what one would bring and whether it fits;
+  - `restore/take_place` fetches a lost Site Manager's newest backup and stages it on a new one: a job,
+    answered within 2 seconds and then asked with `GET /api/v1/restore/sources` (`take_place:
+    {running, last}`; `last.restart` once it is staged, `last.error` why not);
+  - `restore/adopt_machine` gives a new machine the lost one's folder in the destination;
+  - a restore takes another machine's copy (`from`), and on the machine itself (the Node's new
+    `restore` request, `Node::restore`) a folder for a program that has not run there yet (`to`).
+- **A library being restored lists every item at once**, with what is still owed of it
+  (`Item::coming`), and `restore/first` says which come next while it runs. The restore's
+  status counts the items.
+- **A restore counts the items it can't bring back**: `archived`, in a look's preview and in
+  `done`, is how many of a library's items have their files in the archive. They are not in
+  the copy, so they don't come onto a new machine, and nothing said so. Show it before
+  `restore/adopt_machine`: from then on the old index is kept for `keep_days` days only.
+  (`idn_cloud::restore::Preview::archived`.)
+- **IDN Data's library list says what a restore still brings**: `coming` (`{of, here, coming,
+  owed_bytes}`) in `GET /api/v1/library`, while there is any. The list itself holds the items
+  whose files are here.
+- **A restore that can't fit is refused before it changes anything**; 2 GiB stay free unless
+  `keep_free` says otherwise. A look answers the room there is.
+- **Voice: the most channels of a site is a setting**, `max_channels` (100 as before, 1 to
+  2000). An assignment (a driver's, a person's) may name as many. `Driver::check` and
+  `check_as` take it, and `model::MAX_CHANNELS` is gone.
+- **Voice: a dispatcher need not cut another dispatcher off.** With the new setting
+  `dispatch_waits_for_dispatch` (off by default), a half-duplex channel where a dispatcher
+  talks is `busy` for the others, and an all-call goes on without it: its `talking` lists
+  the channel in `left_out`.
+- **Voice: who has the dispatch permission is told.** Each of `presence`'s `people` and
+  `handsets` has `dispatch`, and `members` has `who`, `{name, key, dispatch}` for each of its
+  names. Both are sent again when the permission changes.
+- **Voice: a person the site's program signed in can raise an SOS**, and clear their own
+  with `sos_ack`. In the browser library: `sos()` and `ackSos()`.
+- `idn_open_protocol::state_table`: one list of what lies in a state folder and in a library's,
+  and what of it is backed up, sent on, or stays on its machine.
+- **Voice: recordings named by their ids exported as one file.** `POST
+  /api/recordings/export` takes `ids` (1 to 1000: the new `VoiceConfig::export_max_ids`,
+  `EXPORT_MAX_IDS`) in place of `since_ms` and `until_ms`. The range's 4 hours don't apply,
+  the 2 hours of sound do; an unknown id is a 404 that names it. A body with neither ids nor
+  a whole range is now a 400 (was 422).
+- **Browser Voice library: each worklet as one file.** `dist/worklet.bundle.js` and
+  `dist/timeline-worklet.bundle.js` in the package (`…/worklet.bundle.js`,
+  `…/timeline-worklet.bundle.js`), for `audioOptions.workletUrl` and `workletUrl`. The
+  defaults are as before.
+- **Browser Voice library: `recordingsQuery(q)` and `markersQuery(q)`** write what `list` and
+  `markers` were asked as the recordings API's query (`since_ms`, `until_ms`, `limit`,
+  `before_id`).
+
+### Changed
+
+- **Breaking: `/api/storage` of an endpoint takes no folder and no raw rclone remote by itself**
+  (403), whoever calls: its admins may be a tenant's. **What a host must change:** name the
+  folders locations may lie in (`storage_folders` in the link server's `Config`, `storageFolders`
+  in the Node.js binding, `IDN_STORAGE_FOLDERS`, `storage_folders` of a tenant), and turn
+  `storage_raw_rclone` (`storageRawRclone`, `IDN_STORAGE_RAW_RCLONE`) on if rclone remotes are to be
+  taken. The binding's `addStorageLocation` and `changeStorageLocation` go on taking any.
+- **Breaking: `SiteCommand`'s secrets have types of their own**: `Passphrase` (`BackupSchedule`,
+  `StorageRecoveryExport`), `Secret` (passwords, `CopySettings::pin`, a Drive's `client_secret` and
+  `url`, `CopiesAt::recovery`), `SignIn` (a location's `remote`) and `Settings` (`Node`, `Apply`,
+  `Template`). Wrap the values; the JSON is as before. `StorageLocationChange`,
+  `StorageLocationRemove` and `StorageDriveFinish` have new fields (`force`, `moved`).
+- **Breaking: a Voice SOS names a handset or a person.** An alert (the `sos` message, `GET
+  /api/sos`, the `sos`, `sos_realert` and `sos_ack` events) has `person` `{id, name, key}`
+  beside `handset`, and the one it isn't is null: read `handset` only where it is there, or
+  show `from`. A marker of kind `sos` has `person` and `person_id` in the same way. In Rust,
+  `SosRecord` has `raised` (`SosFrom`) in place of `handset_id`, `handset` and `driver`;
+  alerts kept before are read as they are.
+- **Voice: a person whose assignment changes is told `access changed`** (in `left`, a talk's
+  end and a call's end), no longer a handset's `driver changed`.
+- **A receiver on the same machine that does not ask for more than 8 bits gets a
+  high-precision source's pictures through shared memory, as it gets 8-bit ones.** One that
+  asks (`InputConfig::precise`) gets the 16-bit planes through shared memory too. Both were
+  encoded and sent over the connection. In `machine`, `Parts` and `Shared` have `precise` and
+  `high_precision`, and `get_picture` takes whether the 16-bit planes are wanted.
+- **Breaking: everything that keeps files names a storage location** (its id, and a folder in
+  it) in place of a destination, sign-in and speed limit of its own: the cloud backup, the
+  scheduled site backups, the media library's archive tier and Voice's recordings. One location
+  used by several has one limit on each machine, of which transfers to other locations take
+  nothing, and one event for an outage; one changed is
+  followed with no restart; one in use is not removed unless forced. Settings of before are not taken
+  over; the default folders are as before, so copies made before go on being used. **What a
+  host must change:** add each place once (`storage.location_add`, or for a Drive
+  `storage.drive_start` and `storage.drive_finish`), then set `cloud_backup {location}` and,
+  again, `backup_schedule {passphrase}`: until then, though both stay on, nothing is copied to
+  the cloud and no site backup is made. `cloud_backup_failed` (with an empty `job`: the whole
+  backup) and `site_backup_failed` say so at the first start. If the schedule had a `folder` of its
+  own, first move its `site-backup-*.idnsite` files into `backups` in the Site Manager's state
+  folder: else the first run of the cloud copy moves the old backups at the destination aside,
+  or is held back when ten or more are gone at once. What else changes:
+
+  | Before | Now |
+  |---|---|
+  | `cloud_backup {remote, limit}` | `cloud_backup {location}`; the limit is the location's. `SiteCommand::CloudBackup` alike |
+  | `cloud_drive_start`, `cloud_drive_finish` | `storage.drive_start`, `storage.drive_finish` (they make or change a location) |
+  | the status's `cloud.remote`, `cloud.limit`, `cloud.sign_in_error` | `cloud.location`, `cloud.location_error`; the rest in `storage` |
+  | the event `cloud_backup_sign_in_failed` | gone: `storage_location_failed` |
+  | `cloud_backup_failed` for a destination that can't be reached | `storage_location_failed`, once (`location_failed` in the job) |
+  | `backup_schedule {folder}`, a folder on the machine | made in the state folder's `backups`; `{location, folder}` sends them on (a folder of your own: a location of kind `folder`). Status: `location`, `folder`, `sent_at`, `unsent`, `made_in` |
+  | `RecordingsStore::Folder`, `S3(S3Settings)`, `Remote(RemoteSettings)` | `RecordingsStore::Location(RecordingsLocation { location, folder, .. })` |
+  | `voiceRecordings: { store: 'folder' \| 's3' \| 'remote', s3, remote }` | `{ store: 'location', location, folder, … }`, the location added with `addStorageLocation` |
+  | the health's `voice_recordings.store` `folder`, `s3`, `remote` | `location`, with `location` and `state` |
+  | `IDN_VOICE_REC_S3_*`, `IDN_VOICE_REC_REMOTE*` | `IDN_VOICE_REC_STORE=location`, `IDN_VOICE_REC_LOCATION`, `_FOLDER`, `_SITE`, `_UPLOADS`, `_RETRY_MIN_S`, `_RETRY_MAX_S`, `_TIMEOUT_S`, `_DELETE_TRIES` |
+  | `set_archive(Some(ArchiveSettings { store, prefix, timeout, rate, .. }))` | `set_archive(ArchiveSettings { location, folder, .. }, &storage)` |
+  | `set_archive(None)` | `clear_archive()` |
+  | `archive_status()`'s `bucket`, `store`, `store_state` | `location`, `folder`, `location_state` |
+  | `IDN_LIBRARY_ARCHIVE_STORE`, `_REMOTE`, `_BUCKET`, `_RATE`, `IDN_LIBRARY_S3_*` | `IDN_LIBRARY_ARCHIVE_LOCATION`, `_FOLDER`, `_NAME` |
+
+  To go on reading files kept before, `folder` is where their names began: `""` (in the
+  environment `/`) for an archive or recordings in an S3 bucket, the old `bucket` for those in a
+  remote. An old `prefix` is part of the names kept with them and goes on working; new files go
+  without it.
+- **Breaking:** `idn_cloud::Plan` has a `Location` in place of a `Remote`, `Rules` has no
+  `limit`, and `Where::parse` takes the machine's `Storage`. `idn_library::Bucket` has `owe` and
+  `busy`; `ArchiveStore` and `idn_rclone::ServeS3` are gone, and `FolderPlace::bucket` is
+  `FolderPlace::under`.
+- **A raw rclone remote (`{"kind": "rclone", "fs"}`) is checked.** One that names a folder of
+  the machine, starts a program (`ssh`, an option that ends in `command`) or sets rclone's own
+  options is refused, and the Node's `restore` request takes none at all. An S3 `region` has
+  letters, digits, `-`, `_` and `.` only. `idn_rclone::Allowed` with `Remote::allowed`,
+  `Remote::from_json_allowed`, `Locations::change_allowed` and `Where::parse_allowed`: which
+  places a caller may name.
+- **A storage location moved to another server needs its sign-in given again**: a new SMB `host`
+  or `port`, or S3 `endpoint`, in the same change as the password or the keys.
+- **A machine's own storage location is never replaced by a site's with the same id**: the
+  machine's answer names it in `clashes`. A recovery file's `keep` is refused by a Node in a
+  site. `Locations::take_site` returns `Taken`.
+- **Breaking:** `idn_site_manager::BACKUP_SKIP` and `idn_cloud::LIBRARY_EXCLUDE` are functions
+  now (`backup_skip()`, `library_exclude()`); `idn_cloud::restore::LIBRARY_SKIP` is gone.
+  `SiteCommand::CloudBackupRestore` has more fields, `idn_cloud::Timing` has `keep_free`, and
+  `idn_library::Item` has `coming`.
+- **The scheduled backups' passphrase is kept sealed with a key of the machine** and is in no
+  backup any more; it was in the schedule's file as text. Give it again
+  (`backup_schedule {passphrase}`) after this update, and after a restore onto another machine
+  without a recovery file.
+- **Work files of one machine stay on it**: the cloud copy's work folders and this machine's
+  own certificates are no longer in snapshots nor in the copy of the state folder kept in
+  Postgres. The key the sign-ins are sealed with (`cloud.key`) and the sealed backup
+  passphrase stay in both, as before, so a container made again from its database has its
+  storage locations' sign-ins; they are in no site backup.
+- **A backup job held back by a restore says so.** Its status has `"held": true` and
+  `"running": false`; it said `running` though nothing was being copied.
+- **A program's folder that is gone leaves the backup's list** once the folder isn't there
+  and no program has named it for 14 days. Its copy in the destination stays, and the folder
+  is back in the list as soon as it is there or named again.
+- **IDN Data's `problems` names each FFmpeg program that is missing**, one
+  `ffmpeg_not_found` for `ffmpeg` and one for `ffprobe`; with both missing it named only
+  `ffprobe`.
+- **Builds name their sources `/idn`, `/cargo` and `/rustup`** instead of the build
+  machine's folders, in panic messages and debug lines. The Android build fails when a
+  library still carries the home folder's path.
+- `idn_rclone::Place` has `replace`, `tidy`, `at_once` and `ignores_case`, each with a default;
+  `RclonePlace` now puts, moves and removes files.
+- **Voice: a transcript asked for one recording goes before those of a call for many**, and
+  moves that recording's job up when such a call has it waiting. A call for many leaves a
+  tenth of `transcript_queue` free for them. The jobs are listed in the order they run.
+  `Transcripts::enqueue` takes one more argument, `single`.
+
+### Fixed
+
+- **A storage location whose sign-in or address was corrected is no longer shown as `refused`**
+  (or failing in another way) until something uses it: the change drops the old failure, in
+  the site's list and on every machine that takes it, and the state is `never_used` until the
+  next use or test. `storage_location_working` still comes when it works, not at the change.
+- **The check of the cloud copies no longer calls archived items missing.** Their files are in
+  the archive, not in the copy; a library with one was reported as not whole.
+- **A restore asked for just after a machine joined** waits up to 5 s for its link, instead of
+  being refused with "isn't connected" while the status said it is online.
+- **An item of the Site Manager's under way as a machine leaves its site** no longer puts the
+  site's storage locations, or its pause of transfers, back on the machine.
+- **Two libraries of the same name on one storage location**: closing one no longer lets the
+  location be removed while the other uses it; nor does setting an archive anew, for a moment.
+- A location's speed shared between programs could hang the thread that counts transfers when
+  its last use ended at that moment.
+- **A desk no longer records and exports at once**: `render` is refused while the desk
+  records, `record_start` while an export runs or waits. The recording missed the time the
+  export took, unmarked.
+- **Sound lost just before a recording's stop is written as silence** and counted in
+  `record.silence_s`; the files ended short by it.
+- **A plugin host that stops with no plugin in use is let go of**; the log said again and
+  again that it was being started.
+- **Voice: a guest is told a channel's members and talkers by name alone.** For a guest,
+  each `who` in `members` has `key: null` and no `dispatch` (`Member.dispatch` is optional
+  in the web library's types), and each talker in `talkers` has `key: null`; the
+  site's own programs get both as before. They gave the accounts' keys, which the presence
+  list keeps from guests.
+- **A send that is slow, paused or hung no longer holds up scheduled site backups.** Making
+  and sending have a thread each. While transfers are paused no backup is begun to be sent; one
+  sent to a location or folder that is no longer the schedule's is ended.
+- **The site's old backups are pruned after its host name changed.** The newest `keep` are
+  counted by the site's id in the names, not by the host's, here and in the storage location.
+  Another site's in the same folder are never touched.
+- **A restore of a site keeps the storage locations entered on the new machine**, before or
+  after it was staged, with `POST /api/v1/restore`, `Handle::stage_restore` and
+  `restore/take_place` alike. A `take_place` that fails leaves none of the recovery file's
+  behind.
+- **A folder location without a `mount` is told from the empty mount point its share leaves
+  behind**, by a file `.idn-place` the first write leaves at its top: `not_mounted`, instead of
+  filling the machine's own disk.
+- **A storage location in use isn't removed while the machine that uses it is away**, nor after a
+  restart of the Site Manager: what each machine last said it uses is kept. A machine of the site
+  that never said is named too; `storage.location_remove {force: true}` removes it all the same.
+- **A storage location isn't taken from who uses it by a change**: another `scope` or `machine`
+  is refused when a machine using it would lose it (`force`), and another place in `remote` while
+  anything uses it (`moved`: the files are there, or may be left behind). A new sign-in is taken
+  as before.
+- **A pause of transfers holds when a container is made again**: `storage.live`'s orders are kept
+  in the state folder, no longer among its work files. They lift at the same time as before.
+- **A Site Manager just started names no location to a machine that never said it uses any.**
+- **No command's `Debug` form shows a secret**: the recovery file's and the backups' passphrase,
+  passwords, PINs, a location's sign-in, and a Drive's client secret and pasted address.
+- **A desk's recording stays in time after a hiccup.** Blocks the desk's clock skipped after
+  a stall, and blocks the recorder had to drop, are written as silence where they were lost
+  (`record.silence_s` in the state says how much); they were left out, and everything after
+  sat too early against pictures and other recordings. A recording's `start_site_ns` is the
+  moment its first block was due, no longer later by the clock's lateness.
+- **The desk's state no longer holds up its clock.** The state was made with the recorder
+  held (every marker copied and turned into JSON meanwhile), which the clock takes every
+  block; the moves' playback read its place by building the soundcheck's whole status; and
+  the channel count for the next start was read from disk each time. A fader's step no longer
+  turns the whole desk into JSON to write or play its move, and a change that touches no
+  plugin no longer hashes every plugin's saved state.
+- **The Site Manager's audit hides a password given as `pass`** (an SMB share's), as it does
+  other secrets.
+- **A restore from an S3 store sees files of the same size with other content.** Uploads
+  now note the file's SHA-256 with the object, and a restore without a date compares it
+  with the file here (which it reads for that). Objects uploaded before have none and are
+  compared as before, until they are sent again.
+- **The cloud backup's clearing leaves a file another machine is just finishing alone.** A
+  file written whole was given its source's old time before it was flushed to the disk, and
+  looked left behind meanwhile. It gets that time last now, and how old a half-sent file is
+  goes by when anything of it last changed.
+- **The cloud backup keeps your own files named `….partial`**: they were deleted from the copy
+  and sent again at every run, and a restore and a check passed them over. Only names a copy
+  gives its half-sent files (`NAME.XXXXXXXX.partial`) are those now
+  (`idn_rclone::place::on_its_way`).
+- **An S3 store: a replaced file's old version stays in `removed` when the answer to the
+  upload was lost.** It was deleted at any error, also when the new file had taken its place.
+- **An S3 store: a large file changed while it is sent fails the upload** (nothing is left of
+  it), instead of being kept with the SHA-256 of other content.
+- **rclone remotes that can neither move nor copy a file**: a new file cut short by an error or
+  a stop is removed again, not left under its real name.
+- **A thumbnail missing for want of FFmpeg says so**: IDN Data's `thumb` answers its `404`
+  with `"code": "ffmpeg_not_found"`, and `idn.library.thumb` names the missing program.
+- Cloud backup to SMB, Google Drive and other services reached through rclone: a stopped run
+  no longer leaves the newest copy without files the run before had; the same copy order as
+  for folders and S3 stores. For those too, a changed file's old version now stays in
+  `current` until the new one is whole there; it was moved to `removed` first.
+- **Browser Voice library: the timeline's example asked the API with names it doesn't
+  know**, so the list gave the newest recordings whatever the range, and the API's markers
+  never showed. The example is right now, markers are taken as the API writes them (`at_ms`, `end_ms`) as well as with
+  `atMs`, `endMs`, and one without a time is told (`error` `marker-ignored`, once a load)
+  instead of dropped silently.
+
 ## [v0.4.49-Beta84] — 2026-12-23 (pre-release)
 
 ### Added

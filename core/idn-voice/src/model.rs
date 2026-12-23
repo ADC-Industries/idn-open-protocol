@@ -59,9 +59,6 @@ pub const MAX_FEED_CHANNEL: u32 = 63;
 /// A text message's length at most, in characters (a person's or a program's post).
 pub const MAX_MESSAGE_CHARS: usize = 2000;
 
-/// A site's Voice channels at most (and so the most a driver's list can name).
-pub const MAX_CHANNELS: usize = 100;
-
 /// Why `s` can't be an IEM channel's source, if it can't (§V.4): `SOURCE`, an IDN source's
 /// name, or `SOURCE|ch=N`, its channels N and N+1 (N from 1 to [`MAX_FEED_CHANNEL`]: a
 /// desk's matrix or aux pair); at most 200 characters, no control characters.
@@ -219,6 +216,17 @@ pub struct Settings {
     /// Users and roles with the dispatch permission (§V.2): priority, all-call.
     #[serde(default)]
     pub dispatch: Vec<Allowed>,
+    /// A dispatcher starting a talk doesn't cut another dispatcher off: a half-duplex
+    /// channel whose talker has the dispatch permission too is `busy` for them, as it is
+    /// for anyone else, and an all-call goes on without it. Default off: the last one to
+    /// talk takes the floor.
+    #[serde(default)]
+    pub dispatch_waits_for_dispatch: bool,
+    /// The most channels the site has, and so the most an assignment (a driver's, a
+    /// person's) may name. Those there already stay when it is set lower. 1–2000, default
+    /// 100.
+    #[serde(default = "d_max_channels")]
+    pub max_channels: u32,
     /// A handset whose link dropped keeps its session this long for its resume, seconds
     /// (0: none, it ends at once). 0–3600, default 120.
     #[serde(default = "d_resume")]
@@ -257,7 +265,7 @@ pub struct Settings {
     /// the TLS port). Default off.
     #[serde(default)]
     pub plain_handsets: bool,
-    /// SOS presses from one handset this close together are one alert, seconds. 0–60,
+    /// SOS presses from one handset (or person) this close together are one alert, seconds. 0–60,
     /// default 5.
     #[serde(default = "d_enrol")]
     pub sos_merge_s: u32,
@@ -381,6 +389,9 @@ fn thirty() -> u32 {
 fn ten() -> u32 {
     10
 }
+fn d_max_channels() -> u32 {
+    100
+}
 fn d_resume() -> u32 {
     120
 }
@@ -502,6 +513,7 @@ impl Settings {
                 Err(format!("{name}: {lo} to {hi}"))
             }
         };
+        within("max_channels", self.max_channels, 1, 2000)?;
         within("resume_s", self.resume_s, 0, 3600)?;
         within("store_forward_s", self.store_forward_s, 0, 300)?;
         within("ws_queue_s", self.ws_queue_s, 1, 60)?;
@@ -776,13 +788,14 @@ pub struct Driver {
 }
 
 impl Driver {
-    /// Checked as given: an id, a name, at most 32 roles and [`MAX_CHANNELS`] channels.
-    pub fn check(&self) -> Result<(), String> {
-        self.check_as("driver")
+    /// Checked as given: an id, a name, at most 32 roles and `max_channels` channels (the
+    /// site's [`Settings::max_channels`]).
+    pub fn check(&self, max_channels: u32) -> Result<(), String> {
+        self.check_as("driver", max_channels)
     }
 
     /// [`Driver::check`], its errors naming `what` (a driver, a person).
-    pub fn check_as(&self, what: &str) -> Result<(), String> {
+    pub fn check_as(&self, what: &str, max_channels: u32) -> Result<(), String> {
         let id = self.id.trim();
         if id.is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control) {
             return Err(format!("{what} id: 1 to 128 characters"));
@@ -793,9 +806,10 @@ impl Driver {
         if self.roles.len() > 32 || !self.roles.iter().all(|r| valid_name(r)) {
             return Err(format!("{what} roles: at most 32, each 1 to 64 characters"));
         }
-        if self.channels.len() > MAX_CHANNELS || !self.channels.iter().all(|c| valid_name(&c.name))
+        if self.channels.len() > max_channels as usize
+            || !self.channels.iter().all(|c| valid_name(&c.name))
         {
-            return Err(format!("{what} channels: at most {MAX_CHANNELS} names"));
+            return Err(format!("{what} channels: at most {max_channels} names"));
         }
         if self.talk_default.as_deref().is_some_and(|c| !valid_name(c)) {
             return Err(format!("{what} talk_default: a channel's name"));
@@ -1141,6 +1155,16 @@ mod tests {
         };
         assert!(bad.check().is_err());
         assert_eq!((s.auth_waiting, s.auth_waiting_per_address), (64, 8));
+        // Channels: 100 unless set, 1 to 2000.
+        assert_eq!(s.max_channels, 100);
+        assert!(!s.dispatch_waits_for_dispatch);
+        for (n, ok) in [(0, false), (1, true), (2000, true), (2001, false)] {
+            let s = Settings {
+                max_channels: n,
+                ..Settings::default()
+            };
+            assert_eq!(s.check().is_ok(), ok, "{n}");
+        }
         // Guests: 10 an address and 200 the site by default, at least one each.
         assert_eq!((s.guests_per_address, s.guests_all), (10, 200));
         let bad = Settings {
@@ -1203,7 +1227,14 @@ mod tests {
         );
         let mut long = d.clone();
         long.talk_default = Some(String::new());
-        assert!(long.check_as("person").unwrap_err().starts_with("person "));
+        assert!(
+            long.check_as("person", 100)
+                .unwrap_err()
+                .starts_with("person ")
+        );
+        // As many channels as the site may have, no more.
+        assert!(d.check(3).is_ok());
+        assert_eq!(d.check(2).unwrap_err(), "driver channels: at most 2 names");
     }
 
     #[test]

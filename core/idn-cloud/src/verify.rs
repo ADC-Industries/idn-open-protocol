@@ -16,25 +16,23 @@
 //!   be read is `unreadable`. Without an index, the hash read is the one the remote keeps
 //!   for its files where it keeps one cheaply ([`Place::kept_sums`]), and compared with it.
 //!
-//! Every kind of destination is read the same way, as a [`Place`]: a folder and an S3 store
-//! with no rclone, the other kinds through an rclone started for the check, which reads the
-//! files back itself ([`Place::read_sums`]).
+//! Every kind of location is read the same way, as a [`Place`]: a folder and an S3 store
+//! with no rclone, the other kinds through the location's rclone, which reads the files back
+//! itself ([`Place::read_sums`]).
 //!
-//! Nothing is written in the remote: the calls made only list and read (through rclone, the
-//! index by way of the working folder here, which is removed at the end). A stop is seen
+//! Nothing is written in the remote: the calls made only list and read. A stop is seen
 //! within a tenth of a second.
 
-use crate::Rclone;
-use crate::Remote;
 use crate::backup::READABLE_INDEX;
 use crate::own::Limiter;
-use crate::restore::download_side;
+use crate::restore::with_place;
+use crate::{Location, Storage};
 use idn_rclone::path::join;
-use idn_rclone::place::{PARTIAL, Place, RclonePlace, Sums, stopped, wait_unless_stopped};
+use idn_rclone::place::{Place, Sums, on_its_way, stopped, wait_unless_stopped};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -52,13 +50,13 @@ pub struct Only {
 
 /// One copy, as found in the remote.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Found {
+pub(crate) struct Found {
     /// Its job's folder's name (`library`, `site`, `recordings-voice`).
-    job: String,
+    pub job: String,
     /// Its machine's folder's name (`Stage PC (3fa9c1)`).
-    machine: String,
+    pub machine: String,
     /// Its folder from the remote's top: `FOLDER/JOB/MACHINE`.
-    folder: String,
+    pub folder: String,
 }
 
 /// How one copy did.
@@ -123,7 +121,7 @@ pub struct Report {
     pub took_ms: u64,
     /// It was stopped before the end (what was checked till then is in `copies`).
     pub stopped: bool,
-    /// Why it couldn't be done ("" it could): rclone not starting, the remote refusing,
+    /// Why it couldn't be done ("" it could): rclone not starting, the location refusing,
     /// no copy found.
     pub error: String,
 }
@@ -168,67 +166,33 @@ fn go_on(stop: &AtomicBool) -> Result<(), Halted> {
     }
 }
 
-/// The copies under `folder` of `remote` (the plan's; as [`Only`] narrows them) read
-/// back: by this crate's own code when it is a folder or an S3 store, else through an
-/// rclone of its own working in `work` (at most `limit` a second, as rclone writes it;
-/// empty: no limit; its part of it while this machine's other transfers run,
-/// [`crate::Speed`]), `work` removed at the end; `progress` told (copies done, copies
-/// found, the copy now) before each. Ends promptly once `stop` is set.
+/// The copies under `folder` of `location` (the plan's; as [`Only`] narrows them) read back,
+/// at the location's speed, which it shares with what this machine sends meanwhile;
+/// `progress` told (copies done, copies found, the copy now) before each. Ends promptly once
+/// `stop` is set.
 pub fn verify(
-    work: &Path,
-    remote: &Remote,
+    storage: &Arc<Storage>,
+    location: &Location,
     folder: &str,
-    limit: &str,
     only: &Only,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Report {
     let began = Instant::now();
     let started = idn_common::epoch::secs();
-    let _ = std::fs::remove_dir_all(work);
-    // (Reading the copies back is a transfer as any other: it takes its part of the
-    // limit beside what this machine sends meanwhile.)
-    let mut report = match idn_rclone::place::open(remote) {
-        Ok(Some(place)) => {
-            // (Of an `up:down` pair, the download's: nothing is sent.)
-            let limit = download_side(limit);
-            let speed = crate::Speed::new(limit);
-            let limiter = std::sync::Arc::new(Limiter::new(limit));
-            let member = speed.join(&limiter);
-            let _busy = member.busy();
-            verify_place(place.as_ref(), &limiter, folder, only, stop, progress)
-        }
-        Err(e) => Report {
-            error: format!("the remote: {e}"),
-            ..Default::default()
-        },
-        Ok(None) => match Rclone::start_with(&work.join("rclone"), limit) {
-            Ok(r) => {
-                let r = std::sync::Arc::new(r);
-                let speed = crate::Speed::new(limit);
-                let member = speed.join(&r);
-                let busy = member.busy();
-                let place = RclonePlace::new(&*r, remote, &work.join("tmp"), stop);
-                // (rclone holds the speed itself.)
-                let rep = verify_place(&place, &Limiter::new(""), folder, only, stop, progress);
-                drop(busy);
-                drop(member);
-                r.halt();
-                rep
-            }
-            Err(e) => Report {
-                error: format!("the backup program: {e}"),
-                ..Default::default()
-            },
-        },
-    };
-    let _ = std::fs::remove_dir_all(work);
+    let mut report = with_place(storage, location, stop, |place, limit| {
+        verify_place(place, limit, folder, only, stop, progress)
+    })
+    .unwrap_or_else(|e| Report {
+        error: location.remote.hide(&format!("the location: {e}")),
+        ..Default::default()
+    });
     report.started = started;
     report.took_ms = began.elapsed().as_millis() as u64;
     report
 }
 
-/// [`verify`] of the copies in `place`, read at `limit`.
+/// [`verify`] of the copies in `place`, read at `limit`. The error: the place can't be listed.
 fn verify_place(
     place: &dyn Place,
     limit: &Limiter,
@@ -236,26 +200,20 @@ fn verify_place(
     only: &Only,
     stop: &AtomicBool,
     progress: &mut dyn FnMut(usize, usize, &str),
-) -> Report {
+) -> io::Result<Report> {
     let mut report = Report::default();
     let folder = folder.trim_matches('/');
     let found = find_copies(place, folder, only, stop);
     if go_on(stop).is_err() {
         report.stopped = true;
-        return report;
+        return Ok(report);
     }
-    let copies = match found {
-        Ok(c) => c,
-        Err(e) => {
-            report.error = format!("the remote: {e}");
-            return report;
-        }
-    };
+    let copies = found?;
     if copies.is_empty() {
         report.error = format!(
             "no copy found under {}",
             if folder.is_empty() {
-                "the remote's top"
+                "the location's top"
             } else {
                 folder
             }
@@ -271,12 +229,12 @@ fn verify_place(
             }
         }
     }
-    report
+    Ok(report)
 }
 
 /// The copies under `folder` (`JOB/MACHINE` folders holding a `current`), as `only`
 /// narrows them; [`OLD_SYNC_FOLDER`] left out.
-fn find_copies(
+pub(crate) fn find_copies(
     place: &dyn Place,
     folder: &str,
     only: &Only,
@@ -330,7 +288,7 @@ fn check_copy(
     let all = place.files(&current, &mut |e| {
         go_on(stop).map_err(|_| stopped())?;
         // (A file half written by a copy that was cut short is no file of the copy.)
-        if !e.path.ends_with(PARTIAL) {
+        if !on_its_way(&e.path) {
             listed.insert(e.path, e.size);
         }
         Ok(())
@@ -432,9 +390,11 @@ struct Indexed {
 
 /// The files a library's readable index (`{"items": [{"path", "size", "sha256"}, …], …}`)
 /// says its copy holds: not those of another indexed folder (`@NAME/…`), nor those an
-/// older version's index marks as not held on its machine (`"away": true`). An item that
-/// is a recording is a folder: each of its `files` (`{"file", …}`) is looked for in it,
-/// not the folder as a file (which called every recording kept in a library missing).
+/// older version's index marks as not held on its machine (`"away": true`), nor those
+/// `archived`, whose files are in the library's bucket (each was called missing, and the
+/// copy not whole). An item that is a recording is a folder: each of its `files`
+/// (`{"file", …}`) is looked for in it, not the folder as a file (which called every
+/// recording kept in a library missing).
 fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
     let v: Value = serde_json::from_slice(bytes)
         .map_err(|e| idn_common::err::invalid_data(format!("not JSON: {e}")))?;
@@ -442,7 +402,8 @@ fn index_items(bytes: &[u8]) -> io::Result<Vec<Indexed>> {
         .as_array()
         .ok_or_else(|| idn_common::err::invalid_data("no list of items in it"))?;
     let mut out = Vec::new();
-    for x in items.iter().filter(|x| x["away"] != true) {
+    let held = |x: &&Value| x["away"] != true && x["archived"].is_null();
+    for x in items.iter().filter(held) {
         let Some(path) = x["path"].as_str() else {
             continue;
         };

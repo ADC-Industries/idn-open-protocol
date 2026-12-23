@@ -95,7 +95,9 @@ pub struct InputConfig {
     /// [`secure`](crate::secure). `None` (the default) is off.
     pub secure: Option<crate::secure::SecureConfig>,
     /// Also reconstruct pictures with 3 extra fraction bits ([`Picture::precise`]), for
-    /// 10-bit or HDR output. Costs some decode time. Default: off.
+    /// 10-bit or HDR output. Costs some decode time. IDN sources are told
+    /// (`x_idn_precise`): one on this machine puts its 16-bit planes in shared memory only
+    /// for receivers that ask for them, the others take the 8-bit ones. Default: off.
     pub precise: bool,
     /// [`precise`](Self::precise) only for a source in this HDR transfer (an HDR
     /// program's inputs: its other sources are lifted from 8 bits anyway, and stay as
@@ -225,6 +227,12 @@ pub struct InputConfig {
 }
 
 impl InputConfig {
+    /// Whether this input may want pictures above 8 bits: what it tells an IDN source
+    /// (`x_idn_precise`, §E.7).
+    pub(crate) fn wants_precise(&self) -> bool {
+        self.precise || self.precise_hdr.is_some()
+    }
+
     /// Whether to ask for lossless sound (`audio-f32`): as
     /// [`lossless_audio`](Self::lossless_audio) says, except for a preview (the
     /// low-bandwidth stream, or a picture now and then: the multiview's tiles, the IDN

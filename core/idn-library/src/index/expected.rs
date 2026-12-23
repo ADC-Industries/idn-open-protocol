@@ -240,7 +240,7 @@ impl Index {
 
 /// `path` as a file inside a recording's folder: the recording's library path, and the
 /// file's path in it.
-fn in_recording(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn in_recording(path: &str) -> Option<(&str, &str)> {
     let name = path
         .strip_prefix(crate::recording::FOLDER)?
         .strip_prefix('/')?;

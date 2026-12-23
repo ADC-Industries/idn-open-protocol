@@ -2,9 +2,9 @@
 
 /// `{}` → `{"name", "items", "version"}`: is this the library.
 pub const HELLO: &str = "idn.library.hello";
-/// `{"kinds"?, "archived"?, "protected"?, "pinned"?}` → the [`Catalog`](super::Catalog)
-/// as JSON (only items of those kinds when given; only those archived or not, protected
-/// or not, pinned or not when given).
+/// `{"kinds"?, "archived"?, "coming"?, "protected"?, "pinned"?}` → the [`Catalog`](super::Catalog)
+/// as JSON (only items of those kinds when given; only those archived or not, being
+/// restored or not, protected or not, pinned or not when given).
 pub const CATALOG: &str = "idn.library.catalog";
 /// An item's id → its thumbnail (JPEG). From a library a program serves itself, once
 /// it makes its own
@@ -189,7 +189,7 @@ pub const ARCHIVE_RESTORE: &str = "idn.library.archive_restore";
 /// `{}` → `{"stopped", "dropped"}`: the archive job under way stopped, those waiting
 /// dropped.
 pub const ARCHIVE_STOP: &str = "idn.library.archive_stop";
-/// `{}` → `{"bucket", "store", "store_state", "archived_items", "archived_bytes",
+/// `{}` → `{"location", "folder", "location_state", "archived_items", "archived_bytes",
 /// "queued", "running": {"id", "what", "done", "total"}, "waiting_s", "last_error",
 /// "delete_failed"}` (also [`SPACE`]'s `"archive"`).
 pub const ARCHIVE_STATUS: &str = "idn.library.archive_status";

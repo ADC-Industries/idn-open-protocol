@@ -37,6 +37,28 @@ recordings timeline and the multi-track player), is loaded the same way (next to
 `src/stretch.js` and `src/timemap.js` and give its address as `workletUrl`
 (`@adc-industries/idn-voice-web/timeline-worklet.js`).
 
+**One file each.** The packed library also has each worklet with all it imports in one
+file, for a bundler or a server that hands files out one at a time:
+
+| File | In place of | Exported as | Given to |
+|---|---|---|---|
+| `dist/worklet.bundle.js` | `src/worklet.js` | `@adc-industries/idn-voice-web/worklet.bundle.js` | `VoiceClient`'s `audioOptions.workletUrl` |
+| `dist/timeline-worklet.bundle.js` | `src/timeline-worklet.js` | `@adc-industries/idn-voice-web/timeline-worklet.bundle.js` | `RecordingTimeline`'s and `RecordingPlayer`'s `workletUrl` |
+
+Copy the file to where the page can load it (or let the bundler give its address) and
+name that address; nothing else changes, and without it the files in `src/` are loaded as
+before:
+
+```js
+const voice = new VoiceClient({ url, signIn, audioOptions: { workletUrl: '/static/worklet.bundle.js' } });
+const tl = new RecordingTimeline({ list, sound, workletUrl: '/static/timeline-worklet.bundle.js' });
+```
+
+Players that share one `AudioContext` must be given the same address: a context takes each
+worklet's names once. `dist/` is made when the library is
+packed, not kept in the source: in a copy of the source folder run `npm run bundle` first
+(Node.js, nothing to install).
+
 ## Example
 
 ```js
@@ -146,9 +168,11 @@ talk channel, from `hello.me.talk_default` and `channels`). It starts the microp
 sends `talk` with a new number `n`, and resolves once the server's `talking` on has come:
 no sound goes before it (what was said meanwhile is held, then sent). The frame length
 is the channel's `frame_ms`, and the one `talking` gives wins. It rejects with `code`:
-`mic-refused`, `no-mic`, `mic-busy`, `no-audio` (this client has no sound), `no-target`,
-`bad-target`, `busy` (half duplex: someone has the floor; `e.by`), `refused` (the
-server's `error`), `ended`.
+`mic-refused`, `no-mic`, `mic-busy`, `mic-failed`, `no-audio` (this client has no sound),
+`no-target`, `bad-target`, `busy` (half duplex: someone has the floor; `e.by`), `refused`
+(the server's `error`), `ended`. `mic-failed`: the microphone could not start for a reason
+the other codes don't name, most often a browser with no WebCodecs Opus encoder
+(`capabilities.talk` is false there); `e.cause` is the browser's error.
 
 `stopTalk()` ends it; what was recorded and not yet sent still goes first. If the link
 drops while the button is held, the microphone keeps recording (up to `holdMicS`, 30 s),
@@ -177,15 +201,15 @@ a browser, so the page gives it two functions its own backend answers (and a thi
 markers):
 
 ```js
-import { RecordingTimeline } from '@adc-industries/idn-voice-web';
+import { RecordingTimeline, markersQuery, recordingsQuery } from '@adc-industries/idn-voice-web';
 
 const tl = new RecordingTimeline({
-  // GET BASE/api/recordings?since_ms&until_ms&before_id&limit, through the page's backend.
-  list: (q) => fetch(`/my-app/recordings?${new URLSearchParams(q)}`).then((r) => r.json()),
+  // GET BASE/api/recordings?since_ms&until_ms&limit&before_id, through the page's backend.
+  list: (q) => fetch(`/my-app/recordings?${recordingsQuery(q)}`).then((r) => r.json()),
   // GET BASE/api/recordings/{id}/sound: the Ogg Opus file.
   sound: (entry) => fetch(`/my-app/recordings/${entry.id}/sound`).then((r) => r.arrayBuffer()),
-  // SOS alerts, messages, the page's own: [{id, kind, atMs, endMs?, from?, channel?, text?}].
-  markers: (q) => fetch(`/my-app/markers?${new URLSearchParams(q)}`).then((r) => r.json()),
+  // GET BASE/api/markers?since_ms&until_ms: SOS alerts, messages, notes; the page's own too.
+  markers: (q) => fetch(`/my-app/markers?${markersQuery(q)}`).then((r) => r.json()),
   // The page reports it to its listened-to log.
   onListened: (entry, { ms }) => fetch(`/my-app/recordings/${entry.id}/listened`, { method: 'POST' }),
   options: { mode: 'packed' },
@@ -205,6 +229,17 @@ tl.setSolo({ people: ['driver:D1042'] });
 liveButton.onclick = () => tl.goLive();
 ```
 
+- **Names.** The library asks `list` with `{sinceMs, untilMs, limit, beforeId}` and
+  `markers` with `{sinceMs, untilMs}`; the recordings API takes `since_ms`, `until_ms`,
+  `limit` and `before_id`, and ignores a name it doesn't know. `recordingsQuery(q)` and
+  `markersQuery(q)` give the API's names as a `URLSearchParams` (add to it what the page
+  wants: `.set('peaks', '1')`). Entries go to the library as the API writes them
+  (`start_ms`, `end_ms`, …). A marker may have its times as the API writes them (`at_ms`,
+  `end_ms`) or as `atMs`, `endMs`; read back from the library (`markers`, `markersIn`, the
+  `marker` event) it always has `atMs`, and `endMs` when it has an end. One without a
+  number for its time is left out, and an `error` `marker-ignored` says so once a load
+  (`e.marker` the first, `e.count` how many). The API gives a range's oldest 1000 markers
+  unless `limit` asks for more (10000 at most): `markersQuery({ ...q, limit: 10000 })`.
 - **Loading.** `load({sinceMs, untilMs, filter?})` asks `list` page by page (`limit`, then
   `beforeId` back), keeps what `filter` takes, sorts by start, and asks `markers`. Sound
   is fetched only near the playhead (`aheadMs` ahead, `fetchConcurrency` at once),
@@ -281,7 +316,7 @@ Settings (`options`; defaults in `TIMELINE_DEFAULTS`): `aheadMs` 30000, `keepDec
 | `loaded` | `{reason, sinceMs, untilMs, count, markers, durationMs: {real, packed}, added?}` | `load`, `follow` (a poll), `audible` (mute or solo changed the packed axis) |
 | `marker` | the marker | the playhead crossed it |
 | `live` | `{live}` | at the live edge or not |
-| `error` | the error (`code`; `entry` for a clip) | `list-failed`, `markers-failed`, `fetch-failed`, `decode-failed`, `listened-failed`, `filter-failed`, `no-audio`, `engine-failed` |
+| `error` | the error (`code`; `entry` for a clip) | `list-failed`, `markers-failed`, `fetch-failed`, `decode-failed`, `listened-failed`, `filter-failed`, `marker-ignored` (`marker`, `count`), `no-audio`, `engine-failed` |
 
 State to read: `state`, `mode`, `speed`, `positionMs`, `durationMs`, `window`, `clips`
 (each entry with its `state`: `idle`, `loading`, `ready`, `failed`), `active`, `markers`,
@@ -479,7 +514,8 @@ frames, a lost frame concealed); the rate converters; the recordings timeline (t
 real and packed axes with overlaps, paging, lazy loading and the memory bound, a seek into
 a clip without a click, mixing, mute and solo with next and previous, level matching and
 its ceiling, the server's `loudness_db` used and updated, mute and solo by channel id and
-name, waveforms from both peak forms and from decoded sound, markers crossed, live
+name, waveforms from both peak forms and from decoded sound, markers crossed and taken in
+both spellings, the queries in the API's names, live
 following, the listened report, failed clips, buffering, a scrub preview) with its player
 run block by block in Node; the multi-track player (the mixer's arithmetic, the segment
 grid, loading a window and dropping it behind a seek, the memory cap, fetches cancelled
@@ -488,7 +524,8 @@ and speed changes, buffering at a late segment, pan, balance, gain, master, solo
 mute in the player, a mix stream with markers, speed and its end, every shape `sound`
 may give and its failures, waveforms, close); the time-stretcher (length, a 220 Hz sine's
 frequency at 0.5×, 1.5× and 2×, 1.0 bit for bit, no NaN, two channels locked to each
-other, how far ahead it reads); and the control side against a
+other, how far ahead it reads); the single-file worklets (made from the sources, run alone, and
+what the script that makes them must refuse); and the control side against a
 fake server (an injected WebSocket class): each way of signing in, keep-alive, a dead
 link noticed, reconnect and joining again, commands kept until confirmed, a second
 `hello`, both `settings` shapes, SOS and its acknowledgement, a talk's start and end,
@@ -540,24 +577,27 @@ overlapping), in each browser:
     at about the same loudness; `clips` says `levelFrom: 'server'`. Mute a channel by its
     name: its clips go silent.
 
+19. With `workletUrl` (and `audioOptions.workletUrl`) naming the single-file worklets and
+    the `src/` ones not served: steps 4 and 12 work the same.
+
 The multi-track player, against a backend serving a recording's segments (64 tracks of
 an hour, some stereo; and its mix), in each browser:
 
-19. `mix` mode: play from a click, seek across the hour, speed 0.5×, 1.25×, 2×: no
+20. `mix` mode: play from a click, seek across the hour, speed 0.5×, 1.25×, 2×: no
     clicks, pitch kept; the segment joins (every 10 s) are inaudible on a sustained note
     (this checks the server's pre-roll and the browser's pre-skip and end trimming).
-20. `tracks` mode, 64 tracks: plays without dropouts; the browser's task manager shows the
+21. `tracks` mode, 64 tracks: plays without dropouts; the browser's task manager shows the
     tab under about `maxDecodedMb` plus 100 MB; the audio thread keeps up (no crackle)
     at 2× on a modest laptop.
-21. Phase lock: two tracks recorded from one source (or a track and its copy inverted
+22. Phase lock: two tracks recorded from one source (or a track and its copy inverted
     with the pan the same): silence when both are heard, through seeks, speed changes
     and a throttled network that makes it buffer.
-22. Solo, mute, gain, pan and the master while playing: each change is smooth (no click)
+23. Solo, mute, gain, pan and the master while playing: each change is smooth (no click)
     and immediate; pan a mono track hard left and right on headphones.
-23. Throttle the network (slow 3G): `buffering` names the tracks it waits for, the
+24. Throttle the network (slow 3G): `buffering` names the tracks it waits for, the
     playhead stops, then all go on together; seek repeatedly and quickly: the network
     panel shows the old segment requests cancelled.
-24. Leave it playing for the whole hour: memory stays flat; `decodedBytes` stays under
+25. Leave it playing for the whole hour: memory stays flat; `decodedBytes` stays under
     the cap.
-25. Safari (macOS and iOS): `decodeAudioData` takes the segment files (Ogg Opus), and
+26. Safari (macOS and iOS): `decodeAudioData` takes the segment files (Ogg Opus), and
     the pre-skip is honoured (else give `prerollMs` from the backend).

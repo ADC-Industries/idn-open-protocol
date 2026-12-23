@@ -4,10 +4,11 @@
 
 use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
-    AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
+    AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig, VideoFrame,
 };
 use idn_open_protocol::color::AlphaMode;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+use idn_open_protocol::shq::{Fourcc, Plane, Plane16};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -180,4 +181,98 @@ fn a_desk_taking_only_sound_gets_it_from_the_ring_in_order() {
     assert!(via_ring >= 400, "{via_ring} blocks through the ring");
     assert_eq!(gaps, 0, "blocks in order, none lost or twice");
     assert_eq!(out.stats().machine_readers, 1);
+}
+
+/// A source above 8 bits: its receivers on this machine take its pictures through the ring
+/// whether or not they want more than 8 bits, nothing encoded for either; the one that
+/// does gets the 16-bit planes as sent, the other the 8-bit ones alone.
+#[test]
+fn a_high_precision_source_goes_through_the_ring() {
+    // Each alone, then both on one output.
+    for wants in [&[false][..], &[true], &[false, true]] {
+        let publisher = Publisher::new(PublisherConfig {
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = Output::new(&publisher, OutputConfig::new("Deep ring")).unwrap();
+        out.set_bits(10);
+        let addr = format!("127.0.0.1:{}", out.port());
+        let inputs: Vec<Input> = wants
+            .iter()
+            .map(|&precise| {
+                Input::open(InputConfig {
+                    precise,
+                    ..InputConfig::new(&addr)
+                })
+                .unwrap()
+            })
+            .collect();
+        // 10-bit levels no 8-bit plane has.
+        let (w, h) = (320usize, 180usize);
+        let sixteen: Arc<Vec<Plane16>> = Arc::new(
+            [(w, 401u16), (w / 2, 513), (w / 2, 603)]
+                .into_iter()
+                .map(|(width, v)| Plane16 {
+                    width,
+                    height: h,
+                    data: vec![v << 6; width * h],
+                })
+                .collect(),
+        );
+        let eight: Arc<Vec<Plane>> = Arc::new(sixteen.iter().map(Plane16::to_8bit).collect());
+        let send = || {
+            out.send_planes_precise(
+                PlanarFrame {
+                    layout: Fourcc::Shq2,
+                    width: w,
+                    height: h,
+                    planes: eight.clone(),
+                    timestamp: None,
+                    timecode: None,
+                    audio: None,
+                    coded: None,
+                },
+                sixteen.clone(),
+            )
+            .unwrap()
+        };
+        let mut through = vec![0usize; wants.len()];
+        let take = |through: &mut Vec<usize>| {
+            for (i, input) in inputs.iter().enumerate() {
+                while let Some(ev) = input.recv(Duration::from_millis(1)) {
+                    let InputEvent::Video(v) = ev else { continue };
+                    assert!(v.picture.high_precision, "told of the source's bits");
+                    assert_eq!(v.picture.precise.is_some(), wants[i], "via {}", v.via);
+                    if v.via == "machine" {
+                        through[i] += 1;
+                        assert_eq!(v.picture.planes, *eight);
+                        if let Some(p) = &v.picture.precise {
+                            assert_eq!(p, &*sixteen);
+                        }
+                    }
+                }
+            }
+        };
+        let end = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < end && !through.iter().all(|&n| n >= 10) {
+            send();
+            take(&mut through);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            through.iter().all(|&n| n >= 10),
+            "through the ring: {through:?} of {wants:?}"
+        );
+        // Nothing encoded once they are on the ring.
+        let encodes = out.stats().shq_encodes;
+        for _ in 0..10 {
+            send();
+            take(&mut through);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st = out.stats();
+        assert_eq!(st.machine_readers, wants.len(), "{st:?}");
+        assert_eq!(st.shq_encodes, encodes, "encoded for {wants:?}");
+    }
 }

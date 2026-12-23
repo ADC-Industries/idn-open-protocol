@@ -35,6 +35,8 @@ pub mod session_program;
 /// The setup commands (§N.2.1) and the link's own (`join --token`, `secret`, `module`,
 /// `token --new`, `polkit-check`).
 mod setup;
+/// This machine's named storage locations.
+pub mod storage;
 #[doc(hidden)]
 pub mod virtual_screen;
 /// The services' supervisor, shared with `idn session` ([`idn_common::supervisor`]).

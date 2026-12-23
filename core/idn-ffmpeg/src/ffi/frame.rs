@@ -475,6 +475,11 @@ impl Frame {
     }
 }
 
+/// Whether a pixel format is RGB (not Y'CbCr).
+pub fn is_rgb(f: ff::AVPixelFormat) -> bool {
+    FrameRef::flags_of(f) & ff::AV_PIX_FMT_FLAG_RGB as u64 != 0
+}
+
 impl FrameRef {
     /// (width, height) of a video frame.
     pub fn size(&self) -> (usize, usize) {
@@ -496,7 +501,7 @@ impl FrameRef {
     }
 
     pub(super) fn format_is_rgb(f: ff::AVPixelFormat) -> bool {
-        Self::flags_of(f) & ff::AV_PIX_FMT_FLAG_RGB as u64 != 0
+        is_rgb(f)
     }
 
     /// An audio frame's samples (per channel).
@@ -607,25 +612,29 @@ impl FrameRef {
         if !self.direct_420() {
             return None;
         }
+        planes_of(&self.picture(self.size().1.div_ceil(2), uncached)).ok()
+    }
+
+    /// The frame as a [`Picture`], its chroma planes `ch` rows high.
+    fn picture(&self, ch: usize, uncached: bool) -> Picture<'_> {
         // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
         let f = unsafe { &*self.0 };
         let (w, h) = self.size();
-        // Plane i's `n` rows (a null or bottom-up plane: none, refused by `planes_of`).
+        // Plane i's `n` rows (a null or bottom-up plane: none, refused by `picture_row`).
         let rows = |i: usize, n: usize| -> (&[u8], usize) {
             let (d, stride) = (f.data[i], f.linesize[i]);
             if d.is_null() || stride <= 0 {
                 (&[][..], 0)
             } else {
                 // SAFETY: plane i of the live frame: FFmpeg's buffers hold `n` rows of
-                // `stride` bytes for the 4:2:0 formats taken.
+                // `stride` bytes for the formats the callers take.
                 (
                     unsafe { std::slice::from_raw_parts(d, stride as usize * n) },
                     stride as usize,
                 )
             }
         };
-        let ch = h.div_ceil(2);
-        let pic = Picture {
+        Picture {
             format: super::pix_fmt(f.format),
             width: w,
             height: h,
@@ -633,9 +642,118 @@ impl FrameRef {
             color_range: f.color_range as c_int,
             colorspace: f.colorspace as c_int,
             uncached,
-        };
-        planes_of(&pic).ok()
+        }
     }
+
+    /// The pixel format (a GPU picture's: the GPU's own).
+    pub fn format(&self) -> ff::AVPixelFormat {
+        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
+        super::pix_fmt(unsafe { (*self.0).format })
+    }
+
+    /// The layout (4:2:0 or 4:2:2) [`FrameRef::planes_16`] gives this picture's planes in;
+    /// `None` for a format it doesn't take.
+    pub fn direct_16(&self) -> Option<idn_open_protocol::shq::Fourcc> {
+        deep_format(self.format()).map(|(layout, _)| layout)
+    }
+
+    /// A 10-bit or 12-bit picture's planes as ours (Y, Cb, Cr, 16 bits a sample: a 10-bit
+    /// value v as v × 64, a 12-bit one rounded to 10 bits first), copied straight from it
+    /// with its chroma as it is. `uncached` as for [`planes_420`](Self::planes_420).
+    /// `None` for other formats ([`direct_16`](Self::direct_16)) and a picture whose
+    /// planes are short.
+    pub fn planes_16(&self, uncached: bool) -> Option<[Plane16; 3]> {
+        let (layout, value) = deep_format(self.format())?;
+        let (w, h) = self.size();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let [_, (cw, ch), _] = layout.plane_sizes(w, h)[..] else {
+            return None;
+        };
+        let pic = self.picture(ch, uncached);
+        // A row of a mapped surface is read here first, then worked on in cache.
+        let mut scratch = vec![0u8; if uncached { 2 * w.max(2 * cw) } else { 0 }];
+        let mut plane = |i: usize, pw: usize, ph: usize| -> io::Result<Plane16> {
+            let mut data = Vec::with_capacity(pw * ph);
+            for r in 0..ph {
+                value.append(row_of(&pic, i, r, 2 * pw, &mut scratch)?, &mut data);
+            }
+            Ok(Plane16::make(pw, ph, data))
+        };
+        let y = plane(0, w, h).ok()?;
+        if value != Deep::High {
+            return Some([y, plane(1, cw, ch).ok()?, plane(2, cw, ch).ok()?]);
+        }
+        // P010: Cb and Cr interleaved.
+        let (mut cb, mut cr) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
+        for r in 0..ch {
+            let pairs = row_of(&pic, 1, r, 4 * cw, &mut scratch).ok()?;
+            let pairs = pairs.as_chunks::<4>().0;
+            cb.extend(pairs.iter().map(|p| u16::from_le_bytes([p[0], p[1]])));
+            cr.extend(pairs.iter().map(|p| u16::from_le_bytes([p[2], p[3]])));
+        }
+        Some([y, Plane16::make(cw, ch, cb), Plane16::make(cw, ch, cr)])
+    }
+}
+
+/// Where the value is in the 16-bit samples of a picture above 8 bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deep {
+    /// The high bits (P010, its chroma interleaved).
+    High,
+    /// The low 10 bits (planar).
+    Low10,
+    /// The low 12 bits (planar).
+    Low12,
+}
+
+impl Deep {
+    /// A row of little-endian samples onto `out`, their value in the high bits.
+    fn append(self, src: &[u8], out: &mut Vec<u16>) {
+        let src = src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| u16::from_le_bytes(*s));
+        match self {
+            Deep::High => out.extend(src),
+            Deep::Low10 => out.extend(src.map(|v| v.min(1023) << 6)),
+            Deep::Low12 => out.extend(src.map(|v| ((v.min(4095) + 2) >> 2).min(1023) << 6)),
+        }
+    }
+}
+
+/// The formats above 8 bits whose planes are copied as they are: their layout, and where
+/// the value is.
+fn deep_format(f: ff::AVPixelFormat) -> Option<(idn_open_protocol::shq::Fourcc, Deep)> {
+    use ff::AVPixelFormat::*;
+    use idn_open_protocol::shq::Fourcc::{Shq0, Shq2};
+    match f {
+        AV_PIX_FMT_P010LE => Some((Shq0, Deep::High)),
+        AV_PIX_FMT_YUV420P10LE => Some((Shq0, Deep::Low10)),
+        AV_PIX_FMT_YUV420P12LE => Some((Shq0, Deep::Low12)),
+        AV_PIX_FMT_YUV422P10LE => Some((Shq2, Deep::Low10)),
+        AV_PIX_FMT_YUV422P12LE => Some((Shq2, Deep::Low12)),
+        _ => None,
+    }
+}
+
+/// [`picture_row`], read into `scratch` with streaming loads when `p` is a mapped surface.
+fn row_of<'s>(
+    p: &'s Picture<'_>,
+    i: usize,
+    r: usize,
+    n: usize,
+    scratch: &'s mut [u8],
+) -> io::Result<&'s [u8]> {
+    let src = picture_row(p, i, r, n)?;
+    if !p.uncached {
+        return Ok(src);
+    }
+    let row = &mut scratch[..n];
+    copy_uncached(row, src);
+    Ok(row)
 }
 
 /// 16-bit little-endian samples with the value in the high bits (P010) to 8 bits, rounded:

@@ -7,7 +7,7 @@ import { tick, until } from './fake.js';
 import { FakeContext, SR, at, runNode } from './worklet-fakes.js';
 
 await import('../src/timeline-worklet.js');
-const { RecordingTimeline } = await import('../src/timeline.js');
+const { RecordingTimeline, markersQuery, recordingsQuery } = await import('../src/timeline.js');
 
 // ---------------------------------------------------------------- helpers
 
@@ -347,6 +347,42 @@ test('markers: an event as the playhead crosses one, none for a seek past it', a
   await tick();
   await run(h, 100);
   assert.deepEqual(got, [1, 2], 'jumped over, not crossed');
+});
+
+test('markers: taken as the API writes them too; one without a time is told once a load', async () => {
+  const good = [
+    { id: 'sos:1', kind: 'sos', at_ms: 300, end_ms: 900, from: 'Truck 1' },
+    { id: 'msg:2', kind: 'message', at_ms: 700, end_ms: null, text: 'on my way' },
+    { id: 'mine', kind: 'note', atMs: 500, endMs: 600 },
+  ];
+  const bad = [{ id: 'x', kind: 'note', time: 400 }, null, { id: 'y', kind: 'note', at_ms: '400' }];
+  let marks = good;
+  const h = timeline({ markers: async () => marks, now: () => 3000, options: { followPollMs: 5 } });
+  const errors = [];
+  h.tl.on('error', (e) => errors.push(e));
+  const info = await h.tl.load({ sinceMs: 0, untilMs: 3000 });
+  assert.equal(info.markers, 3);
+  assert.deepEqual(h.tl.markers.map((m) => [m.id, m.atMs, m.endMs]), [['sos:1', 300, 900], ['mine', 500, 600], ['msg:2', 700, undefined]]);
+  assert.equal(h.tl.markers[1], good[2], 'one already in the library names is left as it is');
+  assert.deepEqual(h.tl.markersIn({ sinceMs: 800, untilMs: 1000 }).map((m) => m.id), ['sos:1'], 'its end reaches in');
+  assert.equal(errors.length, 0);
+
+  marks = [...good, ...bad];
+  await h.tl.load({ sinceMs: 0, untilMs: 3000 });
+  assert.equal(h.tl.markers.length, 3);
+  let polls = 0;
+  h.tl.on('loaded', (i) => i.reason === 'follow' && polls++);
+  h.tl.follow(true);
+  await until(() => polls >= 2, 1000, 'two polls');
+  h.tl.follow(false);
+  assert.deepEqual(errors.map((e) => [e.code, e.count, e.marker]), [['marker-ignored', 3, bad[0]]]);
+});
+
+test('the queries carry the API names', () => {
+  assert.equal(recordingsQuery({ sinceMs: 1.5, untilMs: 9.5, limit: 500 }).toString(), 'since_ms=1&until_ms=10&limit=500');
+  assert.equal(recordingsQuery({ sinceMs: 0, untilMs: 9, limit: 5, beforeId: 70 }).toString(), 'since_ms=0&until_ms=9&limit=5&before_id=70');
+  assert.equal(markersQuery({ sinceMs: 1, untilMs: 9 }).toString(), 'since_ms=1&until_ms=9');
+  assert.equal(markersQuery({ sinceMs: 1, untilMs: 9, limit: 10000 }).get('limit'), '10000');
 });
 
 // ---------------------------------------------------------------- live, listened, failures

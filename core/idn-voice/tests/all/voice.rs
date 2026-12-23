@@ -1328,3 +1328,139 @@ async fn a_channel_s_jitter_maximum_is_never_below_its_start() {
         assert!(start.as_u64().unwrap() <= max.as_u64().unwrap(), "{c}");
     }
 }
+
+/// Settings changed by an administrator: the answer's status.
+async fn set(addr: SocketAddr, admin: &str, body: Value) -> u16 {
+    http(addr, "POST", "/voice/api/settings", admin, &body)
+        .await
+        .0
+}
+
+/// The site's channels end at its `max_channels`, those there already kept and changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_has_as_many_channels_as_its_setting_says() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let channel = |name: &str| json!({"name": name, "kind": "walkie", "access": "open"});
+    assert_eq!(set(addr, &ann, json!({"max_channels": 2})).await, 200);
+    let a = make_channel(addr, &ann, channel("A")).await;
+    make_channel(addr, &ann, channel("B")).await;
+    let (st, _, r) = http(addr, "POST", "/voice/api/channels", &ann, &channel("C")).await;
+    assert_eq!(st, 400);
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("2 channels at most")
+    );
+    // Set lower than there are: they stay, and may be changed.
+    assert_eq!(set(addr, &ann, json!({"max_channels": 1})).await, 200);
+    let mut changed = channel("A2");
+    changed["id"] = json!(a);
+    let (st, _, r) = http(addr, "POST", "/voice/api/channels", &ann, &changed).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(set(addr, &ann, json!({"max_channels": 3})).await, 200);
+    make_channel(addr, &ann, channel("C")).await;
+    for bad in [0, 2001] {
+        assert_eq!(set(addr, &ann, json!({"max_channels": bad})).await, 400);
+    }
+}
+
+/// Dispatchers take a half-duplex floor from each other unless the site's
+/// `dispatch_waits_for_dispatch` is on: then the second gets `busy`, and an all-call goes
+/// on without that channel. Anyone else's floor is taken either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dispatcher_waits_for_another_where_the_site_says_so() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let dan = login(addr, "dan").await;
+    let operators = json!({"dispatch": [{"role": "operator"}]});
+    assert_eq!(set(addr, &ann, operators).await, 200);
+    let gate = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Gate", "kind": "walkie", "half_duplex": true, "limit_s": 0, "access": "open"}),
+    )
+    .await;
+    let crew = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Crew", "kind": "walkie", "access": "open"}),
+    )
+    .await;
+    let mut a = Client::connect(addr, &ann, "").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    let mut d = Client::connect(addr, &dan, "").await;
+    for c in [&mut a, &mut b, &mut d] {
+        c.send(json!({"t": "join", "channel": gate})).await;
+        c.wait("joined").await;
+    }
+    let to_gate = json!({"t": "talk", "on": true, "channel": gate});
+    let all = json!({"t": "talk", "on": true, "all": true});
+    let off = json!({"t": "talk", "on": false});
+    // Off (the default): bob takes the floor from ann.
+    a.send(to_gate.clone()).await;
+    while a.wait("talking").await["on"] != true {}
+    b.send(to_gate.clone()).await;
+    while b.wait("talking").await["on"] != true {}
+    assert_eq!(a.wait("taken").await["by"], "bob");
+    b.send(off.clone()).await;
+    while b.wait("talking").await["on"] != false {}
+
+    // On: bob waits for ann, in the channel and in an all-call into it alone.
+    let waits = json!({"dispatch_waits_for_dispatch": true});
+    assert_eq!(set(addr, &ann, waits).await, 200);
+    a.send(to_gate.clone()).await;
+    while a.wait("talking").await["on"] != true {}
+    for talk in [&to_gate, &all] {
+        b.send(talk.clone()).await;
+        let busy = b.wait("busy").await;
+        assert_eq!(busy["by"], "ann");
+        assert_eq!(busy["channel"].as_u64(), Some(gate));
+    }
+    // With another channel to talk in, the all-call goes there and leaves Gate out.
+    b.send(json!({"t": "join", "channel": crew})).await;
+    b.wait("joined").await;
+    b.send(all.clone()).await;
+    let on = loop {
+        let m = b.wait("talking").await;
+        if m["on"] == true {
+            break m;
+        }
+    };
+    assert_eq!(on["left_out"], json!([{"channel": gate, "by": "ann"}]));
+    // Ann was not cut off, and Gate's sound is hers alone.
+    b.talk_frame(&[0xF8, 1]).await;
+    a.talk_frame(&[0xF8, 2]).await;
+    d.frames(1).await;
+    assert!(
+        d.frames
+            .iter()
+            .all(|f| u64::from(u32::from_le_bytes(f[1..5].try_into().unwrap())) == a.sid)
+    );
+    a.send(json!({"t": "ping"})).await;
+    a.wait("pong").await;
+    assert!(a.held.iter().all(|m| m["t"] != "taken"));
+    for c in [&mut a, &mut b] {
+        c.send(off.clone()).await;
+        while c.wait("talking").await["on"] != false {}
+    }
+
+    // Dan is no dispatcher: his floor is taken still, by an all-call too.
+    for talk in [&to_gate, &all] {
+        d.send(to_gate.clone()).await;
+        while d.wait("talking").await["on"] != true {}
+        b.send(talk.clone()).await;
+        let on = loop {
+            let m = b.wait("talking").await;
+            if m["on"] == true {
+                break m;
+            }
+        };
+        assert!(on.get("left_out").is_none());
+        assert_eq!(d.wait("taken").await["by"], "bob");
+        b.send(off.clone()).await;
+        while b.wait("talking").await["on"] != false {}
+    }
+}

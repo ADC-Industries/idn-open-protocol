@@ -115,7 +115,9 @@ pub(super) struct Rings<'a> {
 /// A receiver on this machine that took the rings (§E.26): the picture and the sound go
 /// through them, each written once for every such receiver, the receiver's watcher woken
 /// by the doorbell; nothing for them goes on the connection. Not for what the rings don't
-/// carry (HX video or AAC, fields, high precision, a smaller size asked for, multicast).
+/// carry (HX video or AAC, fields, a smaller size asked for, multicast). A picture above 8
+/// bits goes as its 8-bit planes, with the 16-bit ones beside them for the receivers that
+/// asked for them.
 /// The rings are offered with the first item they take. Gives what is left for the
 /// connection, when the rings carry anything.
 pub(super) fn through_rings<'a>(
@@ -140,8 +142,12 @@ pub(super) fn through_rings<'a>(
         && client.ext.lock_ok().has("machine")
         && !client.machine_refused.load(Ordering::Relaxed)
     {
-        if rings.ring_use.is_none() {
-            rings.ring_use = Some(RingUse::new(&cache.machine));
+        if rings
+            .ring_use
+            .as_ref()
+            .is_none_or(|u| u.precise != wn.precise)
+        {
+            rings.ring_use = Some(RingUse::new(&cache.machine, wn.precise));
         }
         let pic = if wn.video
             && !wn.low
@@ -149,9 +155,22 @@ pub(super) fn through_rings<'a>(
             && f.hx_video.is_none()
             && !f.planes.is_empty()
             && !f.interlaced
-            && f.precise.is_none()
         {
-            cache.machine.picture(f)
+            match cache.machine.picture(f) {
+                // Written without the 16-bit planes this receiver asked for (before it
+                // came, or too large with them): over the connection, until its pictures
+                // come from the ring. (From then on taken as it is: over the connection
+                // it would come twice.)
+                InRing::At(seq)
+                    if wn.precise
+                        && f.precise.is_some()
+                        && !rings.switched.1
+                        && !cache.machine.has_precise(seq) =>
+                {
+                    InRing::No
+                }
+                pic => pic,
+            }
         } else {
             InRing::No
         };

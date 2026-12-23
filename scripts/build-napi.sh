@@ -81,6 +81,8 @@ elif ! command -v cmake >/dev/null 2>&1 || ! ls /usr/lib/llvm-*/lib/libclang* >/
   apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends cmake libclang-dev >/dev/null
 fi
 export RUSTUP_HOME=/rust/rustup CARGO_HOME=/rust/cargo PATH=/rust/cargo/bin:$PATH
+# The sources named as in every build (scripts/remap.sh), not by the container'"'"'s folders.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=/rust/cargo/registry/src=/cargo --remap-path-prefix=/rust/rustup=/rustup --remap-path-prefix=/src=/idn"
 if ! rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$TOOLCHAIN" --no-modify-path
 fi

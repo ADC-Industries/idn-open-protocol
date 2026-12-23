@@ -220,6 +220,14 @@ impl State {
             // The machine this Site Manager runs on doesn't count: it is given a
             // certificate from the restored keys at the start.
             ("POST", "/api/v1/restore") => self.post_restore(&r),
+            // What a destination holds, as last listed (`POST` lists it; §SM.8.2), asked
+            // again while the list is made: a read, so not in the audit each time.
+            ("GET", "/api/v1/restore/sources") if role < Some(users::Role::Admin) => {
+                Response::json_err("403 Forbidden", "administrators only")
+            }
+            ("GET", "/api/v1/restore/sources") => {
+                Response::json(self.restore_sources_state().to_string())
+            }
             // Settings to machines, and templates (idn-site-manager.md §SM.5.1).
             // Releases and updates (idn-site-manager.md §SM.9).
             ("POST", "/api/v1/release/piece") => {
@@ -441,7 +449,7 @@ impl State {
     /// `POST /api/v1/backup`: a backup of the site, as a file.
     fn post_backup(&self, r: &Request) -> Response {
         let pass = field(&r.body, "passphrase").unwrap_or_default();
-        match crate::backups::make(&self.dir, BACKUP_SKIP, &pass) {
+        match crate::backups::make(&self.dir, &backup_skip(), &pass) {
             Ok(b) => {
                 self.log(&format!("panel: backup downloaded from {}", r.peer));
                 let t = idn_open_protocol::localtime::now();

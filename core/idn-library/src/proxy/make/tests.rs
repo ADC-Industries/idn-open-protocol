@@ -330,6 +330,30 @@ fn what_gets_a_thumbnail() {
     assert!(!wants_thumb("recording", &none));
 }
 
+/// An item without a thumbnail: the programs missing are named, each, with their code, only
+/// when it was looked at without them; never for one that has none of its own.
+#[test]
+fn no_thumbnail_names_the_programs_missing() {
+    use idn_common::ffmpeg::{NOT_FOUND, code_of};
+    let d = idn_common::testing::TempDir::new("lib-no-thumb");
+    std::fs::create_dir_all(d.join(crate::META_DIR)).unwrap();
+    let facts = json!({"items": {
+        "aa": {"unprobed": "ffprobe not found"},
+        "bb": {"unprobed": null, "thumb": false},
+    }});
+    let at = d.join(crate::META_DIR).join(crate::META_FILE);
+    std::fs::write(at, facts.to_string()).unwrap();
+    let both = [Program::Ffmpeg.missing(), Program::Ffprobe.missing()];
+    let said = no_thumbnail(&d, "aa", &both);
+    assert!(said.starts_with("no thumbnail: ffmpeg not found"), "{said}");
+    assert!(said.contains("; ffprobe not found"), "{said}");
+    assert_eq!(code_of(&said), Some(NOT_FOUND));
+    // Looked at with them, unknown, or the programs there again.
+    assert_eq!(no_thumbnail(&d, "bb", &both), NO_THUMB);
+    assert_eq!(no_thumbnail(&d, "cc", &both), NO_THUMB);
+    assert_eq!(no_thumbnail(&d, "aa", &[]), NO_THUMB);
+}
+
 /// The program the next test runs as (`IDN_LIB_ORPHAN_CHILD` set, the PID file in it):
 /// a long `sleep` started as the library starts its programs, its PID written.
 #[cfg(target_os = "linux")]

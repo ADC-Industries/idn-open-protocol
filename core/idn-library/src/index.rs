@@ -40,6 +40,7 @@ mod store;
 mod trash;
 
 pub use expected::ExpectedBack;
+pub(crate) use expected::in_recording;
 pub use forms::Stamped;
 use forms::*;
 pub use scan::{Look, look, sha256_of, sha256_of_until};

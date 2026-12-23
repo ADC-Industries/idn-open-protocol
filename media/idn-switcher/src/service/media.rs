@@ -151,6 +151,7 @@ impl Media {
                 idle: IdleDecode::Stop,
                 // Pictures above the program's rate aren't downloaded or converted.
                 picture_rate: Some(self.fps),
+                ten_bit: self.ten_bit,
                 ..Default::default()
             },
         )
@@ -218,6 +219,7 @@ impl Media {
                 looped: v["loop"].as_bool().unwrap_or(true),
                 shuffle: v["shuffle"].as_bool().unwrap_or(false),
                 paused: v["paused"].as_bool().unwrap_or(false),
+                ten_bit: self.ten_bit,
             },
         )
         .map_err(|e| e.to_string())?;

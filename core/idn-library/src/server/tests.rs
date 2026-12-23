@@ -923,6 +923,12 @@ fn a_missing_ffmpeg_is_named_when_copies_are_turned_on() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(!s.item(&id).unwrap().thumb);
     assert!(s.known.facts.lock_ok()[&id].2["thumb"].is_null());
+    // Asked for: why there is none, by the same text (its code is known from it).
+    let Some(Reply::Error(said)) = s.request(&peer(), kinds::THUMB, id.as_bytes()) else {
+        panic!("a thumbnail without ffmpeg")
+    };
+    assert_eq!(said, format!("no thumbnail: {e}"));
+    assert_eq!(idn_common::ffmpeg::code_of(&said), Some("ffmpeg_not_found"));
 }
 
 /// A stand-in for ffmpeg's thumbnails: writes "jpeg"; counts its runs.
@@ -1716,4 +1722,88 @@ fn a_set_changed_during_a_restore_keeps_the_items_still_coming() {
         .collect();
     assert_eq!(items.len(), 2, "{items:?}");
     assert!(items.contains(&coming) && items.contains(&here.as_str()));
+}
+
+/// A restore's items are listed as coming before their files are here, each an item as any
+/// other once its files are, and gone from the list at the end when they didn't come; all
+/// told on the feed.
+#[test]
+fn a_restore_s_items_are_listed_as_coming_until_their_files_are_here() {
+    let base = idn_common::testing::TempDir::new("lib-coming");
+    let dir = base.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = LibraryServer::open(&dir, "Lib").unwrap();
+    let copy = json!({"items": [
+        {"id": "1111111111111111", "path": "Sunday/a.wav", "size": 5, "mtime": 700_000,
+            "title": "First", "tags": ["intro"], "kind": "sound"},
+        {"id": "2222222222222222", "path": "Sunday/b.wav", "size": 7, "mtime": 700_000,
+            "title": "Second", "tags": [], "kind": "sound"},
+    ]});
+    let pair = |p: &str| (p.to_owned(), p.to_owned());
+    s.expect_back(&copy, &[pair("Sunday/a.wav"), pair("Sunday/b.wav")]);
+    assert!(s.catalog().items.is_empty(), "expected is not listed yet");
+    assert!(
+        s.coming_first(&["1111111111111111".into()]).is_err(),
+        "none comes"
+    );
+    let rescan = || s.local(&json!({"op": "rescan"})).unwrap();
+    assert!(rescan().get("coming").is_none(), "no restore runs");
+    let (_, at, _) = s.changes(0, Duration::ZERO);
+    s.coming_begin(&[("Sunday/a.wav".into(), 5), ("Sunday/b.wav".into(), 7)]);
+    let told = |at: u64| -> (Vec<(&'static str, String)>, u64) {
+        let (c, at, _) = s.changes(at, Duration::ZERO);
+        (c.iter().map(|c| (c.kind, c.id.clone())).collect(), at)
+    };
+    let (c, at) = told(at);
+    assert_eq!(
+        c,
+        [
+            ("added", "1111111111111111".into()),
+            ("added", "2222222222222222".into())
+        ]
+    );
+    let c = s.catalog();
+    assert_eq!(c.folders, ["Sunday"]);
+    let one = c.item("1111111111111111").unwrap();
+    assert_eq!((one.title.as_str(), one.size), ("First", 5));
+    let state = one.coming.unwrap();
+    assert_eq!((state.owed_files, state.owed_bytes), (1, 5));
+    assert_eq!(s.not_here("1111111111111111"), COMING);
+    assert_eq!(s.not_here("3333333333333333"), "no such item");
+    assert_eq!(s.coming_counts().owed_bytes, 12);
+    // First the second; said again, in place of that; an unknown id changes nothing.
+    assert_eq!(s.coming_first(&["2222222222222222".into()]), Ok(1));
+    assert!(s.coming_turn("Sunday/b.wav") < s.coming_turn("Sunday/a.wav"));
+    assert_eq!(s.coming_first(&["1111111111111111".into()]), Ok(1));
+    assert!(s.coming_turn("Sunday/a.wav") < s.coming_turn("Sunday/b.wav"));
+    let e = s
+        .coming_first(&["2222222222222222".into(), "3333333333333333".into()])
+        .unwrap_err();
+    assert_eq!(e, "no such item: 3333333333333333");
+    assert_eq!(s.coming_said(), 2);
+    // The first one's file comes in.
+    put_with_time(&dir, "Sunday/a.wav", b"sound", 700_000);
+    s.coming_fetched("Sunday/a.wav");
+    let one = s.item("1111111111111111").unwrap();
+    assert!(one.coming.is_none());
+    assert_eq!(s.id_of("Sunday/a.wav").as_deref(), Some("1111111111111111"));
+    let n = s.coming_counts();
+    assert_eq!((n.items, n.here, n.owed_bytes), (2, 1, 7));
+    // A program that reads the index's file is told what isn't in it yet.
+    assert_eq!(
+        rescan()["coming"],
+        json!({"of": 2, "here": 1, "coming": 1, "owed_bytes": 7})
+    );
+    let (c, at) = told(at);
+    assert!(
+        c.iter().any(|(_, id)| id == "1111111111111111")
+            && !c.iter().any(|(_, id)| id == "2222222222222222")
+    );
+    // The restore ends without the other.
+    s.coming_end();
+    let c = s.catalog();
+    assert!(c.item("1111111111111111").is_some() && c.item("2222222222222222").is_none());
+    assert!(told(at).0.contains(&("removed", "2222222222222222".into())));
+    assert_eq!(s.coming_counts().here, 1, "still told after the end");
+    assert!(rescan().get("coming").is_none(), "none comes any more");
 }

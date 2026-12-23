@@ -112,6 +112,21 @@ pub struct Head {
     pub modified: Option<u64>,
     /// Its entity tag, without quotes; empty when the store said none.
     pub etag: String,
+    /// The SHA-256 (hex) of its content as whoever put it noted it with it
+    /// ([`Client::put_file_with_sum`]); `None` when none was noted.
+    pub sha256: Option<String>,
+}
+
+/// An upload in parts begun and neither ended nor withdrawn ([`Client::list_uploads`]): one
+/// on its way, or one whose program ended under it. The store keeps its parts, and charges
+/// for them, until it is ended or withdrawn ([`Client::abort_upload`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    pub key: String,
+    pub id: String,
+    /// When it began, in seconds since 1970 (UTC); `None` when the store didn't say, or
+    /// said it in a form not understood.
+    pub started: Option<u64>,
 }
 
 /// A store's refusal: its HTTP status and, when it said one, its error code
@@ -144,6 +159,9 @@ pub fn refusal(e: &io::Error) -> Option<&Refusal> {
 fn bad(m: impl fmt::Display) -> io::Error {
     idn_common::err::invalid_input(format!("object store: {m}"))
 }
+
+/// The metadata header an object's SHA-256 is noted in ([`Client::put_file_with_sum`]).
+const SUM_HEADER: &str = "x-amz-meta-sha256";
 
 /// The most one whole-object read gives ([`Client::get`]); larger objects are read in
 /// ranges ([`Client::get_range`], [`Client::get_to_file`]).
@@ -603,7 +621,7 @@ impl Client {
         let part = part_size(self.set.part_mb, head.size);
         let copied = self.copy_parts(&source, to_key, &id, &head, part, stop);
         if copied.is_err() {
-            self.abort_upload(to_key, &id);
+            let _ = self.abort_upload(to_key, &id);
         }
         copied
     }
@@ -758,20 +776,52 @@ impl Client {
         content_type: &str,
         progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
+        self.send_file(key, path, content_type, false, progress)
+    }
+
+    /// [`Client::put_file`], the content's SHA-256 noted with the object
+    /// ([`Head::sha256`]; a copy inside the store keeps it). A file sent in parts is read
+    /// once more, before it is sent: `progress` is told 0 bytes meanwhile, and may stop it
+    /// there too. One changed since then (its size or its time is another once its last part
+    /// went) is an error, and nothing is left at `key` from it: the sum would be of other
+    /// content.
+    pub fn put_file_with_sum(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        self.send_file(key, path, content_type, true, progress)
+    }
+
+    fn send_file(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: &str,
+        with_sum: bool,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
         let mut file = File::open(path)?;
-        let size = file.metadata()?.len();
+        let first = file.metadata()?;
+        let size = first.len();
         let part = part_size(self.set.part_mb, size);
-        let extra: &[(&str, &str)] = if content_type.is_empty() {
-            &[]
-        } else {
-            &[("content-type", content_type)]
-        };
+        let sum: String;
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        if !content_type.is_empty() {
+            extra.push(("content-type", content_type));
+        }
         if size <= part {
             let mut body = Vec::with_capacity(size as usize);
             file.read_to_end(&mut body)?;
+            if with_sum {
+                sum = sign::sha256_hex(&body);
+                extra.push((SUM_HEADER, sum.as_str()));
+            }
             let size = body.len() as u64;
             let mut done = 0u64;
-            let a = self.open("PUT", key, &[], extra, Some(&body), &mut |n| {
+            let a = self.open("PUT", key, &[], &extra, Some(&body), &mut |n| {
                 done += n as u64;
                 go_on(progress(done, size), "upload")
             })?;
@@ -784,10 +834,25 @@ impl Client {
         if size > OBJECT_MAX {
             return Err(bad("the file is larger than 5 TiB, the most a store takes"));
         }
-        let id = self.start_upload(key, extra)?;
-        let sent = self.send_parts(key, &id, &mut file, size, part, progress);
+        if with_sum {
+            sum = sign::sha256_of(&mut file, size, &mut || go_on(progress(0, size), "upload"))?;
+            file.seek(SeekFrom::Start(0))?;
+            extra.push((SUM_HEADER, sum.as_str()));
+        }
+        let id = self.start_upload(key, &extra)?;
+        let sent = self
+            .send_parts(key, &id, &mut file, size, part, progress)
+            .and_then(|tags| {
+                let now = file.metadata()?;
+                if with_sum && (now.len() != size || now.modified().ok() != first.modified().ok()) {
+                    return Err(io::Error::other(
+                        "object store: the file changed while it was sent",
+                    ));
+                }
+                self.finish_upload(key, &id, &tags)
+            });
         if sent.is_err() {
-            self.abort_upload(key, &id);
+            let _ = self.abort_upload(key, &id);
         }
         sent
     }
@@ -800,12 +865,82 @@ impl Client {
             .ok_or_else(|| bad("the store's answer names no upload"))
     }
 
-    /// Withdraws an upload in parts (its parts would be kept, and charged for, until
-    /// then). Best effort: it is already failing.
-    fn abort_upload(&self, key: &str, id: &str) {
-        let _ = self.send("DELETE", key, &[("uploadId", id)], &[], None, 1 << 20);
+    /// Withdraws the upload in parts `id` at `key` (its parts would be kept, and charged
+    /// for, until then); one that is no more is no error. An object at `key` stays as it is.
+    pub fn abort_upload(&self, key: &str, id: &str) -> io::Result<()> {
+        let a = self.send("DELETE", key, &[("uploadId", id)], &[], None, 1 << 20)?;
+        if a.status == 404 {
+            return Ok(());
+        }
+        Self::ok(a).map(|_| ())
     }
 
+    /// Every upload in parts begun under the keys that start with `prefix` and not ended
+    /// ([`Upload`]), each handed to `each` as the pages come. An error from `each` stops the
+    /// listing there and is returned. (Some stores list one only when `prefix` is its whole
+    /// key; those remove old ones by themselves.)
+    pub fn list_uploads(
+        &self,
+        prefix: &str,
+        each: &mut dyn FnMut(Upload) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let mut q = vec![("uploads", ""), ("max-uploads", "1000")];
+            if !prefix.is_empty() {
+                q.push(("prefix", prefix));
+            }
+            if let Some((key, id)) = &after {
+                q.push(("key-marker", key.as_str()));
+                if !id.is_empty() {
+                    q.push(("upload-id-marker", id.as_str()));
+                }
+            }
+            let a = Self::ok(self.send("GET", "", &q, &[], None, 8 << 20)?)?;
+            let (uploads, next) = parse_uploads(&String::from_utf8_lossy(&a.body));
+            for u in uploads {
+                each(u)?;
+            }
+            // (A page after itself: a store that doesn't take the markers.)
+            if next.is_none() || next == after {
+                return Ok(());
+            }
+            after = next;
+        }
+    }
+
+    /// When the last part of the upload `id` at `key` came, in seconds since 1970 (UTC);
+    /// `None` when it has no part yet, or there is no such upload any more.
+    pub fn last_part(&self, key: &str, id: &str) -> io::Result<Option<u64>> {
+        let mut last = None;
+        let mut after: Option<String> = None;
+        loop {
+            let mut q = vec![("uploadId", id), ("max-parts", "1000")];
+            if let Some(n) = &after {
+                q.push(("part-number-marker", n.as_str()));
+            }
+            let a = self.send("GET", key, &q, &[], None, 8 << 20)?;
+            if a.status == 404 {
+                return Ok(None);
+            }
+            let a = Self::ok(a)?;
+            let text = String::from_utf8_lossy(&a.body);
+            let mut rest: &str = &text;
+            while let Some((item, more)) = block(rest, "Part") {
+                last = last.max(tag(item, "LastModified").and_then(iso_time));
+                rest = more;
+            }
+            let next = truncated(&text)
+                .then(|| tag(&text, "NextPartNumberMarker").map(|n| n.trim().to_owned()))
+                .flatten();
+            if next.is_none() || next == after {
+                return Ok(last);
+            }
+            after = next;
+        }
+    }
+
+    /// The `size` bytes of `file` sent as the parts of the upload `id`: their tags.
     fn send_parts(
         &self,
         key: &str,
@@ -814,7 +949,7 @@ impl Client {
         size: u64,
         part: u64,
         progress: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<String>> {
         let mut tags: Vec<String> = Vec::new();
         let mut buf = vec![0u8; part as usize];
         let mut done = 0u64;
@@ -835,7 +970,7 @@ impl Client {
             tags.push(etag.to_owned());
             done += n as u64;
         }
-        self.finish_upload(key, id, &tags)
+        Ok(tags)
     }
 
     /// Ends an upload in parts: the object is whole at `key`.
@@ -1026,7 +1161,14 @@ fn head_of(a: &idn_web::httpc::Answer) -> io::Result<Head> {
         size,
         modified: a.header("last-modified").and_then(http_date),
         etag: a.header("etag").map(bare_etag).unwrap_or_default(),
+        sha256: a.header(SUM_HEADER).and_then(sum_of),
     })
+}
+
+/// A SHA-256 as noted with an object, in small letters; `None` for what isn't one.
+fn sum_of(s: &str) -> Option<String> {
+    let s = s.trim();
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
 }
 
 /// An entity tag without its quotes (and without the `W/` of a weak one).
@@ -1086,11 +1228,39 @@ fn parse_list(text: &str) -> Page {
         }
         rest = after;
     }
-    let more = tag(text, "IsTruncated").is_some_and(|t| t.trim() == "true");
-    page.next = more
+    page.next = truncated(text)
         .then(|| tag(text, "NextContinuationToken").map(unescape))
         .flatten();
     page
+}
+
+/// Whether a listing's answer says there is more after it.
+fn truncated(text: &str) -> bool {
+    tag(text, "IsTruncated").is_some_and(|t| t.trim() == "true")
+}
+
+/// A page of `ListMultipartUploads`'s answer: the uploads, and the key and the id the next
+/// page starts after, when there is more.
+fn parse_uploads(text: &str) -> (Vec<Upload>, Option<(String, String)>) {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some((item, after)) = block(rest, "Upload") {
+        if let (Some(key), Some(id)) = (tag(item, "Key"), tag(item, "UploadId")) {
+            out.push(Upload {
+                key: unescape(key),
+                id: unescape(id),
+                started: tag(item, "Initiated").and_then(iso_time),
+            });
+        }
+        rest = after;
+    }
+    let next = truncated(text)
+        .then(|| {
+            let id = tag(text, "NextUploadIdMarker").unwrap_or_default();
+            Some((unescape(tag(text, "NextKeyMarker")?), unescape(id)))
+        })
+        .flatten();
+    (out, next)
 }
 
 /// The prefix a folder's listing asks for: `prefix` with a trailing `/` (none for the

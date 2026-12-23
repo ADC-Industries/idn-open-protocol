@@ -173,6 +173,11 @@ class Endpoint {
     const r = opts.file
       ? await this.#native.requestFile(method, apiPath, opts.file)
       : await this.#native.request(method, apiPath, body ?? null, opts.text ?? null);
+    return this.#answer(r);
+  }
+
+  /** The answer's body for a 2xx status, else an IdnError thrown. */
+  #answer(r) {
     if (r.status >= 200 && r.status < 300) return r.body;
     const why = (r.body && r.body.error) || (typeof r.body === 'string' ? r.body : '') || `HTTP ${r.status}`;
     throw new IdnError(r.status, why, r.body);
@@ -315,6 +320,27 @@ class Endpoint {
   }
   removeModule(scope, name) {
     return this.request('DELETE', `/api/modules/${enc(scope)}/${enc(name)}`);
+  }
+
+  // ---- storage locations: the places `voiceRecordings` can name
+
+  storageLocations() {
+    return this.request('GET', '/api/storage');
+  }
+  /** { name, remote, limit?, id? } → { ok, id, location }. The application's own call:
+   * any folder and any rclone remote (`request()` is held to `storageFolders`). */
+  async addStorageLocation(location) {
+    return this.#answer(await this.#native.storageRequest('POST', '/api/storage', location));
+  }
+  /** The fields given; a sign-in left out stays. Another place while it is in use: `moved`. */
+  async changeStorageLocation(id, change) {
+    return this.#answer(await this.#native.storageRequest('PUT', `/api/storage/${enc(id)}`, change));
+  }
+  removeStorageLocation(id) {
+    return this.request('DELETE', `/api/storage/${enc(id)}`);
+  }
+  testStorageLocation(id) {
+    return this.request('POST', `/api/storage/${enc(id)}/test`);
   }
 
   // ---- updates (idn-site-manager.md §SM.9)

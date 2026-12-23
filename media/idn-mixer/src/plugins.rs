@@ -52,7 +52,10 @@ struct Built {
 }
 
 /// The chains the settings ask for: chain number → (channels, inserts).
-fn wanted(s: &Settings) -> BTreeMap<u32, (u16, Vec<Insert>)> {
+/// The chains wanted: each one's channels and plugins.
+type Wanted = BTreeMap<u32, (u16, Vec<Insert>)>;
+
+fn wanted(s: &Settings) -> Wanted {
     let n = s.channels.len();
     let mut w = BTreeMap::new();
     for (i, c) in s.channels.iter().enumerate() {
@@ -71,6 +74,11 @@ fn wanted(s: &Settings) -> BTreeMap<u32, (u16, Vec<Insert>)> {
         }
     }
     w
+}
+
+/// Whether the settings ask for any plugin.
+pub(crate) fn any_wanted(s: &Settings) -> bool {
+    !wanted(s).is_empty()
 }
 
 /// A chain's strip, for messages.
@@ -279,6 +287,9 @@ pub struct Plugins {
     /// host for ever, every strip flipping between dry and processed.
     crashes: Mutex<std::collections::VecDeque<std::time::Instant>>,
     given_up: Mutex<Option<u64>>,
+    /// What the last apply that went through whole was asked for, and the `epoch` it
+    /// ended in: the same asked again needs nothing ([`Plugins::as_applied`]).
+    applied: Mutex<Option<(u64, Wanted)>>,
     /// Chains stuck (a plugin not answering), since when: ten seconds and the chain is
     /// set aside and the host started again without it (a hung plugin kept a real-time
     /// thread spinning for good).
@@ -368,6 +379,7 @@ impl Plugins {
             failed: Mutex::new(BTreeMap::new()),
             crashes: Mutex::new(std::collections::VecDeque::new()),
             given_up: Mutex::new(None),
+            applied: Mutex::new(None),
             stuck_since: Arc::default(),
             blame: Mutex::default(),
             notes: Mutex::default(),
@@ -635,6 +647,8 @@ impl Plugins {
         // plugin blamed now is built bypassed already.
         let reaped = self.reap();
         let mut want = wanted(s);
+        *self.applied.lock_ok() = None;
+        let (asked, began) = (want.clone(), self.epoch.load(Ordering::SeqCst));
         *self.notes.lock_ok() = self.blame.lock_ok().apply_to(&mut want);
         let mut errors = BTreeMap::new();
         // Given up after repeated crashes: off until the plugins change.
@@ -775,13 +789,34 @@ impl Plugins {
                 "a plugin stopped answering: this strip plays without its plugins".into()
             });
         }
+        let whole = errors.is_empty() && (host.is_some() || asked.is_empty());
         drop(stuck);
         *self.errors.lock_ok() = errors;
+        if whole && self.epoch.load(Ordering::SeqCst) == began {
+            *self.applied.lock_ok() = Some((began, asked));
+        }
         let chains = self.chains();
         let io = host
             .filter(|_| !chains.is_empty())
             .map(|h| Arc::new(HostIo(h)) as Arc<dyn Inserts>);
         (io, chains)
+    }
+
+    /// Whether `s` wants of the plugins exactly what the last apply was asked for and did
+    /// whole, with the host it did it in still running: an apply would change nothing. A
+    /// host that stopped with nothing in it is still an apply's to let go of.
+    /// Cheap (a plugin's saved state is compared by its shared pointer first): a fader's
+    /// step asked for an apply, which hashed every plugin's state, hundreds of kB each.
+    pub fn as_applied(&self, s: &Settings) -> bool {
+        let applied = self.applied.lock_ok();
+        let Some((epoch, asked)) = applied.as_ref() else {
+            return false;
+        };
+        *epoch == self.epoch.load(Ordering::SeqCst)
+            && !self.stopped()
+            && (asked.is_empty() || self.running_host().is_ok())
+            && self.stuck_since.lock_ok().is_empty()
+            && *asked == wanted(s)
     }
 
     /// One chain, `have` as it was built when the apply read it: changed in place where

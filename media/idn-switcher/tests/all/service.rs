@@ -26,6 +26,7 @@ fn a_switcher_service_embedded_in_this_process() {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .expect("it starts");
     assert_eq!(svc.dir(), dir.path());
@@ -156,6 +157,7 @@ fn a_switcher_service_embedded_in_this_process() {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .expect("it starts again");
     let offset = |label: &str| {
@@ -1333,6 +1335,7 @@ fn the_state_keys_are_declared() {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .unwrap();
     // A colour, a scene with a layer and a global layer, a mix: their parts typed too.
@@ -1416,6 +1419,7 @@ fn a_services_program_recording_gets_its_pictures() {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .expect("it starts");
     svc.command("add_input", &json!({"colour": "#204080", "label": "Blue"}))
@@ -1458,6 +1462,7 @@ fn a_stop_finishes_every_recording() {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .expect("it starts");
     let cmd = |c: &str, v: Value| svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));

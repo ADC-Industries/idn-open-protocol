@@ -6,7 +6,7 @@
 use crate::path::join;
 use serde_json::{Value, json};
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// A place copies go to, with its sign-in (never part of its `Debug` form).
 #[derive(Clone, PartialEq, Eq)]
@@ -52,6 +52,14 @@ pub enum Remote {
         bucket: String,
         /// A folder in the bucket ("" its top).
         path: String,
+        /// How the bucket is named to the store: `true` in the address's path, `false` in
+        /// its host name. `None`: in the path when an `endpoint` is given, as the stores
+        /// people run themselves take it, else in the host name, as Amazon asks.
+        path_style: Option<bool>,
+        /// A file (PEM) of the certificate authority the store's certificate is checked
+        /// with, on the machine that reaches it, for a store with one of its own. (Used by
+        /// IDN's own client; rclone checks with the system's.)
+        ca: Option<String>,
     },
     /// Google Drive, signed in as a person ([`crate::drive`]: only what IDN made is
     /// reachable) or as a service account (what is shared with that account).
@@ -71,9 +79,60 @@ pub enum Remote {
         /// folder is in (rclone's `team_drive`): letters, digits, `-` and `_`.
         shared_drive: String,
     },
-    /// Any rclone remote, as rclone writes it (`sftp,host=…:path`), for what the others
-    /// don't cover.
+    /// Any other rclone remote, as rclone writes it (`:sftp,host=…,user=…:path`), for what the
+    /// others don't cover. One that names a folder of this machine, starts a program or sets
+    /// rclone's own options is refused ([`Remote::check`]).
     Rclone { fs: String },
+}
+
+/// Which places a caller may name ([`Remote::allowed`]): for a way in that is open to others
+/// than the machine's administrators.
+#[derive(Debug, Clone, Copy)]
+pub struct Allowed<'a> {
+    /// Whether a raw rclone remote ([`Remote::Rclone`]) may be named.
+    pub raw_rclone: bool,
+    /// The folders a [`Remote::Folder`] must be, or be in; `None`: any folder.
+    pub folders: Option<&'a [PathBuf]>,
+}
+
+impl Allowed<'static> {
+    /// Every place whose settings can be used.
+    pub const ANY: Allowed<'static> = Allowed {
+        raw_rclone: true,
+        folders: None,
+    };
+    /// Every place but a raw rclone remote.
+    pub const NO_RAW: Allowed<'static> = Allowed {
+        raw_rclone: false,
+        folders: None,
+    };
+}
+
+/// `p` with every link in the part of it that is there followed; `None` when a link in it
+/// leads nowhere.
+fn followed(p: &Path) -> Option<PathBuf> {
+    for up in p.ancestors() {
+        match up.canonicalize() {
+            Ok(real) => return Some(real.join(p.strip_prefix(up).ok()?)),
+            Err(_) if up.symlink_metadata().is_ok() => return None,
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// Whether the folder `path` is one of `folders` or in one, as named and as it really is.
+fn is_in(path: &Path, folders: &[PathBuf]) -> bool {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let Some(real) = followed(path) else {
+        return false;
+    };
+    folders
+        .iter()
+        .filter_map(|f| followed(f))
+        .any(|f| real.starts_with(f))
 }
 
 impl std::fmt::Debug for Remote {
@@ -124,6 +183,17 @@ fn masked(key: &str) -> String {
     }
     let last: String = chars[chars.len() - 4..].iter().collect();
     format!("…{last}")
+}
+
+/// An S3 store's JSON `v` with the two settings most stores don't need, each only when set.
+fn with_s3_extras(mut v: Value, path_style: Option<bool>, ca: Option<&str>) -> Value {
+    if let Some(p) = path_style {
+        v["path_style"] = json!(p);
+    }
+    if let Some(c) = ca {
+        v["ca"] = json!(c);
+    }
+    v
 }
 
 impl Remote {
@@ -204,6 +274,32 @@ impl Remote {
                 }
                 Ok(())
             }
+            Remote::S3 { region, .. } => {
+                // (It stands in the address of a store with none of its own.)
+                if !region
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                {
+                    return bad("region: letters, digits, -, _ and .");
+                }
+                Ok(())
+            }
+            Remote::Rclone { fs } => crate::raw::check(fs).or_else(bad),
+        }
+    }
+
+    /// Whether the caller that `by` stands for may name it. (Its settings are
+    /// [`Remote::check`]'s.) The error: [`io::ErrorKind::PermissionDenied`].
+    pub fn allowed(&self, by: &Allowed<'_>) -> io::Result<()> {
+        let no = |why: &str| Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+        match (self, by.folders) {
+            (Remote::Rclone { .. }, _) if !by.raw_rclone => {
+                no("kind: a raw rclone remote can't be named here")
+            }
+            (Remote::Folder { path, .. }, Some(folders)) if !is_in(Path::new(path), folders) => {
+                no("path: not a folder that can be named here")
+            }
             _ => Ok(()),
         }
     }
@@ -268,6 +364,22 @@ impl Remote {
         crate::rc::hidden(&t)
     }
 
+    /// The folder `folder` in it as a destination of its own, with the same sign-in ("":
+    /// itself). For a folder of this machine whose being there is to be asked for first,
+    /// see [`crate::FolderPlace::under`].
+    pub fn under(&self, folder: &str) -> Remote {
+        let mut r = self.clone();
+        if folder.trim_matches('/').is_empty() {
+            return r;
+        }
+        match &mut r {
+            Remote::Folder { path, .. } | Remote::Rclone { fs: path } => *path = self.fs(folder),
+            Remote::Smb { path, .. } | Remote::S3 { path, .. } => *path = join(path, folder),
+            Remote::Drive { folder: at, .. } => *at = join(at, folder),
+        }
+        r
+    }
+
     /// The place `sub` (`library/current`) in it, as rclone takes it.
     pub fn fs(&self, sub: &str) -> String {
         match self {
@@ -311,6 +423,8 @@ impl Remote {
                 secret_key,
                 bucket,
                 path,
+                path_style,
+                ca: _,
             } => {
                 let mut o = format!(
                     ":s3,provider={},access_key_id={},secret_access_key={}",
@@ -327,6 +441,9 @@ impl Remote {
                 }
                 if !endpoint.is_empty() {
                     o.push_str(&format!(",endpoint={}", quoted(endpoint)));
+                }
+                if let Some(p) = path_style {
+                    o.push_str(&format!(",force_path_style={p}"));
                 }
                 format!("{o}:{}", join(bucket, &join(path, sub)))
             }
@@ -401,10 +518,16 @@ impl Remote {
                 access_key,
                 bucket,
                 path,
+                path_style,
+                ca,
                 ..
-            } => json!({"kind": "s3", "provider": provider, "endpoint": endpoint,
-                "region": region, "access_key": masked(access_key), "bucket": bucket,
-                "path": path, "signed_in": true}),
+            } => with_s3_extras(
+                json!({"kind": "s3", "provider": provider, "endpoint": endpoint,
+                    "region": region, "access_key": masked(access_key), "bucket": bucket,
+                    "path": path, "signed_in": true}),
+                *path_style,
+                ca.as_deref(),
+            ),
             Remote::Drive {
                 service_account,
                 client_id,
@@ -449,9 +572,15 @@ impl Remote {
                 secret_key,
                 bucket,
                 path,
-            } => json!({"kind": "s3", "provider": provider, "endpoint": endpoint,
-                "region": region, "access_key": access_key, "secret_key": secret_key,
-                "bucket": bucket, "path": path}),
+                path_style,
+                ca,
+            } => with_s3_extras(
+                json!({"kind": "s3", "provider": provider, "endpoint": endpoint,
+                    "region": region, "access_key": access_key, "secret_key": secret_key,
+                    "bucket": bucket, "path": path}),
+                *path_style,
+                ca.as_deref(),
+            ),
             Remote::Drive {
                 token,
                 service_account,
@@ -464,6 +593,13 @@ impl Remote {
                 "shared_drive": shared_drive}),
             Remote::Rclone { fs } => json!({"kind": "rclone", "fs": fs}),
         }
+    }
+
+    /// [`Remote::from_json`] of a place a caller names: refused unless `by` allows it.
+    pub fn from_json_allowed(v: &Value, by: &Allowed<'_>) -> Result<Remote, String> {
+        let r = Remote::from_json(v)?;
+        r.allowed(by).map_err(|e| e.to_string())?;
+        Ok(r)
     }
 
     /// From [`Remote::to_json`]'s form; an error says what is missing.
@@ -510,6 +646,11 @@ impl Remote {
                 secret_key: need("secret_key")?,
                 bucket: need("bucket")?,
                 path: s("path"),
+                path_style: match &v["path_style"] {
+                    Value::Null => None,
+                    p => Some(p.as_bool().ok_or("path_style: true, false, or left out")?),
+                },
+                ca: Some(s("ca")).filter(|c| !c.is_empty()),
             },
             "drive" => Remote::Drive {
                 token: s("token"),
@@ -555,6 +696,8 @@ mod tests {
             secret_key: "wJalr/K7MDENG,bPx".into(),
             bucket: "b".into(),
             path: String::new(),
+            path_style: None,
+            ca: None,
         };
         let e = format!(
             "{}: AccessDenied (AWSAccessKeyId AKIDEXAMPLE1, wJalr/K7MDENG,bPx)",
@@ -589,6 +732,59 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_remote_is_checked_and_may_be_refused_whole() {
+        let v = json!({"kind": "rclone", "fs": ":sftp,host=h,user=u:backups"});
+        assert!(Remote::from_json(&v).is_ok());
+        assert!(Remote::from_json_allowed(&v, &Allowed::ANY).is_ok());
+        assert!(Remote::from_json_allowed(&v, &Allowed::NO_RAW).is_err());
+        for bad in [":sftp,ssh=x:", ":local:/etc", "/etc"] {
+            assert!(Remote::from_json(&json!({"kind": "rclone", "fs": bad})).is_err());
+        }
+        let folder = json!({"kind": "folder", "path": "/srv/idn"});
+        assert!(Remote::from_json_allowed(&folder, &Allowed::NO_RAW).is_ok());
+    }
+
+    #[test]
+    fn a_folder_is_kept_to_those_that_may_be_named() {
+        let d = idn_common::testing::TempDir::new("rclone-allowed");
+        let own = d.join("own");
+        std::fs::create_dir_all(own.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        let folders = [own.clone()];
+        let by = Allowed {
+            raw_rclone: false,
+            folders: Some(&folders),
+        };
+        let may = |p: PathBuf| {
+            let v = json!({"kind": "folder", "path": p.to_string_lossy()});
+            Remote::from_json_allowed(&v, &by).is_ok()
+        };
+        assert!(may(own.clone()) && may(own.join("a")) && may(own.join("new/one")));
+        assert!(!may(d.join("other")) && !may(own.join("../other")) && !may("own".into()));
+        assert!(!may(d.join("own2")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(d.join("other"), own.join("out")).unwrap();
+            symlink(d.join("none"), own.join("nowhere")).unwrap();
+            assert!(!may(own.join("out")) && !may(own.join("out/x")));
+            assert!(!may(own.join("nowhere")));
+        }
+    }
+
+    #[test]
+    fn a_region_cant_change_the_address() {
+        let with = |region: &str| {
+            Remote::from_json(&json!({"kind": "s3", "region": region, "access_key": "AK",
+                "secret_key": "S", "bucket": "b"}))
+        };
+        assert!(with("").is_ok() && with("eu-central-1").is_ok());
+        for bad in ["x@example.com/", "example.com#", "a:b", "a?b", "a b"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn places_as_rclone_takes_them() {
         let f = Remote::Folder {
             path: "/mnt/nas/idn/".into(),
@@ -604,6 +800,8 @@ mod tests {
             secret_key: "s,e:c'r".into(),
             bucket: "church".into(),
             path: "idn".into(),
+            path_style: None,
+            ca: None,
         };
         assert_eq!(
             s.fs("site/current"),
@@ -625,6 +823,51 @@ mod tests {
     }
 
     #[test]
+    fn an_s3_stores_own_address_form_and_authority() {
+        let mut v = json!({"kind": "s3", "endpoint": "https://s3.lan:9000",
+            "access_key": "AKIDEXAMPLE1", "secret_key": "SECRET", "bucket": "b"});
+        let plain = Remote::from_json(&v).unwrap();
+        // (Left out, they stand in nothing.)
+        for j in [plain.to_json(), plain.public_json()] {
+            assert!(
+                j.get("path_style").is_none() && j.get("ca").is_none(),
+                "{j}"
+            );
+        }
+        assert!(!plain.fs("").contains("path_style"));
+        v["path_style"] = json!(false);
+        v["ca"] = json!("/etc/idn/store-ca.pem");
+        let r = Remote::from_json(&v).unwrap();
+        assert_eq!(Remote::from_json(&r.to_json()).unwrap(), r);
+        assert_eq!(r.public_json()["path_style"], false);
+        assert_eq!(r.public_json()["ca"], "/etc/idn/store-ca.pem");
+        assert!(
+            r.fs("").contains(",force_path_style=false:"),
+            "{}",
+            r.fs("")
+        );
+        v["path_style"] = json!("no");
+        assert!(Remote::from_json(&v).is_err());
+    }
+
+    #[test]
+    fn a_folder_of_a_destination_as_one_of_its_own() {
+        let s = Remote::from_json(&json!({"kind": "s3", "access_key": "AK", "secret_key": "S",
+            "bucket": "b", "path": "church"}))
+        .unwrap();
+        assert_eq!(s.under("IDN/site").fs("x"), s.fs("IDN/site/x"));
+        assert_eq!(s.under(""), s);
+        let nas = Remote::Rclone { fs: "nas:".into() };
+        assert_eq!(nas.under("IDN").fs("x"), "nas:IDN/x");
+        let d = Remote::from_json(&json!({"kind": "drive", "token": "{}"})).unwrap();
+        assert_eq!(d.under("site").fs("x"), d.fs("site/x"));
+        let smb = Remote::from_json(&json!({"kind": "smb", "host": "nas", "user": "u",
+            "share": "media", "path": "a"}))
+        .unwrap();
+        assert_eq!(smb.under("/b/").fs(""), smb.fs("b"));
+    }
+
+    #[test]
     fn sign_ins_never_shown() {
         let s = Remote::S3 {
             provider: String::new(),
@@ -634,6 +877,8 @@ mod tests {
             secret_key: "SECRET".into(),
             bucket: "b".into(),
             path: String::new(),
+            path_style: None,
+            ca: None,
         };
         assert!(!s.public_json().to_string().contains("SECRET"));
         assert_eq!(s.public_json()["access_key"], "");
@@ -645,6 +890,8 @@ mod tests {
             secret_key: "SECRET".into(),
             bucket: "b".into(),
             path: String::new(),
+            path_style: None,
+            ca: None,
         };
         assert_eq!(k.public_json()["access_key"], "…1a2b");
         assert!(!k.public_json().to_string().contains("GK31c2"));

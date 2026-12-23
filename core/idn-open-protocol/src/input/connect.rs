@@ -596,6 +596,10 @@ impl Worker {
             // 4:2:2 for this input. (Not from the test switch's plain NDI receiver.)
             (self.cfg.accept_420 && !crate::ext::test_plain_ndi())
                 .then(|| r#" x_idn_420="1""#.to_owned()),
+            // Pictures above 8 bits wanted (§E.7): from a source on this machine, its
+            // 16-bit planes through shared memory; not said, their 8-bit rounding.
+            (self.cfg.wants_precise() && !crate::ext::test_plain_ndi())
+                .then(|| r#" x_idn_precise="1""#.to_owned()),
             self.cfg
                 .picture_every
                 .filter(|n| crate::input::PICTURE_EVERY.contains(n))

@@ -4,6 +4,7 @@
 //! registration) and the panel.
 
 use crate::cloud::CloudCopy;
+use crate::storage::NodeStorage;
 use crate::supervisor::BridgeState;
 use idn_common::fsutil::write_private;
 use idn_common::sync::LockOk as _;
@@ -372,6 +373,8 @@ pub struct NodeCore {
     pairs: Arc<crate::pairs::Pairs>,
     /// This machine's part of the site's backup to the cloud (idn-site-manager.md §SM.8.2).
     cloud: Arc<CloudCopy>,
+    /// This machine's storage locations: the site's, and its own.
+    storage: Arc<NodeStorage>,
     /// This Node, weakly: what runs later (a link made) tells programs through it.
     me: std::sync::OnceLock<std::sync::Weak<NodeCore>>,
     /// The programs with sound open in the session (for "Programs' sound"): asked for by

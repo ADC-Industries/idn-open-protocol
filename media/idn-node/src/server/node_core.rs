@@ -112,7 +112,10 @@ impl NodeCore {
             pushed_settings: Mutex::default(),
             status_json: Mutex::default(),
             remote_support: Mutex::default(),
-            media: crate::media::Media::new(crate::media::media_dir(dir, false)),
+            media: crate::media::Media::new(
+                crate::media::media_dir(dir, false),
+                NodeStorage::at(dir).locations().clone(),
+            ),
             offline: Default::default(),
             pin_lock: idn_web::PinLock::default(),
             search_now: AtomicBool::new(false),
@@ -122,6 +125,7 @@ impl NodeCore {
             panel_running: AtomicBool::new(false),
             pairs: crate::pairs::Pairs::load(dir.join("pairs.xml")),
             cloud: CloudCopy::new(dir),
+            storage: NodeStorage::at(dir),
             me: std::sync::OnceLock::new(),
         });
         let _ = core.me.set(Arc::downgrade(&core));
@@ -155,6 +159,14 @@ impl NodeCore {
         core.rebuild_member();
         core.apply_library();
         core.restart_clock();
+        // A storage location that stops working here, or works again: an event of this
+        // machine's.
+        core.storage.locations().set_sink({
+            let events = core.problem_events.clone();
+            move |e| {
+                events.emit(e.name, e.level, &e.text, e.fields.clone());
+            }
+        });
         // A machine its site revokes stops using the site's cloud backup plan.
         core.cloud.set_revoked({
             let weak = Arc::downgrade(&core);
@@ -183,6 +195,11 @@ impl NodeCore {
     /// This machine's part of the site's backup to the cloud.
     pub(crate) fn cloud(&self) -> &Arc<CloudCopy> {
         &self.cloud
+    }
+
+    /// This machine's storage locations.
+    pub(crate) fn storage(&self) -> &Arc<NodeStorage> {
+        &self.storage
     }
 
     /// The state directory (keys, settings, the panel's certificate).
@@ -603,6 +620,8 @@ impl NodeCore {
         // The site's cloud backup plan goes too: its sign-in is the site's, and the copy
         // through it stops.
         self.cloud.forget_plan();
+        // And its storage locations, for the same reason.
+        self.storage.forget_site();
         self.log("site: left the site (its certificates and settings forgotten)");
         Ok(())
     }

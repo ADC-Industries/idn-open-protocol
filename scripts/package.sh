@@ -91,6 +91,8 @@ ROOT="$(cd "$IMPL/.." && pwd)"
 # The programs and crates (one list for this script, the Linux builder and prune-target).
 # shellcheck source=programs.sh
 source "$IMPL/scripts/programs.sh"
+# shellcheck source=remap.sh
+source "$IMPL/scripts/remap.sh"
 # The workspace version; a release build (not --lab) also checks its copies in the docs.
 if [ -z "$LAB" ]; then
   VER="$("$IMPL/scripts/workspace-version.sh" --check)"
@@ -176,29 +178,29 @@ if [ "$LAB" != linux ] && todo b-windows; then
 # Windows: the main build's idn-ffmpeg library binds to the kit's FFmpeg 7.1 (none of
 # these programs loads FFmpeg; those that do are built below against 8.1).
 FFMPEG_DIR=$K/ffmpeg \
-  $CAP pkg-win 12G 8 build --release --target x86_64-pc-windows-gnu \
+  remapped x86_64-pc-windows-gnu $CAP pkg-win 12G 8 build --release --target x86_64-pc-windows-gnu \
   "${WINDOWS_ARGS[@]}" --bins --lib \
   --features idn-site-manager/postgres 2>&1 \
   | quiet
-$CAP pkg-win-gpu 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-display --bins 2>&1 | quiet
+remapped x86_64-pc-windows-gnu $CAP pkg-win-gpu 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-display --bins 2>&1 | quiet
 # What loads FFmpeg 8.1 (BtbN's LGPL build, in the zip's ffmpeg folder): idn-codec, the
 # switcher, and the per-user helper with the `capture` feature (remote support's screen:
 # the service in session 0 can't capture, so only the helper links FFmpeg; the Node and
 # the Site Manager run without it).
 CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 \
-  $CAP pkg-win8 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-ffmpeg --features gpu,sound --bins --examples 2>&1 | quiet
+  remapped x86_64-pc-windows-gnu $CAP pkg-win8 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-ffmpeg --features gpu,sound --bins --examples 2>&1 | quiet
 CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 \
-  $CAP pkg-win8-gpu 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-switcher --bins --examples 2>&1 | quiet
+  remapped x86_64-pc-windows-gnu $CAP pkg-win8-gpu 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-switcher --bins --examples 2>&1 | quiet
 CARGO_TARGET_DIR=target/win-ffmpeg8 FFMPEG_DIR=$F8 \
-  $CAP pkg-win8-session 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-node --features capture --bin idn-session 2>&1 | quiet
+  remapped x86_64-pc-windows-gnu $CAP pkg-win8-session 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-node --features capture --bin idn-session 2>&1 | quiet
 # The Windows sound tools for the lab.
-$CAP pkg-audio 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-audio --examples 2>&1 | quiet || true
+remapped x86_64-pc-windows-gnu $CAP pkg-audio 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-audio --examples 2>&1 | quiet || true
 # A Windows lab round: the timing tools and the MQTT client too (as the Linux handoff's).
 if [ "$LAB" = windows ]; then
-  $CAP pkg-tools 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-open-protocol \
+  remapped x86_64-pc-windows-gnu $CAP pkg-tools 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-open-protocol \
     --example avsync --example stream_log --example beep_offset --example audio_chain 2>&1 | quiet || true
-  $CAP pkg-tools 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-mqtt --example mqtt 2>&1 | quiet || true
-  $CAP pkg-tools 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-node \
+  remapped x86_64-pc-windows-gnu $CAP pkg-tools 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-mqtt --example mqtt 2>&1 | quiet || true
+  remapped x86_64-pc-windows-gnu $CAP pkg-tools 12G 8 build --release --target x86_64-pc-windows-gnu -p idn-node \
     --example mqtt_watch --example modbus_sim 2>&1 | quiet || true
 fi
 done_step b-windows
@@ -429,13 +431,15 @@ if [ -n "$NAPI_ON" ]; then
   [ "$(tar -xzOf "$NAPI" package/BUILD.txt 2>/dev/null)" = "$TAG" ] \
     || { echo "package: $NAPI isn't build $TAG" >&2; exit 1; }
   cp "$NAPI" "$OUT/"
-  # The browser Voice library beside it: plain JavaScript, packed as it is in the source
-  # (nothing is built), with the tag it was packed for.
+  # The browser Voice library beside it: plain JavaScript, packed as it is in the source,
+  # with each worklet and its imports as one file too (dist/) and the tag it was packed for.
   WEB="$STAGE/voice-web"
   rm -rf "$WEB" "$OUT"/adc-industries-idn-voice-web-*.tgz
   mkdir -p "$WEB"
   cp -r media/idn-voice-web/index.js media/idn-voice-web/index.d.ts media/idn-voice-web/src \
     media/idn-voice-web/README.md media/idn-voice-web/package.json "$WEB/"
+  node media/idn-voice-web/scripts/bundle-worklets.js "$WEB/dist" \
+    || { echo "package: the browser Voice library's worklets weren't bundled" >&2; exit 1; }
   echo "$TAG" > "$WEB/BUILD.txt"
   (cd "$WEB" && npm pack --silent --pack-destination "$OUT" > /dev/null)
   [ -f "$OUT/adc-industries-idn-voice-web-$VER.tgz" ] \

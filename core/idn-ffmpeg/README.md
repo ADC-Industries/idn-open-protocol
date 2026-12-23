@@ -27,7 +27,12 @@ with the network decoders' measured choice (the GPU first, measured against soft
 the way decided is remembered per machine, kept, and measured again only when it falls
 behind), or as chosen (`PlayerConfig::decoder`, `idn-codec play --decoder
 gpu|software`): with the GPU, pictures are downloaded and converted on helper threads, a
-few at once, while the next ones decode (the network decoders' pool). `player::ListPlayer` plays a list of videos, sound files and
+few at once, while the next ones decode (the network decoders' pool). A file of 10 bits or
+more goes out in 10 bits (12-bit as 10), its samples copied from the decoder's picture; an
+8-bit one, one with alpha and an RGB one in 8 bits. `PlayerConfig::ten_bit = false`,
+`idn-codec play --8-bit` or `IDN_PLAYER_10BIT=0` keeps 8 bits, which cost less CPU, memory
+and network. The pictures it reads ahead take at most `PlayerConfig::read_ahead_mb` (256 MB;
+two pictures at least). `player::ListPlayer` plays a list of videos, sound files and
 pictures one after another on one output (a switcher's list input), by hand or in turn,
 looping or not.
 

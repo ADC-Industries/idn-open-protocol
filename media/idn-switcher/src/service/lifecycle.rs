@@ -11,6 +11,8 @@ struct Makings {
     node: Option<Arc<idn_open_protocol::node::Node>>,
     /// The folders local files may be in (§S.17a).
     roots: Vec<std::path::PathBuf>,
+    /// The folder recordings go in.
+    recordings: Option<std::path::PathBuf>,
     #[cfg(feature = "ffmpeg")]
     ff: Arc<idn_ffmpeg::Ffmpeg>,
     /// The media's outputs (made before the engine starts: the one part that can fail).
@@ -31,6 +33,7 @@ impl Service {
             node,
             rate: own_rate,
             machine_rate,
+            recordings,
         } = sc;
         // The folder (none given: the default) is set once the start can no longer fail
         // (a failed first start kept its folder for good, and a later one
@@ -39,7 +42,15 @@ impl Service {
         if STATE_DIR.get().is_some_and(|had| *had != dir) {
             return Err(ANOTHER_FOLDER.into());
         }
-        let roots = prepare(&mut cfg, &dir, node.as_ref(), own_rate.or(machine_rate));
+        let recordings = recordings.map(|p| set_recordings(&p, &dir)).transpose()?;
+        let recordings = recordings_dir(recordings);
+        let roots = prepare(
+            &mut cfg,
+            &dir,
+            recordings.as_deref(),
+            node.as_ref(),
+            own_rate.or(machine_rate),
+        );
         #[cfg(feature = "ffmpeg")]
         let ff = Arc::new(idn_ffmpeg::Ffmpeg::probe());
         #[cfg(feature = "ffmpeg")]
@@ -47,6 +58,7 @@ impl Service {
         let mk = Makings {
             node: node.clone(),
             roots,
+            recordings: recordings.clone(),
             #[cfg(feature = "ffmpeg")]
             publisher: media_publisher(&cfg)?,
             #[cfg(feature = "ffmpeg")]
@@ -62,7 +74,7 @@ impl Service {
         let events = idn_web::problems::Events::new();
         if let Some(n) = &node {
             events.log.to_node(n.clone());
-            tell_folders(n, &dir);
+            tell_folders(n, &dir, recordings.as_deref());
         }
         let streams = Arc::new(Streams::make(&sw, &mk, events.clone()));
         let media = Media::make(&sw, &cfg, mk);
@@ -294,6 +306,7 @@ impl Service {
 fn prepare(
     cfg: &mut SwitcherConfig,
     dir: &std::path::Path,
+    recordings: Option<&std::path::Path>,
     node: Option<&Arc<idn_open_protocol::node::Node>>,
     rate: Option<u32>,
 ) -> Vec<std::path::PathBuf> {
@@ -311,10 +324,10 @@ fn prepare(
         cfg.data_access.dirs.push(m);
     }
     // Local files and folders (inputs, lists, slideshows, pictures, recordings): those
-    // folders and the recordings folder (§S.17a).
+    // folders and the recordings folder (`recordings`, §S.17a).
     let roots = {
         let mut r = cfg.data_access.dirs.clone();
-        r.extend(recordings_dir());
+        r.extend(recordings.map(std::path::Path::to_path_buf));
         r
     };
     cfg.rate = rate
@@ -437,6 +450,7 @@ impl Streams {
             history: Mutex::default(),
             node: mk.node.clone(),
             roots: mk.roots.clone(),
+            recordings: mk.recordings.clone(),
         }
     }
 }
@@ -458,6 +472,8 @@ impl Media {
             ff: mk.ff,
             #[cfg(feature = "ffmpeg")]
             fps: cfg.fps,
+            #[cfg(feature = "ffmpeg")]
+            ten_bit: cfg.hdr != idn_open_protocol::color::Transfer::Sdr,
             #[cfg(feature = "ffmpeg")]
             publisher: mk.publisher,
             #[cfg(feature = "ffmpeg")]
@@ -568,7 +584,7 @@ impl Service {
         if !self.sw.attach_node(node.clone()) {
             return false;
         }
-        tell_folders(&node, &self.folder());
+        tell_folders(&node, &self.folder(), self.streams.recordings.as_deref());
         self.events.log.to_node(node);
         // (The program's sound kept as the routed one: possible from now on.)
         self.place_waiting();

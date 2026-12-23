@@ -39,6 +39,8 @@ const LONGEST: Duration = Duration::from_secs(10);
 /// Body fields never written to an audit.
 pub const SECRET: &[&str] = &[
     "password",
+    // (An SMB share's, as a storage location or a backup's destination takes it.)
+    "pass",
     "passphrase",
     "pin",
     "lan_password",
@@ -50,6 +52,8 @@ pub const SECRET: &[&str] = &[
     // (A Google service account's key, as a Drive destination takes it: its private key
     // is inside.)
     "service_account",
+    // (A file with every storage location's sign-in, sealed.)
+    "recovery",
 ];
 
 /// Whether body field `k` is a secret: one of [`SECRET`], or named as one (`panel_pin`,
@@ -86,6 +90,9 @@ fn secret_text(s: &str) -> bool {
         "token=",
         "_key=",
         "key_id=",
+        // (The address a sign-in ends on.)
+        "?code=",
+        "&code=",
     ]
     .iter()
     .any(|m| {
@@ -611,6 +618,8 @@ mod tests {
         assert_eq!(d["cut"], true, "{d}");
         let small = super::detail_of(&json!({"a": 1, "password": "x"}));
         assert_eq!(small, json!({"a": 1, "password": "…"}));
+        let share = super::redact(&json!({"remote": {"kind": "smb", "pass": "hunter2"}}));
+        assert_eq!(share, json!({"remote": {"kind": "smb", "pass": "…"}}));
         let mut deep = json!(1);
         for _ in 0..20 {
             deep = json!({ "d": deep });

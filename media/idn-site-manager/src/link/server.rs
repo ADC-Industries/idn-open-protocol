@@ -186,9 +186,9 @@ pub use state::HOLD_DAYS;
 pub(crate) use state::log_as;
 use state::*;
 pub use voice_recordings::{
-    DEFAULT_REGION, MODELS_FOLDER, REMOTE_BUCKET, RecordingsStore, RemoteSet, RemoteSettings,
-    S3Set, S3Settings, StoreName, TranscriptsSet, VOICE_REC_FOLDER, VOICE_REC_WORK,
-    VoiceRecordings, VoiceRecordingsSet, VoiceTranscripts,
+    MODELS_FOLDER, RECORDINGS_FOLDER, RecordingsLocation, RecordingsStore, StoreName,
+    TranscriptsSet, VOICE_REC_FOLDER, VOICE_REC_WORK, VoiceRecordings, VoiceRecordingsSet,
+    VoiceTranscripts,
 };
 
 pub use bandwidth::{Bandwidth, LinkNeed, LinkNeedChange, LinkTest, TestRefused};

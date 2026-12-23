@@ -228,6 +228,38 @@ impl Output {
         self.send_planes_by(f, true, |m| self.sender.send(m))
     }
 
+    /// As [`send_planes`](Output::send_planes), with the same picture above 8 bits beside
+    /// it: `precise` has its Y, Cb and Cr at the same sizes, 16 bits a sample (an 8-bit
+    /// value v as v × 256, a 10-bit one as v × 64), and `f`'s planes the 8-bit rounding of
+    /// them, for receivers and taps that take no more. For 4:2:2 (SHQ2) and 4:2:0 (SHQ0)
+    /// pictures. Say the bits with [`set_bits`](Output::set_bits).
+    ///
+    /// Errors: [`SendError::BadFrame`] if either's planes don't match the layout and size.
+    pub fn send_planes_precise(
+        &self,
+        f: PlanarFrame,
+        precise: Arc<Vec<crate::shq::Plane16>>,
+    ) -> Result<(), SendError> {
+        let sizes = f.layout.plane_sizes(f.width, f.height);
+        let ok = matches!(f.layout, Fourcc::Shq0 | Fourcc::Shq2)
+            && !f.planes.is_empty()
+            && precise.len() == sizes.len()
+            && precise
+                .iter()
+                .zip(&sizes)
+                .all(|(p, &(pw, ph))| (p.width, p.height) == (pw, ph) && p.data.len() == pw * ph);
+        if !ok {
+            return Err(SendError::BadFrame(format!(
+                "16-bit planes don't match {}x{} {:?}",
+                f.width, f.height, f.layout
+            )));
+        }
+        self.send_planes_by(f, true, |mut m| {
+            m.precise = Some(precise);
+            self.sender.send(m)
+        })
+    }
+
     /// [`send_planes`](Output::send_planes), the frame (unless compressed) sent by `send`.
     /// (`samples`: the planes have them; else their sizes alone.)
     pub(super) fn send_planes_by(

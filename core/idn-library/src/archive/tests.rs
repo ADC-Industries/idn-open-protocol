@@ -164,24 +164,9 @@ fn clip_key(id: &str) -> String {
     format!("Lib/Sunday/clip ({id}).mp4")
 }
 
-const SECRET: &str = "never-shown-secret-0123456789";
-
-/// An S3 store at `endpoint` with bucket `bucket`, signed in with [`SECRET`].
-fn s3(endpoint: &str, bucket: &str) -> ArchiveStore {
-    ArchiveStore::S3 {
-        endpoint: endpoint.into(),
-        region: "us-east-1".into(),
-        bucket: bucket.into(),
-        access_key: "AKIDTEST".into(),
-        secret_key: SECRET.into(),
-        path_style: true,
-        ca: None,
-    }
-}
-
 fn settings() -> ArchiveSettings {
     ArchiveSettings {
-        store: s3("http://127.0.0.1:9", "media"),
+        location: "loc-archive".into(),
         retry_min: Duration::from_secs(1),
         retry_max: Duration::from_secs(2),
         ..Default::default()
@@ -718,12 +703,20 @@ fn the_listened_log_says_who_played_what() {
     );
 }
 
-/// The settings are checked, each limit in its bounds; the secret key is never shown:
-/// not by `Debug`, the settings as said, the status, a refusal or the space.
+/// The settings are checked, a location named and each limit in its bounds; what the library
+/// says names the location and its folder.
 #[test]
-fn settings_are_checked_and_the_secret_never_shown() {
-    assert!(ArchiveSettings::default().check().is_err(), "no address");
+fn settings_are_checked_and_name_the_location() {
+    let e = ArchiveSettings::default().check().unwrap_err();
+    assert!(e.contains("location"), "{e}");
     settings().check().unwrap();
+    // (Its top.)
+    ArchiveSettings {
+        folder: String::new(),
+        ..settings()
+    }
+    .check()
+    .unwrap();
     for bad in [
         ArchiveSettings {
             after_days: 5000,
@@ -734,19 +727,7 @@ fn settings_are_checked_and_the_secret_never_shown() {
             ..settings()
         },
         ArchiveSettings {
-            rate: Some(10),
-            ..settings()
-        },
-        ArchiveSettings {
-            store: s3("ftp://x", "media"),
-            ..settings()
-        },
-        ArchiveSettings {
-            prefix: "site/../other".into(),
-            ..settings()
-        },
-        ArchiveSettings {
-            store: s3("http://127.0.0.1:9", "Not A Bucket"),
+            folder: "site/../other".into(),
             ..settings()
         },
         ArchiveSettings {
@@ -758,34 +739,21 @@ fn settings_are_checked_and_the_secret_never_shown() {
             ..settings()
         },
     ] {
-        let e = bad.check().unwrap_err();
-        assert!(!e.contains(SECRET), "{e}");
+        bad.check().unwrap_err();
     }
-    assert!(!format!("{:?}", settings()).contains(SECRET));
-    assert!(!settings().to_json().to_string().contains(SECRET));
-    match ArchiveStore::default() {
-        ArchiveStore::S3 {
-            region, path_style, ..
-        } => assert!(region == "us-east-1" && path_style),
-        ArchiveStore::Remote { .. } => panic!("an S3 store by default"),
-    }
-    assert_eq!(settings().to_json()["store"], "s3");
-    assert_eq!(settings().to_json()["secret_key_set"], true);
+    assert_eq!(settings().folder, ARCHIVE_FOLDER);
     assert_eq!(settings().min_bytes, 1 << 20);
     assert!(settings().restore_on_open, "on by default");
     assert_eq!(settings().restore_on_open_max_mb, 0);
     assert_eq!(settings().recordings_after_days, 0);
-    assert_eq!(
-        ArchiveSettings {
-            prefix: "/site-a/".into(),
-            ..settings()
-        }
-        .key_for("Main/Lib", "Sunday/a.mp4", "00ff", false),
-        "site-a/Main_Lib/Sunday/a (00ff).mp4"
-    );
     // The id before the ending; a recording's after its whole name; a name too long cut,
     // the id and the ending kept.
-    let key = |path: &str, recording| settings().key_for("Lib", path, "00ff", recording);
+    let key_in = |lib: &str, path: &str, rec| settings().key_for(lib, path, "00ff", rec);
+    assert_eq!(
+        key_in("Main/Lib", "Sunday/a.mp4", false),
+        "Main_Lib/Sunday/a (00ff).mp4"
+    );
+    let key = |path: &str, recording| key_in("Lib", path, recording);
     assert_eq!(key("README", false), "Lib/README (00ff)");
     assert_eq!(key("a.b/.hidden", false), "Lib/a.b/.hidden (00ff)");
     assert_eq!(key("Recordings/9.30", true), "Lib/Recordings/9.30 (00ff)");
@@ -794,171 +762,61 @@ fn settings_are_checked_and_the_secret_never_shown() {
     assert!(own.len() <= 230 && own.ends_with("é (00ff).wav"), "{own}");
 
     let mem = Arc::new(Mem::default());
-    let (_base, s, _, _) = library("lib-archive-secret", &mem, 3000, None);
-    let said = [
-        s.archive_settings().unwrap().to_string(),
-        s.archive_status().to_string(),
-        s.space().to_string(),
-    ];
-    for t in said {
-        assert!(!t.contains(SECRET), "{t}");
+    let (_base, s, _, _) = library("lib-archive-said", &mem, 3000, None);
+    for said in [s.archive_settings().unwrap(), s.archive_status()] {
+        assert_eq!(said["location"], "loc-archive", "{said}");
+        assert_eq!(said["folder"], ARCHIVE_FOLDER, "{said}");
     }
-    // Over the channel: the status and the space.
-    for kind in [kinds::ARCHIVE_STATUS, kinds::SPACE] {
-        match s.request(&peer(), kind, b"{}") {
-            Some(Reply::Ok(b)) => assert!(!String::from_utf8_lossy(&b).contains(SECRET)),
-            _ => panic!("{kind}"),
-        }
-    }
+    s.clear_archive();
+    assert!(s.archive_settings().is_none());
+    assert!(s.archive_status()["location"].is_null());
 }
 
-/// A remote store: only a Google Drive, an SMB share or a folder, its
-/// bucket's name checked; its sign-in never shown (`Debug`, the settings as said, a
-/// refusal, the status). Nothing is started here (a stand-in bucket serves it).
+/// In a location: an item archived lies as a plain file in the archive's folder there, plays
+/// from there in ranges, and a restore brings it back and leaves no emptied folder behind.
+/// The location says the library uses it, and another feature that does shares its limit.
 #[test]
-fn a_remote_store_is_checked_and_its_sign_in_never_shown() {
-    let smb = |host: &str| idn_rclone::Remote::Smb {
-        host: host.into(),
-        port: 0,
-        user: "idn".into(),
-        pass: SECRET.into(),
-        domain: String::new(),
-        share: "media".into(),
-        path: "idn".into(),
-    };
-    let remote = |r: idn_rclone::Remote, bucket: &str| ArchiveSettings {
-        store: ArchiveStore::Remote {
-            remote: r,
-            bucket: bucket.into(),
-        },
-        ..settings()
-    };
-    let good = remote(smb("nas.local"), REMOTE_BUCKET);
-    good.check().unwrap();
-    assert_eq!(good.store.kind(), "remote");
-    assert_eq!(good.store.bucket(), REMOTE_BUCKET);
-    let drive = remote(
-        idn_rclone::Remote::Drive {
-            token: format!("{{\"access_token\":\"{SECRET}\"}}"),
-            service_account: String::new(),
-            client_id: String::new(),
-            client_secret: String::new(),
-            folder: "IDN".into(),
-            shared_drive: String::new(),
-        },
-        REMOTE_BUCKET,
-    );
-    drive.check().unwrap();
-    let folder = remote(
-        idn_rclone::Remote::Folder {
-            path: "/mnt/archive/idn".into(),
-            mount: Some("/mnt/archive".into()),
-            create: false,
-        },
-        REMOTE_BUCKET,
-    );
-    folder.check().unwrap();
-    for s in [&good, &drive] {
-        assert!(!format!("{s:?}").contains(SECRET));
-        let j = s.to_json();
-        assert!(!j.to_string().contains(SECRET), "{j}");
-        assert_eq!(j["store"], "remote");
-        assert_eq!(j["bucket"], REMOTE_BUCKET);
-        assert_eq!(j["recordings_after_days"], 0);
-        assert_eq!(j["restore_on_open"], true);
-    }
-    assert_eq!(good.to_json()["remote"]["kind"], "smb");
-    assert_eq!(good.to_json()["remote"]["host"], "nas.local");
-
-    // Refused: an S3 store or a raw rclone remote through rclone, a remote's settings, a
-    // bucket's name.
-    for (bad, says) in [
-        (
-            remote(
-                idn_rclone::Remote::S3 {
-                    provider: "Other".into(),
-                    endpoint: "http://garage:3900".into(),
-                    region: String::new(),
-                    access_key: "AKIDTEST".into(),
-                    secret_key: SECRET.into(),
-                    bucket: "media".into(),
-                    path: String::new(),
-                },
-                REMOTE_BUCKET,
-            ),
-            "not s3",
-        ),
-        (
-            remote(
-                idn_rclone::Remote::Rclone {
-                    fs: format!(":sftp,host=nas,pass={SECRET}:idn"),
-                },
-                REMOTE_BUCKET,
-            ),
-            "not rclone",
-        ),
-        (remote(smb(""), REMOTE_BUCKET), "host"),
-        (remote(smb("nas.local"), "Not A Bucket"), "bucket"),
-    ] {
-        let e = bad.check().unwrap_err();
-        assert!(e.contains(says), "{e}");
-        assert!(!e.contains(SECRET), "{e}");
-        assert!(!format!("{bad:?}").contains(SECRET));
-    }
-
-    // The library says it: the store's kind, never the sign-in.
-    let mem = Arc::new(Mem::default());
-    let (_base, s, _, _) = library("lib-archive-remote-said", &mem, 3000, None);
-    s.set_archive_bucket(good, mem.clone()).unwrap();
-    let st = s.archive_status();
-    assert_eq!(st["store"], "remote");
-    for t in [s.archive_settings().unwrap().to_string(), st.to_string()] {
-        assert!(!t.contains(SECRET), "{t}");
-    }
-}
-
-/// A folder destination needs no rclone program: the library's own `set_archive` makes
-/// its bucket; an item archived lies as a plain file in the bucket's folder, plays from
-/// there in ranges, and a restore brings it back and leaves no emptied folder behind.
-#[test]
-fn a_folder_destination_archives_and_restores_without_rclone() {
-    let base = idn_common::testing::TempDir::new("lib-archive-folder");
+fn a_location_archives_and_restores() {
+    let base = idn_common::testing::TempDir::new("lib-archive-in-location");
     let dest = base.join("dest");
     std::fs::create_dir_all(&dest).unwrap();
+    let storage = Storage::at(&base.join("state"));
     let s = LibraryServer::open(&base.join("library"), "Lib").unwrap();
     let id = add(&base, &s, "clip.mp4", 5000, None);
     let bytes = std::fs::read(s.path_of(&id).unwrap()).unwrap();
-    let set = ArchiveSettings {
-        store: ArchiveStore::Remote {
-            remote: idn_rclone::Remote::Folder {
-                path: dest.display().to_string(),
-                mount: None,
-                create: false,
-            },
-            bucket: REMOTE_BUCKET.into(),
+    s.set_archive(settings(), &storage).unwrap();
+    // Not set up yet: waited for.
+    let e = s.archive_one(&id, &AtomicBool::new(false)).unwrap_err();
+    assert!(matches!(e, JobError::Wait(_)), "{e}");
+    let location = idn_storage::Location {
+        id: "loc-archive".into(),
+        name: "Archive".into(),
+        remote: idn_rclone::Remote::Folder {
+            path: dest.display().to_string(),
+            mount: None,
+            create: false,
         },
-        ..settings()
+        scope: idn_storage::Scope::Machine(idn_storage::THIS_MACHINE.into()),
+        limit: "20M".into(),
     };
-    s.set_archive(Some(set)).unwrap();
+    storage.locations().add(location).unwrap();
 
     s.archive_one(&id, &AtomicBool::new(false)).unwrap();
-    let object = dest.join(REMOTE_BUCKET).join(clip_key(&id));
+    let object = dest.join(ARCHIVE_FOLDER).join(clip_key(&id));
     assert_eq!(std::fs::read(&object).unwrap(), bytes);
     assert!(!s.dir().join("Sunday/clip.mp4").exists());
     assert!(s.item(&id).unwrap().archived);
     let src = s.archived_source(&id).unwrap();
     assert_eq!(src.read(100, 50).unwrap(), &bytes[100..150]);
     let st = s.archive_status();
-    assert_eq!(st["store"], "remote");
-    assert_eq!(st["store_state"]["running"], true, "{st}");
-    assert!(
-        !s.dir()
-            .join(META_DIR)
-            .join(ARCHIVE_DIR)
-            .join("rclone")
-            .exists(),
-        "no rclone work folder"
+    assert_eq!(st["location"], "loc-archive");
+    assert_eq!(st["location_state"], "ok", "{st}");
+    assert_eq!(
+        storage.used_by("loc-archive"),
+        ["media library archive (Lib)"]
     );
+    assert!(storage.remove("loc-archive", &[]).is_err(), "in use");
+    assert_eq!(storage.speed_of("loc-archive").limit(), "20M");
 
     s.restore_one(&id, &AtomicBool::new(false)).unwrap();
     assert_eq!(
@@ -967,8 +825,9 @@ fn a_folder_destination_archives_and_restores_without_rclone() {
     );
     assert!(!s.item(&id).unwrap().archived);
     assert!(!object.exists(), "the object deleted");
-    assert!(!dest.join(REMOTE_BUCKET).join("Lib").exists());
-    s.set_archive(None).unwrap();
+    assert!(!dest.join(ARCHIVE_FOLDER).join("Lib").exists());
+    s.clear_archive();
+    storage.remove("loc-archive", &[]).unwrap();
 }
 
 /// How far a restore is, read back from its answer; an object's type by its name.

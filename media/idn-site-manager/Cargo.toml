@@ -34,6 +34,7 @@ idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-library = { path = "../../core/idn-library" }
 idn-cloud = { path = "../../core/idn-cloud" }
 idn-rclone = { path = "../../core/idn-rclone" }
+idn-storage = { path = "../../core/idn-storage" }
 # Voice's transcripts on request (the `transcripts` feature).
 idn-captions = { path = "../idn-captions", default-features = false, features = ["voice"], optional = true }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }

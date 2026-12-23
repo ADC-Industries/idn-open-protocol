@@ -385,7 +385,10 @@ impl Streams {
                 } else {
                     Container::Mp4
                 };
-                Destination::File(recording_path(f, &self.roots())?, c)
+                Destination::File(
+                    recording_path(f, self.recordings.as_deref(), &self.roots())?,
+                    c,
+                )
             } else {
                 return Err("give url or file".into());
             };
@@ -429,7 +432,10 @@ impl Streams {
                     return Err("record: for a stream".into());
                 }
                 // Its file checked before the stream starts (§S.17a).
-                Some(r) => Some((r.to_owned(), recording_path(r, &self.roots())?)),
+                Some(r) => Some((
+                    r.to_owned(),
+                    recording_path(r, self.recordings.as_deref(), &self.roots())?,
+                )),
                 None => None,
             };
             let id = self.add_one(sw, dest, opts, v)?;
@@ -757,9 +763,9 @@ impl Streams {
             } else {
                 Container::Mp4
             };
-            // The file written (" (2)" after a name already taken; in Videos/IDN
-            // Recordings without a folder; only in the allowed folders, §S.17a).
-            let path = recording_path(f, &self.roots())?;
+            // The file written (" (2)" after a name already taken; in the recordings
+            // folder without one of its own; only in the allowed folders, §S.17a).
+            let path = recording_path(f, self.recordings.as_deref(), &self.roots())?;
             let file = path.to_string_lossy().into_owned();
             let gateway = Arc::new(Gateway::new(self.ff.clone()));
             let dest = gateway

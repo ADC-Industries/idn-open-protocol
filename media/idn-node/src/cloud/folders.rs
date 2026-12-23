@@ -6,8 +6,13 @@
 //! another of its kind: a second desk) has used gets the next (`recordings-desk-2`), and
 //! the one before goes on being copied. Else two folders would take turns in one copy, each
 //! moving the other's files away.
+//!
+//! A folder that isn't there and that no program has told for [`UNTOLD_AFTER`] (the programs
+//! tell theirs as they start and every hour) is passed over: else its job would stay in the
+//! status for good, saying the folder isn't there. It is still known by its name, which no
+//! other folder gets: told again, or there again, it goes on where it was.
 
-use idn_cloud::Folder;
+use idn_cloud::{Folder, Job};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::node::folders::OwnFolder;
 use serde_json::{Value, json};
@@ -18,6 +23,11 @@ use std::sync::Mutex;
 pub(crate) const FOLDERS_FILE: &str = "cloud-folders.json";
 /// The most folders kept: to take one more, one that isn't there any more is forgotten.
 const FOLDERS_MOST: usize = 32;
+/// A folder that isn't there is passed over once no program has told it for this long
+/// (seconds): two weeks, so that one whose program runs on Sundays only isn't.
+const UNTOLD_AFTER: u64 = 14 * 86_400;
+/// When a folder was last told is kept again after this long (seconds), not at every word.
+const TOLD_STEP: u64 = 86_400;
 /// A folder's name and its rules, at most.
 const NAME_MOST: usize = 40;
 const RULES_MOST: usize = 32;
@@ -28,6 +38,15 @@ const RULE_MOST: usize = 200;
 struct One {
     name: String,
     folder: OwnFolder,
+    /// When a program last told it (Unix seconds, to [`TOLD_STEP`]).
+    told_at: u64,
+}
+
+impl One {
+    /// Whether it is passed over at `now`: not there, and not told for long.
+    fn left(&self, now: u64) -> bool {
+        now.saturating_sub(self.told_at) >= UNTOLD_AFTER && !here(self).is_there()
+    }
 }
 
 /// The folders told.
@@ -66,7 +85,143 @@ fn refused(f: &OwnFolder, state: &Path) -> Option<&'static str> {
     None
 }
 
+/// Folders the system keeps its own files in, and those in them, which no program's own
+/// folder is.
+#[cfg(not(windows))]
+const SYSTEM: &[&str] = &[
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/proc",
+    "/run",
+    "/sbin",
+    "/sys",
+    "/usr",
+    "/System",
+    "/Applications",
+    "/private/etc",
+];
+/// Folders that others' folders lie in: one in them is a program's, they themselves not.
+#[cfg(not(windows))]
+const SHARED: &[&str] = &[
+    "/home",
+    "/media",
+    "/mnt",
+    "/opt",
+    "/root",
+    "/srv",
+    "/tmp",
+    "/var",
+    "/var/lib",
+    "/Library",
+    "/Users",
+    "/Volumes",
+    "/private",
+    "/private/var",
+];
+
+/// Whether the folder `p` is the system's, a person's whole home folder, or one many
+/// programs' folders lie in.
+fn of_the_system(p: &Path) -> bool {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    #[cfg(not(windows))]
+    {
+        SYSTEM.iter().any(|s| p.starts_with(s))
+            || SHARED.iter().any(|s| p == Path::new(s))
+            || env("HOME").is_some_and(|h| p == h)
+            || p.parent()
+                .is_some_and(|up| up == Path::new("/home") || up == Path::new("/Users"))
+    }
+    #[cfg(windows)]
+    {
+        // (Names are the same in any case there.)
+        let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        let p = low(p);
+        let whole = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"];
+        let itself = ["ProgramData", "USERPROFILE", "APPDATA", "LOCALAPPDATA"];
+        whole
+            .iter()
+            .filter_map(|k| env(k))
+            .any(|s| p.starts_with(low(&s)))
+            || itself.iter().filter_map(|k| env(k)).any(|s| p == low(&s))
+            || env("USERPROFILE")
+                .and_then(|h| h.parent().map(low))
+                .is_some_and(|users| p == users || p.parent() == Some(users.as_path()))
+    }
+}
+
+/// `p` with every link in the part of it that is there followed.
+fn followed(p: &Path) -> PathBuf {
+    for up in p.ancestors() {
+        if let (Ok(real), Ok(rest)) = (up.canonicalize(), p.strip_prefix(up)) {
+            return if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            };
+        }
+    }
+    p.to_owned()
+}
+
 impl Told {
+    /// The copy of a folder no program has told of here yet, the job `name`, to be restored
+    /// into `to`: refused as a told one is, and for a folder of the system, one in or around
+    /// the media folder `library`, or one in or around another program's.
+    pub(super) fn not_told_yet(
+        &self,
+        name: &str,
+        to: &Path,
+        library: &Path,
+    ) -> Result<Job, String> {
+        let one = OwnFolder {
+            name: name.to_owned(),
+            path: to.to_owned(),
+            leave_out: Vec::new(),
+        };
+        if let Some(why) = refused(&one, &self.state) {
+            return Err(why.into());
+        }
+        // (As named and as it really is: a link leads elsewhere.)
+        let real = followed(to);
+        let state = followed(&self.state);
+        if real.starts_with(&state) || state.starts_with(&real) {
+            return Err("the Node's own folder, or one in or around it, is never restored".into());
+        }
+        if of_the_system(to) || of_the_system(&real) {
+            return Err("a folder of the system: name the program's own folder in it".into());
+        }
+        let around = |other: &Path| {
+            let other = followed(other);
+            real.starts_with(&other) || other.starts_with(&real)
+        };
+        if around(library) {
+            return Err("the media library is there: name another folder".into());
+        }
+        if self
+            .list
+            .lock_ok()
+            .iter()
+            .any(|o| around(&o.folder.path) && here(o).is_there())
+        {
+            return Err("another program's folder is there: name another folder".into());
+        }
+        if real.exists() && !real.is_dir() {
+            return Err("a file is there, not a folder".into());
+        }
+        Folder::of_program(name, to.to_owned(), &[])
+            .map(|f| f.job)
+            .ok_or_else(|| "not a program's folder".into())
+    }
+
     /// Those kept in the Node's folder `state`.
     pub(super) fn load(state: &Path) -> Told {
         let v: Value = idn_common::fsutil::load_json(&state.join(FOLDERS_FILE))
@@ -92,6 +247,7 @@ impl Told {
                         .map(text)
                         .collect(),
                 },
+                told_at: o["told_at"].as_u64().unwrap_or(0),
             })
             .filter(|o| {
                 let named = OwnFolder {
@@ -112,7 +268,8 @@ impl Told {
             .iter()
             .map(|o| {
                 json!({"name": o.name, "told_as": o.folder.name,
-                    "path": o.folder.path.to_string_lossy(), "leave_out": o.folder.leave_out})
+                    "path": o.folder.path.to_string_lossy(), "leave_out": o.folder.leave_out,
+                    "told_at": o.told_at})
             })
             .collect();
         idn_common::fsutil::write_private(
@@ -121,9 +278,14 @@ impl Told {
         )
     }
 
-    /// `folders` taken in and kept: whether any is new or changed. An error (none of them
-    /// is taken then) says why.
+    /// `folders` taken in and kept: whether what is kept changed. An error (none of them is
+    /// taken then) says why.
     pub(super) fn take(&self, folders: Vec<OwnFolder>) -> Result<bool, String> {
+        self.take_at(folders, idn_common::epoch::secs())
+    }
+
+    /// [`Told::take`] at `now`.
+    fn take_at(&self, folders: Vec<OwnFolder>, now: u64) -> Result<bool, String> {
         for f in &folders {
             if let Some(why) = refused(f, &self.state) {
                 return Err(format!("{}: {why}", f.name));
@@ -137,6 +299,10 @@ impl Told {
                 .find(|o| o.folder.name == f.name && o.folder.path == f.path);
             if let Some(o) = known {
                 o.folder = f;
+                // (Also when the clock was set back since.)
+                if now.abs_diff(o.told_at) >= TOLD_STEP {
+                    o.told_at = now;
+                }
                 continue;
             }
             if list.len() >= FOLDERS_MOST {
@@ -150,7 +316,11 @@ impl Told {
                 name = format!("{}-{n}", f.name);
                 n += 1;
             }
-            list.push(One { name, folder: f });
+            list.push(One {
+                name,
+                folder: f,
+                told_at: now,
+            });
         }
         if list == *kept {
             return Ok(false);
@@ -160,9 +330,15 @@ impl Told {
         Ok(true)
     }
 
-    /// Each as the runner takes it.
+    /// Each as the runner takes it, but those passed over ([`UNTOLD_AFTER`]).
     pub(super) fn folders(&self) -> Vec<Folder> {
-        self.list.lock_ok().iter().map(here).collect()
+        self.folders_at(idn_common::epoch::secs())
+    }
+
+    /// [`Told::folders`] at `now`.
+    fn folders_at(&self, now: u64) -> Vec<Folder> {
+        let list = self.list.lock_ok();
+        list.iter().filter(|o| !o.left(now)).map(here).collect()
     }
 }
 
@@ -239,6 +415,77 @@ mod tests {
         }
         assert!(t.folders().is_empty());
         assert!(!state.join(FOLDERS_FILE).exists());
+    }
+
+    #[test]
+    fn a_folder_named_for_a_restore_is_a_programs_own() {
+        let d = idn_common::testing::TempDir::new("idn-node-cloud-not-told");
+        let (state, media) = (d.join("node"), d.join("media"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let t = Told::load(&state);
+        let desk = d.join("desk");
+        std::fs::create_dir_all(&desk).unwrap();
+        t.take(vec![OwnFolder::recordings("desk", &desk)]).unwrap();
+        let to = |p: &Path| t.not_told_yet("settings-desk", p, &media);
+        let ok = d.join("new/settings");
+        assert_eq!(to(&ok).unwrap().source, ok);
+        for bad in [
+            state.join("x"),
+            d.path().to_owned(),
+            media.join("sub"),
+            desk.join("sub"),
+            PathBuf::from("settings"),
+        ] {
+            assert!(to(&bad).is_err(), "{bad:?}");
+        }
+        assert!(t.not_told_yet("library", &ok, &media).is_err());
+        #[cfg(unix)]
+        {
+            for bad in ["/etc/desk", "/usr/share", "/home", "/home/ann", "/var/lib"] {
+                assert!(to(Path::new(bad)).is_err(), "{bad}");
+            }
+            // A link to one that isn't.
+            let link = d.join("link");
+            std::os::unix::fs::symlink(&state, &link).unwrap();
+            assert!(to(&link.join("x")).is_err());
+        }
+        assert_eq!(t.folders().len(), 1, "none is told by it");
+    }
+
+    /// A folder that isn't there leaves the list once no program tells it any more, and
+    /// comes back under its name when told, or there, again.
+    #[test]
+    fn a_folder_gone_and_told_no_more_is_passed_over() {
+        let d = idn_common::testing::TempDir::new("idn-node-cloud-untold");
+        let state = d.join("node");
+        std::fs::create_dir_all(&state).unwrap();
+        let t = Told::load(&state);
+        let (gone, there) = (d.join("gone"), d.join("there"));
+        std::fs::create_dir_all(&there).unwrap();
+        let desk = |p: &Path| vec![OwnFolder::recordings("desk", p)];
+        let start = 1_000 * 86_400;
+        t.take_at([desk(&gone), desk(&there)].concat(), start)
+            .unwrap();
+        let names = |t: &Told, now: u64| -> Vec<String> {
+            t.folders_at(now).into_iter().map(|f| f.job.name).collect()
+        };
+        let (one, two) = ("recordings-desk", "recordings-desk-2");
+        assert_eq!(names(&t, start + UNTOLD_AFTER - 1), [one, two]);
+        // (The one that is there is copied, told or not.)
+        assert_eq!(names(&t, start + UNTOLD_AFTER), [two]);
+        // Told within the day: not kept again. Later: kept, over a restart too.
+        assert_eq!(t.take_at(desk(&gone), start + 3600), Ok(false));
+        assert_eq!(t.take_at(desk(&gone), start + TOLD_STEP), Ok(true));
+        let t = Told::load(&state);
+        assert_eq!(names(&t, start + UNTOLD_AFTER), [one, two]);
+        let late = start + 2 * UNTOLD_AFTER;
+        assert_eq!(names(&t, late), [two]);
+        // Its name stays its own.
+        t.take_at(desk(&d.join("new")), late).unwrap();
+        assert_eq!(names(&t, late), [two, "recordings-desk-3"]);
+        std::fs::create_dir_all(&gone).unwrap();
+        assert_eq!(names(&t, late), [one, two, "recordings-desk-3"]);
     }
 
     #[test]

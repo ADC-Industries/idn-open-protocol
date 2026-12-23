@@ -1,20 +1,24 @@
 //! Cloud backup that tells people (idn-site-manager.md §SM.8.2): each copy (a job of a
-//! machine, `FOLDER/JOB/MACHINE` in the remote) looked at as its machine last said it
+//! machine, `FOLDER/JOB/MACHINE` in the storage location) looked at as its machine last said it
 //! did (this Site Manager's own copy, each machine's answer), every few seconds:
 //!
 //! - **`cloud_backup_failed`** (`error`) once when a copy fails after its last finished
-//!   run (rclone's reason; the backup program not starting is a failure of each of that
-//!   machine's copies), the same event with `level` `ok` and `over` when it next finishes.
-//!   Retries failing again within one spell are not said again.
+//!   run, with the reason; the same event with `level` `ok` and `over` when it next
+//!   finishes. Retries failing again within one spell are not said again. A run that failed
+//!   because the location couldn't be reached or used is not one of these: the location says
+//!   that itself, once for all that use it (`storage_location_failed`).
 //! - **`cloud_backup_overdue`** (`warning`) once when a copy hasn't finished for the
 //!   settings' `overdue_days` ([`OVERDUE_DAYS`] by default; 0: not looked at), counted
 //!   from its last finished run, or from when it was first seen when it never finished;
 //!   the same with `ok` and `over` when it next finishes.
 //!
-//! - **`cloud_backup_sign_in_failed`** (`error`) once when the backup is on and its
-//!   sign-in can't be opened here (`error` why: a site restored on another machine signs
-//!   in again); the same with `ok` and `over` once it can, or the backup is turned off.
-//!   The copies' records are kept meanwhile: the machines go on with the plan they hold.
+//! With no storage location to copy to (none chosen, or one that isn't in the list) nothing
+//! is copied and no location can say so: `cloud_backup_failed` says it, once, of the backup
+//! as a whole (`job` and `folder` empty), until there is one or the backup is off.
+//!
+//! While the location can't be used here (its sign-in can't be opened on this machine) the
+//! location is said to fail ([`idn_storage::Storage::report_failed`]) and the copies' records
+//! are kept: the machines go on with the plan they hold.
 //!
 //! What each copy last did is kept in [`WATCH_FILE`] (the machines start their copies
 //! afresh after a restart, knowing nothing of before): a restart neither forgets a
@@ -110,22 +114,22 @@ impl Seen {
     }
 }
 
-/// The copies, by their folder in the remote (`FOLDER/JOB/MACHINE`).
+/// The copies, by their folder in the location (`FOLDER/JOB/MACHINE`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Record {
     pub copies: BTreeMap<String, Seen>,
-    /// The sign-in not opening was said and its end not yet.
-    pub sign_in_failed: bool,
+    /// The backup was said to have no storage location to copy to, and its end not yet.
+    pub no_location: bool,
 }
 
 impl Record {
     fn to_json(&self) -> Value {
-        json!({ "copies": self
+        let copies: serde_json::Map<_, _> = self
             .copies
             .iter()
             .map(|(f, s)| (f.clone(), s.to_json()))
-            .collect::<serde_json::Map<_, _>>(),
-            "sign_in_failed": self.sign_in_failed })
+            .collect();
+        json!({"copies": copies, "no_location": self.no_location})
     }
 
     fn from_json(v: &Value) -> Record {
@@ -138,7 +142,7 @@ impl Record {
                         .collect()
                 })
                 .unwrap_or_default(),
-            sign_in_failed: v["sign_in_failed"] == true,
+            no_location: v["no_location"] == true,
         }
     }
 
@@ -164,11 +168,12 @@ impl Record {
 /// made.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Wanted {
-    /// The plan's folder in the remote; `None`: the backup is off.
+    /// The plan's folder in the location; `None`: the backup is off.
     pub folder: Option<String>,
     /// The kinds of folder they copy.
     pub parts: Parts,
-    /// Each machine's folder by fingerprint (this Site Manager's under the site's).
+    /// The folder of each machine that copies to the location, by fingerprint (this Site
+    /// Manager's under the site's).
     pub machines: BTreeMap<String, String>,
 }
 
@@ -232,31 +237,23 @@ pub(super) struct Observed {
 }
 
 /// The copies in a machine's backup status (`idn_cloud::Backup::status`; `machine` its
-/// name, `fingerprint` its), at `now`: the backup program not starting is a failure of
-/// each one that didn't fail otherwise.
-pub(super) fn observed(
-    status: &Value,
-    fingerprint: &str,
-    machine: &str,
-    now: u64,
-) -> Vec<Observed> {
-    let program = status["program"].as_str().unwrap_or("");
+/// name, `fingerprint` its). A run that failed for its storage location is no failure of the
+/// copy: the location says that.
+pub(super) fn observed(status: &Value, fingerprint: &str, machine: &str) -> Vec<Observed> {
     status["jobs"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|j| {
             let folder = j["folder"].as_str().filter(|f| !f.is_empty())?;
-            let mut failed_at = j["failed_at"].as_u64().unwrap_or(0);
-            let mut error = if failed_at > 0 {
-                j["last_error"].as_str().unwrap_or("").to_owned()
-            } else {
-                String::new()
+            let failed_at = match j["location_failed"] == true {
+                true => 0,
+                false => j["failed_at"].as_u64().unwrap_or(0),
             };
-            if failed_at == 0 && !program.is_empty() {
-                failed_at = now;
-                error = format!("the backup program: {program}");
-            }
+            let error = match failed_at {
+                0 => String::new(),
+                _ => j["last_error"].as_str().unwrap_or("").to_owned(),
+            };
             Some(Observed {
                 folder: folder.to_owned(),
                 job: j["name"].as_str().unwrap_or("").to_owned(),
@@ -282,35 +279,8 @@ pub(super) struct Said {
 
 const FAILED: &str = "cloud_backup_failed";
 const OVERDUE: &str = "cloud_backup_overdue";
-const SIGN_IN_FAILED: &str = "cloud_backup_sign_in_failed";
 
-/// The sign-in looked at: `broken` why it can't be opened here, if it can't. Said once a
-/// spell.
-fn sign_in_step(rec: &mut Record, broken: Option<&str>) -> Option<Said> {
-    if rec.sign_in_failed == broken.is_some() {
-        return None;
-    }
-    rec.sign_in_failed = broken.is_some();
-    Some(match broken {
-        Some(why) => Said {
-            name: SIGN_IN_FAILED,
-            level: "error",
-            text: format!(
-                "cloud backup: {SIGN_IN_AGAIN} ({why}); nothing is copied from here until \
-                 then, and the machines go on with the plan they hold"
-            ),
-            fields: json!({ "error": why }),
-        },
-        None => Said {
-            name: SIGN_IN_FAILED,
-            level: "ok",
-            text: "cloud backup: the sign-in can be opened again, or isn't needed".into(),
-            fields: json!({ "over": true }),
-        },
-    })
-}
-
-/// Whether a machine's answer says nothing of its copies while the sign-in can't be opened
+/// Whether a machine's answer says nothing of its copies while the location can't be used
 /// here: it holds files the settings copy (`s`) and makes no copy, having no plan (none can
 /// be sent it), not having lost its files.
 fn without_plan(answer: &Value, s: &Settings) -> bool {
@@ -332,6 +302,49 @@ fn let_go(s: &Seen, folder: &str, why: &str, said: &mut Vec<Said>) {
             });
         }
     }
+}
+
+/// The backup of the Site Manager `fingerprint` on `machine` has no storage location to copy
+/// to (`why`), or has one (`None`; also with the backup off: `on` false): said once, and its
+/// end once.
+fn without_location(
+    rec: &mut Record,
+    why: Option<&str>,
+    on: bool,
+    (fingerprint, machine): (&str, &str),
+    now: u64,
+) -> Option<Said> {
+    if rec.no_location == why.is_some() {
+        return None;
+    }
+    rec.no_location = why.is_some();
+    // (Of the whole backup: the last run any copy finished.)
+    let last_ok = rec.copies.values().map(|s| s.last_ok).max().unwrap_or(0);
+    let mut f = json!({"machine": machine, "fingerprint": fingerprint, "job": "",
+        "folder": "", "last_ok": last_ok});
+    let (level, text) = match why {
+        Some(why) => {
+            f["error"] = json!(why);
+            f["failed_at"] = json!(now);
+            f["retry_at"] = json!(0);
+            ("error", format!("cloud backup: nothing is copied: {why}"))
+        }
+        None => {
+            f["over"] = json!(true);
+            if on {
+                ("ok", "cloud backup: it has a storage location".to_owned())
+            } else {
+                f["gone"] = json!(true);
+                ("ok", "cloud backup: the backup is off".to_owned())
+            }
+        }
+    };
+    Some(Said {
+        name: FAILED,
+        level,
+        text,
+        fields: f,
+    })
 }
 
 /// Whether a machine's answer says a restore (not a look) runs there: its copy is held
@@ -608,9 +621,17 @@ impl State {
 
     /// Every few seconds ([`State::cloud_poll`]): what the copies say now, here and on
     /// each machine, looked at ([`step`]); what changed is kept and said as events. `s` the
-    /// settings now, `broken` why their sign-in can't be opened here, if it can't.
+    /// settings now, `broken` why their location can't be used here, if it can't.
     pub(super) fn cloud_watch(&self, s: &Settings, broken: Option<&str>) {
         self.cloud_record();
+        if let Some(why) = broken {
+            // (Said once an outage, by the location, whoever uses it.)
+            let e = idn_rclone::place::told(idn_rclone::place::Trouble::Refused, why);
+            self.storage.here.report_failed(&s.location, &e);
+        }
+        // (One not in the list says nothing.)
+        let listed = self.storage.here.locations().listed(&s.location);
+        let no_location = broken.filter(|_| listed.is_none());
         let now = idn_common::epoch::secs();
         let own = self.authority.ca_fingerprint();
         let devices: Vec<(String, String)> = self
@@ -623,22 +644,25 @@ impl State {
         let mut members: BTreeSet<String> = devices.iter().map(|(fp, _)| fp.clone()).collect();
         members.insert(own.clone());
         let mut wanted = Wanted {
-            // (As set, also when the sign-in can't be opened here: still wanted.)
+            // (As set, also when the location can't be used here: still wanted.)
             folder: s.on.then(|| s.rules.folder.clone()),
             parts: s.parts,
             machines: s.machines.clone(),
         };
         wanted.machines.insert(own.clone(), self.own_folder(s));
+        wanted.machines.retain(|fp, _| self.copies_to(s, fp));
         let host = idn_open_protocol::discovery::hostname();
         // (The copy here is known once it followed the settings: none before that is not
-        // "none made". Nor is one that can't be started without its sign-in.)
+        // "none made". Nor is one that can't be started without its location.)
         let followed = self.cloud.runner.followed();
-        let here = observed(&self.cloud.runner.status(), &own, &host, now);
-        let (said, changed) = {
+        let here = observed(&self.cloud.runner.status(), &own, &host);
+        let (said, changed, to_log) = {
             let mut c = self.cloud.running.lock_ok();
             if c.stopped {
                 return;
             }
+            let logged = std::mem::replace(&mut c.no_location, no_location.is_some());
+            let to_log = no_location.filter(|_| !logged);
             // (Machines' parts no program there has told the folders of.)
             let mut untold: Vec<(String, String)> = Vec::new();
             let mut known: Vec<(String, Vec<Observed>)> = Vec::new();
@@ -668,7 +692,7 @@ impl State {
                     .map(|(_, n)| n.clone())
                     .or_else(|| b["machine"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| fp.clone());
-                let mut makes = observed(b, fp, &name, now);
+                let mut makes = observed(b, fp, &name);
                 drop_empty_library(&mut makes, &m.answer);
                 known.push((fp.clone(), makes));
                 untold.extend(untold_parts(b).into_iter().map(|p| (fp.clone(), p)));
@@ -676,6 +700,13 @@ impl State {
             let rec = c.record.get_or_insert_default();
             let before = rec.clone();
             let mut said = let_go_untold(rec, &untold);
+            said.extend(without_location(
+                rec,
+                no_location,
+                s.on,
+                (own.as_str(), host.as_str()),
+                now,
+            ));
             said.extend(step(
                 rec,
                 &known,
@@ -685,10 +716,12 @@ impl State {
                 now,
                 s.overdue_days,
             ));
-            said.extend(sign_in_step(rec, broken));
             let changed = (*rec != before).then(|| rec.to_json());
-            (said, changed)
+            (said, changed, to_log)
         };
+        if let Some(why) = to_log {
+            self.log_named(&format!("cloud backup: nothing is copied: {why}"));
+        }
         if let Some(v) = changed {
             store_record(&self.dir, &v, self.log_name.as_deref());
         }
@@ -708,7 +741,7 @@ mod tests {
             {"name": "library", "folder": "IDN/library/Stage PC (3fa9c1)", "last_ok": 5},
             {"name": "recordings-desk", "folder": "IDN/recordings-desk/Stage PC (3fa9c1)",
              "last_ok": 5}]});
-        let mut makes = observed(&status, FP, "Stage PC", 9);
+        let mut makes = observed(&status, FP, "Stage PC");
         drop_empty_library(&mut makes, &json!({"has": {"library": true}}));
         assert_eq!(makes.len(), 2);
         drop_empty_library(&mut makes, &json!({}));
@@ -782,11 +815,11 @@ mod tests {
     }
 
     /// A machine's status with its library job, as `idn_cloud::Backup::status` gives it.
-    fn status(last_ok: u64, failed_at: u64, error: &str, program: &str) -> Value {
-        json!({"program": program, "machine": "Stage PC (3fa9c1)", "jobs": [
+    fn status(last_ok: u64, failed_at: u64, error: &str) -> Value {
+        json!({"location": "loc-1", "machine": "Stage PC (3fa9c1)", "jobs": [
             {"name": "library", "folder": FOLDER, "running": false, "last_ok": last_ok,
-                "last_error": error, "failed_at": failed_at, "bytes": 0, "files": 0,
-                "retry_at": 0, "warning": ""}]})
+                "last_error": error, "location_failed": false, "failed_at": failed_at,
+                "bytes": 0, "files": 0, "retry_at": 0, "warning": ""}]})
     }
 
     /// The settings copying the library and recordings into `IDN`.
@@ -799,7 +832,7 @@ mod tests {
     }
 
     fn look(rec: &mut Record, st: &Value, now: u64, days: u32) -> Vec<Said> {
-        let known = vec![(FP.to_owned(), observed(st, FP, "Stage PC", now))];
+        let known = vec![(FP.to_owned(), observed(st, FP, "Stage PC"))];
         step(rec, &known, &members(), &wanted(), true, now, days)
     }
 
@@ -824,16 +857,16 @@ mod tests {
     fn a_failure_said_once_and_its_end_when_it_finishes() {
         let mut rec = Record::default();
         let t = 1_000_000;
-        assert!(look(&mut rec, &status(t - 100, 0, "", ""), t, 2).is_empty());
+        assert!(look(&mut rec, &status(t - 100, 0, ""), t, 2).is_empty());
         // It fails: said, with the reason.
         let said = look(
             &mut rec,
-            &status(t - 100, t + 10, "the remote: 403 Forbidden", ""),
+            &status(t - 100, t + 10, "the location: 403 Forbidden"),
             t + 20,
             2,
         );
         assert_eq!(names(&said), [(FAILED, "error")]);
-        assert_eq!(said[0].fields["error"], "the remote: 403 Forbidden");
+        assert_eq!(said[0].fields["error"], "the location: 403 Forbidden");
         assert_eq!(said[0].fields["folder"], FOLDER);
         assert_eq!(said[0].fields["machine"], "Stage PC");
         assert!(said[0].text.contains("403 Forbidden"), "{}", said[0].text);
@@ -841,27 +874,19 @@ mod tests {
         assert!(
             look(
                 &mut rec,
-                &status(t - 100, t + 80, "the remote: 403 Forbidden", ""),
+                &status(t - 100, t + 80, "the location: 403 Forbidden"),
                 t + 90,
                 2
             )
             .is_empty()
         );
-        assert!(
-            look(
-                &mut rec,
-                &status(t - 100, t + 200, "timed out", ""),
-                t + 210,
-                2
-            )
-            .is_empty()
-        );
+        assert!(look(&mut rec, &status(t - 100, t + 200, "timed out"), t + 210, 2).is_empty());
         assert_eq!(rec.copies[FOLDER].error, "timed out");
         // It finishes: the end said, once.
-        let said = look(&mut rec, &status(t + 300, 0, "", ""), t + 310, 2);
+        let said = look(&mut rec, &status(t + 300, 0, ""), t + 310, 2);
         assert_eq!(names(&said), [(FAILED, "ok")]);
         assert_eq!(said[0].fields["over"], true);
-        assert!(look(&mut rec, &status(t + 300, 0, "", ""), t + 320, 2).is_empty());
+        assert!(look(&mut rec, &status(t + 300, 0, ""), t + 320, 2).is_empty());
         // Its last failure kept for the status.
         let all = rec.copies_json();
         let c = &all[0];
@@ -871,33 +896,54 @@ mod tests {
         );
     }
 
+    /// The location's outage is the location's to say: no copy fails for it, though each
+    /// goes overdue in the end.
     #[test]
-    fn the_backup_program_not_starting_is_a_failure() {
+    fn a_locations_outage_is_no_copys_failure() {
         let mut rec = Record::default();
-        let t = 2_000_000;
-        let said = look(&mut rec, &status(0, 0, "", "rclone didn't start"), t, 2);
-        assert_eq!(names(&said), [(FAILED, "error")]);
-        assert!(
-            said[0].fields["error"]
-                .as_str()
-                .unwrap()
-                .contains("rclone didn't start")
+        let t = 20 * DAY;
+        let mut st = status(t - 100, t + 10, "the location: not reached");
+        st["jobs"][0]["location_failed"] = json!(true);
+        assert!(look(&mut rec, &st, t + 20, 2).is_empty());
+        assert!(!rec.copies[FOLDER].failing);
+        let said = look(&mut rec, &st, t + 2 * DAY, 2);
+        assert_eq!(names(&said), [(OVERDUE, "warning")]);
+    }
+
+    #[test]
+    fn no_location_to_copy_to_is_said_once_and_its_end() {
+        let mut rec = Record::default();
+        let of = (FP, "Stage PC");
+        look(&mut rec, &status(5, 0, ""), 6, 2);
+        assert!(without_location(&mut rec, None, true, of, 7).is_none());
+        let said = without_location(&mut rec, Some(NO_LOCATION), true, of, 8).unwrap();
+        assert_eq!((said.name, said.level), (FAILED, "error"));
+        assert_eq!(
+            said.fields,
+            json!({"machine": "Stage PC", "fingerprint": FP, "job": "", "folder": "",
+                "last_ok": 5, "error": NO_LOCATION, "failed_at": 8, "retry_at": 0})
         );
-        // Still so at the next looks: said once, the record unchanged.
-        let before = rec.clone();
-        assert!(look(&mut rec, &status(0, 0, "", "rclone didn't start"), t + 5, 2).is_empty());
-        assert_eq!(rec, before);
-        let said = look(&mut rec, &status(t + 60, 0, "", ""), t + 70, 2);
-        assert_eq!(names(&said), [(FAILED, "ok")]);
+        // Not again, a restart between or not.
+        let mut rec = Record::from_json(&rec.to_json());
+        assert!(without_location(&mut rec, Some(NO_LOCATION), true, of, 9).is_none());
+        // One set: its end. Turned off: that, too, and `gone`.
+        for on in [true, false] {
+            let said = without_location(&mut rec, None, on, of, 10).unwrap();
+            assert_eq!((said.name, said.level), (FAILED, "ok"));
+            assert_eq!(said.fields["over"], true);
+            assert_eq!(said.fields["gone"] == true, !on);
+            assert!(without_location(&mut rec, None, on, of, 11).is_none());
+            without_location(&mut rec, Some("gone"), true, of, 12).unwrap();
+        }
     }
 
     #[test]
     fn overdue_said_once_a_spell() {
         let mut rec = Record::default();
         let t = 10 * DAY;
-        assert!(look(&mut rec, &status(t - DAY, 0, "", ""), t, 2).is_empty());
+        assert!(look(&mut rec, &status(t - DAY, 0, ""), t, 2).is_empty());
         // Two days after its last finished run: overdue, once.
-        let said = look(&mut rec, &status(t - DAY, 0, "", ""), t + DAY, 2);
+        let said = look(&mut rec, &status(t - DAY, 0, ""), t + DAY, 2);
         assert_eq!(names(&said), [(OVERDUE, "warning")]);
         assert_eq!(said[0].fields["days"], 2);
         assert!(
@@ -905,34 +951,29 @@ mod tests {
             "{}",
             said[0].text
         );
-        assert!(look(&mut rec, &status(t - DAY, 0, "", ""), t + DAY + 60, 2).is_empty());
+        assert!(look(&mut rec, &status(t - DAY, 0, ""), t + DAY + 60, 2).is_empty());
         // A restart: the record read back keeps it said, and the last run.
         let mut back = Record::from_json(&rec.to_json());
         assert_eq!(back, rec);
-        assert!(look(&mut back, &status(0, 0, "", ""), t + DAY + 120, 2).is_empty());
+        assert!(look(&mut back, &status(0, 0, ""), t + DAY + 120, 2).is_empty());
         assert_eq!(back.copies[FOLDER].last_ok, t - DAY);
         // It finishes: over.
-        let said = look(
-            &mut back,
-            &status(t + 2 * DAY, 0, "", ""),
-            t + 2 * DAY + 5,
-            2,
-        );
+        let said = look(&mut back, &status(t + 2 * DAY, 0, ""), t + 2 * DAY + 5, 2);
         assert_eq!(names(&said), [(OVERDUE, "ok")]);
         assert!(said[0].text.ends_with("finished"), "{}", said[0].text);
         // 0: not looked at.
         let mut rec = Record::default();
-        look(&mut rec, &status(1, 0, "", ""), 1, 0);
-        assert!(look(&mut rec, &status(1, 0, "", ""), 100 * DAY, 0).is_empty());
+        look(&mut rec, &status(1, 0, ""), 1, 0);
+        assert!(look(&mut rec, &status(1, 0, ""), 100 * DAY, 0).is_empty());
     }
 
     #[test]
     fn a_copy_that_never_finished_goes_overdue_from_its_start() {
         let mut rec = Record::default();
         let t = 5 * DAY;
-        assert!(look(&mut rec, &status(0, 0, "", ""), t, 3).is_empty());
-        assert!(look(&mut rec, &status(0, 0, "", ""), t + 2 * DAY, 3).is_empty());
-        let said = look(&mut rec, &status(0, 0, "", ""), t + 3 * DAY, 3);
+        assert!(look(&mut rec, &status(0, 0, ""), t, 3).is_empty());
+        assert!(look(&mut rec, &status(0, 0, ""), t + 2 * DAY, 3).is_empty());
+        let said = look(&mut rec, &status(0, 0, ""), t + 3 * DAY, 3);
         assert_eq!(names(&said), [(OVERDUE, "warning")]);
         assert!(said[0].text.contains("since it began"), "{}", said[0].text);
     }
@@ -941,7 +982,7 @@ mod tests {
     fn a_machine_offline_keeps_its_copies_and_one_gone_is_let_go_of() {
         let mut rec = Record::default();
         let t = 20 * DAY;
-        look(&mut rec, &status(t, t + 1, "unreachable", ""), t + 2, 2);
+        look(&mut rec, &status(t, t + 1, "unreachable"), t + 2, 2);
         assert!(rec.copies[FOLDER].failing);
         // Not heard from (offline since a restart): kept, and goes overdue.
         let said = step(&mut rec, &[], &members(), &wanted(), true, t + 2 * DAY, 2);
@@ -962,11 +1003,11 @@ mod tests {
         assert!(rec.copies.is_empty());
         // A machine that left the site; the backup turned off.
         let t = t + 3 * DAY;
-        assert!(look(&mut rec, &status(t, 0, "", ""), t, 2).is_empty());
+        assert!(look(&mut rec, &status(t, 0, ""), t, 2).is_empty());
         assert_eq!(rec.copies.len(), 1);
         assert!(step(&mut rec, &[], &BTreeSet::new(), &wanted(), true, t, 2).is_empty());
         assert!(rec.copies.is_empty());
-        look(&mut rec, &status(t, t + 1, "unreachable", ""), t + 2, 2);
+        look(&mut rec, &status(t, t + 1, "unreachable"), t + 2, 2);
         let said = step(&mut rec, &[], &members(), &wanted(), false, t + 3, 2);
         assert_eq!(names(&said), [(FAILED, "ok")]);
         assert!(
@@ -976,8 +1017,8 @@ mod tests {
         );
         assert!(rec.copies.is_empty());
         // One not heard of for long: let go of; one heard of now never is.
-        look(&mut rec, &status(t, 0, "", ""), t, 0);
-        assert!(look(&mut rec, &status(t, 0, "", ""), t + FORGET_AFTER, 0).is_empty());
+        look(&mut rec, &status(t, 0, ""), t, 0);
+        assert!(look(&mut rec, &status(t, 0, ""), t + FORGET_AFTER, 0).is_empty());
         assert_eq!(rec.copies.len(), 1);
         step(
             &mut rec,
@@ -995,7 +1036,7 @@ mod tests {
     fn a_machine_that_lost_its_files_keeps_its_copy_failing() {
         let mut rec = Record::default();
         let t = 30 * DAY;
-        assert!(look(&mut rec, &status(t - 100, 0, "", ""), t, 2).is_empty());
+        assert!(look(&mut rec, &status(t - 100, 0, ""), t, 2).is_empty());
         // Its library gone (a disk not attached): no job listed, the copy kept, failing
         // with the reason, said once.
         let said = holds_nothing(&mut rec, &wanted(), t + 10, 2);
@@ -1028,11 +1069,11 @@ mod tests {
         // Its files back, the copy listed again (a new copy knows no run of before):
         // still failing until a run finishes.
         let back = t + 2 * DAY;
-        assert!(look(&mut rec, &status(0, 0, "", ""), back, 2).is_empty());
+        assert!(look(&mut rec, &status(0, 0, ""), back, 2).is_empty());
         assert!(!rec.copies[FOLDER].no_files);
         assert!(rec.copies[FOLDER].failing);
         assert_eq!(rec.copies[FOLDER].last_ok, t - 100);
-        let said = look(&mut rec, &status(back + 60, 0, "", ""), back + 70, 2);
+        let said = look(&mut rec, &status(back + 60, 0, ""), back + 70, 2);
         assert_eq!(names(&said), [(FAILED, "ok"), (OVERDUE, "ok")]);
         assert!(said.iter().all(|s| s.fields["over"] == true));
         assert!(said.iter().all(|s| s.fields.get("gone").is_none()));
@@ -1047,7 +1088,7 @@ mod tests {
         assert!(holds_nothing(&mut rec, &wanted(), t, 2).is_empty());
         assert!(rec.copies.is_empty());
         // One that never finished: let go of, as before.
-        assert!(look(&mut rec, &status(0, 0, "", ""), t, 2).is_empty());
+        assert!(look(&mut rec, &status(0, 0, ""), t, 2).is_empty());
         assert!(holds_nothing(&mut rec, &wanted(), t + 5, 2).is_empty());
         assert!(rec.copies.is_empty());
         // One that finished, failing for its files gone: let go of when the settings no
@@ -1070,7 +1111,7 @@ mod tests {
                 ..wanted()
             },
         ] {
-            look(&mut rec, &status(t, 0, "", ""), t + 10, 2);
+            look(&mut rec, &status(t, 0, ""), t + 10, 2);
             let said = holds_nothing(&mut rec, &wanted(), t + 20, 2);
             assert_eq!(names(&said), [(FAILED, "error")]);
             let said = holds_nothing(&mut rec, &w, t + 30, 2);
@@ -1079,7 +1120,7 @@ mod tests {
             assert!(rec.copies.is_empty());
         }
         // Not heard of for long: let go of.
-        look(&mut rec, &status(t, 0, "", ""), t + 10, 0);
+        look(&mut rec, &status(t, 0, ""), t + 10, 0);
         holds_nothing(&mut rec, &wanted(), t + 20, 0);
         assert_eq!(rec.copies.len(), 1);
         let said = holds_nothing(&mut rec, &wanted(), t + 10 + FORGET_AFTER, 0);
@@ -1092,25 +1133,8 @@ mod tests {
         assert!(rec.copies.is_empty());
     }
 
-    #[test]
-    fn a_sign_in_that_cant_be_opened_is_said_once_and_its_end() {
-        let mut rec = Record::default();
-        assert_eq!(sign_in_step(&mut rec, None), None);
-        let said = sign_in_step(&mut rec, Some("another machine's key")).unwrap();
-        assert_eq!((said.name, said.level), (SIGN_IN_FAILED, "error"));
-        assert_eq!(said.fields["error"], "another machine's key");
-        assert!(said.text.contains("set the remote again"), "{}", said.text);
-        assert_eq!(sign_in_step(&mut rec, Some("another machine's key")), None);
-        // Kept over a restart: not said again.
-        let mut rec = Record::from_json(&rec.to_json());
-        assert_eq!(sign_in_step(&mut rec, Some("another machine's key")), None);
-        let said = sign_in_step(&mut rec, None).unwrap();
-        assert_eq!(names(&[said]), [(SIGN_IN_FAILED, "ok")]);
-        assert_eq!(sign_in_step(&mut rec, None), None);
-    }
-
     /// A machine that holds files and makes no copy has no plan: none can be sent it while
-    /// the sign-in can't be opened, and its files aren't gone.
+    /// the location can't be used here, and its files aren't gone.
     #[test]
     fn a_machine_without_a_plan_has_not_lost_its_files() {
         let s = Settings::default();

@@ -138,20 +138,24 @@ fn recordings_only_in_the_allowed_folders() {
     let other = idn_common::testing::TempDir::new("switcher-rec-out");
     let roots = vec![root.to_path_buf()];
     let inside = root.join("service.mp4");
-    let p = recording_path(&inside.to_string_lossy(), &roots).unwrap();
+    let p = recording_path(&inside.to_string_lossy(), None, &roots).unwrap();
     assert_eq!(p.file_name().unwrap(), "service.mp4");
     std::fs::write(&p, b"x").unwrap();
-    let again = recording_path(&inside.to_string_lossy(), &roots).unwrap();
+    let again = recording_path(&inside.to_string_lossy(), None, &roots).unwrap();
     assert_eq!(again.file_name().unwrap(), "service (2).mp4");
-    let e = recording_path(&other.join("x.mp4").to_string_lossy(), &roots).unwrap_err();
+    let e = recording_path(&other.join("x.mp4").to_string_lossy(), None, &roots).unwrap_err();
     assert!(e.contains("not in the switcher's"), "{e}");
     let up = root
         .join("..")
         .join(other.file_name().unwrap())
         .join("x.mp4");
-    assert!(recording_path(&up.to_string_lossy(), &roots).is_err());
-    assert!(recording_path("/", &roots).is_err());
-    assert!(recording_path(" ", &roots).is_err());
+    assert!(recording_path(&up.to_string_lossy(), None, &roots).is_err());
+    assert!(recording_path("/", None, &roots).is_err());
+    assert!(recording_path(" ", None, &roots).is_err());
+    // A name alone, or with a folder below, goes in the recordings folder, made for it.
+    let set = root.join("set");
+    let p = recording_path("sunday/late.mkv", Some(&set), &roots).unwrap();
+    assert!(p.ends_with("set/sunday/late.mkv") && p.parent().unwrap().is_dir());
 }
 
 /// The settings that say where the switcher connects (destinations, Planning Center):

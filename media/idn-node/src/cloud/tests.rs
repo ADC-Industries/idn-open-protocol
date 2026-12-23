@@ -1,6 +1,10 @@
 use super::*;
+use idn_cloud::Location;
 use idn_common::testing::{TempDir, wait_for};
 use std::time::Duration;
+
+/// The id of the location the tests copy to.
+const DEST: &str = "loc-dest";
 
 /// The most a test waits for something.
 const WAIT: Duration = Duration::from_secs(60);
@@ -35,11 +39,35 @@ impl Machine {
         self.d.join("node")
     }
 
-    /// A plan to `dest`, all day, at `limit`.
+    /// The folder `dest` as the site's storage location `dest`, with the limit `limit`.
+    fn location(&self, limit: &str) -> Value {
+        json!({"id": DEST, "name": "Dest", "limit": limit, "scope": "machine", "machine": "fp",
+            "remote": {"kind": "folder", "path": self.d.join("dest").to_string_lossy()}})
+    }
+
+    /// The Site Manager sends this machine the location, at `limit`.
+    fn has_location(&self, limit: &str) {
+        let l = Location::from_json(&self.location(limit)).unwrap();
+        let locations = self.cloud.here.storage.locations();
+        locations.take_site("site", vec![l], &[]).unwrap();
+    }
+
+    /// A plan to that location, all day, which is here at `limit`.
     fn plan(&self, limit: &str) -> Value {
-        json!({"remote": {"kind": "folder", "path": self.d.join("dest").to_string_lossy()},
-            "folder": "IDN", "machine": "box", "from_hour": 0, "to_hour": 0,
-            "limit": limit})
+        self.has_location(limit);
+        self.plan_only()
+    }
+
+    fn plan_only(&self) -> Value {
+        json!({"location": DEST, "folder": "IDN", "machine": "box", "from_hour": 0,
+            "to_hour": 0})
+    }
+
+    /// The same with the location whole in it, which this machine doesn't have.
+    fn whole_plan(&self) -> Value {
+        let mut p = self.plan_only();
+        p["at"] = self.location("");
+        p
     }
 
     fn send(&self, v: Value) -> Result<Value, String> {
@@ -210,21 +238,33 @@ fn the_plan_goes_with_the_site() {
     assert!(a["backup"].is_null() && !file.exists(), "{a}");
 }
 
-/// A plan kept here that can't be opened is said, with nothing of the sign-in.
+/// A plan kept here whose location isn't here (yet) is said, and followed once it comes; its
+/// location is in use while the plan is kept.
 #[test]
-fn a_plan_that_cant_be_opened_is_said() {
+fn a_plan_waits_for_its_location() {
     let m = Machine::new("idn-node-cloud-broken");
+    put(&m.state(), "media/song.mp4", b"x");
     let a = m.send(json!({"status": true})).unwrap();
     assert_eq!(a["plan_error"], "");
-    let keep = json!({"sealed": "bm90IHNlYWxlZA==", "library": true, "site": "site"});
-    std::fs::write(m.state().join(PLAN_FILE), keep.to_string()).unwrap();
-    let a = m.send(json!({"status": true})).unwrap();
+    let a = m
+        .send(json!({"plan": m.plan_only(), "library": true}))
+        .unwrap();
     let why = a["plan_error"].as_str().unwrap();
-    assert!(!why.is_empty() && !why.contains("bm90"), "{why}");
+    assert!(why.contains(DEST) && a["backup"].is_null(), "{a}");
     let e = m
         .send(json!({"restore": {"do": "look", "job": "library"}}))
         .unwrap_err();
     assert!(e.contains("the plan kept here"), "{e}");
+    let used = || m.cloud.here.storage.used_by(DEST);
+    assert_eq!(used(), [USE]);
+    m.cloud.begin(false);
+    m.has_location("");
+    wait_for("the copy", WAIT, || {
+        read(&m.copy("library"), "song.mp4").is_some()
+    });
+    assert!(m.cloud.here.storage.remove(DEST, &[]).is_err(), "in use");
+    m.cloud.forget_plan();
+    assert!(used().is_empty());
 }
 
 /// A machine that holds nothing and was sent no plan to keep restores with the one that
@@ -235,7 +275,7 @@ fn a_new_machine_restores_with_the_plan_it_is_handed() {
     let rec = m.d.join("not/there/rec");
     put(&m.copy("recordings-desk"), "a.txt", b"one");
     let look = json!({"restore": {"do": "look", "job": "recordings-desk", "as_of": null,
-        "plan": m.plan("")}});
+        "plan": m.whole_plan()}});
     // Nobody said where the desk's recordings go here: not guessed.
     let e = m.send(look.clone()).unwrap_err();
     assert!(e.contains("start the program"), "{e}");
@@ -247,7 +287,7 @@ fn a_new_machine_restores_with_the_plan_it_is_handed() {
     assert!(!rec.exists(), "a look makes nothing");
     m.send(
         json!({"restore": {"do": "start", "job": "recordings-desk", "mode": "merge",
-        "as_of": null, "plan": m.plan("")}}),
+        "as_of": null, "plan": m.whole_plan()}}),
     )
     .unwrap();
     let last = m.restored();
@@ -334,4 +374,81 @@ fn the_first_answer_after_a_start_is_of_the_kept_plan() {
         .unwrap();
     assert!(job_names(&a).contains(&"library".to_owned()), "{a}");
     again.stop();
+}
+
+/// A program on a machine with no site lists what a destination holds, and restores the
+/// folder of a program that has not run here yet into the one it names.
+#[test]
+fn a_machine_with_no_site_restores_from_a_destination_it_is_given() {
+    let m = Machine::new("idn-node-cloud-here-asked");
+    let copy = m.d.join("dest/IDN/settings-desk/Old PC (aa11bb)/current");
+    put(&copy, "desk.json", b"{}");
+    let ask = |more: Value| {
+        let mut v = json!({"remote": {"kind": "folder",
+            "path": m.d.join("dest").to_string_lossy()}});
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        m.cloud.here_asked(&v, false)
+    };
+    ask(json!({"op": "sources"})).unwrap();
+    let state = || m.cloud.here_asked(&json!({"op": "state"}), false).unwrap();
+    wait_for("the list", WAIT, || state()["sources"]["running"].is_null());
+    let c = state()["sources"]["last"]["copies"][0].clone();
+    assert_eq!(c["machine"], "Old PC (aa11bb)", "{c}");
+    assert_eq!(c["kind"], "settings");
+    let to = m.d.join("new/settings");
+    let start = |more: Value| {
+        let mut v = json!({"op": "start", "job": "settings-desk", "mode": "merge",
+            "from": "Old PC (aa11bb)", "keep_free": 0});
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        ask(v)
+    };
+    let e = start(json!({})).unwrap_err();
+    assert!(e.contains("(to)"), "{e}");
+    assert!(start(json!({"to": m.state().join("x")})).is_err());
+    assert!(start(json!({"to": to, "from": ""})).is_err());
+    start(json!({ "to": to })).unwrap();
+    let last = m.restored();
+    assert_eq!(last["error"], "", "{last}");
+    assert_eq!(read(&to, "desk.json").as_deref(), Some("{}"));
+    // A Site Manager names no folder here; nothing is put first with no library's restore.
+    let e = m
+        .send(
+            json!({"restore": {"do": "look", "job": "settings-desk", "to": to,
+            "plan": m.plan("")}}),
+        )
+        .unwrap_err();
+    assert!(e.contains("to:"), "{e}");
+    assert!(m.send(json!({"restore_first": {"items": ["a"]}})).is_err());
+    assert!(m.cloud.here_asked(&json!({"op": "go"}), false).is_err());
+}
+
+/// A program names no raw rclone remote, and puts none of a recovery file's locations into
+/// the list while that is the site's.
+#[test]
+fn a_program_names_no_raw_remote_and_keeps_nothing_in_a_site() {
+    let m = Machine::new("idn-node-cloud-here-refused");
+    for op in ["sources", "preview", "start"] {
+        let v = json!({"op": op, "job": "settings-desk", "mode": "merge", "from": "x",
+            "remote": {"kind": "rclone", "fs": ":sftp,host=h,user=u,pass=raw-pass-1:x"}});
+        let e = m.cloud.here_asked(&v, false).unwrap_err();
+        assert!(e.contains("raw rclone") && !e.contains("raw-pass-1"), "{e}");
+    }
+    let old = Storage::at(&m.d.join("old"));
+    let l = Location::from_json(&m.location("")).unwrap();
+    old.locations().add(l).unwrap();
+    let file = idn_storage::recovery::export(old.locations(), "a long passphrase").unwrap();
+    let v = json!({"op": "sources", "recovery": idn_common::text::base64(&file),
+        "passphrase": "a long passphrase", "keep": true});
+    let e = m.cloud.here_asked(&v, true).unwrap_err();
+    assert!(e.starts_with("keep:"), "{e}");
+    assert!(m.cloud.here.storage.locations().is_empty());
+    m.cloud.here_asked(&v, false).unwrap();
+    wait_for("the list", WAIT, || {
+        m.cloud.runner.sources_state()["running"].is_null()
+    });
+    assert_eq!(m.cloud.here.storage.locations().list().len(), 1);
 }

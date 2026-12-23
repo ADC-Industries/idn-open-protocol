@@ -1,6 +1,6 @@
 [package]
 name = "idn-rclone"
-description = "rclone as IDN uses it (shipped with IDN, run as its own program): the pinned program, its remote-control API, destinations and their sign-ins, a Google Drive or an SMB share served as an S3 store; and the one way to every place files go (a folder and an S3 store by its own code, the others through rclone)"
+description = "rclone as IDN uses it (shipped with IDN, run as its own program): the pinned program, its remote-control API, destinations and their sign-ins; and the one way to every place files go (a folder and an S3 store by its own code, the others through rclone)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
 version.workspace = true
@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
-# (A destination served as an S3 store on this machine, and the client that reaches it.)
+# (An S3 store reached directly.)
 idn-s3 = { path = "../idn-s3" }
 # (rclone's remote-control API over HTTP on this machine.)
 idn-web = { path = "../idn-web", features = ["http-client"] }

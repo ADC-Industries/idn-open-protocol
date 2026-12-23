@@ -44,6 +44,15 @@ pub struct Asked {
     pub machine: String,
     /// As of the end of this day (`YYYY-MM-DD`); `None`: the copy as it is now.
     pub as_of: Option<String>,
+    /// The machine's folder in the destination the copy is read from, as
+    /// [`crate::sources::list`] names it: another machine's, whose place this one takes
+    /// (""; the default: its own).
+    pub from: String,
+    /// The folder here a program's copy is restored into, for a program that has not run
+    /// on this machine yet and so not said where its folder is ("" the one it said).
+    pub to: String,
+    /// Bytes left free on the disk here (`None`: [`crate::Timing::keep_free`]).
+    pub keep_free: Option<u64>,
 }
 
 /// Whether `s` is a day written `YYYY-MM-DD`.
@@ -57,9 +66,22 @@ fn day_ok(s: &str) -> bool {
         && crate::backup::days_since_1970(s).is_some()
 }
 
+/// The library's items named in `v`'s `"items"` (their ids).
+pub fn items(v: &Value) -> Result<Vec<String>, String> {
+    v["items"]
+        .as_array()
+        .and_then(|l| {
+            l.iter()
+                .map(|i| i.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| "items: the items' ids, those to come first".into())
+}
+
 impl Asked {
     /// `{"do": "look" | "start" | "stop", "job", "machine"?, "mode"? (a start's: "merge" |
-    /// "replace"), "as_of"? (a day; `null` or "": as it is now)}`.
+    /// "replace"), "as_of"? (a day; `null` or "": as it is now), "from"? (another machine's
+    /// folder in the destination), "to"? (a full path), "keep_free"? (bytes)}`.
     pub fn parse(v: &Value) -> Result<Asked, String> {
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         let act = match text("do").as_str() {
@@ -81,22 +103,45 @@ impl Asked {
         if job.is_empty() && act != Act::Stop {
             return Err("job: the copy to restore (site, library, recordings-…)".into());
         }
+        let from = text("from");
+        if !from.is_empty() && !crate::backup::folder_name_ok(&from) {
+            return Err("from: a machine's folder's name in the remote".into());
+        }
+        let keep_free = match &v["keep_free"] {
+            Value::Null => None,
+            n => Some(
+                n.as_u64()
+                    .ok_or("keep_free: bytes left free on the disk here")?,
+            ),
+        };
         Ok(Asked {
             act,
             job,
             machine: text("machine"),
             as_of,
+            from,
+            to: text("to"),
+            keep_free,
         })
     }
 
     /// As [`Asked::parse`] reads it, the machine left out (it is sent to that one).
     pub fn to_json(&self) -> Value {
-        match self.act {
+        let mut v = match self.act {
             Act::Look => json!({"do": "look", "job": self.job, "as_of": self.as_of}),
             Act::Start(m) => json!({"do": "start", "job": self.job, "mode": m.name(),
                 "as_of": self.as_of}),
-            Act::Stop => json!({"do": "stop"}),
+            Act::Stop => return json!({"do": "stop"}),
+        };
+        for (k, x) in [("from", &self.from), ("to", &self.to)] {
+            if !x.is_empty() {
+                v[k] = json!(x);
+            }
         }
+        if let Some(n) = self.keep_free {
+            v["keep_free"] = json!(n);
+        }
+        v
     }
 }
 
@@ -146,6 +191,13 @@ mod tests {
             let a = Asked::parse(&json!({"do": "look", "job": "site", "as_of": now})).unwrap();
             assert_eq!((a.act, a.as_of), (Act::Look, None));
         }
+        // Another machine's copy, into a folder said, sent on as asked.
+        let a = Asked::parse(&json!({"do": "look", "job": "settings-desk",
+            "from": "Old PC (aa11bb)", "to": "/srv/desk", "keep_free": 5}))
+        .unwrap();
+        assert_eq!(Asked::parse(&a.to_json()), Ok(a));
+        let e = refused(json!({"do": "look", "job": "library", "from": "../x"}));
+        assert!(e.starts_with("from:"), "{e}");
         let stop = Asked::parse(&json!({"do": "stop"})).unwrap();
         assert_eq!(stop.to_json(), json!({"do": "stop"}));
     }

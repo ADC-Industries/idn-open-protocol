@@ -1,10 +1,10 @@
 //! Recordings in the archive: a recording's sound files (its tracks, and any other sound
 //! in its folder) go to the bucket, each under the recording's key as
-//! `PREFIX/LIBRARY/PATH (ID)/FILE`, checked as an item's file is; what stays in its folder
+//! `LIBRARY/PATH (ID)/FILE`, checked as an item's file is; what stays in its folder
 //! (its manifest, markers, waveforms, edit lists, mix versions, thumbnail) keeps it listed
 //! and drawn, with its facts as they were when it was archived. Never one in use.
 
-use super::{ARCHIVE_DIR, ArchiveSettings, Bucket, Busy, JobError, keep_rate, object_type, said};
+use super::{ARCHIVE_DIR, ArchiveSettings, Bucket, Busy, JobError, Pace, object_type, said};
 use crate::META_DIR;
 use crate::index::{self, Archived, ArchivedFile, Entry};
 use crate::recording as rec;
@@ -86,7 +86,6 @@ impl LibraryServer {
         want: &Entry,
         dir: &Path,
         key: &str,
-        set: &ArchiveSettings,
         bucket: &Arc<dyn Bucket>,
         stop: &AtomicBool,
     ) -> Result<(), JobError> {
@@ -123,7 +122,7 @@ impl LibraryServer {
         }
         let total: u64 = files.iter().map(|f| f.size).sum();
         // Sent one after the other, the progress over all of them.
-        let start = Instant::now();
+        let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
         let mut told = Instant::now();
         let mut before = 0u64;
         for (i, f) in files.iter().enumerate() {
@@ -131,9 +130,10 @@ impl LibraryServer {
             let with = PutAs {
                 modified: None,
                 content_type: object_type(&f.file),
+                ..Default::default()
             };
+            let mut pace = Pace::sending(bucket.as_ref());
             let sent = bucket.put(&k, &dir.join(&f.file), with, &mut |done, _| {
-                keep_rate(set.rate, before + done, start);
                 self.progress(
                     "archive_progress",
                     &want.id,
@@ -141,7 +141,7 @@ impl LibraryServer {
                     total,
                     &mut told,
                 );
-                !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
+                pace.keep(done, &go_on)
             });
             if let Err(e) = sent {
                 let e = JobError::of(&e);
@@ -232,7 +232,7 @@ impl LibraryServer {
             .join(ARCHIVE_DIR)
             .join("restore")
             .join(&want.id);
-        let start = Instant::now();
+        let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
         let mut told = Instant::now();
         let mut before = 0u64;
         let sha_ok = |p: &Path, f: &ArchivedFile| {
@@ -247,8 +247,8 @@ impl LibraryServer {
             // (Fetched whole by an earlier try: only checked again.)
             let fetched = std::fs::metadata(&tmp).is_ok_and(|m| m.len() == f.size);
             if !fetched {
+                let mut pace = Pace::fetching(bucket.as_ref(), &tmp);
                 let got = bucket.fetch(&format!("{}/{}", a.key, f.file), &tmp, &mut |done, _| {
-                    keep_rate(set.rate, before + done, start);
                     self.progress(
                         "restore_progress",
                         &want.id,
@@ -256,7 +256,7 @@ impl LibraryServer {
                         total,
                         &mut told,
                     );
-                    !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
+                    pace.keep(done, &go_on)
                 });
                 match got {
                     Ok(true) => {}

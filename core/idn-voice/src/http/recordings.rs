@@ -1,8 +1,9 @@
 //! Recordings over HTTP (§V.7, §V.10): the list with its filters, a recording's sound as
 //! an Ogg Opus file any player takes (or its packets as stored), its waveform and loudness,
-//! protecting it from removal, who listened to it, a recording removed, and a time range
-//! exported as one file. Administrators and the site's program only. A recording's sound
-//! is read from disk, else from the site's bucket once it was sent there.
+//! protecting it from removal, who listened to it, a recording removed, and those of a time
+//! range (or named by their ids) exported as one file. Administrators and the site's
+//! program only. A recording's sound is read from disk, else from the site's bucket once it
+//! was sent there.
 
 use super::{admin, asked_here, bad, err, not_here};
 use crate::Voice;
@@ -612,9 +613,11 @@ fn send_sound(
 #[derive(Deserialize)]
 #[cfg_attr(not(feature = "opus"), allow(dead_code))]
 pub(super) struct ExportBody {
+    /// The recordings by their ids, in place of a range and its filters.
+    ids: Option<Vec<u64>>,
     /// The talks that started from `since_ms` until before `until_ms`.
-    since_ms: i64,
-    until_ms: i64,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
     /// One channel's (its id or name), else every channel's and every call's.
     channel: Option<Value>,
     /// One talker's: a key (`driver:…`, `handset:…`, `person:…`) or a user's name.
@@ -631,6 +634,67 @@ pub(super) struct ExportBody {
     packed_gap_ms: Option<u64>,
 }
 
+/// The recordings an export is asked for.
+#[cfg(feature = "opus")]
+#[derive(Debug, PartialEq)]
+enum Wanted {
+    /// By their ids, each once.
+    Ids(Vec<u64>),
+    /// Those of a time range (since, until).
+    Range(i64, i64),
+}
+
+#[cfg(feature = "opus")]
+impl ExportBody {
+    /// What it asks for, `most` ids at most; `Err`: why it is refused.
+    fn wanted(&self, most: usize) -> Result<Wanted, String> {
+        let Some(ids) = &self.ids else {
+            return match (self.since_ms, self.until_ms) {
+                (Some(since), Some(until)) if until > since => Ok(Wanted::Range(since, until)),
+                (Some(_), Some(_)) => Err("until_ms: after since_ms".into()),
+                _ => Err("ids, or a time range: since_ms and until_ms".into()),
+            };
+        };
+        if self.since_ms.is_some() || self.until_ms.is_some() {
+            return Err("ids or a time range (since_ms, until_ms), not both".into());
+        }
+        let given = |f: &Option<String>| f.as_deref().is_some_and(|f| !f.trim().is_empty());
+        let channel = match &self.channel {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(_) => true,
+        };
+        if channel || given(&self.from_id) || given(&self.handset) {
+            return Err("channel, from_id and handset go with a time range, not with ids".into());
+        }
+        if ids.is_empty() || ids.len() > most {
+            return Err(format!("ids: 1 to {most} recordings"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        Ok(Wanted::Ids(
+            ids.iter().copied().filter(|id| seen.insert(*id)).collect(),
+        ))
+    }
+}
+
+/// The ids no recording has, for the message: the first few of them, and how many more.
+#[cfg(feature = "opus")]
+fn no_such(ids: &[u64]) -> String {
+    let (named, more) = ids.split_at(ids.len().min(UNKNOWN_NAMED));
+    let named: Vec<String> = named.iter().map(u64::to_string).collect();
+    let mut out = format!("no such recording: {}", named.join(", "));
+    if !more.is_empty() {
+        out += &format!(" and {} more", more.len());
+    }
+    out
+}
+
+/// Ids of unknown recordings a refusal names at most.
+#[cfg(feature = "opus")]
+const UNKNOWN_NAMED: usize = 5;
+/// Ids an export's audit record lists at most (`ids_more` counts the rest).
+#[cfg(feature = "opus")]
+const AUDIT_IDS_MAX: usize = 100;
 /// Talks one export takes at most.
 #[cfg(feature = "opus")]
 const EXPORT_CLIPS_MAX: usize = 100_000;
@@ -641,9 +705,11 @@ const PACKED_GAP_DEFAULT: u64 = 250;
 const PACKED_GAP_MAX: u64 = 60_000;
 
 /// `POST BASE/api/recordings/export`: the talks of a time range (one channel's, talker's
-/// or handset's, when asked) as one WAV or Ogg Opus file, a chapter for each talk, audited.
-/// 400 for an ask that doesn't hold; 404 when no talk is in it; 413 for a range or a sound
-/// longer than the server makes at once ([`crate::VoiceConfig::export_max_range`],
+/// or handset's, when asked), or the recordings named by `ids`
+/// ([`crate::VoiceConfig::export_max_ids`] at most), as one WAV or Ogg Opus file, a
+/// chapter for each talk, audited. 400 for an ask that doesn't hold; 404 when no talk is
+/// in it, or an id is no recording's; 413 for a range or a sound longer than the server
+/// makes at once ([`crate::VoiceConfig::export_max_range`],
 /// [`crate::VoiceConfig::export_max_sound`]); 429 while another export is being made; 501
 /// on a server built without Opus.
 pub(super) async fn export(
@@ -722,11 +788,14 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
     if gap > PACKED_GAP_MAX {
         return bad(format!("packed_gap_ms: 0 to {PACKED_GAP_MAX}"));
     }
-    if b.until_ms <= b.since_ms {
-        return bad("until_ms: after since_ms");
-    }
+    let wanted = match b.wanted(v.cfg.export_max_ids) {
+        Ok(w) => w,
+        Err(e) => return bad(e),
+    };
     let range_most = v.cfg.export_max_range;
-    if (b.until_ms - b.since_ms) as u128 > range_most.as_millis() {
+    if let Wanted::Range(since, until) = wanted
+        && u128::from(until.abs_diff(since)) > range_most.as_millis()
+    {
         return err(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
@@ -755,10 +824,18 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
         range_db: s.export_range_db as f32,
         ceiling_db: s.export_ceiling_db as f32,
     };
-    let one_copy = channel.is_none();
+    // (Recordings named by their ids are all taken, two of one talk too.)
+    let one_copy = channel.is_none() && matches!(wanted, Wanted::Range(..));
+    let audit_ids = match &wanted {
+        Wanted::Ids(ids) => Some((
+            ids[..ids.len().min(AUDIT_IDS_MAX)].to_vec(),
+            ids.len().saturating_sub(AUDIT_IDS_MAX),
+        )),
+        Wanted::Range(..) => None,
+    };
     let q = ListQuery {
-        since_ms: Some(b.since_ms),
-        until_ms: Some(b.until_ms),
+        since_ms: b.since_ms,
+        until_ms: b.until_ms,
         channel,
         from_id: b.from_id.clone(),
         handset: b.handset.clone(),
@@ -776,17 +853,41 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
     // gone first.)
     let made = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
         let fail = |status: StatusCode, e: String| (status, e);
-        let (mut pick, keep) = pick_of(&v2, &q).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
-        pick.limit = EXPORT_CLIPS_MAX;
-        pick.newest_first = false;
-        let clips = v2
-            .hub
-            .store
-            .transmissions(&pick, keep)
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if clips.is_empty() {
-            return Err(fail(StatusCode::NOT_FOUND, "no recordings in that range".into()));
-        }
+        let five = |e: io::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let (clips, (from, until), shorter) = match &wanted {
+            Wanted::Range(since, until) => {
+                let (mut pick, keep) =
+                    pick_of(&v2, &q).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+                pick.limit = EXPORT_CLIPS_MAX;
+                pick.newest_first = false;
+                let clips = v2.hub.store.transmissions(&pick, keep).map_err(five)?;
+                if clips.is_empty() {
+                    return Err(fail(
+                        StatusCode::NOT_FOUND,
+                        "no recordings in that range".into(),
+                    ));
+                }
+                (
+                    clips,
+                    (*since, *until),
+                    "a shorter range, one channel, or packed",
+                )
+            }
+            Wanted::Ids(ids) => {
+                let (mut clips, mut unknown) = (Vec::with_capacity(ids.len()), Vec::new());
+                for &id in ids {
+                    match v2.hub.store.transmission(id).map_err(five)? {
+                        Some(t) => clips.push(t),
+                        None => unknown.push(id),
+                    }
+                }
+                if !unknown.is_empty() {
+                    return Err(fail(StatusCode::NOT_FOUND, no_such(&unknown)));
+                }
+                let ends = ex::ends(&clips).unwrap_or_default();
+                (clips, ends, "fewer recordings, or packed")
+            }
+        };
         let names: std::collections::BTreeMap<u32, String> = v2
             .hub
             .channels()
@@ -800,7 +901,7 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
             return Err(fail(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!(
-                    "the sound would be longer than this server exports at once ({}): ask for a shorter range, one channel, or packed",
+                    "the sound would be longer than this server exports at once ({}): ask for {shorter}",
                     span(sound_most)
                 ),
             ));
@@ -815,10 +916,10 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let file = std::fs::File::open(&tmp.0)
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok((tmp, file, done, slot))
+        Ok((tmp, file, done, slot, ex::file_name(from, until, format)))
     })
     .await;
-    let (tmp, file, done, slot) = match made {
+    let (tmp, file, done, slot, name) = match made {
         Ok(Ok(x)) => x,
         Ok(Err((status, e))) => return err(status, e),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -829,22 +930,22 @@ async fn export_now(v: Voice, who: String, b: ExportBody) -> Response {
         Mode::Real => "real",
         Mode::Packed => "packed",
     };
-    v.hub.host.audit(
-        &who,
-        "voice.recording.export",
-        json!({
-            "since_ms": b.since_ms, "until_ms": b.until_ms, "channel": b.channel,
-            "from_id": b.from_id, "handset": b.handset, "format": format.extension(),
-            "mode": mode_name,
-            "clips": done.clips, "missing": done.missing, "duration_ms": ms,
-        }),
-    );
+    let mut detail = json!({
+        "since_ms": b.since_ms, "until_ms": b.until_ms, "channel": b.channel,
+        "from_id": b.from_id, "handset": b.handset, "format": format.extension(),
+        "mode": mode_name,
+        "clips": done.clips, "missing": done.missing, "duration_ms": ms,
+    });
+    if let Some((ids, more)) = audit_ids {
+        detail["ids"] = json!(ids);
+        detail["ids_more"] = json!(more);
+    }
+    v.hub.host.audit(&who, "voice.recording.export", detail);
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(AHEAD);
     tokio::task::spawn_blocking(move || send_file(file, tmp, slot, &tx));
     let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|c| (c, rx))
     }));
-    let name = ex::file_name(b.since_ms, b.until_ms, format);
     let mut r = (
         [
             (header::CONTENT_TYPE, format.content_type().to_owned()),
@@ -898,4 +999,53 @@ fn send_file(
     drop(file);
     drop(tmp);
     drop(slot);
+}
+
+#[cfg(all(test, feature = "opus"))]
+mod tests {
+    use super::*;
+
+    fn wanted(body: Value, most: usize) -> Result<Wanted, String> {
+        serde_json::from_value::<ExportBody>(body)
+            .unwrap()
+            .wanted(most)
+    }
+
+    /// Ids or a range, one of them; no filters with ids; each id once.
+    #[test]
+    fn an_export_is_of_ids_or_a_range() {
+        assert_eq!(
+            wanted(json!({"since_ms": 1, "until_ms": 5}), 3),
+            Ok(Wanted::Range(1, 5))
+        );
+        assert_eq!(
+            wanted(json!({"ids": [7, 3, 7], "channel": null, "handset": ""}), 3),
+            Ok(Wanted::Ids(vec![7, 3]))
+        );
+        for (body, why) in [
+            (json!({}), "ids, or a time range"),
+            (json!({"since_ms": 1}), "ids, or a time range"),
+            (json!({"since_ms": 5, "until_ms": 5}), "after since_ms"),
+            (json!({"ids": [1], "since_ms": 1}), "not both"),
+            (json!({"ids": [1], "until_ms": 1}), "not both"),
+            (json!({"ids": []}), "1 to 3"),
+            (json!({"ids": [1, 2, 3, 4]}), "1 to 3"),
+            (json!({"ids": [1], "channel": 2}), "not with ids"),
+            (json!({"ids": [1], "from_id": "ann"}), "not with ids"),
+            (json!({"ids": [1], "handset": "Truck 3"}), "not with ids"),
+        ] {
+            let e = wanted(body.clone(), 3).unwrap_err();
+            assert!(e.contains(why), "{body}: {e}");
+        }
+    }
+
+    /// A few of the unknown ids are named, the rest counted.
+    #[test]
+    fn unknown_ids_are_named() {
+        assert_eq!(no_such(&[4, 9]), "no such recording: 4, 9");
+        assert_eq!(
+            no_such(&[1, 2, 3, 4, 5, 6, 7]),
+            "no such recording: 1, 2, 3, 4, 5 and 2 more"
+        );
+    }
 }

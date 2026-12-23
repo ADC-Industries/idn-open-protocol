@@ -1,8 +1,8 @@
-//! The SOS button (§V.13.7): a handset's alert, sent to dispatch until one acknowledges
-//! it.
+//! The SOS button (§V.13.7): an alert from a handset, or from a person the site's program
+//! signed in, sent to dispatch until it is acknowledged.
 
-use super::{Hub, Sid, State, is_dispatch, now_ms, send};
-use crate::store::SosRecord;
+use super::{Hub, Sid, State, Who, is_dispatch, now_ms, send};
+use crate::store::{SosFrom, SosRecord};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -12,12 +12,11 @@ pub(crate) struct Alert {
     id: u64,
     /// Its number in the store's SOS log, which keeps it after it is acknowledged.
     log: u64,
-    handset_id: String,
-    handset: String,
+    /// The handset or the person it came from.
+    raised: SosFrom,
     from: String,
-    /// Who pressed it, for good (`driver:…` or `handset:…`).
+    /// Who pressed it, for good (`driver:…`, `handset:…` or `person:…`).
     from_id: Option<String>,
-    driver: Option<String>,
     first_ms: i64,
     time_ms: i64,
     position: Option<Value>,
@@ -37,11 +36,9 @@ impl Alert {
         Alert {
             id: r.alert,
             log: r.key,
-            handset_id: r.handset_id.clone(),
-            handset: r.handset.clone(),
+            raised: r.raised.clone(),
             from: r.from.clone(),
             from_id: r.from_id.clone(),
-            driver: r.driver.clone(),
             first_ms: r.first_ms,
             time_ms: r.time_ms,
             position: r.position.clone(),
@@ -60,12 +57,19 @@ impl Alert {
         self.id = id;
     }
 
+    /// Its `handset` `{id, name}` or its `person` `{id, name, key}`, the other null.
     pub fn json(&self) -> Value {
+        let (handset, person) = raised_json(&self.raised);
+        let driver = match &self.raised {
+            SosFrom::Handset { driver, .. } => driver.as_deref(),
+            SosFrom::Person { .. } => None,
+        };
         json!({
             "id": self.id,
-            "handset": {"id": self.handset_id, "name": self.handset},
+            "handset": handset,
+            "person": person,
             "from": self.from,
-            "driver": self.driver,
+            "driver": driver,
             "first_ms": self.first_ms,
             "time_ms": self.time_ms,
             "position": self.position,
@@ -74,16 +78,19 @@ impl Alert {
         })
     }
 
+    /// Whether it came from the handset or person `who` is.
+    fn is_of(&self, who: &Who) -> bool {
+        raised_by(who).is_some_and(|r| self.raised.is_same(&r))
+    }
+
     /// As the store's SOS log keeps it, acknowledged (`ack`: when, by whom) or not.
     pub(super) fn record(&self, ack: Option<(i64, &str)>) -> SosRecord {
         SosRecord {
             key: self.log,
             alert: self.id,
-            handset_id: self.handset_id.clone(),
-            handset: self.handset.clone(),
+            raised: self.raised.clone(),
             from: self.from.clone(),
             from_id: self.from_id.clone(),
-            driver: self.driver.clone(),
             first_ms: self.first_ms,
             time_ms: self.time_ms,
             count: self.count,
@@ -95,10 +102,41 @@ impl Alert {
     }
 }
 
+/// What `who` raises an SOS as: its handset, or the person the site's program signed in;
+/// `None` for anyone else (a site user, a guest, a program).
+fn raised_by(who: &Who) -> Option<SosFrom> {
+    if let Some(h) = &who.handset {
+        return Some(SosFrom::Handset {
+            handset_id: h.id.clone(),
+            handset: h.name.clone(),
+            driver: h.driver.clone(),
+        });
+    }
+    who.person.as_ref().map(|p| SosFrom::Person {
+        person_id: p.id.clone(),
+        person: who.name.clone(),
+    })
+}
+
+/// An alert's `handset` and `person`, as told: one of them null.
+fn raised_json(r: &SosFrom) -> (Value, Value) {
+    match r {
+        SosFrom::Handset {
+            handset_id,
+            handset,
+            ..
+        } => (json!({"id": handset_id, "name": handset}), Value::Null),
+        SosFrom::Person { person_id, person } => (
+            Value::Null,
+            json!({"id": person_id, "name": person, "key": format!("person:{person_id}")}),
+        ),
+    }
+}
+
 impl Hub {
-    /// A handset's SOS (its radio's button): to every session with the dispatch
-    /// permission (and those that connect later) until one acknowledges it, the audit, the
-    /// log and MQTT `events`. Presses within the site's `sos_merge_s` of the last are the
+    /// An SOS from a handset (its radio's button) or a person: to every session with the
+    /// dispatch permission (and those that connect later) until it is acknowledged, the
+    /// audit, the log and MQTT `events`. Presses within the site's `sos_merge_s` of the last are the
     /// same alert; later ones, still unacknowledged, send it again (`count`). Its number.
     pub fn sos(&self, sid: Sid, position: Option<Value>, text: &str) -> Result<u64, String> {
         let position = match position {
@@ -122,14 +160,15 @@ impl Hub {
         let Some(s) = st.sessions.get(&sid) else {
             return Err("gone".into());
         };
-        let Some(tag) = s.who.handset.clone() else {
-            return Err("SOS is for handsets".into());
+        let Some(raised) = raised_by(&s.who) else {
+            return Err("SOS is for handsets and people the site's program signs in".into());
         };
         let from = s.who.name.clone();
         let from_id = s.who.ident.clone();
         let now = now_ms();
         let merge = Duration::from_secs(st.settings.sos_merge_s as u64);
-        let id = if let Some(a) = st.alerts.values_mut().find(|a| a.handset_id == tag.id) {
+        let open = st.alerts.values_mut().find(|a| a.raised.is_same(&raised));
+        let id = if let Some(a) = open {
             let quiet = a.last.elapsed() < merge;
             a.last = Instant::now();
             if position.is_some() {
@@ -148,6 +187,7 @@ impl Hub {
                 self.store.put_sos(&rec);
                 return Ok(id);
             }
+            a.raised = raised;
             a.from = from.clone();
             a.from_id = from_id;
             a.sent = Instant::now();
@@ -160,11 +200,9 @@ impl Hub {
                 Alert {
                     id,
                     log: self.store.next_sos(),
-                    handset_id: tag.id.clone(),
-                    handset: tag.name.clone(),
+                    raised,
                     from: from.clone(),
                     from_id,
-                    driver: tag.driver.clone(),
                     first_ms: now,
                     time_ms: now,
                     position,
@@ -191,22 +229,28 @@ impl Hub {
         ev["event"] = json!("sos");
         self.host.publish("events", &ev, false);
         self.host.audit(&from, "voice.sos", a);
+        let on = match &rec.raised {
+            SosFrom::Handset { handset, .. } => format!("handset {handset}"),
+            SosFrom::Person { person_id, .. } => format!("person {person_id}"),
+        };
         crate::log_as(
             self.log_name.as_deref(),
-            &format!("voice: SOS from {from} (handset {}), alert {id}", tag.name),
+            &format!("voice: SOS from {from} ({on}), alert {id}"),
         );
         Ok(id)
     }
 
-    /// SOS alert `id` acknowledged by `by` (a dispatcher's session `from`, else the API
-    /// or MQTT): taken off every dispatcher's list, the handset told, audited.
+    /// SOS alert `id` acknowledged by `by` (a dispatcher's session `from`, else the API):
+    /// taken off every dispatcher's list, the handset or person told, audited. A person
+    /// may clear their own alert the same way, dispatch or not; a handset can't.
     pub fn sos_ack(&self, id: u64, by: &str, from: Option<Sid>) -> Result<(), String> {
         let mut st = self.st.lock_ok();
         if let Some(sid) = from {
-            let ok = st
-                .sessions
-                .get(&sid)
-                .is_some_and(|s| is_dispatch(&s.who, &st.settings));
+            let ok = st.sessions.get(&sid).is_some_and(|s| {
+                is_dispatch(&s.who, &st.settings)
+                    || (s.who.person.is_some()
+                        && st.alerts.get(&id).is_some_and(|a| a.is_of(&s.who)))
+            });
             if !ok {
                 return Err("acknowledging an SOS is for dispatch".into());
             }
@@ -217,16 +261,18 @@ impl Hub {
             .ok_or("no such SOS (acknowledged already?)")?;
         let now = now_ms();
         let m = json!({"t": "sos_ack", "id": id, "by": by, "time_ms": now});
-        for s in st.sessions.values().filter(|s| {
-            is_dispatch(&s.who, &st.settings)
-                || s.who.handset.as_ref().is_some_and(|h| h.id == a.handset_id)
-        }) {
+        for s in st
+            .sessions
+            .values()
+            .filter(|s| is_dispatch(&s.who, &st.settings) || a.is_of(&s.who))
+        {
             send(s, m.clone());
         }
         drop(st);
         self.store.put_sos(&a.record(Some((now, by))));
+        let (handset, person) = raised_json(&a.raised);
         let detail = json!({
-            "id": id, "handset": {"id": a.handset_id, "name": a.handset}, "from": a.from,
+            "id": id, "handset": handset, "person": person, "from": a.from,
             "by": by, "time_ms": now,
         });
         let mut ev = detail.clone();

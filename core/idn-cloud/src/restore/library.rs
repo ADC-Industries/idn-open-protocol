@@ -8,22 +8,21 @@
 use super::{Host, Mode, Plain};
 use idn_library::server::LibraryServer;
 use idn_library::{recording, transcripts};
+use idn_open_protocol::state_table::library_own;
 use idn_rclone::path::under;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
 
 /// What a restore of a library leaves out, beside what its backup leaves out: the
-/// library's own folder (its index, trash and what it keeps per item), which the open
-/// library writes itself. (What the copy keeps there per item comes back with the items
-/// all the same: [`Host::side_files`].)
-pub const LIBRARY_SKIP: &[&str] = &["/.library/**"];
-
-/// [`LIBRARY_SKIP`], each recording being written in `library` now (one being made is
-/// neither fetched over nor put aside) and the places of its archived items (their
-/// files are in the library's bucket, not here). Asked as a restore begins.
+/// library's own folder ([`idn_open_protocol::state_table::library_own`]: its index, trash
+/// and what it keeps per item), which the open library writes itself (what the copy keeps
+/// there per item comes back with the items all the same: [`Host::side_files`]); each
+/// recording being written in `library` now (one being made is neither fetched over nor
+/// put aside); and the places of its archived items (their files are in the library's
+/// bucket, not here). Asked as a restore begins.
 pub fn library_skips(library: &LibraryServer) -> Vec<String> {
-    let mut rules: Vec<String> = LIBRARY_SKIP.iter().map(|s| (*s).to_owned()).collect();
+    let mut rules: Vec<String> = library_own().into_iter().map(str::to_owned).collect();
     rules.extend(idn_library::recording::growing_excludes(library.dir()));
     rules.extend(library.archived_places());
     rules
@@ -41,11 +40,26 @@ pub struct LibraryHost<'a> {
 impl<'a> LibraryHost<'a> {
     /// For `library`, in a restore begun now by `by`.
     pub fn new(library: &'a LibraryServer, by: &str) -> LibraryHost<'a> {
+        library.coming_clear();
         LibraryHost {
             library,
             by: by.to_owned(),
             plain: Plain::new(library.dir()),
         }
+    }
+
+    /// Refused before anything is changed when less than `keep` bytes would be left free
+    /// ([`Host::room`]).
+    pub fn keeping_free(mut self, keep: u64) -> LibraryHost<'a> {
+        self.plain.keep_free = Some(keep);
+        self
+    }
+}
+
+impl Drop for LibraryHost<'_> {
+    /// However the restore ended, nothing is listed as coming after it.
+    fn drop(&mut self) {
+        self.library.coming_end();
     }
 }
 
@@ -76,6 +90,27 @@ impl Host for LibraryHost<'_> {
 
     fn free(&self, path: &str) -> String {
         self.library.free_place_for(path)
+    }
+
+    fn room(&self, need: u64) -> io::Result<()> {
+        self.plain.room(need)
+    }
+
+    /// The copy's items listed at once, before their files are here.
+    fn coming(&self, files: &[(String, u64)]) {
+        self.library.coming_begin(files);
+    }
+
+    fn fetched(&self, path: &str) {
+        self.library.coming_fetched(path);
+    }
+
+    fn turns(&self) -> u64 {
+        self.library.coming_said()
+    }
+
+    fn turn(&self, path: &str) -> usize {
+        self.library.coming_turn(path)
     }
 
     /// The copy's items expected back at the places their files come in at, its sets
@@ -131,16 +166,19 @@ impl Host for LibraryHost<'_> {
 
     fn end(&self) {
         self.library.rescan();
+        self.library.coming_end();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Remote;
     use crate::restore::{Ask, run};
+    use crate::sources::unlisted;
+    use crate::{Remote, Storage};
     use serde_json::json;
     use std::path::Path;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -154,23 +192,25 @@ mod tests {
     }
 
     fn ask(dest: &Path, target: &Path, mode: Mode) -> Ask {
-        let mut exclude: Vec<String> = crate::LIBRARY_EXCLUDE
-            .iter()
-            .map(|s| (*s).to_owned())
+        let mut exclude: Vec<String> = crate::library_exclude()
+            .into_iter()
+            .map(str::to_owned)
             .collect();
-        exclude.extend(LIBRARY_SKIP.iter().map(|s| (*s).to_owned()));
+        exclude.extend(library_own().into_iter().map(str::to_owned));
         Ask {
-            remote: Remote::Folder {
-                path: dest.to_string_lossy().into_owned(),
-                mount: None,
-                create: false,
-            },
+            location: unlisted(
+                Remote::Folder {
+                    path: dest.to_string_lossy().into_owned(),
+                    mount: None,
+                    create: false,
+                },
+                "",
+            ),
             base: "IDN/library/box".into(),
             target: target.to_owned(),
             exclude,
             mode,
             as_of: None,
-            limit: String::new(),
             owed: None,
         }
     }
@@ -196,10 +236,10 @@ mod tests {
         a.exclude.extend(library_skips(&library));
         let host = LibraryHost::new(&library, "test");
         let done = run(
-            &d.join("work"),
+            &Storage::at(&d.join("state")),
             &a,
             &host,
-            &std::sync::atomic::AtomicBool::new(false),
+            &Arc::default(),
             &mut |_| {},
         )
         .unwrap();
@@ -237,14 +277,14 @@ mod tests {
                 "title": "Y", "tags": [], "kind": "sound"},
         ]});
         put(&base, ".library/index-readable.json", &index.to_string(), 1);
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         // Lost from the disk; a merge brings it back as the same item.
         std::fs::remove_file(dir.join("a/x.wav")).unwrap();
         s.rescan();
         assert!(s.id_of("a/x.wav").is_none());
         let host = LibraryHost::new(&s, "cloud restore");
         let done = run(
-            &d.join("work"),
+            &Storage::at(&d.join("state")),
             &ask(&dest, &dir, Mode::Merge),
             &host,
             &stop,
@@ -259,7 +299,7 @@ mod tests {
         s.rescan();
         assert_eq!(s.id_of("a/x.wav"), Some(x.clone()));
         let done = run(
-            &d.join("work"),
+            &Storage::at(&d.join("state")),
             &ask(&dest, &dir, Mode::Replace),
             &host,
             &stop,
@@ -270,6 +310,62 @@ mod tests {
         assert_eq!(s.id_of("a/y.wav"), Some(y.clone()));
         assert_eq!(s.id_of("a/x.wav"), Some(x.clone()));
         assert_eq!(s.item(&x).unwrap().title, "X");
+    }
+
+    /// Every item of the copy is listed before its file is here, and one asked for while
+    /// the restore runs comes before the others left.
+    #[test]
+    fn items_are_listed_before_their_files_and_one_asked_for_comes_first() {
+        let d = idn_common::testing::TempDir::new("idn-cloud-restore-coming");
+        let (dest, dir) = (d.join("dest"), d.join("library"));
+        let base = dest.join("IDN/library/box/current");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["a", "b", "c", "d"];
+        for n in names {
+            put(&base, &format!("{n}.wav"), "a sound", 700_000);
+        }
+        let items: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                json!({"id": format!("{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}{n}"), "path": format!("{n}.wav"), "size": 7,
+                    "mtime": 700_000, "title": n, "tags": [], "kind": "sound"})
+            })
+            .collect();
+        put(
+            &base,
+            ".library/index-readable.json",
+            &json!({"items": items}).to_string(),
+            1,
+        );
+        let s = LibraryServer::open(&dir, "Lib").unwrap();
+        let host = LibraryHost::new(&s, "cloud restore");
+        let mut came: Vec<String> = Vec::new();
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &ask(&dest, &dir, Mode::Merge),
+            &host,
+            &Arc::default(),
+            &mut |p| {
+                if came.is_empty() {
+                    let c = s.catalog();
+                    assert_eq!(c.items.len(), 4, "all listed at once");
+                    let last = c.item("dddddddddddddddd").unwrap();
+                    assert_eq!((last.title.as_str(), last.size), ("d", 7));
+                    assert_eq!(last.coming.unwrap().owed_files, 1);
+                    assert_eq!(s.coming_first(&["dddddddddddddddd".into()]), Ok(1));
+                }
+                if !p.file.is_empty() && came.last() != Some(&p.file) {
+                    came.push(p.file.clone());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(done.fetched, 4, "{:?}", done.failed);
+        assert_eq!(came, ["a.wav", "d.wav", "b.wav", "c.wav"]);
+        let n = s.coming_counts();
+        assert_eq!((n.items, n.here, n.owed_bytes), (4, 4, 0));
+        assert!(s.catalog().items.iter().all(|i| i.coming.is_none()));
+        assert_eq!(s.id_of("d.wav").as_deref(), Some("dddddddddddddddd"));
     }
 
     /// The same as of a past day, the copy holding each later run's `removed`.
@@ -319,13 +415,20 @@ mod tests {
             &index(DAY - 10),
             next + 50,
         );
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         std::fs::remove_file(dir.join("a/x.wav")).unwrap();
         s.rescan();
         let host = LibraryHost::new(&s, "cloud restore");
         let mut a = ask(&dest, &dir, Mode::Merge);
         a.as_of = Some("2030-01-02".into());
-        let done = run(&d.join("work"), &a, &host, &stop, &mut |_| {}).unwrap();
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &a,
+            &host,
+            &stop,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(done.fetched, 1, "{:?}", done.failed);
         assert_eq!(s.id_of("a/x.wav"), Some(x.clone()));
         // Both changed here; two more runs of the copy (x back, then both changed).
@@ -365,7 +468,14 @@ mod tests {
             next + 300,
         );
         a.mode = Mode::Replace;
-        let done = run(&d.join("work"), &a, &host, &stop, &mut |_| {}).unwrap();
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &a,
+            &host,
+            &stop,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!((done.fetched, done.aside), (2, 2), "{:?}", done.failed);
         assert_eq!(
             std::fs::read_to_string(dir.join("a/x.wav")).unwrap(),
@@ -406,14 +516,14 @@ mod tests {
         put(&base, ".library/index-readable.json", &index.to_string(), 1);
         // Deleted here since: in the trash.
         s.delete(&lost, "ann", None).unwrap();
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
 
         // Merged: the copy's `b.wav` beside the one here; `lost.wav` back.
         let merged = d.join("merged");
         put(&merged, "a/b.wav", "the sound here", 500_000);
         let m = LibraryServer::open(&merged, "Lib").unwrap();
         let done = run(
-            &d.join("work"),
+            &Storage::at(&d.join("state")),
             &ask(&dest, &merged, Mode::Merge),
             &LibraryHost::new(&m, "cloud restore"),
             &stop,
@@ -432,7 +542,7 @@ mod tests {
 
         // In place of what is here.
         let done = run(
-            &d.join("work"),
+            &Storage::at(&d.join("state")),
             &ask(&dest, &dir, Mode::Replace),
             &LibraryHost::new(&s, "cloud restore"),
             &stop,
@@ -460,7 +570,7 @@ mod tests {
         assert!(dir.join("a/lost.wav").exists());
         // A second one finds nothing to do.
         let done = run(
-            &d.join("work"),
+            &Storage::at(&d.join("state")),
             &ask(&dest, &dir, Mode::Replace),
             &LibraryHost::new(&s, "cloud restore"),
             &stop,
@@ -475,12 +585,12 @@ mod tests {
     fn back_up(dir: &Path, dest: &Path) {
         std::fs::create_dir_all(dest).unwrap();
         crate::backup::put_readable_index(dir, idn_library::index::readable_index(dir));
-        let remote = ask(dest, dir, Mode::Merge).remote;
+        let remote = ask(dest, dir, Mode::Merge).location.remote;
         crate::own::sync(
             idn_rclone::place::open(&remote).unwrap().unwrap().as_ref(),
             &crate::own::Limiter::new(""),
             dir,
-            &crate::own::Filter::new(crate::LIBRARY_EXCLUDE),
+            &crate::own::Filter::new(&crate::library_exclude()),
             "IDN/library/box",
             "2030-01-02/030405",
             50,
@@ -532,10 +642,10 @@ mod tests {
                 back.push((&moved, "a/moved.wav", "Moved"));
             }
             let done = run(
-                &d.join("work"),
+                &Storage::at(&d.join("state")),
                 &ask(&dest, &dir, mode),
                 &LibraryHost::new(&s, "cloud restore"),
-                &AtomicBool::new(false),
+                &Arc::default(),
                 &mut |_| {},
             )
             .unwrap();
@@ -617,8 +727,8 @@ mod tests {
         a.owed = Some(owed.clone());
         let host = LibraryHost::new(&s, "cloud restore");
         // Stopped once the files are here, before what is kept per item.
-        let stop = AtomicBool::new(false);
-        let done = run(&d.join("work"), &a, &host, &stop, &mut |p| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = run(&Storage::at(&d.join("state")), &a, &host, &stop, &mut |p| {
             if p.file.starts_with(".library/") {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -629,8 +739,15 @@ mod tests {
         let rules = crate::restore::owed_rules(&owed);
         assert!(rules.contains(&format!("/{transcript}")), "{rules:?}");
         // Run again: only what was left.
-        let stop = AtomicBool::new(false);
-        let done = run(&d.join("work"), &a, &host, &stop, &mut |_| {}).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = run(
+            &Storage::at(&d.join("state")),
+            &a,
+            &host,
+            &stop,
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(done.failed.is_empty(), "{:?}", done.failed);
         assert_eq!((done.fetched, done.side_files, done.owed), (0, 2, 0));
         assert_eq!(done.to_json()["side_files"], 2);

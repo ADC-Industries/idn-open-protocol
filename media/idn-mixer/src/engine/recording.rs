@@ -17,7 +17,8 @@ impl Console {
     /// Starts a multitrack recording (§M.13) of `channels` (from 1; `None`: those on the
     /// desk), each channel's input as it comes, into a new folder (`name`, or the date and
     /// time) where [`Console::recordings_dir`] says, in the desk's `record_format`, with
-    /// the desk's settings (§M.34): the folder's name.
+    /// the desk's settings (§M.34): the folder's name. Refused while an export runs or
+    /// waits: it takes the desk from its clock, and the recording would miss that time.
     pub fn record_start(
         &self,
         channels: Option<Vec<usize>>,
@@ -30,6 +31,10 @@ impl Console {
         let _one = STARTING.lock_ok();
         if sh.recorder.lock_ok().is_some() {
             return Err("already recording".into());
+        }
+        // (`render` looks for a recording with `STARTING` held too: one of the two is first.)
+        if sh.render.pending() {
+            return Err(super::render::NO_RECORDING.into());
         }
         let (s, active, inputs) = {
             let d = sh.desk.lock_ok();
@@ -70,6 +75,7 @@ impl Console {
             format: crate::record::Format::of(&s.record_format).unwrap_or_default(),
             desk: Some(sh.cfg.name.clone()),
             settings: Some(self.desk_file()?),
+            gap_max_s: Some(s.record_gap_max_s),
         };
         // Busy from its files' making to the recorder held (a rate restart waits: a bug
         // run).

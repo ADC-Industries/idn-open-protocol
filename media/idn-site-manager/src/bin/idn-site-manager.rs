@@ -49,11 +49,15 @@
 //! - `IDN_SNAPSHOT_DIR`: the folders snapshots may be written into, comma separated
 //!   (every Site Manager, the sidecar or not)
 //!   (`POST /api/snapshot`).
+//! - `IDN_STORAGE_FOLDERS`: the folders a storage location made over a sidecar's
+//!   `/api/storage` may lie in, comma separated (unset: none may be a folder);
+//!   `IDN_STORAGE_RAW_RCLONE`: `on`: one may be a raw rclone remote.
 //! - `IDN_TENANTS`: a tenants file (JSON): one link-only Site Manager for each of an
 //!   application's tenants in this process, each request routed by its `Host`
 //!   (idn-site-manager-tenants.md). Each tenant is a sidecar with its own volume, CA, API
 //!   key and (optionally) QUIC port; `IDN_DATA`, `IDN_QUIC`, `IDN_PUBLIC_URLS`,
-//!   `IDN_API_KEY`, `IDN_MQTT`, `IDN_SNAPSHOT_DIR`,
+//!   `IDN_API_KEY`, `IDN_MQTT`, `IDN_SNAPSHOT_DIR`, `IDN_STORAGE_FOLDERS`,
+//!   `IDN_STORAGE_RAW_RCLONE`,
 //!   `IDN_REVOCATIONS_FIRST` and `IDN_QUIC_PUBLIC` are the file's then, per tenant;
 //!   `IDN_HTTP`, `IDN_STUN`, `IDN_LOG_JSON` (on) and `IDN_TRUST_PROXY` (the default of a
 //!   tenant that names none) stay the process's. SIGHUP reads the file again: tenants
@@ -813,6 +817,12 @@ mod tenants {
         /// The folders its snapshots may be written into.
         #[serde(default)]
         snapshot_dirs: Vec<PathBuf>,
+        /// The folders its storage locations may lie in (none: no folder locations).
+        #[serde(default)]
+        storage_folders: Vec<PathBuf>,
+        /// Whether its storage locations may be raw rclone remotes.
+        #[serde(default)]
+        storage_raw_rclone: bool,
         /// QUIC links (none: WebSocket only): a UDP address of its own, or `"shared"`: the
         /// file's door, which its machines reach by its site's name.
         #[serde(default)]
@@ -1019,6 +1029,10 @@ mod tenants {
             }),
             // The tenant's own, never `IDN_SNAPSHOT_DIR` (shared by every tenant).
             snapshot_dirs: e.snapshot_dirs.clone(),
+            // (Nor the process's folders for storage locations: another tenant's would be
+            // in reach.)
+            storage_folders: e.storage_folders.clone(),
+            storage_raw_rclone: e.storage_raw_rclone,
             store: StoreAt {
                 schema: e
                     .schema

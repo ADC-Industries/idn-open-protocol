@@ -1,5 +1,6 @@
 use super::*;
 use crate::Remote;
+use crate::sources::unlisted;
 use idn_rclone::FolderPlace;
 use std::time::Duration;
 
@@ -230,6 +231,62 @@ fn go(dest: &Path, target: &Path, mode: Mode, as_of: Option<&str>) -> (Done, Vec
     (done, host.aside.into_inner().unwrap())
 }
 
+/// Items whose files are in the library's archive are counted, not listed among those the
+/// copy brings; those of another indexed folder are in neither count.
+#[test]
+fn a_copys_archived_items_are_counted() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-archived");
+    let dest = a_copy(&d);
+    let target = d.join("media");
+    let look = || {
+        look_through(
+            &place(&dest),
+            "IDN/media/box",
+            &target,
+            &Filter::new(&["/.library/**"]),
+            None,
+            &|| false,
+        )
+        .unwrap()
+    };
+    // (No index: no library's.)
+    assert_eq!((look().items, look().archived), (None, 0));
+    let index = |archived: Value| {
+        json!({"items": [
+            {"id": "1", "path": "a.txt", "archived": null},
+            {"id": "2", "path": "songs/b.txt"},
+            {"id": "3", "path": "old.mp4", "archived": archived},
+            {"id": "4", "path": "Recordings/Easter", "kind": "recording", "archived": archived},
+            {"id": "5", "path": "@Other/x.mp4", "archived": archived},
+        ]})
+        .to_string()
+    };
+    let at = "IDN/media/box/current/.library/index-readable.json";
+    put(&dest, at, &index(json!({"at": 5, "key": "k"})), JAN2);
+    let p = look();
+    assert_eq!((p.items, p.archived), (Some(2), 2));
+    assert_eq!(p.to_json()["archived"], 2);
+    let done = restore(
+        &place(&dest),
+        "IDN/media/box",
+        &target,
+        &Filter::new(&["/.library/**"]),
+        Mode::Merge,
+        None,
+        &Plain::new(&target),
+        &mut |_, _| Ok(()),
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert_eq!((done.fetched, done.failed.len()), (2, 0));
+    assert_eq!(done.to_json()["archived"], 2);
+    // None archived: said as 0.
+    put(&dest, at, &index(Value::Null), JAN2);
+    let p = look();
+    assert_eq!((p.items, p.archived), (Some(4), 0));
+}
+
 #[test]
 fn a_merge_fetches_what_is_missing_and_keeps_both_of_what_differs() {
     let d = idn_common::testing::TempDir::new("idn-cloud-restore-merge");
@@ -419,28 +476,23 @@ fn a_whole_restore_of_a_plain_folder_puts_what_it_replaces_in_its_own_folder() {
     let target = d.join("rec");
     put(&target, "songs/b.txt", "mine!", JAN2 + 9 * 86_400);
     let ask = Ask {
-        remote: Remote::Folder {
-            path: dest.to_string_lossy().into_owned(),
-            mount: None,
-            create: false,
-        },
+        location: unlisted(place(&dest).remote().clone(), ""),
         base: "IDN/media/box".into(),
         target: target.clone(),
         exclude: vec!["/.library/trash/**".into()],
         mode: Mode::Replace,
         as_of: None,
-        limit: String::new(),
         owed: Some(owed_file(&d, "media")),
     };
     // (What an earlier one owed ends with a restore that ends whole.)
     std::fs::write(owed_file(&d, "media"), r#"["a.txt"]"#).unwrap();
-    let stop = AtomicBool::new(false);
-    let (p, days) = look(&d.join("work"), &ask, &stop).unwrap();
+    let (stop, storage) = (Arc::default(), Storage::at(&d.join("state")));
+    let (p, days) = look(&storage, &ask, &stop).unwrap();
     assert_eq!((p.missing, p.differing, p.only_here), (1, 1, 0));
     assert_eq!(days, ["2030-01-03"]);
     let mut seen = Progress::default();
     let done = super::run(
-        &d.join("work"),
+        &storage,
         &ask,
         &Plain::new(&target),
         &stop,
@@ -462,7 +514,7 @@ fn a_whole_restore_of_a_plain_folder_puts_what_it_replaces_in_its_own_folder() {
         .unwrap()
         .path();
     assert_eq!(read(&kept, "songs/b.txt").as_deref(), Some("mine!"));
-    let (p, _) = look(&d.join("work"), &ask, &stop).unwrap();
+    let (p, _) = look(&storage, &ask, &stop).unwrap();
     assert_eq!((p.same, p.missing, p.differing, p.only_here), (2, 0, 0, 0));
     assert_eq!(done.to_json()["fetched"], 2);
 }
@@ -495,7 +547,7 @@ fn a_copy_restored_through_rclone() {
     let r = idn_rclone::testing::Stand::default();
     let stop = AtomicBool::new(false);
     let temp = d.join("tmp");
-    let p = RclonePlace::new(&r, place(&root).remote(), &temp, &stop);
+    let p = idn_rclone::RclonePlace::new(&r, place(&root).remote(), &temp, &stop);
     let filter = Filter::new(&["/.library/trash/**"]);
     let pv = look_through(&p, box_, &target, &filter, None, &|| false).unwrap();
     assert_eq!(
@@ -560,7 +612,8 @@ fn a_copy_restored_through_rclone() {
 }
 
 /// A place that keeps no file's own time, as a store: each file's time is when it got it.
-struct Store(FolderPlace);
+/// With the SHA-256 noted with some of its files, by their paths.
+struct Store(FolderPlace, BTreeMap<String, String>);
 
 impl Place for Store {
     fn reach(&self, folder: &str) -> io::Result<()> {
@@ -603,6 +656,76 @@ impl Place for Store {
     fn keeps_times(&self) -> bool {
         false
     }
+    fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
+        Ok(self.1.get(path).cloned())
+    }
+}
+
+/// From a store that has each file's SHA-256: a file here of the copy's size but with other
+/// content is another file, whatever the times say, and one with the copy's content is the
+/// copy's, however new. One without a SHA-256 there goes by size and time, as before.
+#[test]
+fn from_a_store_a_file_of_the_same_size_is_told_apart_by_its_content() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-restore-store-sum");
+    let dest = d.join("dest");
+    let base = dest.join("IDN/media/box");
+    let target = d.join("media");
+    let mut sums = BTreeMap::new();
+    for (name, there, here, noted) in [
+        ("other.txt", "copy", "mine", true),
+        ("touched.txt", "same", "same", true),
+        ("unsaid.txt", "copy", "mine", false),
+    ] {
+        put(&base, &format!("current/{name}"), there, JAN2);
+        // (Older than the store's copy, which looked the same; the second one newer.)
+        let at = if name == "touched.txt" {
+            JAN2 + 500
+        } else {
+            JAN2 - 500
+        };
+        put(&target, name, here, at);
+        if noted {
+            sums.insert(
+                format!("IDN/media/box/current/{name}"),
+                idn_open_protocol::hash::sha256_hex(there.as_bytes()),
+            );
+        }
+    }
+    let store = Store(place(&dest), sums);
+    let merge = |stopped: &dyn Fn() -> bool| {
+        restore(
+            &store,
+            "IDN/media/box",
+            &target,
+            &Filter::default(),
+            Mode::Merge,
+            None,
+            &Plain::new(&target),
+            &mut |_, _| Ok(()),
+            stopped,
+            None,
+        )
+    };
+    let done = merge(&|| false).unwrap();
+    assert_eq!((done.preview.same, done.preview.differing), (2, 1));
+    assert_eq!(
+        done.beside,
+        [("other.txt".to_owned(), "other (2).txt".to_owned())]
+    );
+    assert_eq!(read(&target, "other.txt").as_deref(), Some("mine"));
+    assert_eq!(read(&target, "other (2).txt").as_deref(), Some("copy"));
+    // Again: known by its content, though its time here is another.
+    put(&target, "other (2).txt", "copy", JAN2 + 900);
+    let again = merge(&|| false).unwrap();
+    assert_eq!((again.fetched, again.owed), (0, 0));
+    // Told to stop: no file is read to its end for it.
+    let asked = std::cell::Cell::new(0);
+    let e = sha256_here(&target.join("other.txt"), &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    })
+    .unwrap_err();
+    assert_eq!(trouble(&e), Trouble::Stopped);
 }
 
 /// From a store, as of a past day: a file changed since without a change of size is the
@@ -638,7 +761,7 @@ fn from_a_store_a_file_changed_since_at_the_same_size_is_restored_as_of_the_day(
     // (Changed on the 3rd, wherever this machine's clock puts the end of the 2nd.)
     put(&target, "song.txt", "new!", second + 14 * 3600);
     put(&target, "other.txt", "old?", JAN2 - 86_400);
-    let store = Store(place(&dest));
+    let store = Store(place(&dest), BTreeMap::new());
     let look = |as_of| {
         let p = look_through(
             &store,
@@ -877,36 +1000,26 @@ fn a_file_that_went_with_one_put_aside_comes_back() {
 /// Of a limit for each way, a restore goes by the download's.
 #[test]
 fn a_restore_is_held_to_the_download_limit() {
-    for (limit, down) in [
-        ("", ""),
-        ("5M", "5M"),
-        ("10M:2M", "2M"),
-        ("1M:off", "off"),
-        ("off: 1M ", "1M"),
-    ] {
-        assert_eq!(download_side(limit), down, "{limit:?}");
-    }
     let d = idn_common::testing::TempDir::new("idn-cloud-restore-limit");
     let (dest, target) = (d.join("dest"), d.join("media"));
     // (A minute and more at the upload's byte a second.)
     let body = "x".repeat(100);
     put(&dest, "IDN/media/box/current/a.txt", &body, JAN2);
     let ask = Ask {
-        remote: place(&dest).remote().clone(),
+        location: unlisted(place(&dest).remote().clone(), "1B:off"),
         base: "IDN/media/box".into(),
         target: target.clone(),
         exclude: Vec::new(),
         mode: Mode::Merge,
         as_of: None,
-        limit: "1B:off".into(),
         owed: None,
     };
     let began = Instant::now();
     let done = super::run(
-        &d.join("work"),
+        &Storage::at(&d.join("state")),
         &ask,
         &Plain::new(&target),
-        &AtomicBool::new(false),
+        &Arc::default(),
         &mut |_| {},
     )
     .unwrap();

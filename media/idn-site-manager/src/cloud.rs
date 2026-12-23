@@ -14,47 +14,50 @@
 //! start of its fingerprint) and kept with the settings, so a renamed machine goes on in
 //! its folder.
 //!
-//! Kept in [`settings::CLOUD_FILE`]: where (its sign-in sealed with this machine's key,
-//! [`idn_cloud::Sealed`], the key in [`idn_cloud::sealed::KEY_FILE`], which site backups
-//! leave out: a restore to another machine signs in again), when, how fast, what, and the
-//! machines' folders.
+//! Kept in [`settings::CLOUD_FILE`]: where (a storage location by its id, and the folder in
+//! it), when, what, and the machines' folders. The location, its sign-in and how fast it
+//! goes are the site's storage locations' ([`crate::storage`]), which send each machine
+//! those it uses; one of a single machine (a folder of its disk) is copied to by that
+//! machine alone.
 //!
-//! A sign-in that can't be opened here (the site restored without that key) is not a
-//! backup turned off ([`settings::Planned::Broken`]): machines are only asked how they do
-//! and go on with the plan they hold, the watch keeps its records, and it is said as an
-//! event and in the status until the remote is set again.
+//! A location that can't be used here (the site restored without the key its sign-in is
+//! sealed with) is not a backup turned off ([`settings::Planned::Broken`]): machines are
+//! only asked how they do and go on with the plan they hold, the watch keeps its records,
+//! and the location says so as any outage of it is said, until it is entered again.
 //!
 //! What each copy does is watched ([`watch`]): a copy that fails, or that hasn't finished
 //! for the days set, is said as an event, and again when it finishes; so is one that
 //! finished before whose machine holds no files for it now (sent no plan, it lists no
 //! such copy: the watch keeps it, failing, from its record). A restore rehearsal
-//! ([`verify`]) reads the copies in the remote back without restoring them; a restore
-//! ([`restore`]) brings one back, here for the site's backups, else on its machine.
+//! ([`verify`]) reads the copies there back without restoring them; a restore
+//! ([`restore`]) brings one back, here for the site's backups, else on its machine. A new
+//! machine takes the place of a lost one from what a destination holds ([`sources`]).
 
 mod here;
 mod machines;
 mod restore;
 mod settings;
+mod sources;
 mod status;
 mod verify;
 mod watch;
 
 use super::*;
-use idn_cloud::{Folder, Part, Parts, Plan, Program, Rules, Runner, Sealed, Wanted};
+use idn_cloud::{Folder, Location, Part, Parts, Plan, Program, Rules, Runner, Wanted};
 use idn_library::server::LibraryServer;
-use idn_rclone::Remote;
+use idn_storage::{SITE_MANAGER, Scope};
 use machines::Running;
 use serde_json::{Value, json};
-use settings::{NO_REMOTE, Planned, SIGN_IN_AGAIN, Settings};
+use settings::{NO_LOCATION, Planned, Settings};
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
 /// How long a machine is waited for.
 const MACHINE_WAIT: Duration = Duration::from_secs(10);
-/// A Google sign-in not finished in this long is let go of (rclone's sign-in stopped).
-const SIGN_IN_LIFE: Duration = Duration::from_secs(15 * 60);
 /// The job of Voice's recordings.
 const VOICE_JOB: &str = "recordings-voice";
+/// The cloud backup as a user of its storage location, for people.
+const USE: &str = "cloud copy";
 
 /// The cloud backup of one Site Manager: its own copy, and what the machines do.
 pub(super) struct Cloud {
@@ -62,8 +65,9 @@ pub(super) struct Cloud {
     runner: Runner,
     /// The settings' changes one at a time (an API call, the machines' folders given).
     edit: Mutex<()>,
-    opened: settings::Opened,
     running: Mutex<Running>,
+    /// A lost Site Manager's place being taken here.
+    taking: sources::Taking,
 }
 
 impl Cloud {
@@ -74,45 +78,40 @@ impl Cloud {
             runner: Runner::new(dir, here.clone()),
             here,
             edit: Mutex::default(),
-            opened: Default::default(),
             running: Mutex::new(Running::new()),
+            taking: Default::default(),
         }
     }
 
     /// The copy here follows the settings of `state` (whose cloud backup this is) from now
     /// on.
     pub(super) fn begin(&self, state: &Arc<State>) {
+        state.cloud_uses(&state.cloud_settings());
         self.here.is(state);
         self.runner.begin();
     }
 }
 
 impl State {
-    /// `cloud_backup {on?, remote?, folder?, from_hour?, to_hour?, limit?, keep_days?,
-    /// hold_back_percent?, site?, library?, recordings?, settings?, overdue_days?}` (admins): the
-    /// fields given.
-    /// `remote`: `{"kind": "folder"|"smb"|"s3"|"drive"|"rclone", …}` with its sign-in (a
-    /// Google Drive here with a service account's key, `service_account`; signed in as a
-    /// person: [`State::cloud_drive_finish`]). `overdue_days`: 0 to 365 (0: not looked at).
-    /// The others' ranges: [`Rules`]; what is copied, on or off: [`Parts`].
+    /// `cloud_backup {on?, location?, folder?, from_hour?, to_hour?, keep_days?,
+    /// hold_back_percent?, leftover_hours?, site?, library?, recordings?, settings?,
+    /// overdue_days?}` (admins): the fields given. `location`: a storage location's id
+    /// (`storage.locations`; "" none, with the backup off). `overdue_days`: 0 to 365 (0: not
+    /// looked at). The others' ranges: [`Rules`]; what is copied, on or off: [`Parts`].
     pub(super) fn cloud_backup(&self, v: &Value) -> Result<(), String> {
         let s = {
             let _one = self.cloud.edit.lock_ok();
             let mut s = self.cloud_settings();
             self.cloud_change(&mut s, v)?;
             settings::store(&self.dir, &s).map_err(|e| e.to_string())?;
+            self.cloud_uses(&s);
             s
         };
         self.log(&format!(
-            "cloud backup: {} ({}–{} h{})",
+            "cloud backup: {} ({}–{} h)",
             if s.on { "on" } else { "off" },
             s.rules.from_hour,
             s.rules.to_hour,
-            if s.rules.limit.is_empty() {
-                String::new()
-            } else {
-                format!(", at most {}/s", s.rules.limit)
-            }
         ));
         // Followed at once: the copy here (what waits tried again), and every machine
         // told again at the next look (within seconds).
@@ -131,7 +130,7 @@ impl State {
         match self.plan_of(&s) {
             Planned::On(_) => {}
             Planned::Off => return Err("cloud backup is off".into()),
-            Planned::Broken(why) => return Err(format!("{SIGN_IN_AGAIN} ({why})")),
+            Planned::Broken(why) => return Err(why),
         }
         self.cloud.runner.follow();
         self.cloud.runner.run_now();
@@ -142,61 +141,10 @@ impl State {
         Ok(())
     }
 
-    /// `cloud_drive_start {client_id?, client_secret?}` → `{"url"}`: Google's consent page
-    /// for a Drive sign-in, to open in the person's browser.
-    pub(super) fn cloud_drive_start(&self, v: &Value) -> Result<Value, String> {
-        let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
-        // (One at a time: rclone waits on one port for it.)
-        self.cloud.running.lock_ok().sign_in = None;
-        let si = idn_rclone::drive::SignIn::start(&s("client_id"), &s("client_secret"))
-            .map_err(|e| e.to_string())?;
-        let url = si.consent_url().to_owned();
-        self.cloud.running.lock_ok().sign_in = Some((std::time::Instant::now(), si));
-        Ok(json!({ "url": url }))
-    }
-
-    /// `cloud_drive_finish {url, folder?, shared_drive?, client_id?, client_secret?}`: the
-    /// address the browser went to after agreeing, pasted back: the Drive becomes where
-    /// copies go (`shared_drive`: the ID of a shared drive the folder is in; none: the
-    /// person's own Drive).
-    pub(super) fn cloud_drive_finish(&self, v: &Value) -> Result<(), String> {
-        let si = self
-            .cloud
-            .running
-            .lock_ok()
-            .sign_in
-            .take()
-            .filter(|(at, _)| at.elapsed() < SIGN_IN_LIFE)
-            .map(|(_, si)| si)
-            .ok_or("no sign-in under way (start it again)")?;
-        let token = si
-            .finish(v["url"].as_str().unwrap_or(""))
-            .map_err(|e| e.to_string())?;
-        let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
-        let r = Remote::Drive {
-            token,
-            service_account: String::new(),
-            client_id: s("client_id"),
-            client_secret: s("client_secret"),
-            folder: if s("folder").is_empty() {
-                "IDN".into()
-            } else {
-                s("folder")
-            },
-            shared_drive: s("shared_drive"),
-        };
-        self.cloud_backup(&json!({ "remote": r.to_json() }))
-    }
-
-    /// The Site Manager stopping: all of it told to stop, a Google sign-in under way let go
-    /// of; nothing is started again. Not waited for ([`State::cloud_stop`] does).
+    /// The Site Manager stopping: all of it told to stop; nothing is started
+    /// again. Not waited for ([`State::cloud_stop`] does).
     pub(super) fn cloud_tell_stop(&self) {
-        let sign_in = {
-            let mut c = self.cloud.running.lock_ok();
-            c.stopped = true;
-            c.sign_in.take()
-        };
-        drop(sign_in);
+        self.cloud.running.lock_ok().stopped = true;
         self.cloud.runner.tell_stop();
     }
 

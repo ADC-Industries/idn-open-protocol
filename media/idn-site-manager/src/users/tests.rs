@@ -307,11 +307,24 @@ fn operators_route_and_switch_routers_administrators_do_the_rest() {
 fn what_each_role_may_change() {
     let (v, vl) = capabilities(Role::Viewer);
     // (A token: every role asks; what it may be is the role's, idn-site-manager.md §SM.3.5.)
-    assert_eq!((v, vl), (vec!["logout", "token"], json!({})));
+    // (The storage locations: a list to look at, with no sign-in in it.)
+    assert_eq!(
+        (v, vl),
+        (vec!["logout", "storage.locations", "token"], json!({}))
+    );
     let (o, ol) = capabilities(Role::Operator);
-    for p in ["route", "route_cell", "network-devices/pool", "logs"] {
+    for p in [
+        "route",
+        "route_cell",
+        "network-devices/pool",
+        "logs",
+        "storage.live",
+    ] {
         assert!(o.contains(&p), "{p}");
     }
+    assert!(!o.iter().any(|p| p.starts_with("storage.location_")));
+    assert!(!o.contains(&"storage.recovery_export"));
+    assert!(!o.iter().any(|p| p.starts_with("storage.drive_")));
     assert!(!o.contains(&"user") && !o.contains(&"apply") && !o.contains(&"copy_settings"));
     assert_eq!(
         ol,

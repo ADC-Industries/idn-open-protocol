@@ -1,5 +1,9 @@
 use super::*;
+use crate::Remote;
+use crate::sources::unlisted;
+use idn_rclone::place::RclonePlace;
 use idn_rclone::testing::Stand;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -62,7 +66,12 @@ fn check(
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Report {
     let place = RclonePlace::new(r, &remote(root), temp, stop);
-    verify_place(&place, &Limiter::new(""), "IDN", only, stop, progress)
+    verify_place(&place, &Limiter::new(""), "IDN", only, stop, progress).unwrap_or_else(|e| {
+        Report {
+            error: format!("the location: {e}"),
+            ..Default::default()
+        }
+    })
 }
 
 fn run(r: &Stand, d: &Path, only: &Only) -> Report {
@@ -294,12 +303,11 @@ fn the_hashes_a_remote_keeps_are_compared_with_what_was_read() {
 }
 
 /// [`verify`] of the folder `root`: by this crate's own code, with no rclone.
-fn run_own(d: &Path, root: &Path, only: &Only, stop: &AtomicBool) -> Report {
+fn run_own(d: &Path, root: &Path, only: &Only, stop: &Arc<AtomicBool>) -> Report {
     verify(
-        &d.join("work"),
-        &remote(root),
+        &Storage::at(&d.join("state")),
+        &unlisted(remote(root), ""),
         "IDN",
-        "",
         only,
         stop,
         &mut |_, _, _| {},
@@ -311,16 +319,18 @@ fn a_folder_is_checked_without_rclone() {
     let d = idn_common::testing::TempDir::new("idn-cloud-verify-own");
     let root = d.join("remote");
     let lib = two_copies(&root);
-    // (A file a copy cut short left half written: no file of the copy.)
-    put(&root, &format!("{lib}/big.mov.partial"), b"ha");
-    let stop = AtomicBool::new(false);
+    // (A file a copy cut short left half written: no file of the copy. One whose own name
+    // ends so is.)
+    put(&root, &format!("{lib}/big.mov.0123abcd.partial"), b"ha");
+    put(&root, &format!("{lib}/mix.partial"), b"mine");
+    let stop = Arc::new(AtomicBool::new(false));
     let rep = run_own(&d, &root, &Only::default(), &stop);
     assert!(rep.ok(), "{}", rep.to_json());
     assert_eq!(rep.copies.len(), 2);
     let c = rep.copies.iter().find(|c| c.job == "library").unwrap();
     assert!(c.index);
     assert_eq!(c.folder, "IDN/library/Stage PC (3fa9c1)");
-    assert_eq!((c.files, c.listed, c.checked), (3, 2, 3));
+    assert_eq!((c.files, c.listed, c.checked), (4, 2, 4));
     let site = rep.copies.iter().find(|c| c.job == "site").unwrap();
     assert_eq!((site.index, site.files, site.checked), (false, 1, 1));
     // Only one job's, one machine's.
@@ -345,7 +355,7 @@ fn a_folders_missing_and_changed_files_are_named_without_rclone() {
     std::fs::remove_file(root.join(&lib).join("songs/a.wav")).unwrap();
     // (The same size, other bytes: only the hash tells.)
     put(&root, &format!("{lib}/intro.mp4"), b"other bytes");
-    let stop = AtomicBool::new(false);
+    let stop = Arc::new(AtomicBool::new(false));
     let rep = run_own(&d, &root, &Only::default(), &stop);
     assert!(!rep.ok());
     let c = rep.copies.iter().find(|c| c.job == "library").unwrap();
@@ -374,16 +384,28 @@ fn a_folders_missing_and_changed_files_are_named_without_rclone() {
         create: true,
     };
     let rep = verify(
-        &d.join("work"),
-        &made,
+        &Storage::at(&d.join("state")),
+        &unlisted(made, ""),
         "IDN",
-        "",
         &Only::default(),
         &stop,
         &mut |_, _, _| {},
     );
     assert!(rep.error.contains("no copy found"), "{}", rep.to_json());
     assert!(!d.join("nowhere").exists());
+}
+
+/// An archived item has no file in the copy: it isn't looked for there.
+#[test]
+fn an_archived_item_is_not_looked_for() {
+    let index = serde_json::json!({"items": [
+        {"path": "a.mp4", "size": 3, "archived": null},
+        {"path": "old.mp4", "size": 9, "archived": {"at": 5, "key": "k/old.mp4"}},
+        {"path": "Recordings/old", "kind": "recording", "archived": {"at": 5, "key": "k"}},
+    ]});
+    let items = index_items(index.to_string().as_bytes()).unwrap();
+    let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+    assert_eq!(paths, ["a.mp4"]);
 }
 
 /// A recording kept in a library is a folder of files: each is looked for, the folder is

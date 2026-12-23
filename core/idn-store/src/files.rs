@@ -303,27 +303,12 @@ pub(crate) struct FileSeen {
     sha: Vec<u8>,
 }
 
-/// Names never kept: databases (and those moved into Postgres, `*.redb.moved`), files
-/// being written (the `tempfile` crate's `.tmpXXXXXX` too), files set aside, the
-/// operator's start settings (`settings.env`, which a container is given: not the
-/// program's to restore), a staged restore (`restore-pending*`).
-fn skipped(name: &str) -> bool {
-    name.ends_with(".redb")
-        || name.ends_with(".redb.moved")
-        || name.ends_with(".tmp")
-        || name.starts_with(".tmp")
-        || name.ends_with(".part")
-        || name.contains(".bad-")
-        || name.starts_with(".partial")
-        || name == "settings.env"
-        // A site backup staged for the next start (and one set aside after a failed
-        // restore): the folder's own, never the database's to put back.
-        || name == "restore-pending"
-        || name.starts_with("restore-pending.")
+/// What is never kept, by its path under the folder: files being written or set aside, a
+/// machine's own keys and work folders, databases, the start settings, large files
+/// ([`idn_open_protocol::state_table`], and the `tempfile` crate's `.tmpXXXXXX`).
+fn skipped(rel: &str) -> bool {
+    idn_open_protocol::state_table::not_in_rows(rel)
 }
-
-/// The folder's top-level folder of large files over the link, never kept here.
-const LINK_FILES: &str = "files";
 
 /// Whether `rel` is in (or is) one of the folders the opener said are never kept
 /// ([`Store::files_skip`](crate::Store::files_skip)).
@@ -340,11 +325,11 @@ fn left_out(skip: &[String], rel: &str) -> bool {
 fn rel_ok(rel: &str, skip: &[String]) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
-        && rel.split('/').next() != Some(LINK_FILES)
+        && !skipped(rel)
         && !left_out(skip, rel)
-        && rel.split('/').all(|c| {
-            !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', ':', '\0']) && !skipped(c)
-        })
+        && rel
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', ':', '\0']))
 }
 
 /// The folder's files kept here, by their `/`-separated path under it; nothing under a
@@ -366,17 +351,12 @@ fn walk(dir: &Path, skip: &[String]) -> io::Result<HashMap<String, (PathBuf, std
             let Some(name) = name.to_str() else {
                 continue;
             };
-            // The large files machines and applications send over the link
-            // (idn-link.md §L.9.2): on disk only, never rows.
-            if skipped(name) || (prefix.is_empty() && name == LINK_FILES) {
-                continue;
-            }
             let rel = if prefix.is_empty() {
                 name.to_owned()
             } else {
                 format!("{prefix}/{name}")
             };
-            if left_out(skip, &rel) {
+            if skipped(&rel) || left_out(skip, &rel) {
                 continue;
             }
             // Links aren't followed: what they point at isn't the folder's. A file gone

@@ -11,16 +11,38 @@
 //! under a share that dropped and a share that dropped doesn't read as empty. A folder set
 //! to be made (its `create`) is made at the first write instead, once its mount was found
 //! mounted; until then a read finds nothing in it and makes nothing.
+//!
+//! A folder that names no mount may be on a share or a disk all the same, and the mount
+//! point left behind when that is gone looks like an empty folder. So where the caller has
+//! a folder for notes ([`FolderPlace::noted_in`]), the first write leaves a file
+//! ([`MARKER`]) at the destination's top, and a note here says it was there and on which
+//! device. Once noted, a folder without the file is refused as not mounted while it is
+//! empty or on another device.
 
-use super::{Entry, PassedOver, Place, PutAs, Trouble, beside, stopped, told, top_kept};
+use super::{Entry, PassedOver, Place, PutAs, Space, Trouble, beside, stopped, told, top_kept};
 use crate::path::local;
 use crate::{Remote, walk};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// What a file's name ends in while it is being written into a folder: never a file of a
-/// copy, and removed by the next copy when found left over.
+/// The file at the top of a folder destination that says its disk or share is attached
+/// ([`FolderPlace::noted_in`]): in no listing.
+pub const MARKER: &str = ".idn-place";
+
+/// What [`MARKER`] says to whoever finds it.
+const MARKER_TEXT: &str = "IDN keeps files in this folder. By this file it knows that the \
+     disk or the share is attached: leave it here.\n";
+
+/// How the name of a file begins that only tries a place out and is removed again: such a
+/// write leaves no [`MARKER`].
+const TRIAL: &str = ".idn-test.";
+
+/// What a file's name ends in while it is being written into a folder, a random part before
+/// it: such a one is never a file of a copy ([`super::on_its_way`]), and is removed by the
+/// next copy when found left over.
 pub const PARTIAL: &str = ".partial";
 
 /// The bytes read and written at a time.
@@ -36,6 +58,21 @@ pub struct FolderPlace {
     root: PathBuf,
     /// `base` is made at the first write when it isn't there.
     create: bool,
+    /// The note that [`MARKER`] was there; `None`: not looked for.
+    note: Option<PathBuf>,
+    /// The note is as it should be: not written again by this one.
+    noted: Arc<AtomicBool>,
+}
+
+/// The device the file or folder `m` is of is on, where the system says.
+#[cfg(unix)]
+fn device(m: &fs::Metadata) -> Option<u64> {
+    Some(std::os::unix::fs::MetadataExt::dev(m))
+}
+
+#[cfg(not(unix))]
+fn device(_: &fs::Metadata) -> Option<u64> {
+    None
 }
 
 /// `e` with the path it is about in front; one the system refused is a refusal of the
@@ -77,6 +114,24 @@ fn open(at: &Path) -> io::Result<Option<(File, u64)>> {
     Ok(Some((f, size)))
 }
 
+/// When something last came to the file `m` is of, in seconds since 1970: the newer of its
+/// time and when the system last changed anything of it. A file written whole is given its
+/// source's time, often an old one, just before it takes its name.
+#[cfg(unix)]
+fn last_touched(m: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    walk::modified_of(m).max(u64::try_from(m.ctime()).unwrap_or(0))
+}
+
+/// When something last came to the file `m` is of, as far as the system tells, in seconds
+/// since 1970: the newer of its time and when it was made.
+#[cfg(not(unix))]
+fn last_touched(m: &fs::Metadata) -> u64 {
+    let made = m.created().ok();
+    let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    walk::modified_of(m).max(made.map_or(0, |d| d.as_secs()))
+}
+
 /// [`Read::read`], asked again when a signal broke it off.
 fn read_some(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     loop {
@@ -103,23 +158,33 @@ impl FolderPlace {
             base: PathBuf::from(path),
             root: PathBuf::from(path),
             create: *create,
+            note: None,
+            noted: Arc::default(),
         })
     }
 
-    /// The folder `bucket` in the folder `remote` names, as a bucket: its files' paths are
-    /// their keys. It is made at the first write.
-    pub fn bucket(remote: &Remote, bucket: &str) -> io::Result<FolderPlace> {
-        let mut p = FolderPlace::new(remote)?;
-        if bucket.contains('/') {
-            return Err(idn_common::err::invalid_input(
-                "bucket: one folder's name (no /, \\, . or .. and not empty)",
-            ));
+    /// It with notes of this machine's kept in `dir` (made when needed): a destination
+    /// that names no mount is told from the empty folder its disk or share leaves behind,
+    /// as this module's docs say.
+    pub fn noted_in(mut self, dir: &Path) -> FolderPlace {
+        if let Remote::Folder {
+            path, mount: None, ..
+        } = &self.remote
+        {
+            let name = idn_open_protocol::hash::sha256_hex(path.trim_end_matches('/').as_bytes());
+            self.note = Some(dir.join("folders").join(format!("{name}.json")));
         }
-        p.root = local(&p.base, bucket).map_err(|_| {
-            idn_common::err::invalid_input(
-                "bucket: one folder's name (no /, \\, . or .. and not empty)",
-            )
-        })?;
+        self
+    }
+
+    /// The folder `folder` (`IDN/site`; "" the top) in the folder `remote` names: that
+    /// one's being there is asked for, and `folder` is made in it at the first write.
+    pub fn under(remote: &Remote, folder: &str) -> io::Result<FolderPlace> {
+        let mut p = FolderPlace::new(remote)?;
+        let folder = folder.trim_matches('/');
+        if !folder.is_empty() {
+            p.root = local(&p.base, folder)?;
+        }
         Ok(p)
     }
 
@@ -133,14 +198,14 @@ impl FolderPlace {
     pub fn ready(&self) -> io::Result<()> {
         self.remote.mounted()?;
         match fs::metadata(&self.base) {
-            Ok(m) if m.is_dir() => Ok(()),
+            Ok(m) if m.is_dir() => self.attached(Some(&m)),
             Ok(_) => Err(told(
                 Trouble::BadPath,
                 format!("folder {}: a file, not a folder", self.base.display()),
             )),
             // (Made only when the destination says so: a folder that is gone may be a
             // drive that was taken out, and what is under it then isn't the destination.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound && self.create => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.create => self.attached(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Err(told(
                 Trouble::NotThere,
                 format!(
@@ -150,6 +215,106 @@ impl FolderPlace {
                 ),
             )),
             Err(e) => Err(about(&self.base, e)),
+        }
+    }
+
+    /// An error when the destination's folder (`there`; `None`: to be made) isn't the one
+    /// noted before, but what its disk or share left behind.
+    fn attached(&self, there: Option<&fs::Metadata>) -> io::Result<()> {
+        if self.note.is_none() {
+            return Ok(());
+        }
+        if let Some(m) = there {
+            let marker = self.base.join(MARKER);
+            match fs::symlink_metadata(&marker) {
+                Ok(_) => {
+                    self.note_down(m);
+                    return Ok(());
+                }
+                Err(e) if not_there(&e) => {}
+                Err(e) => return Err(about(&marker, e)),
+            }
+        }
+        // (Never used before: a new, empty folder is as good as any.)
+        let Some(was) = self.device_noted() else {
+            return Ok(());
+        };
+        let now = match there {
+            Some(m) => device(m),
+            // (The one it would be made on.)
+            None => self
+                .base
+                .ancestors()
+                .skip(1)
+                .find_map(|p| fs::metadata(p).ok())
+                .and_then(|m| device(&m)),
+        };
+        let another = was.zip(now).is_some_and(|(a, b)| a != b);
+        let empty = there.is_some()
+            && fs::read_dir(&self.base)
+                .map_err(|e| about(&self.base, e))?
+                .next()
+                .is_none();
+        if !another && !empty {
+            return Ok(());
+        }
+        Err(told(
+            Trouble::NotMounted,
+            format!(
+                "folder {}: the disk or the share it was on isn't mounted: nothing is written or \
+                 read until it is back (for a new, empty one in its place, put an empty file \
+                 named {MARKER} there)",
+                self.base.display()
+            ),
+        ))
+    }
+
+    /// The device the note says the marked folder was on (`Some(None)`: not known); `None`:
+    /// there is no note.
+    fn device_noted(&self) -> Option<Option<u64>> {
+        let v = idn_common::fsutil::load_json_readonly::<serde_json::Value>(self.note.as_ref()?);
+        v.ok().flatten().map(|v| v["device"].as_u64())
+    }
+
+    /// Noted: the folder, `m`, has its [`MARKER`]. (Without the note the place works as it
+    /// did before there was one.)
+    fn note_down(&self, m: &fs::Metadata) {
+        let Some(note) = &self.note else { return };
+        if self.noted.swap(true, Ordering::Relaxed) || self.device_noted() == Some(device(m)) {
+            return;
+        }
+        let text = serde_json::json!({"folder": self.base.display().to_string(),
+            "device": device(m)});
+        let kept = note
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| idn_common::fsutil::write_quick(note, text.to_string()));
+        if let Err(e) = kept {
+            idn_open_protocol::log::log(&format!("folder places: {}: {e}", note.display()));
+        }
+    }
+
+    /// The folder marked as in use ([`MARKER`]), after the file at `path` was written.
+    fn mark(&self, path: &str) {
+        let marker = self.base.join(MARKER);
+        if self.note.is_none() || path.starts_with(TRIAL) || fs::symlink_metadata(&marker).is_ok() {
+            return;
+        }
+        let Ok(m) = fs::metadata(&self.base) else {
+            return;
+        };
+        // (Its disk gone since it was looked for: never marked in its place.)
+        if self.device_noted().is_some_and(|was| was != device(&m)) {
+            return;
+        }
+        // (A folder that takes no such file is used without.)
+        let made = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .and_then(|mut f| f.write_all(MARKER_TEXT.as_bytes()));
+        if made.is_ok() {
+            self.note_down(&m);
         }
     }
 
@@ -198,16 +363,20 @@ impl FolderPlace {
             } else {
                 about(&to, e)
             }
-        })
+        })?;
+        self.mark(path);
+        Ok(())
     }
 
-    /// `body` put at `path`, whole or not at all: for what is in memory already.
+    /// `body` put at `path`, whole or not at all.
+    #[cfg(test)]
     pub fn put_bytes(&self, path: &str, body: &[u8]) -> io::Result<()> {
         self.write(path, None, &mut |out| out.write_all(body))
     }
 
     /// The file at `path`, whole (up to [`idn_s3::GET_MAX`]; a larger one is read in ranges);
     /// `None` when there is none.
+    #[cfg(test)]
     pub fn get(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
         let most = idn_s3::GET_MAX as u64;
         match self.read_range(path, 0, most)? {
@@ -225,6 +394,10 @@ impl Place for FolderPlace {
         self.ready()?;
         if self.create {
             fs::create_dir_all(&self.base).map_err(|e| about(&self.base, e))?;
+            // (One made again: empty, it would be taken for a mount point.)
+            if self.device_noted().is_some() {
+                self.mark("");
+            }
         }
         Ok(())
     }
@@ -237,7 +410,9 @@ impl Place for FolderPlace {
         let mut odd = PassedOver::default();
         // (What `each` ended the walk with is given back as it is.)
         let mut ended = false;
+        let at_top = top == self.base;
         let walked = walk::walk(&top, &|_| true, &mut |f| match f {
+            walk::Found::File(e) if at_top && e.path == MARKER => Ok(()),
             walk::Found::File(e) => each(e).inspect_err(|_| ended = true),
             walk::Found::Odd(p) => {
                 odd.note(&p);
@@ -314,6 +489,30 @@ impl Place for FolderPlace {
         })
     }
 
+    /// (The old file is given its second name first, a hard link, and the new one takes the
+    /// first in one step: there is a file at `path` throughout. By moves where the folder's
+    /// system has no such links.)
+    fn replace(
+        &self,
+        path: &str,
+        keep: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let (at, kept) = (self.at(path)?, self.at(keep)?);
+        if let Some(dir) = kept.parent() {
+            fs::create_dir_all(dir).map_err(|e| about(dir, e))?;
+        }
+        if fs::hard_link(&at, &kept).is_err() {
+            self.tidy_above(&kept);
+            return super::replace_by_moves(self, path, keep, from, with, moved);
+        }
+        self.put(path, from, with, moved).inspect_err(|_| {
+            let _ = self.remove(keep);
+        })
+    }
+
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (a, b) = (self.at(from)?, self.at(to)?);
         // (Nothing to move: no folder made for it.)
@@ -353,6 +552,45 @@ impl Place for FolderPlace {
         }
     }
 
+    /// (Files half written, any machine's: a write that goes on changes its file's time, and
+    /// one that is being finished was changed just now, whatever time it was given
+    /// ([`last_touched`]).)
+    fn clear_unfinished(
+        &self,
+        dir: &str,
+        before: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        let mut old = Vec::new();
+        self.files(dir, &mut |e| {
+            if stop() {
+                return Err(stopped());
+            }
+            if e.modified < before && super::is_temp(&e.path, PARTIAL) {
+                old.push(e.path);
+            }
+            Ok(())
+        })?;
+        let mut cleared = 0;
+        for path in &old {
+            if stop() {
+                return Err(stopped());
+            }
+            let path = crate::path::join(dir, path);
+            let at = self.at(&path)?;
+            match fs::symlink_metadata(&at) {
+                Ok(m) if last_touched(&m) < before => {}
+                Ok(_) => continue,
+                // (It got its name meanwhile.)
+                Err(e) if not_there(&e) => continue,
+                Err(e) => return Err(about(&at, e)),
+            }
+            self.remove(&path)?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
     fn read(
         &self,
         path: &str,
@@ -376,6 +614,19 @@ impl Place for FolderPlace {
 
     fn keeps_times(&self) -> bool {
         true
+    }
+
+    /// (Its disk's; of a folder still to be made, the disk it will be on.)
+    fn space(&self) -> io::Result<Option<Space>> {
+        self.ready()?;
+        let there = self.root.ancestors().find(|p| p.is_dir());
+        Ok(there
+            .and_then(idn_open_protocol::diag::free_space)
+            .map(|(free, total)| Space {
+                used: Some(total.saturating_sub(free)),
+                free: Some(free),
+                total: Some(total),
+            }))
     }
 
     fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
@@ -456,6 +707,47 @@ mod tests {
     use super::*;
     use idn_common::testing::TempDir;
 
+    #[test]
+    fn files_left_half_written_go_once_old_enough() {
+        let d = TempDir::new("place-folder-unfinished");
+        let p = FolderPlace::new(&remote(d.path(), None, false)).unwrap();
+        let put = |rel: &str, modified: u64| {
+            let at = d.join(rel);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(&at, b"ha").unwrap();
+            let f = File::options().write(true).open(&at).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
+                .unwrap();
+        };
+        let (old, young) = ("in/a/x.mov.0123abcd.partial", "in/a/y.mov.0123abcd.partial");
+        // (One of another folder, one that isn't a name of ours, and a whole file.)
+        let others = [
+            "out/x.mov.0123abcd.partial",
+            "in/a/own.partial",
+            "in/a/x.mov",
+        ];
+        let now = idn_common::epoch::secs();
+        // (Every file here was made just now: old enough an hour from now.)
+        let later = now + 3_600;
+        put(old, 1_000);
+        put(young, later + 3_600);
+        for o in others {
+            put(o, 1_000);
+        }
+        // One given its source's old time, and about to get its name: not left behind.
+        assert_eq!(p.clear_unfinished("in", now - 60, &|| false).unwrap(), 0);
+        assert!(d.join(old).exists());
+        let e = p.clear_unfinished("in", later, &|| true).unwrap_err();
+        assert_eq!(trouble(&e), Trouble::Stopped);
+        assert!(d.join(old).exists());
+        assert_eq!(p.clear_unfinished("in", later, &|| false).unwrap(), 1);
+        assert!(!d.join(old).exists() && d.join(young).exists());
+        for o in others {
+            assert!(d.join(o).exists(), "{o}");
+        }
+        assert_eq!(p.clear_unfinished("none", later, &|| false).unwrap(), 0);
+    }
+
     fn remote(path: &Path, mount: Option<&Path>, create: bool) -> Remote {
         Remote::Folder {
             path: path.display().to_string(),
@@ -468,7 +760,7 @@ mod tests {
     fn bucket(base: &TempDir) -> FolderPlace {
         let root = base.join("dest");
         fs::create_dir_all(&root).unwrap();
-        FolderPlace::bucket(&remote(&root, None, false), "voice").unwrap()
+        FolderPlace::under(&remote(&root, None, false), "voice").unwrap()
     }
 
     fn put(p: &FolderPlace, path: &str, from: &Path) -> io::Result<()> {
@@ -633,6 +925,45 @@ mod tests {
     }
 
     #[test]
+    fn a_file_replaced_is_kept_and_its_place_never_empty() {
+        let base = TempDir::new("place-folder-replace");
+        let s = bucket(&base);
+        s.put_bytes("k/clip", b"old").unwrap();
+        let src = base.join("new.bin");
+        fs::write(&src, b"newer").unwrap();
+        let with = PutAs::default();
+        // Stopped: as it was, nothing kept.
+        let e = s
+            .replace("k/clip", "gone/1/clip", &src, with, &mut |_, _| false)
+            .unwrap_err();
+        assert_eq!(trouble(&e), Trouble::Stopped);
+        assert_eq!(files(&s, "").unwrap(), ["k/clip"]);
+        assert_eq!(s.folders("").unwrap(), ["k"]);
+        assert_eq!(s.get("k/clip").unwrap().unwrap(), b"old");
+        // The old one is there until the new one is.
+        s.replace("k/clip", "gone/1/clip", &src, with, &mut |_, _| {
+            assert_eq!(s.get("k/clip").unwrap().unwrap(), b"old");
+            true
+        })
+        .unwrap();
+        // By moves, as where there are no hard links.
+        fs::write(&src, b"newest").unwrap();
+        super::super::replace_by_moves(&s, "k/clip", "gone/2/clip", &src, with, &mut |_, _| {
+            assert_eq!(s.get("k/clip").unwrap().unwrap(), b"newer");
+            true
+        })
+        .unwrap();
+        for (path, body) in [
+            ("k/clip", &b"newest"[..]),
+            ("gone/1/clip", b"old"),
+            ("gone/2/clip", b"newer"),
+        ] {
+            assert_eq!(s.get(path).unwrap().unwrap(), body, "{path}");
+        }
+        assert_eq!(files(&s, "").unwrap().len(), 3);
+    }
+
+    #[test]
     fn moves_and_removals_take_the_emptied_folders_up_to_the_top() {
         let base = TempDir::new("place-folder-remove");
         let s = bucket(&base);
@@ -693,10 +1024,10 @@ mod tests {
         }
         assert!(files(&s, "a/../..").is_err() && s.folders("../dest").is_err());
         assert!(!base.join("x").exists());
-        // Its bucket must be one folder's name; only a folder destination is taken.
+        // Its folder stays inside; only a folder destination is taken.
         let r = remote(&base.join("dest"), None, false);
-        for name in ["", "..", "a/b", "a\\b"] {
-            assert!(FolderPlace::bucket(&r, name).is_err(), "{name:?}");
+        for name in ["..", "a/../..", "a\\b"] {
+            assert!(FolderPlace::under(&r, name).is_err(), "{name:?}");
         }
         assert!(FolderPlace::new(&Remote::Rclone { fs: "nas:".into() }).is_err());
     }
@@ -751,10 +1082,30 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_in_a_destination_is_made_by_a_write_and_tells_its_disks_room() {
+        let d = TempDir::new("place-folder-under");
+        let from = d.join("a");
+        fs::write(&from, b"one").unwrap();
+        let base = d.join("nas");
+        let r = remote(&base, None, false);
+        let p = FolderPlace::under(&r, "IDN/site").unwrap();
+        // (The destination itself isn't there: nothing is made, no room told.)
+        assert!(put(&p, "x/a", &from).is_err());
+        assert!(p.space().is_err());
+        fs::create_dir(&base).unwrap();
+        let s = p.space().unwrap().unwrap();
+        assert!(s.total.unwrap() >= s.free.unwrap() && s.total.unwrap() > 0);
+        assert!(!base.join("IDN").exists());
+        put(&p, "x/a", &from).unwrap();
+        assert_eq!(fs::read(base.join("IDN/site/x/a")).unwrap(), b"one");
+        assert!(FolderPlace::under(&r, "../x").is_err());
+    }
+
+    #[test]
     fn a_folder_set_to_be_made_is_made_by_a_write_only() {
         let base = TempDir::new("place-folder-create");
         let dest = base.join("new/dest");
-        let s = FolderPlace::bucket(&remote(&dest, None, true), "voice").unwrap();
+        let s = FolderPlace::under(&remote(&dest, None, true), "voice").unwrap();
         // Read before anything was written: nothing there, and nothing made.
         s.ready().unwrap();
         assert_eq!(s.get("a/b").unwrap(), None);
@@ -779,6 +1130,101 @@ mod tests {
         assert!(put(&unmounted, "a", &dest).is_err());
         assert!(unmounted.put_bytes("a", b"x").is_err() && unmounted.get("a").is_err());
         assert!(!share.join("idn").exists(), "nothing made under the mount");
+    }
+
+    /// A disk or share that is gone leaves its empty mount point: refused once the folder
+    /// was used, in a program started again too.
+    #[test]
+    fn a_folder_used_before_and_empty_now_is_not_mounted() {
+        let base = TempDir::new("place-folder-marker");
+        let (dest, notes, away) = (base.join("dest"), base.join("notes"), base.join("away"));
+        fs::create_dir(&dest).unwrap();
+        let open = || {
+            FolderPlace::under(&remote(&dest, None, false), "IDN")
+                .unwrap()
+                .noted_in(&notes)
+        };
+        let top = || {
+            FolderPlace::new(&remote(&dest, None, false))
+                .unwrap()
+                .noted_in(&notes)
+        };
+        // Brand-new and empty: used; neither a look nor a trial marks it.
+        let s = open();
+        s.reach("").unwrap();
+        assert!(files(&s, "").unwrap().is_empty());
+        top().put_bytes(".idn-test.0123", b"x").unwrap();
+        top().remove(".idn-test.0123").unwrap();
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        s.put_bytes("a", b"a").unwrap();
+        assert!(dest.join(MARKER).is_file());
+        assert_eq!(files(&top(), "").unwrap(), ["IDN/a"], "not listed");
+        // Gone: what it leaves is empty.
+        fs::rename(&dest, &away).unwrap();
+        fs::create_dir(&dest).unwrap();
+        for p in [s.clone(), open()] {
+            for e in [
+                p.reach("").unwrap_err(),
+                p.put_bytes("b", b"b").unwrap_err(),
+                files(&p, "").unwrap_err(),
+            ] {
+                assert_eq!(trouble(&e), Trouble::NotMounted, "{e}");
+            }
+        }
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "nothing written");
+        // A new disk in its place, said so by hand; then the old one back.
+        fs::write(dest.join(MARKER), b"").unwrap();
+        open().put_bytes("c", b"c").unwrap();
+        fs::remove_dir_all(&dest).unwrap();
+        fs::rename(&away, &dest).unwrap();
+        assert_eq!(open().get("a").unwrap().unwrap(), b"a");
+        // Only the file removed, on the same device: made again by the next write.
+        fs::remove_file(dest.join(MARKER)).unwrap();
+        open().put_bytes("d", b"d").unwrap();
+        assert!(dest.join(MARKER).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marked_folder_on_another_device_is_not_mounted() {
+        let base = TempDir::new("place-folder-device");
+        let (dest, notes) = (base.join("share/dest"), base.join("notes"));
+        fs::create_dir(base.join("share")).unwrap();
+        let open = || {
+            FolderPlace::new(&remote(&dest, None, true))
+                .unwrap()
+                .noted_in(&notes)
+        };
+        let s = open();
+        s.put_bytes("a", b"a").unwrap();
+        // Removed on the same device: made again.
+        fs::remove_dir_all(&dest).unwrap();
+        s.reach("").unwrap();
+        s.put_bytes("a", b"a").unwrap();
+        let note = s.note.clone().unwrap();
+        let elsewhere = || {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&note).unwrap()).unwrap();
+            v["device"] = (v["device"].as_u64().unwrap() + 1).into();
+            fs::write(&note, v.to_string()).unwrap();
+        };
+        // The device's number is another after a restart: with its file it is the one, and
+        // the note follows.
+        elsewhere();
+        assert_eq!(open().get("a").unwrap().unwrap(), b"a");
+        assert_eq!(
+            open().device_noted(),
+            Some(device(&fs::metadata(&dest).unwrap()))
+        );
+        // Without: another's files under the mount point, or none there at all.
+        elsewhere();
+        fs::remove_file(dest.join(MARKER)).unwrap();
+        let e = open().put_bytes("b", b"b").unwrap_err();
+        assert_eq!(trouble(&e), Trouble::NotMounted, "{e}");
+        fs::remove_dir_all(&dest).unwrap();
+        let e = open().reach("").unwrap_err();
+        assert_eq!(trouble(&e), Trouble::NotMounted, "{e}");
+        assert!(!dest.exists(), "nothing made under the mount");
     }
 
     #[cfg(target_os = "linux")]

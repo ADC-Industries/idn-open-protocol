@@ -213,6 +213,11 @@ struct MachineRing {
     /// Receivers that may use the rings (offered and not refused): when the last one goes,
     /// so do the rings (their memory).
     users: usize,
+    /// Those of them that want pictures above 8 bits: with none, the 16-bit planes are left
+    /// out of the rings.
+    precise_users: usize,
+    /// The last few pictures put in with their 16-bit planes (their place in the ring).
+    precise_written: VecDeque<u64>,
     /// Receivers reading the rings now: those taking the pictures' samples, and those
     /// taking them on the GPU (§E.27). With none of the first, the samples are left out.
     cpu_takers: usize,
@@ -231,7 +236,11 @@ struct MachineRing {
 
 /// A receiver on this machine that may use the output's rings (§E.26), for as long as it
 /// is held (dropped when it refuses them or goes): the rings go with the last.
-struct RingUse<'a>(&'a MachineRings);
+struct RingUse<'a> {
+    machine: &'a MachineRings,
+    /// It wants pictures above 8 bits.
+    precise: bool,
+}
 
 /// A receiver reading the rings, counted as taking the samples or the GPU's pictures
 /// (§E.27), for as long as it is held.
@@ -469,6 +478,9 @@ struct Wants {
     /// One picture in this many is enough for the receiver (`adapt/1`, §E.16.2: a
     /// preview): the others aren't made for it at all.
     every: Option<u32>,
+    /// The receiver wants pictures above 8 bits (`x_idn_precise`, §E.7): on this machine,
+    /// the 16-bit planes through the rings.
+    precise: bool,
     /// The receiver takes changed regions (`regions/1`, §E.15.1).
     regions: bool,
     /// The receiver takes encrypted multicast (`mcast/1`, §E.17.2).

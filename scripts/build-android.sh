@@ -54,6 +54,8 @@ OUT="${ANDROID_OUT:-$IMPL/target/android}"
 # shellcheck source=lock.sh
 source "$IMPL/scripts/lock.sh"
 heavy_lock build-android
+# shellcheck source=remap.sh
+source "$IMPL/scripts/remap.sh"
 # Its capped builds stop when this script is gone (scripts/dev/capped.sh).
 export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
 CAP="${IDN_CAP:-$IMPL/scripts/dev/capped.sh}"
@@ -83,7 +85,7 @@ aar() {
     local triple="${pair%%:*}" abi="${pair##*:}"
     echo "build-android: $name $abi"
     local log
-    log="$(IDN_BUILD="${IDN_BUILD:-dev}" "$CAP" "android-$name-$abi" 16G 8 build --release --target "$triple" -p "$crate" 2>&1)" || true
+    log="$(IDN_BUILD="${IDN_BUILD:-dev}" remapped "$triple" "$CAP" "android-$name-$abi" 16G 8 build --release --target "$triple" -p "$crate" 2>&1)" || true
     # (A failed build may leave an older library in target/: its exit decides.)
     if ! grep -q "cargo exit 0" <<<"$log"; then
       grep -E "^error|cargo exit" <<<"$log" | sed -n '1,8p' >&2
@@ -98,6 +100,16 @@ aar() {
     if [ "$abi" != armeabi-v7a ] && "$TC/llvm-readelf" -lW "$w/aar/jni/$abi/lib$lib.so" \
         | awk '$1 == "LOAD" { print $NF }' | grep -qv '^0x4000$'; then
       echo "build-android: $name $abi: a segment not aligned to 16 KB" >&2
+      exit 1
+    fi
+    # None of this machine's paths in what is shipped (scripts/remap.sh): the lines of the
+    # library with the home folder in them, counted.
+    local home="${HOME%/}" held
+    held="$(grep -c -a -F -- "$home/" "$w/aar/jni/$abi/lib$lib.so" || true)"
+    echo "build-android: $name $abi: the home folder's path in it: $held"
+    if [ "$held" != 0 ]; then
+      grep -a -o -E "$home/[[:alnum:]_./@+-]*" "$w/aar/jni/$abi/lib$lib.so" | sort -u | sed -n '1,5p' >&2 || true
+      echo "build-android: $name $abi: error: the library carries this machine's paths" >&2
       exit 1
     fi
     cp "$w/aar/jni/$abi/lib$lib.so" "$w/apk/lib/$abi/"

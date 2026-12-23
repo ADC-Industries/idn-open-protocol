@@ -225,9 +225,9 @@ impl Play {
         };
         let d = or_stream(frame.description(), &stream_description(s));
         let mut c = idn_open_protocol::color::ColorConfig::default();
-        let bits = describe(&d, &mut c);
+        describe(&d, &mut c);
         self.out.set_color(&c);
-        self.out.set_bits(bits.min(super::SENT_BITS));
+        self.out.set_bits(sent_bits(d.format, self.cfg.ten_bit));
     }
 
     /// A decoded picture of time `t`: to the download helpers when it is on the GPU and
@@ -334,9 +334,12 @@ impl Play {
         let tc = self.tc0 + k.0 * 10;
         self.last_tc = self.last_tc.max(tc);
         match item {
-            Item::Video(mut f) => {
-                f.timecode = Some(tc);
-                let _ = self.out.send_planes(f);
+            Item::Video(Sent { mut frame, precise }) => {
+                frame.timecode = Some(tc);
+                let _ = match precise {
+                    Some(p) => self.out.send_planes_precise(frame, p),
+                    None => self.out.send_planes(frame),
+                };
             }
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             Item::VideoGpu(mut f, pic) => {
@@ -541,9 +544,9 @@ impl Play {
     /// up, or the end of a pass took a while) holds the clock back by its lateness, so
     /// that the sound waits with it and overdue pictures don't go out in a burst, of
     /// which a receiver's connection keeps only the last.
-    pub(super) fn queue_video(&mut self, t: i64, pf: PlanarFrame) {
+    pub(super) fn queue_video(&mut self, t: i64, pf: Sent) {
         // (A compressed picture alone, as it was read, isn't the decoder's lateness.)
-        if self.clock_started && !self.paused && !pf.planes.is_empty() {
+        if self.clock_started && !self.paused && !pf.frame.planes.is_empty() {
             let now_media = self.now_media();
             if t < now_media {
                 self.picture_late(Duration::from_micros((now_media - t) as u64));
@@ -551,16 +554,21 @@ impl Play {
         }
         // Only a pass's first picture is kept (a still has one): video's aren't held.
         self.pass_pictures += 1;
-        self.last_picture = (self.pass_pictures == 1 && !pf.planes.is_empty()).then(|| pf.clone());
+        match pf.bytes() {
+            0 => {}
+            n => self.picture_bytes = n,
+        }
+        self.last_picture =
+            (self.pass_pictures == 1 && !pf.frame.planes.is_empty()).then(|| pf.clone());
         self.queue.insert((t, 0), Item::Video(pf));
     }
 
     /// The file's compressed picture of time `t` alone, for receivers passing it through
     /// while nothing needs the samples.
-    pub(super) fn coded_only(&mut self, t: i64) -> Option<PlanarFrame> {
+    pub(super) fn coded_only(&mut self, t: i64) -> Option<Sent> {
         let c = self.coded_for(t)?;
         let s = self.vstream.as_ref()?;
-        Some(PlanarFrame {
+        let frame = PlanarFrame {
             layout: Fourcc::Shq2,
             width: s.width,
             height: s.height,
@@ -569,7 +577,8 @@ impl Play {
             timecode: None,
             audio: None,
             coded: Some(c),
-        })
+        };
+        Some(frame.into())
     }
 
     /// The compressed picture of time `t`; older ones never got a picture.
@@ -577,15 +586,18 @@ impl Play {
         self.coded.take_in_order(t)
     }
 
-    /// A decoded picture as planes ([`to_planar`]), with its compressed form when passing
+    /// A decoded picture as planes ([`Make::sent`]), with its compressed form when passing
     /// through.
-    pub(super) fn picture(&mut self, f: FrameRef, t: i64) -> io::Result<PlanarFrame> {
+    pub(super) fn picture(&mut self, f: FrameRef, t: i64) -> io::Result<Sent> {
         let coded = self.coded_for(t);
-        let rotation = self.vstream.as_ref().map_or(0, |s| s.rotation);
+        let make = Make {
+            rotation: self.vstream.as_ref().map_or(0, |s| s.rotation),
+            ten_bit: self.cfg.ten_bit,
+        };
         if let Some(s) = self.vstream.as_ref() {
             f.default_range(s.color_range);
         }
-        to_planar(f, &mut self.scaler, &mut self.scaled, coded).map(|pf| rotated(pf, rotation))
+        make.sent(f, &mut self.scaler, &mut self.scaled, coded, false)
     }
 
     /// A picture out of the decoder, for the decoder choice ([`Pick`], the network
@@ -624,7 +636,7 @@ impl Play {
         }
         if let Some(decided) = r.decided {
             if self.cfg.remember_decoder {
-                remember(&decoder_key(s), decided == Way::Software);
+                remember(&decoder_key(s, self.cfg.ten_bit), decided == Way::Software);
             }
             if decided == Way::Software {
                 // (Its GPU surfaces let go: software from here.)
@@ -689,6 +701,30 @@ impl Play {
         }
     }
 
+    /// Whether the pictures read ahead leave room for another within
+    /// [`PlayerConfig::read_ahead_mb`] ([`room`]).
+    pub(super) fn pictures_fit(&self) -> bool {
+        let sizes = self.queue.values().filter_map(|i| match i {
+            Item::Video(s) => Some(s.bytes()).filter(|&n| n > 0),
+            _ => None,
+        });
+        // (Those at the helpers: as large as the last one that came back.)
+        let coming = self.downloads.as_ref().map_or(0, |d| d.len());
+        let coming = std::iter::repeat_n(self.picture_bytes, coming);
+        room(sizes.chain(coming), self.cfg.read_ahead_mb)
+    }
+
+    /// Whether a file's sound is about to run out (under 100 ms of it queued) while more is
+    /// to come: read on for it whatever the pictures take, or it has a gap. Pictures 2 s
+    /// past its last sound: it is over.
+    pub(super) fn sound_short(&mut self) -> bool {
+        // (Paused, none is played, and media time as counted here runs on.)
+        self.astream.is_some()
+            && !self.paused
+            && self.last_video_t - self.last_audio_t < 2_000_000
+            && self.last_audio_t - self.now_media() < 100_000
+    }
+
     /// Enough pictures on their way to the download helpers (each holds a GPU surface):
     /// twice the helpers.
     pub(super) fn downloads_full(&self) -> bool {
@@ -720,16 +756,23 @@ impl Play {
     }
 }
 
-/// A player's GPU downloads ([`crate::Downloads`], the network decoders' pool): keyed
-/// by media time (µs), each with the file's compressed picture of that time, made planar
-/// ([`to_planar`]) and turned upright.
-pub(super) type PlayerDownloads = crate::Downloads<Option<CodedPicture>, PlanarFrame>;
+/// Whether pictures of these `sizes` (bytes) leave room for another in `mb` MB: always with
+/// fewer than two, so one waits while another is shown. (The next is taken to be their mean.)
+pub(super) fn room(sizes: impl Iterator<Item = usize>, mb: u32) -> bool {
+    let (n, bytes) = sizes.fold((0usize, 0u64), |(n, sum), s| (n + 1, sum + s as u64));
+    n < 2 || bytes + bytes / n as u64 <= u64::from(mb) * 1_000_000
+}
 
-/// The player's download helpers ([`crate::download_depth`] of them) for a video turned
-/// by `rotation` whose pictures that state no range are `range`. `what` starts their
+/// A player's GPU downloads ([`crate::Downloads`], the network decoders' pool): keyed
+/// by media time (µs), each with the file's compressed picture of that time, made ready to
+/// send ([`Make::sent`]).
+pub(super) type PlayerDownloads = crate::Downloads<Option<CodedPicture>, Sent>;
+
+/// The player's download helpers ([`crate::download_depth`] of them) for a video made ready
+/// as `make` says, whose pictures that state no range are `range`. `what` starts their
 /// timing log's line.
 pub(super) fn start_downloads(
-    rotation: u16,
+    make: Make,
     range: ff::AVColorRange,
     what: String,
 ) -> io::Result<PlayerDownloads> {
@@ -752,15 +795,14 @@ pub(super) fn start_downloads(
                     let f = m.as_ref();
                     f.default_range(range);
                     timing.download = t0.elapsed().as_secs_f64();
-                    to_planar_from(f, &mut scaler, &mut scaled, coded, true)
+                    make.sent(f, &mut scaler, &mut scaled, coded, true)
                 }
                 None => frame.downloaded(&sw).and_then(|f| {
                     f.default_range(range);
                     timing.download = t0.elapsed().as_secs_f64();
-                    to_planar(f, &mut scaler, &mut scaled, coded)
+                    make.sent(f, &mut scaler, &mut scaled, coded, false)
                 }),
-            }
-            .map(|pf| rotated(pf, rotation));
+            };
             drop(frame); // the surface goes back to the decoder
             timing.convert = t0.elapsed().as_secs_f64() - timing.download;
             (r, timing)

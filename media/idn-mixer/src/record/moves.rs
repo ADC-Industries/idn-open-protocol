@@ -35,7 +35,7 @@ pub const ANSWER_MAX: usize = 5000;
 pub const PLUGIN_STATE: &str = "plugin_state";
 /// The settings that are not part of a mix: kept with the desk, the IEM mixes, the
 /// headphones and how solo is heard.
-pub const NOT_MIX: [&str; 21] = [
+pub const NOT_MIX: [&str; 22] = [
     "x32",
     "clock",
     "clock_device",
@@ -48,6 +48,7 @@ pub const NOT_MIX: [&str; 21] = [
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "record_gap_max_s",
     "player_patch",
     "auto_park",
     "iem_control",
@@ -434,6 +435,17 @@ pub fn value_of(s: &Settings) -> Result<Value, String> {
 pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
     let (mut a, mut b) = (before.clone(), after.clone());
     mark_states(&mut a, &mut b);
+    // The channels apart, and only those that differ made into JSON: a fader's step
+    // turned every channel of both settings into JSON to find the one number changed.
+    let apart = a.channels.len() == b.channels.len();
+    let (ca, cb) = if apart {
+        (
+            std::mem::take(&mut a.channels),
+            std::mem::take(&mut b.channels),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut va = serde_json::to_value(&a).ok()?;
     let mut vb = serde_json::to_value(&b).ok()?;
     for v in [&mut va, &mut vb] {
@@ -443,7 +455,24 @@ pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
             }
         }
     }
-    let mut d = diff(&va, &vb)?;
+    let channels: Map<String, Value> = ca
+        .iter()
+        .zip(&cb)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .filter_map(|(i, (x, y))| {
+            let (x, y) = (serde_json::to_value(x).ok()?, serde_json::to_value(y).ok()?);
+            diff(&x, &y).map(|d| (i.to_string(), d))
+        })
+        .collect();
+    let mut d = diff(&va, &vb);
+    if !channels.is_empty() {
+        let rest = d.get_or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(m) = rest {
+            m.insert("channels".into(), Value::Object(channels));
+        }
+    }
+    let mut d = d?;
     state_marks(&mut d);
     filter(&d, |k| !k.iter().any(|x| LISTENING.contains(&x.as_str())))
 }
@@ -451,6 +480,20 @@ pub fn change(before: &Settings, after: &Settings) -> Option<Value> {
 /// The patch that brings `now` to `target` on the leaves `keep` keeps.
 pub fn toward(now: &Value, target: &Value, keep: impl Fn(&[String]) -> bool) -> Option<Value> {
     filter(&diff(now, target)?, keep)
+}
+
+/// When every one of `patches` sets parts of channels `s` has and nothing else: each
+/// channel's patch, in order.
+fn channel_patches<'a>(s: &Settings, patches: &'a [Value]) -> Option<Vec<(usize, &'a Value)>> {
+    let mut out = Vec::new();
+    for p in patches {
+        let m = p.as_object().filter(|m| m.len() == 1)?;
+        for (k, v) in m.get("channels")?.as_object()? {
+            let i = k.parse::<usize>().ok().filter(|i| *i < s.channels.len())?;
+            out.push((i, v.is_object().then_some(v)?));
+        }
+    }
+    Some(out)
 }
 
 /// `patches` applied to settings, in order: each plugin's saved state kept where the same
@@ -465,11 +508,25 @@ pub fn apply_to(s: &mut Settings, patches: &[Value]) -> Result<(), String> {
                 .collect()
         })
         .collect();
-    let mut v = serde_json::to_value(&work).map_err(|e| e.to_string())?;
-    for p in patches {
-        apply(&mut v, p);
-    }
-    let mut new: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    let mut new = match channel_patches(&work, patches) {
+        // Patches of channels alone (a fader, a mute, a send: nearly every move): those
+        // channels through JSON, not the whole desk for one number.
+        Some(of) => {
+            for (i, p) in of {
+                let mut v = serde_json::to_value(&work.channels[i]).map_err(|e| e.to_string())?;
+                apply(&mut v, p);
+                work.channels[i] = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            }
+            work
+        }
+        None => {
+            let mut v = serde_json::to_value(&work).map_err(|e| e.to_string())?;
+            for p in patches {
+                apply(&mut v, p);
+            }
+            serde_json::from_value(v).map_err(|e| e.to_string())?
+        }
+    };
     for (l, k) in insert_lists(&mut new).into_iter().zip(kept) {
         for (i, (key, state)) in l.iter_mut().zip(k) {
             if i.key == key && i.state.is_empty() {

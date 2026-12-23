@@ -489,7 +489,7 @@ impl Console {
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
     /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`,
     /// `feedback`, `record_format`, `recordings_place`, `edit_history_max`,
-    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`.
+    /// `edit_cut_fade_ms`, `osc_client_keep_s`, `behind_ms`, `record_gap_max_s`.
     /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
     /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
@@ -676,6 +676,14 @@ impl Console {
                     .ok_or_else(|| {
                         format!("behind_ms: {BEHIND_MS_MIN} to {BEHIND_MS_MAX} ms")
                     })?;
+            }
+            // The most silence a recording has written for one gap, from the next one.
+            if let Some(v) = patch.get("record_gap_max_s") {
+                use crate::desk::RECORD_GAP_LIMIT_S;
+                s.record_gap_max_s = v
+                    .as_u64()
+                    .filter(|n| (1..=RECORD_GAP_LIMIT_S).contains(n))
+                    .ok_or_else(|| format!("record_gap_max_s: 1 to {RECORD_GAP_LIMIT_S} seconds"))?;
             }
             // The X32 whose preamps the desk controls (§M.23.1): "", "auto", an address.
             if let Some(a) = patch.get("x32").and_then(|x| x.get("address")) {
@@ -927,6 +935,7 @@ const DESK_NULL_UNCHANGED: &[&str] = &[
     "edit_cut_fade_ms",
     "osc_client_keep_s",
     "behind_ms",
+    "record_gap_max_s",
 ];
 
 /// A `desk` patch without those keys given as null.

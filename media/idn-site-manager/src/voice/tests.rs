@@ -779,157 +779,146 @@ fn two_sites_voices_share_a_door_each_by_its_name() {
     drop(two);
 }
 
-/// The stores on disk need no bucket; an S3 setting makes the client, its settings
-/// checked (nothing is asked of the bucket yet).
-#[test]
-fn a_bucket_is_made_from_the_s3_settings() {
-    use crate::link::server::{RecordingsStore, S3Settings};
-    assert!(
-        super::clip_store(&RecordingsStore::Database, std::path::Path::new("."))
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        super::clip_store(&RecordingsStore::Folder, std::path::Path::new("."))
-            .unwrap()
-            .is_none()
-    );
-    let e = super::clip_store(
-        &RecordingsStore::S3(S3Settings::default()),
-        std::path::Path::new("."),
-    )
-    .err()
-    .expect("refused");
-    assert!(e.to_string().contains("endpoint"), "{e}");
-    let set = S3Settings {
-        endpoint: "http://127.0.0.1:9".into(),
-        bucket: "clips".into(),
-        access_key: "key".into(),
-        secret_key: "secret".into(),
-        ..S3Settings::default()
+/// The folder `at` as a storage location of the state folder `dir`.
+fn folder_location(dir: &std::path::Path, at: &std::path::Path, mount: Option<&std::path::Path>) {
+    let l = idn_storage::Location {
+        id: "loc-clips".into(),
+        name: "Clips".into(),
+        remote: idn_rclone::Remote::Folder {
+            path: at.display().to_string(),
+            mount: mount.map(|m| m.display().to_string()),
+            create: false,
+        },
+        scope: idn_storage::Scope::Machine(idn_storage::SITE_MANAGER.into()),
+        limit: String::new(),
     };
-    assert!(
-        super::clip_store(&RecordingsStore::S3(set), std::path::Path::new("."))
-            .unwrap()
-            .is_some()
-    );
+    let storage = idn_storage::Storage::at(dir);
+    storage.locations().put(l).unwrap();
 }
 
-/// A folder destination is written directly, with no rclone program: recordings lie as
-/// plain files in the bucket's folder, read back and are removed (the emptied folders
-/// with them); a folder whose share isn't mounted is not written to.
+/// Voice's recordings in the folder `voice` of the location `loc-clips` of the state folder
+/// `dir`, as [`super::recordings`] makes them.
+fn clips(dir: &std::path::Path) -> std::sync::Arc<dyn idn_voice::ClipStore> {
+    let set =
+        crate::link::server::RecordingsStore::Location(crate::link::server::RecordingsLocation {
+            location: "loc-clips".into(),
+            ..Default::default()
+        });
+    match super::recordings(&set, "0123456789abcdef", dir) {
+        idn_voice::Recordings::Bucket(c) => c.store,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Recordings lie in a location as plain files under their names, are read back and are
+/// removed (the emptied folders with them); the location says that Voice uses it and how it
+/// does.
 #[test]
-fn a_folder_destination_keeps_recordings_without_rclone() {
-    use crate::link::server::{RecordingsStore, RemoteSettings, S3Settings};
-    let base = idn_common::testing::TempDir::new("sm-voice-folder-store");
-    let dest = base.join("dest");
+fn a_location_keeps_recordings_as_plain_files() {
+    let base = idn_common::testing::TempDir::new("sm-voice-location");
+    let (state, dest) = (base.join("state"), base.join("dest"));
+    std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&dest).unwrap();
-    let remote = |to: idn_rclone::Remote| {
-        RecordingsStore::Remote(RemoteSettings {
-            to,
-            sending: S3Settings {
-                bucket: "voice".into(),
-                ..S3Settings::default()
-            },
-        })
-    };
-    let set = remote(idn_rclone::Remote::Folder {
-        path: dest.display().to_string(),
-        mount: None,
-        create: false,
-    });
-    let store = super::clip_store(&set, &base.join("state"))
-        .unwrap()
-        .expect("a bucket");
+    let storage = idn_storage::Storage::at(&state);
+    let store = clips(&state);
     let rt = runtime();
     let key = "site/2026-01-02/direct/101500-person-a-1.opus";
-    rt.block_on(store.put(key, b"OggS".to_vec(), idn_voice::clips::CONTENT_TYPE))
-        .unwrap();
+    let put =
+        |what: &[u8]| rt.block_on(store.put(key, what.to_vec(), idn_voice::clips::CONTENT_TYPE));
+    // Not set up yet: they wait, and nobody is told of an outage.
+    put(b"OggS").unwrap_err();
+    folder_location(&state, &dest, None);
+    put(b"OggS").unwrap();
     assert_eq!(
         std::fs::read(dest.join("voice").join(key)).unwrap(),
         b"OggS"
     );
     assert_eq!(rt.block_on(store.get(key)).unwrap().unwrap(), b"OggS");
+    let h = storage.health("loc-clips");
+    assert_eq!(h.state, idn_storage::State::Ok);
+    assert_eq!(h.used_by, ["voice recordings"]);
+    let e = storage.remove("loc-clips", &[]).unwrap_err().to_string();
+    assert!(e.contains("voice recordings"), "{e}");
     rt.block_on(store.delete(key)).unwrap();
     assert_eq!(rt.block_on(store.get(key)).unwrap(), None);
     rt.block_on(store.delete(key)).unwrap();
     assert!(!dest.join("voice/site").exists());
-    assert!(
-        !base.join("state/rec-store").exists(),
-        "no rclone work folder"
-    );
-
-    // Its share not mounted: refused, nothing written under it.
-    let share = base.join("share");
-    std::fs::create_dir_all(share.join("idn")).unwrap();
-    let set = remote(idn_rclone::Remote::Folder {
-        path: share.join("idn").display().to_string(),
-        mount: Some(share.display().to_string()),
-        create: false,
-    });
-    let store = super::clip_store(&set, &base.join("state"))
-        .unwrap()
-        .expect("a bucket");
-    let e = rt
-        .block_on(store.put(key, b"OggS".to_vec(), idn_voice::clips::CONTENT_TYPE))
-        .unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
-    assert!(!share.join("idn/voice").exists());
+    // (Nothing left of what was on its way.)
+    let work = state.join(crate::link::server::VOICE_REC_WORK);
+    assert_eq!(std::fs::read_dir(work).unwrap().count(), 0);
 }
 
-/// The keys' site part: the one set, else the site CA's fingerprint's first 16 hex
+/// A location changed is followed with no restart; one whose share isn't mounted is not
+/// written to, and its outage is its health's.
+#[test]
+fn a_changed_location_is_followed_without_a_restart() {
+    let base = idn_common::testing::TempDir::new("sm-voice-location-changed");
+    let state = base.join("state");
+    let (one, two, share) = (base.join("one"), base.join("two"), base.join("share"));
+    for d in [&state, &one, &two, &share.join("idn")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let storage = idn_storage::Storage::at(&state);
+    folder_location(&state, &one, None);
+    let store = clips(&state);
+    let rt = runtime();
+    let put =
+        |key: &str| rt.block_on(store.put(key, b"OggS".to_vec(), idn_voice::clips::CONTENT_TYPE));
+    put("site/a.opus").unwrap();
+    assert!(one.join("voice/site/a.opus").exists());
+
+    folder_location(&state, &two, None);
+    put("site/b.opus").unwrap();
+    assert!(two.join("voice/site/b.opus").exists());
+    assert!(!one.join("voice/site/b.opus").exists());
+
+    folder_location(&state, &share.join("idn"), Some(&share));
+    let e = put("site/c.opus").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected, "{e}");
+    assert!(!share.join("idn/voice").exists());
+    let h = storage.health("loc-clips");
+    assert_eq!(h.state, idn_storage::State::NotMounted);
+
+    folder_location(&state, &two, None);
+    put("site/c.opus").unwrap();
+    assert!(two.join("voice/site/c.opus").exists());
+    let h = storage.health("loc-clips");
+    assert_eq!(h.state, idn_storage::State::Ok);
+}
+
+/// The database needs no location, and no use of one is kept.
+#[test]
+fn the_database_uses_no_location() {
+    let base = idn_common::testing::TempDir::new("sm-voice-database");
+    let storage = idn_storage::Storage::at(base.path());
+    drop(clips(base.path()));
+    assert_eq!(storage.used_by("loc-clips"), ["voice recordings"]);
+    let r = super::recordings(&Default::default(), "", base.path());
+    assert!(matches!(r, idn_voice::Recordings::Database));
+    assert!(storage.used_by("loc-clips").is_empty());
+}
+
+/// The names' site part: the one set, else the site CA's fingerprint's first 16 hex
 /// digits, lower case; the timings as set.
 #[test]
-fn the_bucket_settings_come_from_the_site_managers() {
-    use crate::link::server::S3Settings;
+fn how_recordings_are_sent_comes_from_the_site_managers_settings() {
+    use crate::link::server::RecordingsLocation;
     let fp = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
-    let s = S3Settings {
-        prefix: "voice".into(),
+    let l = RecordingsLocation {
         uploads: 3,
         retry_min: std::time::Duration::from_secs(7),
         ..Default::default()
     };
-    let c = super::clip_settings(&s, fp);
+    let c = super::clip_settings(&l, fp);
     assert_eq!(c.site, "0123456789abcdef");
-    assert_eq!(c.prefix, "voice");
     assert_eq!(c.uploads, 3);
     assert_eq!(c.retry_first, std::time::Duration::from_secs(7));
     let c = super::clip_settings(
-        &S3Settings {
+        &RecordingsLocation {
             site: Some("north-campus".into()),
             ..Default::default()
         },
         fp,
     );
     assert_eq!(c.site, "north-campus");
-}
-
-/// A bucket's error never carries the secret, whatever the client put in it.
-#[test]
-fn the_buckets_errors_never_carry_the_secret() {
-    struct Leaky;
-    impl idn_voice::ClipStore for Leaky {
-        fn put(&self, _: &str, _: Vec<u8>, _: &str) -> idn_voice::ClipFuture<'_, ()> {
-            Box::pin(async { Err(std::io::Error::other("refused for key very-secret-text")) })
-        }
-        fn get(&self, _: &str) -> idn_voice::ClipFuture<'_, Option<Vec<u8>>> {
-            Box::pin(async { Err(std::io::Error::other("very-secret-text")) })
-        }
-        fn delete(&self, _: &str) -> idn_voice::ClipFuture<'_, ()> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-    use idn_voice::ClipStore as _;
-    let b = super::Scrubbed {
-        inner: std::sync::Arc::new(Leaky),
-        secret: "very-secret-text".into(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let e = rt.block_on(b.put("k", Vec::new(), "x")).unwrap_err();
-    assert_eq!(e.to_string(), "refused for key (hidden)");
-    let e = rt.block_on(b.get("k")).unwrap_err();
-    assert!(!e.to_string().contains("very-secret-text"));
-    rt.block_on(b.delete("k")).unwrap();
 }

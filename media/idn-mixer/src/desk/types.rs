@@ -975,6 +975,10 @@ pub struct Settings {
     /// ([`BEHIND_MS_MIN`] to [`BEHIND_MS_MAX`], 5 by default): the state's `behind` and
     /// the event of the same name. Kept with the desk, not taken from snapshots.
     pub behind_ms: f32,
+    /// The most silence a recording has written for sound lost in one go (1 to
+    /// [`RECORD_GAP_LIMIT_S`] s, 60 by default): a longer gap ends the recording with an
+    /// error, from the next recording. Kept with the desk, not taken from snapshots.
+    pub record_gap_max_s: u64,
 }
 
 /// A named output endpoint: some desk outputs published as their own

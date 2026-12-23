@@ -487,6 +487,7 @@ pub(super) fn parse_wants(e: &crate::control::Element, low: bool) -> Wants {
         .attr("x_idn_every")
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|n| EVERY_RANGE.contains(n));
+    let precise = e.attr("x_idn_precise") == Some("1");
     let regions = e.attr("x_idn_regions") == Some("1");
     let mc_encrypted = e.attr("x_idn_mc") == Some("1");
     let aac = e
@@ -516,6 +517,7 @@ pub(super) fn parse_wants(e: &crate::control::Element, low: bool) -> Wants {
         frames,
         size,
         every,
+        precise,
         regions,
         mc_encrypted,
         aac,

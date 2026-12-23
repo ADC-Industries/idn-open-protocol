@@ -36,6 +36,8 @@ pub struct SiteStatus {
     pub backups: serde_json::Value,
     /// Backup to the cloud (§SM.8.2).
     pub cloud: serde_json::Value,
+    /// The storage locations, how they do and who uses them (never a sign-in).
+    pub storage: serde_json::Value,
     /// The panel's log, newest last.
     pub log: Vec<String>,
 }
@@ -658,6 +660,7 @@ impl State {
             rollout: attention["rollout"].clone(),
             backups: self.backups_state(),
             cloud: self.cloud_state(),
+            storage: self.storage_state(),
             log: self.log.lock_ok().iter().cloned().collect(),
             version: 0,
             me: Me {

@@ -59,6 +59,35 @@ pub struct Attachment {
     pub role: String,
 }
 
+/// What is still owed of an item a restore is bringing back ([`Item::coming`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Coming {
+    /// Its files the restore fetches, and those not in yet.
+    pub files: u64,
+    pub owed_files: u64,
+    /// Their bytes, and those of the files not in yet.
+    pub bytes: u64,
+    pub owed_bytes: u64,
+}
+
+impl Coming {
+    /// `{"files", "owed_files", "bytes", "owed_bytes"}`.
+    pub fn to_json(&self) -> Value {
+        json!({"files": self.files, "owed_files": self.owed_files,
+            "bytes": self.bytes, "owed_bytes": self.owed_bytes})
+    }
+
+    fn from_json(v: &Value) -> Option<Coming> {
+        let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        v.is_object().then(|| Coming {
+            files: n("files"),
+            owed_files: n("owed_files"),
+            bytes: n("bytes"),
+            owed_bytes: n("owed_bytes"),
+        })
+    }
+}
+
 /// One item of the library.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
@@ -127,6 +156,10 @@ pub struct Item {
     /// it plays and fetches from there (slower to start); an edit or a replace needs it
     /// restored first ([`Library::archive_restore`]).
     pub archived: bool,
+    /// A restore is bringing it back and its files are not all here yet: what is owed. It
+    /// is listed with its name, size and kind; it can't be played, fetched or changed
+    /// until this is `None` ([`crate::COMING`]).
+    pub coming: Option<Coming>,
     /// When it was archived (Unix seconds); 0 when it isn't.
     pub archived_at: u64,
     /// Never archived by the library's rule ([`Library::pin`]).
@@ -161,9 +194,14 @@ impl Item {
             "aliases": self.aliases, "font": self.font_json(),
             "recording": self.recording,
             "archived": self.archived, "archived_at": self.archived_at,
+            "coming": self.coming_json(),
             "pinned": self.pinned, "protected": self.protected_json(),
             "transcripts": self.transcripts,
         })
+    }
+
+    pub(super) fn coming_json(&self) -> Value {
+        self.coming.as_ref().map_or(Value::Null, Coming::to_json)
     }
 
     pub(super) fn protected_json(&self) -> Value {
@@ -254,6 +292,7 @@ impl Item {
             recording: v["recording"].is_object().then(|| v["recording"].clone()),
             archived: v["archived"] == true,
             archived_at: v["archived_at"].as_u64().unwrap_or(0),
+            coming: Coming::from_json(&v["coming"]),
             pinned: v["pinned"] == true,
             protected: v["protected"].as_object().map(|p| crate::index::Protected {
                 by: p.get("by").and_then(Value::as_str).unwrap_or("").to_owned(),
@@ -379,6 +418,7 @@ impl Catalog {
             put(&mut out, "recording", &it.recording, false);
             put(&mut out, "archived", &it.archived, false);
             put(&mut out, "archived_at", &it.archived_at, false);
+            put(&mut out, "coming", &it.coming_json(), false);
             put(&mut out, "pinned", &it.pinned, false);
             put(&mut out, "protected", &it.protected_json(), false);
             put(&mut out, "transcripts", &it.transcripts, false);

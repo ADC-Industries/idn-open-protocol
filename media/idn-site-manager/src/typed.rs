@@ -7,6 +7,98 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Where copies are, with its sign-in (`{"kind": "folder"|"smb"|"s3"|"drive"|"rclone", …}`):
+/// never in a debug line.
+#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct SignIn(pub Value);
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SignIn({})", self.0["kind"].as_str().unwrap_or("?"))
+    }
+}
+
+/// A passphrase given with a command: never in a debug line.
+#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct Passphrase(pub String);
+
+impl std::fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Passphrase(…)")
+    }
+}
+
+impl From<&str> for Passphrase {
+    fn from(p: &str) -> Passphrase {
+        Passphrase(p.to_owned())
+    }
+}
+
+/// Another secret text given with a command (a password, a client's secret, the address a
+/// sign-in ended on): never in a debug line.
+#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(s: &str) -> Secret {
+        Secret(s.to_owned())
+    }
+}
+
+/// Settings by their keys. Some hold a PIN or a password: a debug line has the keys only.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct Settings(pub Map<String, Value>);
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.0.keys().map(String::as_str).collect();
+        write!(f, "Settings({})", keys.join(", "))
+    }
+}
+
+impl FromIterator<(String, Value)> for Settings {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(all: I) -> Settings {
+        Settings(all.into_iter().collect())
+    }
+}
+
+/// Where copies are, given with a call: a storage `location` by its id; or a place typed in,
+/// `remote` (used for the call, not kept) at `limit` a second at most; or a `recovery` file
+/// (`storage.recovery_export`'s `data`, base64) with its `passphrase` and which of its
+/// locations (`name` or `id`; not needed for its only one), all of them kept with `keep`.
+/// The copies' `folder` in it: "IDN" when left out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CopiesAt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<SignIn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Secret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Passphrase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
 /// One change to the site.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "cmd", content = "body", rename_all = "snake_case")]
@@ -95,14 +187,11 @@ pub enum SiteCommand {
     Node {
         fingerprint: String,
         #[serde(flatten)]
-        settings: Map<String, Value>,
+        settings: Settings,
     },
     /// Settings applied to several machines at once: `{"to": [fingerprints], "settings":
     /// {key: value}}`.
-    Apply {
-        to: Vec<String>,
-        settings: Map<String, Value>,
-    },
+    Apply { to: Vec<String>, settings: Settings },
     /// The receiver `receiver` of the machine `fingerprint`: its latency (`None`: automatic).
     ReceiverLatency {
         fingerprint: String,
@@ -132,7 +221,7 @@ pub enum SiteCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         groups: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        pin: Option<String>,
+        pin: Option<Secret>,
     },
     /// The template `name` applied to the machines `to` (its machine-own keys left out).
     ApplyTemplate { name: String, to: Vec<String> },
@@ -171,7 +260,7 @@ pub enum SiteCommand {
         key: String,
     },
     /// The site password (every session ends).
-    Password { password: String },
+    Password { password: Secret },
     /// A release sent to machines: `product`'s `version`, to which (`to`: fingerprints;
     /// none: all),
     /// `when` "now" or "restart", `staged` (a rollout in steps). Only the machines the
@@ -209,7 +298,7 @@ pub enum SiteCommand {
     MqttUser {
         username: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        password: Option<String>,
+        password: Option<Secret>,
         #[serde(skip_serializing_if = "Option::is_none")]
         remove: Option<bool>,
     },
@@ -221,7 +310,7 @@ pub enum SiteCommand {
     Template {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        settings: Option<Map<String, Value>>,
+        settings: Option<Settings>,
         #[serde(skip_serializing_if = "Option::is_none")]
         delete: Option<bool>,
     },
@@ -252,8 +341,9 @@ pub enum SiteCommand {
     /// is unchanged and goes on working.
     ApiKeyRename { id: String, name: String },
     /// The scheduled site backups (idn-node.md §N.42): the fields given. `passphrase` (at
-    /// least 8 characters) is needed before `on`; `folder` a full path (empty: `backups`
-    /// in the Site Manager's folder).
+    /// least 8 characters) is needed before `on`. They are made in `backups` in the Site
+    /// Manager's folder; with a storage `location` (its id; empty: none) each is sent into
+    /// its `folder` too (empty: its top), the newest `keep` kept in both.
     BackupSchedule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
@@ -262,30 +352,31 @@ pub enum SiteCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        passphrase: Option<String>,
+        passphrase: Option<Passphrase>,
     },
     /// A scheduled-style backup now, into the schedule's folder.
     BackupNow {},
-    /// The cloud backup's settings (§SM.8.2): the fields given. `remote` as
-    /// `idn_rclone::Remote` takes it (`{"kind": "s3"|"drive"|"folder"|"smb"|"rclone", …}`; kept sealed,
-    /// shown masked; a folder's `create` makes it at the first copy; a Drive here with a
-    /// service account's key, `service_account`, a person's sign-in by
-    /// `CloudDriveStart`/`CloudDriveFinish`); `folder` the copies' folder in the remote; the hours copies run in
-    /// (`from_hour` to `to_hour`, 0–23); `limit` the bandwidth (rclone's `--bwlimit`, empty:
-    /// none); `keep_days` (1–3650); `hold_back_percent` (0–100, 50 by default: a run is held
-    /// back when more than this share of a copy's files are gone here at once, or all of
-    /// them, the copy having 10 or more; 0, or a smaller copy: only when the folder here has
-    /// no files at all); `overdue_days` (0: not
-    /// looked at); what is copied (`site`, `library`, `recordings`: on by default; `settings`, the
-    /// daily copies the machines' programs keep of their settings, off by default: they may
-    /// hold sign-ins of their own); `on` (needs a remote first).
+    /// The cloud backup's settings (§SM.8.2): the fields given. `location` a storage
+    /// location's id (`StorageLocations`; "": none), `folder` the copies' folder in it
+    /// ("IDN" by default); the hours copies run in (`from_hour` to `to_hour`, 0–23);
+    /// `keep_days` (1–3650); `hold_back_percent` (0–100, 50 by default: a run is held back
+    /// when more than this share of a copy's files are gone here at once, or all of them, the
+    /// copy having 10 or more; 0, or a smaller copy: only when the folder here has no files at
+    /// all); `leftover_hours` (1–8760, 24 by default: a half-sent file nothing came to for so
+    /// long is removed from a folder or an S3 store); `overdue_days` (0: not looked at); what
+    /// is copied (`site`, `library`, `recordings`: on by default; `settings`, the daily copies
+    /// the machines' programs keep of their settings, off by default: they may hold sign-ins
+    /// of their own); `on` (needs a location first). How fast it goes is the location's
+    /// `limit`.
     CloudBackup {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote: Option<Value>,
+        location: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,11 +384,11 @@ pub enum SiteCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_hour: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_days: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hold_back_percent: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leftover_hours: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         overdue_days: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,22 +431,176 @@ pub enum SiteCommand {
         mode: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_of: Option<String>,
+        /// Another machine's copy (its folder, or its fingerprint) instead of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// Bytes left free on the disk there (2 GiB): refused when it can't be.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_free: Option<u64>,
+        /// Where the copy is, for this restore alone (as `RestoreSources`).
+        #[serde(flatten)]
+        at: CopiesAt,
     },
-    /// A Google Drive sign-in started: answered `{url}`, Google's consent page to open in
+    /// The copies a destination holds, for a machine that has nothing yet: only those of one
+    /// `job` or `machine`'s folder. Answered `{ok, sources: {running, last}}` once listed, or
+    /// after 2 s (`GET /api/v1/restore/sources` says the rest). `do` "stop": the list, or the
+    /// fetch of a site's backup, ended.
+    #[serde(rename = "restore/sources")]
+    RestoreSources {
+        #[serde(rename = "do", default, skip_serializing_if = "Option::is_none")]
+        act: Option<String>,
+        #[serde(flatten)]
+        at: CopiesAt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// What a restore of `job` would bring, and whether it fits: `CloudBackupRestore`'s
+    /// "look", with its fields.
+    #[serde(rename = "restore/preview")]
+    RestorePreview {
+        job: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_free: Option<u64>,
+        #[serde(flatten)]
+        at: CopiesAt,
+    },
+    /// This Site Manager, one no machine has joined, takes the place of the lost one whose
+    /// folder in the destination is `from`: its newest backup (as of the day `as_of`)
+    /// fetched and staged with the site backups' `passphrase`, in place at the next start.
+    /// With a recovery file, sealed with that same passphrase, its storage locations come
+    /// along, so nothing is entered again.
+    #[serde(rename = "restore/take_place")]
+    RestoreTakePlace {
+        #[serde(flatten)]
+        at: CopiesAt,
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of: Option<String>,
+        /// The site's backups' passphrase where it isn't the recovery file's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_passphrase: Option<Passphrase>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_api_keys: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_login_tokens: Option<bool>,
+    },
+    /// While a library is restored: the items `items` (ids) before the others, in that
+    /// order, on `machine` (none: the library served with the Site Manager).
+    #[serde(rename = "restore/first")]
+    RestoreFirst {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        items: Vec<String>,
+    },
+    /// The lost machine's folder `old_folder` in the destination given to `machine` (its
+    /// fingerprint, its folder or its name; none: this Site Manager), which copies there
+    /// from now on. Refused while the lost one is connected.
+    #[serde(rename = "restore/adopt_machine")]
+    RestoreAdoptMachine {
+        old_folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// The storage locations, how they do on each machine and who uses them (the status's
+    /// `storage`).
+    #[serde(rename = "storage.locations")]
+    StorageLocations {},
+    /// A storage location added: `remote` as `idn_rclone::Remote` takes it (`{"kind":
+    /// "s3"|"drive"|"folder"|"smb"|"rclone", …}` with its sign-in: kept sealed, never shown);
+    /// `scope` "site" (every machine; not for a folder) or "machine" (`machine`: its
+    /// fingerprint, or `site-manager`, also when left out); `limit` the most each machine's
+    /// transfers take there (`5M`, `1M:off` for up and down; empty: none). `id`: only for one
+    /// entered again whose id the site's settings still name. Answered `{ok, id, location}`.
+    #[serde(rename = "storage.location_add")]
+    StorageLocationAdd {
+        name: String,
+        remote: SignIn,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// The storage location `id` changed: the fields given; in `remote` the settings given,
+    /// a sign-in left out stays (another `kind`: given whole). Refused, saying who uses it,
+    /// when a machine that uses it would lose it by another `scope` or `machine`, unless
+    /// `force`; and when something uses it and `remote` names another place (another folder,
+    /// bucket, share or host), unless `moved` says that the files were moved there or may be
+    /// left behind. A new sign-in alone is always taken.
+    #[serde(rename = "storage.location_change")]
+    StorageLocationChange {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<SignIn>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved: Option<bool>,
+    },
+    /// The storage location `id` removed from the list (nothing in it is touched). Refused
+    /// while a feature uses it, and while a machine of the site that could use it has never
+    /// said what it uses: the error names them. `force`: removed whatever the machines use;
+    /// what this Site Manager's own features use is still refused.
+    #[serde(rename = "storage.location_remove")]
+    StorageLocationRemove {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force: Option<bool>,
+    },
+    /// The storage location `id` tested on `machine` (left out: the one it belongs to, a
+    /// site's here; a site's on a machine only where something uses it): a small file
+    /// written, read back and removed. Answered once done, `{ok, machine, health}`.
+    #[serde(rename = "storage.location_test")]
+    StorageLocationTest {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// Every storage location with its sign-in, encrypted with `passphrase` (at least 8
+    /// characters), for a machine that takes this one's place: `{ok, name, data}` (base64).
+    #[serde(rename = "storage.recovery_export")]
+    StorageRecoveryExport { passphrase: Passphrase },
+    /// A Google Drive sign-in started: answered `{ok, url}`, Google's consent page to open in
     /// the person's browser (an own Google app's `client_id` and `client_secret`, or
     /// rclone's).
-    CloudDriveStart {
+    #[serde(rename = "storage.drive_start")]
+    StorageDriveStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_secret: Option<String>,
+        client_secret: Option<Secret>,
     },
-    /// The address the browser went to after agreeing, pasted back: the Drive becomes
-    /// where copies go (in `folder`, in the shared drive whose ID is `shared_drive` if
-    /// given, else in the person's own Drive; the same `client_id` and `client_secret` as
-    /// at the start).
-    CloudDriveFinish {
-        url: String,
+    /// The address the browser went to after agreeing, pasted back: the Drive is a new
+    /// location `name` (in `folder`, "IDN" when left out, in the shared drive whose ID is
+    /// `shared_drive` if given, else in the person's own Drive), or the location `id` is
+    /// signed in to again; the same `client_id` and `client_secret` as at the start.
+    /// Answered `{ok, id, location}`.
+    #[serde(rename = "storage.drive_finish")]
+    StorageDriveFinish {
+        url: Secret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,7 +608,25 @@ pub enum SiteCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        client_secret: Option<String>,
+        client_secret: Option<Secret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        /// As [`SiteCommand::StorageLocationChange`]'s.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved: Option<bool>,
+    },
+    /// Transfers to and from storage while the site is live: `mode` "pause", "slow" (each
+    /// location to `limit` at most) or "resume", on `machine` or the whole site; it lifts by
+    /// itself after `lift_after_s` (60 to 604800; left out: 6 hours). Answered `{ok, live}`.
+    #[serde(rename = "storage.live")]
+    StorageLive {
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lift_after_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     /// A user: `action` "set" (with `role` admin, operator or viewer — left out: the
     /// user's own kept, a new user a viewer — and `password`, needed for a new one) or
@@ -374,7 +637,7 @@ pub enum SiteCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         role: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        password: Option<String>,
+        password: Option<Secret>,
     },
 }
 
@@ -425,6 +688,87 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn a_restores_sign_in_and_passphrase_are_in_no_debug_line() {
+        let c = SiteCommand::RestoreTakePlace {
+            at: CopiesAt {
+                remote: Some(SignIn(json!({"kind": "smb", "password": "smb-secret"}))),
+                passphrase: Some(Passphrase("backup-secret".into())),
+                ..Default::default()
+            },
+            from: "Office (aa11bb)".into(),
+            as_of: None,
+            backup_passphrase: Some(Passphrase("backup-secret".into())),
+            keep_api_keys: None,
+            keep_login_tokens: None,
+        };
+        let line = format!("{c:?}");
+        assert!(line.contains("smb") && !line.contains("secret"), "{line}");
+    }
+
+    /// Every command that carries a secret, written as a debug line: the secret isn't in it.
+    #[test]
+    fn no_secret_is_in_a_commands_debug_line() {
+        let cmd = |cmd: &str, body: Value| -> SiteCommand {
+            serde_json::from_value(json!({"cmd": cmd, "body": body})).expect(cmd)
+        };
+        let s = "hush-hush-7431";
+        let at = json!({"remote": {"kind": "s3", "secret_key": s}, "recovery": s,
+            "passphrase": s});
+        let with = |more: Value| {
+            let mut v = at.clone();
+            for (k, x) in more.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            v
+        };
+        let settings = json!({"pin": s, "lan_password": s});
+        let drive = json!({"kind": "drive", "token": s, "service_account": s,
+            "client_secret": s});
+        for c in [
+            cmd("password", json!({"password": s})),
+            cmd("mqtt_user", json!({"username": "a", "password": s})),
+            cmd("user", json!({"action": "set", "name": "a", "password": s})),
+            cmd(
+                "node",
+                json!({"fingerprint": "ab", "pin": s, "lan_password": s}),
+            ),
+            cmd("apply", json!({"to": ["ab"], "settings": settings})),
+            cmd("template", json!({"name": "a", "settings": settings})),
+            cmd(
+                "copy_settings",
+                json!({"from": "ab", "to": ["cd"], "pin": s}),
+            ),
+            cmd("backup_schedule", json!({"passphrase": s})),
+            cmd("cloud_backup_restore", with(json!({"do": "look"}))),
+            cmd("restore/sources", with(json!({}))),
+            cmd("restore/preview", with(json!({"job": "library"}))),
+            cmd(
+                "restore/take_place",
+                with(json!({"from": "a", "backup_passphrase": s})),
+            ),
+            cmd(
+                "storage.location_add",
+                json!({"name": "a", "remote": drive}),
+            ),
+            cmd(
+                "storage.location_change",
+                json!({"id": "a", "remote": drive}),
+            ),
+            cmd("storage.recovery_export", json!({"passphrase": s})),
+            cmd("storage.drive_start", json!({"client_secret": s})),
+            cmd(
+                "storage.drive_finish",
+                json!({"url": format!("http://127.0.0.1/?code={s}"), "client_secret": s}),
+            ),
+        ] {
+            assert!(c.body().to_string().contains(s), "{}", c.path());
+            for line in [format!("{c:?}"), format!("{c:#?}")] {
+                assert!(!line.contains(s), "{line}");
+            }
+        }
+    }
+
     /// Every command is a path the API answers (the generic changes' and the explicit
     /// POST routes'), and back to the same JSON.
     #[test]
@@ -468,20 +812,20 @@ mod tests {
             (
                 SiteCommand::CloudBackup {
                     on: Some(true),
-                    remote: Some(json!({"kind": "folder", "path": "/srv/copies"})),
+                    location: Some("loc-1".into()),
                     folder: None,
                     from_hour: Some(1),
                     to_hour: Some(5),
-                    limit: None,
                     keep_days: None,
                     hold_back_percent: Some(80),
+                    leftover_hours: None,
                     overdue_days: Some(3),
                     site: None,
                     library: Some(true),
                     recordings: None,
                     settings: None,
                 },
-                json!({"on": true, "remote": {"kind": "folder", "path": "/srv/copies"},
+                json!({"on": true, "location": "loc-1",
                        "from_hour": 1, "to_hour": 5, "hold_back_percent": 80, "overdue_days": 3,
                        "library": true}),
             ),
@@ -500,26 +844,65 @@ mod tests {
                     machine: Some("ab".into()),
                     mode: Some("merge".into()),
                     as_of: None,
+                    from: Some("Old PC (aa11bb)".into()),
+                    keep_free: None,
+                    at: CopiesAt::default(),
                 },
-                json!({"do": "start", "job": "library", "machine": "ab", "mode": "merge"}),
+                json!({"do": "start", "job": "library", "machine": "ab", "mode": "merge",
+                       "from": "Old PC (aa11bb)"}),
             ),
             (
-                SiteCommand::CloudDriveStart {
-                    client_id: None,
-                    client_secret: None,
+                SiteCommand::RestoreSources {
+                    act: None,
+                    at: CopiesAt {
+                        remote: Some(SignIn(json!({"kind": "folder", "path": "/srv/copies"}))),
+                        ..Default::default()
+                    },
+                    job: Some("site".into()),
+                    machine: None,
                 },
-                json!({}),
+                json!({"remote": {"kind": "folder", "path": "/srv/copies"}, "job": "site"}),
             ),
             (
-                SiteCommand::CloudDriveFinish {
-                    url: "http://127.0.0.1:53682/?code=x".into(),
-                    folder: Some("Copies".into()),
-                    shared_drive: Some("0ABcdEFgh".into()),
-                    client_id: None,
-                    client_secret: None,
+                SiteCommand::RestorePreview {
+                    job: "library".into(),
+                    machine: Some("ab".into()),
+                    as_of: None,
+                    from: None,
+                    keep_free: Some(5),
+                    at: CopiesAt::default(),
                 },
-                json!({"url": "http://127.0.0.1:53682/?code=x", "folder": "Copies",
-                       "shared_drive": "0ABcdEFgh"}),
+                json!({"job": "library", "machine": "ab", "keep_free": 5}),
+            ),
+            (
+                SiteCommand::RestoreTakePlace {
+                    at: CopiesAt {
+                        location: Some("loc-1".into()),
+                        passphrase: Some(Passphrase("x".into())),
+                        ..Default::default()
+                    },
+                    from: "Office (aa11bb)".into(),
+                    as_of: None,
+                    backup_passphrase: None,
+                    keep_api_keys: None,
+                    keep_login_tokens: Some(true),
+                },
+                json!({"location": "loc-1",
+                       "from": "Office (aa11bb)", "passphrase": "x", "keep_login_tokens": true}),
+            ),
+            (
+                SiteCommand::RestoreFirst {
+                    machine: None,
+                    items: vec!["one".into()],
+                },
+                json!({"items": ["one"]}),
+            ),
+            (
+                SiteCommand::RestoreAdoptMachine {
+                    old_folder: "Old PC (aa11bb)".into(),
+                    machine: Some("ab".into()),
+                },
+                json!({"old_folder": "Old PC (aa11bb)", "machine": "ab"}),
             ),
             (
                 SiteCommand::LinkTest {
@@ -590,6 +973,82 @@ mod tests {
                     value: "96000".into(),
                 },
                 json!({"scope": "site", "key": "audio.rate", "value": "96000"}),
+            ),
+            (SiteCommand::StorageLocations {}, json!({})),
+            (
+                SiteCommand::StorageLocationAdd {
+                    name: "NAS".into(),
+                    remote: SignIn(json!({"kind": "folder", "path": "/mnt/nas"})),
+                    scope: None,
+                    machine: None,
+                    limit: Some("5M".into()),
+                    id: None,
+                },
+                json!({"name": "NAS", "remote": {"kind": "folder", "path": "/mnt/nas"},
+                    "limit": "5M"}),
+            ),
+            (
+                SiteCommand::StorageLocationChange {
+                    id: "loc-1".into(),
+                    name: Some("Disk".into()),
+                    remote: None,
+                    scope: None,
+                    machine: None,
+                    limit: None,
+                    force: None,
+                    moved: None,
+                },
+                json!({"id": "loc-1", "name": "Disk"}),
+            ),
+            (
+                SiteCommand::StorageLocationRemove {
+                    id: "loc-1".into(),
+                    force: Some(true),
+                },
+                json!({"id": "loc-1", "force": true}),
+            ),
+            (
+                SiteCommand::StorageLocationTest {
+                    id: "loc-1".into(),
+                    machine: Some("ab".into()),
+                },
+                json!({"id": "loc-1", "machine": "ab"}),
+            ),
+            (
+                SiteCommand::StorageRecoveryExport {
+                    passphrase: "a long passphrase".into(),
+                },
+                json!({"passphrase": "a long passphrase"}),
+            ),
+            (
+                SiteCommand::StorageDriveStart {
+                    client_id: None,
+                    client_secret: None,
+                },
+                json!({}),
+            ),
+            (
+                SiteCommand::StorageDriveFinish {
+                    url: "http://127.0.0.1:53682/?code=x".into(),
+                    id: None,
+                    name: Some("Drive".into()),
+                    folder: None,
+                    shared_drive: None,
+                    client_id: None,
+                    client_secret: None,
+                    limit: None,
+                    moved: None,
+                },
+                json!({"url": "http://127.0.0.1:53682/?code=x", "name": "Drive"}),
+            ),
+            (
+                SiteCommand::StorageLive {
+                    mode: "slow".into(),
+                    limit: Some("2M".into()),
+                    lift_after_s: None,
+                    machine: None,
+                },
+                json!({"mode": "slow", "limit": "2M"}),
             ),
         ] {
             assert_eq!(c.body(), body, "{c:?}");

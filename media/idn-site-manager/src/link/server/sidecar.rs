@@ -159,6 +159,14 @@ impl SiteManager {
         &self.0.cfg.voice_recordings
     }
 
+    /// The folders a storage location made over the HTTP API may lie in
+    /// ([`Config::storage_folders`]), and whether a raw rclone remote may be one
+    /// ([`Config::storage_raw_rclone`]).
+    pub(crate) fn storage_allowed(&self) -> (&[PathBuf], bool) {
+        let c = &self.0.cfg;
+        (&c.storage_folders, c.storage_raw_rclone)
+    }
+
     fn revocations_first(&self) -> bool {
         self.sidecar().is_some_and(|s| s.revocations_first)
     }
@@ -413,8 +421,14 @@ impl SiteManager {
                 .is_some_and(|tx| !tx.is_closed()),
             voice_notices_dropped: self.0.sidecar.voice_dropped.load(Ordering::Relaxed),
             voice_recordings: self.voice_found().and_then(|f| f.recordings()).map(|s| {
+                let location = self.voice_recordings().store.location();
                 VoiceRecordingsHealth {
                     store: s.store.to_owned(),
+                    location: location.map(str::to_owned),
+                    state: location.map(|id| {
+                        let h = idn_storage::Storage::at(self.data_dir()).health(id);
+                        h.state.as_str().to_owned()
+                    }),
                     waiting: s.waiting,
                     waiting_bytes: s.waiting_bytes,
                     last_error: s.last_error,
@@ -1084,17 +1098,23 @@ pub(crate) struct Health {
 /// `VoiceRecordingsHealth`, held to its index.d.ts by `crate::dts`).
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct VoiceRecordingsHealth {
-    /// `database`, `folder`, `s3` or `remote`.
+    /// `database` or `location`.
     pub store: String,
-    /// Recordings on disk waiting to be sent to the bucket (those being sent too).
+    /// The storage location's id; `None` for the database.
+    pub location: Option<String>,
+    /// How the location does here, whatever uses it (`never_used`, `ok` and so on, as
+    /// `storage.locations` gives a location's health); `None` for the database.
+    pub state: Option<String>,
+    /// Recordings on disk waiting to be sent to the location (those being sent too).
     pub waiting: u64,
     /// Their files' bytes.
     pub waiting_bytes: u64,
-    /// The bucket's last failure, until a call to it works again (never its secret).
+    /// The last failure of a recording's sending or removal, until one works again (never a
+    /// sign-in).
     pub last_error: Option<String>,
-    /// Recordings sent to the bucket since the start.
+    /// Recordings sent to the location since the start.
     pub uploaded: u64,
-    /// Objects a removal couldn't take out of the bucket (refused, as by an object lock,
+    /// Files a removal couldn't take out of the location (refused, as by an object lock,
     /// or failing at every try), left there, since the start.
     pub delete_failed: u64,
 }

@@ -354,12 +354,15 @@ pub fn needs(cmd: &str, body: &Value) -> Role {
     match cmd.strip_prefix("/api/v1/").unwrap_or(cmd) {
         // A token for the engines (idn-site-manager.md §SM.3.5): what it may be is checked by role there.
         "logout" | "token" => Role::Viewer,
+        // (No sign-in in it: the status shows it too.)
+        "storage.locations" => Role::Viewer,
         "route"
         | "route_cell"
         | "receiver_latency"
         | "logs"
         | "identify"
         | "link_test"
+        | "storage.live"
         | "network-devices/do"
         | "network-devices/pool" => Role::Operator,
         "routing_preset" if body["action"] != "delete" => Role::Operator,
@@ -412,9 +415,21 @@ pub const POST_PATHS: &[&str] = &[
     "cloud_backup_now",
     "cloud_backup_verify",
     "cloud_backup_restore",
-    "cloud_drive_start",
-    "cloud_drive_finish",
+    "storage.locations",
+    "storage.location_add",
+    "storage.location_change",
+    "storage.location_remove",
+    "storage.location_test",
+    "storage.recovery_export",
+    "storage.live",
+    "storage.drive_start",
+    "storage.drive_finish",
     "restore",
+    "restore/sources",
+    "restore/preview",
+    "restore/take_place",
+    "restore/first",
+    "restore/adopt_machine",
     "mqtt",
     "mqtt_user",
     "metrics_token",

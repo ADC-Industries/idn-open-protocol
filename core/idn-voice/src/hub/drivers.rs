@@ -20,7 +20,7 @@ impl Hub {
     ) -> Result<Value, String> {
         let mut driver = driver;
         if let Some(d) = &mut driver {
-            d.check()?;
+            d.check(self.settings().max_channels)?;
             d.tidy(now_ms());
         }
         let (h, before, moved) = {

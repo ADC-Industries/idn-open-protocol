@@ -257,7 +257,7 @@ fn a_busy_encoder_drops_pictures_not_audio_blocks() {
 #[test]
 fn the_sound_of_a_dropped_picture_goes_through_the_rings() {
     let cache = EncodeCache::default();
-    let _rings = super::RingUse::new(&cache.machine);
+    let _rings = super::RingUse::new(&cache.machine, false);
     let frame = |tc: i64| MediaFrame {
         fourcc: crate::shq::Fourcc::Shq2,
         width: 16,
@@ -693,6 +693,50 @@ fn a_small_16_bit_source_is_coded_apart_for_the_proxy_and_the_full_receiver() {
     );
 }
 
+/// A 16-bit source in this machine's picture ring (§E.26): its 8-bit planes alone while no
+/// receiver wants more, the 16-bit ones beside them while one does.
+#[test]
+fn the_ring_has_16_bit_planes_while_a_receiver_wants_them() {
+    let cache = EncodeCache::default();
+    let send = || {
+        let f = halves(40, 200, 41, 201);
+        cache.machine.number(&f);
+        let super::InRing::At(seq) = cache.machine.picture(&f) else {
+            panic!("not in the ring");
+        };
+        let ring = cache.machine.rings.lock_ok().pic.clone().unwrap();
+        let got = crate::machine::get_picture(&ring, seq, true).unwrap();
+        assert_eq!(got.planes, *f.planes, "the 8-bit planes as they are");
+        assert!(got.high_precision);
+        assert_eq!(got.precise.is_some(), cache.machine.has_precise(seq));
+        if let Some(p) = &got.precise {
+            assert_eq!(p, &**f.precise.as_ref().unwrap());
+        }
+        got.precise.is_some()
+    };
+    let _eight = super::RingUse::new(&cache.machine, false);
+    assert!(!send(), "nobody wants them");
+    let sixteen = super::RingUse::new(&cache.machine, true);
+    assert!(send());
+    drop(sixteen);
+    assert!(!send(), "the one that did is gone");
+    assert_eq!(cache.shq.encodes(), 0);
+}
+
+/// Pictures above 8 bits are wanted only by a receiver that says so (§E.7).
+#[test]
+fn a_receiver_says_whether_it_wants_more_than_8_bits() {
+    let precise =
+        |xml: &str| super::parse_wants(&crate::control::parse_element(xml).unwrap(), false).precise;
+    assert!(precise(
+        r#"<ndi_enabled_streams video="true" x_idn_precise="1"/>"#
+    ));
+    assert!(!precise(
+        r#"<ndi_enabled_streams video="true" x_idn_precise="0"/>"#
+    ));
+    assert!(!precise(r#"<ndi_enabled_streams video="true"/>"#));
+}
+
 /// An IDN receiver answers every UDP probe (§6.3.1): one whose port answers neither is
 /// behind a path UDP doesn't cross, and its media goes on the control connection instead
 /// (UDP was used anyway: no media at all). An NDI receiver's silence proves nothing.
@@ -799,7 +843,7 @@ fn a_receiver_on_the_rings_gets_every_sound_block_unjoined() {
     use super::bundle::Bundle;
     use super::session::bundle_ms;
     let cache = EncodeCache::default();
-    let _rings = super::RingUse::new(&cache.machine);
+    let _rings = super::RingUse::new(&cache.machine, false);
     let block = |k: i64| {
         let f = Arc::new(MediaFrame {
             audio: crate::samples::Samples::share(vec![vec![0.5; 32]; 2]),
@@ -838,7 +882,7 @@ fn a_receiver_that_can_take_the_rings_is_offered_them_before_any_joining() {
     use super::session::{RINGS_ANSWER_WAIT, bundle_ms, rings_unjoined};
     use std::time::Instant;
     let cache = EncodeCache::default();
-    let _rings = super::RingUse::new(&cache.machine);
+    let _rings = super::RingUse::new(&cache.machine, false);
     let block = |k: i64| {
         let f = Arc::new(MediaFrame {
             audio: crate::samples::Samples::share(vec![vec![0.5; 32]; 2]),

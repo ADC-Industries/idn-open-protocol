@@ -265,7 +265,7 @@ impl Rclone {
         Ok(())
     }
 
-    /// Calls `method` (`sync/sync`, `job/status`…) with `params`: its answer, or its error
+    /// Calls `method` (`operations/list`, `job/status`…) with `params`: its answer, or its error
     /// (of kind [`io::ErrorKind::NotFound`] when rclone says the file or folder isn't there;
     /// [`io::ErrorKind::NotConnected`], nothing sent, when rclone isn't running or hasn't
     /// said it listens on its port: whatever listens there may not be rclone).

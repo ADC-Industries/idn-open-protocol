@@ -85,7 +85,8 @@ pub(crate) fn entry_item(
     }
     // A recording's facts, read from its folder (again only once it changed); an archived
     // one's as they were when its tracks went to the bucket.
-    if e.kind == crate::recording::KIND {
+    // (One a restore is still bringing back whole has no folder to read.)
+    if e.kind == crate::recording::KIND && ix.items.contains_key(&e.id) {
         let r = match e.archived.as_ref().filter(|a| !a.facts.is_null()) {
             Some(a) => {
                 let mut r = a.facts.clone();
@@ -164,7 +165,9 @@ impl LibraryServer {
             let facts = self.known.facts.lock_ok();
             let ix = self.index.lock_ok();
             // (From the index and the look it just took: the folder isn't walked again.)
-            catalog_of(&ix, name, &meta, &facts)
+            let mut c = catalog_of(&ix, name, &meta, &facts);
+            self.list_coming(&ix, &mut c, &meta, &facts);
+            c
         };
         self.annotate_transcripts(&mut c.items);
         c
@@ -177,7 +180,14 @@ impl LibraryServer {
         let mut it = {
             let facts = self.known.facts.lock_ok();
             let ix = self.index.lock_ok();
-            entry_item(&ix, ix.get(id)?, &meta, &facts)?
+            match ix.get(id) {
+                Some(e) => {
+                    let mut it = entry_item(&ix, e, &meta, &facts)?;
+                    it.coming = self.coming_state(&e.id);
+                    it
+                }
+                None => self.coming_item(&ix, id, &meta, &facts)?,
+            }
         };
         self.annotate_transcripts(std::slice::from_mut(&mut it));
         Some(it)

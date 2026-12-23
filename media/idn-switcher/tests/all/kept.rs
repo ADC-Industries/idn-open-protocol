@@ -22,6 +22,7 @@ fn start(dir: &std::path::Path, name: &str) -> std::sync::Arc<Service> {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .expect("it starts")
 }

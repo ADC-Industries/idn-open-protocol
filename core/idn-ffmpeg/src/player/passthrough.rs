@@ -132,12 +132,12 @@ pub(super) fn or_stream(d: Description, stream: &Description) -> Description {
 }
 
 /// A video's description into an output's: the matrix (unstated: BT.601 below 720 lines,
-/// else BT.709, as FFmpeg assumes), PQ/HLG and BT.2020 primaries; returns its bits a
-/// sample. Pictures go out with the file's own Y'CbCr (only resampled, and full range made
-/// limited), so this is what they are. RGB files (converted here, to 8 bits) keep the
+/// else BT.709, as FFmpeg assumes), PQ/HLG and BT.2020 primaries (its bits a sample:
+/// [`sent_bits`]). Pictures go out with the file's own Y'CbCr (only resampled, and full
+/// range made limited), so this is what they are. RGB files (converted here, to 8 bits) keep the
 /// defaults, and so does a format not known yet. An HLG phone video was labelled BT.709
 /// SDR, and an SD file got the HD matrix.
-pub(super) fn describe(d: &Description, c: &mut idn_open_protocol::color::ColorConfig) -> u8 {
+pub(super) fn describe(d: &Description, c: &mut idn_open_protocol::color::ColorConfig) {
     use ff::AVColorPrimaries as P;
     use ff::AVColorTransferCharacteristic as T;
     use idn_open_protocol::color::{Matrix, Primaries, Transfer};
@@ -147,7 +147,7 @@ pub(super) fn describe(d: &Description, c: &mut idn_open_protocol::color::ColorC
         // SAFETY: `desc` checked non-null just before.
         || unsafe { (*desc).flags } & ff::AV_PIX_FMT_FLAG_RGB as u64 != 0
     {
-        return 8;
+        return;
     }
     // (The decoders' mapping: a file played and the same pictures received say the same.)
     let (_, matrix) = crate::ffi::ycbcr_colour(0, d.space as std::ffi::c_int, d.format);
@@ -166,7 +166,6 @@ pub(super) fn describe(d: &Description, c: &mut idn_open_protocol::color::ColorC
         _ => Primaries::Bt709,
     };
     c.limited = true;
-    crate::media::depth_of(d.format).0.max(8)
 }
 
 /// avcC / hvcC (MP4, MKV): the NAL length size and the parameter sets in Annex B.

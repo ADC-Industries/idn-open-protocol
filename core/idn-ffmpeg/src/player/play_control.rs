@@ -134,6 +134,7 @@ impl Play {
         self.park_retiring();
         self.loop_offset = 0;
         self.last_video_t = at;
+        self.last_audio_t = at;
         self.skip_until = at;
         // Timecodes keep going up.
         self.tc0 = self.last_tc + 400_000 - at * 10;
@@ -146,7 +147,7 @@ impl Play {
             p.queue.keys().filter(|k| k.1 == 0).count()
                 + p.downloads.as_ref().map_or(0, |d| d.len())
         };
-        while !self.at_end && reads < 64 && pictures(self) < 8 {
+        while !self.at_end && reads < 64 && pictures(self) < 8 && self.pictures_fit() {
             self.read_one()?;
             reads += 1;
         }

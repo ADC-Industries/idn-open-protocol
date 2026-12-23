@@ -14,7 +14,7 @@
 //! (a futex on Linux; elsewhere it looks every millisecond) and hands the new items' numbers
 //! to the input.
 
-use crate::shq::{Format, Fourcc, Picture, Plane};
+use crate::shq::{Format, Fourcc, Picture, Plane, Plane16};
 use idn_common::shm::{Namespace, Region};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::time::Duration;
@@ -45,6 +45,11 @@ const PIC_GPU_SEQ: usize = 80;
 const PIC_FLAGS: usize = 88;
 /// The planes are on the GPU only: the slot holds their sizes, not their samples.
 const FLAG_GPU_ONLY: u32 = 1;
+/// The source has more than 8 bits a sample; the planes are their 8-bit rounding.
+const FLAG_HIGH_PRECISION: u32 = 2;
+/// The 16-bit planes are in the slot too, after the metadata (a reader that wants 8 bits
+/// stops before them).
+const FLAG_PRECISE: u32 = 4;
 
 fn invalid(m: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_owned())
@@ -331,6 +336,11 @@ pub struct Shared {
     pub timestamp: i64,
     /// The planes; with [`gpu_only`](Self::gpu_only), their sizes with no samples.
     pub planes: Vec<Plane>,
+    /// The same picture above 8 bits (P216 convention), when the slot has it and the
+    /// reader asked for it.
+    pub precise: Option<Vec<Plane16>>,
+    /// The source has more than 8 bits a sample, whether or not `precise` is here.
+    pub high_precision: bool,
     pub metadata: Option<String>,
     /// The picture is in the output's GPU ring too (§E.27): (slot, number there).
     pub gpu: Option<(u32, u64)>,
@@ -348,6 +358,11 @@ pub struct Parts<'a> {
     pub timecode: i64,
     pub timestamp: i64,
     pub planes: &'a [Plane],
+    /// The same picture above 8 bits, to go in beside `planes` (left out unless its planes
+    /// have the same sizes).
+    pub precise: Option<&'a [Plane16]>,
+    /// The source has more than 8 bits a sample, whether or not `precise` goes in.
+    pub high_precision: bool,
     pub metadata: Option<&'a str>,
     /// In the output's GPU ring too: (slot, number there).
     pub gpu: Option<(u32, u64)>,
@@ -358,6 +373,28 @@ pub struct Parts<'a> {
 /// The bytes a picture takes in a slot.
 pub fn picture_bytes(planes: &[Plane], metadata: Option<&str>) -> usize {
     PIC_HEAD + planes.iter().map(|p| p.data.len()).sum::<usize>() + metadata.map_or(0, str::len)
+}
+
+/// The bytes a picture's 16-bit planes take in a slot, beside [`picture_bytes`].
+pub fn precise_bytes(precise: &[Plane16]) -> usize {
+    precise.iter().map(|p| p.data.len() * 2).sum()
+}
+
+/// Whether a ring can be made for pictures of `need` bytes.
+pub(crate) fn slot_can_hold(need: usize) -> bool {
+    need.saturating_add(SLOT_HEAD) <= MAX_SLOT_BYTES
+}
+
+/// The 16-bit planes that go in the slot with `s`: those of the same sizes as its 8-bit
+/// ones, with the samples here.
+fn precise_of<'a>(s: &Parts<'a>) -> Option<&'a [Plane16]> {
+    s.precise.filter(|v| {
+        !(s.gpu_only && s.gpu.is_some())
+            && v.len() == s.planes.len()
+            && v.iter().zip(s.planes).all(|(a, b)| {
+                (a.width, a.height) == (b.width, b.height) && a.data.len() == a.width * a.height
+            })
+    })
 }
 
 /// Writes picture `seq`; false if it doesn't fit or has too many planes.
@@ -371,6 +408,9 @@ pub fn put_picture(ring: &Ring, seq: u64, s: &Parts) -> bool {
         parts.extend(s.planes.iter().map(|p| p.data.as_slice()));
     }
     parts.push(meta.as_bytes());
+    if let Some(v) = precise_of(s) {
+        parts.extend(v.iter().map(|p| u16_bytes(&p.data)));
+    }
     ring.write(seq, &parts)
 }
 
@@ -380,7 +420,8 @@ pub type PlaneFill<'a> = dyn FnMut(&mut [&mut [u8]]) -> bool + 'a;
 
 /// As [`put_picture`], `s`'s planes having their sizes only: `fill` writes their samples
 /// straight into the slot, each plane's rows packed (from memory the GPU wrote, with no
-/// copy in between). False if it doesn't fit, or `fill` says it couldn't.
+/// copy in between); its 16-bit planes aren't written. False if it doesn't fit, or `fill`
+/// says it couldn't.
 pub fn put_picture_filled(
     ring: &Ring,
     seq: u64,
@@ -389,6 +430,7 @@ pub fn put_picture_filled(
 ) -> bool {
     let Some(h) = pic_header(&Parts {
         gpu_only: false,
+        precise: None,
         ..*s
     }) else {
         return false;
@@ -441,8 +483,17 @@ fn pic_header(s: &Parts) -> Option<Vec<u8>> {
         h[PIC_GPU_SLOT..PIC_GPU_SLOT + 4].copy_from_slice(&(slot + 1).to_le_bytes());
         h[PIC_GPU_SEQ..PIC_GPU_SEQ + 8].copy_from_slice(&seq.to_le_bytes());
     }
-    h[PIC_FLAGS..PIC_FLAGS + 4]
-        .copy_from_slice(&(if gpu_only { FLAG_GPU_ONLY } else { 0 }).to_le_bytes());
+    let mut flags = 0;
+    for (on, flag) in [
+        (gpu_only, FLAG_GPU_ONLY),
+        (s.high_precision, FLAG_HIGH_PRECISION),
+        (precise_of(s).is_some(), FLAG_PRECISE),
+    ] {
+        if on {
+            flags |= flag;
+        }
+    }
+    h[PIC_FLAGS..PIC_FLAGS + 4].copy_from_slice(&flags.to_le_bytes());
     Some(h)
 }
 
@@ -457,6 +508,9 @@ struct PicHead {
     timestamp: i64,
     gpu: Option<(u32, u64)>,
     gpu_only: bool,
+    high_precision: bool,
+    /// The 16-bit planes are in the slot, after the metadata.
+    has_precise: bool,
     sizes: Vec<(usize, usize)>,
 }
 
@@ -506,16 +560,31 @@ fn pic_head(r: &Region, at: usize, used: usize) -> Option<PicHead> {
         timestamp: i64_at(36),
         gpu,
         gpu_only: gpu.is_some() && u32_at(PIC_FLAGS) & FLAG_GPU_ONLY != 0,
+        high_precision: u32_at(PIC_FLAGS) & FLAG_HIGH_PRECISION != 0,
+        has_precise: u32_at(PIC_FLAGS) & FLAG_PRECISE != 0,
         sizes,
     })
 }
 
 impl PicHead {
-    /// The picture, its planes `planes` and its metadata at `p` (`end` the slot's used end).
-    fn picture(self, r: &Region, planes: Vec<Plane>, p: usize, end: usize) -> Option<Shared> {
+    /// The picture, its planes `planes` and its metadata at `p` (`end` the slot's used
+    /// end), with the 16-bit planes after it if `precise` asks for them and they are there.
+    fn picture(
+        self,
+        r: &Region,
+        planes: Vec<Plane>,
+        p: usize,
+        end: usize,
+        precise: bool,
+    ) -> Option<Shared> {
         if p + self.meta_len > end {
             return None;
         }
+        let precise = if precise && self.has_precise {
+            Some(self.precise_planes(r, p + self.meta_len, end)?)
+        } else {
+            None
+        };
         let metadata = (self.meta_len > 0).then(|| {
             let mut m = vec![0u8; self.meta_len];
             r.read(p, &mut m);
@@ -529,10 +598,36 @@ impl PicHead {
             timecode: self.timecode,
             timestamp: self.timestamp,
             planes,
+            precise,
+            high_precision: self.high_precision,
             metadata,
             gpu: self.gpu,
             gpu_only: self.gpu_only,
         })
+    }
+
+    /// The 16-bit planes, from `p` on.
+    fn precise_planes(&self, r: &Region, mut p: usize, end: usize) -> Option<Vec<Plane16>> {
+        let mut out = Vec::with_capacity(self.sizes.len());
+        for &(width, height) in &self.sizes {
+            let len = width * height;
+            if p + len * 2 > end {
+                return None;
+            }
+            // (Every sample read over, as in `get_picture`.)
+            let mut data = Plane16::buffer(len);
+            // SAFETY: `len` u16s' room, any bytes being a valid u16.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u8, len * 2) };
+            r.read(p, bytes);
+            p += len * 2;
+            out.push(Plane16 {
+                width,
+                height,
+                data,
+            });
+        }
+        Some(out)
     }
 
     fn empty_planes(&self) -> Vec<Plane> {
@@ -547,15 +642,16 @@ impl PicHead {
     }
 }
 
-/// Picture `seq` from its ring.
-pub fn get_picture(ring: &Ring, seq: u64) -> Option<Shared> {
+/// Picture `seq` from its ring, with its 16-bit planes if `precise` asks for them and they
+/// are there.
+pub fn get_picture(ring: &Ring, seq: u64, precise: bool) -> Option<Shared> {
     ring.read(seq, |r, at, used| {
         let head = pic_head(r, at, used)?;
         let end = at + used;
         let mut p = at + PIC_HEAD;
         if head.gpu_only {
             let planes = head.empty_planes();
-            return head.picture(r, planes, p, end);
+            return head.picture(r, planes, p, end, precise);
         }
         let mut planes = Vec::with_capacity(head.sizes.len());
         for &(pw, ph) in &head.sizes {
@@ -574,26 +670,28 @@ pub fn get_picture(ring: &Ring, seq: u64) -> Option<Shared> {
                 data,
             });
         }
-        head.picture(r, planes, p, end)
+        head.picture(r, planes, p, end, precise)
     })
 }
 
 /// Picture `seq` from its ring for an input that draws on the GPU: its planes copied from
 /// the ring straight into the GPU's staging memory (`up`), the picture's planes then
 /// empty, with no copy in this process's memory first. A picture the source has in its
-/// GPU ring too (§E.27) comes as [`get_picture`] has it, with no upload.
+/// GPU ring too (§E.27) comes as [`get_picture`] has it, with no upload; so does one with
+/// 16-bit planes when `precise` asks for them.
 #[cfg(feature = "gpu")]
 pub(crate) fn get_picture_gpu(
     ring: &Ring,
     seq: u64,
     up: &mut crate::gpu::Uploads,
     host: Option<&wgpu::Buffer>,
+    precise: bool,
 ) -> Option<(Shared, Option<crate::gpu::GpuPicture>)> {
     ring.read(seq, |r, at, used| {
         let head = pic_head(r, at, used)?;
         let end = at + used;
         let mut p = at + PIC_HEAD;
-        if head.gpu.is_some() {
+        if head.gpu.is_some() || (precise && head.has_precise) {
             return None;
         }
         let planes_end = head.sizes.iter().map(|&(w, h)| w * h).sum::<usize>() + p;
@@ -626,7 +724,7 @@ pub(crate) fn get_picture_gpu(
             });
             if fits && let Some(g) = up.copy_host(host, &from) {
                 let planes = head.empty_planes();
-                return Some((head.picture(r, planes, at, end)?, Some(g)));
+                return Some((head.picture(r, planes, at, end, false)?, Some(g)));
             }
         }
         let sizes: Vec<(u32, u32)> = head
@@ -656,9 +754,9 @@ pub(crate) fn get_picture_gpu(
             true
         })?;
         let planes = head.empty_planes();
-        Some((head.picture(r, planes, p, end)?, Some(g)))
+        Some((head.picture(r, planes, p, end, false)?, Some(g)))
     })
-    .or_else(|| get_picture(ring, seq).map(|s| (s, None)))
+    .or_else(|| get_picture(ring, seq, precise).map(|s| (s, None)))
 }
 
 impl Shared {
@@ -672,6 +770,8 @@ impl Shared {
             timecode: self.timecode,
             timestamp: self.timestamp,
             planes: &self.planes,
+            precise: self.precise.as_deref(),
+            high_precision: self.high_precision,
             metadata: self.metadata.as_deref(),
             gpu: self.gpu,
             gpu_only: self.gpu_only,
@@ -704,9 +804,9 @@ impl Shared {
             format: Format::New,
             quality: 100,
             short_dc: false,
-            high_precision: false,
+            high_precision: self.high_precision,
             planes: self.planes,
-            precise: None,
+            precise: self.precise,
             coefficients: None,
         }
     }
@@ -730,6 +830,11 @@ pub fn sound_bytes<C: AsRef<[f32]>>(channels: &[C], metadata: Option<&str>) -> u
     AUDIO_HEAD
         + channels.iter().map(|c| c.as_ref().len() * 4).sum::<usize>()
         + metadata.map_or(0, str::len)
+}
+
+fn u16_bytes(c: &[u16]) -> &[u8] {
+    // SAFETY: as for `f32_bytes`.
+    unsafe { std::slice::from_raw_parts(c.as_ptr() as *const u8, c.len() * 2) }
 }
 
 fn f32_bytes(c: &[f32]) -> &[u8] {

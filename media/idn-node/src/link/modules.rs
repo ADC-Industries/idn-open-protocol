@@ -15,6 +15,7 @@
 
 use crate::cloud::CloudCopy;
 use crate::link::client::{Command, LinkClient};
+use crate::storage::NodeStorage;
 use idn_common::sync::LockOk as _;
 /// The settings' types (shared with the Site Manager, which checks what it pushes).
 pub use idn_link::config::{MqttConfig, OutboxConfig, RemoteConfig, Settings};
@@ -358,6 +359,8 @@ pub struct Supervisor {
     service: AtomicBool,
     /// This machine's part of the site's backup to the cloud.
     cloud: Arc<CloudCopy>,
+    /// This machine's storage locations.
+    storage: Arc<NodeStorage>,
     /// [`Supervisor::stop`] was called.
     stopped: AtomicBool,
     /// The same, for what runs across reloads (the updates' watch).
@@ -402,7 +405,6 @@ impl Supervisor {
         let started = load(&state).settings;
         let s = Arc::new(Supervisor {
             node,
-            state,
             running: Mutex::new(None),
             reloading: Mutex::new(()),
             warnings: Mutex::new(Vec::new()),
@@ -411,6 +413,8 @@ impl Supervisor {
             started,
             restart_said: Mutex::new(None),
             service: AtomicBool::new(service),
+            storage: NodeStorage::at(&state),
+            state,
             cloud,
             stopped: AtomicBool::new(false),
             ended: Arc::new(AtomicBool::new(false)),
@@ -447,7 +451,11 @@ impl Supervisor {
             me.remote.set_unattended(false);
             {
                 let (cloud, site) = (me.cloud.clone(), me.node.status().site);
-                std::thread::spawn(move || cloud.site_changed(site.as_deref()));
+                let storage = me.storage.clone();
+                std::thread::spawn(move || {
+                    cloud.site_changed(site.as_deref());
+                    storage.site_changed(site.as_deref());
+                });
             }
             match write_pushed(&me.state, &serde_json::json!({})) {
                 Ok(true) => me.reload(),
@@ -472,6 +480,12 @@ impl Supervisor {
         self.remote.set_enabled(false);
         // The cloud backup's copy, with its rclone, and a restore.
         self.cloud.stop();
+        self.storage.stop();
+    }
+
+    /// This machine's storage locations.
+    pub fn storage(&self) -> &Arc<NodeStorage> {
+        &self.storage
     }
 
     /// Stops the modules and starts them again from the files.
@@ -717,6 +731,21 @@ impl Supervisor {
             let r = tokio::task::spawn_blocking(move || cloud.handle(&payload, site.as_deref()))
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
+        // The site's storage locations (`crate::storage`).
+        if c.kind == idn_storage::LINK_STORAGE {
+            let (storage, payload) = (self.storage.clone(), c.payload.clone());
+            let node = self.node.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                storage.handle(&payload, || node.status().site)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
                 Err(e) => c.answer(false, e.into_bytes()),

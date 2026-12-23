@@ -198,6 +198,8 @@ pub struct VoiceConfig {
     /// The longest sound one export may make ([`EXPORT_MAX_SOUND`]): in `real` mode the
     /// range's first talk to its last talk's end, gaps and all.
     pub export_max_sound: Duration,
+    /// The most recordings one export may name by their ids ([`EXPORT_MAX_IDS`]).
+    pub export_max_ids: usize,
     /// How messages, recordings' entries and SOS records the store can't take now are
     /// kept and tried again.
     pub writes: store::WriteSettings,
@@ -213,6 +215,8 @@ pub const SETTINGS_RETRY: Duration = Duration::from_secs(30);
 pub const EXPORT_MAX_RANGE: Duration = Duration::from_secs(4 * 3600);
 /// [`VoiceConfig::export_max_sound`]'s default: 2 hours.
 pub const EXPORT_MAX_SOUND: Duration = Duration::from_secs(2 * 3600);
+/// [`VoiceConfig::export_max_ids`]'s default.
+pub const EXPORT_MAX_IDS: usize = 1000;
 
 /// One log line of a Voice, after its name when it has one ([`VoiceConfig::log_name`]).
 pub(crate) fn log_as(name: Option<&str>, msg: &str) {
@@ -233,6 +237,7 @@ impl VoiceConfig {
             recordings: Recordings::Database,
             export_max_range: EXPORT_MAX_RANGE,
             export_max_sound: EXPORT_MAX_SOUND,
+            export_max_ids: EXPORT_MAX_IDS,
             writes: store::WriteSettings::default(),
             settings_retry: SETTINGS_RETRY,
         }

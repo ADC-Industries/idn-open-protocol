@@ -702,7 +702,8 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             names.sort();
             Some(json!({"t": "users", "all": names}))
         }
-        // A handset's SOS button (§V.13): to every dispatcher until acknowledged.
+        // An SOS (a handset's button, a person's, §V.13): to every dispatcher until
+        // acknowledged.
         "sos" => {
             let position = v.get("position").filter(|p| !p.is_null()).cloned();
             Some(

@@ -76,6 +76,7 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20                     [--idle warm|always|stop|stop-after:SECS (decoding while every receiver passes through; default warm)]\n\
      \x20                     [--seconds S] [--no-mdns] [--no-node]\n\
      \x20                     [--decoder auto|gpu|software] [--stream rtmp(s)://…|srt://…]… [--record FILE.mp4|.mkv]…\n\
+     \x20                     [--8-bit (a 10-bit file's pictures in 8 bits; default: 10)]\n\
      \x20      idn-codec capture (--screen N|ID|:DISPLAY|portal | --webcam NAME) [--name NAME] [--fps N] [--size WxH] [--no-pointer] [--control]\n\
      \x20                     [--game (a screen for games: new frames only, real-time; --fps 120 unless given)]\n\
      \x20                     [--encoding auto|offer|cpu|force (cpu: SpeedHQ only; default: the machine's setting)]\n\

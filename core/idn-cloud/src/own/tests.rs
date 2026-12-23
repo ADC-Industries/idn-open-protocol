@@ -1,7 +1,9 @@
 use super::*;
-use idn_rclone::{FolderPlace, Remote};
+use idn_rclone::testing::Stand;
+use idn_rclone::{FolderPlace, RclonePlace, Remote};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp(name: &str) -> PathBuf {
@@ -130,7 +132,7 @@ fn what_the_job_leaves_out_is_neither_sent_nor_removed() {
     // The destination already holds one the rules leave out, and a half-written file.
     let cur = dest.join("site/job/box/current");
     write(&cur, ".library/trash/kept.jpg", "kept", 500);
-    write(&cur, "b.txt.partial", "ha", 500);
+    write(&cur, "b.txt.0123abcd.partial", "ha", 500);
     let rules = ["/.library/trash/**", "*.part"];
     let mut sent = Sent::default();
     let p = run(&place, &src, &rules, "2030-01-02/030405", &mut sent);
@@ -142,10 +144,36 @@ fn what_the_job_leaves_out_is_neither_sent_nor_removed() {
         read(&cur, ".library/trash/kept.jpg").as_deref(),
         Some("kept")
     );
-    assert_eq!(read(&cur, "b.txt.partial"), None, "the leftover is removed");
+    assert_eq!(
+        read(&cur, "b.txt.0123abcd.partial"),
+        None,
+        "the leftover is removed"
+    );
     assert!(!dest.join("site/job/box/removed").exists());
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn a_file_whose_own_name_ends_in_partial_is_copied_as_any() {
+    let d = idn_common::testing::TempDir::new("idn-own-partial-names");
+    let (src, dest) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&dest).unwrap();
+    write(&src, "a.txt", "one", 1_000);
+    write(&src, "mix.partial", "mine", 1_000);
+    let place = folder(&dest);
+    let mut sent = Sent::default();
+    let p = run(&place, &src, &[], "2030-01-02/030405", &mut sent);
+    assert_eq!(p.files, 2);
+    // Not sent again; once deleted here, kept in `removed` as any.
+    let p = run(&place, &src, &[], "2030-01-03/030405", &mut sent);
+    assert_eq!(p.files, 0);
+    std::fs::remove_file(src.join("mix.partial")).unwrap();
+    run(&place, &src, &[], "2030-01-04/030405", &mut sent);
+    let base = dest.join("site/job/box");
+    assert_eq!(read(&base.join("current"), "mix.partial"), None);
+    let gone = base.join("removed/2030-01-04/030405");
+    assert_eq!(read(&gone, "mix.partial").as_deref(), Some("mine"));
 }
 
 #[cfg(unix)]
@@ -208,6 +236,41 @@ fn old_removed_days_are_deleted_newer_ones_kept() {
     prune(&place, "site/other/box", 30, &|| false);
     assert!(!dest.join("site/other").exists());
     let _ = std::fs::remove_dir_all(&dest);
+}
+
+/// What cut-short runs of any machine left goes once old enough, in the copies alone.
+#[test]
+fn old_leftovers_of_every_copy_are_cleared_and_nothing_else() {
+    let d = idn_common::testing::TempDir::new("idn-own-leftovers");
+    let left = "x.mov.0123abcd.partial";
+    let ours = [
+        format!("IDN/media/box/current/a/{left}"),
+        format!("IDN/media/other/removed/2030-01-02/030405/{left}"),
+    ];
+    let others = [
+        format!("IDN/{left}"),
+        format!("IDN/media/box/{left}"),
+        format!("IDN/media/box/notes/{left}"),
+        format!("elsewhere/media/box/current/{left}"),
+        "IDN/media/box/current/x.mov".to_owned(),
+    ];
+    for f in ours.iter().chain(&others) {
+        write(&d, f, "ha", 1_000);
+    }
+    let place = folder(&d);
+    let own = ["IDN/new/box".to_owned()];
+    let clear =
+        |before, stop: bool| clear_leftovers(&place, "IDN", &own, before, &|| stop).unwrap();
+    assert_eq!(clear(1_000, false), 0, "too young");
+    // (Given an old time just now, as one is that is about to get its name.)
+    assert_eq!(clear(2_000, false), 0, "being finished");
+    let later = idn_common::epoch::secs() + 3_600;
+    assert_eq!(clear(later, true), 0, "stopped");
+    assert!(ours.iter().all(|f| d.join(f).exists()));
+    assert_eq!(clear(later, false), 2);
+    assert!(ours.iter().all(|f| !d.join(f).exists()));
+    assert!(others.iter().all(|f| d.join(f).exists()));
+    assert!(!d.join("IDN/new").exists());
 }
 
 #[test]
@@ -368,7 +431,10 @@ fn what_was_sent_forgotten_the_stores_own_times_decide() {
     let mut sent = Sent::default();
     let p = run(&store, &src, &[], "2030-01-02/030405", &mut sent);
     assert_eq!(p.files, 1);
-    assert_eq!(*store.puts.lock().unwrap(), ["site/job/box/current/b.txt"]);
+    // (Put under a name of its own, then moved.)
+    let puts = store.puts.lock().unwrap().clone();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(replaced_by(&puts[0]), Some("site/job/box/current/b.txt"));
     // (And now both are remembered.)
     assert_eq!(sent.files.len(), 2);
     let _ = std::fs::remove_dir_all(&src);
@@ -510,6 +576,8 @@ fn a_real_store_takes_a_copy_keeps_what_was_removed_and_reads_back() {
         secret_key: p[4].into(),
         bucket: p[2].into(),
         path: top.clone(),
+        path_style: None,
+        ca: None,
     };
     let place = idn_rclone::place::open(&remote).unwrap().unwrap();
     assert!(!place.keeps_times());
@@ -887,38 +955,246 @@ fn files_moved_to_other_folders_are_not_taken_for_lost() {
     }
 }
 
-/// Before rclone's own sync: a folder whose disk isn't there, or that lost most of its
-/// files, is refused; one put in another order isn't.
+/// Through rclone: a folder whose disk isn't there, or that lost most of its files, is
+/// refused; one put in another order isn't.
 #[test]
-fn a_folder_without_its_files_is_held_back_before_rclones_sync_too() {
+fn a_folder_without_its_files_is_held_back_through_rclone_too() {
     let d = idn_common::testing::TempDir::new("idn-own-hold-back-rclone");
     let (root, src) = (d.join("remote"), d.join("media"));
-    let base = "IDN/media/box";
+    std::fs::create_dir_all(&root).unwrap();
     for n in 0..12u64 {
-        let body = format!("song {n}");
-        let at = format!("{base}/current/songs/{n}.wav");
-        write(&root, &at, &body, 1_000 + n);
-        write(&src, &format!("songs/{n}.wav"), &body, 1_000 + n);
+        write(
+            &src,
+            &format!("songs/{n}.wav"),
+            &format!("song {n}"),
+            1_000 + n,
+        );
     }
-    let r = idn_rclone::testing::Stand::default();
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let r = Stand::default();
+    let stop = AtomicBool::new(false);
     let remote = folder(&root).remote().clone();
-    let p = idn_rclone::RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
-    let ask = |src: &Path, base: &str| {
-        hold_back(&p, src, &Filter::default(), base, 50).map_err(|e| e.to_string())
-    };
-    assert_eq!(ask(&src, base), Ok(()));
+    let p = RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
+    let mut sent = Sent::default();
+    let mut ask = |src: &Path| refused(&p, src, &[], 50, &mut sent);
+    let empty = d.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    // No copy yet: nothing to lose.
+    assert_eq!(ask(&empty), None);
+    assert_eq!(ask(&src), None);
     std::fs::rename(src.join("songs"), src.join("sunday")).unwrap();
-    assert_eq!(ask(&src, base), Ok(()));
+    assert_eq!(ask(&src), None);
+    let cur = root.join("site/job/box/current");
+    assert!(cur.join("sunday/3.wav").exists());
+    assert!(!cur.join("songs").exists(), "the emptied folder");
     for n in 0..7 {
         std::fs::remove_file(src.join(format!("sunday/{n}.wav"))).unwrap();
     }
-    assert!(ask(&src, base).unwrap_err().contains("7 of the 12 files"));
-    let empty = d.join("empty");
-    std::fs::create_dir_all(&empty).unwrap();
-    assert!(ask(&empty, base).unwrap_err().contains("has no files"));
-    // No copy yet: nothing to lose.
-    assert_eq!(ask(&empty, "IDN/media/new"), Ok(()));
+    assert!(ask(&src).unwrap().contains("7 of the 12 files"));
+    assert!(ask(&empty).unwrap().contains("has no files"));
+    assert_eq!(std::fs::read_dir(cur.join("sunday")).unwrap().count(), 12);
+}
+
+/// What a run of [`through_rclone`] is ended by, at a call to rclone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ends {
+    /// The copy told to stop: calls are still answered.
+    Stop,
+    /// The connection lost: no call is answered from then on.
+    Lost,
+}
+
+/// A copy of `src` to the folder `root` through rclone, ended at its call number `at` (0
+/// the first): whether it got that far.
+fn through_rclone(src: &Path, root: &Path, stamp: &str, ends: Ends, at: usize) -> bool {
+    let stop = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (told, seen) = (stop.clone(), calls.clone());
+    let r = Stand {
+        fails: Some(Box::new(move |_, _| {
+            let n = seen.fetch_add(1, Ordering::Relaxed);
+            if n >= at && ends == Ends::Stop {
+                told.store(true, Ordering::Relaxed);
+            }
+            (n >= at && ends == Ends::Lost).then(|| "connection reset".into())
+        })),
+        ..Default::default()
+    };
+    let remote = folder(root).remote().clone();
+    let place = RclonePlace::new(&r, &remote, &root.join("../tmp"), &stop);
+    let done = sync(
+        &place,
+        &Limiter::default(),
+        src,
+        &Filter::default(),
+        "site/job/box",
+        stamp,
+        50,
+        &mut Sent::default(),
+        &mut |_| stop.load(Ordering::Relaxed),
+    );
+    let reached = calls.load(Ordering::Relaxed) > at;
+    assert!(reached || done.is_ok(), "{done:?}");
+    reached
+}
+
+/// A changed file, its copy ended at every call to rclone in turn: its old or its new
+/// version is there after each, under its name unless the connection was lost between two
+/// moves, and then the next run gives it its name first.
+#[test]
+fn a_changed_files_copy_ended_anywhere_leaves_the_old_or_the_new() {
+    let d = idn_common::testing::TempDir::new("idn-own-steps");
+    let src = d.join("src");
+    let mut between = 0;
+    for ends in [Ends::Stop, Ends::Lost] {
+        for at in 0.. {
+            assert!(at < 500, "the copy never ends");
+            let root = d.join(format!("{ends:?}-{at}/dest"));
+            std::fs::create_dir_all(&root).unwrap();
+            write(&src, "a.txt", "old", 1_000);
+            let first = "2030-01-02/030405";
+            run(&folder(&root), &src, &[], first, &mut Sent::default());
+            write(&src, "a.txt", "newer", 5_000);
+            let reached = through_rclone(&src, &root, "2030-01-03/030405", ends, at);
+            let cur = root.join("site/job/box/current");
+            let named = read(&cur, "a.txt");
+            if let Some(named) = &named {
+                assert!(named == "old" || named == "newer", "call {at}: {named}");
+            } else {
+                assert_eq!(ends, Ends::Lost, "call {at}");
+                between += 1;
+                let left: Vec<PathBuf> = std::fs::read_dir(&cur)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                assert_eq!(left.len(), 1, "call {at}");
+                assert_eq!(std::fs::read_to_string(&left[0]).unwrap(), "newer");
+                // The next run, cut before it sends anything.
+                let mut looks = 0;
+                let end = sync(
+                    &folder(&root),
+                    &Limiter::default(),
+                    &src,
+                    &Filter::default(),
+                    "site/job/box",
+                    "2030-01-04/030405",
+                    50,
+                    &mut Sent::default(),
+                    &mut |_| {
+                        looks += 1;
+                        looks == 2
+                    },
+                );
+                assert!(matches!(end, Err(End::Cut)), "{end:?}");
+                assert_eq!(read(&cur, "a.txt").as_deref(), Some("newer"));
+            }
+            // The next run leaves the new one and nothing beside it.
+            let next = "2030-01-05/030405";
+            run(&folder(&root), &src, &[], next, &mut Sent::default());
+            assert_eq!(read(&cur, "a.txt").as_deref(), Some("newer"));
+            assert_eq!(std::fs::read_dir(&cur).unwrap().count(), 1);
+            if !reached {
+                break;
+            }
+        }
+    }
+    assert!(between > 0, "no run ended between the two moves");
+}
+
+/// Files sent and files moved away, the run ended at every call to rclone in turn: every
+/// file that was copied before and is still here is in the copy after each.
+#[test]
+fn a_run_ended_anywhere_misses_no_file_that_is_still_here() {
+    let d = idn_common::testing::TempDir::new("idn-own-removal-steps");
+    let src = d.join("src");
+    for ends in [Ends::Stop, Ends::Lost] {
+        for at in 0.. {
+            assert!(at < 500, "the copy never ends");
+            let root = d.join(format!("{ends:?}-{at}/dest"));
+            std::fs::create_dir_all(&root).unwrap();
+            for name in ["kept/1", "gone/1", "gone/2"] {
+                write(&src, name, name, 1_000);
+            }
+            let first = "2030-01-02/030405";
+            run(&folder(&root), &src, &[], first, &mut Sent::default());
+            std::fs::remove_dir_all(src.join("gone")).unwrap();
+            write(&src, "new", "new", 1_000);
+            let reached = through_rclone(&src, &root, "2030-01-03/030405", ends, at);
+            let base = root.join("site/job/box");
+            let cur = base.join("current");
+            let kept = read(&cur, "kept/1");
+            assert_eq!(kept.as_deref(), Some("kept/1"), "call {at}");
+            // What was deleted here is in one place or the other, and goes only after what
+            // is new came.
+            for name in ["gone/1", "gone/2"] {
+                let old = read(&base.join("removed/2030-01-03/030405"), name);
+                assert!(old.is_some() != read(&cur, name).is_some(), "call {at}");
+                assert!(old.is_none() || read(&cur, "new").is_some(), "call {at}");
+            }
+            std::fs::remove_file(src.join("new")).unwrap();
+            if !reached {
+                assert!(!cur.join("gone").exists());
+                break;
+            }
+        }
+    }
+}
+
+/// Several files on their way at once: each arrives, and no more than the place takes.
+#[test]
+fn several_files_go_at_once_where_the_place_takes_them() {
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mut progress = Progress::default();
+    let mut ended = Vec::new();
+    let cut = at_once(
+        3,
+        10,
+        &mut progress,
+        &mut |_| false,
+        &|n, _| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            now.fetch_sub(1, Ordering::SeqCst);
+            assert!(n != 4, "one that breaks off");
+            Ok(())
+        },
+        &mut |n, done, _| {
+            ended.push((n, done.is_ok()));
+            true
+        },
+    );
+    ended.sort_unstable();
+    let want: Vec<(usize, bool)> = (0..10).map(|n| (n, n != 4)).collect();
+    assert_eq!((cut, ended), (false, want));
+    let most = most.into_inner();
+    assert!((2..=3).contains(&most), "{most}");
+}
+
+/// A name changed only in its letters' case, on a place that takes both for one file: the
+/// copy isn't moved away.
+#[test]
+fn a_name_in_other_letters_is_the_same_file_where_the_place_says_so() {
+    let d = idn_common::testing::TempDir::new("idn-own-case");
+    let (src, root) = (d.join("src"), d.join("dest"));
+    std::fs::create_dir_all(&root).unwrap();
+    write(&src, "Song.txt", "one", 1_000);
+    let r = Stand {
+        info: Some(json!({"Precision": 100, "Features": {"CaseInsensitive": true}})),
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let remote = folder(&root).remote().clone();
+    let p = RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
+    let mut sent = Sent::default();
+    run(&p, &src, &[], "2030-01-02/030405", &mut sent);
+    std::fs::rename(src.join("Song.txt"), src.join("song.txt")).unwrap();
+    let done = run(&p, &src, &[], "2030-01-03/030405", &mut sent);
+    assert_eq!(done.files, 0);
+    let base = root.join("site/job/box");
+    assert_eq!(
+        read(&base.join("current"), "Song.txt").as_deref(),
+        Some("one")
+    );
+    assert!(!base.join("removed").exists());
 }
 
 /// Old `removed` days are tidied away through rclone as in a folder.
@@ -935,10 +1211,10 @@ fn old_removed_days_are_deleted_through_rclone_too() {
             1_000,
         );
     }
-    let r = idn_rclone::testing::Stand::default();
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let r = Stand::default();
+    let stop = AtomicBool::new(false);
     let remote = folder(&root).remote().clone();
-    let p = idn_rclone::RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
+    let p = RclonePlace::new(&r, &remote, &d.join("tmp"), &stop);
     prune(&p, base, 30, &|| false);
     let left = p.folders(&format!("{base}/removed")).unwrap();
     assert_eq!(left, ["2999-01-01", "not-a-day"]);

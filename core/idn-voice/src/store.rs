@@ -193,6 +193,47 @@ pub struct ListenedPick {
     pub limit: usize,
 }
 
+/// What an SOS came from: a handset, or a person the site's program signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SosFrom {
+    Handset {
+        handset_id: String,
+        /// Its name then.
+        handset: String,
+        /// Its driver's id, if one was on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
+    },
+    Person {
+        /// The program's id for them.
+        person_id: String,
+        /// Their name then.
+        person: String,
+    },
+}
+
+impl SosFrom {
+    /// The handset's id, for a handset's.
+    pub fn handset_id(&self) -> Option<&str> {
+        match self {
+            SosFrom::Handset { handset_id, .. } => Some(handset_id),
+            SosFrom::Person { .. } => None,
+        }
+    }
+
+    /// Whether `other` is the same handset or person, whatever its name or driver.
+    pub fn is_same(&self, other: &SosFrom) -> bool {
+        match (self, other) {
+            (SosFrom::Handset { handset_id: a, .. }, SosFrom::Handset { handset_id: b, .. })
+            | (SosFrom::Person { person_id: a, .. }, SosFrom::Person { person_id: b, .. }) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+}
+
 /// An SOS alert as kept: raised, and acknowledged once it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SosRecord {
@@ -200,16 +241,14 @@ pub struct SosRecord {
     pub key: u64,
     /// The alert's number while it was open.
     pub alert: u64,
-    pub handset_id: String,
-    /// The handset's name then.
-    pub handset: String,
-    /// Who pressed it (its driver's name, or the handset's).
+    /// The handset or the person it came from.
+    #[serde(flatten)]
+    pub raised: SosFrom,
+    /// Who pressed it (the handset's driver's name, or the handset's; the person's).
     pub from: String,
-    /// ... for good: `driver:…` or `handset:…`.
+    /// ... for good: `driver:…`, `handset:…` or `person:…`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<String>,
     pub first_ms: i64,
     /// Its last press.
     pub time_ms: i64,
@@ -1641,11 +1680,13 @@ mod tests {
         let mut r = SosRecord {
             key,
             alert: 1,
-            handset_id: "H1".into(),
-            handset: "Truck 3".into(),
+            raised: SosFrom::Handset {
+                handset_id: "H1".into(),
+                handset: "Truck 3".into(),
+                driver: Some("D1".into()),
+            },
             from: "Dan".into(),
             from_id: Some("driver:D1".into()),
-            driver: Some("D1".into()),
             first_ms: 1000,
             time_ms: 1000,
             count: 1,
@@ -1742,11 +1783,13 @@ mod tests {
         SosRecord {
             key,
             alert: key,
-            handset_id: "h1".into(),
-            handset: "Truck 1".into(),
+            raised: SosFrom::Handset {
+                handset_id: "h1".into(),
+                handset: "Truck 1".into(),
+                driver: None,
+            },
             from: "Dan".into(),
             from_id: None,
-            driver: None,
             first_ms: 1000,
             time_ms: 1000,
             count: 1,
@@ -1755,6 +1798,29 @@ mod tests {
             ack_ms: None,
             by: None,
         }
+    }
+
+    /// An SOS record is a handset's or a person's, and reads back as what it was written.
+    #[test]
+    fn an_sos_record_is_a_handsets_or_a_persons() {
+        let h = sos(1);
+        let v = serde_json::to_value(&h).unwrap();
+        assert_eq!(v["handset_id"], "h1");
+        assert_eq!(v["handset"], "Truck 1");
+        assert!(v.get("person_id").is_none() && v.get("raised").is_none());
+        assert_eq!(serde_json::from_value::<SosRecord>(v).unwrap(), h);
+        let p = SosRecord {
+            raised: SosFrom::Person {
+                person_id: "U17".into(),
+                person: "Lee Ann".into(),
+            },
+            position: Some(serde_json::json!({"lat": 1.5, "lon": 2.0})),
+            ..sos(2)
+        };
+        let bytes = serde_json::to_vec(&p).unwrap();
+        assert_eq!(serde_json::from_slice::<SosRecord>(&bytes).unwrap(), p);
+        assert!(p.raised.handset_id().is_none());
+        assert!(p.raised.is_same(&p.raised) && !p.raised.is_same(&h.raised));
     }
 
     /// While the store takes no writes, what is handed in is kept (said in the status, no

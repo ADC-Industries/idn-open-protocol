@@ -26,6 +26,7 @@ fn start(dir: &Path, inputs: &[&str]) -> Arc<Service> {
         node: None,
         rate: Some(48_000),
         machine_rate: None,
+        recordings: None,
     })
     .expect("it starts")
 }

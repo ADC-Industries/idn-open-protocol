@@ -62,7 +62,7 @@ export interface Channel {
 export interface Talker {
   sid: number;
   name: string;
-  /** Who talks for good; null for a guest or a program. */
+  /** Who talks for good; null for a guest or a program, and for everyone when you are a guest. */
   key: string | null;
 }
 
@@ -93,9 +93,14 @@ export interface Transmission {
 
 export interface Sos {
   id: number;
-  handset?: { id: string; name: string };
+  /** The handset it came from; null for a person's. */
+  handset: { id: string; name: string } | null;
+  /** The person it came from (signed in by the site's program); null for a handset's. */
+  person: { id: string; name: string; key: string } | null;
+  /** The name to show: the handset's driver's (or the handset's), or the person's. */
   from: string;
-  driver?: string;
+  /** The handset's driver's id. */
+  driver?: string | null;
   first_ms: number;
   time_ms: number;
   position?: { lat: number; lon: number } | null;
@@ -103,6 +108,7 @@ export interface Sos {
   count: number;
 }
 
+/** `driver changed` is told to a handset; a person whose assignment changed is told `access changed`. */
 export type TalkEndReason =
   | 'released'
   | 'replaced'
@@ -139,15 +145,34 @@ export interface ChannelsMessage { t: 'channels'; channels: Channel[]; talk_defa
 export interface PresenceMessage {
   t: 'presence';
   users: string[];
-  handsets: Array<{ id: string; name: string; key: string; driver: { id: string; name: string } | null; state: 'on' | 'reconnecting' }>;
-  people?: Array<{ id: string; name: string; key: string }>;
+  handsets: Array<{ id: string; name: string; key: string; driver: { id: string; name: string } | null; dispatch: boolean; state: 'on' | 'reconnecting' }>;
+  /** `dispatch`: whether they have the dispatch permission. */
+  people: Array<{ id: string; name: string; key: string; dispatch: boolean }>;
 }
 export interface JoinedMessage { t: 'joined'; channel: number; may_talk: boolean }
-export interface LeftMessage { t: 'left'; channel: number; why: string }
+export type LeftReason = 'left' | 'access changed' | 'channel removed' | 'your role changed' | 'driver changed';
+export interface LeftMessage { t: 'left'; channel: number; why: LeftReason | string }
 export interface RejoinedMessage { t: 'rejoined'; channels: number[] }
-export interface MembersMessage { t: 'members'; channel: number; members: string[] }
+export interface Member {
+  name: string;
+  /** Who it is for good; null for a guest, and for everyone when you are a guest. */
+  key: string | null;
+  /** Whether it has the dispatch permission; absent when you are a guest. */
+  dispatch?: boolean;
+}
+/** `members`: the names; `who`: the same sessions, in the same order. */
+export interface MembersMessage { t: 'members'; channel: number; members: string[]; who: Member[] }
 export interface TalkersMessage { t: 'talkers'; channel: number; talkers: Talker[] }
-export interface TalkingMessage { t: 'talking'; on: boolean; n: number; latency?: Latency; frame_ms?: FrameMs; why?: TalkEndReason | string }
+export interface TalkingMessage {
+  t: 'talking';
+  on: boolean;
+  n: number;
+  latency?: Latency;
+  frame_ms?: FrameMs;
+  /** On, an all-call: channels it doesn't reach, another dispatcher talking there (the site's `dispatch_waits_for_dispatch`). */
+  left_out?: Array<{ channel: number; by: string }>;
+  why?: TalkEndReason | string;
+}
 export interface BusyMessage { t: 'busy'; channel: number; by: string }
 export interface TakenMessage { t: 'taken'; channel: number; by: string }
 export interface InstantMessage { t: 'instant'; from: string; name: string; on: boolean }
@@ -157,7 +182,7 @@ export interface CallMessage {
   call: number;
   state: 'ringing' | 'answered' | 'answered elsewhere' | 'ended';
   with: string;
-  why?: 'hung up' | 'declined' | 'no answer' | 'link lost' | 'driver changed' | string;
+  why?: 'hung up' | 'declined' | 'no answer' | 'link lost' | 'driver changed' | 'access changed' | string;
   missed?: boolean;
 }
 export interface MessageMessage { t: 'message'; message: TextMessage }
@@ -451,7 +476,9 @@ export class VoiceClient extends Emitter<VoiceEvents> {
   replay(id: number): Promise<ReplayEndMessage>;
   setInstantFrom(value: InstantFrom): Promise<SettingsAnswer>;
   listUsers(): Promise<UsersMessage>;
+  /** Raises an SOS: a handset, or a person signed in by the site's program. */
   sos(opts?: { position?: { lat: number; lon: number }; text?: string }): Promise<SosSentMessage>;
+  /** Acknowledges an SOS (dispatch), or clears your own (a person): the id `sos()` gave. */
   ackSos(id: number): Promise<SosAckMessage>;
   /** Any other command of the protocol, kept until the server has it. */
   send(msg: ClientCommand): Promise<unknown>;
@@ -647,6 +674,23 @@ export interface TimelineMarker {
   [key: string]: unknown;
 }
 
+/** A marker as `GET BASE/api/markers` writes it: `at_ms`, `end_ms` in place of `atMs`, `endMs`. */
+export interface ApiTimelineMarker {
+  id?: string | number;
+  kind: 'sos' | 'message' | string;
+  at_ms: number;
+  end_ms?: number | null;
+  from?: string | null;
+  channel?: number | string | null;
+  text?: string | null;
+  [key: string]: unknown;
+}
+
+/** What `list` was asked, as the query of `GET BASE/api/recordings` (`since_ms`, `until_ms`, `limit`, `before_id`). */
+export function recordingsQuery(q: { sinceMs?: number; untilMs?: number; limit?: number; beforeId?: number }): URLSearchParams;
+/** What `markers` was asked, as the query of `GET BASE/api/markers` (`since_ms`, `until_ms`, `limit`). */
+export function markersQuery(q: { sinceMs?: number; untilMs?: number; limit?: number }): URLSearchParams;
+
 export type TimelineMode = 'real' | 'packed';
 export type TimelineState = 'playing' | 'paused' | 'stopped' | 'buffering';
 export type ClipState = 'idle' | 'loading' | 'ready' | 'failed';
@@ -711,12 +755,16 @@ export interface TimelineSettings {
 }
 
 export interface RecordingTimelineOptions {
-  /** The entries of a time range (the page's backend asks `GET BASE/api/recordings`): the newest `limit` that started in [sinceMs, untilMs), oldest first; with `beforeId`, ids below it, newest first. */
+  /** The entries of a time range (the page's backend asks `GET BASE/api/recordings`; `recordingsQuery(q)` writes its query): the newest `limit` that started in [sinceMs, untilMs), oldest first; with `beforeId`, ids below it, newest first. */
   list(q: { sinceMs: number; untilMs: number; beforeId?: number; limit?: number }): Promise<RecordingEntry[]>;
   /** One entry's sound, the Ogg Opus file (`GET BASE/api/recordings/{id}/sound`). */
   sound(entry: RecordingEntry): Promise<ArrayBuffer | ArrayBufferView | { arrayBuffer(): Promise<ArrayBuffer> }>;
-  /** Markers of a time range (SOS alerts, messages, the page's own). */
-  markers?(q: { sinceMs: number; untilMs: number }): Promise<TimelineMarker[]>;
+  /**
+   * Markers of a time range (SOS alerts, messages, the page's own), as the API writes them
+   * (`at_ms`, `end_ms`) or with `atMs`, `endMs`; read back they have `atMs` and `endMs`.
+   * `markersQuery(q)` writes the query of `GET BASE/api/markers`.
+   */
+  markers?(q: { sinceMs: number; untilMs: number }): Promise<Array<TimelineMarker | ApiTimelineMarker>>;
   /** Called once per clip per load when it has been heard for `listenedAfterMs` (`ms`: how much). */
   onListened?(entry: RecordingEntry, info: { ms: number }): void | Promise<unknown>;
   /** An AudioContext the page already has (not closed by close()); default: one made here (48 kHz). */
@@ -786,9 +834,10 @@ export interface TimelineEvents {
   live: [{ live: boolean }];
   /**
    * `list-failed`, `markers-failed`, `fetch-failed`, `decode-failed` (with `entry`),
-   * `listened-failed`, `filter-failed`, `no-audio`, `engine-failed`.
+   * `listened-failed`, `filter-failed`, `marker-ignored` (once a load: `marker`, the first
+   * without a time, and `count`), `no-audio`, `engine-failed`.
    */
-  error: [VoiceError & { entry?: RecordingEntry; cause?: unknown }];
+  error: [VoiceError & { entry?: RecordingEntry; marker?: unknown; count?: number; cause?: unknown }];
 }
 
 export const TIMELINE_DEFAULTS: Readonly<TimelineSettings>;

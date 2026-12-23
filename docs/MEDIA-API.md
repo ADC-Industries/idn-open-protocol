@@ -197,6 +197,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | Node | `clock_unlocked` | state (a lock lost; `over` when locked again) |
 | Node | `offline_desk_unsent` | recording, folder, files: mix versions or edit lists made on the offline desk that the site's library doesn't have yet (§4) |
 | Node | `offline_desk_discarded` | recording, folder, files: that work discarded on request, one event per folder (`info`; §4) |
+| Node | `storage_location_failed`, `storage_location_working` | id (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on this machine (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
 | Node | any program's event | its fields, `app` |
 | Site Manager | `offline`, `service_failed`, `update_failed`, `update_rolled_back`, `version_mismatch` | fingerprint, machine, service/line, version/error, version/build/compat/site_manager (`over`; `version_mismatch` only for a version the Site Manager does not work with, its `compat` not `ok`) |
 | Site Manager | `clock_unlocked`, `clock_offset`, `link_down`, `link_slow`, `stream_loss` | fingerprint, link / stream (`over`) |
@@ -206,12 +207,12 @@ log (through the Node; the same event about the same thing once a minute at most
 | Site Manager | `join_code_expired` | id |
 | Site Manager | `site_link_slow` | machine, fingerprint, reasons (`rtt`, `loss`, `test_up`, `test_down`), rtt_ms, bandwidth: a machine's link to the Site Manager counts as slow, once as it starts (`warning`) and once as it ends (`ok`, `over`) |
 | Site Manager | `site_link_tested` | machine, fingerprint, transport, test: a link test ended (`info`; `warning` under what was needed; `error` failed) |
-| Site Manager | `site_backup_failed` | error, last_ok: a scheduled site backup failed, once until one is made again (`ok`, `over`, with `file`) |
-| Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok, no_files?: a cloud backup copy failed after its last finished run, once until it finishes again (`over` then; `gone` when the copy is no longer made); `no_files: true` when its machine holds no files for it now (a disk not attached, a folder emptied) |
-| Site Manager | `cloud_backup_sign_in_failed` | error: the cloud backup is on and its sign-in can't be opened here; set the remote again (`ok`, `over` when it can, or isn't needed) |
+| Site Manager | `site_backup_failed` | error, last_ok: a scheduled site backup couldn't be made (said at once, not when the next is due, when no passphrase is set), once until one is made again (`ok`, `over`, with `file`); one made but not sent shows in the location's event |
+| Site Manager | `cloud_backup_failed` | machine, fingerprint, job, folder, error, failed_at, retry_at, last_ok, no_files?: a cloud backup copy failed after its last finished run (not for an outage of its storage location: that has its own event), once until it finishes again (`over` then; `gone` when the copy is no longer made); with `job` and `folder` empty, the whole backup: it is on with no storage location to copy to (none chosen, or not in the list), once until it has one or is turned off (`over`); `no_files: true` when its machine holds no files for it now (a disk not attached, a folder emptied) |
 | Site Manager | `cloud_backup_overdue` | machine, fingerprint, job, folder, last_ok, days, since: a copy not finished for `overdue_days` (`over` when it finishes; `gone` as above) |
 | Site Manager | `cloud_backup_verify_failed`, `cloud_backup_verified` | copies, failed, files, checked, bytes, missing, mismatched, unreadable, took_ms, error, only {job, machine}, folders (the copies not whole) |
 | Site Manager | `cloud_backup_restored`, `cloud_backup_restore_failed` | job, machine (its folder; "" for the Site Manager), fingerprint, mode, as_of, fetched, bytes, aside, beside_count, failed_count, error: a cloud restore ended (`info`; `error` when it couldn't be done or some files couldn't be restored; nothing for a look or one stopped) |
+| Site Manager | `storage_location_failed`, `storage_location_working` | id (the location's), name, kind, state, code, error, since, last_ok, used_by: a storage location stopped working on the Site Manager's own machine (a machine's own comes from its Node) (`error`), once until a use or a test of it works again (`ok`, `over`, `since` when the outage began); one tried out that never worked and that nothing uses is not told of |
 | Site Manager | any machine's event | its fields, fingerprint, app |
 
 `problems` per engine: switcher `lost`, `format_mismatch`, `camera_unreachable`,
@@ -387,7 +388,8 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
 ## 3. The switcher
 
 Library: `idn_switcher::service::Service::start(ServiceConfig { switcher, dir, inputs,
-node, rate, machine_rate })` (one a process), then `command(name, &json)`,
+node, rate, machine_rate, recordings })` (one a process; `recordings`, the program's
+`--recordings DIR`: the folder recordings go in, default `Videos/IDN Recordings`), then `command(name, &json)`,
 `run(Command::…)` and its typed helpers, `state()`, `handle(request)` (the whole HTTP API
 in-process), `events(websocket)`, `close(within)`. The engine alone:
 `idn_switcher::Switcher` (no saving, shows, players or streams).
@@ -796,7 +798,15 @@ answers `{"marker": …}` and is an event on the push channel: `marker_added`,
 `marker_changed`, `marker_deleted` with `recording` and `marker`. They work while the desk
 is locked. `GET /api/v1/recordings` gives each recording's `markers` and `start_site_ns`
 (the site time of its first sample, ns; null without a site clock); the state's `record`
-gives the current recording's. Markers are in `markers.json` beside `session.json`
+gives the current recording's. The start is the moment the first block was due on the desk's
+clock, not the moment it was handled. Samples that never came (blocks the desk's clock
+skipped after a stall, blocks the writer could not take in time) are written as silence
+where they were lost, so what follows stays in time with pictures and other recordings;
+the state's `record.silence_s` says how much (beside `dropped_blocks`). One gap has at most
+`desk {"record_gap_max_s": 60}` seconds of silence (1–3600, 60 by default, from the next
+recording; kept with the desk): a longer one (the machine slept) ends the recording there,
+its files finished, with `record.error` and the event `recorder_failed` saying why;
+`record_stop` closes it. Markers are in `markers.json` beside `session.json`
 (synced at each change: they survive a crash), and at the stop and after each change to a
 finished recording in each track WAV's `cue ` and `LIST`/`adtl` `labl` chunks, which
 other audio editors show. Hosted: `Console::record_marker`, `marker_add`, `marker_set`,
@@ -841,7 +851,9 @@ programs folder or on the `PATH`: without it `render` is refused with `"code":
 `render_cancel {id?}` gives one up. Every file is the range to the sample, whatever the
 desk's plugins and noise suppression delay. While an export runs, changes of the desk
 (plugins, snapshots, OSC and cues too) and of that recording's edit lists are refused (409
-over HTTP); an export only waiting in the queue keeps the edit list as asked for. Desk
+over HTTP). A desk doesn't do both at once: `render` is refused while it records, and
+`record_start` while an export runs or waits (another desk's recording can be exported as it
+grows). An export only waiting in the queue keeps the edit list as asked for. Desk
 settings, snapshots and presets saved meanwhile are the desk's own, not the export's. An
 export cut short by a crash is told at the desk's next start: `render_failed` with
 `interrupted: true`, `cancelled: false`, an `error` and, if some was written, its `folder`.
@@ -1601,7 +1613,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     item. A thumbnail that can't be made is tried again only when the file changes.
     `Item::thumb` says which items have one, and `idn.library.thumb` (`Library::thumbnail(id)`)
     answers the JPEG from then on, as from an IDN Node's library ("no thumbnail" while
-    there is none). The host reads one itself from `lib.thumbnail_file(id)`. A program
+    there is none, with the program missing named after it when that is why). The host reads one itself from `lib.thumbnail_file(id)`. A program
     missing: `make_thumbnails(true)` returns an error naming it, thumbnails stay on and
     none is attempted until it is there (looked for again every 20 s), and `space()` says
     so: `"thumbnails": {"made_here": true, "error"?, "code"?}` (absent while thumbnails aren't made
@@ -1624,49 +1636,28 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     (`InvalidInput`). The token is the key and the bytes aren't encrypted: bind it on the
     site's own network.
   - **Archive tier.** A library can keep items' bytes in a bucket while the folder stays
-    its working store. The host gives it with `lib.set_archive(Some(ArchiveSettings {
-    store, prefix, library, after_days, recordings_after_days, restore_on_open,
-    restore_on_open_max_mb, .. }))` (`None`: no bucket; checked first, nothing asked of
-    the bucket then). `store` is one of:
-    - `ArchiveStore::S3 { endpoint, region, bucket, access_key, secret_key, path_style,
-      ca }`: an S3-compatible store reached directly (Garage, MinIO, AWS S3, Wasabi…). A
-      Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=s3` (the default when
-      `IDN_LIBRARY_S3_ENDPOINT` is set), `IDN_LIBRARY_S3_ENDPOINT`, `_REGION` (default
-      `us-east-1`), `_BUCKET`, `_ACCESS_KEY`, `_SECRET_KEY`, `_PATH_STYLE` (on by
-      default), `_CA` (a PEM file).
-    - `ArchiveStore::Remote { remote: idn_rclone::Remote, bucket }`: a Google Drive
-      (`Remote::Drive`: a person's sign-in from `idn_rclone::drive` in `token`, or a Google
-      service account's JSON key in `service_account`, one of the two; `shared_drive` the
-      ID of a shared drive, empty for the account's own Drive) or an SMB share
-      (`Remote::Smb`: a Windows share or a NAS, nothing mounted on the machine), reached
-      through rclone on the machine (`idn_rclone::ServeS3`, the pinned rclone IDN ships), or
-      a folder (`Remote::Folder { path, mount, create }`: on this machine, or on a share
-      mounted on it, `mount` naming it so nothing is written while it is down; `create`
-      true: a folder that isn't there is made at the first write, once its mount is
-      mounted, and reads as empty until then), written directly by IDN's
-      own code (`idn_rclone::FolderPlace`: no rclone program). The files land in the
-      folder `bucket` (default `idn-library`) at the destination as plain files under
-      their keys, readable without IDN. For a Drive or a share, rclone is started on the
-      archive's thread, not as the library opens, kept while the library has this bucket
-      and stopped when it closes or another is set; its work folder is
-      `.library/archive/rclone`. Until the store answers (rclone missing, the share not
-      mounted, the folder not there, the Drive refusing) every job waits as for a bucket
-      that doesn't answer, the reason in the status's `last_error` and `store_state`; a
-      folder the system refuses to read or write fails the job as a bucket's refusal does.
-      An S3 store or a raw rclone remote is refused here (an S3 store is reached
-      directly). A Node's own library: `IDN_LIBRARY_ARCHIVE_STORE=remote` (the default
-      when only `IDN_LIBRARY_ARCHIVE_REMOTE` is set), `IDN_LIBRARY_ARCHIVE_REMOTE` (the
-      destination's JSON as `Remote::from_json` reads it: `{"kind": "smb", "host", "user",
-      "pass", "share", "path"}`, `{"kind": "folder", "path", "mount", "create"}`,
-      `{"kind": "drive", "token" or "service_account", "folder", "shared_drive"}`) and
-      `IDN_LIBRARY_ARCHIVE_BUCKET`.
-
-    For both: `IDN_LIBRARY_S3_PREFIX`, `_NAME` and `_TIMEOUT_S`. No sign-in is ever shown:
-    not by `Debug`, the settings as said (`lib.archive_settings()`: `{"store": "s3", ..,
-    "secret_key_set"}` or `{"store": "remote", "remote": {its public form}, "bucket"}`, then
-    the limits), the status, a log line, an event or a refusal. Another store, or a test
-    double, is given with `lib.set_archive_bucket(settings, Arc<dyn idn_library::Bucket>)`.
-    - An archived item's object is at `PREFIX/LIBRARY/FOLDER/NAME (ID).EXT` (`LIBRARY`:
+    its working store. The host gives it with `lib.set_archive(ArchiveSettings {
+    location, folder, library, after_days, recordings_after_days, restore_on_open,
+    restore_on_open_max_mb, .. }, &storage)` (`lib.clear_archive()`: no archive any more;
+    checked first, nothing asked of the location then). `location` is the id of a storage
+    location ("Storage locations" below) of `storage`, an
+    `Arc<idn_storage::Storage>` (`Storage::at(state folder)`): a folder, an S3-compatible
+    store, an SMB share, a Google Drive, any rclone remote. The files go into the folder
+    `folder` in it (default `idn-library`, `""` its top) as plain files under their keys,
+    readable without IDN. The address, the sign-in and the speed limit are the location's,
+    shared with whatever else uses it on the machine. It is opened when first needed (an
+    rclone, for the kinds that use one, is started on the archive's thread then), opened
+    again once the location was changed, and let go of when the library closes. Until it
+    answers (not set up yet, rclone missing, the share not mounted, the folder not there,
+    the sign-in refused) every job waits, the reason in the status's `last_error` and the
+    location's health in `location_state`; while transfers are paused (`storage.live`) they
+    wait where they are. What a person waits for (an item played or opened from the archive)
+    is held to neither the limit nor a pause. A Node's own library:
+    `IDN_LIBRARY_ARCHIVE_LOCATION` (the id; unset: no archive), `IDN_LIBRARY_ARCHIVE_FOLDER`
+    (`/`: the top) and `IDN_LIBRARY_ARCHIVE_NAME` (`library`). `lib.archive_settings()` gives
+    the settings as said. A store of your own, or a test double, is given with
+    `lib.set_archive_bucket(settings, Arc<dyn idn_library::Bucket>)`.
+    - An archived item's object is at `LIBRARY/FOLDER/NAME (ID).EXT` (`LIBRARY`:
       `library`, else the library's name; `FOLDER/NAME.EXT`: its place when archived; the
       name is cut to 230 bytes, the id and ending kept), so no item takes another's object.
       Items archived before keep the key stored with them. The file is as it is: the bucket
@@ -1677,7 +1668,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       Moves, titles, tags, sets, versions and marks go on working; a move leaves the
       object where it is.
     - Recordings: a recording's sound files (its tracks, and any other sound in its
-      folder) go to the bucket, each at `PREFIX/LIBRARY/PATH (ID)/FILE`, each checked as an
+      folder) go to the bucket, each at `LIBRARY/PATH (ID)/FILE`, each checked as an
       item's file is; its manifest, markers, waveforms, edit lists, mix versions and
       other small files stay in its folder, so it still lists and draws.
       `idn.library.recording` answers `"archived": true`, its facts as they were when it
@@ -1713,7 +1704,7 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       is refused with an error starting `archived` until the item is restored: a replace,
       a merge that would drop it, `LibraryServer::local_path(id)` (a desk playing it from
       the folder), an IDN Node's `media_send` (error code `archived`). While the bucket
-      doesn't answer, a read fails within `timeout` (30 s) saying `bucket unreachable`
+      doesn't answer, a read fails saying `bucket unreachable`
       (a link answers `503`); items in the folder are not touched.
     - Moving: `Library::archive(id)` / `archive_folder(folder)` (`idn.library.archive
       {"id"} | {"folder"}`, `""` the whole library) and `archive_restore(id)` /
@@ -1725,8 +1716,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       size is checked; only then is the file removed. A restore fetches the object
       beside the library (carried on from where a stopped try left off), checks its size
       and SHA-256, puts it back at the item's place with its time, and deletes the
-      object. One job at a time, at most `queue_max` (1000) waiting, `rate` bytes a
-      second at most (none by default); `Library::archive_stop()`
+      object. One job at a time, at most `queue_max` (1000) waiting, within the
+      location's speed limit; `Library::archive_stop()`
       (`idn.library.archive_stop`) stops the job under way and drops the rest:
       `{"stopped", "dropped"}`. A bucket that doesn't answer is waited for: 5 s
       (`retry_min`), doubling to 5 min (`retry_max`), its job tried again first.
@@ -1744,10 +1735,11 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
       the bucket refuses (versions kept, a locked object) is tried `delete_tries` (3)
       times, then left in the bucket, counted (`delete_failed`) and said once in the log.
     - `Library::archive_status()` (`idn.library.archive_status`; also `space()`'s
-      `archive`): `{"bucket", "store": "s3" | "remote" | null, "store_state",
+      `archive`): `{"location", "folder", "location_state",
       "archived_items", "archived_bytes", "queued", "running": {"id", "what", "done",
-      "total"} | null, "waiting_s", "last_error", "delete_failed"}` (`store_state`: a
-      `remote` store (through rclone, or a folder), `{"remote", "bucket", "running", "why"}`;
+      "total"} | null, "waiting_s", "last_error", "delete_failed"}` (`location_state`: how the
+      location does, as "Storage locations" has it: `ok`, `failing`, `never_used`…, or
+      `not_here`: the machine doesn't have it yet, and jobs wait for it;
       `archived_bytes`: a recording's sound files counted; `last_error`: null again once
       a job goes through). Events on the changes feed:
       `archived` (`{"key", "at"}`, a recording's with `"files"`), `restored`, `archive_progress` and
@@ -2212,6 +2204,165 @@ offers them all (lab runs only).
   works. The device list shows the new value within a few seconds (the Node has it read
   again).
 
+### Storage locations
+
+A storage location is a place files are kept in (a folder, an S3 store, an SMB share, a
+Google Drive, any rclone remote), set up once under a name, with its sign-in. A site has one
+list, kept by its Site Manager; a machine in no site has its own. What keeps files names a
+location by its id and a folder in it, and holds no sign-in or limit of its own:
+
+| What | Its settings | Named in `used_by` |
+|---|---|---|
+| The cloud backup | `cloud_backup {location, folder}` (default folder `IDN`) | `cloud copy` |
+| The scheduled site backups | `backup_schedule {location, folder}` (no location: they stay on the machine) | `site backup` |
+| A media library's archive tier | `ArchiveSettings {location, folder}`, a Node's `IDN_LIBRARY_ARCHIVE_LOCATION` and `_FOLDER` (default `idn-library`) | `media library archive (NAME)` |
+| Voice's recordings | `voice_recordings {store: "location", location, folder}`, `IDN_VOICE_REC_LOCATION` and `_FOLDER` (default `voice`) | `voice recordings` |
+
+Several may use one location: they share its limit on each machine, and its outage is told
+once, not once by each. A change of a location (its address, sign-in or limit) is followed by
+all of them with no restart. A location that is used isn't removed, nor taken elsewhere, unless
+the call says so (`force`, `moved`, below).
+
+A location is `{"id", "name", "remote", "scope", "machine"?, "limit"}`:
+
+- `id`: made when it is added, the same for good, whatever the location is renamed to.
+- `name`: at most 80 characters, no two alike.
+- `remote`: what it is and how it is signed in to, by its `kind`:
+  - `{"kind": "folder", "path", "mount", "create"}`. For one on a share or a disk that can be
+    gone, give its mount point as `mount`: it is then used only while that is mounted. Without
+    a `mount`, the first file put in the folder leaves a small file `.idn-place` at its top; from
+    then on, a folder that is empty without it, or that is on another device without it, is taken
+    for the mount point left behind: state `not_mounted`, nothing written. For a new, empty disk
+    in its place, put an empty file of that name there.
+  - `{"kind": "s3", "endpoint", "region", "access_key", "secret_key", "bucket", "path",
+    "path_style"?, "ca"?}`. Without `path_style` the bucket goes in the path for an address
+    of your own and in the host name for Amazon's; `ca` is a PEM file on the machine that
+    uses the store, for one with a certificate of its own.
+  - `{"kind": "smb", "host", "port"?, "user", "pass", "domain"?, "share", "path"}`
+  - `{"kind": "drive", "token" or "service_account", "folder", "shared_drive"}`: signed in
+    to as a person (`storage.drive_start`; scope `drive.file`: only what IDN made), or as a
+    Google service account with the text of its JSON key file (scope `drive`: what is shared
+    with it; having no room of its own, it writes in a shared drive, `shared_drive` its ID);
+    one of the two
+  - `{"kind": "rclone", "fs"}`: any other rclone remote with its options, as rclone writes one
+    (`:sftp,host=…,user=…,pass=…:folder`; `pass` as `rclone obscure` prints it). Refused: a
+    folder of the machine (`/srv/x`, `:local:`; use `folder`), the kinds `alias`, `union`,
+    `combine`, `archive` and `cache`, an option that starts a program (`ssh`, any that ends in
+    `command`), names a file of settings or the kind (`shared_credentials_file`,
+    `config_file`, `type`) or is one of rclone's own (`global.…`, `override.…`). The `remote`
+    of a `crypt` and its like is checked the same way
+- `scope`: `site` (any machine may use it) or `machine` (one does: `machine` is its
+  fingerprint, `site-manager`, or `this-machine` on one in no site). A folder is always one
+  machine's. Left out: a folder is the machine's that is asked, another kind the site's.
+- `limit`: the most one machine's transfers take to and from it, all of them together,
+  whichever programs make them (`5M`, `1M:off` for up and down, empty for none). Transfers to
+  other locations take nothing from it. A change reaches transfers under way.
+
+**A sign-in is write-only.** It is kept sealed with the machine's key and shown nowhere: the
+list has `has_sign_in` in its place. A change that leaves it out keeps it, unless the sign-in
+would go to another server: a new SMB `host` or `port`, or S3 `endpoint` (or `provider`, with no
+`endpoint`), needs the `pass`, or the `access_key` and `secret_key`, given again in the same
+change. Another share, bucket or folder does not.
+
+The Site Manager's commands (`POST /api/v1/COMMAND`; the list for viewers, `storage.live` for
+operators, the others for admins):
+
+| Command | Body | Answer |
+|---|---|---|
+| `storage.locations` | | the list, as below; the status's `storage` is the same |
+| `storage.location_add` | name, remote, scope?, machine?, limit?, id? | `{ok, id, location}`; `id` only for one entered again under the id the settings still name (after a restore without a recovery file); refused when one has it |
+| `storage.drive_start` | client_id?, client_secret? | `{ok, url}`: Google's consent page, to open in a browser on any machine |
+| `storage.drive_finish` | url (the address the browser ends on, pasted back), and name, folder? (`IDN`), shared_drive?, limit?, or id (with moved? as below) | `{ok, id, location}`: a new location, or the Drive `id` signed in to again; with the `client_id` and `client_secret` the sign-in was started with, if any |
+| `storage.location_change` | id, and the fields to change; in `remote` only the settings to change (another `kind`: all of them); force?, moved? | `{ok, location}`; refused while it is in use as below |
+| `storage.location_remove` | id, force? | `{ok}`; refused while a feature uses it, the error says which and where. Nothing in the place itself is touched |
+| `storage.location_test` | id, machine? | `{ok, machine, health}`, once done (a minute or so at most): a small hidden file written, read back and removed. One of the site's is tested on a machine only where something uses it: no other is sent its sign-in |
+| `storage.recovery_export` | passphrase | `{ok, name, data}`: the recovery file, base64 |
+| `storage.live` | mode, limit?, lift_after_s?, machine? | `{ok, live}` |
+
+**A location in use.** The Site Manager keeps what each machine last said it uses, over a
+restart too, so a machine that is away counts:
+
+- `storage.location_remove` is refused while a feature uses the location, here or on a machine,
+  and while a machine of the site it is for has never said what it uses (`NAME: not known`; it is
+  asked as soon as it is connected). `"force": true` removes it whatever the machines use.
+- `storage.location_change` with another `scope` or `machine` is refused when a machine that uses
+  the location would lose it. `"force": true` changes it all the same.
+- What the Site Manager's own features use (the cloud backup, the site backups, Voice's
+  recordings) is refused in both with `force` too: give them another location first.
+- `storage.location_change` with a `remote` that is another place (a folder's `path`; a share's
+  host, port, share or path; a store's address, bucket or path; a Drive's folder or shared drive;
+  an rclone remote's name, options or path) is refused while anything uses the location.
+  `"moved": true` says that the files were moved there, or that the old ones may be left behind:
+  nothing is copied. A change of the sign-in alone (user, password, keys, token) is always taken.
+
+These are admins' calls, and the audit has them with `force` and `moved`.
+
+The list is `{"locations": [the location, "state", "used_by", "machines": {MACHINE: health}],
+"worst", "live": {"site", "machines", "now"}, "signing_in": a Google sign-in is
+under way, "machine_errors": {MACHINE: error}}`. A health is
+one machine's: `{"state", "since", "last_ok", "next_retry", "error", "code", "space": {"used"?,
+"free"?, "total"?} | null, "used_by": [name]}`. `last_ok` is the last test or use that worked.
+`space` is in bytes; what a place can't tell is left out, never 0 (an S3 store tells nothing).
+
+`state`, from bad to good; `worst` is the worst of all locations, for one sign:
+
+| State | Means | `code` |
+|---|---|---|
+| `refused` | the sign-in or the access was refused, or the sign-in can't be opened on this machine and is to be entered again | `refused`, `sign_in_unreadable` |
+| `not_there` | the folder, share or bucket isn't there | `not_there` |
+| `not_mounted` | the share its folder is on isn't mounted | `not_mounted` |
+| `failing` | it can't be reached, or something else went wrong | `not_reached`, `bad_path`, `not_installed` and `not_started` (rclone), `other` |
+| `never_used` | neither tested nor used yet, or not since a failing one got another sign-in or address | |
+| `ok` | the last test or use worked | |
+
+A change of a location's `remote` (its sign-in or its address) drops a failure at once, in the
+list and on each machine as it takes the change: `never_used` until the next use or test says
+how it does (`storage.location_test` asks now). A new name, limit or scope drops none. The
+outage's end, `storage_location_working`, is told when a use or a test works, not at the
+change; one that still fails is the same outage, and not told of again.
+
+**While the site is live**, `storage.live` with `mode` `pause` holds transfers where they are
+(what a file has done is kept; a trickle keeps its connection), `slow` with `limit` keeps each
+location to that at most, `resume` ends either. It is for the whole site, or for one
+`machine`, whose own order wins there; an order for the site replaces the machines' own.
+Transfers under way follow: a machine hears of it within seconds, and a held one goes on within
+about 10 seconds of the end. It holds for whatever uses a location. An order lifts by itself
+after `lift_after_s` (60 to 604800; 6 hours when left out), so a host that ends without a
+`resume` doesn't leave copies paused for ever. Until then it holds over a restart of the Site Manager,
+and in a container made again from its state folder. `live.now` is what holds on each machine:
+`{mode, limit?, since, lifts_at}`.
+
+**The recovery file** holds every location with its sign-in, encrypted with a passphrase of
+at least 8 characters. Keep it away from the machine: with it a new machine reaches the
+backups. Without the passphrase nobody opens it. Give it the passphrase the site's own backups
+are made with: `restore/take_place` then asks for one passphrase only.
+
+**Machines** are sent the locations they use, with the sign-ins, over the link, and seal them
+with their own key: those that are their own, and of the site's only the cloud backup's, on a
+machine that has something to copy, and those a feature on the machine names (its library's
+archive tier). A machine that uses none of the site's is sent none of their sign-ins. **Which ones
+its features name is the machine's own word: any machine of the site can obtain the sign-in of
+any location of the site's by naming its id.** A location that only one machine may use should
+have the scope `machine`. The Site Manager asks each machine what its features name every 30 seconds, so a location named now
+comes within about 40 seconds, and one no longer used is gone from the machine, its sign-in
+with it, as soon. Until it comes, what waits for it says so and begins by itself. They all go
+when the machine leaves the site or is revoked. A machine's own locations stay all the while: one
+of the site's with the id of one of them isn't taken there, and the machine's answer names it in
+`clashes`.
+
+An embedded Site Manager with no LAN API has its locations on its link server,
+`/api/storage` (docs/HOSTING.md).
+
+On the Node's local API (29208): `GET /storage/locations` (`{"locations": [the location,
+"health", "of_site"], "worst", "live"}`), `POST /storage/locations/{id}/test`, and on a machine
+in no site `POST /storage/locations`, `PUT /storage/locations/{id}`, `POST
+/storage/recovery_export {"passphrase"}` (`{"data"}`) and `POST /storage/live`; in a site those
+answer 403, as the list is the site's. `DELETE /storage/locations/{id}` removes one of the
+machine's own, in a site too.
+
+From Rust, `idn_storage::Storage::at(state folder)` is a program's list, with `open`, `test`,
+`report_ok`/`report_failed`, `set_use` and `set_live` (rustdoc).
+
 ### Link bandwidth (idn-link.md §L.4.9)
 
 Per machine on the link, what its link to the Site Manager carries, loses and takes for a
@@ -2415,26 +2566,39 @@ Leaving the site, or cancelling a join still waiting (idn-node.md §N.42):
   null until known).
 
 Scheduled backups (§N.42): the Site Manager's `backup_schedule {on, every_hours, keep,
-folder, passphrase}` and `backup_now` (admins); the status's `backups` (never the
-passphrase). A scheduled backup that fails is tried again after 1 minute, then after a wait
-doubled each time (at most 15 minutes), and emits `site_backup_failed` once.
-Backup to the cloud (idn-site-manager.md §SM.8.2): `cloud_backup {on, remote, folder,
-from_hour, to_hour, limit, keep_days, hold_back_percent, overdue_days, site, library,
+location, folder, passphrase}` and `backup_now` (admins); the status's `backups` (never the
+passphrase): `{on, every_hours, keep, location, folder, sent_at, unsent, made_in,
+passphrase_set, last_at, last_file, last_error, files}`. Each is made in the state folder's
+`backups` (`made_in`) and, with a `location` (a storage location's id; `""`: none), sent on to
+its `folder` (`""`, the default: the location's top; give one, as the whole of it is listed)
+soon after; the newest `keep` are kept in both. They are made on time whatever sending does (a
+slow or hung location, transfers paused while live); during a pause none is begun to be sent. A
+backup's name is `site-backup-HOST-SITE-YYYYMMDD-HHMMSS.idnsite`, `SITE` the site's id: the newest
+`keep` are counted over all the site's own, whatever the host was called when each was made (a
+container made again, a new machine in the lost one's place), and files of another site in the
+same folder, or named otherwise, are never removed. One that couldn't be sent stays `unsent` and is
+tried again; why is in the location's health and its event, not in `last_error`. The passphrase is kept sealed with a key of the Site Manager's machine and is in
+no backup: on another machine, or when that key is gone, scheduled backups fail with a clear
+reason until it is given again. A scheduled backup that fails is tried again after 1 minute, then after a wait
+doubled each time (at most 15 minutes), and emits `site_backup_failed` once. With backups on
+and no passphrase that is said at once, not when the next is due, and a backup is made soon
+after the passphrase is given.
+Backup to the cloud (idn-site-manager.md §SM.8.2): `cloud_backup {on, location, folder,
+from_hour, to_hour, keep_days, hold_back_percent, leftover_hours, overdue_days, site, library,
 recordings, settings}` (each field checked whenever it is given, also with the backup off:
-hours 0–23, `keep_days` 1–3650, `hold_back_percent` 0–100, `overdue_days` 0–365, the
-others text or true/false; one that is wrong is refused and nothing is changed),
-`cloud_backup_now`, and for Google Drive signed in as a person `cloud_drive_start` →
-`{url}` then `cloud_drive_finish {url}` (the address the browser ends on, pasted back;
-scope `drive.file`: only what IDN made), or as a Google service account with no sign-in:
-`cloud_backup {remote: {"kind": "drive", "service_account": "<the JSON key file's
-text>", "folder", "shared_drive"}}` (scope `drive`: what is shared with that account; one
-of `token` and `service_account`, never both; the key kept sealed as a token is, the
-status showing only `"service_account": true` and its `client_email`); the status's
+hours 0–23, `keep_days` 1–3650, `hold_back_percent` 0–100, `leftover_hours` 1–8760, `overdue_days` 0–365, the
+others text or true/false; one that is wrong is refused and nothing is changed) and
+`cloud_backup_now`. `location` is the id of a storage location ("Storage locations" above),
+where the sign-in and the speed limit are; `folder` the folder in it (default `IDN`). A
+folder location is one machine's, so with one only that machine's copies can be made. The status's
 `cloud` (never a sign-in). The site's backups, each machine's media library, its
 recordings and (with `settings`, off by default: they may hold sign-ins such as a stream's
 key) the daily copies its programs keep of their settings are copied each night inside the hours set: to a folder or an S3 store by
 IDN's own code (no rclone program needed), to a Google Drive, an SMB share or a raw
-rclone remote through the rclone shipped beside the programs. A folder destination's
+rclone remote through the rclone shipped beside the programs. Files are copied in the same
+order everywhere: a changed file's old version leaves `current` only once the new one is
+whole in the destination, so a run that is stopped leaves the old or the new version there.
+A folder location's
 `path` must be there as a folder (`{"kind": "folder", "path", "mount", "create"}`): it is
 never made unless `create` is true (default false), and then only when a copy starts and
 its `mount`, if named, is mounted; a verify or a listing never makes it (one not there
@@ -2443,10 +2607,19 @@ the folder has no files at all while its copy has some, or, with 10 files or mor
 the copy, has none of them or lost more than `hold_back_percent` (0–100, default 50) of
 them: it fails, sends nothing and moves nothing away (a disk that isn't
 mounted looks like that). Files moved to other folders don't count. With 0, or a copy of
-fewer than 10 files, only a folder with no files at all is held back. `limit`
-(written as rclone writes a rate: `5M`, `500k`; no unit: KiB/s) is shared on each
-machine by the copies sending there; a
-change of it holds for transfers under way, without starting a copy again. A machine is sent the plan, and the sign-in with it, only when its
+fewer than 10 files, only a folder with no files at all is held back. A run cut short may
+leave a file half sent: in a folder one named `NAME.XXXXXXXX.partial`, in an S3 store an
+upload in parts that was never ended. As a round begins, those nothing came to for
+`leftover_hours` (1–8760, default 24) are removed, whichever machine left them, in the
+copies under the plan's `folder` and nowhere else; a file another machine is finishing just
+then is left alone, and so is a file of your own whose name only ends in `.partial`. An rclone
+remote that can neither move nor copy a file by itself gets a new file under its own name
+at once: one cut short is removed again, unless the program was killed (the next run then
+sends it again). The location's `limit` is shared on each
+machine by all that uses that location there; a change of it holds for transfers under way.
+A machine is sent the plan (the
+location by its id; its sign-in comes with the machine's locations, and only to a machine
+sent the plan or using that location for something else) only when its
 answer says it holds something to copy (files in its media library, recordings, copies of
 settings; the status's `cloud.machines[fp].answer.has`: `library`, `recordings`,
 `settings`); one holding
@@ -2455,15 +2628,32 @@ watched, failing: see below). Each machine's copies go to `<folder>/<job>/<machi
 (fingerprint)>/current`, removed files to `…/removed/<date>/<time>`; the library's copy
 carries its index as `.library/index-readable.json`. A program hosting the Site Manager
 that serves its library (`serve_library`) has it copied too. The status's
-`cloud.remote.access_key` is masked (`…1a2b`); `cloud.sign_in_error` is why the sign-in
-can't be opened here ("" when it can): set the remote again; meanwhile machines keep the
-plan they hold, and `cloud_backup_now` and settings changes other than turning the backup
-off are refused. Each job may carry a `warning` (a file that can't be sent within the
+`cloud.location` is the location's id, and `cloud.location_error` why the backup can't be
+made with it from here ("" when it can: it is gone, or its sign-in is to be given again);
+meanwhile machines keep the plan they hold, and `cloud_backup_now` and settings changes other
+than turning the backup off are refused. A job that failed because of its location has
+`location_failed` true: the location's health and event say so, once for all that use it, and
+no `cloud_backup_failed` is made of it. A backup that is on with no location to copy to (none
+chosen, or one not in the list) is said by `cloud_backup_failed`, once, with `job` and `folder`
+empty and why in `error`; it ends (`over`) when a location is set or the backup is turned off.
+
+After an update from a version whose settings had a `remote` (cloud backup) or a `folder` on
+the machine (scheduled backups), these are not taken over: set `cloud_backup {location}` and
+`backup_schedule {passphrase}`. Until then nothing is copied and no site backup is made, and
+the two events above say so. If the schedule had a folder of its own, first move its
+`site-backup-*.idnsite` files into `backups` in the Site Manager's state folder: else the first
+run of the cloud copy moves the old backups at the destination aside, or is held back when ten
+or more are gone at once.
+
+Each job may carry a `warning` (a file that can't be sent within the
 hours; files passed over for a name a copy can't keep, not UTF-8 or with a `\`), also
 after a run that finished; a job with a `note` (and an empty `folder`) says why there is
-nothing to copy for it (no site backups yet, or the state in Postgres; on a machine, a
+nothing to copy for it (no site backups yet, scheduled backups on without a passphrase, or the
+state in Postgres; on a machine, a
 folder that isn't there, or no program that has said where its recordings are). Each job's `failed_at` is when its
-last run failed (0: it didn't; `last_error` says why).
+last run failed (0: it didn't; `last_error` says why). `running` is true while its copy
+runs. `held` is true, and `running` false, when a restore on that machine stopped the copy
+under way: it goes on after the restore, with nothing said to have failed.
 
 The folders a machine's programs have for the cloud backup are said by the programs
 themselves, not looked for: on its Node's IPC, `<folders>` with a `<folder name="…"
@@ -2472,7 +2662,9 @@ approved program. The mixer (`recordings-desk`, `settings-desk`), the switcher
 (`recordings-switcher`, `settings-switcher`) and the display service (`settings-display`)
 say theirs as they start; a program of your own may say others under `recordings-…` or
 `settings-…` names. The Node keeps them, so they are copied while the program doesn't run
-too. A machine whose programs haven't run with this Node yet has no recordings to copy, and
+too. A folder that isn't there any more and that no program has said for 14 days is dropped
+from the status; said again, or there again, it goes on in the same copy as before. What is
+at the destination stays. A machine whose programs haven't run with this Node yet has no recordings to copy, and
 its status says so (`note`). A machine's answer also has `plan_error`: why the plan it keeps
 can't be used ("" when it can).
 
@@ -2502,7 +2694,7 @@ fingerprint, last_ok, failed_at, last_error, failing, overdue, since, no_files}]
 A restore rehearsal: `cloud_backup_verify {job?, machine?}` (admins) reads the copies in
 the remote back without restoring them, on a thread of its own, and answers at once
 (`{"ok": true, "started"}`; refused while a check, a look or a restore runs there, or with
-no remote set). Every copy
+no location set). Every copy
 under the plan's folder is checked (or those of one job's folder, `library`, or one
 machine's folder, its name as in the remote or its fingerprint): its files listed, each
 read back whole (one that can't be read is `unreadable`), and a library's copy checked
@@ -2519,19 +2711,24 @@ checked, bytes, missing, mismatched, unreadable, results: [{job, machine, folder
 index, files, listed, checked, bytes, missing, mismatched, unreadable, missing_paths,
 mismatched_paths, unreadable_paths, error}]}` (at most 50 paths per list). A finished
 check emits `cloud_backup_verified` (`info`) or `cloud_backup_verify_failed` (`error`).
-It reads every byte of the copies, at the plan's speed cap; the Site Manager's stop ends
+It reads every byte of the copies, within the location's speed limit; the Site Manager's stop ends
 it promptly (a call under way ends first). A copy being made while it runs may show files changed
 under it as `mismatched`. The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept).
 
-A restore from the cloud: `cloud_backup_restore {do, job, machine?, mode?, as_of?}`
-(admins) brings one copy back. `do` is one of:
+A restore from the cloud: `cloud_backup_restore {do, job, machine?, mode?, as_of?, from?,
+keep_free?, location? | remote? | recovery?, folder?}` (admins) brings one copy back (`from` on: see
+"Restore onto a new machine" below). `do` is one of:
 
 - `look`: what a restore would do, changing nothing. Its `preview`: `copy_files`,
   `copy_bytes` (in the copy), `here_files` (here now), `same`, `missing`,
   `missing_bytes` (to fetch), `differing`, `differing_bytes` (here with other content),
-  `only_here` (here, not in the copy); and `days` (a list, empty when there are none), the days `as_of` gives another result than now for (the day before each day a run changed the copy).
-- `start`: the restore, with `mode` (required, no default): `merge` brings in what is
+  `only_here` (here, not in the copy), `items` (a library's: the items in the copy; else
+  null), `archived` (a library's items, recordings among them, whose files are in the archive
+  and so not in the copy; 0 when none); `room` (`need`, `free`, `keep_free`, `fits`: the bytes to fetch against those free on
+  that folder's disk, of which `keep_free`, 2 GiB unless given, stay free); and `days` (a list, empty when there are none), the days `as_of` gives another result than now for (the day before each day a run changed the copy).
+- `start`: the restore, with `mode` (required, no default; ended with an error starting `no
+  room:`, nothing changed, when it can't fit): `merge` brings in what is
   missing; a file that differs comes in beside the one here as "NAME (2).EXT"; nothing
   here is changed. `replace` first puts aside what differs or isn't in the copy (a
   library moves it to its trash, a plain folder into `.replaced/DATE-TIME/` inside it;
@@ -2542,6 +2739,12 @@ A restore from the cloud: `cloud_backup_restore {do, job, machine?, mode?, as_of
 what later runs moved to `removed/`; without it, the copy as it is now. A file made and deleted again after that day is left out (on an S3 store, which keeps no file's own time, it can't be told from an older one and is brought back). A program should
 `look` first, show the preview, and when `here_files` > 0 ask merge or replace before
 `start`.
+
+A folder destination keeps each file's own time, which tells a file here from the copy's
+(with its size). An S3 store doesn't: there the SHA-256 noted with each object
+(`x-amz-meta-sha256`, noted by copies made from this version on) is compared with that of
+the file here whenever the two have the same size, so a look reads those files whole. An
+object without one goes by its size and the time it was sent.
 
 When the destination goes away during a restore, it is waited for (up to 5 minutes, `stop`
 ends the wait) and the restore goes on. If it stays away the restore ends, with one line
@@ -2559,9 +2762,10 @@ same way and under the same rules as a machine's. `job` `library`, `recordings-�
 (`recordings-switcher`, `recordings-desk`) or `settings-…`
 with `machine` (its fingerprint or its folder's name) is passed on to
 that machine, which must be connected and does the restore itself; a refusal comes back
-as the command's error. The Site Manager sends the plan, with its sign-in, with the
-request: the machine uses it for that restore only and does not keep it. So a machine
-restores also with no plan of its own, with the backup turned off (a remote must be set),
+as the command's error. One that has just joined is waited for up to 5 s until its link is up,
+then refused with `NAME has joined; its link isn't up yet: try again in a few seconds`. The Site Manager sends the plan with the request, a place typed in
+with its sign-in: the machine uses it for that restore only and does not keep it. So a machine
+restores also with no plan of its own, with the backup turned off (a location must be set, or given),
 for a folder not ticked in the settings, and into a folder that isn't there yet (a
 program's folder once that program has run there with its Node: it says where it is). A library's items come back as the same items (ids, titles,
 tags, programs' data, sets) from the index the copy carries, recordings among them. An
@@ -2569,7 +2773,11 @@ item that is in the trash here comes back under its own id, and the trash entry 
 new one; in a `merge`, an item only moved here still comes in as a second item at its old
 place. After the files, the restore fetches the items' transcripts, thumbnails, preview
 copies and facts that aren't here. Items whose files are in the archive tier are left
-alone, archived recordings too. The machine's backup waits while its restore runs. Voice's recordings
+alone, archived recordings too: the copy has no file for them (of a recording, only its small
+files, without its sound). On a machine that has them already they stay as they are. **They are
+not brought back onto a new machine**: `archived`, in the preview and in `done`, counts
+them, and their entries stay in the old machine's copy (see "Restore onto a new machine", 6).
+The machine's backup waits while its restore runs. Voice's recordings
 (`recordings-voice`) are not restored this way: Voice only keeps recordings its database
 knows, so they come back with a restore of the site. Refused with no remote set, while
 the Site Manager stops, for an unknown job or machine, and while a restore, a look or a
@@ -2578,12 +2786,131 @@ check of the copies runs here.
 The answer is at once: `{"ok": true, "restore": {running, last}}`. The status's
 `cloud.restore` is `{site: {running, last}, machines: {FOLDER: {running, last}}}` (only
 machines that say one). `running`: `null` or `{do, job, mode, as_of, started, bytes,
-file}`; `last`: `null` or `{do, job, mode, as_of, started, ended, stopped, error,
-preview, days, done}`, `done` (a start) `{fetched, bytes, side_files, aside, beside: [[here, came in
+file}` (a library's also `items`: `{of, here, coming, owed_bytes}`; `from` where asked with
+it); `last`: `null` or `{do, job, mode, as_of, started, ended, stopped, error,
+preview, days, done}`, `done` (a start) `{fetched, bytes, side_files, archived, aside, beside: [[here, came in
 as], …], beside_count, failed, failed_count, stopped, before}` (at most 50 per list). A
 start that ends emits `cloud_backup_restored` (`info`) or `cloud_backup_restore_failed`
 (`error`: it couldn't be done, or some files couldn't); a look or one stopped is not
 said.
+
+#### Restore onto a new machine
+
+A new machine can take the place of a lost one with nothing but the site's **recovery file**
+(`storage.recovery_export`) and its passphrase; or with the backup's destination and its
+sign-in, and for the site the passphrase its backups are made with. Three calls: list what
+the destination holds, restore the site, restore the folders and the media. Each takes the
+destination in its body, `folder` (the copies' folder in it, `IDN` by default; `""` its top)
+and one of:
+
+- `{"recovery": the file as base64, "passphrase", "name" or "id": which of its locations
+  (its only one needn't be said), "keep"?}`. With `keep: true` all its locations are put into
+  this machine's list, each under its own id (refused by a Node in a site: the list is the
+  site's);
+- `{"remote": {"kind", …, with its sign-in}, "limit"?}`: a place typed in;
+- `{"location": id}`: a storage location this machine has already (of the site's, one it uses;
+  the Site Manager's own restore commands reach any).
+
+A sign-in and a passphrase typed in are used for that call and not kept (but see
+`take_place`), and are in no status, log or audit. **The order**: the site, then the hosting
+program's own settings folders, then the media (which may take days, and can be used
+meanwhile).
+
+Where the calls are:
+- **On the Site Manager** (admins): `POST /api/v1/restore/…`, or `SiteCommand::Restore…` with
+  `Handle::run`. A site need not be set up beyond the new, empty one the Site Manager starts
+  with.
+- **On a machine's Node**, with no site at all: the IPC request `<restore json="{op, …}"/>` →
+  `<ok json="{sources, restore}"/>` from an approved program (`Node::restore`). `op`:
+  `sources`, `preview`, `start`, `first`, `stop` (the list, look or restore running) and `state`
+  (nothing more than the answer). `sources`, `preview` and `start` need the destination; `preview` and
+  `start` need `from`. A raw rclone remote (`{"kind": "rclone"}`) is refused here, typed in or in
+  a recovery file.
+
+1. **What it holds**: `restore/sources {DESTINATION, folder?, job?, machine?}` (the Node's
+   `op: "sources"`) lists the copies there, all or those of one job or machine's folder. The
+   answer's `sources` is `{running, last}`: `running` `null` or `{started, done, of, copy}`;
+   `last` `null` or `{started, ended, stopped, error, copies}`, each copy `{job, machine (its
+   folder), name, kind, files, bytes, newest, days}`. `kind`: `site`, `library`, `recordings`,
+   `settings` (a program's own folder) or `other`; `files` and `bytes`: the copy as it is now;
+   `newest`: its newest file's time; `days`: as a look's. A list not done in 2 s goes on: ask
+   `GET /api/v1/restore/sources` (the Node's `op: "state"`) until `running` is null. `{do:
+   "stop"}` ends it. Nothing is written there.
+2. **What a restore would bring**: `restore/preview {job, machine?, from?, as_of?, keep_free?,
+   DESTINATION?, folder?}` (the Node's `op: "preview"`): a `look` as above, begun at once; its
+   result is the restore state's `last` (`preview`, `room`, `days`).
+3. **The site**: `restore/take_place {DESTINATION, folder?, from, as_of?, passphrase,
+   backup_passphrase?, keep_api_keys?, keep_login_tokens?}` on a new Site Manager that no other machine has joined.
+   It fetches the newest `.idnsite` file (as of the day `as_of`) of the lost Site Manager's
+   folder `from` and stages it. The answer is `{ok, take_place: {running, last}}`, within 2 s:
+   `running` `null` or `{from, started}`; `last` `null` or `{from, started, ended, stopped,
+   error}`, and once it is staged also `restart: true, created, file, folder_known`. While
+   `running` isn't null, ask `GET /api/v1/restore/sources`, whose answer has the same
+   `take_place`. The same call made again meanwhile starts nothing and is answered the same; one
+   for another `from` is refused. A call that is wrong in itself (no such location, no
+   passphrase, machines joined) is refused at once; what goes wrong after is in `error`, and
+   then the storage locations are as they were before. `restore/sources {do: "stop"}` ends it.
+   With `restart: true`, restart the Site Manager: it is the lost one's site from then on, as
+   after `POST /api/v1/restore`.
+   - **With a recovery file nothing has to be typed again**: all its locations are kept here
+     under their ids, so the site's cloud backup, scheduled backups and voice recordings find
+     theirs after the restart; its passphrase opens the site's backup and is kept, sealed, for
+     the scheduled backups to go on with. `backup_passphrase` gives the site backups' own where
+     the two differ. (A folder location of another machine stays that machine's.)
+   - **Without one**, `passphrase` is the site backups' and is not kept: give it again
+     (`backup_schedule {passphrase}`). The locations' sign-ins are sealed with the lost
+     machine's key and don't come back: the locations are listed, in state `refused` with code
+     `sign_in_unreadable`, and `storage.location_change {id, remote}` gives each its sign-in. Or
+     enter them at any time before the restart, with `storage.location_add` and the `id` each had: ids are
+     made at random, so the same settings alone don't give the same id. An `id` already here is
+     refused.
+   - **The storage locations at the restart**, after this and after `POST /api/v1/restore`: those
+     entered here, before or after the backup was staged, are kept, and win over the backup's
+     with the same id (unless this machine can't open their sign-in); the backup's others are
+     added.
+
+   The Site Manager then goes on copying into the lost one's
+   folder, which the site's settings name (`folder_known: false`: they don't; give it with
+   `restore/adopt_machine {old_folder}` once restarted). Don't start the lost one again: two
+   Site Managers would run one site.
+4. **The programs' folders**: on the machine, `op: "start"` with `job` (`settings-…`,
+   `recordings-…`), `from` (the lost machine's folder), `mode` and, for a program that has not
+   run on this machine yet, `to`: the full path of the folder to restore into. Refused in or
+   around the Node's own folder, the media library and another program's folder, for a folder of
+   the system and one on another computer; also when a program here has already said another
+   folder for that job. `to` can't be given through the Site Manager. Restore it before the
+   program's first start; from then on the program says its folder itself.
+5. **The media**: `cloud_backup_restore {do: "start", job: "library", machine, from, mode:
+   "merge"}`, or the Node's `op: "start"`. `machine` is the new machine; `from` the lost one's
+   folder (or its fingerprint, where the site knows it). The items of the copy's index are
+   listed **at once**, before their files are here:
+   - in the catalog, an item still to come has `coming`: `{files, owed_files, bytes,
+     owed_bytes}` (null for any other); `{"coming": true}` lists only those. It has its name,
+     size, kind, tags and folder. Fetching or playing it is refused with `coming: the item's
+     files are still being restored`. It is in its sets once it is here;
+   - on the change feed it is `added` when it is listed, and `changed` when its files are in: an
+     item as any other from then on (within about 2 s);
+   - items whose files didn't come (the restore stopped, or a file failed) are `removed` from
+     the list at its end; run it again to go on.
+   - `restore/first {items: [ids], machine?}` (the Node's `op: "first"`) fetches those items
+     next, in that order, with what is attached to them; the file on its way is finished first.
+     A second call takes the place of the first. Ids the library doesn't know are an error that
+     names them, and change nothing. Without `machine`: the library served with the Site
+     Manager.
+6. **The machine's folder in the destination**: a machine that joins has a new identity, so it
+   would copy into a new folder. `restore/adopt_machine {old_folder, machine}` gives it the lost
+   one's; `machine` is its fingerprint, folder or name (none: the Site Manager itself). The
+   answer: `{ok, machine, folder, was}`. Refused while the lost machine is connected. Do it once
+   the media restore has **ended whole** (`owed` files are held back from the copy, but a
+   machine that has restored nothing yet has nothing to copy). **Before it, look at `archived`**
+   in the preview or in `done`: those items weren't brought back, and only the lost machine's
+   index in the copy has their entries. Once the new machine copies into that folder its own
+   index takes that one's place, and the old one is kept in `removed` for `keep_days` days only.
+   So a host should show the count and warn before it adopts.
+
+Errors are a sentence, starting with the field it is about where there is one (`from:`, `to:`,
+`remote:`, `machine:`, `as_of:`, `passphrase:`). One job runs at a time on each machine: a call
+while a list, look, restore, fetch or check runs there is refused and says which.
 
 Sending a media file to another machine (§N.25): `<media_send to="FP|NAME" path="…"
 | file="NAME" replace="true"/>` answers `<ok to offer/>` (`offer`: the transfer's id).
@@ -2795,9 +3122,11 @@ membership of the test's own. Several sites run side by side in one process.
   token (engine `data`); on the network, port 29221 (HTTPS) takes site tokens only. Then
   `GET /api/v1/state`, `library`, `thumb`, `proxy`, `audit`, `POST upload` and `POST
   /api/v1/<command>` (feeds, downloads, the library, sending to machines). It has no push
-  channel. The state's `problems` has `ffmpeg_not_found` (`program`: which one) while
-  `ffmpeg` or `ffprobe` is missing, and a download that failed for it has that as its
-  `code`. Its library is the Node's media folder with the Node's index (the same
+  channel. The state's `problems` has an `ffmpeg_not_found` (`program`: which one) for
+  each of `ffmpeg` and `ffprobe` that is missing, and a download that failed for it has
+  that as its `code`; so has the `404` of `thumb` for an item that has no thumbnail
+  because of it (`{"ok": false, "error", "code": "ffmpeg_not_found"}`; an item that has
+  none anyway: no `code`). Its library is the Node's media folder with the Node's index (the same
   lasting ids as `idn.library.*`): `thumb?id=`, `proxy?id=` and
   `lib_item`/`lib_move`/`lib_delete` take those ids; `GET proxy?id=` (and `HEAD`) is the
   item's preview copy (`video/mp4`) with byte ranges: a range asked for: `206` with `Content-Range`, at most

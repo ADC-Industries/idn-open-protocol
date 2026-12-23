@@ -5,7 +5,7 @@ use super::{Entry, PassedOver, Place, PutAs, Trouble, told, top_kept};
 use crate::Remote;
 use crate::path::{is_path, join};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A bucket, and the folder in it everything goes under.
 #[derive(Debug, Clone)]
@@ -20,6 +20,7 @@ pub struct S3Place {
 ///   bucket in the host name as Amazon asks.
 /// - An address: used as given (`https://` when it names no scheme), the bucket in the
 ///   path, as the stores people run themselves take it.
+/// - Either way the bucket goes where the destination's `path_style` says, when it does.
 fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)> {
     let Remote::S3 {
         endpoint,
@@ -28,6 +29,8 @@ fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)> {
         secret_key,
         bucket,
         path,
+        path_style,
+        ca,
         ..
     } = remote
     else {
@@ -38,7 +41,7 @@ fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)> {
         r => r,
     };
     let endpoint = endpoint.trim().trim_end_matches('/');
-    let (endpoint, path_style) = if endpoint.is_empty() {
+    let (endpoint, usual) = if endpoint.is_empty() {
         (format!("https://s3.{region}.amazonaws.com"), false)
     } else if endpoint.contains("://") {
         (endpoint.to_owned(), true)
@@ -52,7 +55,8 @@ fn settings(remote: &Remote) -> io::Result<(idn_s3::Settings, String)> {
             bucket: bucket.trim().to_owned(),
             access_key: access_key.clone(),
             secret_key: secret_key.clone(),
-            path_style,
+            path_style: path_style.unwrap_or(usual),
+            ca: ca.as_deref().map(PathBuf::from),
             ..Default::default()
         },
         path.trim_matches('/').to_owned(),
@@ -151,8 +155,48 @@ impl Place for S3Place {
         with: PutAs<'_>,
         moved: &mut dyn FnMut(u64, u64) -> bool,
     ) -> io::Result<()> {
-        self.client
-            .put_file(&self.key(path)?, from, with.content_type, moved)
+        let key = self.key(path)?;
+        if with.sum {
+            self.client
+                .put_file_with_sum(&key, from, with.content_type, moved)
+        } else {
+            self.client.put_file(&key, from, with.content_type, moved)
+        }
+    }
+
+    /// (The old file is copied by the store itself, then the new one put over it, which a
+    /// store does whole or not at all: there is a file at `path` throughout. A put that
+    /// failed may have been made all the same, its answer lost: the copy at `keep` goes only
+    /// when the store says the old file is still at `path`.)
+    fn replace(
+        &self,
+        path: &str,
+        keep: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let (at, kept) = (self.key(path)?, self.key(keep)?);
+        let size = std::fs::metadata(from)?.len();
+        let was = self.client.head_object(&at)?;
+        let mut cut = false;
+        let copied = self.client.copy_unless(&at, &kept, &mut || {
+            cut = !moved(0, size);
+            cut
+        });
+        if cut {
+            return Err(super::stopped());
+        }
+        copied?;
+        self.put(path, from, with, moved).inspect_err(|_| {
+            // (A store that says neither a tag nor a SHA-256 can't tell the two apart.)
+            let known = |h: &idn_s3::Head| !h.etag.is_empty() || h.sha256.is_some();
+            if was.as_ref().is_some_and(known)
+                && self.client.head_object(&at).is_ok_and(|now| now == was)
+            {
+                let _ = self.client.delete(&kept);
+            }
+        })
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -199,6 +243,44 @@ impl Place for S3Place {
         Ok(())
     }
 
+    /// (Uploads in parts not ended: how old one is goes by its last part, as a large file
+    /// at a low speed is on its way for days.)
+    fn clear_unfinished(
+        &self,
+        dir: &str,
+        before: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        let under = self.under(dir);
+        let mut old = Vec::new();
+        self.client.list_uploads(&under, &mut |u| {
+            if stop() {
+                return Err(super::stopped());
+            }
+            // (One whose beginning the store doesn't say is never taken for an old one.)
+            if u.key.starts_with(&under) && u.started.is_some_and(|t| t < before) {
+                old.push(u);
+            }
+            Ok(())
+        })?;
+        let mut cleared = 0;
+        for u in old {
+            if stop() {
+                return Err(super::stopped());
+            }
+            if self
+                .client
+                .last_part(&u.key, &u.id)?
+                .is_some_and(|t| t >= before)
+            {
+                continue;
+            }
+            self.client.abort_upload(&u.key, &u.id)?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
     fn read(
         &self,
         path: &str,
@@ -209,6 +291,11 @@ impl Place for S3Place {
 
     fn keeps_times(&self) -> bool {
         false
+    }
+
+    fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
+        let head = self.client.head_object(&self.key(path)?)?;
+        Ok(head.and_then(|h| h.sha256))
     }
 
     fn read_range(&self, path: &str, start: u64, len: u64) -> io::Result<Option<(Vec<u8>, u64)>> {
@@ -230,6 +317,111 @@ impl Place for S3Place {
 mod tests {
     use super::super::trouble;
     use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    /// How a [`store`] takes the objects put into it (not its own copies).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Puts {
+        /// Refused: nothing is changed.
+        Refused,
+        /// Taken, but its answer never comes.
+        Unanswered,
+    }
+
+    type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+    /// A store on this machine with one bucket, `copies`: its address and its objects.
+    fn store(puts: Puts) -> (String, Objects) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", l.local_addr().unwrap());
+        let objects = Objects::default();
+        let held = objects.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut r = io::BufReader::new(s.unwrap());
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    match r.read_line(&mut line) {
+                        Ok(n) if n > 0 && line != "\r\n" => lines.push(line.trim().to_owned()),
+                        _ => break,
+                    }
+                }
+                let header = |name: &str| {
+                    let mut all = lines.iter().filter_map(|l| l.split_once(": "));
+                    all.find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.to_owned())
+                };
+                let length = header("content-length").map_or(0, |n| n.parse().unwrap());
+                let mut body = vec![0u8; length];
+                r.read_exact(&mut body).unwrap();
+                let mut first = lines[0].split(' ');
+                let (method, target) = (first.next().unwrap(), first.next().unwrap());
+                let key = target.strip_prefix("/copies/").unwrap().to_owned();
+                let mut held = held.lock().unwrap();
+                let answer = match (method, header("x-amz-copy-source")) {
+                    ("HEAD", _) => match held.get(&key) {
+                        Some(b) => format!(
+                            "200 OK\r\nETag: \"{}\"\r\nContent-Length: {}",
+                            idn_open_protocol::hash::sha256_hex(b),
+                            b.len()
+                        ),
+                        None => "404 Not Found\r\nContent-Length: 0".to_owned(),
+                    },
+                    ("PUT", Some(source)) => {
+                        let b = held[source.strip_prefix("/copies/").unwrap()].clone();
+                        held.insert(key, b);
+                        "200 OK\r\nContent-Length: 0".to_owned()
+                    }
+                    ("PUT", None) if puts == Puts::Refused => {
+                        "503 Slow Down\r\nContent-Length: 0".to_owned()
+                    }
+                    ("PUT", None) => {
+                        held.insert(key, body);
+                        continue;
+                    }
+                    ("DELETE", _) => {
+                        held.remove(&key);
+                        "204 No Content\r\nContent-Length: 0".to_owned()
+                    }
+                    other => panic!("{other:?}"),
+                };
+                drop(held);
+                let _ = write!(r.get_mut(), "HTTP/1.1 {answer}\r\n\r\n");
+            }
+        });
+        (address, objects)
+    }
+
+    #[test]
+    fn the_old_version_goes_only_when_it_is_still_in_its_place() {
+        let d = idn_common::testing::TempDir::new("place-s3-replace");
+        let from = d.join("song");
+        std::fs::write(&from, b"new").unwrap();
+        let old = |keys: &[&str]| -> BTreeMap<String, Vec<u8>> {
+            let each = keys.iter().map(|k| ((*k).to_owned(), b"old".to_vec()));
+            each.collect()
+        };
+        let replace = |puts: Puts| {
+            let (address, objects) = store(puts);
+            *objects.lock().unwrap() = old(&["current/song"]);
+            let p = S3Place::new(&remote(&address, "garage", "")).unwrap();
+            let with = PutAs::default();
+            p.replace("current/song", "removed/song", &from, with, &mut |_, _| {
+                true
+            })
+            .unwrap_err();
+            objects.lock().unwrap().clone()
+        };
+        // Refused: as it was, no second copy left.
+        assert_eq!(replace(Puts::Refused), old(&["current/song"]));
+        // Put, though the answer was lost: the old one is only in `removed` now.
+        let mut both = old(&["removed/song"]);
+        both.insert("current/song".into(), b"new".to_vec());
+        assert_eq!(replace(Puts::Unanswered), both);
+    }
 
     fn remote(endpoint: &str, region: &str, path: &str) -> Remote {
         Remote::S3 {
@@ -240,6 +432,8 @@ mod tests {
             secret_key: "a-secret-key".into(),
             bucket: "copies".into(),
             path: path.into(),
+            path_style: None,
+            ca: None,
         }
     }
 
@@ -252,6 +446,16 @@ mod tests {
         assert_eq!(prefix, "");
         let (s, _) = settings(&remote("", "eu-west-1", "")).unwrap();
         assert_eq!(s.endpoint, "https://s3.eu-west-1.amazonaws.com");
+        // As the destination says, when it does.
+        let mut r = remote("https://s3.lan", "", "");
+        assert!(settings(&r).unwrap().0.path_style);
+        if let Remote::S3 { path_style, ca, .. } = &mut r {
+            *path_style = Some(false);
+            *ca = Some("/etc/idn/store-ca.pem".into());
+        }
+        let (s, _) = settings(&r).unwrap();
+        assert!(!s.path_style);
+        assert_eq!(s.ca, Some(PathBuf::from("/etc/idn/store-ca.pem")));
     }
 
     #[test]

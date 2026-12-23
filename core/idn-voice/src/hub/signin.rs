@@ -247,11 +247,8 @@ impl Hub {
         let s = &st.sessions[&sid];
         send(s, hello);
         for c in chans {
-            send(s, Self::members_message(&st, c));
-            send(
-                s,
-                json!({"t": "talkers", "channel": c, "talkers": Self::talkers(&st, c)}),
-            );
+            send(s, Self::members_message(&st, c, &s.who));
+            send(s, Self::talkers_message(&st, c, &s.who));
         }
         if dispatch {
             for a in st.alerts.values() {
@@ -319,6 +316,27 @@ impl Hub {
         }
     }
 
+    /// Whether every session `of` gives (one record's: a handset's, a person's) is `who`
+    /// already, so there is nothing to follow: a channel made or changed that touches no
+    /// assignment then costs no store read for each one connected.
+    pub(super) fn follows(&self, who: &Who, of: impl Fn(&State) -> Vec<Sid>) -> bool {
+        let st = self.st.lock_ok();
+        of(&st).iter().all(|sid| {
+            let now = &st.sessions[sid].who;
+            now.key() == who.key()
+                && now.name == who.name
+                && now.roles == who.roles
+                && now.handset == who.handset
+                && now.person == who.person
+                && now.host_dispatch == who.host_dispatch
+                && now.granted == who.granted
+                && now.listen_only == who.listen_only
+                && now.talk_off == who.talk_off
+                && now.talk_default == who.talk_default
+                && now.direct == who.direct
+        })
+    }
+
     /// Handset `id`'s record changed (its driver, its name, its channels' names): its
     /// live sessions become who it is now at once. Another person (a driver changed or
     /// cleared): talk and calls ended, every channel the old assignment put it in left,
@@ -334,6 +352,9 @@ impl Hub {
             return self.handset_end(id, "this handset was revoked");
         }
         let who = self.handset_who(&h);
+        if self.follows(&who, |st| Self::handset_sessions(st, id)) {
+            return;
+        }
         let settings = self.store.user_settings(who.key());
         let dispatch = self.dispatch(&who);
         let mut st = self.st.lock_ok();
@@ -362,6 +383,12 @@ impl Hub {
         {
             let old = st.sessions[&sid].who.clone();
             let same_person = old.key() == who.key();
+            // Why it leaves a channel or its talk ends, in the words of what it is.
+            let given_again = if who.person.is_some() {
+                reason::talk::ACCESS_CHANGED
+            } else {
+                reason::talk::DRIVER_CHANGED
+            };
             if same_person
                 && old.roles == who.roles
                 && old.name == who.name
@@ -392,7 +419,7 @@ impl Hub {
                             .and_then(|ch| may(who, ch, false))
                             .is_none()
                         {
-                            self.leave_locked(st, sid, c, reason::talk::DRIVER_CHANGED);
+                            self.leave_locked(st, sid, c, given_again);
                         }
                     }
                     self.join_granted(st, sid, &who.granted);
@@ -409,7 +436,7 @@ impl Hub {
                     let why = if old.talk_off != who.talk_off {
                         reason::talk::TALK_OFF
                     } else {
-                        reason::talk::DRIVER_CHANGED
+                        given_again
                     };
                     let mine: Vec<u32> = st.sessions[&sid].channels.keys().copied().collect();
                     for c in mine {
@@ -431,10 +458,10 @@ impl Hub {
                 }
                 return;
             }
-            self.stop_talk_locked(st, sid, reason::talk::DRIVER_CHANGED);
+            self.stop_talk_locked(st, sid, given_again);
             let calls = st.calls_of(sid);
             for c in calls {
-                self.end_call_locked(st, c, "driver changed");
+                self.end_call_locked(st, c, given_again);
             }
             // Every channel the old assignment put it in goes with it, Open and Guest
             // ones too.
@@ -444,7 +471,7 @@ impl Hub {
                 st.sessions[&sid].by_driver.iter().copied().collect()
             };
             for c in assigned {
-                self.leave_locked(st, sid, c, reason::talk::DRIVER_CHANGED);
+                self.leave_locked(st, sid, c, given_again);
             }
             if let Some(s) = st.sessions.get_mut(&sid) {
                 s.who = who.clone();
@@ -457,8 +484,10 @@ impl Hub {
                 // A password channel stays only for the same person, and only one they
                 // entered with its password (not one their assignment put them in).
                 let typed = same_person && !st.sessions[&sid].by_driver.contains(&c);
+                // (Its name, key or dispatch permission is another in the member lists.)
+                Self::members_changed(st, c);
                 match st.channels.get(&c).and_then(|ch| may(who, ch, typed)) {
-                    None => self.leave_locked(st, sid, c, "driver changed"),
+                    None => self.leave_locked(st, sid, c, given_again),
                     Some(talk) => {
                         if let Some(s) = st.sessions.get_mut(&sid) {
                             s.channels.insert(c, talk);

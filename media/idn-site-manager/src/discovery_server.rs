@@ -585,7 +585,7 @@ fn command(
         ["panel-password", rest @ ..] if !rest.is_empty() => as_admin(
             site,
             &SiteCommand::Password {
-                password: rest.join(" "),
+                password: crate::typed::Secret(rest.join(" ")),
             },
         )
         .map(|()| println!("site password set; log in with it")),
@@ -677,7 +677,7 @@ fn backup(
     };
     let l = l?;
     Some(Ok(()).and_then(|()| {
-        let b = crate::backups::make(dir, crate::BACKUP_SKIP, l.trim_end_matches(['\r', '\n']))?;
+        let b = crate::backups::make(dir, &crate::backup_skip(), l.trim_end_matches(['\r', '\n']))?;
         std::fs::write(file, &b)?;
         println!(
             "backup written to {file} ({} KB); keep it and its passphrase safe",

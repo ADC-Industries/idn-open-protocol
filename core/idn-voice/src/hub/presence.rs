@@ -20,7 +20,8 @@ impl Hub {
         set.into_iter().map(str::to_owned).collect()
     }
 
-    /// The handsets on now, each with its driver (§V.13).
+    /// The handsets on now, each with its driver (§V.13) and whether who it is now (its
+    /// driver, else the handset itself) has the dispatch permission.
     fn handsets_on(st: &State) -> Vec<Value> {
         let mut seen = BTreeSet::new();
         st.sessions
@@ -31,6 +32,7 @@ impl Hub {
                     json!({
                         "id": h.id, "name": h.name, "key": s.who.key(),
                         "driver": h.driver.as_ref().map(|d| json!({"id": d, "name": s.who.name})),
+                        "dispatch": is_dispatch(&s.who, &st.settings),
                         "state": if s.away.is_some() { "reconnecting" } else { "on" },
                     })
                 })

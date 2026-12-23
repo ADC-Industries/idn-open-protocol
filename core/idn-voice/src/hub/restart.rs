@@ -191,7 +191,7 @@ impl Hub {
 mod tests {
     use super::super::{Hub, Out, Who, now_ms};
     use crate::model::Settings;
-    use crate::store::{SosRecord, Store, Transmission, WAITING_FILE, WriteSettings};
+    use crate::store::{SosFrom, SosRecord, Store, Transmission, WAITING_FILE, WriteSettings};
     use crate::{Host, LoginRefused, User, record};
     use idn_common::sync::LockOk as _;
     use idn_common::testing::{TempDir, wait_for};
@@ -393,11 +393,13 @@ mod tests {
         SosRecord {
             key,
             alert,
-            handset_id: handset.into(),
-            handset: format!("Truck {handset}"),
+            raised: SosFrom::Handset {
+                handset_id: handset.into(),
+                handset: format!("Truck {handset}"),
+                driver: None,
+            },
             from: "Dan".into(),
             from_id: Some(format!("handset:{handset}")),
-            driver: None,
             first_ms: time_ms - 5000,
             time_ms,
             count: 2,

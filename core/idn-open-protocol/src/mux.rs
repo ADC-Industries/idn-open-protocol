@@ -555,7 +555,9 @@ mod tests {
     #[test]
     fn sound_is_above_every_frame_stream() {
         use super::priority::*;
-        assert!(VIDEO < FRAMES_FROM && FRAMES_TO < AUDIO && AUDIO < CONTROL && CONTROL < REPAIR);
+        const {
+            assert!(VIDEO < FRAMES_FROM && FRAMES_TO < AUDIO && AUDIO < CONTROL && CONTROL < REPAIR)
+        };
         assert_eq!(next_frame(FRAMES_FROM), FRAMES_FROM + 1);
         assert_eq!(next_frame(FRAMES_TO - 1), FRAMES_TO);
         // Started again at the top: never the sound's.

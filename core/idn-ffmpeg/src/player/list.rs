@@ -5,6 +5,7 @@
 //! order or shuffled. Items are cut from one to the next, sent as SpeedHQ (no pass-through:
 //! one list holds files of different codecs).
 
+use super::convert::{may_send_ten, sent_bits};
 use super::passthrough::{describe, stream_description};
 use super::{Cmd, Control, Play, PlayerConfig, PlayerState, PlayerStatus};
 use crate::Ffmpeg;
@@ -38,6 +39,9 @@ pub struct ListConfig {
     pub shuffle: bool,
     /// Start paused on the first item's first picture.
     pub paused: bool,
+    /// Send the items of 10 bits or more in 10 bits, as [`PlayerConfig::ten_bit`] says
+    /// (default on): each item in its own bits.
+    pub ten_bit: bool,
 }
 
 impl Default for ListConfig {
@@ -46,6 +50,7 @@ impl Default for ListConfig {
             looped: true,
             shuffle: false,
             paused: false,
+            ten_bit: true,
         }
     }
 }
@@ -106,7 +111,7 @@ impl ListPlayer {
         mut out_cfg: OutputConfig,
         items: Vec<ListItem>,
         ff: Arc<Ffmpeg>,
-        cfg: ListConfig,
+        mut cfg: ListConfig,
     ) -> io::Result<Self> {
         if items.len() > MAX_ITEMS {
             return Err(idn_common::err::invalid_input(format!(
@@ -117,6 +122,7 @@ impl ListPlayer {
         // (A colour description of the application's stands for every item.)
         let own_colour = out_cfg.color_info.is_none();
         let out = Arc::new(Output::new(publisher, out_cfg)?);
+        cfg.ten_bit = may_send_ten(&out, cfg.ten_bit, own_colour);
         let ctl = Arc::new(ListCtl {
             cmds: Mutex::default(),
             status: Mutex::new(ListStatus {
@@ -215,7 +221,7 @@ fn order(n: usize, shuffle: bool) -> Vec<usize> {
 }
 
 /// An item playing: its player's control and thread.
-struct Playing {
+pub(super) struct Playing {
     ctl: Arc<Control>,
     thread: std::thread::JoinHandle<()>,
     picture: bool,
@@ -225,19 +231,21 @@ struct Playing {
 }
 
 impl Playing {
-    fn stop(self) {
+    pub(super) fn stop(self) {
         self.ctl.stop.store(true, Ordering::Relaxed);
         let _ = self.thread.join();
     }
 }
 
-/// Starts `item` on `out`; `own_colour`: described as its file's colours are.
-fn start(
+/// Starts `item` on `out`; `own_colour`: described as its file's colours and bits are;
+/// `ten_bit`: in 10 bits when it has them.
+pub(super) fn start(
     item: &ListItem,
     out: &Arc<Output>,
     ff: &Arc<Ffmpeg>,
     paused: bool,
     own_colour: bool,
+    ten_bit: bool,
 ) -> io::Result<Playing> {
     let demux = Demuxer::open(&item.path)?;
     let video = demux.streams.iter().position(|s| s.video);
@@ -256,9 +264,10 @@ fn start(
         // none of its pictures goes out under this one's.
         if own_colour {
             let mut c = ColorConfig::default();
-            let bits = describe(&stream_description(&demux.streams[v]), &mut c);
+            let d = stream_description(&demux.streams[v]);
+            describe(&d, &mut c);
             out.set_color(&c);
-            out.set_bits(bits.min(super::SENT_BITS));
+            out.set_bits(sent_bits(d.format, ten_bit));
         }
     }
     let ctl = Arc::new(Control {
@@ -290,6 +299,7 @@ fn start(
         pass_through: false,
         compressed: false,
         paused,
+        ten_bit,
         decoder: picture.then_some(crate::DecoderChoice::Software),
         ..Default::default()
     };
@@ -352,7 +362,7 @@ fn run(
             at = place;
             ended = false;
             if let Some(item) = ord.get(at).and_then(|&i| items.get(i)) {
-                match start(item, out, ff, paused, own_colour) {
+                match start(item, out, ff, paused, own_colour, cfg.ten_bit) {
                     Ok(p) => {
                         now = Some(p);
                         ctl.status.lock_ok().error = None;

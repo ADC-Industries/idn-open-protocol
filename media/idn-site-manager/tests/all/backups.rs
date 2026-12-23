@@ -1,17 +1,20 @@
 //! Scheduled site backups (idn-node.md §N.42), through the typed commands a host runs:
-//! refused without a passphrase, a backup made now into the folder, opened again with the
-//! passphrase, the oldest beyond `keep` removed, the schedule in the status without its
+//! refused without a passphrase, a backup made now, opened again with the passphrase, the
+//! oldest beyond `keep` removed here and in the storage location they are sent to, which can
+//! be away for a while and can't be removed while in use, the schedule in the status without its
 //! passphrase; in the full Site Manager (its link component), the store in the backup as a
 //! consistent copy of the open database (§SM.8).
 
 use idn_site_manager::host::{self, Config};
-use idn_site_manager::typed::SiteCommand;
-use std::time::Duration;
+use idn_site_manager::typed::{Passphrase, SignIn, SiteCommand};
+use serde_json::json;
+use std::time::{Duration, Instant};
 
 #[test]
 fn scheduled_backups_are_made_kept_and_pruned() {
     let base = idn_common::testing::TempDir::new("idn-sm-backup-test");
     let (dir, out) = (base.join("sm"), base.join("share"));
+    std::fs::create_dir(&out).unwrap();
     let h = host::start(
         Config {
             dir: dir.clone(),
@@ -30,12 +33,27 @@ fn scheduled_backups_are_made_kept_and_pruned() {
     )
     .unwrap();
     let admin = idn_site_manager::users::ADMIN;
+    let place = h
+        .run(
+            admin,
+            &SiteCommand::StorageLocationAdd {
+                name: "Share".into(),
+                remote: SignIn(json!({"kind": "folder", "path": out})),
+                scope: None,
+                machine: None,
+                limit: None,
+                id: Some("loc-share".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(place["id"], "loc-share");
     let sched = |on: Option<bool>, pass: Option<&str>| SiteCommand::BackupSchedule {
         on,
         every_hours: Some(24),
         keep: Some(2),
-        folder: Some(out.display().to_string()),
-        passphrase: pass.map(str::to_owned),
+        location: Some("loc-share".into()),
+        folder: Some("site".into()),
+        passphrase: pass.map(Passphrase::from),
     };
     assert!(
         h.run(admin, &sched(Some(true), None)).is_err(),
@@ -51,14 +69,68 @@ fn scheduled_backups_are_made_kept_and_pruned() {
         // Names are by the second.
         std::thread::sleep(Duration::from_millis(1100));
     }
-    let left: Vec<String> = std::fs::read_dir(&out)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(left.len(), 2, "{left:?}");
-    assert!(!left.contains(&files[0]), "the oldest pruned");
-    let data = std::fs::read(out.join(&files[2])).unwrap();
+    let names = |folder: &std::path::Path| -> Vec<String> {
+        let mut l: Vec<String> = std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        l.sort();
+        l
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let made_in = dir.join("backups");
+    assert_eq!(names(&made_in), files[1..], "the oldest pruned");
+    let there = out.join("site");
+    until("sent", &|| names(&there) == files[1..]);
+    // The location says who uses it, and can't be removed meanwhile.
+    let location =
+        || h.run(admin, &SiteCommand::StorageLocations {}).unwrap()["locations"][0].clone();
+    until("it worked", &|| location()["state"] == "ok");
+    assert_eq!(location()["used_by"], json!(["site backup"]));
+    let remove = SiteCommand::StorageLocationRemove {
+        id: "loc-share".into(),
+        force: None,
+    };
+    let e = h.run(admin, &remove).unwrap_err();
+    assert!(e.contains("site backup"), "{e}");
+    // Away: the backup is made all the same, and the location says it.
+    std::fs::rename(&out, base.join("away")).unwrap();
+    let r = h.run(admin, &SiteCommand::BackupNow {}).unwrap();
+    files.push(r["file"].as_str().unwrap().to_owned());
+    assert_eq!(names(&made_in), files[2..]);
+    until("said", &|| {
+        let l = location();
+        l["state"] != "ok" && l["state"] != "never_used"
+    });
+    // Back: what is owed goes there (at once after a change of the schedule).
+    std::fs::rename(base.join("away"), &out).unwrap();
+    until("sent after", &|| {
+        h.run(admin, &sched(Some(true), None)).unwrap();
+        names(&there) == files[2..]
+    });
+    // Without a location they stay here; it can be removed then.
+    h.run(
+        admin,
+        &SiteCommand::BackupSchedule {
+            on: None,
+            every_hours: None,
+            keep: None,
+            location: Some(String::new()),
+            folder: None,
+            passphrase: None,
+        },
+    )
+    .unwrap();
+    h.run(admin, &remove).unwrap();
+    let data = std::fs::read(made_in.join(&files[2])).unwrap();
     let (m, _) = idn_open_protocol::backup::open(&data, "a long passphrase").unwrap();
     assert_eq!(m.kind, "site-manager");
     assert!(idn_open_protocol::backup::open(&data, "wrong passphrase").is_err());
@@ -74,7 +146,7 @@ fn a_backup_holds_a_copy_of_the_open_store() {
     const TOKENS: idn_store::Table<str, [u8]> = idn_store::Table::new("tokens");
     const AUDIT: idn_store::Table<u64, [u8]> = idn_store::Table::new("audit");
     let base = idn_common::testing::TempDir::new("idn-sm-backup-store");
-    let (dir, out, back) = (base.join("sm"), base.join("share"), base.join("back"));
+    let (dir, back) = (base.join("sm"), base.join("back"));
     let h = host::start(
         Config {
             dir: dir.clone(),
@@ -110,7 +182,8 @@ fn a_backup_holds_a_copy_of_the_open_store() {
             on: Some(true),
             every_hours: Some(24),
             keep: Some(2),
-            folder: Some(out.display().to_string()),
+            location: None,
+            folder: None,
             passphrase: Some("a long passphrase".into()),
         },
     )
@@ -126,7 +199,7 @@ fn a_backup_holds_a_copy_of_the_open_store() {
     );
     assert!(!dir.join("audit.jsonl").exists());
     let r = h.run(admin, &SiteCommand::BackupNow {}).unwrap();
-    let data = std::fs::read(out.join(r["file"].as_str().unwrap())).unwrap();
+    let data = std::fs::read(dir.join("backups").join(r["file"].as_str().unwrap())).unwrap();
     let (_, files) = idn_open_protocol::backup::open(&data, "a long passphrase").unwrap();
     assert_eq!(
         files.iter().filter(|(p, _)| p == "site.redb").count(),

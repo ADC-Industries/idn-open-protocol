@@ -21,6 +21,7 @@ mod files;
 mod remote;
 mod sidecar;
 mod site;
+mod storage;
 mod streams;
 mod updates;
 pub(crate) mod voice;
@@ -38,9 +39,18 @@ struct App {
     tickets: std::sync::Arc<ScreenTickets>,
     /// Whose forwarded-address headers this router believes.
     trust: std::sync::Arc<TrustedProxies>,
+    /// The storage locations ([`storage`]), for a sidecar or an application's endpoint;
+    /// `None`: the LAN API has them.
+    storage: Option<std::sync::Arc<idn_storage::Storage>>,
     /// Voice's routes are mounted at `/voice` here (phones are told this origin).
     voice_here: bool,
 }
+
+/// Put into a request's extensions by a program that calls these routes in process for itself
+/// (never by a connection, which can't): what is held back from an endpoint's callers
+/// ([`Config::storage_folders`](crate::link::server::Config::storage_folders)) isn't from it.
+#[derive(Debug, Clone, Copy)]
+pub struct HostCall;
 
 /// How [`router_opts`] builds the routes.
 #[derive(Debug, Clone)]
@@ -113,7 +123,9 @@ pub fn router_with(sm: SiteManager, api_key: String, voice: bool) -> Router {
 pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Router {
     let mqtt = sm.sidecar().is_none();
     let trust = std::sync::Arc::new(opts.trust);
+    let locations = sm.sidecar().is_some().then(|| storage::of(&sm));
     let mut app = App {
+        storage: locations,
         sm,
         key: std::sync::Arc::new(api_key),
         tickets: Default::default(),
@@ -215,6 +227,15 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/events", get(sidecar::events));
     if mqtt {
         r = r.route("/mqtt", get(mqtt_ws));
+    }
+    if app.storage.is_some() {
+        r = r
+            .route("/api/storage", get(storage::list).post(storage::add))
+            .route(
+                "/api/storage/{id}",
+                axum::routing::put(storage::put).delete(storage::remove),
+            )
+            .route("/api/storage/{id}/test", post(storage::test));
     }
     // IDN Voice (§SM.12) at /voice: the Site Manager's own, or (a sidecar's) started here.
     let voice_routes = match opts.voice_routes {
@@ -436,6 +457,8 @@ fn authorised(app: &App, h: &HeaderMap) -> bool {
 pub(super) struct Caller {
     role: Role,
     name: String,
+    /// The program the endpoint is in, for itself ([`HostCall`]).
+    host: bool,
 }
 
 impl Caller {
@@ -467,7 +490,11 @@ impl axum::extract::FromRequestParts<App> for Caller {
         app: &App,
     ) -> Result<Caller, Response> {
         match caller(&app.sm, &app.key, &parts.headers) {
-            Some((role, name)) => Ok(Caller { role, name }),
+            Some((role, name)) => Ok(Caller {
+                role,
+                name,
+                host: parts.extensions.get::<HostCall>().is_some(),
+            }),
             None => Err(refused(&parts.headers)),
         }
     }
@@ -480,7 +507,11 @@ fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Caller, Response> {
     let Some((role, name)) = caller(&app.sm, &app.key, h) else {
         return Err(refused(h));
     };
-    let c = Caller { role, name };
+    let c = Caller {
+        role,
+        name,
+        host: false,
+    };
     c.need(app, need)?;
     Ok(c)
 }

@@ -410,12 +410,18 @@ impl Library {
     }
 
     /// The catalog (the folder looked at first by the keeper): `library::Catalog` as
-    /// JSON.
+    /// JSON. It lists the items whose files are here; while a restore of the library still
+    /// brings others back, `coming` (`{"of", "here", "coming", "owed_bytes"}`, the keeper's)
+    /// says how many.
     pub fn catalog(&self) -> Result<Value, String> {
-        let _ = self.keep(json!({"op": "rescan"}));
-        lib::server::read_catalog(&self.dir, "")
+        let looked = self.keep(json!({"op": "rescan"}));
+        let mut c = lib::server::read_catalog(&self.dir, "")
             .map(|c| c.to_json())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(coming) = looked.ok().and_then(|v| v.get("coming").cloned()) {
+            c["coming"] = coming;
+        }
+        Ok(c)
     }
 
     /// Goes up when the catalog changes: the index or what IDN Data found written (their
@@ -434,9 +440,11 @@ impl Library {
             .max(ms(meta.join(META_FILE)))
     }
 
-    /// Item `id`'s thumbnail.
-    pub fn thumb(&self, id: &str) -> Option<Vec<u8>> {
-        std::fs::read(lib::thumb_file(&self.dir, id)).ok()
+    /// Item `id`'s thumbnail; why there is none, naming the FFmpeg programs missing when
+    /// they are what it waits for.
+    pub fn thumb(&self, id: &str) -> Result<Vec<u8>, String> {
+        std::fs::read(lib::thumb_file(&self.dir, id))
+            .map_err(|_| make::no_thumbnail(&self.dir, id, &make::ffmpeg_missing()))
     }
 
     /// Item `id`'s preview copy (MP4), when it has one.

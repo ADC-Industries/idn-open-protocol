@@ -44,7 +44,7 @@ pub enum Event {
     Driver { driver: Option<Value> },
     /// In a channel (joined, or put there by a driver's assignment).
     Joined { channel: u32, may_talk: bool },
-    /// Out of a channel (`why`: `left`, `driver changed`, …).
+    /// Out of a channel (`why`: `left`, `driver changed`, `access changed`, …).
     Left { channel: u32, why: String },
     /// Who talks in a channel now (empty: nobody).
     Talking { channel: u32, talkers: Vec<Talker> },
@@ -53,8 +53,9 @@ pub enum Event {
     Talk { on: bool, why: Option<String> },
     /// A text message (the MESSAGE object).
     Message(Value),
-    /// `sos` (dispatch), `sos_sent` (this handset's reached the server) or `sos_ack`: the
-    /// server's message, whole.
+    /// `sos` (dispatch: its `sos` names a `handset` or a `person`, the other null),
+    /// `sos_sent` (this session's reached the server) or `sos_ack`: the server's message,
+    /// whole.
     Sos(Value),
     /// A command refused (`what`: the command), a command dropped unsent by the
     /// configuration's limits (`hold_cmd_s`, `hold_message_s`, `hold_sos_s`, `hold_cmds`;
@@ -65,7 +66,9 @@ pub enum Event {
     /// [`Client`](crate::Client) is needed (after enrolling again, for a refused one).
     /// ([`Client::close`](crate::Client::close) sends none: no event follows it.)
     Closed { why: String },
-    /// Any other server message, whole (`members`, `presence`, `ring`, `call`, …).
+    /// Any other server message, whole (`members`, `presence`, `ring`, `call`, …). A
+    /// `members` has `who`, `{name, key, dispatch}` for each of its names; `presence`'s
+    /// `handsets` and `people` say `dispatch` (whether they have that permission).
     Other(Value),
 }
 

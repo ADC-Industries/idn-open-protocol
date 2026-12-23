@@ -3,19 +3,18 @@
 //! and SHA-256 as they were) with its small files beside it (thumbnail, preview copy, the
 //! prober's facts). The folder stays the working store.
 //!
-//! - **The store** ([`ArchiveStore`]): an S3-compatible store reached directly, a
-//!   folder (on this machine, or on a share mounted on it) written directly
-//!   ([`idn_rclone::FolderPlace`], no rclone program), or a Google Drive or an SMB share
-//!   reached through rclone on this machine ([`idn_rclone::ServeS3`]), the files kept there
-//!   as plain files under their paths. rclone is started on the archive's thread, not as
-//!   the library opens; until it answers (and while a folder's share isn't mounted, or the
-//!   folder isn't there) the archive waits as for any bucket that doesn't answer.
-//! - **Where**: the object's key is `PREFIX/LIBRARY/FOLDER/NAME (ID).EXT` (the item's path
+//! - **The store**: a folder in one of the machine's storage locations ([`idn_storage`]):
+//!   a folder, an S3-compatible store, an SMB share, a Google Drive, whatever it is, the
+//!   files kept there as plain files under their paths. It is opened on the archive's
+//!   thread, not as the library opens; until it answers (or is set up) the archive waits as
+//!   for any bucket that doesn't answer. The location's health and its speed limit are the
+//!   ones every other use of it shares.
+//! - **Where**: the object's key is `LIBRARY/FOLDER/NAME (ID).EXT` (the item's path
 //!   in the library when it was archived, and its id), the file as it is: the bucket is
 //!   readable without IDN, and an item archived from a place another was archived from
 //!   before never takes that one's object. The key is kept with the item: a move in the
 //!   library leaves the object where it is. A recording's sound files go each under
-//!   `PREFIX/LIBRARY/PATH (ID)/FILE`.
+//!   `LIBRARY/PATH (ID)/FILE`.
 //! - **Reading**: a play link or a ranged read streams from the bucket through the
 //!   library, ranges of at most [`crate::proxy::CHUNK`] fetched as asked with a small
 //!   cache read ahead ([`ArchivedSource`]). A fetch over the file channel (a recording's
@@ -36,7 +35,7 @@
 //!   of it being exported).
 //! - **Safely**: the file's SHA-256 is worked out again and checked against the index's
 //!   before it is sent; the object's size is checked after; only then is the file
-//!   removed. One job at a time, a bounded queue, an optional speed limit; a bucket that
+//!   removed. One job at a time, a bounded queue, the location's speed limit; a bucket that
 //!   doesn't answer is waited for (back-off) and said in the status.
 //! - **Deletes**: an archived item deleted goes into the trash as any item (no file to
 //!   move); once its days there are up its object is deleted. A delete the bucket refuses
@@ -47,8 +46,8 @@
 //! `archive_progress`, `restore_progress` (`{"done", "total"}`, a recording's over all its
 //! files) and `archive_failed` (`{"what": "archive"|"restore", "error"}`).
 
+mod location;
 mod recordings;
-mod remote;
 
 use crate::index::{self, Archived, Entry};
 use crate::server::{Caller, LibraryServer, refuse_unknown_fields};
@@ -56,8 +55,10 @@ use crate::{Item, Library, META_DIR, kinds};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::channel::Peer;
 use idn_rclone::path::is_path;
-use idn_rclone::place::{Place, PutAs, S3Place, Trouble, trouble};
+use idn_rclone::place::{Place, PutAs, Trouble, trouble};
+use idn_storage::Storage;
 use idn_web::Response;
+use location::Pace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -75,12 +76,10 @@ pub const BUCKET_UNREACHABLE: &str = "bucket unreachable";
 /// back: `restoring: DONE of TOTAL bytes …` ([`restoring_progress`]). Ask again shortly.
 pub const RESTORING: &str = "restoring";
 /// Where the archive keeps its files in the library's [`META_DIR`]: copies being fetched
-/// back (`restore/`), copies fetched to be served over the file channel (`stage/`) and
-/// rclone's work folder for a store reached through it (`rclone/`; none for a folder).
+/// back (`restore/`) and copies fetched to be served over the file channel (`stage/`).
 pub const ARCHIVE_DIR: &str = "archive";
-/// The bucket of a [`ArchiveStore::Remote`] unless the settings name one: the folder the
-/// files go into at the destination.
-pub const REMOTE_BUCKET: &str = "idn-library";
+/// The folder in the location the archive's files go into unless the settings name one.
+pub const ARCHIVE_FOLDER: &str = "idn-library";
 
 /// The refusal for a call that needs an archived item's file here.
 pub(crate) fn archived_refusal() -> String {
@@ -144,217 +143,16 @@ pub(crate) fn object_type(name: &str) -> &'static str {
 // ---------------------------------------------------------------------------------------
 // Settings.
 
-/// Where the archive's bucket is ([`ArchiveSettings::store`]). Its `Debug` never shows a
-/// sign-in (a secret key, a password, a Drive's token).
-#[derive(Clone)]
-pub enum ArchiveStore {
-    /// An S3-compatible store reached directly (AWS, Garage, MinIO, Wasabi…).
-    S3 {
-        /// The store's address: `https://s3.eu-west-1.amazonaws.com`, `http://garage:3900`.
-        endpoint: String,
-        /// The region requests are signed for (default `us-east-1`).
-        region: String,
-        bucket: String,
-        access_key: String,
-        secret_key: String,
-        /// The bucket in the path (default), else in the host name.
-        path_style: bool,
-        /// A PEM file of an authority to trust for the endpoint beside the web's own.
-        ca: Option<PathBuf>,
-    },
-    /// A Google Drive or an SMB share, reached through rclone on this machine
-    /// ([`idn_rclone::ServeS3`]), or a folder (on this machine, or on a share mounted on
-    /// it: its `mount` named, so nothing is written while that share is down), written
-    /// directly with no rclone program ([`idn_rclone::FolderPlace`]). The files land in a
-    /// folder named `bucket` at the destination, under their keys as plain files.
-    Remote {
-        remote: idn_rclone::Remote,
-        /// The folder at the destination the files go into (default [`REMOTE_BUCKET`];
-        /// a bucket's name: 3 to 63 of `a-z 0-9 . -`).
-        bucket: String,
-    },
-}
-
-impl Default for ArchiveStore {
-    fn default() -> ArchiveStore {
-        ArchiveStore::S3 {
-            endpoint: String::new(),
-            region: "us-east-1".into(),
-            bucket: String::new(),
-            access_key: String::new(),
-            secret_key: String::new(),
-            path_style: true,
-            ca: None,
-        }
-    }
-}
-
-/// (No sign-in is shown: a remote as [`idn_rclone::Remote::public_json`] says it.)
-impl fmt::Debug for ArchiveStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ArchiveStore::S3 {
-                endpoint,
-                region,
-                bucket,
-                access_key,
-                path_style,
-                ca,
-                ..
-            } => f
-                .debug_struct("S3")
-                .field("endpoint", endpoint)
-                .field("region", region)
-                .field("bucket", bucket)
-                .field("access_key", access_key)
-                .field("secret_key", &"…")
-                .field("path_style", path_style)
-                .field("ca", ca)
-                .finish(),
-            ArchiveStore::Remote { remote, bucket } => f
-                .debug_struct("Remote")
-                .field("remote", &remote.public_json().to_string())
-                .field("bucket", bucket)
-                .finish(),
-        }
-    }
-}
-
-impl ArchiveStore {
-    /// Its kind as the settings say it: `s3` or `remote`.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            ArchiveStore::S3 { .. } => "s3",
-            ArchiveStore::Remote { .. } => "remote",
-        }
-    }
-
-    /// Its bucket's name.
-    pub fn bucket(&self) -> &str {
-        match self {
-            ArchiveStore::S3 { bucket, .. } | ArchiveStore::Remote { bucket, .. } => bucket.trim(),
-        }
-    }
-
-    /// `text` (an error about the store) without its sign-in.
-    pub(crate) fn hide(&self, text: &str) -> String {
-        match self {
-            ArchiveStore::S3 { secret_key, .. } if secret_key.chars().count() >= 6 => {
-                text.replace(secret_key.as_str(), "***")
-            }
-            ArchiveStore::S3 { .. } => text.to_owned(),
-            ArchiveStore::Remote { remote, .. } => remote.hide(text),
-        }
-    }
-
-    /// The object store client's settings, for the S3 kind (each call at most `timeout`).
-    pub(crate) fn s3(&self, timeout: Duration) -> Option<idn_s3::Settings> {
-        match self {
-            ArchiveStore::S3 {
-                endpoint,
-                region,
-                bucket,
-                access_key,
-                secret_key,
-                path_style,
-                ca,
-            } => Some(idn_s3::Settings {
-                endpoint: endpoint.trim().to_owned(),
-                region: region.trim().to_owned(),
-                bucket: bucket.trim().to_owned(),
-                access_key: access_key.trim().to_owned(),
-                secret_key: secret_key.clone(),
-                path_style: *path_style,
-                ca: ca.clone(),
-                timeout,
-                ..Default::default()
-            }),
-            ArchiveStore::Remote { .. } => None,
-        }
-    }
-
-    /// Whether it can be used (nothing is reached): an S3 store's address, bucket, keys,
-    /// region and authority's file; a remote's kind (a Google Drive, an SMB share or a
-    /// folder), its settings and its bucket's name. The refusal never carries a sign-in.
-    pub fn check(&self) -> Result<(), String> {
-        match self {
-            ArchiveStore::S3 { ca, .. } => {
-                if let Some(ca) = ca
-                    && !ca.is_file()
-                {
-                    return Err(format!(
-                        "archive: ca: {}: no such file (the authority's PEM file)",
-                        ca.display()
-                    ));
-                }
-                // (The client checks the address, the bucket's name, the keys and the
-                // region; its refusals never carry a key.)
-                let s = self.s3(Duration::from_secs(30)).unwrap_or_default();
-                idn_s3::Client::new(s)
-                    .map(drop)
-                    .map_err(|e| self.hide(&format!("archive: {e}")))
-            }
-            ArchiveStore::Remote { remote, bucket } => {
-                if !matches!(remote.kind(), "drive" | "smb" | "folder") {
-                    return Err(format!(
-                        "archive: remote: a Google Drive, an SMB share or a folder, not {} (an S3 store is reached directly: the s3 store)",
-                        remote.kind()
-                    ));
-                }
-                remote
-                    .check()
-                    .map_err(|e| self.hide(&format!("archive: remote: {e}")))?;
-                // (The name as a bucket's: the same rules for every kind.)
-                idn_s3::Client::new(idn_s3::Settings {
-                    endpoint: "http://127.0.0.1:1".into(),
-                    bucket: bucket.trim().to_owned(),
-                    access_key: "check".into(),
-                    secret_key: "check".into(),
-                    ..Default::default()
-                })
-                .map(drop)
-                .map_err(|e| format!("archive: bucket: {e}"))
-            }
-        }
-    }
-
-    /// As the library says it (no sign-in): `{"store": "s3", "endpoint", "region",
-    /// "bucket", "access_key", "secret_key_set", "path_style", "ca"}` or `{"store":
-    /// "remote", "remote": {its public form}, "bucket"}`.
-    pub fn to_json(&self) -> Value {
-        match self {
-            ArchiveStore::S3 {
-                endpoint,
-                region,
-                bucket,
-                access_key,
-                secret_key,
-                path_style,
-                ca,
-            } => json!({"store": "s3", "endpoint": endpoint, "region": region,
-                "bucket": bucket, "access_key": access_key,
-                "secret_key_set": !secret_key.is_empty(), "path_style": path_style,
-                "ca": ca.as_ref().map(|c| c.to_string_lossy().into_owned())}),
-            ArchiveStore::Remote { remote, bucket } => {
-                json!({"store": "remote", "remote": remote.public_json(), "bucket": bucket})
-            }
-        }
-    }
-}
-
-/// A library's bucket and its archive rule ([`LibraryServer::set_archive`]). Its `Debug`
-/// never shows a sign-in, nor does anything the library says or logs.
+/// Where a library's archive is kept and its rule ([`LibraryServer::set_archive`]). The
+/// location's address, sign-in and speed limit are its own.
 #[derive(Clone, Debug)]
 pub struct ArchiveSettings {
-    /// Where the bucket is.
-    pub store: ArchiveStore,
-    /// The keys' first part ("" none; `/` at either end left off).
-    pub prefix: String,
+    /// The storage location's id.
+    pub location: String,
+    /// The folder in it (default [`ARCHIVE_FOLDER`]; "": its top).
+    pub folder: String,
     /// The library's part of the keys ("": the library's name).
     pub library: String,
-    /// The longest one call to the bucket may take (default 30 s; 1 s to 1 h): a read of
-    /// an archived item while the bucket doesn't answer fails after this, never hangs.
-    pub timeout: Duration,
     /// The rule: items not read and not changed for this many days are archived
     /// (0, the default: the rule is off; at most 3650). Recordings by their own days.
     pub after_days: u32,
@@ -364,9 +162,6 @@ pub struct ArchiveSettings {
     pub recordings_after_days: u32,
     /// The rule leaves smaller items in the folder (default 1 MiB).
     pub min_bytes: u64,
-    /// The most bytes a second an archive or restore moves (`None`, the default: as fast
-    /// as it goes; at least 64 KiB).
-    pub rate: Option<u64>,
     /// The most jobs waiting (default 1000; 1 to 100 000).
     pub queue_max: usize,
     /// The first wait after the bucket didn't answer, doubling up to `retry_max`
@@ -400,14 +195,12 @@ pub struct ArchiveSettings {
 impl Default for ArchiveSettings {
     fn default() -> ArchiveSettings {
         ArchiveSettings {
-            store: ArchiveStore::default(),
-            prefix: String::new(),
+            location: String::new(),
+            folder: ARCHIVE_FOLDER.to_owned(),
             library: String::new(),
-            timeout: Duration::from_secs(30),
             after_days: 0,
             recordings_after_days: 0,
             min_bytes: 1 << 20,
-            rate: None,
             queue_max: 1000,
             retry_min: Duration::from_secs(5),
             retry_max: Duration::from_secs(300),
@@ -423,14 +216,17 @@ impl Default for ArchiveSettings {
 }
 
 impl ArchiveSettings {
-    /// Whether the settings can be used: the store's ([`ArchiveStore::check`]) and each
-    /// limit in its bounds. The refusal names the setting, never a sign-in.
+    /// Whether the settings can be used: a location named, its folder a plain path, each
+    /// limit in its bounds. The refusal names the setting. (Whether the machine has the
+    /// location isn't asked: it may be added later.)
     pub fn check(&self) -> Result<(), String> {
-        self.check_limits()?;
-        self.store.check()
+        if self.location.trim().is_empty() {
+            return Err("archive: location: a storage location's id is needed".into());
+        }
+        self.check_limits()
     }
 
-    /// Each limit in its bounds (the store not looked at).
+    /// Each limit in its bounds (the location not looked at).
     pub(crate) fn check_limits(&self) -> Result<(), String> {
         let within = |what: &str, n: u64, lo: u64, hi: u64| {
             if (lo..=hi).contains(&n) {
@@ -439,13 +235,13 @@ impl ArchiveSettings {
                 Err(format!("archive: {what}: {lo} to {hi}"))
             }
         };
-        if self.prefix.chars().any(char::is_control) || self.library.chars().any(char::is_control) {
-            return Err("archive: prefix and library: no control characters".into());
+        if self.library.chars().any(char::is_control) {
+            return Err("archive: library: no control characters".into());
         }
-        let prefix = self.prefix.trim().trim_matches('/');
-        if !(prefix.is_empty() || is_path(prefix)) {
+        let folder = self.folder.trim().trim_matches('/');
+        if folder.chars().any(char::is_control) || !(folder.is_empty() || is_path(folder)) {
             return Err(
-                "archive: prefix: names joined by /, none empty, . or .., with no \\ in them"
+                "archive: folder: names joined by /, none empty, . or .., with no \\ in them"
                     .into(),
             );
         }
@@ -457,9 +253,6 @@ impl ArchiveSettings {
             3650,
         )?;
         within("min_bytes", self.min_bytes, 0, 1 << 40)?;
-        if let Some(r) = self.rate {
-            within("rate (bytes a second)", r, 64 * 1024, 1 << 40)?;
-        }
         within("queue_max", self.queue_max as u64, 1, 100_000)?;
         within("retry_min (seconds)", self.retry_min.as_secs(), 1, 3600)?;
         within(
@@ -470,7 +263,6 @@ impl ArchiveSettings {
         )?;
         within("delete_tries", u64::from(self.delete_tries), 1, 100)?;
         within("cache_ranges", self.cache_ranges as u64, 1, 64)?;
-        within("timeout (seconds)", self.timeout.as_secs(), 1, 3600)?;
         within(
             "rule_every (seconds)",
             self.rule_every.as_secs(),
@@ -498,44 +290,28 @@ impl ArchiveSettings {
         Ok(())
     }
 
-    /// As the library says them (no sign-in: an S3 store's secret key only as whether one
-    /// is set, a remote's as [`idn_rclone::Remote::public_json`]): the store's fields
-    /// ([`ArchiveStore::to_json`]) and the limits.
+    /// As the library says them: `{"location", "folder", …the rule and the limits}`.
     pub fn to_json(&self) -> Value {
-        let mut v = self.store.to_json();
-        let limits = json!({"prefix": self.prefix, "library": self.library,
-            "timeout_s": self.timeout.as_secs(), "after_days": self.after_days,
+        json!({"location": self.location, "folder": self.folder, "library": self.library,
+            "after_days": self.after_days,
             "recordings_after_days": self.recordings_after_days,
-            "min_bytes": self.min_bytes, "rate": self.rate, "queue_max": self.queue_max,
+            "min_bytes": self.min_bytes, "queue_max": self.queue_max,
             "retry_min_s": self.retry_min.as_secs(), "retry_max_s": self.retry_max.as_secs(),
             "delete_tries": self.delete_tries, "cache_ranges": self.cache_ranges,
             "rule_every_s": self.rule_every.as_secs(), "stage_keep_s": self.stage_keep.as_secs(),
             "recording_idle_s": self.recording_idle.as_secs(),
             "restore_on_open": self.restore_on_open,
-            "restore_on_open_max_mb": self.restore_on_open_max_mb});
-        if let (Some(o), Value::Object(l)) = (v.as_object_mut(), limits) {
-            o.extend(l);
-        }
-        v
+            "restore_on_open_max_mb": self.restore_on_open_max_mb})
     }
 
     /// These settings from the environment, for a library a program opens on its own (the
-    /// IDN Node's). The store: `IDN_LIBRARY_ARCHIVE_STORE` `s3` (the default when
-    /// `IDN_LIBRARY_S3_ENDPOINT` is set) or `remote` (the default when only
-    /// `IDN_LIBRARY_ARCHIVE_REMOTE` is set); neither set: no bucket, `None`.
-    /// - `s3`: `IDN_LIBRARY_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_ACCESS_KEY`,
-    ///   `_SECRET_KEY`, `_PATH_STYLE` (`off`: the bucket's own host name), `_CA`;
-    /// - `remote`: `IDN_LIBRARY_ARCHIVE_REMOTE` (the destination as
-    ///   [`idn_rclone::Remote::from_json`] reads it: a Google Drive, an SMB share or a
-    ///   folder, a folder needing no rclone program) and `IDN_LIBRARY_ARCHIVE_BUCKET` (the folder there; default
-    ///   [`REMOTE_BUCKET`]).
-    ///
-    /// For both: `IDN_LIBRARY_S3_PREFIX`, `_NAME` (the library's part of the keys),
-    /// `_TIMEOUT_S`; the rule's `IDN_LIBRARY_ARCHIVE_AFTER_DAYS`,
-    /// `_RECORDINGS_AFTER_DAYS`, `_MIN_MB` and `_RATE` (bytes a second); bringing items
-    /// back on open: `IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN` (`off`: not) and
-    /// `_RESTORE_ON_OPEN_MAX_MB`. A number that can't be read is refused naming its
-    /// variable; the rest is checked by [`check`](Self::check).
+    /// IDN Node's): `IDN_LIBRARY_ARCHIVE_LOCATION` (the storage location's id; not set: no
+    /// archive, `None`), `IDN_LIBRARY_ARCHIVE_FOLDER` (the folder in it; default
+    /// [`ARCHIVE_FOLDER`], `/`: its top) and `_NAME` (the library's part of the keys); the
+    /// rule's `_AFTER_DAYS`, `_RECORDINGS_AFTER_DAYS` and `_MIN_MB`; bringing items back on
+    /// open: `_RESTORE_ON_OPEN` (`off`: not) and `_RESTORE_ON_OPEN_MAX_MB`. A number that
+    /// can't be read is refused naming its variable; the rest is checked by
+    /// [`check`](Self::check).
     pub fn from_env() -> Result<Option<ArchiveSettings>, String> {
         let var = idn_common::switches::value;
         let text = |name: &str| var(name).map(|v| v.trim().to_owned());
@@ -547,72 +323,17 @@ impl ArchiveSettings {
                 })
                 .transpose()
         };
-        let endpoint = text("IDN_LIBRARY_S3_ENDPOINT").filter(|e| !e.is_empty());
-        // (The destination's JSON holds its sign-in: never repeated in a refusal.)
-        let remote = var("IDN_LIBRARY_ARCHIVE_REMOTE").filter(|r| !r.trim().is_empty());
-        let kind = match text("IDN_LIBRARY_ARCHIVE_STORE").filter(|k| !k.is_empty()) {
-            Some(k) => k.to_ascii_lowercase(),
-            None if endpoint.is_some() => "s3".to_owned(),
-            None if remote.is_some() => "remote".to_owned(),
-            None => return Ok(None),
-        };
-        let store = match kind.as_str() {
-            "s3" => {
-                let Some(endpoint) = endpoint else {
-                    return Err(
-                        "IDN_LIBRARY_ARCHIVE_STORE s3: IDN_LIBRARY_S3_ENDPOINT is needed".into(),
-                    );
-                };
-                let path_style = if var("IDN_LIBRARY_S3_PATH_STYLE").is_some() {
-                    idn_common::switches::on("IDN_LIBRARY_S3_PATH_STYLE")
-                } else {
-                    true
-                };
-                ArchiveStore::S3 {
-                    endpoint,
-                    region: text("IDN_LIBRARY_S3_REGION")
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| "us-east-1".into()),
-                    bucket: text("IDN_LIBRARY_S3_BUCKET").unwrap_or_default(),
-                    access_key: text("IDN_LIBRARY_S3_ACCESS_KEY").unwrap_or_default(),
-                    secret_key: text("IDN_LIBRARY_S3_SECRET_KEY").unwrap_or_default(),
-                    path_style,
-                    ca: text("IDN_LIBRARY_S3_CA")
-                        .filter(|v| !v.is_empty())
-                        .map(PathBuf::from),
-                }
-            }
-            "remote" => {
-                let Some(r) = remote else {
-                    return Err("IDN_LIBRARY_ARCHIVE_STORE remote: IDN_LIBRARY_ARCHIVE_REMOTE is needed (the destination's JSON)".into());
-                };
-                let v: Value = serde_json::from_str(&r).map_err(|_| {
-                    "IDN_LIBRARY_ARCHIVE_REMOTE: not JSON (the destination's JSON: {\"kind\": \"drive\" | \"smb\" | \"folder\", …})".to_owned()
-                })?;
-                let remote = idn_rclone::Remote::from_json(&v)
-                    .map_err(|e| format!("IDN_LIBRARY_ARCHIVE_REMOTE: {e}"))?;
-                ArchiveStore::Remote {
-                    bucket: text("IDN_LIBRARY_ARCHIVE_BUCKET")
-                        .filter(|b| !b.is_empty())
-                        .unwrap_or_else(|| REMOTE_BUCKET.into()),
-                    remote,
-                }
-            }
-            other => {
-                return Err(format!(
-                    "IDN_LIBRARY_ARCHIVE_STORE: s3 or remote, not {other:?}"
-                ));
-            }
+        let Some(location) = text("IDN_LIBRARY_ARCHIVE_LOCATION").filter(|l| !l.is_empty()) else {
+            return Ok(None);
         };
         let mut s = ArchiveSettings {
-            store,
+            location,
             ..Default::default()
         };
-        s.prefix = text("IDN_LIBRARY_S3_PREFIX").unwrap_or_default();
-        s.library = text("IDN_LIBRARY_S3_NAME").unwrap_or_default();
-        if let Some(n) = number("IDN_LIBRARY_S3_TIMEOUT_S")? {
-            s.timeout = Duration::from_secs(n);
+        if let Some(folder) = text("IDN_LIBRARY_ARCHIVE_FOLDER") {
+            s.folder = folder;
         }
+        s.library = text("IDN_LIBRARY_ARCHIVE_NAME").unwrap_or_default();
         if let Some(n) = number("IDN_LIBRARY_ARCHIVE_AFTER_DAYS")? {
             s.after_days = u32::try_from(n).unwrap_or(u32::MAX);
         }
@@ -622,7 +343,6 @@ impl ArchiveSettings {
         if let Some(n) = number("IDN_LIBRARY_ARCHIVE_MIN_MB")? {
             s.min_bytes = n.saturating_mul(1 << 20);
         }
-        s.rate = number("IDN_LIBRARY_ARCHIVE_RATE")?;
         s.restore_on_open = idn_common::switches::on("IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN");
         if let Some(n) = number("IDN_LIBRARY_ARCHIVE_RESTORE_ON_OPEN_MAX_MB")? {
             s.restore_on_open_max_mb = n;
@@ -632,8 +352,8 @@ impl ArchiveSettings {
     }
 
     /// The key of the item `id` at library path `path` in a library named `name`:
-    /// `PREFIX/LIBRARY/FOLDER/NAME (ID).EXT` (no prefix: `LIBRARY/…`); of a `recording`
-    /// (a folder: its name has no ending) `PREFIX/LIBRARY/PATH (ID)`.
+    /// `LIBRARY/FOLDER/NAME (ID).EXT`; of a `recording` (a folder: its name has no ending)
+    /// `LIBRARY/PATH (ID)`.
     pub(crate) fn key_for(&self, name: &str, path: &str, id: &str, recording: bool) -> String {
         let path = with_id(path, id, recording);
         let lib = if self.library.trim().is_empty() {
@@ -656,12 +376,7 @@ impl ArchiveSettings {
         } else {
             lib.trim().to_owned()
         };
-        let prefix = self.prefix.trim().trim_matches('/');
-        if prefix.is_empty() {
-            format!("{lib}/{path}")
-        } else {
-            format!("{prefix}/{lib}/{path}")
-        }
+        format!("{lib}/{path}")
     }
 }
 
@@ -693,10 +408,10 @@ fn with_id(path: &str, id: &str, folder: bool) -> String {
 // ---------------------------------------------------------------------------------------
 // The bucket.
 
-/// The archive's bucket: a place its files go ([`Place`]: a store, a folder; another one, or a
-/// stand-in in tests, may be given: [`LibraryServer::set_archive_bucket`]), an object's key
-/// being its path there, and what the library does with it as it opens and closes. An error
-/// of a call that isn't a refusal is taken as the bucket not answering.
+/// The archive's bucket: a place its files go ([`Place`]: a folder in a storage location;
+/// another one, or a stand-in in tests, may be given: [`LibraryServer::set_archive_bucket`]),
+/// an object's key being its path there, and what the library does with it as it opens and
+/// closes. An error of a call that isn't a refusal is taken as the bucket not answering.
 pub trait Bucket: Place {
     /// The store brought up when it isn't (a program that serves it started): called on
     /// the archive's thread before its work, so it may take a while. An error: it doesn't
@@ -712,10 +427,18 @@ pub trait Bucket: Place {
     fn state(&self) -> Value {
         Value::Null
     }
+    /// How long a job waits after `bytes` more were sent (`up`) or fetched: what a speed
+    /// limit asks for.
+    fn owe(&self, up: bool, bytes: u64) -> Duration {
+        let _ = (up, bytes);
+        Duration::ZERO
+    }
+    /// Kept while a job sends (`up`) or fetches: a limit is shared by those that do.
+    fn busy(&self, up: bool) -> Option<idn_storage::speed::Busy> {
+        let _ = up;
+        None
+    }
 }
-
-/// (A store reached directly.)
-impl Bucket for S3Place {}
 
 /// Whether a bucket call's error is the bucket not answering (no answer at all, or a
 /// store busy or failing: 5xx; a folder whose share dropped or that isn't there), to be
@@ -1070,8 +793,8 @@ impl Archive {
             .store(true, Ordering::Relaxed);
     }
 
-    /// The job under way stopped and the store stopped (the library closing): a store
-    /// served by a program of its own ends with the library.
+    /// The job under way stopped and the store let go of (the library closing): what its
+    /// location runs for it ends, and the location is no longer in use by it.
     pub(crate) fn halt(&self) {
         self.stop_job();
         if let Some(b) = self.reader.bucket() {
@@ -1117,16 +840,6 @@ impl fmt::Display for JobError {
     }
 }
 
-/// Sleeps as needed so that `done` bytes since `start` keep within `rate` a second.
-pub(crate) fn keep_rate(rate: Option<u64>, done: u64, start: Instant) {
-    if let Some(r) = rate.filter(|r| *r > 0) {
-        let due = Duration::from_secs_f64(done as f64 / r as f64);
-        if let Some(wait) = due.checked_sub(start.elapsed()) {
-            std::thread::sleep(wait.min(Duration::from_secs(5)));
-        }
-    }
-}
-
 /// How often a job's progress is told on the feed, at most.
 pub(crate) const PROGRESS_EVERY: Duration = Duration::from_secs(2);
 
@@ -1148,52 +861,48 @@ pub(crate) struct Busy {
 }
 
 impl LibraryServer {
-    /// Gives this library a bucket and its archive rule (`None`: none; archived items
-    /// stay archived and can't be read until one is set again). Checked first
-    /// ([`ArchiveSettings::check`]); nothing is asked of the bucket here (a job or a read
-    /// does; a store reached through rclone is started on the archive's thread). The
-    /// archive's work runs on a thread of its own from now on. A bucket set before is let
-    /// go of (a store it started stopped).
-    pub fn set_archive(self: &Arc<Self>, s: Option<ArchiveSettings>) -> Result<(), String> {
-        match s {
-            None => {
-                *self.archive.set.lock_ok() = None;
-                let old = self
-                    .archive
-                    .reader
-                    .bucket
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                if let Some(old) = old {
-                    old.halt();
-                }
-                Ok(())
-            }
-            Some(s) => {
-                s.check()?;
-                let bucket: Arc<dyn Bucket> = match &s.store {
-                    ArchiveStore::S3 { .. } => {
-                        let set = s.store.s3(s.timeout).unwrap_or_default();
-                        let client = idn_s3::Client::new(set)
-                            .map_err(|e| s.store.hide(&format!("archive: {e}")))?;
-                        Arc::new(S3Place::over(client, ""))
-                    }
-                    ArchiveStore::Remote { remote, bucket } => Arc::new(remote::RemoteBucket::new(
-                        remote.clone(),
-                        bucket.trim(),
-                        &self.dir.join(META_DIR).join(ARCHIVE_DIR).join("rclone"),
-                        s.timeout,
-                    )),
-                };
-                self.set_archive_bucket(s, bucket)
-            }
+    /// This library's archive kept in the location `s` names, one of `storage`'s, by its
+    /// rule. Checked first ([`ArchiveSettings::check`]); nothing is asked of the location
+    /// here (a job or a read does): one that isn't set up yet, or can't be reached, is
+    /// waited for, and one changed later is followed. The archive's work runs on a thread of
+    /// its own from now on. A bucket set before is let go of.
+    pub fn set_archive(
+        self: &Arc<Self>,
+        s: ArchiveSettings,
+        storage: &Arc<Storage>,
+    ) -> Result<(), String> {
+        s.check()?;
+        let feature = format!("media library archive ({})", self.name.lock_ok());
+        let bucket = Arc::new(location::LocationBucket::new(
+            storage.clone(),
+            s.location.trim(),
+            s.folder.trim().trim_matches('/'),
+            feature,
+        ));
+        // (Before the one before lets go of its own: the location is in use throughout.)
+        bucket.used();
+        self.set_archive_bucket(s, bucket)
+    }
+
+    /// No archive for this library any more: archived items stay archived and can't be read
+    /// until one is set again.
+    pub fn clear_archive(&self) {
+        *self.archive.set.lock_ok() = None;
+        let old = self
+            .archive
+            .reader
+            .bucket
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(old) = old {
+            old.halt();
         }
     }
 
-    /// [`set_archive`](Self::set_archive) with `bucket` in place of the one `s`'s store
-    /// names (another store; a stand-in in tests). `s`'s limits are checked; its store is
-    /// only said ([`archive_settings`](Self::archive_settings)), not reached.
+    /// [`set_archive`](Self::set_archive) with `bucket` in place of the location `s` names
+    /// (a store of the host's own; a stand-in in tests). `s`'s limits are checked; its
+    /// location is only said ([`archive_settings`](Self::archive_settings)), not reached.
     pub fn set_archive_bucket(
         self: &Arc<Self>,
         s: ArchiveSettings,
@@ -1238,8 +947,7 @@ impl LibraryServer {
         Ok(())
     }
 
-    /// The archive's settings as the library says them (never a sign-in); `None`: no
-    /// bucket.
+    /// The archive's settings as the library says them; `None`: no archive.
     pub fn archive_settings(&self) -> Option<Value> {
         self.archive
             .set
@@ -1248,11 +956,13 @@ impl LibraryServer {
             .map(ArchiveSettings::to_json)
     }
 
-    /// The archive's state: `{"bucket", "store", "store_state", "archived_items",
+    /// The archive's state: `{"location", "folder", "location_state", "archived_items",
     /// "archived_bytes", "queued", "running", "waiting_s", "last_error",
-    /// "delete_failed"}` (`bucket`: one is set; `store`: `s3` or `remote`; `store_state`:
-    /// a [`ArchiveStore::Remote`], `{"running", "why"}`; `running`: `{"id", "what",
-    /// "done", "total"}`; `waiting_s`: the bucket didn't answer, jobs wait this long yet).
+    /// "delete_failed"}` (`location`: the storage location's id, `null` with no archive;
+    /// `location_state`: its health's state on this machine, `ok`, `failing` and so on, or
+    /// `not_here` until the machine has it: waited for;
+    /// `running`: `{"id", "what", "done", "total"}`; `waiting_s`: the bucket didn't answer,
+    /// jobs wait this long yet).
     pub fn archive_status(&self) -> Value {
         let ix = self.index.lock_ok();
         self.archive_status_of(&ix)
@@ -1264,7 +974,12 @@ impl LibraryServer {
             .items()
             .filter(|e| e.archived.is_some())
             .fold((0u64, 0u64), |(n, b), e| (n + 1, b + bucket_bytes(e)));
-        let store = self.archive.set.lock_ok().as_ref().map(|s| s.store.kind());
+        let at = self
+            .archive
+            .set
+            .lock_ok()
+            .as_ref()
+            .map(|s| (s.location.clone(), s.folder.clone()));
         let state = self
             .archive
             .reader
@@ -1279,7 +994,8 @@ impl LibraryServer {
             json!({"id": r.id, "what": if r.restore { "restore" } else { "archive" },
                 "done": done, "total": total})
         });
-        json!({"bucket": store.is_some(), "store": store, "store_state": state,
+        let (location, folder) = at.unzip();
+        json!({"location": location, "folder": folder, "location_state": state,
             "archived_items": n, "archived_bytes": bytes, "queued": j.queue.len(),
             "running": running, "waiting_s": waiting, "last_error": j.last_error,
             "delete_failed": j.delete_failed})
@@ -1856,7 +1572,7 @@ impl LibraryServer {
         };
         // A recording: its sound files, each beside the others under its key.
         if want.kind == crate::recording::KIND {
-            return self.archive_recording(&want, &file, &key, &set, &bucket, stop);
+            return self.archive_recording(&want, &file, &key, &bucket, stop);
         }
         // The file as the index has it: its size and time, then its bytes.
         let m = std::fs::metadata(&file).map_err(|e| JobError::Fail(e.to_string()))?;
@@ -1875,16 +1591,17 @@ impl LibraryServer {
             return Err(fail("its file isn't what the index has (another SHA-256)"));
         }
         // Sent, its progress told now and then.
-        let start = Instant::now();
+        let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
+        let mut pace = Pace::sending(bucket.as_ref());
         let mut told = Instant::now();
         let with = PutAs {
             modified: None,
             content_type: object_type(&want.path),
+            ..Default::default()
         };
         let sent = bucket.put(&key, &file, with, &mut |done, total| {
-            keep_rate(set.rate, done, start);
             self.progress("archive_progress", &want.id, done, total, &mut told);
-            !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
+            pace.keep(done, &go_on)
         });
         sent.map_err(|e| JobError::of(&e))?;
         match bucket.size(&key) {
@@ -1989,12 +1706,12 @@ impl LibraryServer {
             .join(&name);
         std::fs::create_dir_all(tmp.parent().unwrap_or(&self.dir))
             .map_err(|e| JobError::Fail(e.to_string()))?;
-        let start = Instant::now();
+        let go_on = || !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed);
+        let mut pace = Pace::fetching(bucket.as_ref(), &tmp);
         let mut told = Instant::now();
         let got = bucket.fetch(&key, &tmp, &mut |done, total| {
-            keep_rate(set.rate, done, start);
             self.progress("restore_progress", &want.id, done, total, &mut told);
-            !stop.load(Ordering::Relaxed) && !self.work.stop.load(Ordering::Relaxed)
+            pace.keep(done, &go_on)
         });
         match got {
             Ok(true) => {}
@@ -2199,8 +1916,8 @@ impl LibraryServer {
     }
 }
 
-/// The archive's thread: the store brought up (a store reached through rclone started
-/// here, not as the library opens), one job at a time; the rule, the trash's objects and
+/// The archive's thread: the store brought up (its location opened here, not as the library
+/// opens), one job at a time; the rule, the trash's objects and
 /// the fetched copies looked at now and then; a bucket that doesn't answer waited for.
 fn worker(lib: Weak<LibraryServer>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
@@ -2544,8 +2261,8 @@ impl Library {
         self.ask_json(kinds::ARCHIVE_STOP, b"{}")
     }
 
-    /// The archive's state: `{"bucket", "store", "store_state", "archived_items",
-    /// "archived_bytes", "queued", "running", "waiting_s", "last_error", "delete_failed"}`
+    /// The archive's state: `{"location", "folder", "location_state",
+    /// "archived_items", "archived_bytes", "queued", "running", "waiting_s", "last_error", "delete_failed"}`
     /// ([`LibraryServer::archive_status`]).
     pub fn archive_status(&self) -> io::Result<Value> {
         self.ask_json(kinds::ARCHIVE_STATUS, b"{}")

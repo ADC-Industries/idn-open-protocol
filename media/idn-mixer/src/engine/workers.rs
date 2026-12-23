@@ -118,7 +118,13 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
             // crashes as it loads). The rest of the round runs meanwhile: routing, saving,
             // the failure watch (all waited out the wait).
             if !last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
-                idn_open_protocol::log::log("mixer: the plugin host stopped; starting it again");
+                let idle = !crate::plugins::any_wanted(&sh.desk.lock_ok().settings_arc());
+                idn_open_protocol::log::log(if idle {
+                    "mixer: the plugin host stopped with no plugin in use; it starts again with \
+                     the next one"
+                } else {
+                    "mixer: the plugin host stopped; starting it again"
+                });
                 last_restart = Some(Instant::now());
                 restart_wait = restarts.next();
                 sync_plugins(sh, false);
@@ -288,6 +294,11 @@ pub(super) fn store_states(sh: &Shared, all: bool) {
 pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
     let _turn = sh.syncing.lock_ok();
     let s = sh.desk.lock_ok().settings_arc();
+    // (Nothing of the plugins changed, as with nearly every change of the desk: the
+    // host and the desk have what they need.)
+    if !recall && sh.plugins.as_applied(&s) {
+        return;
+    }
     let (io, chains) = sh.plugins.apply(&s, recall);
     // (The host before dropped with the desk let go: its last drop stops its process.)
     let old = sh.desk.lock_ok().set_plugins(io, chains);

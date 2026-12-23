@@ -169,19 +169,37 @@ fn wav_bytes(rate: u32, secs: f64) -> Vec<u8> {
     b
 }
 
+/// A test's folder, removed once the library in it has closed.
+struct Folder(idn_common::testing::TempDir);
+
+impl std::ops::Deref for Folder {
+    type Target = idn_common::testing::TempDir;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        crate::server::wait_closed_in(&self.0);
+    }
+}
+
 struct Rig {
-    base: idn_common::testing::TempDir,
     s: Arc<LibraryServer>,
     fake: Fake,
     /// The WAV item's id, and the recording's.
     item: String,
     rec: String,
+    /// The folder all of it is in. Last: fields are dropped in their order, and the
+    /// library writes its index as it closes, which made a folder removed before it again.
+    base: Folder,
 }
 
 /// A library with a sound item (`Sunday/talk.wav`, a second at 48 kHz) and a recording
 /// (`Recordings/Rec`, two tracks), its transcriber the fake.
 fn rig(name: &str) -> Rig {
-    let base = idn_common::testing::TempDir::new(name);
+    let base = Folder(idn_common::testing::TempDir::new(name));
     let lib = base.join("library");
     std::fs::create_dir_all(&lib).unwrap();
     crate::recording::fake(&lib, "Rec", 48_000);
@@ -192,12 +210,22 @@ fn rig(name: &str) -> Rig {
     let fake = Fake::default();
     s.set_transcriber(Some(Arc::new(fake.clone())));
     Rig {
-        base,
         s,
         fake,
         item,
         rec,
+        base,
     }
+}
+
+/// A test's library leaves nothing behind.
+#[test]
+fn the_folder_of_a_rig_goes_with_it() {
+    let r = rig("lib-transcripts-gone");
+    let at = r.base.path().to_owned();
+    assert!(at.join("library").is_dir());
+    drop(r);
+    assert!(!at.exists());
 }
 
 /// A file named `name` of `bytes` taken into `Sunday/`: its id.

@@ -18,6 +18,31 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, data).as_ref())
 }
 
+/// The SHA-256, in hex, of the next `size` bytes `r` gives (fewer when it ends before),
+/// read a piece at a time; `go_on` is asked before each, its error ending the read.
+pub(crate) fn sha256_of(
+    r: &mut dyn std::io::Read,
+    size: u64,
+    go_on: &mut dyn FnMut() -> std::io::Result<()>,
+) -> std::io::Result<String> {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut buf = vec![0u8; 256 << 10];
+    let mut left = size;
+    while left > 0 {
+        go_on()?;
+        let most = left.min(buf.len() as u64) as usize;
+        let n = match r.read(&mut buf[..most]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hash.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(hex(hash.finish().as_ref()))
+}
+
 fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
         .as_ref()

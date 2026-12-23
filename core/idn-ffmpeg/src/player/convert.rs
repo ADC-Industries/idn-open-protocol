@@ -1,7 +1,8 @@
-//! Decoded pictures made planar for sending: colour range, 4:2:0 or 4:2:2, stills,
-//! rotation.
+//! Decoded pictures made planar for sending: 8 or 10 bits, colour range, 4:2:0 or 4:2:2,
+//! stills, rotation.
 
 use super::*;
+use idn_open_protocol::shq::Plane16;
 
 /// [`to_planar`] from a mapped GPU surface (`uncached`, [`Frame::mapped`]) or memory.
 pub(super) fn to_planar_from(
@@ -57,13 +58,7 @@ pub(super) fn to_planar_from(
                 Fourcc::Shq7 => (ff::AVPixelFormat::AV_PIX_FMT_YUVA422P, h),
                 _ => (ff::AVPixelFormat::AV_PIX_FMT_YUV422P, h),
             };
-            if scaled
-                .as_ref()
-                .is_none_or(|d| d.size() != (w, h) || d.format() != fmt)
-            {
-                *scaled = Some(Frame::alloc(w, h, fmt)?);
-            }
-            let dst = scaled.as_ref().unwrap();
+            let dst = scaled_frame(scaled, (w, h), fmt)?;
             Scaler::run(scaler, f, dst)?;
             let cw = w.div_ceil(2);
             let mut p = vec![
@@ -282,6 +277,182 @@ pub fn still_rgba(path: impl AsRef<Path>) -> io::Result<(usize, usize, Vec<u8>)>
     first_picture(path, still_rgba_of)
 }
 
+/// A picture to send: 8 bits a sample, and the same planes above that beside it when it
+/// goes out so ([`Output::send_planes_precise`]).
+#[derive(Clone)]
+pub(super) struct Sent {
+    pub(super) frame: PlanarFrame,
+    pub(super) precise: Option<Arc<Vec<Plane16>>>,
+}
+
+impl Sent {
+    /// The memory its planes take, bytes, at both depths.
+    pub(super) fn bytes(&self) -> usize {
+        let eight: usize = self.frame.planes.iter().map(|p| p.data.len()).sum();
+        let sixteen: usize = self
+            .precise
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|p| 2 * p.data.len())
+            .sum();
+        eight + sixteen
+    }
+}
+
+impl From<PlanarFrame> for Sent {
+    fn from(frame: PlanarFrame) -> Self {
+        Sent {
+            frame,
+            precise: None,
+        }
+    }
+}
+
+/// The bits a sample pictures of `format` go out with: 10 from one of 10 bits or more when
+/// `ten_bit` says so, else 8. RGB is made 8-bit Y'CbCr here, and a picture with alpha goes
+/// out as SHQ7, which receivers take in 8 bits: 8 for both.
+pub(super) fn sent_bits(format: ff::AVPixelFormat, ten_bit: bool) -> u8 {
+    let (depth, alpha) = crate::media::depth_of(format);
+    if ten_bit && depth >= 10 && !alpha && !crate::ffi::is_rgb(format) {
+        10
+    } else {
+        8
+    }
+}
+
+/// Whether the pictures of `out` may go out in 10 bits: wanted, not switched off for the
+/// whole program, and not against the application's own description of them.
+pub(super) fn may_send_ten(out: &Output, wanted: bool, own_colour: bool) -> bool {
+    wanted
+        && idn_common::switches::on("IDN_PLAYER_10BIT")
+        && (own_colour || out.color_info().bits > 8)
+}
+
+/// How a player's pictures are made ready to send: turned by `rotation` degrees
+/// ([`rotated`]), in 10 bits where they have them and `ten_bit` ([`sent_bits`]).
+#[derive(Clone, Copy)]
+pub(super) struct Make {
+    pub(super) rotation: u16,
+    pub(super) ten_bit: bool,
+}
+
+impl Make {
+    /// A decoded picture from memory or a mapped GPU surface (`uncached`), ready to send.
+    /// The layout is [`to_planar`]'s at either depth.
+    pub(super) fn sent(
+        self,
+        f: FrameRef,
+        scaler: &mut Option<Scaler>,
+        scaled: &mut Option<Frame>,
+        coded: Option<CodedPicture>,
+        uncached: bool,
+    ) -> io::Result<Sent> {
+        if sent_bits(f.format(), self.ten_bit) == 8 {
+            return to_planar_from(f, scaler, scaled, coded, uncached)
+                .map(|pf| rotated(pf, self.rotation).into());
+        }
+        let (w, h) = f.size();
+        let layout = if sends_420(&f) {
+            Fourcc::Shq0
+        } else {
+            Fourcc::Shq2
+        };
+        let short = || io::Error::other("a picture's planes are smaller than its size");
+        // Copied straight from the picture where its chroma goes out as it is; else (4:2:0
+        // up to 1080p, 4:4:4, other formats) resampled in 10 bits first.
+        let planes = if f.direct_16() == Some(layout) {
+            f.planes_16(uncached)
+        } else {
+            let fmt = match layout {
+                Fourcc::Shq0 => ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE,
+                _ => ff::AVPixelFormat::AV_PIX_FMT_YUV422P10LE,
+            };
+            let dst = scaled_frame(scaled, (w, h), fmt)?;
+            Scaler::run(scaler, f, dst)?;
+            dst.as_ref().planes_16(false)
+        };
+        let mut planes = planes.ok_or_else(short)?;
+        if f.full_range() {
+            to_limited16(&mut planes);
+        }
+        let q = (self.rotation / 90) % 4;
+        let (w, h) = turned_size((w, h), q);
+        if q != 0 {
+            let views = planes.each_ref().map(|p| (p.width, p.height, &p.data[..]));
+            planes = turned_ycbcr(views, layout, (w, h), q).map(|(width, height, data)| Plane16 {
+                width,
+                height,
+                data,
+            });
+        }
+        Ok(Sent {
+            frame: PlanarFrame {
+                layout,
+                width: w,
+                height: h,
+                planes: Arc::new(planes.iter().map(Plane16::to_8bit).collect()),
+                timestamp: None,
+                timecode: None,
+                audio: None,
+                coded,
+            },
+            precise: Some(Arc::new(planes.into())),
+        })
+    }
+}
+
+/// `scaled` as a frame of this size and format, made again when it is another.
+fn scaled_frame(
+    scaled: &mut Option<Frame>,
+    (w, h): (usize, usize),
+    fmt: ff::AVPixelFormat,
+) -> io::Result<&Frame> {
+    if scaled
+        .as_ref()
+        .is_none_or(|d| d.size() != (w, h) || d.format() != fmt)
+    {
+        *scaled = Some(Frame::alloc(w, h, fmt)?);
+    }
+    Ok(scaled.as_ref().expect("made above"))
+}
+
+/// As [`to_limited`] for 10-bit samples in the high bits (0–1023 as 0–65472).
+fn to_limited16(planes: &mut [Plane16; 3]) {
+    // The slopes 876/1023 (Y) and 896/1023 (Cb, Cr), × 65536.
+    const Y: u32 = 56_119;
+    const C: i32 = 57_400;
+    let [y, chroma @ ..] = planes;
+    for v in &mut y.data {
+        *v = (4096 + ((u32::from(*v) * Y + (1 << 15)) >> 16)) as u16;
+    }
+    for v in chroma.iter_mut().flat_map(|p| &mut p.data) {
+        *v = (32_768 + (((i32::from(*v) - 32_768) * C + (1 << 15)) >> 16)) as u16;
+    }
+}
+
+/// A sample of a plane, 8 or 16 bits: planes of either turn the same way.
+trait Sample: Copy + Default + Send + Sync {
+    /// The mean of two, rounded up.
+    fn mean(a: Self, b: Self) -> Self;
+}
+
+impl Sample for u8 {
+    fn mean(a: u8, b: u8) -> u8 {
+        (a as u16 + b as u16).div_ceil(2) as u8
+    }
+}
+
+impl Sample for u16 {
+    fn mean(a: u16, b: u16) -> u16 {
+        (a as u32 + b as u32).div_ceil(2) as u16
+    }
+}
+
+/// The size of a `w` × `h` picture after `q` quarter turns.
+fn turned_size((w, h): (usize, usize), q: u16) -> (usize, usize) {
+    if q.is_multiple_of(2) { (w, h) } else { (h, w) }
+}
+
 /// A picture turned counter-clockwise by `ccw` degrees (90, 180, 270): what the file's
 /// display matrix asks for (a phone's portrait video went out lying on its side). 4:2:0
 /// and 4:4:4 turn as they are. 4:2:2's chroma after a quarter turn is full width and half
@@ -291,43 +462,20 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
     if q == 0 || pf.planes.len() < 3 {
         return pf;
     }
-    let (w, h) = if q == 2 {
-        (pf.width, pf.height)
-    } else {
-        (pf.height, pf.width)
+    let (w, h) = turned_size((pf.width, pf.height), q);
+    let view = |i: usize| {
+        let p = &pf.planes[i];
+        (p.width, p.height, &p.data[..])
     };
-    let chroma = |c: &idn_open_protocol::shq::Plane| {
-        let t = turn(c, q);
-        // (Only 4:2:2's: 4:4:4's chroma was halved as if it were.)
-        if q == 2 || !matches!(pf.layout, Fourcc::Shq2 | Fourcc::Shq7) {
-            return t;
-        }
-        let (cw, rw, rh) = (w.div_ceil(2), t.width, t.height);
-        let mut data = Vec::with_capacity(cw * h);
-        for row in 0..h {
-            let src = &t.data[(row / 2).min(rh - 1) * rw..][..rw];
-            data.extend((0..cw).map(|x| {
-                let (a, b) = (src[(2 * x).min(rw - 1)], src[(2 * x + 1).min(rw - 1)]);
-                (a as u16 + b as u16).div_ceil(2) as u8
-            }));
-        }
-        idn_open_protocol::shq::Plane {
-            width: cw,
-            height: h,
+    let turned = turned_ycbcr([view(0), view(1), view(2)], pf.layout, (w, h), q);
+    let mut planes: Vec<_> = turned
+        .into_iter()
+        .map(|(width, height, data)| idn_open_protocol::shq::Plane {
+            width,
+            height,
             data,
-        }
-    };
-    // The planes on the shared worker pool (luma is two thirds of the work): no threads
-    // started for each picture.
-    let mut out: [Option<idn_open_protocol::shq::Plane>; 3] = [None, None, None];
-    idn_open_protocol::pool::for_each(out.iter_mut().collect(), |i, slot| {
-        *slot = Some(if i == 0 {
-            turn(&pf.planes[0], q)
-        } else {
-            chroma(&pf.planes[i])
-        });
-    });
-    let mut planes: Vec<_> = out.into_iter().map(|p| p.expect("turned")).collect();
+        })
+        .collect();
     // Alpha (SHQ7) turns as luma does (it was left out, the layout
     // still SHQ7's four planes, and every picture was refused).
     planes.extend(pf.planes.get(3).map(|a| turn(a, q)));
@@ -339,29 +487,73 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
     }
 }
 
-/// A plane turned counter-clockwise by `quarters` quarter turns (1–3), in 64 × 64 tiles
-/// read a source row at a time (a plain transpose read the source a column at a time, a
-/// cache miss a sample).
+/// The Y, Cb and Cr planes (width, height, samples) of a `layout` picture after `q`
+/// quarter turns, which make it `w` × `h` ([`rotated`]).
+fn turned_ycbcr<T: Sample>(
+    planes: [(usize, usize, &[T]); 3],
+    layout: Fourcc,
+    (w, h): (usize, usize),
+    q: u16,
+) -> [(usize, usize, Vec<T>); 3] {
+    let chroma = |(pw, ph, d): (usize, usize, &[T])| {
+        let (rw, rh) = turned_size((pw, ph), q);
+        let t = turned(d, (pw, ph), q);
+        // (Only 4:2:2's: 4:4:4's chroma was halved as if it were.)
+        if q == 2 || !matches!(layout, Fourcc::Shq2 | Fourcc::Shq7) {
+            return (rw, rh, t);
+        }
+        let cw = w.div_ceil(2);
+        let mut data = Vec::with_capacity(cw * h);
+        for row in 0..h {
+            let src = &t[(row / 2).min(rh - 1) * rw..][..rw];
+            data.extend(
+                (0..cw).map(|x| T::mean(src[(2 * x).min(rw - 1)], src[(2 * x + 1).min(rw - 1)])),
+            );
+        }
+        (cw, h, data)
+    };
+    // The planes on the shared worker pool (luma is two thirds of the work): no threads
+    // started for each picture.
+    let mut out = [None, None, None];
+    idn_open_protocol::pool::for_each(out.iter_mut().collect(), |i, slot| {
+        *slot = Some(if i == 0 {
+            let (pw, ph, d) = planes[0];
+            (w, h, turned(d, (pw, ph), q))
+        } else {
+            chroma(planes[i])
+        });
+    });
+    out.map(|p| p.expect("turned"))
+}
+
+/// A plane turned counter-clockwise by `quarters` quarter turns (1–3).
 pub(crate) fn turn(
     p: &idn_open_protocol::shq::Plane,
     quarters: u16,
 ) -> idn_open_protocol::shq::Plane {
-    let (w, h, d) = (p.width, p.height, &p.data);
+    let (width, height) = turned_size((p.width, p.height), quarters);
+    idn_open_protocol::shq::Plane {
+        width,
+        height,
+        data: turned(&p.data, (p.width, p.height), quarters),
+    }
+}
+
+/// The samples of a `w` × `h` plane after `quarters` quarter turns (1–3), in 64 × 64 tiles
+/// read a source row at a time (a plain transpose read the source a column at a time, a
+/// cache miss a sample).
+fn turned<T: Sample>(d: &[T], (w, h): (usize, usize), quarters: u16) -> Vec<T> {
     if quarters == 2 {
-        return idn_open_protocol::shq::Plane {
-            width: w,
-            height: h,
-            data: d.iter().rev().copied().collect(),
-        };
+        return d.iter().rev().copied().collect();
     }
     // Quarter turns: the result is h wide and w high. Source (x, y) goes to
     // counter-clockwise (y, w-1-x), clockwise (h-1-y, x).
-    let mut out = vec![0u8; w * h];
-    const T: usize = 64;
-    for ty in (0..h).step_by(T) {
-        for tx in (0..w).step_by(T) {
-            let xs = tx..(tx + T).min(w);
-            for y in ty..(ty + T).min(h) {
+    let mut out = vec![T::default(); w * h];
+    const TILE: usize = 64;
+    for ty in (0..h).step_by(TILE) {
+        for tx in (0..w).step_by(TILE) {
+            let xs = tx..(tx + TILE).min(w);
+            for y in ty..(ty + TILE).min(h) {
                 let src = &d[y * w..(y + 1) * w][xs.clone()];
                 if quarters == 1 {
                     for (x, &v) in xs.clone().zip(src) {
@@ -376,9 +568,5 @@ pub(crate) fn turn(
             }
         }
     }
-    idn_open_protocol::shq::Plane {
-        width: h,
-        height: w,
-        data: out,
-    }
+    out
 }

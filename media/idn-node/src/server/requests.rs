@@ -72,6 +72,9 @@ const REQUESTS: &[Request] = &[
     // A program's own folders for the machine's cloud backup (idn-site-manager.md
     // §SM.8.2). (Copied with the Node's rights, to where the site's backup goes.)
     Request { name: "folders", access: Approved, run: NodeCore::req_folders },
+    // What a backup's destination holds, and a restore from it onto this machine, with no
+    // site needed (idn-site-manager.md §SM.8.2). (Into folders the Node may write.)
+    Request { name: "restore", access: Approved, run: NodeCore::req_restore },
     // The offline desk on a recording, here or on a machine of the site (§N.49).
     Request { name: "offline_desk", access: Approved, run: NodeCore::req_offline_desk },
     // The machine, its identity and its site.
@@ -275,6 +278,20 @@ impl NodeCore {
         let told = idn_open_protocol::node::folders::from_element(rq.m);
         match self.cloud().told(told) {
             Ok(()) => rq.ok(),
+            Err(e) => rq.error("bad", &e),
+        }
+    }
+
+    /// What a backup's destination holds and a restore from it (`<restore json="{op, …}"/>`
+    /// → `<ok json="…"/>`, [`crate::cloud::CloudCopy::here_asked`]).
+    fn req_restore(&self, rq: &Req<'_>) -> Element {
+        // (What it holds is not said again in an error: a sign-in is in it.)
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(rq.m.attr("json").unwrap_or(""))
+        else {
+            return rq.error("bad", "json: not JSON");
+        };
+        match self.cloud().here_asked(&v, self.in_site()) {
+            Ok(r) => rq.ok().with_attr("json", &r.to_string()),
             Err(e) => rq.error("bad", &e),
         }
     }
@@ -792,6 +809,7 @@ mod tests {
             "panel_unlock",
             "receiver_floor",
             "receiver_latency",
+            "restore",
             "route",
             "routes",
             "sas",

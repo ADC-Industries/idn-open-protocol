@@ -1,22 +1,32 @@
 //! A destination reached through a running rclone, as a place ([`RclonePlace`]): the kinds
 //! IDN doesn't reach by its own code (an SMB share, Google Drive, any other rclone remote).
 //!
-//! Its files are listed, read, checked and its folders removed by rclone's remote-control
-//! API; no file is put or moved through here (a copy to these destinations is made by
-//! rclone's own sync), so those calls are refused. Each call that reaches the remote runs
-//! as rclone's job, looked at every few hundred milliseconds: a stop is seen within a tenth
-//! of a second, and the job told to stop.
+//! Everything is done by rclone's remote-control API, one file or one listing a call: its
+//! speed limit holds for what is sent and read. Each call that reaches the remote runs as
+//! rclone's job, looked at every few hundred milliseconds: a stop is seen within a tenth of a
+//! second, and the job told to stop. A move that has begun is let end first
+//! ([`MOVE_GRACE`]): whether one cut short was made couldn't be told.
+//!
+//! A file is sent under a name of its own ending in [`PARTIAL`] and then moved to its own,
+//! whatever rclone does for the remote by itself. One left there by a stop is the next
+//! copy's to remove. A remote that neither moves nor copies a file by itself is sent a new one
+//! under its own name: when that fails or is stopped, what came of it is removed again
+//! ([`RclonePlace::remove_short`]); only a program killed meanwhile leaves it there, until the
+//! next copy.
 
-use super::{Entry, PassedOver, Place, PutAs, Sums, Trouble, reworded, stopped, told, top_kept};
+use super::{
+    Entry, PARTIAL, PassedOver, Place, PutAs, REPLACING, Space, Sums, Trouble, reworded, stopped,
+    swap, temp_path, told, top_kept,
+};
 use crate::path::{is_path, split};
 use crate::{Rclone, Remote, rc};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The first wait before a job is looked at; each wait after is twice the one before.
 const LOOK_FIRST: Duration = Duration::from_millis(20);
@@ -26,13 +36,25 @@ const LOOK_MOST: Duration = Duration::from_millis(500);
 const STOP_STEP: Duration = Duration::from_millis(100);
 /// The longest [`Place::reach`] waits for the remote's answer to one look.
 const REACH_WAIT: Duration = Duration::from_secs(120);
+/// How long after a stop a move that has begun, or the removal of a file cut short, may still
+/// take.
+const MOVE_GRACE: Duration = Duration::from_secs(5);
+/// Files sent or moved at once: as many as rclone's own sync sends when not told.
+const AT_ONCE: usize = 4;
+/// The coarsest file times taken for a file's own (nanoseconds, as rclone gives a remote's
+/// precision; a remote that keeps none has one of a hundred years).
+const TIMES_WITHIN: i64 = 1_000_000_000;
+/// What nobody stops.
+static NEVER: AtomicBool = AtomicBool::new(false);
 /// The bytes given to a read's sink at a time.
 const CHUNK: usize = 256 * 1024;
 /// What a file fetched into the temporary folder is named, before its number.
 const FETCHED: &str = "reading";
+/// What a file sent by way of the temporary folder is named there, before its number.
+const SENDING: &str = "sending";
 
 /// What a place calls rclone with (its remote-control API): [`Rclone`], or a stand-in.
-pub trait Calls: Sync {
+pub trait Calls: Send + Sync {
     /// `method` with `params`: its answer, or its error (of kind
     /// [`io::ErrorKind::NotFound`] when what was named isn't there).
     fn call(&self, method: &str, params: &Value) -> io::Result<Value>;
@@ -44,20 +66,63 @@ impl Calls for Rclone {
     }
 }
 
+/// What a place calls rclone through: lent to it, or shared with it.
+enum Caller<'a> {
+    Lent(&'a dyn Calls),
+    Shared(Arc<dyn Calls>),
+}
+
+impl<'a> std::ops::Deref for Caller<'a> {
+    type Target = dyn Calls + 'a;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Caller::Lent(r) => *r,
+            Caller::Shared(r) => &**r,
+        }
+    }
+}
+
+/// What stops a place's calls: lent to it, or shared with it.
+enum Stop<'a> {
+    Lent(&'a AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl std::ops::Deref for Stop<'_> {
+    type Target = AtomicBool;
+    fn deref(&self) -> &AtomicBool {
+        match self {
+            Stop::Lent(s) => s,
+            Stop::Shared(s) => s,
+        }
+    }
+}
+
 /// A remote reached through rclone ([`Calls`]), each of its jobs ended when `stop` is set.
 pub struct RclonePlace<'a> {
-    r: &'a dyn Calls,
+    r: Caller<'a>,
     remote: Remote,
-    /// Where a file is fetched to before it is read (made when missing; the caller
-    /// removes it when done).
+    /// Where a file is fetched to before it is read, and one is sent from whose name rclone
+    /// would take for another (made when missing; the caller removes it when done).
     temp: PathBuf,
-    stop: &'a AtomicBool,
-    /// The number the next file fetched is named with: two reads at once never share
-    /// a file.
+    stop: Stop<'a>,
+    /// The number the next file there is named with: two at once never share one.
     next: AtomicU64,
-    /// The kind of hash the remote keeps for its files, when it keeps one cheaply: asked
-    /// for once.
-    kept: OnceLock<Option<String>>,
+    /// What rclone says the remote is and can do (null when it didn't): asked for once.
+    info: OnceLock<Value>,
+}
+
+impl RclonePlace<'static> {
+    /// [`RclonePlace::new`] owning its share of `r` and `stop`: it lives as long as its
+    /// holder keeps it.
+    pub fn shared(
+        r: Arc<dyn Calls>,
+        remote: &Remote,
+        temp: &Path,
+        stop: Arc<AtomicBool>,
+    ) -> RclonePlace<'static> {
+        RclonePlace::by(Caller::Shared(r), remote, temp, Stop::Shared(stop))
+    }
 }
 
 impl<'a> RclonePlace<'a> {
@@ -69,13 +134,17 @@ impl<'a> RclonePlace<'a> {
         temp: &Path,
         stop: &'a AtomicBool,
     ) -> RclonePlace<'a> {
+        RclonePlace::by(Caller::Lent(r), remote, temp, Stop::Lent(stop))
+    }
+
+    fn by(r: Caller<'a>, remote: &Remote, temp: &Path, stop: Stop<'a>) -> RclonePlace<'a> {
         RclonePlace {
             r,
             remote: remote.clone(),
             temp: temp.to_owned(),
             stop,
             next: AtomicU64::new(0),
-            kept: OnceLock::new(),
+            info: OnceLock::new(),
         }
     }
 
@@ -103,10 +172,52 @@ impl<'a> RclonePlace<'a> {
     fn job_watched(
         &self,
         method: &str,
-        mut params: Value,
+        params: Value,
         look: &mut dyn FnMut(&str) -> io::Result<()>,
     ) -> io::Result<Value> {
-        if self.stop.load(Ordering::Relaxed) {
+        self.job_until(&self.stop, method, params, look)
+    }
+
+    /// [`RclonePlace::job_watched`], stopped by `stop` instead of the place's own.
+    fn job_until(
+        &self,
+        stop: &AtomicBool,
+        method: &str,
+        params: Value,
+        look: &mut dyn FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Value> {
+        self.job_known(stop, method, params, &mut None, look)
+    }
+
+    /// `method` run as a job a stop doesn't end before [`MOVE_GRACE`] has passed since it was
+    /// seen; `begun` as [`RclonePlace::job_known`]'s.
+    fn job_through(
+        &self,
+        method: &str,
+        params: Value,
+        begun: &mut Option<u64>,
+    ) -> io::Result<Value> {
+        let mut since: Option<Instant> = None;
+        self.job_known(&NEVER, method, params, begun, &mut |_| {
+            if self.stop.load(Ordering::Relaxed)
+                && since.get_or_insert_with(Instant::now).elapsed() >= MOVE_GRACE
+            {
+                return Err(stopped());
+            }
+            Ok(())
+        })
+    }
+
+    /// [`RclonePlace::job_until`], `begun` given the job's number once it has one.
+    fn job_known(
+        &self,
+        stop: &AtomicBool,
+        method: &str,
+        mut params: Value,
+        begun: &mut Option<u64>,
+        look: &mut dyn FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<Value> {
+        if stop.load(Ordering::Relaxed) {
             return Err(stopped());
         }
         params["_async"] = json!(true);
@@ -117,6 +228,7 @@ impl<'a> RclonePlace<'a> {
                     .hide(&format!("rclone {method}: no job: {started}")),
             )
         })?;
+        *begun = Some(id);
         let group = format!("job/{id}");
         let forget = || {
             let _ = self
@@ -125,7 +237,7 @@ impl<'a> RclonePlace<'a> {
         };
         let mut wait = LOOK_FIRST;
         loop {
-            let looked = if wait_unless_stopped(wait, self.stop) {
+            let looked = if wait_unless_stopped(wait, stop) {
                 look(&group)
             } else {
                 Err(stopped())
@@ -234,26 +346,154 @@ impl<'a> RclonePlace<'a> {
         }
     }
 
-    /// The kind of hash the remote keeps for its files under `dir`, if it keeps one
-    /// cheaply.
-    fn kept_kind(&self, dir: &str) -> Option<&str> {
-        self.kept
-            .get_or_init(|| {
-                self.r
-                    .call("operations/fsinfo", &json!({ "fs": self.remote.fs(dir) }))
-                    .ok()
-                    .and_then(|i| rc::pick_hash(&i))
-            })
-            .as_deref()
+    /// What rclone says of the remote (its `operations/fsinfo`), asked of the folder `dir`.
+    fn info(&self, dir: &str) -> &Value {
+        self.info.get_or_init(|| {
+            self.r
+                .call("operations/fsinfo", &json!({ "fs": self.remote.fs(dir) }))
+                .unwrap_or_default()
+        })
+    }
+
+    /// What `operations/stat` is asked with for the file at `path`.
+    fn stat_of(&self, path: &str) -> Value {
+        let (dir, name) = split(path);
+        json!({"fs": self.remote.fs(dir), "remote": name,
+            "opt": {"noMimeType": true, "noModTime": true}})
+    }
+
+    /// Whether the remote moves a file by itself, or copies one, with no bytes passing
+    /// through here (taken to when rclone doesn't say).
+    fn moves(&self) -> bool {
+        let can = &self.info("")["Features"];
+        can["Move"] != false || can["Copy"] != false
+    }
+
+    /// What a job that failed or was stopped (`begun`, when it got that far) left of a file at
+    /// `path`, where none was before it, removed: a short file under a real name would be
+    /// taken for the whole one. After a stop too. One that can't be removed is logged, and is
+    /// the next copy's to replace.
+    fn remove_short(&self, path: &str, begun: Option<u64>) {
+        // (rclone may still be ending the job: what it leaves is there only then.)
+        if let Some(id) = begun {
+            let ending = || {
+                let status = self.r.call("job/status", &json!({ "jobid": id }));
+                status.is_ok_and(|s| s["finished"] != true)
+            };
+            let since = Instant::now();
+            while since.elapsed() < MOVE_GRACE && ending() {
+                std::thread::sleep(STOP_STEP);
+            }
+        }
+        let params = json!({"fs": self.remote.fs(""), "remote": path});
+        match self.job_through("operations/deletefile", params, &mut None) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                idn_open_protocol::log::log(&format!(
+                    "copies: {path}: cut short, and what came of it can't be removed: {e}"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    /// The file `from` sent to `path` as it is, not by way of another name: one cut short
+    /// may leave part of itself there. `begun` as [`RclonePlace::job_known`]'s.
+    fn send(
+        &self,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        begun: &mut Option<u64>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let size = std::fs::metadata(from)?.len();
+        let plain = as_rclone_takes(from).is_some();
+        let here = if plain {
+            from.to_owned()
+        } else {
+            self.stand_in(from, with.modified)?
+        };
+        let (dir, name) = (here.parent(), here.file_name());
+        let params = json!({
+            "srcFs": dir.unwrap_or(Path::new("")).to_string_lossy(),
+            "srcRemote": name.unwrap_or_default().to_string_lossy(),
+            // (The remote's top and the whole path, as everywhere a file is written: rclone
+            // keeps one view of the remote's folders for all of them.)
+            "dstFs": self.remote.fs(""), "dstRemote": path,
+            "_config": {"Inplace": true}});
+        let method = "operations/copyfile";
+        let sent = self.job_known(&self.stop, method, params, begun, &mut |group| {
+            // (What it has so far; not known now: as none, and asked at the next look.)
+            let bytes = self
+                .r
+                .call("core/stats", &json!({ "group": group }))
+                .ok()
+                .and_then(|s| s["bytes"].as_u64())
+                .unwrap_or(0);
+            if moved(bytes.min(size), size) {
+                Ok(())
+            } else {
+                Err(stopped())
+            }
+        });
+        if !plain {
+            remove_left(&here);
+        }
+        sent?;
+        if moved(size, size) {
+            Ok(())
+        } else {
+            Err(stopped())
+        }
+    }
+
+    /// The file `from`, whose path rclone would take for another, under a plain name in the
+    /// temporary folder: a second name of it, or else a copy.
+    fn stand_in(&self, from: &Path, modified: Option<u64>) -> io::Result<PathBuf> {
+        std::fs::create_dir_all(&self.temp)?;
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let here = self.temp.join(format!("{SENDING}-{n}"));
+        // (One left by a program that was killed.)
+        let _ = std::fs::remove_file(&here);
+        if std::fs::hard_link(from, &here).is_err() {
+            std::fs::copy(from, &here)?;
+            if let Some(m) = modified {
+                let f = File::options().write(true).open(&here)?;
+                f.set_modified(UNIX_EPOCH + Duration::from_secs(m))?;
+            }
+        }
+        Ok(here)
+    }
+
+    /// The file `from` sent under the name `new`, which is removed again when that fails
+    /// (not after a stop: it is the next copy's to remove).
+    fn send_as(
+        &self,
+        new: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let sent = self.send(new, from, with, &mut None, moved);
+        sent.inspect_err(|e| {
+            if super::trouble(e) != Trouble::Stopped {
+                let _ = self.remove(new);
+            }
+        })
     }
 }
 
-/// What a write is refused with.
-fn read_only() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "only read through here (a copy to this destination is made by rclone's own sync)",
-    )
+/// The size of the file rclone's `operations/stat` was asked for; `None`: there is none.
+fn stat_size(answer: io::Result<Value>) -> io::Result<Option<u64>> {
+    match answer {
+        Ok(v) if v["item"].is_object() && v["item"]["IsDir"] != true => {
+            let size = v["item"]["Size"].as_i64().filter(|s| *s > 0).unwrap_or(0);
+            Ok(Some(size as u64))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The refusal of `path`, which is none.
@@ -501,38 +741,101 @@ impl Place for RclonePlace<'_> {
     }
 
     fn size(&self, path: &str) -> io::Result<Option<u64>> {
-        let (dir, name) = split(file(path)?);
-        match self.job(
-            "operations/stat",
-            json!({"fs": self.remote.fs(dir), "remote": name,
-                "opt": {"noMimeType": true, "noModTime": true}}),
-        ) {
-            Ok(v) if v["item"].is_object() && v["item"]["IsDir"] != true => {
-                let size = v["item"]["Size"].as_i64().filter(|s| *s > 0).unwrap_or(0);
-                Ok(Some(size as u64))
-            }
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        stat_size(self.job("operations/stat", self.stat_of(file(path)?)))
+    }
+
+    /// (Its time is the file's own, which rclone gives it. A remote that moves no file by
+    /// itself is sent a new one under its own name at once.)
+    fn put(
+        &self,
+        path: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let path = file(path)?;
+        if !self.moves() && self.size(path)?.is_none() {
+            let mut begun = None;
+            let sent = self.send(path, from, with, &mut begun, moved);
+            return sent.inspect_err(|_| self.remove_short(path, begun));
+        }
+        let new = temp_path(path, PARTIAL);
+        self.send_as(&new, from, with, moved)?;
+        self.rename(&new, path).inspect_err(|_| {
+            let _ = self.remove(&new);
+        })
+    }
+
+    fn replace(
+        &self,
+        path: &str,
+        keep: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let (path, keep) = (file(path)?, file(keep)?);
+        let new = temp_path(path, REPLACING);
+        self.send_as(&new, from, with, moved)?;
+        swap(self, &new, path, keep)
+    }
+
+    /// (Made after a stop too, and let end for [`MOVE_GRACE`]: a file is never left between
+    /// two names by it. A remote that moves no file by itself has it sent anew by rclone: one
+    /// cut short where no file was is removed again, the file still being at `from`.)
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (file(from)?, file(to)?);
+        let there = |path: &str| {
+            stat_size(self.job_through("operations/stat", self.stat_of(path), &mut None))
+        };
+        let fresh = !self.moves() && there(to).is_ok_and(|n| n.is_none());
+        let top = self.remote.fs("");
+        let params = json!({"srcFs": top, "srcRemote": from, "dstFs": top, "dstRemote": to});
+        let mut begun = None;
+        self.job_through("operations/movefile", params, &mut begun)
+            .map(drop)
+            .inspect_err(|_| {
+                if fresh && there(from).is_ok_and(|n| n.is_some()) {
+                    self.remove_short(to, begun);
+                }
+            })
+    }
+
+    /// (Asked before it begins only.)
+    fn rename_unless(
+        &self,
+        from: &str,
+        to: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        if self.stop.load(Ordering::Relaxed) || stop() {
+            return Err(stopped());
+        }
+        self.rename(from, to)
+    }
+
+    fn remove(&self, path: &str) -> io::Result<()> {
+        let params = json!({"fs": self.remote.fs(""), "remote": file(path)?});
+        match self.job("operations/deletefile", params) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
     }
 
-    fn put(
-        &self,
-        _path: &str,
-        _from: &Path,
-        _with: PutAs<'_>,
-        _moved: &mut dyn FnMut(u64, u64) -> bool,
-    ) -> io::Result<()> {
-        Err(read_only())
+    fn tidy(&self, dir: &str, stop: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        let params = json!({"fs": self.remote.fs(folder(dir)?), "remote": "", "leaveRoot": true});
+        self.job_watched("operations/rmdirs", params, &mut |_| {
+            if stop() { Err(stopped()) } else { Ok(()) }
+        })
+        .map(drop)
     }
 
-    fn rename(&self, _from: &str, _to: &str) -> io::Result<()> {
-        Err(read_only())
+    fn at_once(&self) -> usize {
+        AT_ONCE
     }
 
-    fn remove(&self, _path: &str) -> io::Result<()> {
-        Err(read_only())
+    fn ignores_case(&self) -> bool {
+        self.info("")["Features"]["CaseInsensitive"] == true
     }
 
     fn remove_all(&self, dir: &str) -> io::Result<()> {
@@ -574,9 +877,26 @@ impl Place for RclonePlace<'_> {
         out
     }
 
-    /// (rclone gives a file's own time for a share and for Drive.)
+    /// (A share and Drive do; another remote as rclone says.)
     fn keeps_times(&self) -> bool {
-        true
+        self.info("")["Precision"]
+            .as_i64()
+            .is_none_or(|p| p <= TIMES_WITHIN)
+    }
+
+    /// (rclone's `operations/about`: a remote that has no such question can't tell.)
+    fn space(&self) -> io::Result<Option<Space>> {
+        let v = match self.job("operations/about", json!({ "fs": self.remote.fs("") })) {
+            Ok(v) => v,
+            Err(e) if e.to_string().contains("doesn't support about") => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let space = Space {
+            used: v["used"].as_u64(),
+            free: v["free"].as_u64(),
+            total: v["total"].as_u64(),
+        };
+        Ok(Some(space).filter(|s| *s != Space::default()))
     }
 
     /// (Fetched by rclone into the file's own folder, so a large one takes its room once,
@@ -635,13 +955,14 @@ impl Place for RclonePlace<'_> {
 
     fn kept_sums(&self, dir: &str) -> io::Result<Option<(String, Sums)>> {
         let dir = folder(dir)?;
-        let Some(kind) = self.kept_kind(dir) else {
+        let Some(kind) = rc::pick_hash(self.info(dir)) else {
             return Ok(None);
         };
         let opt = json!({"recurse": true, "filesOnly": true, "noMimeType": true,
             "noModTime": true, "showHash": true, "hashTypes": [kind]});
         let list = self.list(dir, opt)?.unwrap_or_default();
-        Ok(Some((kind.to_owned(), listed_sums(&list, kind))))
+        let sums = listed_sums(&list, &kind);
+        Ok(Some((kind, sums)))
     }
 
     fn read_sums(&self, dir: &str, kind: &str) -> io::Result<Option<Sums>> {
@@ -658,8 +979,6 @@ mod tests {
     use super::*;
     use crate::testing::{Stand, rfc3339_east};
     use idn_common::testing::TempDir;
-    use std::sync::Arc;
-    use std::time::UNIX_EPOCH;
 
     fn put(root: &Path, path: &str, data: &[u8], modified: u64) {
         let p = root.join(path);
@@ -748,6 +1067,35 @@ mod tests {
         let l = listed_sums(l.as_array().unwrap(), "sha1");
         assert_eq!(l.len(), 1);
         assert_eq!(l["a.mp4"], "aa");
+    }
+
+    #[test]
+    fn one_that_owns_its_rclone_and_the_room_it_tells() {
+        let d = TempDir::new("place-rclone-shared");
+        let root = d.join("remote");
+        a_copy(&root);
+        let open = |about: Option<Value>| -> Box<dyn Place> {
+            let r = Arc::new(Stand {
+                about,
+                ..Stand::default()
+            });
+            let stop = Arc::new(AtomicBool::new(false));
+            Box::new(RclonePlace::shared(r, &remote(&root), &d.join("tmp"), stop))
+        };
+        // Only what the remote says; what it leaves out isn't 0.
+        let p = open(Some(json!({"total": 100, "used": 30, "trashed": 4})));
+        p.reach("IDN").unwrap();
+        assert_eq!(
+            p.space().unwrap(),
+            Some(Space {
+                used: Some(30),
+                free: None,
+                total: Some(100),
+            })
+        );
+        assert_eq!(open(Some(json!({}))).space().unwrap(), None);
+        // (One that has no such question.)
+        assert_eq!(open(None).space().unwrap(), None);
     }
 
     #[test]
@@ -971,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn files_arent_written_and_folders_are_removed() {
+    fn files_are_put_moved_and_removed_one_at_a_time() {
         let d = TempDir::new("place-rclone-write");
         let root = d.join("remote");
         a_copy(&root);
@@ -979,19 +1327,10 @@ mod tests {
         let stop = AtomicBool::new(false);
         let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
         let from = root.join("IDN/media/box/current/intro.mp4");
-        let unsupported = |e: io::Result<()>| e.unwrap_err().kind() == io::ErrorKind::Unsupported;
-        assert!(unsupported(p.put(
-            "x/intro.mp4",
-            &from,
-            PutAs::default(),
-            &mut |_, _| true
-        )));
-        assert!(unsupported(
-            p.rename("IDN/media/box/current/intro.mp4", "IDN/x.mp4")
-        ));
-        assert!(unsupported(p.remove("IDN/media/box/current/intro.mp4")));
+        let body = |path: &str| std::fs::read(root.join(path)).ok();
         // Never the top, nor what isn't a path.
         for bad in ["", "/", "IDN/../.."] {
+            assert!(p.remove(bad).is_err() && p.rename("IDN", bad).is_err());
             let e = p.remove_all(bad).unwrap_err();
             assert_eq!(super::super::trouble(&e), Trouble::BadPath, "{bad:?}");
         }
@@ -1002,6 +1341,139 @@ mod tests {
         p.remove_all("IDN/media/box/removed").unwrap();
         assert_eq!(p.folders("IDN/media/box").unwrap(), ["current"]);
         assert!(from.exists());
+        // A file sent under a name of its own, then given its own; its time with it. One
+        // whose name rclone would take for another goes by way of the temporary folder.
+        put(&d, "src/new.txt", b"new", JAN2);
+        put(&d, "src/f\u{ff0f}r.txt", b"far", JAN2);
+        let mut told = (0, 0);
+        for (name, text) in [("new.txt", &b"new"[..]), ("f\u{ff0f}r.txt", b"far")] {
+            let to = format!("x/{name}");
+            let here = d.join("src").join(name);
+            p.put(&to, &here, PutAs::default(), &mut |n, of| {
+                told = (n, of);
+                true
+            })
+            .unwrap();
+            assert_eq!((body(&to).as_deref(), told), (Some(text), (3, 3)));
+        }
+        assert!(
+            all_files(&p, "x")
+                .unwrap()
+                .iter()
+                .all(|e| e.modified == JAN2)
+        );
+        assert_eq!(std::fs::read_dir(d.join("tmp")).unwrap().count(), 0);
+        let calls = r.calls();
+        let sent: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "operations/copyfile")
+            .map(|(_, p)| &p["dstRemote"])
+            .collect();
+        assert!(sent.iter().all(|n| n.as_str().unwrap().ends_with(PARTIAL)));
+        // One in the place of another, which is kept.
+        put(&d, "src/new.txt", b"newer", JAN2 + 9);
+        let here = d.join("src/new.txt");
+        let with = PutAs::default();
+        p.replace("x/new.txt", "old/1/new.txt", &here, with, &mut |_, _| true)
+            .unwrap();
+        assert_eq!(body("x/new.txt").as_deref(), Some(&b"newer"[..]));
+        assert_eq!(body("old/1/new.txt").as_deref(), Some(&b"new"[..]));
+        // Moved and removed; one already gone is no error to remove. The folder left empty
+        // goes when asked for.
+        p.rename("old/1/new.txt", "y/new.txt").unwrap();
+        p.remove("y/new.txt").unwrap();
+        p.remove("y/new.txt").unwrap();
+        let e = p.rename("y/new.txt", "y/b").unwrap_err();
+        assert_eq!(super::super::trouble(&e), Trouble::NotThere);
+        p.tidy("old", &mut || false).unwrap();
+        assert!(root.join("old").is_dir() && !root.join("old/1").exists());
+        assert_eq!(all_files(&p, "x").unwrap().len(), 2);
+        // A file here that is gone.
+        let e = p.put("x/z", &d.join("src/none"), with, &mut |_, _| true);
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn what_a_remote_can_do_is_as_rclone_says() {
+        let d = TempDir::new("place-rclone-info");
+        let root = d.join("remote");
+        std::fs::create_dir_all(&root).unwrap();
+        put(&d, "src/a", b"a", JAN2);
+        let stop = AtomicBool::new(false);
+        let r = Stand {
+            info: Some(json!({"Precision": 3_153_600_000_000_000_000i64,
+                "Features": {"Move": false, "Copy": false, "CaseInsensitive": true}})),
+            ..Default::default()
+        };
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        assert!(!p.keeps_times() && p.ignores_case());
+        // No moves: a new file goes to its own name at once.
+        let mut go_on = |_: u64, _: u64| true;
+        p.put("a", &d.join("src/a"), PutAs::default(), &mut go_on)
+            .unwrap();
+        assert!(!r.methods().iter().any(|m| m == "operations/movefile"));
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"a");
+        let r = Stand {
+            info: Some(json!({"Precision": 100, "Features": {"Move": true}})),
+            ..Default::default()
+        };
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        assert!(p.keeps_times() && !p.ignores_case() && p.moves());
+    }
+
+    /// A remote that neither moves nor copies a file by itself: one cut short under its real
+    /// name is removed again, by an error, a stop and a move alike.
+    #[test]
+    fn no_short_file_stays_under_a_real_name() {
+        let d = TempDir::new("place-rclone-short");
+        let root = d.join("remote");
+        put(&root, "had", b"had it", JAN2);
+        put(&d, "src/a", b"all of it", JAN2);
+        let from = d.join("src/a");
+        let no_moves = || Some(json!({"Precision": 1, "Features": {"Move": false, "Copy": false}}));
+        let stop = AtomicBool::new(false);
+        let with = PutAs::default();
+        let body = |path: &str| std::fs::read(root.join(path)).ok();
+        // The connection lost part-way, by a send or a move.
+        let at = root.clone();
+        let r = Stand {
+            info: no_moves(),
+            fails: Some(Box::new(move |method: &str, p: &Value| {
+                if !matches!(method, "operations/copyfile" | "operations/movefile") {
+                    return None;
+                }
+                let to = at.join(p["dstRemote"].as_str().unwrap());
+                if !to.exists() {
+                    std::fs::write(to, b"all").unwrap();
+                }
+                Some("connection lost".into())
+            })),
+            ..Default::default()
+        };
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        let e = p.put("a", &from, with, &mut |_, _| true).unwrap_err();
+        assert!(e.to_string().contains("connection lost"), "{e}");
+        assert_eq!(body("a"), None);
+        assert!(p.rename("had", "moved").is_err());
+        assert_eq!(body("moved"), None);
+        assert_eq!(body("had").as_deref(), Some(&b"had it"[..]));
+        // One that was there before is never removed for it.
+        put(&root, "other", b"other", JAN2);
+        assert!(p.rename("had", "other").is_err());
+        assert_eq!(body("other").as_deref(), Some(&b"other"[..]));
+        // Stopped: removed all the same.
+        let r = Stand {
+            info: no_moves(),
+            ..Default::default()
+        };
+        let p = RclonePlace::new(&r, &remote(&root), &d.join("tmp"), &stop);
+        let e = p.put("a", &from, with, &mut |_, _| {
+            stop.store(true, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(super::super::trouble(&e.unwrap_err()), Trouble::Stopped);
+        assert!(r.methods().iter().any(|m| m == "operations/deletefile"));
+        assert_eq!(body("a"), None);
     }
 
     #[test]

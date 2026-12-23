@@ -26,6 +26,105 @@ fn dir(name: &str) -> idn_common::testing::TempDir {
     idn_common::testing::TempDir::new(&format!("mixer-rec-{name}"))
 }
 
+/// Samples that never came (blocks the clock skipped) are silence in the recording, where
+/// they were lost: what follows stays in time, the place a marker goes counts them, and
+/// the status says how much was filled. Nothing is owed before the first block.
+#[test]
+fn lost_blocks_are_silence_in_the_recording() {
+    let root = dir("lost");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let rec = Recorder::start(&root, Some("Gap"), tracks, 48_000, 96).unwrap();
+    let block = vec![vec![0.25f32; 96]];
+    rec.lost(960);
+    rec.push(&block);
+    assert_eq!(rec.position(), 96, "nothing owed before the first block");
+    // More than the writer's piece of silence at once, and not a multiple of it.
+    rec.lost(10_000);
+    rec.push(&block);
+    assert_eq!(rec.position(), 96 + 10_000 + 96);
+    let st = rec.stop();
+    assert_eq!(st["seconds"].as_f64().unwrap(), 10_192.0 / 48_000.0);
+    assert_eq!(st["silence_s"].as_f64().unwrap(), 10_000.0 / 48_000.0);
+    let mut w = WavIn::open(&root.join("Gap").join("01 Lead.wav")).unwrap();
+    assert_eq!(w.frames, 10_192);
+    let mut out = vec![Vec::new()];
+    w.read(10_192, &mut out).unwrap();
+    assert!(out[0][..96].iter().all(|v| *v == 0.25));
+    assert!(out[0][96..10_096].iter().all(|v| *v == 0.0));
+    assert!(out[0][10_096..].iter().all(|v| *v == 0.25));
+}
+
+/// Samples lost after the last block, before the stop, are silence at the recording's end,
+/// counted as any others.
+#[test]
+fn samples_lost_before_the_stop_are_written() {
+    let root = dir("lost-end");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let rec = Recorder::start(&root, Some("End"), tracks, 48_000, 96).unwrap();
+    rec.push(&[vec![0.25f32; 96]]);
+    rec.lost(5000);
+    let st = rec.stop();
+    assert_eq!(st["error"], Value::Null);
+    assert_eq!(st["seconds"].as_f64().unwrap(), 5096.0 / 48_000.0);
+    assert_eq!(st["silence_s"].as_f64().unwrap(), 5000.0 / 48_000.0);
+    let mut w = WavIn::open(&root.join("End").join("01 Lead.wav")).unwrap();
+    assert_eq!(w.frames, 5096);
+    let mut out = vec![Vec::new()];
+    w.read(5096, &mut out).unwrap();
+    assert!(out[0][..96].iter().all(|v| *v == 0.25));
+    assert!(out[0][96..].iter().all(|v| *v == 0.0));
+}
+
+/// A gap as long as the most silence written for one is filled; a longer one (a machine
+/// that slept for hours) ends the recording where it was, saying why, with none of it
+/// written and nothing taken after it.
+#[test]
+fn a_gap_too_long_ends_the_recording() {
+    let root = dir("gap");
+    let tracks = vec![Track {
+        input: 0,
+        channel: 1,
+        name: "Lead".into(),
+    }];
+    let setup = Setup {
+        gap_max_s: Some(1),
+        ..Default::default()
+    };
+    let rec = Recorder::start_with(&root, Some("Slept"), tracks, 48_000, 96, &setup).unwrap();
+    let block = [vec![0.25f32; 96]];
+    rec.push(&block);
+    rec.lost(48_000);
+    rec.push(&block);
+    assert_eq!(rec.error(), None);
+    // (In two parts: one gap all the same.)
+    rec.lost(40_000);
+    rec.lost(3 * 3600 * 48_000);
+    let e = rec.error().expect("ended");
+    assert!(e.contains("record_gap_max_s"), "{e}");
+    rec.push(&block);
+    rec.lost(10);
+    let at = 96 + 48_000 + 96;
+    assert_eq!(rec.position(), at);
+    // The writer ends by itself, the files' headers written.
+    idn_common::testing::wait_for("the writer's end", Duration::from_secs(20), || {
+        rec.ended.load(std::sync::atomic::Ordering::Acquire)
+    });
+    let st = rec.stop();
+    assert_eq!(st["error"], e);
+    assert_eq!(st["seconds"].as_f64().unwrap(), at as f64 / 48_000.0);
+    assert_eq!(st["silence_s"], 1.0);
+    let w = WavIn::open(&root.join("Slept").join("01 Lead.wav")).unwrap();
+    assert_eq!(w.frames, at);
+}
+
 /// Recorded tracks read back as they went in; the session maps them to their inputs;
 /// a soundcheck plays them in order, locates, loops.
 #[test]

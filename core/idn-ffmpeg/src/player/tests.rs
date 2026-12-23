@@ -466,8 +466,8 @@ fn a_file_is_described_as_its_pictures_are() {
     use idn_open_protocol::color::{ColorConfig, Matrix, Primaries, Transfer};
     let of = |d: &Description| {
         let mut c = ColorConfig::default();
-        let bits = describe(d, &mut c);
-        (c.matrix, c.transfer, c.primaries, bits)
+        describe(d, &mut c);
+        (c.matrix, c.transfer, c.primaries, sent_bits(d.format, true))
     };
     let unsaid = Description {
         format: F::AV_PIX_FMT_YUV420P,
@@ -512,4 +512,319 @@ fn a_file_is_described_as_its_pictures_are() {
     assert_eq!(of(&nothing), sdr(Matrix::Bt709));
     assert_eq!(of(&or_stream(hdr, &nothing)), hdr_is);
     assert_eq!(of(&or_stream(nothing, &hdr)), hdr_is);
+}
+
+/// The bits a file's pictures go out with: its own 8, 10 for 10 and more, and 8 with the
+/// setting off, with alpha and from RGB.
+#[test]
+fn each_file_goes_out_in_its_own_bits() {
+    use ff::AVPixelFormat::*;
+    for (format, bits) in [
+        (AV_PIX_FMT_YUV420P, 8),
+        (AV_PIX_FMT_NV12, 8),
+        (AV_PIX_FMT_YUVJ420P, 8),
+        (AV_PIX_FMT_YUV420P9LE, 8),
+        (AV_PIX_FMT_YUV420P10LE, 10),
+        (AV_PIX_FMT_P010LE, 10),
+        (AV_PIX_FMT_YUV422P10LE, 10),
+        (AV_PIX_FMT_YUV444P10LE, 10),
+        (AV_PIX_FMT_YUV422P12LE, 10),
+        (AV_PIX_FMT_YUV444P12LE, 10),
+        (AV_PIX_FMT_YUVA444P10LE, 8),
+        (AV_PIX_FMT_YUVA444P12LE, 8),
+        (AV_PIX_FMT_GBRP10LE, 8),
+        (AV_PIX_FMT_RGB48LE, 8),
+        (AV_PIX_FMT_NONE, 8),
+    ] {
+        assert_eq!(sent_bits(format, true), bits, "{format:?}");
+        assert_eq!(sent_bits(format, false), 8, "{format:?}, 10 bits off");
+    }
+}
+
+/// A `w` × `h` picture of `format` (16-bit samples), each plane filled with its value.
+fn deep_picture(w: usize, h: usize, format: ff::AVPixelFormat, values: &[u16]) -> Frame {
+    use ff::AVPixelFormat::*;
+    let f = Frame::alloc(w, h, format).unwrap();
+    let ch = match format {
+        AV_PIX_FMT_P010LE | AV_PIX_FMT_YUV420P10LE | AV_PIX_FMT_YUV420P12LE => h.div_ceil(2),
+        _ => h,
+    };
+    let cw = match format {
+        AV_PIX_FMT_YUV444P10LE | AV_PIX_FMT_YUVA444P10LE => w,
+        _ => w.div_ceil(2),
+    };
+    let nv = format == AV_PIX_FMT_P010LE;
+    let planes = if nv { 2 } else { values.len() };
+    for i in 0..planes {
+        let (p, stride) = f.plane(i);
+        let (pw, ph) = match i {
+            0 | 3 => (w, h),
+            _ if nv => (2 * cw, ch),
+            _ => (cw, ch),
+        };
+        for r in 0..ph {
+            for x in 0..pw {
+                let v = values[if nv && i == 1 { 1 + x % 2 } else { i }];
+                // SAFETY: inside plane i: `pw` 16-bit samples in each of `ph` rows, as
+                // allocated.
+                unsafe { *(p.add(r * stride) as *mut u16).add(x) = v.to_le() };
+            }
+        }
+    }
+    f
+}
+
+/// Pictures above 8 bits go out in 16-bit samples, the layouts and plane sizes the 8-bit
+/// ones have, with their rounding beside them; 8-bit pictures, and any with the setting
+/// off, in 8 bits alone.
+#[test]
+fn deep_pictures_go_out_in_10_bits() {
+    use ff::AVPixelFormat::*;
+    let ten = Make {
+        rotation: 0,
+        ten_bit: true,
+    };
+    let (y, cb, cr) = (514u16, 301u16, 722u16);
+    let low10 = [y, cb, cr];
+    let high = low10.map(|v| v << 6);
+    let low12 = low10.map(|v| v << 2);
+    let mut sc = None;
+    let mut sd = None;
+    for (w, h, format, values, layout, exact) in [
+        // Copied as they are: above 1080p 4:2:0, and 4:2:2 at any size, an odd one too.
+        (2562, 1442, AV_PIX_FMT_P010LE, high, Fourcc::Shq0, true),
+        (2561, 1441, AV_PIX_FMT_P010LE, high, Fourcc::Shq0, true),
+        (
+            2562,
+            1442,
+            AV_PIX_FMT_YUV420P10LE,
+            low10,
+            Fourcc::Shq0,
+            true,
+        ),
+        (
+            2562,
+            1442,
+            AV_PIX_FMT_YUV420P12LE,
+            low12,
+            Fourcc::Shq0,
+            true,
+        ),
+        (64, 32, AV_PIX_FMT_YUV422P10LE, low10, Fourcc::Shq2, true),
+        (37, 21, AV_PIX_FMT_YUV422P10LE, low10, Fourcc::Shq2, true),
+        (64, 32, AV_PIX_FMT_YUV422P12LE, low12, Fourcc::Shq2, true),
+        // Resampled to 4:2:2.
+        (64, 32, AV_PIX_FMT_P010LE, high, Fourcc::Shq2, false),
+        (64, 32, AV_PIX_FMT_YUV420P10LE, low10, Fourcc::Shq2, false),
+        (64, 32, AV_PIX_FMT_YUV444P10LE, low10, Fourcc::Shq2, false),
+    ] {
+        let what = format!("{format:?} {w}x{h}");
+        let src = deep_picture(w, h, format, &values);
+        let s = ten
+            .sent(src.as_ref(), &mut sc, &mut sd, None, false)
+            .unwrap();
+        let f = &s.frame;
+        assert_eq!((f.layout, f.width, f.height), (layout, w, h), "{what}");
+        let p = s.precise.as_ref().expect("16-bit planes");
+        let sizes = layout.plane_sizes(w, h);
+        assert_eq!((p.len(), f.planes.len()), (3, 3), "{what}");
+        for (((p, q), size), v) in p.iter().zip(&*f.planes).zip(&sizes).zip(low10) {
+            assert_eq!((p.width, p.height), *size, "{what}");
+            assert_eq!((q.width, q.height), *size, "{what}: 8 bits");
+            assert_eq!(p.data.len(), size.0 * size.1, "{what}");
+            assert_eq!(q.data.len(), size.0 * size.1, "{what}: 8 bits");
+            let step = if exact { 0 } else { 64 };
+            assert!(
+                p.data.iter().all(|&x| x.abs_diff(v << 6) <= step),
+                "{what}: {} for {}",
+                p.data[0],
+                v << 6
+            );
+            assert_eq!(*q, p.to_8bit(), "{what}: the rounding");
+        }
+        // The setting off: in 8 bits, the layout the same.
+        let off = Make {
+            ten_bit: false,
+            ..ten
+        };
+        let s = off
+            .sent(src.as_ref(), &mut sc, &mut sd, None, false)
+            .unwrap();
+        assert!(s.precise.is_none(), "{what}, 10 bits off");
+        assert_eq!(s.frame.layout, layout, "{what}, 10 bits off");
+    }
+    let eight = Frame::alloc(64, 32, AV_PIX_FMT_NV12).unwrap();
+    let s = ten.sent(eight.as_ref(), &mut sc, &mut sd, None, false);
+    assert!(s.unwrap().precise.is_none(), "an 8-bit picture");
+    // With alpha: SHQ7 in 8 bits, its four planes kept.
+    let keyed = deep_picture(64, 32, AV_PIX_FMT_YUVA444P10LE, &[y, cb, cr, 400]);
+    let s = ten
+        .sent(keyed.as_ref(), &mut sc, &mut sd, None, false)
+        .unwrap();
+    assert_eq!((s.frame.layout, s.frame.planes.len()), (Fourcc::Shq7, 4));
+    assert!(s.precise.is_none(), "a picture with alpha");
+}
+
+/// A full-range 10-bit picture goes out in limited range: 0 to 64, 1023 to 940 (chroma to
+/// 960), no colour staying 512.
+#[test]
+fn a_full_range_10_bit_picture_is_made_limited() {
+    let make = Make {
+        rotation: 0,
+        ten_bit: true,
+    };
+    for (values, want) in [
+        ([1023u16, 1023, 0], [940u16, 960, 64]),
+        ([0, 512, 512], [64, 512, 512]),
+    ] {
+        let src = deep_picture(64, 32, ff::AVPixelFormat::AV_PIX_FMT_YUV422P10LE, &values);
+        src.as_ref()
+            .default_range(ff::AVColorRange::AVCOL_RANGE_JPEG);
+        let s = make
+            .sent(src.as_ref(), &mut None, &mut None, None, false)
+            .unwrap();
+        // (Within half a 10-bit level: the fraction is kept.)
+        for (p, w) in s.precise.unwrap().iter().zip(want) {
+            assert!(
+                p.data[0].abs_diff(w << 6) <= 32,
+                "{} for {}",
+                p.data[0],
+                w << 6
+            );
+        }
+    }
+}
+
+/// A turned 10-bit picture: both its depths turned, the sizes and layout those of an 8-bit
+/// one.
+#[test]
+fn a_10_bit_picture_turns_at_both_depths() {
+    let (w, h) = (36usize, 20usize);
+    let src = Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_YUV422P10LE).unwrap();
+    for (i, pw) in [(0, w), (1, w / 2), (2, w / 2)] {
+        let (p, stride) = src.plane(i);
+        for r in 0..h {
+            for x in 0..pw {
+                // SAFETY: inside plane i: `pw` 16-bit samples in each of `h` rows.
+                unsafe { *(p.add(r * stride) as *mut u16).add(x) = (64 + r * 40 + x) as u16 };
+            }
+        }
+    }
+    let of = |rotation: u16| {
+        let make = Make {
+            rotation,
+            ten_bit: true,
+        };
+        make.sent(src.as_ref(), &mut None, &mut None, None, false)
+            .unwrap()
+    };
+    let flat = of(0).precise.unwrap();
+    let s = of(90);
+    let p = s.precise.unwrap();
+    assert_eq!((s.frame.width, s.frame.height), (h, w));
+    let sizes = Fourcc::Shq2.plane_sizes(h, w);
+    for ((p, q), size) in p.iter().zip(&*s.frame.planes).zip(sizes) {
+        assert_eq!(
+            (p.width, p.height, p.data.len()),
+            (size.0, size.1, size.0 * size.1)
+        );
+        assert_eq!(*q, p.to_8bit());
+    }
+    // Counter-clockwise: the top left is what was the top right.
+    assert_eq!(p[0].data[0], flat[0].data[w - 1]);
+    assert_eq!(p[0].data[h - 1], flat[0].data[h * w - 1]);
+}
+
+/// A list going from an 8-bit file to a 10-bit one and back tells the output each item's
+/// bits before its first picture, and hands over 16-bit samples with the 10-bit one's
+/// pictures only; with the setting off, 8 bits throughout. (The files are YUV4MPEG2, made
+/// here.)
+#[test]
+fn a_list_tells_each_items_bits() {
+    use idn_open_protocol::api::{PublisherConfig, TappedFrame};
+    let dir = idn_common::testing::TempDir::new("list-bits");
+    let (w, h) = (32usize, 16usize);
+    let clip = |name: &str, chroma: &str, sample: &dyn Fn(u16) -> Vec<u8>| {
+        let mut b = format!("YUV4MPEG2 W{w} H{h} F25:1 Ip A1:1 C{chroma}\n").into_bytes();
+        for _ in 0..5 {
+            b.extend(b"FRAME\n");
+            b.extend(sample(514).repeat(w * h));
+            b.extend(sample(512).repeat(w * h / 2));
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, b).unwrap();
+        ListItem {
+            path: path.to_string_lossy().into_owned(),
+            seconds: 1.0,
+        }
+    };
+    let eight = clip("eight.y4m", "420mpeg2", &|v| vec![(v >> 2) as u8]);
+    let ten = clip("ten.y4m", "420p10", &|v| v.to_le_bytes().to_vec());
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        link: Some(idn_open_protocol::link::LinkConfig::ephemeral()),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Arc::new(Output::new(&publisher, OutputConfig::new("Bits")).unwrap());
+    let seen: Arc<Mutex<Vec<Option<u16>>>> = Arc::default();
+    let s = seen.clone();
+    let _tap = out.tap(move |f: &TappedFrame| {
+        if !f.planes.is_empty() {
+            s.lock_ok().push(f.precise.as_ref().map(|p| p[0].data[0]));
+        }
+    });
+    let ffmpeg = Arc::new(Ffmpeg::probe());
+    for (item, ten_bit, bits) in [
+        (&eight, true, 8),
+        (&ten, true, 10),
+        (&eight, true, 8),
+        (&ten, false, 8),
+    ] {
+        seen.lock_ok().clear();
+        let playing = list::start(item, &out, &ffmpeg, false, true, ten_bit).unwrap();
+        assert_eq!(out.color_info().bits, bits, "told as it starts");
+        let end = Instant::now() + Duration::from_secs(10);
+        while seen.lock_ok().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        playing.stop();
+        let seen = seen.lock_ok();
+        assert!(!seen.is_empty(), "{} played", item.path);
+        let want = (bits == 10).then_some(514 << 6);
+        assert!(seen.iter().all(|p| *p == want), "{bits} bits: {seen:?}");
+        assert_eq!(out.color_info().bits, bits, "and of its pictures");
+    }
+}
+
+/// A 10-bit picture counts at both its depths, three times an 8-bit one's memory; pictures
+/// are read ahead while another fits the player's memory, two of them whatever their size.
+#[test]
+fn pictures_read_ahead_are_held_to_their_memory() {
+    let (w, h) = (2562, 1442);
+    let src = deep_picture(w, h, ff::AVPixelFormat::AV_PIX_FMT_P010LE, &[514 << 6; 3]);
+    let sent = |ten_bit| {
+        let make = Make {
+            rotation: 0,
+            ten_bit,
+        };
+        make.sent(src.as_ref(), &mut None, &mut None, None, false)
+            .unwrap()
+            .bytes()
+    };
+    let samples = w * h * 3 / 2;
+    assert_eq!((sent(false), sent(true)), (samples, 3 * samples));
+
+    use super::play_video::room;
+    let of = |n: usize, bytes: usize, mb| room(std::iter::repeat_n(bytes, n), mb);
+    // 2160p in 10 bits: six are 224 MB, a seventh would be past 256.
+    let ten = 3 * 3840 * 2160 * 3 / 2;
+    let mb = PlayerConfig::default().read_ahead_mb;
+    assert!(of(5, ten, mb));
+    assert!(!of(6, ten, mb));
+    // In 8 bits: the 18 of 300 ms at 60 pictures a second.
+    assert!(of(17, ten / 3, mb));
+    // Never fewer than two.
+    assert!(of(0, ten, 1) && of(1, ten, 1) && of(1, ten, 0));
+    assert!(!of(2, ten, 1));
 }

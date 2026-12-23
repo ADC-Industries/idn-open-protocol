@@ -100,15 +100,19 @@ pub struct EndpointOptions {
     /// `per_address`, `ipv6_block`, `sample_s`, `test_mb`, `test_ms`, `test_busy_kbps`,
     /// `stream_max` and `stream_idle_s`; what is left out keeps its default.
     pub link_limits: Option<serde_json::Value>,
-    /// Where Voice's recordings are kept: `{ store: 'database' | 'folder' | 's3', s3 }`,
-    /// `database` unless set (the state folder's files copied into the store), `folder`
-    /// (the state folder alone), `s3` (an S3-compatible bucket: `s3` then gives
-    /// `endpoint`, `bucket`, `accessKey`, `secretKey`, and may give `region`, `prefix`,
-    /// `site`, `pathStyle`, `uploads`, `retryMinS`, `retryMaxS`, `timeoutS`,
-    /// `deleteTries`, `ca`: the authority's PEM file, which must exist). Taken as
-    /// any value so that a bad one is refused here with a message of its own. The secret
-    /// is never logged or shown.
+    /// Where Voice's recordings are kept: `{ store: 'database' | 'location', location }`,
+    /// `database` unless set (the state folder's files copied into the store), `location` a
+    /// storage location of this endpoint by its id (`addStorageLocation`; it may be added
+    /// later), with, if wanted, `folder` in it, `site`, `uploads`, `retryMinS`, `retryMaxS`,
+    /// `timeoutS` and `deleteTries`. Taken as any value so that a bad one is refused here
+    /// with a message of its own.
     pub voice_recordings: Option<serde_json::Value>,
+    /// The folders a storage location made through `request()` (`/api/storage`) may lie in;
+    /// none unless set. `addStorageLocation` and `changeStorageLocation`, the application's
+    /// own, aren't held to it.
+    pub storage_folders: Option<Vec<String>>,
+    /// Whether a location made so may be a raw rclone remote (kind `rclone`); off unless set.
+    pub storage_raw_rclone: Option<bool>,
 }
 
 /// Where an endpoint is in its life.
@@ -439,8 +443,21 @@ impl NativeEndpoint {
                 .into_iter()
                 .map(PathBuf::from)
                 .collect(),
+            storage_folders: o
+                .storage_folders
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            storage_raw_rclone: o.storage_raw_rclone.unwrap_or(false),
             ..Config::default()
         };
+        if let Some(f) = config.storage_folders.iter().find(|f| !f.is_absolute()) {
+            return Err(js_err(format_args!(
+                "storageFolders: {}: a full path",
+                f.display()
+            )));
+        }
         let mut schema = None;
         if let Some(st) = &o.store {
             let pg = pg_config(st)?;
@@ -459,8 +476,8 @@ impl NativeEndpoint {
         if let Some(set) = &link_limits {
             set.apply(&mut config.link);
         }
-        // Checked whole here (what a bucket needs given, its address one): a store the
-        // endpoint can't use is refused before anything runs.
+        // Checked whole here (a location named, the numbers in range): settings the
+        // endpoint can't use are refused before anything runs.
         if let Some(set) = &voice_recordings {
             set.apply(&mut config.voice_recordings)
                 .and_then(|()| config.voice_recordings.check())
@@ -629,6 +646,28 @@ impl NativeEndpoint {
         };
         self.inner
             .on_runtime(async move { call(api, &key, &method, &path, body, ctype).await })
+            .await
+    }
+
+    /// `request` for the application itself, of its storage locations (`/api/storage…`): not
+    /// held to `storageFolders` and `storageRawRclone`.
+    #[napi]
+    pub async fn storage_request(
+        &self,
+        method: String,
+        path: String,
+        body: serde_json::Value,
+    ) -> napi::Result<serde_json::Value> {
+        if path != "/api/storage" && !path.starts_with("/api/storage/") {
+            return Err(js_err(format_args!("{path:?}: not the storage locations'")));
+        }
+        let (api, key) = self.inner.api()?;
+        let api = api.layer(axum::Extension(idn_site_manager::link::http::HostCall));
+        let body = Body::from(serde_json::to_vec(&body).map_err(js_err)?);
+        self.inner
+            .on_runtime(async move {
+                call(api, &key, &method, &path, body, Some("application/json")).await
+            })
             .await
     }
 

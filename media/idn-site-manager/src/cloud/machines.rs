@@ -8,6 +8,7 @@
 //! holds up nothing else.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// A machine is told the plan again, and asked how its copy is doing, this often (s).
 const ASK_EVERY: u64 = 300;
@@ -25,12 +26,11 @@ const ASK_AFTER_HOURS: u64 = 15;
 /// A machine that comes online this long after a "now" is sent it too (s).
 pub(super) const NOW_LATE: u64 = 300;
 
-/// What runs beside the copy here: a sign-in under way, what each machine said.
+/// What runs beside the copy here: what each machine said.
 #[derive(Default)]
 pub(super) struct Running {
     /// The Site Manager stopped ([`State::cloud_stop`]).
     pub(super) stopped: bool,
-    pub(super) sign_in: Option<(std::time::Instant, idn_rclone::drive::SignIn)>,
     pub(super) machines: BTreeMap<String, Machine>,
     /// The last "now" (Unix seconds; 0 none).
     pub(super) now_at: u64,
@@ -43,6 +43,8 @@ pub(super) struct Running {
     /// What each copy last did, and what was said of it ([`watch::Record`]): read from
     /// [`watch::WATCH_FILE`] at the first look ([`State::cloud_record`]).
     pub(super) record: Option<watch::Record>,
+    /// The backup is on with no storage location to copy to, as logged since this start.
+    pub(super) no_location: bool,
     /// When this Site Manager started (Unix seconds): a machine's restore that ended
     /// before it, first heard of since, is not said.
     pub(super) since: u64,
@@ -124,14 +126,16 @@ pub(super) fn needs_plan(has: &Value, s: &Settings) -> Option<bool> {
 
 /// What a machine holding `has` is sent (without `now`): the plan with its folder when it
 /// needs it ([`needs_plan`]); `null` when the backup is off or it holds nothing (a plan it
-/// was given is dropped, its sign-in with it); only asked how it does (`status`: a plan it
-/// holds is kept) while what it holds isn't known, or the sign-in can't be opened here.
-fn machine_item(plan: &Planned, folder: &str, s: &Settings, has: &Value) -> String {
+/// was given is dropped), or copies to a storage location it doesn't have (`its` false: a
+/// folder of another machine's disk); only asked how it does (`status`: a plan it
+/// holds is kept) while what it holds isn't known, or the location can't be used here. The location goes by
+/// its id: the machine is sent it, with its sign-in, by the storage locations' own item.
+fn machine_item(plan: &Planned, its: bool, folder: &str, s: &Settings, has: &Value) -> String {
     let plan = match (plan, needs_plan(has, s)) {
         (Planned::Broken(_), _) | (Planned::On(_), None) => {
             return json!({ "status": true }).to_string();
         }
-        (Planned::On(p), Some(true)) => {
+        (Planned::On(p), Some(true)) if its => {
             let mut p = p.as_ref().clone();
             p.machine = folder.to_owned();
             Some(p.to_json())
@@ -148,7 +152,7 @@ fn machine_item(plan: &Planned, folder: &str, s: &Settings, has: &Value) -> Stri
 /// A machine due an item.
 struct Due {
     fingerprint: String,
-    /// Its folder in the remote.
+    /// Its folder in the location.
     folder: String,
     item: String,
     /// The "now" sent with it.
@@ -166,17 +170,29 @@ impl Drop for Asking {
 }
 
 impl State {
+    /// The storage location the cloud backup's plan names ("": none, or the backup is off),
+    /// and the machines the plan goes to: those that hold something it copies
+    /// ([`needs_plan`]). They are sent the location with its sign-in; no other is for the
+    /// backup's sake.
+    pub(crate) fn cloud_plan_goes(&self) -> (String, BTreeSet<String>) {
+        let s = self.cloud_settings();
+        if !s.on || s.location.is_empty() {
+            return Default::default();
+        }
+        let c = self.cloud.running.lock_ok();
+        let to = c
+            .machines
+            .iter()
+            .filter(|(_, m)| needs_plan(&m.has, &s) == Some(true))
+            .map(|(fp, _)| fp.clone())
+            .collect();
+        (s.location, to)
+    }
+
     /// Every few seconds: what the copies said is looked at, and the machines due (a
     /// changed plan, a "now", their status) asked on a thread of its own. (The copy here
     /// follows the settings on the runner's.)
     pub(crate) fn cloud_poll(self: &Arc<Self>) {
-        // A Google sign-in not finished in its time: let go of, rclone's sign-in (waiting
-        // on its local port) stopped.
-        let expired = {
-            let mut c = self.cloud.running.lock_ok();
-            c.sign_in.take_if(|(at, _)| at.elapsed() >= SIGN_IN_LIFE)
-        };
-        drop(expired);
         let link = self.link_side.lock_ok().clone();
         let online: Vec<(String, String)> = match &link {
             Some(l) => self
@@ -196,12 +212,13 @@ impl State {
         let Some(link) = link.filter(|_| !online.is_empty()) else {
             return;
         };
+        let theirs = |fp: &str| self.copies_to(&s, fp);
         let work = {
             let mut c = self.cloud.running.lock_ok();
             if c.asking || c.stopped {
                 return;
             }
-            let work = c.due(&online, &s, &plan, idn_common::epoch::secs());
+            let work = c.due(&online, &s, &plan, &theirs, idn_common::epoch::secs());
             if work.is_empty() {
                 return;
             }
@@ -300,16 +317,18 @@ impl State {
 }
 
 impl Running {
-    /// What each machine of `online` is due at `now`.
+    /// What each machine of `online` is due at `now` (`theirs`: whether a machine has the
+    /// storage location copies go to).
     fn due(
         &mut self,
         online: &[(String, String)],
         s: &Settings,
         plan: &Planned,
+        theirs: &dyn Fn(&str) -> bool,
         now: u64,
     ) -> Vec<Due> {
-        // (Machines go on in the hours with the plan they hold when the sign-in can't be
-        // opened here.)
+        // (Machines go on in the hours with the plan they hold when the location can't be
+        // used here.)
         let in_hours = s.on && idn_cloud::backup::in_hours(s.rules.from_hour, s.rules.to_hour);
         self.hours_now(in_hours, now);
         let now_open =
@@ -320,10 +339,12 @@ impl Running {
             let folder = s.machines.get(fp).cloned().unwrap_or_default();
             let m = self.machines.get(fp);
             let has = m.map_or(&Value::Null, |m| &m.has);
-            let item = machine_item(plan, &folder, s, has);
+            let its = theirs(fp);
+            let item = machine_item(plan, its, &folder, s, has);
             // (A "now" goes only with the plan: one sent with a mere asking would count as
             // had.)
             let send_now = now_open
+                && its
                 && needs_plan(has, s) == Some(true)
                 && m.is_none_or(|m| m.now != self.now_at);
             let due = send_now
@@ -372,6 +393,15 @@ impl Running {
 mod tests {
     use super::*;
 
+    fn nas() -> Location {
+        Location::from_call(
+            &json!({"id": "loc-nas", "name": "NAS",
+                "remote": {"kind": "smb", "host": "nas.lan", "user": "idn", "share": "idn"}}),
+            SITE_MANAGER,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn a_machine_is_sent_its_folder_with_the_plan() {
         let s = Settings {
@@ -382,11 +412,7 @@ mod tests {
             ..Default::default()
         };
         let plan = Plan {
-            remote: Remote::Folder {
-                path: "/mnt/nas".into(),
-                mount: None,
-                create: false,
-            },
+            location: nas(),
             folder: "IDN".into(),
             machine: "Site Manager (aaaaaa)".into(),
             hold_back_percent: 80,
@@ -394,10 +420,15 @@ mod tests {
         };
         let has = json!({"library": true, "recordings": false});
         let item = |plan: &Planned, has: &Value| -> Value {
-            serde_json::from_str(&machine_item(plan, "Stage PC (3fa9c1)", &s, has)).unwrap()
+            serde_json::from_str(&machine_item(plan, true, "Stage PC (3fa9c1)", &s, has)).unwrap()
         };
         let v = item(&Planned::On(Box::new(plan)), &has);
-        let p = Plan::from_json(&v["plan"]).unwrap();
+        assert_eq!(v["plan"]["location"], "loc-nas", "by its id alone");
+        assert!(!v.to_string().contains("nas.lan"), "{v}");
+        let d = idn_common::testing::TempDir::new("idn-sm-cloud-item");
+        let theirs = idn_storage::Storage::at(d.path());
+        theirs.locations().put(nas()).unwrap();
+        let p = Plan::from_json(&v["plan"], &theirs).unwrap();
         assert_eq!(p.machine, "Stage PC (3fa9c1)");
         assert_eq!(v["library"], true);
         assert_eq!(v["recordings"], false);
@@ -423,18 +454,15 @@ mod tests {
             ..Default::default()
         };
         let plan = Plan {
-            remote: Remote::Folder {
-                path: "/mnt/nas".into(),
-                mount: None,
-                create: false,
-            },
+            location: nas(),
             folder: "IDN".into(),
             ..Default::default()
         };
         let plan = Planned::On(Box::new(plan));
-        let item = |has: Value| -> Value {
-            serde_json::from_str(&machine_item(&plan, "Lobby (aaaaaa)", &s, &has)).unwrap()
+        let item_of = |its: bool, has: Value| -> Value {
+            serde_json::from_str(&machine_item(&plan, its, "Lobby (aaaaaa)", &s, &has)).unwrap()
         };
+        let item = |has: Value| item_of(true, has);
         // Not known yet: only asked; a plan it holds is kept (no "plan" at all).
         let v = item(Value::Null);
         assert_eq!(v["status"], true);
@@ -444,13 +472,16 @@ mod tests {
         assert!(v.get("plan").is_some_and(Value::is_null));
         // A library with files: the plan.
         assert!(item(json!({"library": true, "recordings": false}))["plan"].is_object());
+        // The location is a folder of another machine's disk: none.
+        let v = item_of(false, json!({"library": true, "recordings": false}));
+        assert!(v.get("plan").is_some_and(Value::is_null));
         assert_eq!(needs_plan(&Value::Null, &s), None);
     }
 
-    /// A sign-in that can't be opened here is not a backup turned off: no machine is told
-    /// to drop the plan it holds, whatever it holds.
+    /// A location that can't be used here is not a backup turned off: no machine is told to
+    /// drop the plan it holds, whatever it holds.
     #[test]
-    fn a_sign_in_that_cant_be_opened_takes_no_plan_back() {
+    fn a_location_that_cant_be_used_takes_no_plan_back() {
         let s = Settings::default();
         let broken = Planned::Broken("sealed with another machine's key".into());
         for has in [
@@ -459,7 +490,8 @@ mod tests {
             json!({"library": false, "recordings": false}),
         ] {
             let v: Value =
-                serde_json::from_str(&machine_item(&broken, "Lobby (aaaaaa)", &s, &has)).unwrap();
+                serde_json::from_str(&machine_item(&broken, true, "Lobby (aaaaaa)", &s, &has))
+                    .unwrap();
             assert_eq!(v, json!({ "status": true }), "{has}");
         }
     }

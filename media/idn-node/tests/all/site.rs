@@ -5,11 +5,11 @@
 use crate::common;
 use common::{event, free_port, join_request, poll, poll_every};
 
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::discovery::site::SiteAnnouncer;
 use idn_open_protocol::node::Node;
-use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_open_protocol::xml::Element;
 use idn_site_manager::{SiteManagerPanel, set_password};
 use std::io::{Read, Write};
@@ -775,7 +775,7 @@ fn a_restored_site_manager_keeps_its_machines() {
     let backup = idn_open_protocol::backup::make(
         &adir,
         "site-manager",
-        idn_site_manager::BACKUP_SKIP,
+        &idn_site_manager::backup_skip(),
         "keep it safe",
     )
     .unwrap();
@@ -797,7 +797,8 @@ fn a_restored_site_manager_keeps_its_machines() {
         "the machine is known"
     );
     let _ds2 = poll_every(Duration::from_secs(10), Duration::from_millis(200), || {
-        restored.discovery_server(port)
+        restored
+            .discovery_server(port)
             .map_err(|e| format!("the port again: {e}"))
     });
     // The machine comes back by itself: no pairing window, no approval.

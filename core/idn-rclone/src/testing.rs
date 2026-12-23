@@ -9,12 +9,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
+/// Asked before a call to a [`Stand`] is made: the error it fails with, if it is to.
+pub type Fails = Box<dyn Fn(&str, &Value) -> Option<String> + Send + Sync>;
+
 /// A remote that is a folder here, answering rclone's calls as rclone would: jobs end
 /// at once (or never, `hang`). Every call is kept.
 #[derive(Default)]
 pub struct Stand {
     /// Its jobs never end.
     pub hang: bool,
+    /// Calls that fail, not made (a connection lost at one of them).
+    pub fails: Option<Fails>,
+    /// What rclone says of the remote (`operations/fsinfo`), in place of the usual.
+    pub info: Option<Value>,
     /// Every listing fails with this error.
     pub refuse: Option<String>,
     /// The files (by their paths in the folder asked for) that can't be read back.
@@ -22,6 +29,8 @@ pub struct Stand {
     /// The hashes the remote says it keeps for its files, by path; none: it keeps none
     /// cheaply.
     pub kept: Sums,
+    /// The room the remote says it has (`operations/about`); none: it has no such question.
+    pub about: Option<Value>,
     /// The jobs started, by their ids: what each ended with.
     pub jobs: Mutex<BTreeMap<u64, Value>>,
     /// The calls made ([`Stand::calls`]).
@@ -118,15 +127,56 @@ impl Stand {
             "operations/copyfile" => {
                 let from = Path::new(&text("srcFs")).join(text("srcRemote"));
                 let to = Path::new(&text("dstFs")).join(text("dstRemote"));
-                std::fs::copy(from, to)
-                    .map(|_| json!({}))
+                let modified = std::fs::metadata(&from)
+                    .and_then(|m| m.modified())
+                    .map_err(|_| "object not found".to_owned())?;
+                make_folder_of(&to);
+                std::fs::copy(from, &to)
+                    .and_then(|_| {
+                        let f = std::fs::File::options().write(true).open(&to)?;
+                        f.set_modified(modified)
+                    })
+                    .map(|()| json!({}))
                     .map_err(|_| "object not found".into())
+            }
+            "operations/movefile" => {
+                let from = Path::new(&text("srcFs")).join(text("srcRemote"));
+                let to = Path::new(&text("dstFs")).join(text("dstRemote"));
+                if !from.is_file() {
+                    return Err("object not found".into());
+                }
+                make_folder_of(&to);
+                std::fs::rename(from, to)
+                    .map(|()| json!({}))
+                    .map_err(|e| e.to_string())
+            }
+            "operations/deletefile" => std::fs::remove_file(dir.join(text("remote")))
+                .map(|()| json!({}))
+                .map_err(|_| "object not found".into()),
+            "operations/rmdirs" => {
+                let mut all = Vec::new();
+                Stand::walk(&dir, "", true, &mut all);
+                // (The deepest first; one that holds something isn't removed.)
+                for (_, at) in all.iter().rev().filter(|(_, at)| at.is_dir()) {
+                    let _ = std::fs::remove_dir(at);
+                }
+                Ok(json!({}))
             }
             "operations/purge" => std::fs::remove_dir_all(&dir)
                 .map(|()| json!({}))
                 .map_err(|_| "directory not found".into()),
+            "operations/about" => self
+                .about
+                .clone()
+                .ok_or_else(|| "Stand-in root doesn't support about".to_owned()),
             other => Err(format!("not a call the stand-in answers: {other}")),
         }
+    }
+}
+
+fn make_folder_of(file: &Path) {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
 }
 
@@ -135,7 +185,11 @@ impl Calls for Stand {
         self.made
             .lock_ok()
             .push((method.to_owned(), params.clone()));
+        if let Some(e) = self.fails.as_ref().and_then(|f| f(method, params)) {
+            return Err(io::Error::other(e));
+        }
         match method {
+            "operations/fsinfo" if self.info.is_some() => Ok(self.info.clone().unwrap_or_default()),
             "operations/fsinfo" if self.kept.is_empty() => {
                 Ok(json!({"Hashes": ["md5", "sha1", "sha256"], "Features": {"SlowHash": true}}))
             }

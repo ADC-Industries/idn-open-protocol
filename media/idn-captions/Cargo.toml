@@ -22,6 +22,10 @@ idn-voice = { path = "../../core/idn-voice", default-features = false, optional 
 # The transcriber as the media library takes one (the `library` feature).
 idn-library = { path = "../../core/idn-library", optional = true }
 
+[dev-dependencies]
+# (The storage locations of `library_lab`'s archive.)
+idn-storage = { path = "../../core/idn-storage" }
+
 # The captions worker (worker.rs): its nice value and descriptors; its priority class and standard handles.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

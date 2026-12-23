@@ -4,12 +4,14 @@ use super::*;
 use idn_voice_audio::reason;
 
 impl Hub {
-    /// Who talks in `channel` now, each `{sid, name, key}`: `key` who the talker is for
-    /// good ([`Who::key`]: a site user's name, a handset's `handset:<id>` or
-    /// `driver:<id>`), the same through renames and apart from a namesake; null for a
-    /// guest or a program, which have none.
-    pub(super) fn talkers(st: &State, channel: u32) -> Vec<Value> {
-        st.sessions
+    /// Who talks in `channel` now, as `to` is told it, each `{sid, name, key}`: `key` who
+    /// the talker is for good ([`Who::key`]: a site user's name, a handset's
+    /// `handset:<id>` or `driver:<id>`), the same through renames and apart from a namesake; null for a
+    /// guest or a program, which have none. Told to one that may not see keys
+    /// ([`Self::sees_keys`]), every `key` is null.
+    pub(super) fn talkers_message(st: &State, channel: u32, to: &Who) -> Value {
+        let talkers: Vec<Value> = st
+            .sessions
             .iter()
             .filter(|(_, s)| {
                 s.talk.as_ref().is_some_and(|t| match t.target {
@@ -21,18 +23,31 @@ impl Hub {
                 })
             })
             .map(|(id, s)| {
-                let key = (s.who.user && s.who.feed.is_none()).then(|| s.who.key());
-                json!({"sid": id, "name": s.who.name, "key": key})
+                let known = Self::sees_keys(to) && s.who.user && s.who.feed.is_none();
+                json!({"sid": id, "name": s.who.name, "key": known.then(|| s.who.key())})
             })
-            .collect()
+            .collect();
+        json!({"t": "talkers", "channel": channel, "talkers": talkers})
+    }
+
+    /// Who talks in `channel` now, to its members.
+    pub(super) fn send_talkers(st: &State, channel: u32) {
+        // One for those who see the keys, one for guests: each made once.
+        let mut made: [Option<Value>; 2] = [None, None];
+        for s in st
+            .sessions
+            .values()
+            .filter(|s| s.channels.contains_key(&channel))
+        {
+            let m = made[usize::from(Self::sees_keys(&s.who))]
+                .get_or_insert_with(|| Self::talkers_message(st, channel, &s.who));
+            send(s, m.clone());
+        }
     }
 
     fn talkers_changed(st: &State, channels: &BTreeSet<u32>) {
         for &c in channels {
-            let t = Self::talkers(st, c);
-            for s in st.sessions.values().filter(|s| s.channels.contains_key(&c)) {
-                send(s, json!({"t": "talkers", "channel": c, "talkers": t}));
-            }
+            Self::send_talkers(st, c);
         }
     }
 
@@ -94,6 +109,9 @@ impl Hub {
         let dispatch = is_dispatch(&who, &st.settings);
         let mut until = None;
         let mut users: Vec<String> = Vec::new();
+        // An all-call's channels left out: another dispatcher talks there, and the site
+        // doesn't let one cut the other off (each with that talker's name).
+        let mut left_out: Vec<(u32, String)> = Vec::new();
         match &target {
             Target::Channel(c) => {
                 if s.channels.get(c) != Some(&true) {
@@ -104,7 +122,7 @@ impl Hub {
                         && holder != id
                         && st.sessions.contains_key(&holder)
                     {
-                        if !dispatch {
+                        if !dispatch || kept_by_dispatch(&st, holder) {
                             let by = st.sessions[&holder].who.name.clone();
                             send(s, json!({"t": "busy", "channel": c, "by": by}));
                             return Err("busy".into());
@@ -125,7 +143,24 @@ impl Hub {
                 if !dispatch {
                     return Err("all-call is for dispatch".into());
                 }
-                let chans = Self::talk_channels(s, &target);
+                let mut chans = Self::talk_channels(s, &target);
+                left_out = chans
+                    .iter()
+                    .filter_map(|c| {
+                        st.channels.get(c)?.half_duplex()?;
+                        let holder = st.floor.get(c).filter(|h| **h != id)?;
+                        kept_by_dispatch(&st, *holder)
+                            .then(|| (*c, st.sessions[holder].who.name.clone()))
+                    })
+                    .collect();
+                chans.retain(|c| !left_out.iter().any(|(l, _)| l == c));
+                // (Nowhere else to talk: busy, as in one channel.)
+                if chans.is_empty()
+                    && let Some((c, by)) = left_out.first()
+                {
+                    send(s, json!({"t": "busy", "channel": c, "by": by}));
+                    return Err("busy".into());
+                }
                 for c in &chans {
                     if st.channels.get(c).and_then(Channel::half_duplex).is_some() {
                         if let Some(&holder) = st.floor.get(c)
@@ -209,7 +244,8 @@ impl Hub {
         let s = &st.sessions[&id];
         let mut recordings = Vec::new();
         let start_ms = now_ms();
-        let chans = Self::talk_channels(s, &target);
+        let mut chans = Self::talk_channels(s, &target);
+        chans.retain(|c| !left_out.iter().any(|(l, _)| l == c));
         let mut rec_targets: Vec<(Option<u32>, Vec<String>)> = chans
             .iter()
             .filter(|c| st.channels.get(c).is_some_and(|c| c.record))
@@ -268,11 +304,15 @@ impl Hub {
         }
         Self::talkers_changed(&st, &chans);
         if let Some(s) = st.sessions.get(&id) {
-            send(
-                s,
-                json!({"t": "talking", "on": true, "n": n,
-                    "latency": latency.as_str(), "frame_ms": latency.frame_ms()}),
-            );
+            let mut m = json!({"t": "talking", "on": true, "n": n,
+                "latency": latency.as_str(), "frame_ms": latency.frame_ms()});
+            if !left_out.is_empty() {
+                let l = left_out
+                    .iter()
+                    .map(|(c, by)| json!({"channel": c, "by": by}));
+                m["left_out"] = l.collect();
+            }
+            send(s, m);
         }
         let mut ev = json!({"event": "talk_start", "from": who.name, "target": target_json(&st, &target), "time_ms": start_ms});
         // Who talks for good, as `talkers` gives it (null for a guest or a program).
@@ -595,6 +635,16 @@ pub(super) fn kept(t: Transmission, w: record::Written) -> Option<Transmission> 
         cut_short: w.cut_short,
         ..t
     })
+}
+
+/// Whether session `holder`'s talk isn't cut off by a dispatcher's: it has the dispatch
+/// permission itself, and the site's `dispatch_waits_for_dispatch` is on.
+fn kept_by_dispatch(st: &State, holder: Sid) -> bool {
+    st.settings.dispatch_waits_for_dispatch
+        && st
+            .sessions
+            .get(&holder)
+            .is_some_and(|h| is_dispatch(&h.who, &st.settings))
 }
 
 /// A talk's latency mode (§V.8): its channel's (its own, else the site's); the site's for

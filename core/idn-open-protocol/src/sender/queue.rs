@@ -15,17 +15,22 @@ impl MachineRing {
 }
 
 impl<'a> RingUse<'a> {
-    pub(super) fn new(machine: &'a MachineRings) -> Self {
-        machine.rings.lock_ok().users += 1;
+    pub(super) fn new(machine: &'a MachineRings, precise: bool) -> Self {
+        {
+            let mut m = machine.rings.lock_ok();
+            m.users += 1;
+            m.precise_users += usize::from(precise);
+        }
         machine.live.store(true, Ordering::Relaxed);
-        RingUse(machine)
+        RingUse { machine, precise }
     }
 }
 
 impl Drop for RingUse<'_> {
     fn drop(&mut self) {
-        let mut m = self.0.rings.lock_ok();
+        let mut m = self.machine.rings.lock_ok();
         m.users = m.users.saturating_sub(1);
+        m.precise_users = m.precise_users.saturating_sub(usize::from(self.precise));
         if m.users == 0 {
             // Freed; the generation keeps counting, so a new set is offered as new.
             let generation = m.generation + 1;
@@ -33,8 +38,8 @@ impl Drop for RingUse<'_> {
                 generation,
                 ..Default::default()
             };
-            self.0.live.store(false, Ordering::Relaxed);
-            self.0.numbers.lock_ok().1.clear();
+            self.machine.live.store(false, Ordering::Relaxed);
+            self.machine.numbers.lock_ok().1.clear();
         }
     }
 }

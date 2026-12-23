@@ -36,6 +36,7 @@ pub mod site_lists;
 pub mod site_settings;
 mod site_state;
 mod status;
+mod storage;
 mod sync;
 mod tokens;
 mod voice;
@@ -205,55 +206,20 @@ fn settings_json(e: &idn_open_protocol::xml::Element) -> serde_json::Value {
 }
 
 /// A site's backup (§SM.8) of a stopped Site Manager's folder `dir`: as the running one
-/// makes it ([`BACKUP_SKIP`] left out, its database without the audit), encrypted with
+/// makes it ([`backup_skip`] left out, its database without the audit), encrypted with
 /// `passphrase`. Refused when the state is in Postgres.
 pub fn backup_stopped(dir: &Path, passphrase: &str) -> io::Result<Vec<u8>> {
-    backups::make_stopped(dir, BACKUP_SKIP, passphrase)
+    backups::make_stopped(dir, &backup_skip(), passphrase)
 }
 
-/// What a site's backup leaves out (idn-site-manager.md §SM.8): crash reports, logs, alerts and the
-/// audit, releases, and a restore waiting for the next start.
-pub const BACKUP_SKIP: &[&str] = &[
-    "reports",
-    "node-logs",
-    idn_authority::ALERTS,
-    users::AUDIT_FILE,
-    "releases",
-    // The site's MQTT broker's store (idn-site-manager.md §SM.6): held open while the panel runs (a copy then
-    // could be half-written); its sessions and retained messages come back by themselves,
-    // its logins are added again after a restore (mqtt.json, on/off and the address, is
-    // kept).
-    "mqtt.redb",
-    idn_open_protocol::backup::STAGED,
-    // The scheduled backups themselves (§N.42).
-    backups::DEFAULT_FOLDER,
-    // Backup to the cloud: rclone's own files, and this machine's key its sign-ins are
-    // sealed with (a restore to another machine signs in again).
-    idn_cloud::runner::COPY_WORK,
-    idn_cloud::runner::CHECK_WORK,
-    idn_cloud::runner::RESTORE_WORK,
-    // (A working folder older versions kept another rclone in: it may hold a sign-in's
-    // cache.)
-    "sync-rclone",
-    idn_cloud::sealed::KEY_FILE,
-    // Voice's recordings (§SM.12): large, and written while they are made.
-    "voice/rec",
-    // rclone's work files for a destination it serves for them.
-    crate::link::server::VOICE_REC_WORK,
-    // The link's large-file store (idn-link.md §L.9.2): transfers between machines, never
-    // the site's state, and up to gigabytes (a backup past 512 MB is refused).
-    "files",
-    // A password reset's choice for the administrator's tokens still to be acted on: for
-    // that one change, never one a restore brings back.
-    ADMIN_TOKENS_CHOICE,
-    // This machine's own members of the site (a restore's check): of the machine, not
-    // the site.
-    backups::THIS_MACHINE,
-    backups::OWN_SERVICES,
-    // This machine's certificate waiting for its Node: this machine's, not the site's.
-    idn_open_protocol::backup::HOST_CA,
-    idn_open_protocol::backup::HOST_CERT,
-];
+/// What a site's backup leaves out (idn-site-manager.md §SM.8), by path in the Site
+/// Manager's folder: crash reports, logs, alerts and the audit, releases, large files, a
+/// restore waiting for the next start, and what is this machine's own (its key, work
+/// folders, the backup's passphrase). From the one list of what lies there
+/// ([`idn_open_protocol::state_table`]).
+pub fn backup_skip() -> Vec<&'static str> {
+    idn_open_protocol::state_table::backup_skip()
+}
 
 /// The panel's default port (idn-site-manager.md §SM.3.8).
 pub const PANEL_PORT: u16 = idn_common::ports::SITE_MANAGER;
@@ -562,6 +528,8 @@ impl SiteManagerPanel {
     pub(crate) fn tell_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.state.cloud_tell_stop();
+        self.state.backups.tell_stop();
+        self.state.storage.tell_stop();
     }
 }
 
@@ -574,6 +542,7 @@ impl Drop for SiteManagerPanel {
         // The cloud backup's copy, with its rclone in the folder: stopped with the Site
         // Manager, not left to whoever holds its state.
         self.state.cloud_stop();
+        self.state.storage.stop();
     }
 }
 
@@ -665,6 +634,7 @@ impl SiteManagerPanel {
             link_side: Mutex::new(None),
             backups: Default::default(),
             cloud: cloud::Cloud::new(dir),
+            storage: storage::SiteStorage::new(dir),
             log_name,
         });
         // The Site Manager's own typed events (§N.41) into the site's log, with the
@@ -767,6 +737,8 @@ impl SiteManagerPanel {
                         // due (a "now" within seconds).
                         if !s.authority.closing() {
                             s.cloud_poll();
+                            // The storage locations, the same way.
+                            s.storage_poll();
                         }
                         if rounds.is_multiple_of(6) {
                             // Saved presets' routes count as in use.
@@ -801,6 +773,7 @@ impl SiteManagerPanel {
         // The scheduled site backups (§N.42), and what is copied to the cloud from here
         // (§SM.8.2), each on a thread of its own.
         backups::begin(&state, stop.clone())?;
+        state.storage.begin(&state);
         state.cloud.begin(&state);
         Ok(SiteManagerPanel {
             state,
@@ -878,6 +851,8 @@ struct State {
     backups: backups::Backups,
     /// Backup to the cloud ([`cloud`]).
     cloud: cloud::Cloud,
+    /// The site's named storage locations ([`storage`]).
+    storage: storage::SiteStorage,
     /// The name its lines in the process's log start with (the link server's
     /// `Config::log_name`, [`SiteParts::log_name`]), when it has one.
     log_name: Option<String>,
@@ -1266,7 +1241,7 @@ mod tests {
         std::fs::write(d.join(ADMIN_TOKENS_CHOICE), "keep").unwrap();
         assert!(!admin_tokens_kept(&d, None));
         assert!(
-            BACKUP_SKIP.contains(&ADMIN_TOKENS_CHOICE),
+            backup_skip().contains(&ADMIN_TOKENS_CHOICE),
             "never in a backup"
         );
     }

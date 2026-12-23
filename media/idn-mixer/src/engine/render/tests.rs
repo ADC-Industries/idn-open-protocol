@@ -727,6 +727,36 @@ fn the_desk_is_not_changed_while_an_export_runs() {
         .unwrap();
 }
 
+/// A desk records or exports, never both: an export takes the desk from its clock, and a
+/// recording would miss that time. Each is taken once the other has ended.
+#[test]
+fn no_export_while_the_desk_records_nor_the_other_way() {
+    use idn_web::engine::Engine as _;
+    let root = TempDir::new("mixer-offline-records");
+    let (dir, _) = recording(root.path(), "Sunday", 48_000);
+    let c = offline(&root, &dir);
+    let ask = json!({"what": "main"});
+    c.record_start(Some(vec![1]), Some("Again")).unwrap();
+    assert_eq!(c.render(&ask).unwrap_err(), RECORDING);
+    let who = idn_web::Who::host("");
+    let e = c.run_for(&who, "render", &ask).unwrap_err();
+    assert_eq!((e.status, e.why.as_str()), ("409 Conflict", RECORDING));
+    assert!(!c.shared.render.pending());
+    c.record_stop().unwrap();
+    // One under way, as the state has it.
+    c.shared.render.inner.lock_ok().running = Some(json!({"id": 0}));
+    let e = c.record_start(Some(vec![1]), Some("Again")).unwrap_err();
+    assert_eq!(e, NO_RECORDING);
+    c.shared.render.inner.lock_ok().running = None;
+    let last = ended(&c, &c.render(&ask).unwrap());
+    assert_eq!(last["ok"], true, "{last}");
+    idn_common::testing::wait_for("the export's end", Duration::from_secs(5), || {
+        !c.shared.render.pending()
+    });
+    c.record_start(Some(vec![1]), Some("Again")).unwrap();
+    c.record_stop().unwrap();
+}
+
 /// The exports under way and waiting are kept in the state folder while there are any;
 /// those a crash cut short are told at the next start, each with its reason, what one had
 /// written left where it is and named, their ids not given again.

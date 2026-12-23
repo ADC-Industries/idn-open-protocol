@@ -4,15 +4,17 @@
 //!
 //! ```text
 //! library_lab host FOLDER ADDR:PORT [--links ADDR:PORT] [--models DIR] [--in-process]
-//!                   [--programs DIR]
+//!                   [--programs DIR] [--state DIR] [--location JSON]
 //! library_lab ask ADDR:PORT KIND [JSON]
 //! library_lab thumb ADDR:PORT ITEM-ID TO
 //! library_lab fetch ADDR:PORT ITEM-ID TO
 //! library_lab recording FOLDER NAME RATE TRACK.wav...
 //! ```
 //!
-//! `host` serves FOLDER: its archive tier as `IDN_LIBRARY_ARCHIVE_…` and
-//! `IDN_LIBRARY_S3_…` say, playing as `IDN_LIBRARY_PLAY_…` says, the listened-to log on,
+//! `host` serves FOLDER: its archive tier as `IDN_LIBRARY_ARCHIVE_…` says, in one of the
+//! storage locations kept in `--state DIR` (default `library-lab-state` in the working
+//! folder; `--location JSON` puts one there first: `{"id", "name", "remote", "limit"?}`),
+//! playing as `IDN_LIBRARY_PLAY_…` says, the listened-to log on,
 //! play links on `--links`, and whisper as its transcriber with the models in DIR
 //! (`ggml-NAME.bin`; in a worker program at the lowest priority, or in this process with
 //! `--in-process`), and thumbnails made with `ffmpeg` and `ffprobe` from `--programs DIR`
@@ -46,7 +48,7 @@ fn main() {
         _ => {
             eprintln!(
                 "usage: library_lab host FOLDER ADDR:PORT [--links ADDR:PORT] [--models DIR] \
-                 [--in-process] [--programs DIR]\n       library_lab ask ADDR:PORT KIND [JSON]\n       \
+                 [--in-process] [--programs DIR] [--state DIR] [--location JSON]\n       library_lab ask ADDR:PORT KIND [JSON]\n       \
                  library_lab thumb ADDR:PORT ITEM-ID TO\n       \
                  library_lab fetch ADDR:PORT ITEM-ID TO\n       \
                  library_lab recording FOLDER NAME RATE TRACK.wav..."
@@ -75,12 +77,22 @@ fn host(args: &[String]) -> io::Result<()> {
         Ok(()) => println!("thumbnails: on"),
         Err(e) => println!("thumbnails: waiting ({e})"),
     }
+    let state = option(args, "--state").unwrap_or("library-lab-state");
+    std::fs::create_dir_all(state)?;
+    let storage = idn_storage::Storage::at(Path::new(state));
+    if let Some(l) = option(args, "--location") {
+        let l: serde_json::Value = serde_json::from_str(l)?;
+        let l = idn_storage::Location::from_call(&l, idn_storage::THIS_MACHINE)
+            .map_err(io::Error::other)?;
+        println!("location: {}", l.id);
+        storage.locations().put(l)?;
+    }
     match idn_library::ArchiveSettings::from_env() {
-        Ok(Some(s)) => match lib.set_archive(Some(s)) {
+        Ok(Some(s)) => match lib.set_archive(s, &storage) {
             Ok(()) => println!("archive tier: on"),
             Err(e) => println!("archive tier: refused ({e})"),
         },
-        Ok(None) => println!("archive tier: off (no store in the environment)"),
+        Ok(None) => println!("archive tier: off (no location in the environment)"),
         Err(e) => println!("archive tier: refused ({e})"),
     }
     if let Err(e) = idn_library::PlaySettings::from_env().and_then(|s| lib.set_play_settings(s)) {

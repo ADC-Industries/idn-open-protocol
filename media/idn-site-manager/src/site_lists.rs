@@ -148,8 +148,15 @@ pub(crate) fn devices_now(dir: &Path) -> Vec<u8> {
 }
 
 /// A staged restore put in place at start ([`idn_open_protocol::backup::apply_staged`]),
-/// the site's machine list read where the Site Manager keeps it.
+/// the site's machine list read where the Site Manager keeps it, and the storage locations
+/// entered here kept ([`crate::backups::keep_locations`]).
 pub(crate) fn apply_staged(dir: &Path) -> io::Result<bool> {
+    // (Without them the site starts all the same: they are entered again.)
+    if let Err(e) = crate::backups::keep_locations(dir) {
+        idn_open_protocol::log::log(&format!(
+            "restore: the storage locations entered here couldn't be kept: {e}"
+        ));
+    }
     idn_open_protocol::backup::apply_staged_with(dir, &|| devices_now(dir))
 }
 

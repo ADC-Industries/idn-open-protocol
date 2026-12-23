@@ -117,7 +117,7 @@ N seconds; `title_row(id, SlideAction)` moves the row (or `advance` moves it by 
 A file is read only from the switcher's folder or the machine's media folder, and an
 address never from this machine itself unless `--local-feeds`
 (`SwitcherConfig::data_access` for an embedding program). The service holds every local
-file and folder to the same folders plus `Videos/IDN Recordings`: file inputs, lists,
+file and folder to the same folders plus the recordings folder (below): file inputs, lists,
 slideshows, picture layers, filters' files and recordings (§S.17a); network addresses
 (`rtsp://`, `srt://`, `http(s)://`, …) are taken as before, `file://` is not.
 
@@ -181,7 +181,13 @@ one-device-per-process story and the readback API.
 idn-switcher [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [--port N]
              [--preview] [--multiview] [--input SOURCE]... [--no-node] [--cpu]
              [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
+             [--recordings DIR]
 ```
+
+Recordings go in `Videos/IDN Recordings` in the user's home, or in `--recordings DIR`
+(`ServiceConfig::recordings`): a folder on this machine, made when missing, and never the
+switcher's own folder or one around it. The machine's Node is told which one it is, for the
+site's cloud backup; a folder used before goes on being copied while it is there.
 
 The API is on `http://127.0.0.1:29210/api/v1/`. With a password (`echo … |
 idn-switcher --lan-password -`, or an environment variable), it is also on the network

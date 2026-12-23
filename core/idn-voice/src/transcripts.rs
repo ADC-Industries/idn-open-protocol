@@ -6,9 +6,11 @@
 //! and stays while it is protected.
 //!
 //! Voice keeps its own queue ([`crate::model::Settings::transcript_queue`] jobs at most)
-//! and hands the transcriber [`crate::model::Settings::transcript_jobs`] of them at a time;
-//! a job outlives the request that asked for it. Its progress and end are published as
-//! `transcript` events (`idn/site/voice/events`, an endpoint's stream).
+//! and hands the transcriber [`crate::model::Settings::transcript_jobs`] of them at a time:
+//! those asked one by one before those of a call for many, first come first served among
+//! each. A call for many leaves some of the queue free ([`bulk_room`]). A job outlives the
+//! request that asked for it. Its progress and end are published as `transcript` events
+//! (`idn/site/voice/events`, an endpoint's stream).
 //!
 //! Without a transcriber (none given, or the host has none) nothing is made: the calls that
 //! make one answer 501; transcripts kept before can still be read, searched and removed.
@@ -175,6 +177,32 @@ pub struct TranscriptJob {
     /// When its progress was last published.
     #[serde(skip)]
     told: Option<Instant>,
+    /// Asked for by itself: its place among those (none: asked in a call for many only).
+    #[serde(skip)]
+    single: Option<u64>,
+}
+
+impl TranscriptJob {
+    /// Where it comes among the jobs not ended, the lowest first: those running, those
+    /// waiting in the transcriber, those asked one by one, then those of calls for many.
+    fn turn(&self) -> (u8, u64) {
+        match (self.state, self.handed, self.single) {
+            (JobState::Running, ..) => (0, self.engine.unwrap_or(0)),
+            (_, true, _) => (1, self.engine.unwrap_or(u64::MAX)),
+            (_, _, Some(n)) => (2, n),
+            _ => (3, self.job),
+        }
+    }
+}
+
+/// Of a queue of `queue` jobs, how many may wait or run for a call for many to add one
+/// more: a tenth of the queue (at least one place) is left for recordings asked one by
+/// one. A queue of one job leaves none.
+pub fn bulk_room(queue: usize) -> usize {
+    if queue <= 1 {
+        return queue;
+    }
+    queue - (queue / 10).max(1)
 }
 
 /// The most of a job's text it shows while it runs (its end); the transcript has all.
@@ -198,6 +226,8 @@ pub struct Transcripts {
     transcriber: RwLock<Option<Arc<dyn Transcriber>>>,
     jobs: Mutex<BTreeMap<u64, TranscriptJob>>,
     next: AtomicU64,
+    /// The next place among the jobs asked one by one.
+    next_single: AtomicU64,
     hub: OnceLock<Weak<Hub>>,
     /// Itself, for the transcriber's callbacks (which never keep it alive).
     me: Weak<Transcripts>,
@@ -209,6 +239,7 @@ impl Transcripts {
             transcriber: RwLock::new(None),
             jobs: Mutex::default(),
             next: AtomicU64::new(1),
+            next_single: AtomicU64::new(1),
             hub: OnceLock::new(),
             me: me.clone(),
         })
@@ -251,11 +282,13 @@ impl Transcripts {
             .clone()
     }
 
-    /// Every job: those not ended in their order, then those ended, the newest first.
+    /// Every job: those not ended in the order they run, then those ended, the newest
+    /// first.
     pub fn list(&self) -> Vec<TranscriptJob> {
         let g = self.jobs.lock_ok();
         let mut out: Vec<TranscriptJob> =
             g.values().filter(|j| !j.state.ended()).cloned().collect();
+        out.sort_by_key(TranscriptJob::turn);
         out.extend(g.values().rev().filter(|j| j.state.ended()).cloned());
         out
     }
@@ -289,6 +322,19 @@ impl Transcripts {
             .cloned()
     }
 
+    /// As [`active`](Self::active), for a recording asked by itself: a job of a call for
+    /// many still in Voice's queue moves up behind those asked one by one.
+    pub fn move_up(&self, clip: u64, language: &str) -> Option<TranscriptJob> {
+        let mut g = self.jobs.lock_ok();
+        let j = g
+            .values_mut()
+            .find(|j| j.clip == clip && !j.state.ended() && Self::covers(j, Some(language)))?;
+        if !j.handed && j.single.is_none() {
+            j.single = Some(self.next_single.fetch_add(1, Ordering::Relaxed));
+        }
+        Some(j.clone())
+    }
+
     /// Recording `clip`'s last job for `language` (none: any) that failed.
     pub fn last_failed(&self, clip: u64, language: Option<&str>) -> Option<TranscriptJob> {
         self.jobs
@@ -300,9 +346,17 @@ impl Transcripts {
     }
 
     /// A job for recording `clip` in `language` with `model` (as the transcriber resolved
-    /// them), asked by `by`: queued (the caller checked the queue's room), handed to the
-    /// transcriber by [`pump`](Self::pump).
-    pub fn enqueue(&self, clip: u64, language: &str, model: &str, by: &str) -> TranscriptJob {
+    /// them), asked by `by`, by itself (`single`: before those that aren't) or in a call
+    /// for many: queued (the caller checked the queue's room), handed to the transcriber
+    /// by [`pump`](Self::pump).
+    pub fn enqueue(
+        &self,
+        clip: u64,
+        language: &str,
+        model: &str,
+        by: &str,
+        single: bool,
+    ) -> TranscriptJob {
         let job = self.next.fetch_add(1, Ordering::Relaxed);
         let j = TranscriptJob {
             job,
@@ -321,6 +375,7 @@ impl Transcripts {
             engine: None,
             cancel: false,
             told: None,
+            single: single.then(|| self.next_single.fetch_add(1, Ordering::Relaxed)),
         };
         self.jobs.lock_ok().insert(job, j.clone());
         if let Some(h) = self.hub() {
@@ -329,9 +384,9 @@ impl Transcripts {
         j
     }
 
-    /// Jobs waiting in Voice's queue handed to the transcriber, oldest first, until the
-    /// site's `transcript_jobs` are with it. On a thread that may wait (it reads the
-    /// store); never under a lock of its own while it asks the transcriber.
+    /// Jobs waiting in Voice's queue handed to the transcriber, those asked one by one
+    /// first, until the site's `transcript_jobs` are with it. On a thread that may wait
+    /// (it reads the store); never under a lock of its own while it asks the transcriber.
     pub fn pump(&self) {
         let (Some(hub), Some(t)) = (self.hub(), self.get()) else {
             return;
@@ -346,7 +401,8 @@ impl Transcripts {
                 }
                 let Some(j) = g
                     .values_mut()
-                    .find(|j| !j.handed && j.state == JobState::Queued)
+                    .filter(|j| !j.handed && j.state == JobState::Queued)
+                    .min_by_key(|j| j.turn())
                 else {
                     return;
                 };
@@ -674,5 +730,43 @@ mod tests {
         assert!(!TextMatch::new("camión", true).unwrap().hits("camiónes"));
         assert_eq!(tail("abcdef", 3), "def");
         assert_eq!(tail("ab", 3), "ab");
+    }
+
+    /// Those asked one by one come first, in the order asked; one of a call for many asked
+    /// by itself moves up behind them, once.
+    #[test]
+    fn jobs_asked_one_by_one_go_first() {
+        let t = Transcripts::new();
+        let order = || t.list().iter().map(|j| j.clip).collect::<Vec<_>>();
+        for clip in [1, 2, 3] {
+            t.enqueue(clip, "en", "base.en", "ann", false);
+        }
+        t.enqueue(4, "en", "base.en", "ann", true);
+        t.enqueue(5, "en", "base.en", "ann", true);
+        assert_eq!(order(), [4, 5, 1, 2, 3]);
+        let up = t.move_up(3, "en").unwrap();
+        assert_eq!((up.job, up.clip), (3, 3));
+        assert_eq!(order(), [4, 5, 3, 1, 2]);
+        t.move_up(4, "en").unwrap();
+        t.move_up(3, "en").unwrap();
+        assert_eq!(order(), [4, 5, 3, 1, 2]);
+        assert!(t.move_up(2, "es").is_none());
+        assert!(t.move_up(9, "en").is_none());
+        // One running stays where it is, whatever is asked after it.
+        {
+            let mut g = t.jobs.lock_ok();
+            let j = g.get_mut(&1).unwrap();
+            (j.handed, j.engine, j.state) = (true, Some(1), JobState::Running);
+        }
+        assert_eq!(order(), [1, 4, 5, 3, 2]);
+    }
+
+    /// A tenth of the queue, at least one place, is kept from calls for many.
+    #[test]
+    fn a_call_for_many_leaves_room() {
+        assert_eq!(bulk_room(200), 180);
+        assert_eq!(bulk_room(10), 9);
+        assert_eq!(bulk_room(2), 1);
+        assert_eq!(bulk_room(1), 1);
     }
 }

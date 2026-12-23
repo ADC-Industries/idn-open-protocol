@@ -83,17 +83,21 @@ impl Hub {
     /// The channels an assignment names, as they are now (by name, any case): those it is
     /// put in, and of those the ones it listens in only.
     pub(super) fn assigned(&self, chans: &[ChannelGrant]) -> (Vec<u32>, Vec<u32>) {
-        let st = self.st.lock_ok();
         let (mut granted, mut listen) = (Vec::new(), Vec::new());
+        if chans.is_empty() {
+            return (granted, listen);
+        }
+        // (Found by name in one pass: each name looked for among all the channels, on a
+        // site with many of both, held the hub's lock for long.)
+        let mut ids: HashMap<String, u32> = HashMap::new();
+        for c in self.st.lock_ok().channels.values() {
+            ids.entry(c.name.to_ascii_lowercase()).or_insert(c.id);
+        }
         for g in chans {
-            let found = st
-                .channels
-                .values()
-                .find(|c| c.name.eq_ignore_ascii_case(g.name.trim()));
-            if let Some(c) = found {
-                granted.push(c.id);
+            if let Some(&id) = ids.get(&g.name.trim().to_ascii_lowercase()) {
+                granted.push(id);
                 if !g.talk {
-                    listen.push(c.id);
+                    listen.push(id);
                 }
             }
         }
@@ -190,10 +194,10 @@ impl Hub {
         by: &str,
     ) -> Result<Value, String> {
         let mut a = given;
-        a.check_as("person")?;
+        let set = self.settings();
+        a.check_as("person", set.max_channels)?;
         let now = now_ms();
         a.tidy(now);
-        let set = self.settings();
         let ttl = ttl_s.unwrap_or(set.person_ttl_s as u64);
         if !(60..=set.person_ttl_max_s as u64).contains(&ttl) {
             return Err(format!("ttl_s: 60 to {}", set.person_ttl_max_s));
@@ -370,6 +374,9 @@ impl Hub {
             return self.person_end(id, None, WITHDRAWN);
         };
         let who = self.person_who(&p);
+        if self.follows(&who, |st| Self::person_sessions(st, id)) {
+            return;
+        }
         let settings = self.store.user_settings(who.key());
         let dispatch = self.dispatch(&who);
         let mut st = self.st.lock_ok();
@@ -398,15 +405,20 @@ impl Hub {
         }
     }
 
-    /// The people on now, each once: `{id, name, key}`.
+    /// The people on now, each once: `{id, name, key, dispatch}` (`dispatch`: whether they
+    /// have the dispatch permission).
     pub(super) fn people_on(st: &State) -> Vec<Value> {
         let mut seen = BTreeSet::new();
         st.sessions
             .values()
             .filter_map(|s| {
                 let p = s.who.person.as_ref()?;
-                seen.insert(p.id.as_str())
-                    .then(|| json!({"id": p.id, "name": s.who.name, "key": s.who.key()}))
+                seen.insert(p.id.as_str()).then(|| {
+                    json!({
+                        "id": p.id, "name": s.who.name, "key": s.who.key(),
+                        "dispatch": is_dispatch(&s.who, &st.settings),
+                    })
+                })
             })
             .collect()
     }

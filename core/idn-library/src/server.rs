@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+mod coming;
 mod from_copy;
 mod items;
 mod parts;
@@ -27,6 +28,7 @@ mod previews;
 mod requests;
 mod uploads;
 
+pub use coming::{COMING, ComingCounts};
 pub(crate) use items::entry_item;
 pub use items::read_catalog;
 use items::*;
@@ -131,6 +133,9 @@ pub struct LibraryServer {
     /// Transcripts made on request: the transcriber, its jobs and what is kept
     /// ([`crate::transcripts`]).
     pub(crate) transcripts: crate::transcripts::Transcripts,
+    /// Items a restore is bringing back, listed before their files are here (locked after
+    /// the index).
+    coming: Mutex<coming::ComingItems>,
 }
 
 /// The folders a library is open on in this program: one at a time (an
@@ -142,6 +147,16 @@ static OPEN_DIRS: Mutex<std::collections::BTreeSet<PathBuf>> =
 static OPEN_DIRS_CHANGED: Condvar = Condvar::new();
 /// How long `open` and `close` wait for an instance's end.
 const OPEN_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits until no library is open in `dir` or below it: for a test's folder to be removed,
+/// which a library still closing on its own thread would write into again.
+#[cfg(test)]
+pub(crate) fn wait_closed_in(dir: &Path) {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    drop(open_dirs_wait(OPEN_WAIT, |o| {
+        !o.iter().any(|open| open.starts_with(&dir))
+    }));
+}
 
 /// Waits up to `wait` until `cond` holds of the open folders; the folders then, held.
 fn open_dirs_wait(
@@ -256,7 +271,7 @@ impl Drop for LibraryServer {
         if let Some(c) = self.previews.copies.get() {
             c.wake();
         }
-        // (A store the archive started, rclone's, ends with the library.)
+        // (What the archive's location runs for it, an rclone, ends with the library.)
         self.archive.halt();
         // (No segment coded once the library is gone: those waiting are told.)
         self.playback.stop();
@@ -373,7 +388,20 @@ impl LibraryServer {
             ));
             ix.save_whole()?;
         }
-        if ix.rescan() {
+        let mut changed = ix.rescan();
+        // Items a restore this program ended under was bringing back: listed as coming
+        // then, not any more (told, for those that go by the changes).
+        let ended: Vec<String> = ix
+            .gone
+            .iter()
+            .filter(|(e, _, back)| *back && !ix.items.contains_key(&e.id))
+            .map(|(e, ..)| e.id.clone())
+            .collect();
+        for id in &ended {
+            ix.note("removed", id);
+            changed = true;
+        }
+        if changed {
             ix.save()?;
         }
         let archive = crate::archive::Archive::new();
@@ -424,6 +452,7 @@ impl LibraryServer {
             archive,
             playback,
             transcripts: crate::transcripts::Transcripts::new(),
+            coming: Mutex::default(),
         });
         // (Held by the instance from now on: its `Drop` lets go.)
         holding.0 = None;
@@ -550,7 +579,8 @@ impl LibraryServer {
             return false;
         };
         let mut ix = self.index.lock_ok();
-        let changed = ix.apply(look, true);
+        let mut changed = ix.apply(look, true);
+        changed |= self.coming_taken(&mut ix);
         if changed {
             self.saved(&ix);
         }

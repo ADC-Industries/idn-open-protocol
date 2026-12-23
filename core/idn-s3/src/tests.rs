@@ -233,6 +233,7 @@ fn a_heads_answer_gives_size_time_and_tag() {
             size: 10,
             modified: Some(784_111_777),
             etag: "abc-2".into(),
+            sha256: None,
         }
     );
     assert_eq!(
@@ -241,8 +242,17 @@ fn a_heads_answer_gives_size_time_and_tag() {
             size: 0,
             modified: None,
             etag: String::new(),
+            sha256: None,
         }
     );
+    // A SHA-256 noted with it, in small letters; what isn't one is none.
+    let noted = |s: &str| {
+        head_of(&answer(&[("content-length", "0"), (SUM_HEADER, s)]))
+            .unwrap()
+            .sha256
+    };
+    assert_eq!(noted(&EMPTY.to_ascii_uppercase()).as_deref(), Some(EMPTY));
+    assert_eq!(noted("abc"), None);
     assert!(head_of(&answer(&[("etag", "\"x\"")])).is_err());
     assert_eq!(bare_etag("W/\"x\""), "x");
     assert_eq!(bare_etag(" \"x\" "), "x");
@@ -598,6 +608,197 @@ fn a_transfer_tells_its_progress_often_and_stops_when_told() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A file's SHA-256 goes with it as metadata, for one sent in one request and one sent in
+/// parts; working it out can be stopped, before anything is sent.
+#[test]
+fn a_files_sum_is_noted_with_the_object() {
+    let ok = b"HTTP/1.1 200 OK\r\nETag: \"t\"\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let xml = "<R><UploadId>u1</UploadId></R>";
+    let begun = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    )
+    .into_bytes();
+    let (endpoint, got) = local_server(vec![
+        ok.clone(),
+        ok.clone(),
+        begun,
+        ok.clone(),
+        ok.clone(),
+        ok,
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        part_mb: 5,
+        ..settings()
+    })
+    .unwrap();
+    let tmp = idn_common::testing::TempDir::new("s3-sum");
+    let (small, large) = (tmp.join("small"), tmp.join("large"));
+    std::fs::write(&small, b"abc").unwrap();
+    let data: Vec<u8> = (0..(5usize << 20) + 9).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&large, &data).unwrap();
+    let wait = Duration::from_secs(10);
+    let noted = |head: &str| {
+        let line = head
+            .lines()
+            .find_map(|l| l.strip_prefix("x-amz-meta-sha256: "));
+        line.map(str::to_owned)
+    };
+    c.put_file_with_sum("small", &small, "", &mut |_, _| true)
+        .unwrap();
+    let head = got.recv_timeout(wait).unwrap().0;
+    assert_eq!(noted(&head), Some(sign::sha256_hex(b"abc")), "{head}");
+    assert!(head.contains(";x-amz-meta-sha256,"), "signed too: {head}");
+    // Not asked for: not noted.
+    c.put_file("small", &small, "", &mut |_, _| true).unwrap();
+    assert_eq!(noted(&got.recv_timeout(wait).unwrap().0), None);
+    let mut told = Vec::new();
+    c.put_file_with_sum("large", &large, "", &mut |done, _| {
+        told.push(done);
+        true
+    })
+    .unwrap();
+    assert_eq!((told[0], told.last()), (0, Some(&(data.len() as u64))));
+    let (head, _) = got.recv_timeout(wait).unwrap();
+    assert!(head.starts_with("POST ") && head.contains("uploads"));
+    assert_eq!(noted(&head), Some(sign::sha256_hex(&data)), "{head}");
+    // (The parts carry the whole file, from its beginning.)
+    let first = got.recv_timeout(wait).unwrap().1;
+    let second = got.recv_timeout(wait).unwrap().1;
+    assert!([first, second].concat() == data);
+    let _ = got.recv_timeout(wait).unwrap();
+    // Stopped while it is worked out: nothing is asked of the store.
+    let e = c
+        .put_file_with_sum("large", &large, "", &mut |_, _| false)
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert!(got.try_recv().is_err());
+}
+
+/// A file written to between the look for its SHA-256 and its last part: the upload is
+/// withdrawn, never ended with a sum of other content.
+#[test]
+fn a_file_changed_while_it_is_sent_is_no_object() {
+    let ok = b"HTTP/1.1 200 OK\r\nETag: \"t\"\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let xml = "<R><UploadId>u1</UploadId></R>";
+    let begun = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    )
+    .into_bytes();
+    let (endpoint, got) = local_server(vec![begun, ok.clone(), ok.clone(), ok]);
+    let c = Client::new(Settings {
+        endpoint,
+        part_mb: 5,
+        ..settings()
+    })
+    .unwrap();
+    let tmp = idn_common::testing::TempDir::new("s3-changed");
+    let file = tmp.join("large");
+    std::fs::write(&file, vec![1u8; (5 << 20) + 9]).unwrap();
+    // (The same size, another time.)
+    let e = c
+        .put_file_with_sum("large", &file, "", &mut |done, _| {
+            if done > 0 {
+                let f = File::options().write(true).open(&file).unwrap();
+                f.set_modified(UNIX_EPOCH + Duration::from_secs(1_000))
+                    .unwrap();
+            }
+            true
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("changed while it was sent"), "{e}");
+    let wait = Duration::from_secs(10);
+    let heads: Vec<String> = (0..4).map(|_| got.recv_timeout(wait).unwrap().0).collect();
+    assert!(heads[0].starts_with("POST ") && heads[2].contains("partNumber=2"));
+    assert!(
+        heads[3].starts_with("DELETE ") && heads[3].contains("uploadId=u1"),
+        "{}",
+        heads[3]
+    );
+}
+
+/// Uploads begun and not ended are listed page after page, with when each last got a part,
+/// and withdrawn by key and id.
+#[test]
+fn uploads_not_ended_are_listed_and_withdrawn() {
+    let xml = |body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let (endpoint, got) = local_server(vec![
+        xml("<ListMultipartUploadsResult><Prefix>a/</Prefix>\
+             <NextKeyMarker>a/x &amp; y</NextKeyMarker>\
+             <NextUploadIdMarker>u1</NextUploadIdMarker><IsTruncated>true</IsTruncated>\
+             <Upload><Key>a/x &amp; y</Key><UploadId>u1</UploadId>\
+             <Initiated>2026-12-21T10:00:00.000Z</Initiated></Upload>\
+             </ListMultipartUploadsResult>"),
+        xml(
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>\
+             <Upload><Key>a/z</Key><UploadId>u2</UploadId></Upload>\
+             </ListMultipartUploadsResult>",
+        ),
+        xml("<ListPartsResult><IsTruncated>true</IsTruncated>\
+             <NextPartNumberMarker>1</NextPartNumberMarker><Part><PartNumber>1</PartNumber>\
+             <LastModified>2026-12-21T10:00:00Z</LastModified></Part></ListPartsResult>"),
+        xml("<ListPartsResult><IsTruncated>false</IsTruncated><Part>\
+             <PartNumber>2</PartNumber><LastModified>2026-12-21T10:00:09Z</LastModified>\
+             </Part></ListPartsResult>"),
+        gone.clone(),
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        gone,
+    ]);
+    let c = Client::new(Settings {
+        endpoint,
+        ..settings()
+    })
+    .unwrap();
+    let mut all = Vec::new();
+    c.list_uploads("a/", &mut |u| {
+        all.push(u);
+        Ok(())
+    })
+    .unwrap();
+    let upload = |key: &str, id: &str, started| Upload {
+        key: key.into(),
+        id: id.into(),
+        started,
+    };
+    assert_eq!(
+        all,
+        [
+            upload("a/x & y", "u1", Some(1_797_847_200)),
+            upload("a/z", "u2", None)
+        ]
+    );
+    assert_eq!(c.last_part("a/z", "u2").unwrap(), Some(1_797_847_209));
+    assert_eq!(c.last_part("a/z", "u3").unwrap(), None);
+    c.abort_upload("a/z", "u2").unwrap();
+    c.abort_upload("a/z", "u2").unwrap();
+    let heads: Vec<String> = got.iter().take(7).map(|(h, _)| h).collect();
+    let first = heads[0].lines().next().unwrap();
+    assert!(
+        first.contains("uploads=") && first.contains("prefix=a%2F") && !first.contains("marker"),
+        "{first}"
+    );
+    assert!(
+        heads[1].contains("key-marker=a%2Fx%20%26%20y") && heads[1].contains("upload-id-marker=u1"),
+        "{}",
+        heads[1]
+    );
+    assert!(heads[3].contains("part-number-marker=1"), "{}", heads[3]);
+    assert!(
+        heads[5].starts_with("DELETE /clips/a/z?uploadId=u2 "),
+        "{}",
+        heads[5]
+    );
+}
+
 /// A file that would need more than 10,000 parts of the size set is sent in larger ones.
 /// (Not on Windows, where a file made long takes its room on the disk.)
 #[cfg(unix)]
@@ -803,6 +1004,17 @@ fn a_large_file_goes_in_parts_and_comes_back_in_ranges() {
     );
     assert_eq!(seen.last(), Some(&(size as u64, size as u64)));
     assert_eq!(c.head(&key).unwrap(), Some(size as u64));
+    // Its SHA-256, when asked for: kept by the store, and by a copy inside it.
+    let summed = unique("summed");
+    c.put_file_with_sum(&summed, &from, "", &mut |_, _| true)
+        .unwrap();
+    let moved = unique("summed-copy");
+    c.copy(&summed, &moved).unwrap();
+    for k in [summed, moved] {
+        let noted = c.head_object(&k).unwrap().unwrap().sha256;
+        assert_eq!(noted, Some(sign::sha256_hex(&data)));
+        c.delete(&k).unwrap();
+    }
     let to = tmp.join("to.bin");
     let mut seen = vec![(0, size as u64)];
     assert!(

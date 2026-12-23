@@ -291,26 +291,25 @@ pub fn write_new_dir<T>(
 /// Copies every file under `from` into `to` (which exists), folders made as found, each
 /// file and folder synced to the disk; links not followed (each logged as left out, after
 /// `log_name` when there is one, the name of what the copy is for);
-/// `skip(name, depth)` leaves a name out (`depth` 0 for `from`'s own entries, 1 inside
-/// its folders, …). A name that isn't UTF-8 fails the copy (it can't be shown to `skip`,
+/// `skip(path)` leaves a file or a folder out (its path under `from`, with `/`). A name that isn't UTF-8 fails the copy (it can't be shown to `skip`,
 /// and a copy never leaves a file out unseen). Returns the files and bytes copied.
 pub fn copy_dir(
     from: &Path,
     to: &Path,
-    skip: &dyn Fn(&str, usize) -> bool,
+    skip: &dyn Fn(&str) -> bool,
     log_name: Option<&str>,
 ) -> io::Result<(u64, u64)> {
     let (mut files, mut bytes) = (0u64, 0u64);
-    copy_dir_at(from, to, skip, log_name, 0, &mut files, &mut bytes)?;
+    copy_dir_at(from, to, skip, log_name, "", &mut files, &mut bytes)?;
     Ok((files, bytes))
 }
 
 fn copy_dir_at(
     from: &Path,
     to: &Path,
-    skip: &dyn Fn(&str, usize) -> bool,
+    skip: &dyn Fn(&str) -> bool,
     log_name: Option<&str>,
-    depth: usize,
+    under: &str,
     files: &mut u64,
     bytes: &mut u64,
 ) -> io::Result<()> {
@@ -326,14 +325,19 @@ fn copy_dir_at(
                 ),
             ));
         };
-        if skip(n, depth) {
+        let rel = if under.is_empty() {
+            n.to_owned()
+        } else {
+            format!("{under}/{n}")
+        };
+        if skip(&rel) {
             continue;
         }
         let t = e.file_type()?;
         let dest = to.join(&name);
         if t.is_dir() {
             std::fs::create_dir(&dest)?;
-            copy_dir_at(&e.path(), &dest, skip, log_name, depth + 1, files, bytes)?;
+            copy_dir_at(&e.path(), &dest, skip, log_name, &rel, files, bytes)?;
         } else if t.is_file() {
             *bytes += std::fs::copy(e.path(), &dest)?;
             sync_file(&dest)?;
@@ -565,13 +569,8 @@ mod tests {
         let to = d.join("to");
         std::fs::create_dir(&to).unwrap();
         assert!(is_empty_dir(&to).unwrap());
-        let (files, bytes) = copy_dir(
-            &from,
-            &to,
-            &|n: &str, depth: usize| n == "skip.me" || (depth > 0 && n == "a"),
-            None,
-        )
-        .unwrap();
+        let (files, bytes) =
+            copy_dir(&from, &to, &|p: &str| p == "skip.me" || p == "sub/a", None).unwrap();
         assert_eq!((files, bytes), (2, 5));
         assert!(to.join("sub/b").exists() && !to.join("sub/a").exists());
         assert!(!is_empty_dir(&to).unwrap());
@@ -592,7 +591,7 @@ mod tests {
         std::fs::write(from.join(odd), b"x").unwrap();
         let to = d.join("to");
         std::fs::create_dir(&to).unwrap();
-        let e = copy_dir(&from, &to, &|_: &str, _: usize| false, None).unwrap_err();
+        let e = copy_dir(&from, &to, &|_: &str| false, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         assert!(e.to_string().contains("isn't UTF-8"), "{e}");
     }

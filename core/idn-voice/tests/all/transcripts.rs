@@ -211,6 +211,8 @@ fn tone(secs: f32) -> Vec<Vec<u8>> {
 #[derive(Default)]
 struct Fake {
     texts: Mutex<HashMap<u64, String>>,
+    /// The recordings, in the order they were run.
+    ran: Mutex<Vec<u64>>,
     hold: Mutex<bool>,
     wake: Condvar,
     stops: Mutex<HashMap<u64, Arc<AtomicBool>>>,
@@ -285,6 +287,7 @@ impl Fake {
         }
         progress(0.5, "so far");
         let clip: u64 = label.strip_prefix("voice:").unwrap().parse().unwrap();
+        self.ran.lock_ok().push(clip);
         let text = self.texts.lock_ok().get(&clip).cloned().unwrap_or_default();
         if text == "FAIL" {
             return Err("the worker ended (killed by a signal)".into());
@@ -675,6 +678,50 @@ async fn jobs_wait_their_turn_and_are_cancelled() {
     assert_eq!(st, 202);
     made(addr, &ann, c, "en").await;
     assert!(fake.most_running.load(SeqCst) <= 1);
+}
+
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_asked_by_itself_goes_before_a_call_for_many() {
+    let (addr, v, _, fake) = with_fake().await;
+    let ann = login(addr, "ann").await;
+    let mut s = v.hub.settings();
+    s.transcript_queue = 5;
+    v.hub.put_settings(s).unwrap();
+    let at = now_ms() - 60_000;
+    let ids: Vec<u64> = (0..6)
+        .map(|i| record(&v, Some(1), "ann", at + i * 1000, &tone(0.2)))
+        .collect();
+    fake.hold(true);
+    // The call for many leaves one of the queue's five places.
+    let bulk = "/voice/api/recordings/transcripts";
+    let (st, r) = call(addr, "POST", bulk, &ann, json!({"ids": ids[..5]})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["queued"].as_array().unwrap().len(), 4);
+    assert_eq!(r["full"], true);
+    let ask = |id: u64| format!("/voice/api/recordings/{id}/transcript");
+    let (st, one) = call(addr, "POST", &ask(ids[5]), &ann, json!({})).await;
+    assert_eq!(st, 202, "{one}");
+    // One of the call's own, asked by itself: the same job, moved up, the queue full or not.
+    let (st, up) = call(addr, "POST", &ask(ids[3]), &ann, json!({})).await;
+    assert_eq!(st, 202, "{up}");
+    assert_eq!(up["job"]["job"], r["queued"][3]["job"]);
+    let (st, e) = call(addr, "POST", &ask(ids[4]), &ann, json!({})).await;
+    assert_eq!(st, 429, "{e}");
+    // Listed in the order they run: the one with the transcriber stays first.
+    let order = [ids[0], ids[5], ids[3], ids[1], ids[2]];
+    let (st, l) = call(addr, "GET", &format!("{bulk}/jobs"), &ann, json!({})).await;
+    assert_eq!(st, 200, "{l}");
+    let listed: Vec<u64> = l["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["clip"].as_u64().unwrap())
+        .collect();
+    assert_eq!(listed, order);
+    fake.hold(false);
+    until("all run", async || fake.ran.lock_ok().len() == 5).await;
+    assert_eq!(*fake.ran.lock_ok(), order);
 }
 
 #[cfg(feature = "opus")]

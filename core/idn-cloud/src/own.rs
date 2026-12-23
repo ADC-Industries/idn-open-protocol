@@ -1,20 +1,25 @@
-//! Copies to a folder or an S3 store by this crate's own code, with no rclone program:
-//! what [`crate::backup`] does for a [`Remote::Folder`] and a [`Remote::S3`]
-//! ([`Place`], [`sync`], [`prune`]). The other kinds of destination go through rclone; what
-//! is asked before its copy ([`hold_back`]) and what is tidied after it ([`prune`]) is the
-//! same code.
+//! The one order files are copied in, whatever the destination is: what
+//! [`crate::backup`] does through a [`Place`] ([`sync`], [`prune`]). A folder and an S3 store
+//! are reached with no rclone program; for the other kinds each file sent or moved is a call
+//! to rclone.
 //!
-//! What is left in the destination is what rclone's copy left there, so one made by
-//! either is carried on by the other: `…/current/…` the files under their real names,
-//! `…/removed/YYYY-MM-DD/HHMMSS/…` what a run replaced or deleted.
+//! What is left in the destination is the same for all: `…/current/…` the files under
+//! their real names, `…/removed/YYYY-MM-DD/HHMMSS/…` what a run replaced or deleted.
 //!
 //! - A file is sent when the destination has none of its name, or one of another size
-//!   or time. A folder keeps each file's time; an S3 store doesn't, so what was sent is
+//!   or time. Most places keep each file's time; an S3 store doesn't, so what was sent is
 //!   remembered here ([`Sent`]) and, for a file not remembered, the store's copy counts
 //!   as the same when it has the size and was put there no earlier than the file was
 //!   last changed.
-//! - What is replaced or deleted here is moved to the run's `removed` folder first
-//!   (inside the destination: a rename in a folder, a copy made by the store itself).
+//! - What is replaced goes to the run's `removed` folder once the new file is whole in the
+//!   destination ([`Place::replace`]), and what was deleted here at the end, once every file
+//!   was sent: a run ended at any point leaves each file's old or new version in
+//!   `current`. Where a destination was gone between the two moves of a file, the next run
+//!   gives the new one its name before anything else.
+//! - A run cut short leaves a file half sent: in a folder one named `NAME.RANDOM.partial`
+//!   ([`on_its_way`]; a file of the source whose name only ends so is copied as any), in a
+//!   store an upload not ended, whose parts it keeps and charges for. Those nothing came to
+//!   for [`crate::Rules::leftover_hours`] are removed as a round begins ([`clear_leftovers`]).
 //! - Links and special files aren't copied; what the job leaves out ([`Filter`]) is
 //!   neither sent nor, when the destination has it, removed.
 //! - A file whose name a copy can't keep (not UTF-8, or with a `\` in it) is passed over
@@ -24,29 +29,32 @@
 //!   stays as it was ([`held_back`]).
 
 pub(crate) mod filter;
-pub(crate) mod limit;
 
 use crate::backup::HOLD_BACK_MIN_FILES;
 pub(crate) use filter::Filter;
+use idn_common::sync::LockOk as _;
 use idn_rclone::path::{join, under};
-use idn_rclone::place::{Entry, PARTIAL, Place, PutAs, Trouble, trouble};
+use idn_rclone::place::{Entry, Place, PutAs, Trouble, on_its_way, replaced_by, told, trouble};
 use idn_rclone::walk::{Found, walk};
-pub(crate) use limit::Limiter;
+pub(crate) use idn_storage::Limiter;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// What a copy has done so far, told to its caller at every look ([`sync`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Progress {
-    /// Bytes sent, of whole files and of the one on its way.
+    /// Bytes sent, of whole files and of those on their way.
     pub bytes: u64,
     /// Files sent whole.
     pub files: u64,
-    /// The file on its way: its path, its size and the speed it goes at (bytes a
-    /// second).
+    /// The largest file on its way: its path, its size and the speed it goes at (bytes
+    /// a second).
     pub flight: Option<(String, u64, f64)>,
     /// Files (a folder, whole, ending in `/`) not copied because the copy can't keep
     /// their names, as they can be shown.
@@ -126,15 +134,120 @@ impl Sent {
     }
 }
 
-/// How often, at most, a copy's caller is asked whether to go on while a file is on its
+/// How often, at most, a copy's caller is asked whether to go on while files are on their
 /// way.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// The longest a file waiting for the speed limit goes without seeing that the copy is cut.
+const CUT_STEP: Duration = Duration::from_millis(100);
+
+/// The files a copy has on their way, each handled on a thread of its own.
+#[derive(Default)]
+struct Flights {
+    /// The copy is cut: each ends as soon as it can.
+    cut: AtomicBool,
+    /// Those being sent, by their numbers.
+    sent: Mutex<HashMap<usize, Flight>>,
+}
+
+#[derive(Clone)]
+struct Flight {
+    path: String,
+    size: u64,
+    sent: u64,
+    began: Instant,
+}
+
+impl Flights {
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
+    }
+
+    /// `look` asked with `progress` (of whole files) and what is on its way: whether the
+    /// copy is cut, now or before.
+    fn look(&self, progress: &mut Progress, look: &mut dyn FnMut(&Progress) -> bool) -> bool {
+        let whole = progress.bytes;
+        {
+            let sent = self.sent.lock_ok();
+            progress.bytes += sent.values().map(|f| f.sent).sum::<u64>();
+            progress.flight = sent.values().max_by_key(|f| f.size).map(|f| {
+                let secs = f.began.elapsed().as_secs_f64().max(0.001);
+                (f.path.clone(), f.size, f.sent as f64 / secs)
+            });
+        }
+        if look(progress) {
+            self.cut.store(true, Ordering::Relaxed);
+        }
+        progress.bytes = whole;
+        progress.flight = None;
+        self.is_cut()
+    }
+}
+
+/// `count` files handled by `one` (each by its number, in order), up to `most` at once;
+/// `ended` is told how each did, and says whether to begin more. `look` is asked before each
+/// and every [`LOOK_EVERY`] ([`Flights::look`]). Returns once none is on its way: whether the
+/// copy was cut.
+fn at_once(
+    most: usize,
+    count: usize,
+    progress: &mut Progress,
+    look: &mut dyn FnMut(&Progress) -> bool,
+    one: &(dyn Fn(usize, &Flights) -> io::Result<()> + Sync),
+    ended: &mut dyn FnMut(usize, io::Result<()>, &mut Progress) -> bool,
+) -> bool {
+    let flights = Flights::default();
+    let flights = &flights;
+    std::thread::scope(|threads| {
+        let (say, heard) = mpsc::channel();
+        let (mut next, mut busy, mut more) = (0, 0, true);
+        let mut last = Instant::now();
+        loop {
+            while more && !flights.is_cut() && busy < most.max(1) && next < count {
+                last = Instant::now();
+                if flights.look(progress, look) {
+                    break;
+                }
+                let (n, say) = (next, say.clone());
+                threads.spawn(move || {
+                    let done = catch_unwind(AssertUnwindSafe(|| one(n, flights)));
+                    let done = done.unwrap_or_else(|_| Err(io::Error::other("broke off")));
+                    let _ = say.send((n, done));
+                });
+                next += 1;
+                busy += 1;
+            }
+            if busy == 0 {
+                return flights.is_cut();
+            }
+            match heard.recv_timeout(LOOK_EVERY.saturating_sub(last.elapsed())) {
+                Ok((n, done)) => {
+                    busy -= 1;
+                    flights.sent.lock_ok().remove(&n);
+                    match done {
+                        // (The place was told to stop before a look saw it.)
+                        Err(e) if trouble(&e) == Trouble::Stopped => {
+                            flights.cut.store(true, Ordering::Relaxed);
+                        }
+                        Err(_) if flights.is_cut() => {}
+                        done => more &= ended(n, done, progress),
+                    }
+                }
+                Err(_) => {
+                    last = Instant::now();
+                    if !flights.is_cut() {
+                        flights.look(progress, look);
+                    }
+                }
+            }
+        }
+    })
+}
 
 /// The folder `source` copied into `base/current` of `place`, leaving out what `filter`
 /// names: new and changed files sent, what they replace and what is no longer in
-/// `source` moved to `base/removed/STAMP` first. At most `limit` a second.
+/// `source` moved to `base/removed/STAMP`. At most `limit` a second.
 ///
-/// `look` is called between files and, while one is on its way, every half second at
+/// `look` is called between files and, while some are on their way, every half second at
 /// most, with what was done so far: `true` from it ends the copy ([`End::Cut`]).
 ///
 /// A file that can't be sent doesn't end the copy: the others are sent, and the copy
@@ -165,23 +278,36 @@ pub(crate) fn sync(
     progress.skipped = skipped;
     // What the destination has now.
     let mut there: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut leftovers: Vec<String> = Vec::new();
+    let mut leftovers: Vec<Entry> = Vec::new();
     place.files(&current, &mut |e| {
-        if e.path.ends_with(PARTIAL) {
-            leftovers.push(e.path);
+        if on_its_way(&e.path) {
+            leftovers.push(e);
         } else {
             there.insert(e.path, (e.size, e.modified));
         }
         Ok(())
     })?;
-    // (A file half written by a run that was cut short.)
+    let exact = place.keeps_times();
+    // (A file half written by a run that was cut short; or a whole one, the destination gone
+    // just before it took its name, the old one moved away already.)
     for l in leftovers {
-        let _ = place.remove(&join(&current, &l));
+        let at = join(&current, &l.path);
+        if let Some(path) = replaced_by(&l.path)
+            && exact
+            && !there.contains_key(path)
+            && let Ok(n) = local.binary_search_by(|f| f.path.as_str().cmp(path))
+            && local[n].size == l.size
+            && l.modified.abs_diff(local[n].modified) <= 1
+            && place.rename(&at, &join(&current, path)).is_ok()
+        {
+            there.insert(path.to_owned(), (l.size, l.modified));
+        } else {
+            let _ = place.remove(&at);
+        }
     }
     if look(&progress) {
         return Err(End::Cut);
     }
-    let exact = place.keeps_times();
     let time_of = |path: &str, modified: u64| {
         if exact {
             Some(modified)
@@ -190,13 +316,20 @@ pub(crate) fn sync(
         }
     };
     held_back(source, &local, &there, filter, hold_back, &time_of)?;
-    let mut errors: Vec<String> = Vec::new();
-    let failed = |what: &str, e: &io::Error, errors: &mut Vec<String>| {
-        errors.push(format!("{what}: {e}"));
+    // (A file whose name changed only in its letters' case is one with its copy, where the
+    // place takes the two for one: else the copy just sent would be moved away as gone.)
+    let folded: HashMap<String, String> = if place.ignores_case() {
+        let each = there.keys();
+        each.map(|p| (p.to_lowercase(), p.clone())).collect()
+    } else {
+        HashMap::new()
     };
-    let mut last_look = Instant::now();
+    // What is to be sent, and whether it replaces one there.
+    let mut todo: Vec<(&Entry, bool)> = Vec::new();
     for f in &local {
-        let had = there.remove(&f.path);
+        let had = there
+            .remove(&f.path)
+            .or_else(|| there.remove(folded.get(&f.path.to_lowercase())?));
         let same = had.is_some_and(|(size, modified)| {
             size == f.size
                 && if exact {
@@ -208,128 +341,145 @@ pub(crate) fn sync(
                     }
                 }
         });
-        if same {
-            if !exact && !sent.files.contains_key(&f.path) {
-                sent.put(&f.path, f.size, f.modified);
-            }
-            continue;
+        if !same {
+            todo.push((f, had.is_some()));
+        } else if !exact && !sent.files.contains_key(&f.path) {
+            sent.put(&f.path, f.size, f.modified);
         }
-        if look(&progress) {
-            sent.save();
-            return Err(End::Cut);
-        }
-        let to = join(&current, &f.path);
-        if had.is_some()
-            && let Err(e) = move_away(place, &to, &join(&removed, &f.path), &mut || {
-                look(&progress)
-            })
-        {
-            if trouble(&e) == Trouble::Stopped {
-                sent.save();
-                return Err(End::Cut);
-            }
-            failed(&f.path, &e, &mut errors);
-            if place.reach("").is_err() {
-                break;
-            }
-            continue;
-        }
-        let before = progress.bytes;
-        let began = Instant::now();
-        let mut cut = false;
-        let mut counted = 0u64;
-        let from = under(source, &f.path);
-        let with = PutAs {
-            modified: Some(f.modified),
-            content_type: "application/octet-stream",
+    }
+    let mut errors: Vec<String> = Vec::new();
+    // What kind of trouble the first of them is: whether it is the place's.
+    let mut first = Trouble::Other;
+    let send = |n: usize, flights: &Flights| {
+        let (f, had) = todo[n];
+        let mut flight = Flight {
+            path: f.path.clone(),
+            size: f.size,
+            sent: 0,
+            began: Instant::now(),
         };
-        let put = place.put(&to, &from, with, &mut |so_far, size| {
-            let mut wait = limit.owe(so_far.saturating_sub(counted));
-            counted = so_far;
-            progress.bytes = before + so_far;
-            loop {
-                if last_look.elapsed() >= LOOK_EVERY {
-                    last_look = Instant::now();
-                    let secs = began.elapsed().as_secs_f64().max(0.001);
-                    progress.flight = Some((f.path.clone(), size, so_far as f64 / secs));
-                    if look(&progress) {
-                        cut = true;
-                        return false;
-                    }
-                }
-                // (What the speed limit asks, waited in steps: a look is never late.)
+        let mut moved = |so_far: u64, size: u64| {
+            // (What the speed limit asks, waited in steps: a cut is never seen late.)
+            let mut wait = limit.owe(so_far.saturating_sub(flight.sent));
+            (flight.sent, flight.size) = (so_far, size);
+            flights.sent.lock_ok().insert(n, flight.clone());
+            while !flights.is_cut() {
                 if wait.is_zero() {
                     return true;
                 }
-                let step = wait.min(LOOK_EVERY);
+                let step = wait.min(CUT_STEP);
                 std::thread::sleep(step);
                 wait -= step;
             }
-        });
-        progress.flight = None;
-        match put {
-            Ok(()) => {
-                progress.bytes = before + f.size;
-                progress.files += 1;
-                if !exact {
-                    sent.put(&f.path, f.size, f.modified);
-                }
-            }
-            Err(_) if cut => {
-                sent.save();
-                return Err(End::Cut);
-            }
-            // (Deleted here since it was listed: nothing to send.)
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !from.exists() => {
-                progress.bytes = before;
-            }
-            Err(e) => {
-                progress.bytes = before;
-                failed(&f.path, &e, &mut errors);
-                // (The destination gone: the rest would fail the same way.)
-                if place.reach("").is_err() {
-                    break;
-                }
-            }
+            false
+        };
+        let (to, from) = (join(&current, &f.path), under(source, &f.path));
+        let with = PutAs {
+            modified: Some(f.modified),
+            content_type: "application/octet-stream",
+            // (What a restore from a store tells a file here from its copy by.)
+            sum: true,
+        };
+        if had {
+            let keep = join(&removed, &f.path);
+            place.replace(&to, &keep, &from, with, &mut moved)
+        } else {
+            place.put(&to, &from, with, &mut moved)
         }
+    };
+    let cut = at_once(
+        place.at_once(),
+        todo.len(),
+        &mut progress,
+        look,
+        &send,
+        &mut |n, put, progress| {
+            let f = todo[n].0;
+            match put {
+                Ok(()) => {
+                    progress.bytes += f.size;
+                    progress.files += 1;
+                    if !exact {
+                        sent.put(&f.path, f.size, f.modified);
+                    }
+                    true
+                }
+                // (Deleted here since it was listed: nothing to send.)
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound && !under(source, &f.path).exists() =>
+                {
+                    true
+                }
+                Err(e) => {
+                    if errors.is_empty() {
+                        first = trouble(&e);
+                    }
+                    errors.push(format!("{}: {e}", f.path));
+                    // (The destination gone: the rest would fail the same way.)
+                    place.reach("").is_ok()
+                }
+            }
+        },
+    );
+    if cut {
+        sent.save();
+        return Err(End::Cut);
     }
     // What is no longer here, moved away: only when every file was looked at, and never
     // what the job leaves out.
     if errors.is_empty() {
         let mut gone: Vec<&String> = there.keys().filter(|p| !filter.excludes(p)).collect();
         gone.sort();
-        for p in gone {
-            if look(&progress) {
-                sent.save();
-                return Err(End::Cut);
-            }
-            let moved = move_away(place, &join(&current, p), &join(&removed, p), &mut || {
-                look(&progress)
-            });
-            if let Err(e) = moved {
-                if trouble(&e) == Trouble::Stopped {
-                    sent.save();
-                    return Err(End::Cut);
+        let move_away = |n: usize, flights: &Flights| {
+            let (from, to) = (join(&current, gone[n]), join(&removed, gone[n]));
+            // (A store copies a large file part by part, for minutes.)
+            place.rename_unless(&from, &to, &mut || flights.is_cut())
+        };
+        let mut cut = at_once(
+            place.at_once(),
+            gone.len(),
+            &mut progress,
+            look,
+            &move_away,
+            &mut |n, moved, _| match moved {
+                Ok(()) => {
+                    sent.files.remove(gone[n]);
+                    true
                 }
-                failed(p, &e, &mut errors);
-                if place.reach("").is_err() {
-                    break;
+                Err(e) => {
+                    if errors.is_empty() {
+                        first = trouble(&e);
+                    }
+                    errors.push(format!("{}: {e}", gone[n]));
+                    place.reach("").is_ok()
                 }
-            } else {
-                sent.files.remove(p);
-            }
+            },
+        );
+        if !cut && !gone.is_empty() && errors.is_empty() {
+            // (Folders left empty are no harm: one that can't be removed is left.)
+            cut = at_once(
+                1,
+                1,
+                &mut progress,
+                look,
+                &|_, flights| place.tidy(&current, &mut || flights.is_cut()),
+                &mut |_, _, _| true,
+            );
+        }
+        if cut {
+            sent.save();
+            return Err(End::Cut);
         }
     }
     sent.save();
     let _ = look(&progress);
     match errors.len() {
         0 => Ok(()),
-        1 => Err(End::Failed(io::Error::other(errors.remove(0)))),
-        n => Err(End::Failed(io::Error::other(format!(
-            "{} (and {} more files failed)",
-            errors[0],
-            n - 1
-        )))),
+        1 => Err(End::Failed(told(first, errors.remove(0)))),
+        n => Err(End::Failed(told(
+            first,
+            format!("{} (and {} more files failed)", errors[0], n - 1),
+        ))),
     }
 }
 
@@ -414,48 +564,6 @@ fn held_back(
     Ok(())
 }
 
-/// [`held_back`] asked before a copy another program makes (rclone's own sync) of
-/// `source` into `base/current` of `place`.
-pub(crate) fn hold_back(
-    place: &dyn Place,
-    source: &Path,
-    filter: &Filter,
-    base: &str,
-    percent: u32,
-) -> io::Result<()> {
-    let mut there = HashMap::new();
-    place.files(&join(base, "current"), &mut |e| {
-        there.insert(e.path, (e.size, e.modified));
-        Ok(())
-    })?;
-    if there.is_empty() {
-        return Ok(());
-    }
-    let (local, _) = files_here(source, filter)?;
-    let exact = place.keeps_times();
-    held_back(source, &local, &there, filter, percent, &|_, t| {
-        exact.then_some(t)
-    })
-}
-
-/// A file of the copy moved away inside the place, given up at a `look` that says so (a
-/// store copies a large file part by part, for minutes: asked every half second at most).
-fn move_away(
-    place: &dyn Place,
-    from: &str,
-    to: &str,
-    look: &mut dyn FnMut() -> bool,
-) -> io::Result<()> {
-    let mut last = Instant::now();
-    place.rename_unless(from, to, &mut || {
-        if last.elapsed() < LOOK_EVERY {
-            return false;
-        }
-        last = Instant::now();
-        look()
-    })
-}
-
 /// `removed` days of `base` older than `keep_days` deleted; ended early when `stopped`
 /// says so. What can't be listed or deleted is logged and left for the next time.
 pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn Fn() -> bool) {
@@ -490,6 +598,47 @@ pub(crate) fn prune(place: &dyn Place, base: &str, keep_days: u32, stopped: &dyn
         {
             idn_open_protocol::log::log(&format!("backup: {removed}/{name}: {e}"));
         }
+    }
+}
+
+/// What runs that were cut short left half sent in the copies under `folder` ("" the top) of
+/// the destination, removed where nothing came to it since `before` (Unix seconds): in the
+/// `current` and `removed` of each machine's folder found there, and of `own` (this
+/// machine's, which a store doesn't list before a first file is whole). A file another machine
+/// is finishing just now isn't old, whatever time it carries ([`Place::clear_unfinished`]).
+/// Nothing else under `folder` is looked at. Ended early when `stopped` says so. How many went; the first
+/// folder that couldn't be cleared is the error, after the others.
+pub(crate) fn clear_leftovers(
+    place: &dyn Place,
+    folder: &str,
+    own: &[String],
+    before: u64,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<usize> {
+    let mut bases: BTreeSet<String> = own.iter().cloned().collect();
+    for job in place.folders(folder)? {
+        if stopped() {
+            return Ok(0);
+        }
+        let job = join(folder, &job);
+        bases.extend(place.folders(&job)?.iter().map(|m| join(&job, m)));
+    }
+    let (mut cleared, mut failed) = (0, None);
+    for base in &bases {
+        for part in ["current", "removed"] {
+            if stopped() {
+                return Ok(cleared);
+            }
+            match place.clear_unfinished(&join(base, part), before, stopped) {
+                Ok(n) => cleared += n,
+                Err(e) if trouble(&e) == Trouble::Stopped => return Ok(cleared),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(cleared),
     }
 }
 

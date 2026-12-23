@@ -39,8 +39,8 @@ pub mod stream;
 pub mod transcripts;
 
 pub use archive::{
-    ARCHIVED, ArchiveSettings, ArchiveStore, ArchivedSource, BUCKET_UNREACHABLE, Bucket, RESTORING,
-    restoring_progress,
+    ARCHIVE_FOLDER, ARCHIVED, ArchiveSettings, ArchivedSource, BUCKET_UNREACHABLE, Bucket,
+    RESTORING, restoring_progress,
 };
 pub use index::{
     ArchivedFile, ExpectedBack, FontNames, Protected, Replaced, Rights, Set, SetEntry, SetFolder,
@@ -48,7 +48,7 @@ pub use index::{
 pub use merge::Rev;
 pub use play::PlaySettings;
 pub use proxy::{Previews, Proxy, proxy_file};
-pub use server::Caller;
+pub use server::{COMING, Caller, ComingCounts};
 pub use transcripts::{
     TranscribeJob, Transcriber, TranscriberModel, Transcript, TranscriptSegment, TranscriptSettings,
 };
@@ -73,8 +73,8 @@ mod upload;
 pub use calls::{Job, job_from_json};
 use catalog::*;
 pub use catalog::{
-    Attachment, Catalog, Change, Item, kind_of, read_meta, safe_file_name, safe_name, take_endings,
-    thumb_file,
+    Attachment, Catalog, Change, Coming, Item, kind_of, read_meta, safe_file_name, safe_name,
+    take_endings, thumb_file,
 };
 pub(crate) use catalog::{THUMBS_DIR, id_hash};
 use reach::*;

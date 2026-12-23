@@ -15,6 +15,35 @@ fn finished_requests() {
     assert!(!finished(&Value::Null));
 }
 
+/// The catalog lists what is here; what a restore still brings is counted beside it.
+#[test]
+fn a_restore_s_items_to_come_are_counted_in_the_catalog() {
+    let dir = idn_common::testing::TempDir::new("data-lib-coming");
+    let dl = Arc::new(Downloads::new(
+        Arc::new(YtDlp::new(dir.join(".tools"), None)),
+        dir.to_path_buf(),
+    ));
+    let s = lib::server::LibraryServer::open(&dir, "Library").unwrap();
+    let keeper: Keeper = {
+        let s = s.clone();
+        Arc::new(move |v: &Value| s.local(v))
+    };
+    let l = Library::new(dir.to_path_buf(), dl, Some(keeper));
+    assert!(l.catalog().unwrap().get("coming").is_none());
+    let copy = json!({"items": [{"id": "1111111111111111", "path": "a.wav", "size": 5,
+        "mtime": 700_000, "title": "A", "tags": [], "kind": "sound"}]});
+    s.expect_back(&copy, &[("a.wav".to_owned(), "a.wav".to_owned())]);
+    s.coming_begin(&[("a.wav".to_owned(), 5)]);
+    let c = l.catalog().unwrap();
+    assert_eq!(c["items"], json!([]));
+    assert_eq!(
+        c["coming"],
+        json!({"of": 1, "here": 0, "coming": 1, "owed_bytes": 5})
+    );
+    s.coming_end();
+    assert!(l.catalog().unwrap().get("coming").is_none());
+}
+
 /// Through the index's keeper (a library server here, as the Node runs one): an
 /// upload in pieces becomes an item with a lasting id; a title and tags; a move keeps
 /// the id; a delete of an item in use refused unless its name is typed back, then into

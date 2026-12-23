@@ -1063,6 +1063,21 @@ fn the_state_says_the_desks_clock_and_how_it_fell_behind() {
     assert_eq!(c.settings().behind_ms, 2.5);
 }
 
+/// The most silence a recording has for one gap: 1 to 3600 s, 60 by default; a wrong value
+/// or null leaves it as it was.
+#[test]
+fn the_longest_gap_of_a_recording_is_a_setting() {
+    let c = small("Gap setting test");
+    assert_eq!(c.settings().record_gap_max_s, 60);
+    c.desk(&json!({"record_gap_max_s": 120})).unwrap();
+    for bad in [json!(0), json!(3601), json!("5"), json!(1.5)] {
+        let e = c.desk(&json!({"record_gap_max_s": bad})).unwrap_err();
+        assert!(e.starts_with("record_gap_max_s:"), "{e}");
+    }
+    c.desk(&json!({"record_gap_max_s": null})).unwrap();
+    assert_eq!(c.settings().record_gap_max_s, 120);
+}
+
 /// A recall's fade is set in its own change's turn: one waiting for its turn has set none
 /// yet, for another change to take (one recall got the other's fade).
 #[test]

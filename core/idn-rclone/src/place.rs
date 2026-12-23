@@ -41,10 +41,21 @@ pub struct PutAs<'a> {
     pub modified: Option<u64>,
     /// Its type, kept by an S3 store; "": the store's own default.
     pub content_type: &'a str,
+    /// Its SHA-256 noted with it in an S3 store, for [`Place::kept_sha256`] (a large file is
+    /// read once more for it).
+    pub sum: bool,
 }
 
 /// The SHA-256 (or another hash) of files, in hex, by their paths.
 pub type Sums = BTreeMap<String, String>;
+
+/// The room in a place ([`Place::space`]), bytes; each `None` where the place doesn't say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Space {
+    pub used: Option<u64>,
+    pub free: Option<u64>,
+    pub total: Option<u64>,
+}
 
 /// A place files are kept in. Each call blocks.
 pub trait Place: Send + Sync {
@@ -92,11 +103,60 @@ pub trait Place: Send + Sync {
         self.rename(from, to)
     }
 
+    /// The file `from` put at `path`, where another is, which is kept at `keep` (made or
+    /// replaced). A call that is stopped or fails at any point leaves the old file or the
+    /// new one at `path`: the new one is whole in the place before the old one is moved.
+    /// Only a place that is gone between those two moves is left with none there: the new one
+    /// then lies whole beside it ([`replaced_by`]). `moved` as
+    /// [`Place::put`]'s.
+    fn replace(
+        &self,
+        path: &str,
+        keep: &str,
+        from: &Path,
+        with: PutAs<'_>,
+        moved: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        replace_by_moves(self, path, keep, from, with, moved)
+    }
+
+    /// The folders under `dir` that hold no file removed, where moves and removals leave
+    /// them behind; given up when `stop` says so.
+    fn tidy(&self, dir: &str, stop: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        let _ = (dir, stop);
+        Ok(())
+    }
+
+    /// How many files are best put or moved at once.
+    fn at_once(&self) -> usize {
+        1
+    }
+
+    /// Whether it takes two names that differ only in their letters' case for one file.
+    fn ignores_case(&self) -> bool {
+        false
+    }
+
     /// The file at `path` removed; one already gone is no error.
     fn remove(&self, path: &str) -> io::Result<()>;
 
     /// Everything under `dir` removed, and `dir`; never the place's top.
     fn remove_all(&self, dir: &str) -> io::Result<()>;
+
+    /// What programs that ended in the middle of a write left under `dir`, a file half
+    /// written or an upload not ended, removed when nothing came to it since `before` (Unix
+    /// seconds): how many. A younger one may still be on its way. `stop`, asked between
+    /// them, ends it (the error is [`stopped`]'s). A place that leaves nothing behind, or
+    /// whose own program sees to it, has none.
+    fn clear_unfinished(
+        &self,
+        dir: &str,
+        before: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        let _ = (dir, before, stop);
+        Ok(0)
+    }
 
     /// The file at `path` read whole into `sink`: its length, `None` when it isn't there.
     /// An error from `sink` ends the read and is returned.
@@ -109,6 +169,12 @@ pub trait Place: Send + Sync {
     /// Whether a file keeps the time it is put with ([`Entry::modified`] is then the
     /// file's own); else it is when the file was put there.
     fn keeps_times(&self) -> bool;
+
+    /// The room the place has (a folder: its disk's); `None` where it can't tell (an S3
+    /// store has no such question, and some remotes don't answer it).
+    fn space(&self) -> io::Result<Option<Space>> {
+        Ok(None)
+    }
 
     /// Up to `len` bytes (at most [`idn_s3::GET_MAX`]) of the file at `path` from `start`,
     /// and its whole size; `None` when it isn't there. A `start` at or past the end gives
@@ -181,6 +247,14 @@ pub trait Place: Send + Sync {
             Err(_) if !there => Ok(false),
             other => other.map(|()| true),
         }
+    }
+
+    /// The SHA-256 (hex) noted with the file at `path` when it was put ([`PutAs::sum`]),
+    /// asked of the place without reading the file; `None`: none was, or there is no such
+    /// file.
+    fn kept_sha256(&self, path: &str) -> io::Result<Option<String>> {
+        let _ = path;
+        Ok(None)
     }
 
     /// The hashes the place itself keeps for the files under `dir`, where it has them
@@ -355,19 +429,94 @@ impl PassedOver {
 /// whole name.
 const TEMP_NAME_MOST: usize = 230;
 
-/// A name beside `file` for what is on its way to it: `NAME.RANDOM` and `ending`, a long
-/// name cut short.
+/// A name beside `file` for what is on its way to it ([`temp_name`]).
 fn temp_for(file: &Path, ending: &str) -> PathBuf {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
+    file.with_file_name(temp_name(&name, ending))
+}
+
+/// [`temp_for`] for a path in a place.
+fn temp_path(path: &str, ending: &str) -> String {
+    let (dir, name) = crate::path::split(path);
+    crate::path::join(dir, &temp_name(name, ending))
+}
+
+/// The name of what is on its way to the file `name`: `NAME.RANDOM` and `ending`, a long
+/// name cut short.
+fn temp_name(name: &str, ending: &str) -> String {
     let mut most = TEMP_NAME_MOST.min(name.len());
     while !name.is_char_boundary(most) {
         most -= 1;
     }
-    file.with_file_name(format!(
+    format!(
         "{}.{}{ending}",
         &name[..most],
         idn_open_protocol::random::token_hex(4)
-    ))
+    )
+}
+
+/// What the name of a file on its way to the place of another ends in ([`Place::replace`]);
+/// it ends in [`PARTIAL`] too.
+const REPLACING: &str = ".new.partial";
+
+/// The path of the file that the one at `path` was to take the place of
+/// ([`Place::replace`]); `None` when its name isn't one given for that. (A long name was cut
+/// short: the path is then no file's.)
+pub fn replaced_by(path: &str) -> Option<&str> {
+    temp_of(path, REPLACING)
+}
+
+/// Whether `path` is one a place gives what is on its way to a file ([`PARTIAL`], with a
+/// random part before it): no file of a copy. Someone's own file whose name only ends so
+/// (`notes.partial`) is one like any other.
+pub fn on_its_way(path: &str) -> bool {
+    is_temp(path, PARTIAL) || replaced_by(path).is_some()
+}
+
+/// [`Place::replace`] by moves inside the place: the new file put under a name of its own
+/// beside `path`, then the old one moved to `keep` and the new one to `path`.
+fn replace_by_moves<P: Place + ?Sized>(
+    place: &P,
+    path: &str,
+    keep: &str,
+    from: &Path,
+    with: PutAs<'_>,
+    moved: &mut dyn FnMut(u64, u64) -> bool,
+) -> io::Result<()> {
+    let new = temp_path(path, REPLACING);
+    place.put(&new, from, with, moved)?;
+    swap(place, &new, path, keep)
+}
+
+/// The file at `path` moved to `keep` and the one at `new` to `path`, asking nobody whether
+/// to go on in between. When either move fails the old file is moved back.
+fn swap<P: Place + ?Sized>(place: &P, new: &str, path: &str, keep: &str) -> io::Result<()> {
+    let done = place
+        .rename(path, keep)
+        .and_then(|()| place.rename(new, path));
+    if done.is_err() {
+        // (Asked for after a first move that failed too: its answer may have been lost,
+        // not the move. Not there: it wasn't moved.)
+        let back = place.rename(keep, path);
+        if back.is_ok() || back.is_err_and(|e| trouble(&e) == Trouble::NotThere) {
+            let _ = place.remove(new);
+        }
+    }
+    done
+}
+
+/// Whether `path` is one [`temp_for`] gives with `ending`: a file by any other name is
+/// someone's own.
+fn is_temp(path: &str, ending: &str) -> bool {
+    temp_of(path, ending).is_some()
+}
+
+/// The path of the file that `path`, one [`temp_for`] gives with `ending`, is for; `None`
+/// when it isn't one.
+fn temp_of<'a>(path: &'a str, ending: &str) -> Option<&'a str> {
+    let (file, random) = path.strip_suffix(ending)?.rsplit_once('.')?;
+    let ours = random.len() == 8 && random.bytes().all(|b| b.is_ascii_hexdigit());
+    (ours && !file.is_empty() && !file.ends_with('/')).then_some(file)
 }
 
 /// The file beside `file` named as it is with `ending` after it.
@@ -393,8 +542,8 @@ fn sync_dir(dir: &Path) {
 fn sync_dir(_dir: &Path) {}
 
 /// The file `file` of this machine written whole or not at all: `fill` makes the file `temp`
-/// (in the same folder, made when missing), which is given the time `modified`, flushed to
-/// the disk and moved to `file`. A reader never sees part of it. `over`: in the place of
+/// (in the same folder, made when missing), which is flushed to the disk, given the time
+/// `modified` and moved to `file`. A reader never sees part of it. `over`: in the place of
 /// one already there; else one there by then is kept, and the error is of kind
 /// `AlreadyExists`. An error leaves nothing at `temp`.
 pub fn write_whole(
@@ -421,17 +570,19 @@ pub fn write_whole(
     };
     let written = filled.and_then(|()| {
         let out = File::options().write(true).open(temp)?;
-        if let Some(m) = modified {
-            out.set_modified(UNIX_EPOCH + Duration::from_secs(m))?;
-        }
         out.sync_all()?;
-        drop(out);
         if !over && file.symlink_metadata().is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "a file was made at its place meanwhile; run the restore again",
             ));
         }
+        // (Last: the flush of a large file may take minutes, and one with an old time would
+        // look left behind meanwhile.)
+        if let Some(m) = modified {
+            out.set_modified(UNIX_EPOCH + Duration::from_secs(m))?;
+        }
+        drop(out);
         std::fs::rename(temp, file)
     });
     match written {
@@ -523,6 +674,32 @@ mod tests {
         assert!(name.len() <= 255 && name.ends_with(PARTIAL), "{name}");
         assert!(name.starts_with("éé"));
         assert_ne!(t, temp_for(Path::new("/x").join(&long).as_path(), PARTIAL));
+        assert!(is_temp(name, PARTIAL) && is_temp("a/b.txt.0123abcd.partial", PARTIAL));
+        for own in [
+            "b.partial",
+            "a.b/.0123abcd.partial",
+            "b.txt.0123abcg.partial",
+        ] {
+            assert!(!is_temp(own, PARTIAL), "{own}");
+        }
+    }
+
+    #[test]
+    fn a_file_on_its_way_to_anothers_place_names_it() {
+        let new = temp_path("songs/a.wav", REPLACING);
+        assert!(new.starts_with("songs/a.wav.") && new.ends_with(PARTIAL));
+        assert_eq!(replaced_by(&new), Some("songs/a.wav"));
+        assert_eq!(replaced_by(&temp_path("a", REPLACING)), Some("a"));
+        // One on its way to a place where no file is, or on its way to that name.
+        assert_eq!(replaced_by(&temp_path("songs/a.wav", PARTIAL)), None);
+        assert_eq!(replaced_by(&temp_path(&new, PARTIAL)), None);
+        assert_eq!(replaced_by("a.wav.new.partial"), None);
+        assert_eq!(replaced_by("songs/.0123abcd.new.partial"), None);
+        // Both are on their way; someone's own files that end so are not.
+        assert!(on_its_way(&new) && on_its_way(&temp_path("songs/a.wav", PARTIAL)));
+        for own in ["a.partial", "songs/a.wav.partial", "a.wav.new.partial"] {
+            assert!(!on_its_way(own), "{own}");
+        }
     }
 
     /// A place with only what every one must have: the rest works on those.

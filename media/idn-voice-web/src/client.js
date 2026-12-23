@@ -701,7 +701,7 @@ export class VoiceClient extends Emitter {
     return this._command({ t: 'users' }, (m) => m.t === 'users');
   }
 
-  /** An SOS (handsets); resolves with `sos_sent`. */
+  /** An SOS (handsets, and people the site's program signed in); resolves with `sos_sent`. */
   sos(opts = {}) {
     const msg = { t: 'sos' };
     if (opts.position) msg.position = { lat: opts.position.lat, lon: opts.position.lon };
@@ -709,7 +709,7 @@ export class VoiceClient extends Emitter {
     return this._command(msg, (m) => m.t === 'sos_sent');
   }
 
-  /** Acknowledges an SOS (dispatch); resolves with `sos_ack`. */
+  /** Acknowledges an SOS (dispatch), or clears one's own (a person); resolves with `sos_ack`. */
   ackSos(id) {
     return this._command({ t: 'sos_ack', id }, (m) => m.t === 'sos_ack' && m.id === id);
   }

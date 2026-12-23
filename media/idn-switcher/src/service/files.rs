@@ -4,10 +4,14 @@
 use super::*;
 use idn_open_protocol::node::folders::OwnFolder;
 
-/// The recordings folder: Videos\IDN Recordings in the user's home (`None` without a
-/// home). Started from the Start menu, the switcher runs in its install folder, which it
-/// can't write (and the file would be hard to find there).
-pub(super) fn recordings_dir() -> Option<std::path::PathBuf> {
+/// The recordings folder: the one set (`own`: [`ServiceConfig::recordings`]), else
+/// Videos\IDN Recordings in the user's home (`None` without a home). Started from the Start
+/// menu, the switcher runs in its install folder, which it can't write (and the file would
+/// be hard to find there).
+pub(super) fn recordings_dir(own: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if own.is_some() {
+        return own;
+    }
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|home| {
         std::path::PathBuf::from(home)
             .join("Videos")
@@ -15,20 +19,50 @@ pub(super) fn recordings_dir() -> Option<std::path::PathBuf> {
     })
 }
 
+/// The recordings folder set, `p`, as a full path, for a switcher whose own folder is
+/// `dir`. Refused: one on another computer (allowed, any network path would be reached for),
+/// and one `dir` is in or is (its credentials would be local files anyone may show).
+pub(super) fn set_recordings(
+    p: &std::path::Path,
+    dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let shown = p.display();
+    if idn_common::fsutil::on_network(p) {
+        return Err(format!(
+            "recordings folder {shown}: a folder on this machine"
+        ));
+    }
+    let full = |p: &std::path::Path| {
+        let p = std::path::absolute(p).map_err(|e| format!("recordings folder {shown}: {e}"))?;
+        // (Links followed, for what is there.)
+        Ok::<_, String>(p.canonicalize().unwrap_or(p))
+    };
+    if full(dir)?.starts_with(full(p)?) {
+        return Err(format!(
+            "recordings folder {shown}: not the switcher's own folder, nor one around it"
+        ));
+    }
+    std::path::absolute(p).map_err(|e| format!("recordings folder {shown}: {e}"))
+}
+
 /// What the switcher has of its own for the machine's cloud backup: its recordings folder
-/// and the daily copies of its settings, in `dir`.
-fn own_folders(dir: &std::path::Path) -> Vec<OwnFolder> {
+/// (`recordings`) and the daily copies of its settings, in `dir`.
+fn own_folders(dir: &std::path::Path, recordings: Option<&std::path::Path>) -> Vec<OwnFolder> {
     let mut own = vec![OwnFolder::settings("switcher", dir)];
-    if let Some(rec) = recordings_dir() {
+    if let Some(rec) = recordings {
         own.insert(0, OwnFolder::recordings("switcher", rec));
     }
     own
 }
 
-/// Tells the machine's Node the folders the switcher (its own folder `dir`) has for the
-/// cloud backup.
-pub(super) fn tell_folders(node: &Arc<idn_open_protocol::node::Node>, dir: &std::path::Path) {
-    node.keep_telling_folders(own_folders(dir));
+/// Tells the machine's Node the folders the switcher (its own folder `dir`, its recordings
+/// in `recordings`) has for the cloud backup.
+pub(super) fn tell_folders(
+    node: &Arc<idn_open_protocol::node::Node>,
+    dir: &std::path::Path,
+    recordings: Option<&std::path::Path>,
+) {
+    node.keep_telling_folders(own_folders(dir, recordings));
 }
 
 /// Why a local file or folder is refused (§S.17a).
@@ -89,15 +123,16 @@ pub(super) fn within(
 }
 
 /// Where a recording goes (§S.7): a name without a folder, or a relative path, in the
-/// recordings folder (made if missing; without a home, the switcher's `files` folder); any
-/// file only inside the allowed folders `roots` (the recordings, media or switcher's
-/// folder), its folder existing there (any absolute path,
-/// and relative ones with `..`, were written).
+/// recordings folder `recordings` (made if missing; none: the switcher's `files` folder);
+/// any file only inside the allowed folders `roots` (the recordings, media or switcher's
+/// folder), its folder existing there (any absolute path, and relative ones with `..`,
+/// were written).
 /// A name already taken gets " (2)", " (3)", … before its extension: the muxer opened
 /// it for writing and an earlier recording of the same name was lost.
 #[cfg(feature = "ffmpeg")]
 pub(super) fn recording_path(
     f: &str,
+    recordings: Option<&std::path::Path>,
     roots: &[std::path::PathBuf],
 ) -> Result<std::path::PathBuf, String> {
     let p = std::path::Path::new(f.trim());
@@ -106,7 +141,7 @@ pub(super) fn recording_path(
     }
     // (Without a home: the switcher's own files' folder, never its folder itself, which
     // holds its credentials.)
-    let base = recordings_dir().unwrap_or_else(|| files_dir_in(&state_dir()));
+    let base = recordings.map_or_else(|| files_dir_in(&state_dir()), std::path::Path::to_path_buf);
     if !p.is_absolute() {
         // Its folder below the recordings folder made, for plain names only.
         let plain = p
@@ -394,12 +429,34 @@ mod tests {
     #[test]
     fn the_switcher_says_its_own_folders() {
         let dir = std::path::Path::new("/srv/switcher");
-        let own = own_folders(dir);
+        let rec = std::path::PathBuf::from("/mnt/disk/services");
+        // (The one set, else the user's.)
+        assert_eq!(recordings_dir(Some(rec.clone())), Some(rec.clone()));
+        if let Some(users) = recordings_dir(None) {
+            assert!(users.ends_with("Videos/IDN Recordings"), "{users:?}");
+        }
+        let own = own_folders(dir, Some(&rec));
         let of = |name: &str| own.iter().find(|f| f.name == name).map(|f| f.path.clone());
-        assert_eq!(of("recordings-switcher"), recordings_dir());
+        assert_eq!(of("recordings-switcher"), Some(rec));
         assert_eq!(
             of("settings-switcher"),
             Some(dir.join(idn_common::fsutil::SETTINGS_BACKUPS))
         );
+        assert_eq!(own_folders(dir, None).len(), 1);
+    }
+
+    #[test]
+    fn a_recordings_folder_is_never_around_the_switchers_own() {
+        let d = idn_common::testing::TempDir::new("switcher-rec-set");
+        let dir = d.join("switcher");
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in [dir.as_path(), d.path()] {
+            assert!(set_recordings(bad, &dir).is_err(), "{bad:?}");
+        }
+        for ok in [d.join("rec"), dir.join("recordings")] {
+            assert_eq!(set_recordings(&ok, &dir), Ok(ok));
+        }
+        let relative = set_recordings(std::path::Path::new("rec"), &dir).unwrap();
+        assert!(relative.is_absolute() && relative.ends_with("rec"));
     }
 }

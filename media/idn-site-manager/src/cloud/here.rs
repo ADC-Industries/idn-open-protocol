@@ -18,7 +18,7 @@ impl Here {
         let _ = self.0.set(Arc::downgrade(state));
     }
 
-    fn state(&self) -> Option<Arc<State>> {
+    pub(super) fn state(&self) -> Option<Arc<State>> {
         self.0.get()?.upgrade()
     }
 }
@@ -36,6 +36,8 @@ impl Program for Here {
         let s = state.cloud_settings_with(std::slice::from_ref(&own));
         match state.plan_of(&s) {
             Planned::Off => Wanted::Off,
+            // (A location that is a machine's own: that machine alone copies to it.)
+            Planned::On(plan) if !plan.location.is_for(SITE_MANAGER) => Wanted::Off,
             Planned::On(plan) => Wanted::On {
                 plan,
                 parts: s.parts,
@@ -87,6 +89,12 @@ impl State {
         let dir = self.backups_folder();
         if dir.is_dir() {
             Folder::site(dir)
+        } else if self.backups_without_passphrase() {
+            Folder::none(
+                Part::Site,
+                "nothing to copy: scheduled backups are on, but no passphrase is set on this \
+                 machine: give it again (backup_schedule {passphrase})",
+            )
         } else {
             Folder::none(
                 Part::Site,

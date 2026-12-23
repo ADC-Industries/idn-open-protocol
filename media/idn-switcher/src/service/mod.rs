@@ -108,6 +108,9 @@ struct Streams {
     /// Where recordings may be written besides the Node's media folder as it is now
     /// (§S.17a): as [`Media`]'s.
     roots: Vec<std::path::PathBuf>,
+    /// The folder recordings go in ([`files::recordings_dir`]); `None`: no home to have one
+    /// in.
+    recordings: Option<std::path::PathBuf>,
     /// The switcher's typed events (§S.37), shared with the service.
     events: Arc<idn_web::problems::Events>,
     /// Each destination's counters and typed reason at the last look (§S.37): dropped
@@ -396,6 +399,10 @@ struct Media {
     /// The program's rate: files' pictures above it aren't downloaded or converted.
     #[cfg(feature = "ffmpeg")]
     fps: (u32, u32),
+    /// The program is HDR: files' 10-bit pictures go in as they are. An SDR program's
+    /// inputs take 8 bits, so they aren't made for one.
+    #[cfg(feature = "ffmpeg")]
+    ten_bit: bool,
     /// The outputs files and lists play into: unlisted, in a group of their own.
     #[cfg(feature = "ffmpeg")]
     publisher: idn_open_protocol::api::Publisher,
@@ -447,6 +454,10 @@ pub struct ServiceConfig {
     /// Its own sound rate, else the machine's given, else asked of the Node, else 48 kHz.
     pub rate: Option<u32>,
     pub machine_rate: Option<u32>,
+    /// The folder recordings go in, made when missing; `None`: `Videos/IDN Recordings` in
+    /// the user's home. A folder of this machine, and not one the switcher's own folder is
+    /// in: local files are read from it too (§S.17a).
+    pub recordings: Option<std::path::PathBuf>,
 }
 
 impl Service {

@@ -14,11 +14,12 @@ idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
 # (Site tokens: who may change the library's folders and settings.)
 idn-web = { path = "../idn-web" }
-# (The archive tier: items' bytes kept in an S3-compatible bucket.)
+# (The archive tier: an S3-compatible store's refusal told from no answer.)
 idn-s3 = { path = "../idn-s3" }
-# (The archive tier's bucket in a Google Drive, on an SMB share or in a folder: served as
-# an S3 store by rclone on this machine.)
+# (A place files are kept in, and what its errors stand for.)
 idn-rclone = { path = "../idn-rclone" }
+# (The archive tier's storage location.)
+idn-storage = { path = "../idn-storage" }
 # (A recording played in a browser: its tracks coded as Opus a segment at a time, each an
 # Ogg stream of its own. libopus, a C build the programs that serve a library build
 # already, for IDN Voice and the in-ear mixes.)

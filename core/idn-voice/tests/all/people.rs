@@ -4,7 +4,7 @@
 //! the same name; given again with a new credential (the old one's sessions end) or with
 //! it kept (its sessions follow); withdrawn; and the direct-talk rules an assignment sets.
 
-use crate::handsets::{call, handset, server};
+use crate::handsets::{call, handset, provision, published, server};
 use crate::voice::{Client, login, make_channel};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -162,7 +162,7 @@ async fn a_person_signs_in_by_its_first_message_with_its_channels_and_rights() {
     let s = v.hub.status();
     assert_eq!(
         s["people"],
-        json!([{"id": "U17", "name": "Lee Ann", "key": "person:U17"}])
+        json!([{"id": "U17", "name": "Lee Ann", "key": "person:U17", "dispatch": false}])
     );
     assert!(
         !s["users"]
@@ -437,4 +437,294 @@ async fn direct_rules_keep_drivers_to_dispatch() {
         .await;
     assert_eq!(t2.wait("error").await["error"], "set by your organisation");
     drop(v);
+}
+
+/// The next message of type `t` that is as `ok` says (others of the type skipped).
+async fn until(c: &mut Client, t: &str, ok: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let m = c.wait(t).await;
+        if ok(&m) {
+            return m;
+        }
+    }
+}
+
+/// A person signed in by the site's program, connected.
+async fn signed_in(addr: SocketAddr, ann: &str, person_given: Value) -> Client {
+    let (st, r) = as_admin(
+        addr,
+        ann,
+        "POST",
+        "/voice/api/person",
+        json!({"person": person_given}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    person(addr, r["credential"].as_str().unwrap()).await
+}
+
+/// A person's channels given again: what ends and what it leaves says `access changed`,
+/// not a handset's `driver changed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_given_again_is_told_its_access_changed() {
+    let (addr, _v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let mut ids = Vec::new();
+    for name in ["A", "B"] {
+        let c = json!({"name": name, "kind": "walkie", "access": "auth", "allow": []});
+        ids.push(make_channel(addr, &ann, c).await);
+    }
+    let kim = |name: &str, channels: Value| json!({"id": "K1", "name": name, "channels": channels});
+    let mut p = signed_in(addr, &ann, kim("Kim", json!(["A", "B"]))).await;
+    joined(&mut p, 2).await;
+    let again = |person: Value| json!({"person": person, "credential": "keep"});
+    // Talking in A as A is taken away: the talk ends, then it is out of A.
+    p.send(json!({"t": "talk", "on": true, "channel": ids[0]}))
+        .await;
+    until(&mut p, "talking", |m| m["on"] == true).await;
+    let body = again(kim("Kim", json!(["B"])));
+    let (st, r) = as_admin(addr, &ann, "POST", "/voice/api/person", body).await;
+    assert_eq!(st, 200, "{r}");
+    let t = until(&mut p, "talking", |m| m["on"] == false).await;
+    assert_eq!(t["why"], "access changed");
+    let l = p.wait("left").await;
+    assert_eq!(l["channel"].as_u64(), Some(ids[0]));
+    assert_eq!(l["why"], "access changed");
+    // Listening only in B now: the talk there ends the same way.
+    p.send(json!({"t": "talk", "on": true, "channel": ids[1]}))
+        .await;
+    until(&mut p, "talking", |m| m["on"] == true).await;
+    let body = again(kim("Kim", json!([{"name": "B", "talk": false}])));
+    as_admin(addr, &ann, "POST", "/voice/api/person", body).await;
+    let t = until(&mut p, "talking", |m| m["on"] == false).await;
+    assert_eq!(t["why"], "access changed");
+    // Another name: a call it is in ends.
+    let bob = login(addr, "bob").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    p.send(json!({"t": "call", "user": "bob"})).await;
+    b.wait("ring").await;
+    let body = again(kim("Kim Lee", json!(["B"])));
+    as_admin(addr, &ann, "POST", "/voice/api/person", body).await;
+    let c = until(&mut p, "call", |m| m["state"] == "ended").await;
+    assert_eq!(c["why"], "access changed");
+}
+
+/// Presence says of each person and handset whether it has the dispatch permission, and a
+/// channel's members carry it with each session's key; both are sent again when the
+/// site's `dispatch` list or a person's `dispatch` changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn presence_and_members_say_who_is_dispatch() {
+    let (addr, _v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let yard = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Yard", "kind": "walkie", "access": "open"}),
+    )
+    .await;
+    let mut a = Client::connect(addr, &ann, "").await;
+    a.send(json!({"t": "join", "channel": yard})).await;
+    a.wait("joined").await;
+    let kim = json!({"id": "K1", "name": "Kim", "roles": ["desk"], "channels": ["Yard"]});
+    let _p = signed_in(addr, &ann, kim.clone()).await;
+    let (_, cred) = provision(addr, &ann, "Truck 1").await;
+    let _h = handset(addr, &cred, "").await;
+    let m = until(&mut a, "members", |m| {
+        m["members"].as_array().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(m["members"], json!(["ann", "Kim"]));
+    assert_eq!(
+        m["who"],
+        json!([
+            {"name": "ann", "key": "ann", "dispatch": true},
+            {"name": "Kim", "key": "person:K1", "dispatch": false},
+        ])
+    );
+    let both = |m: &Value| !m["people"][0].is_null() && !m["handsets"][0].is_null();
+    let m = until(&mut a, "presence", both).await;
+    assert_eq!(
+        m["people"],
+        json!([{"id": "K1", "name": "Kim", "key": "person:K1", "dispatch": false}])
+    );
+    assert_eq!(m["handsets"][0]["dispatch"], false);
+
+    // The site's list takes in Kim's role, and handsets without a driver.
+    let (st, r) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        "/voice/api/settings",
+        json!({"dispatch": [{"role": "desk"}, {"role": "handset"}]}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r}");
+    let m = until(&mut a, "presence", |m| m["people"][0]["dispatch"] == true).await;
+    assert_eq!(m["handsets"][0]["dispatch"], true);
+    until(&mut a, "members", |m| m["who"][1]["dispatch"] == true).await;
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        "/voice/api/settings",
+        json!({"dispatch": []}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    until(&mut a, "presence", |m| m["people"][0]["dispatch"] == false).await;
+    until(&mut a, "members", |m| m["who"][1]["dispatch"] == false).await;
+
+    // The program gives Kim the permission itself.
+    let mut given = kim;
+    given["dispatch"] = json!(true);
+    let (st, _) = as_admin(
+        addr,
+        &ann,
+        "POST",
+        "/voice/api/person",
+        json!({"person": given, "credential": "keep"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    until(&mut a, "presence", |m| m["people"][0]["dispatch"] == true).await;
+    until(&mut a, "members", |m| m["who"][1]["dispatch"] == true).await;
+}
+
+/// A guest is told a channel's members by name alone (no key, nothing of the dispatch
+/// permission) and who talks there by session and name, as it is told no presence; a
+/// signed-in session there has them all, and so has the site's own program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_is_told_no_keys() {
+    use idn_voice::hub::{Out, Program, Who};
+    let (addr, v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let hall = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Hall", "kind": "walkie", "access": "guest"}),
+    )
+    .await;
+    let join = json!({"t": "join", "channel": hall});
+    let mut a = Client::connect(addr, &ann, "").await;
+    a.send(join.clone()).await;
+    a.wait("joined").await;
+    let mut g = Client::connect(addr, "", "?guest=Visitor").await;
+    g.send(join).await;
+    let two = |m: &Value| m["who"].as_array().unwrap().len() == 2;
+    // Twice: the list at the join, and the one sent to all as the members changed.
+    for _ in 0..2 {
+        let m = until(&mut g, "members", two).await;
+        let names = m["members"].as_array().unwrap();
+        assert_eq!(names[0], "ann");
+        let want: Vec<Value> = names
+            .iter()
+            .map(|n| json!({"name": n, "key": null}))
+            .collect();
+        assert_eq!(m["who"], json!(want));
+    }
+    let m = until(&mut a, "members", two).await;
+    assert_eq!(
+        m["who"][0],
+        json!({"name": "ann", "key": "ann", "dispatch": true})
+    );
+    assert_eq!(m["who"][1]["key"], Value::Null);
+    assert_eq!(m["who"][1]["dispatch"], false);
+
+    // Who talks: as the talk starts, and to a guest who joins during it.
+    a.send(json!({"t": "talk", "on": true, "channel": hall}))
+        .await;
+    let on = |m: &Value| !m["talkers"][0].is_null();
+    let told = until(&mut a, "talkers", on).await["talkers"][0].clone();
+    assert_eq!(
+        (&told["name"], &told["key"]),
+        (&json!("ann"), &json!("ann"))
+    );
+    let bare = json!([{"sid": told["sid"], "name": "ann", "key": null}]);
+    assert_eq!(until(&mut g, "talkers", on).await["talkers"], bare);
+    let mut late = Client::connect(addr, "", "?guest=Late").await;
+    late.send(json!({"t": "join", "channel": hall})).await;
+    assert_eq!(until(&mut late, "talkers", on).await["talkers"], bare);
+
+    // The channel's own program (its IDN source): not signed in, but no guest.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let program = Who {
+        name: "Voice Hall (source)".into(),
+        feed: Some(hall as u32),
+        program: Program::Out,
+        ..Who::default()
+    };
+    let (sid, _frames) = v.hub.connect(program, tx).unwrap();
+    v.hub.join(sid, hall as u32, None).unwrap();
+    let (mut members, mut talkers) = (Value::Null, Value::Null);
+    while let Ok(o) = rx.try_recv() {
+        match o {
+            Out::Json(m) if m["t"] == "members" => members = m,
+            Out::Json(m) if m["t"] == "talkers" => talkers = m,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        members["who"][0],
+        json!({"name": "ann", "key": "ann", "dispatch": true})
+    );
+    assert_eq!(talkers["talkers"], json!([told]));
+}
+
+/// A person raises an SOS: dispatch, the list, the events and the markers name the person
+/// and no handset; the person clears it, another person can't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_raises_an_sos_and_clears_it() {
+    let (addr, _v, told) = server().await;
+    let ann = login(addr, "ann").await;
+    let mut a = Client::connect(addr, &ann, "").await;
+    let mut p = signed_in(addr, &ann, json!({"id": "K1", "name": "Kim"})).await;
+    let mut other = signed_in(addr, &ann, json!({"id": "K2", "name": "Lou"})).await;
+    let kim = json!({"id": "K1", "name": "Kim", "key": "person:K1"});
+
+    p.send(json!({"t": "sos", "text": "fire at the gate"}))
+        .await;
+    let id = p.wait("sos_sent").await["id"].as_u64().unwrap();
+    let s = a.wait("sos").await["sos"].clone();
+    assert_eq!(s["id"].as_u64(), Some(id));
+    assert_eq!(s["person"], kim);
+    assert!(s["handset"].is_null() && s["driver"].is_null());
+    assert_eq!((&s["from"], &s["count"]), (&json!("Kim"), &json!(1)));
+    let (_, list) = as_admin(addr, &ann, "GET", "/voice/api/sos", json!({})).await;
+    assert_eq!(list[0]["person"], kim);
+    assert_eq!(published(&told, "events", "sos").await["person"], kim);
+    // Another person's is another alert, and isn't theirs to clear.
+    other.send(json!({"t": "sos_ack", "id": id})).await;
+    assert_eq!(other.wait("error").await["what"], "sos_ack");
+    other.send(json!({"t": "sos"})).await;
+    assert_ne!(other.wait("sos_sent").await["id"].as_u64(), Some(id));
+    // Pressed again at once: the same alert.
+    p.send(json!({"t": "sos"})).await;
+    assert_eq!(p.wait("sos_sent").await["id"].as_u64(), Some(id));
+
+    p.send(json!({"t": "sos_ack", "id": id})).await;
+    assert_eq!(p.wait("sos_ack").await["by"], "Kim");
+    assert_eq!(a.wait("sos_ack").await["id"].as_u64(), Some(id));
+    let ev = published(&told, "events", "sos_ack").await;
+    assert_eq!(ev["person"], kim);
+    assert!(ev["handset"].is_null());
+    let (st, l) = as_admin(addr, &ann, "GET", "/voice/api/markers?kind=sos", json!({})).await;
+    assert_eq!(st, 200);
+    let m = l
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["person_id"] == "K1")
+        .unwrap();
+    assert_eq!((&m["person"], &m["by"]), (&json!("Kim"), &json!("Kim")));
+    assert_eq!(m["from_id"], "person:K1");
+    assert!(m["handset"].is_null() && m["handset_id"].is_null());
+    assert!(!m["end_ms"].is_null());
+    // The other one is dispatch's to acknowledge.
+    a.wait("sos").await;
+    let left = as_admin(addr, &ann, "GET", "/voice/api/sos", json!({}))
+        .await
+        .1;
+    assert_eq!(left.as_array().unwrap().len(), 1);
+    a.send(json!({"t": "sos_ack", "id": left[0]["id"]})).await;
+    assert_eq!(other.wait("sos_ack").await["by"], "ann");
 }

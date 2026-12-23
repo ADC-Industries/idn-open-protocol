@@ -211,15 +211,30 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
     use crate::typed::SiteCommand;
     let copies = dir.join("copies");
     std::fs::create_dir_all(&copies).unwrap();
+    let add = |id: &str, name: &str, remote: serde_json::Value| {
+        let add = SiteCommand::StorageLocationAdd {
+            name: name.into(),
+            remote: crate::typed::SignIn(remote),
+            scope: None,
+            machine: None,
+            limit: None,
+            id: Some(id.into()),
+        };
+        site.run("admin", &add)
+    };
+    let disk = serde_json::json!({"kind": "folder", "path": copies});
+    add("loc-disk", "Disk", disk.clone()).unwrap();
+    // (An id given is a new one's.)
+    assert!(add("loc-disk", "Another", disk).is_err());
     let set = SiteCommand::CloudBackup {
         on: None,
-        remote: Some(serde_json::json!({"kind": "folder", "path": copies})),
+        location: Some("loc-disk".into()),
         folder: Some("Church".into()),
         from_hour: Some(1),
         to_hour: Some(5),
-        limit: None,
         keep_days: None,
         hold_back_percent: Some(80),
+        leftover_hours: Some(48),
         overdue_days: Some(3),
         site: None,
         library: Some(true),
@@ -228,7 +243,7 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
     };
     assert_eq!(site.run("admin", &set).unwrap()["ok"], true);
     let c = site.cloud_status().expect("with the API");
-    assert_eq!(c["remote"]["kind"], "folder");
+    assert_eq!(c["location"], "loc-disk");
     assert_eq!(
         (
             c["folder"].as_str(),
@@ -242,18 +257,19 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
         (Some(false), Some(true))
     );
     assert_eq!(c["hold_back_percent"], 80);
-    assert_eq!(c["sign_in_error"], "");
+    assert_eq!(c["leftover_hours"], 48);
+    assert_eq!(c["location_error"], "");
     assert!(c["machines"].is_object() && c["machine"].is_string(), "{c}");
     // Checked as over HTTP: a bad hour, a copy now while it is off.
     let bad = SiteCommand::CloudBackup {
         on: None,
-        remote: None,
+        location: None,
         folder: None,
         from_hour: Some(30),
         to_hour: None,
-        limit: None,
         keep_days: None,
         hold_back_percent: None,
+        leftover_hours: None,
         overdue_days: None,
         site: None,
         library: None,
@@ -274,46 +290,59 @@ fn cloud_backup_hosted(site: &Handle, dir: &std::path::Path) {
             .contains("off")
     );
     // A pasted address with no sign-in under way.
-    let finish = SiteCommand::CloudDriveFinish {
+    let finish = SiteCommand::StorageDriveFinish {
         url: "http://127.0.0.1:53682/?code=x".into(),
+        id: None,
+        name: Some("Drive".into()),
         folder: None,
         shared_drive: None,
         client_id: None,
         client_secret: None,
+        limit: None,
+        moved: None,
     };
     assert!(
         site.run("admin", &finish)
             .unwrap_err()
             .contains("no sign-in")
     );
-    // A storage's sign-in: sealed in the settings, masked in the status, and neither in
+    // A location in use isn't removed, the backup on or not; it can't be gone from.
+    let remove = |id: &str| {
+        site.run(
+            "admin",
+            &SiteCommand::StorageLocationRemove {
+                id: id.into(),
+                force: None,
+            },
+        )
+    };
+    let e = remove("loc-disk").unwrap_err();
+    assert!(e.contains("cloud copy"), "{e}");
+    for (v, why) in [
+        (serde_json::json!({"location": "loc-none"}), "no storage"),
+        (serde_json::json!({"location": "", "on": true}), "location"),
+    ] {
+        let e = state.cloud_backup(&v).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    // A storage's sign-in: sealed in the list, masked in the status, and neither in
     // the audit nor anywhere in the Site Manager's folder in plain.
     let (access, secret) = ("AKIAEXAMPLEKEY7890", "s3-secret-example-0123456789");
-    let s3 = SiteCommand::CloudBackup {
-        on: None,
-        remote: Some(serde_json::json!({"kind": "s3", "provider": "Minio",
-            "endpoint": "http://s3.example.invalid:9000", "region": "us-east-1",
-            "bucket": "church-backup", "path": "", "access_key": access,
-            "secret_key": secret})),
-        folder: None,
-        from_hour: None,
-        to_hour: None,
-        limit: None,
-        keep_days: None,
-        hold_back_percent: None,
-        overdue_days: None,
-        site: None,
-        library: None,
-        recordings: None,
-        settings: None,
-    };
-    assert_eq!(site.run("admin", &s3).unwrap()["ok"], true);
-    let c = site.cloud_status().expect("with the API").to_string();
+    let s3 = serde_json::json!({"kind": "s3", "provider": "Minio",
+        "endpoint": "http://s3.example.invalid:9000", "region": "us-east-1",
+        "bucket": "church-backup", "path": "", "access_key": access,
+        "secret_key": secret});
+    add("loc-s3", "Store", s3).unwrap();
+    state
+        .cloud_backup(&serde_json::json!({"location": "loc-s3"}))
+        .unwrap();
+    remove("loc-disk").unwrap();
+    let c = state.storage_state().to_string();
     assert!(c.contains("church-backup") && !c.contains(secret), "{c}");
     let audit = site.api.as_ref().unwrap().state.users.audit_log(50);
     let entry = audit
         .iter()
-        .find(|e| e["action"] == "cloud_backup" && e["detail"]["remote"]["kind"] == "s3")
+        .find(|e| e["action"] == "storage.location_add" && e["detail"]["remote"]["kind"] == "s3")
         .unwrap_or_else(|| panic!("the change audited: {audit:?}"));
     assert_eq!(entry["detail"]["remote"]["bucket"], "church-backup");
     let all = serde_json::Value::Array(audit).to_string();
@@ -2441,7 +2470,7 @@ fn a_restored_sites_options_reach_a_machine_that_holds_newer_ones() {
     until("the machine joined", &|| dev.creds().is_some());
     site.stop();
     // The backup, then ten changes more, which the machine holds.
-    idn_store::snapshot::copy_dir(dir.path(), copy.path(), &|_: &str, _| false, None).unwrap();
+    idn_store::snapshot::copy_dir(dir.path(), copy.path(), &|_: &str| false, None).unwrap();
     let site = run(false);
     for n in 0..10 {
         site.authority()
@@ -2457,7 +2486,7 @@ fn a_restored_sites_options_reach_a_machine_that_holds_newer_ones() {
     // Put back.
     std::fs::remove_dir_all(dir.path()).unwrap();
     std::fs::create_dir_all(dir.path()).unwrap();
-    idn_store::snapshot::copy_dir(copy.path(), dir.path(), &|_: &str, _| false, None).unwrap();
+    idn_store::snapshot::copy_dir(copy.path(), dir.path(), &|_: &str| false, None).unwrap();
     let site = run(true);
     until("the machine takes the restored site's options", &|| {
         token::not_before(&dev.options(), "", "ann").is_some()
@@ -2880,6 +2909,9 @@ impl crate::machine_ops::LinkSide for CloudMachine {
         payload: Vec<u8>,
         _timeout: Duration,
     ) -> io::Result<(u8, Vec<u8>)> {
+        if kind == idn_storage::LINK_STORAGE {
+            return Ok((idn_link::wire::ST_OK, b"{}".to_vec()));
+        }
         assert_eq!(kind, idn_cloud::LINK_CLOUD);
         let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         let mut sent = self.sent.lock_ok();
@@ -2891,9 +2923,9 @@ impl crate::machine_ops::LinkSide for CloudMachine {
                 p["folder"].as_str().unwrap(),
                 p["machine"].as_str().unwrap()
             );
-            serde_json::json!({"program": "", "machine": p["machine"], "jobs": [
+            serde_json::json!({"location": p["location"], "machine": p["machine"], "jobs": [
                 {"name": "library", "folder": folder, "running": false, "last_ok": 5,
-                    "last_error": "", "failed_at": 0, "retry_at": 0}]})
+                    "last_error": "", "location_failed": false, "failed_at": 0, "retry_at": 0}]})
         });
         let answer = serde_json::json!({"backup": copy,
             "has": {"library": self.library, "recordings": false},
@@ -2902,16 +2934,9 @@ impl crate::machine_ops::LinkSide for CloudMachine {
     }
 }
 
-/// A site whose cloud backup is on (into a folder), with one machine, `machine`: the
-/// site's folders, the site and the machine's fingerprint.
-fn with_cloud_backup(
-    name: &str,
-    machine: Arc<CloudMachine>,
-) -> (idn_common::testing::TempDir, Handle, String) {
-    let dir = idn_common::testing::TempDir::new(name);
-    let copies = dir.join("copies");
-    std::fs::create_dir_all(&copies).unwrap();
-    let site = start(
+/// The site kept in `dir`, started.
+fn cloud_site(dir: &std::path::Path) -> Handle {
+    start(
         Config {
             dir: dir.join("site"),
             passphrase: None,
@@ -2927,7 +2952,21 @@ fn with_cloud_backup(
         },
         |_| {},
     )
-    .expect("it starts");
+    .expect("it starts")
+}
+
+/// A site whose cloud backup is on, with one machine, `machine`: the site's folders, the
+/// site and the machine's fingerprint. Copies go to `remote`, or to a folder of the
+/// machine's own disk (then it alone copies, not the Site Manager).
+fn with_cloud_backup(
+    name: &str,
+    machine: Arc<CloudMachine>,
+    remote: Option<serde_json::Value>,
+) -> (idn_common::testing::TempDir, Handle, String) {
+    let dir = idn_common::testing::TempDir::new(name);
+    let copies = dir.join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    let site = cloud_site(&dir);
     let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
     site.authority()
         .enrol_approved(&key.spki(), "Stage PC", "app")
@@ -2941,9 +2980,20 @@ fn with_cloud_backup(
         .fingerprint;
     let state = &site.api.as_ref().expect("its API serves").state;
     *state.link_side.lock_ok() = Some(machine);
+    let location = match remote {
+        Some(r) => serde_json::json!({"id": "loc-copies", "name": "Copies", "remote": r}),
+        None => serde_json::json!({"id": "loc-copies", "name": "Copies", "machine": fp,
+            "remote": {"kind": "folder", "path": copies}}),
+    };
+    state
+        .storage_command("storage.location_add", &location)
+        .unwrap();
+    // (The hours far from now: nothing is copied by itself.)
+    let hour = u64::from(idn_open_protocol::localtime::now().hour);
     state
         .cloud_backup(&serde_json::json!({"on": true, "folder": "Church",
-            "remote": {"kind": "folder", "path": copies}}))
+            "location": "loc-copies", "from_hour": (hour + 12) % 24,
+            "to_hour": (hour + 13) % 24}))
         .unwrap();
     (dir, site, fp)
 }
@@ -2959,35 +3009,41 @@ fn cloud_until(site: &Handle, what: &str, done: &dyn Fn() -> bool) {
     }
 }
 
-/// A site put back without the key its cloud sign-in is sealed with (a site backup leaves
-/// it out): no machine is told to drop its plan, the copies' records stay, and it is said
-/// until the remote is set again.
+/// A site put back without the key its locations' sign-ins are sealed with (a site backup
+/// leaves it out): no machine is told to drop its plan, the copies' records stay, and the
+/// location is said not to work, once, until its sign-in is given again.
 #[test]
-fn a_site_restored_without_its_cloud_key_leaves_the_machines_their_plans() {
+fn a_site_restored_without_its_key_leaves_the_machines_their_plans() {
     let machine = Arc::new(CloudMachine {
         library: true,
         ..Default::default()
     });
-    let (dir, site, _) = with_cloud_backup("idn-sm-cloud-no-key", machine.clone());
-    let state = &site.api.as_ref().expect("its API serves").state;
-    let copies = || state.cloud_state()["copies"].clone();
+    let store = serde_json::json!({"kind": "s3", "endpoint": "http://127.0.0.1:9",
+        "bucket": "copies", "access_key": "AKIAEXAMPLEKEY7890",
+        "secret_key": "s3-secret-example-0123456789"});
+    let (dir, site, _) = with_cloud_backup("idn-sm-cloud-no-key", machine.clone(), Some(store));
+    let known = |site: &Handle| {
+        let state = &site.api.as_ref().expect("its API serves").state;
+        state.cloud_state()["copies"].clone()
+    };
     cloud_until(&site, "the machine's copy is known", &|| {
-        copies().as_array().is_some_and(|c| c.len() == 1)
+        known(&site).as_array().is_some_and(|c| c.len() == 1)
     });
-    assert_eq!(state.cloud_state()["sign_in_error"], "");
-    let said = |over: bool| {
+    site.stop();
+    std::fs::remove_file(dir.join("site").join(idn_cloud::sealed::KEY_FILE)).unwrap();
+    let before = machine.sent().len();
+    let site = cloud_site(&dir);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    *state.link_side.lock_ok() = Some(machine.clone());
+    let said = || {
         let (events, _, _) = state.watch.events.since(0);
         events
             .iter()
-            .filter(|(_, e)| {
-                e["event"] == "cloud_backup_sign_in_failed" && (e["over"] == true) == over
-            })
+            .filter(|(_, e)| e["event"] == idn_storage::health::FAILED)
             .count()
     };
-    let before = machine.sent().len();
-    std::fs::remove_file(dir.join("site").join(idn_cloud::sealed::KEY_FILE)).unwrap();
     cloud_until(&site, "the machine asked again, and it is said", &|| {
-        machine.sent()[before..].iter().any(|b| b["status"] == true) && said(false) > 0
+        machine.sent()[before..].iter().any(|b| b["status"] == true) && said() > 0
     });
     let sent = machine.sent();
     assert!(
@@ -2995,24 +3051,125 @@ fn a_site_restored_without_its_cloud_key_leaves_the_machines_their_plans() {
             .all(|b| b.get("plan").is_none_or(|p| !p.is_null())),
         "told to drop its plan: {sent:?}"
     );
-    let c = copies();
+    let c = known(&site);
     assert_eq!(
         (c[0]["last_ok"].as_u64(), c[0]["failing"].as_bool()),
         (Some(5), Some(false))
     );
     let st = state.cloud_state();
     assert_eq!(st["on"], true);
-    assert_ne!(st["sign_in_error"], "");
-    let e = state.cloud_backup_now().unwrap_err();
-    assert!(e.contains("set the remote again"), "{e}");
-    // Signed in again: over, once each.
+    assert_ne!(st["location_error"], "");
+    state.cloud_backup_now().unwrap_err();
+    let locations = state.storage_state()["locations"].clone();
+    assert_eq!(
+        locations[0]["machines"]["site-manager"]["code"],
+        "sign_in_unreadable"
+    );
+    // The sign-in given again: the machine is sent the plan as before, and it was said once.
+    let before = machine.sent().len();
     state
-        .cloud_backup(&serde_json::json!({
-            "remote": {"kind": "folder", "path": dir.join("copies")}}))
+        .storage_command(
+            "storage.location_change",
+            &serde_json::json!({"id": "loc-copies", "remote": {
+                "access_key": "AKIAEXAMPLEKEY7890",
+                "secret_key": "s3-secret-example-0123456789"}}),
+        )
         .unwrap();
-    assert_eq!(state.cloud_state()["sign_in_error"], "");
-    cloud_until(&site, "its end said", &|| said(true) > 0);
-    assert_eq!((said(false), said(true)), (1, 1));
+    assert_eq!(state.cloud_state()["location_error"], "");
+    cloud_until(&site, "the plan sent again", &|| {
+        machine.sent()[before..]
+            .iter()
+            .any(|b| b["plan"].is_object())
+    });
+    assert_eq!(said(), 1);
+    site.stop();
+}
+
+/// A cloud copy that is on with no storage location, and scheduled backups on without their
+/// passphrase: each said at the start, once however often it starts, and ended.
+#[test]
+fn a_backup_that_cannot_be_made_is_said_at_the_start() {
+    let dir = idn_common::testing::TempDir::new("idn-sm-backups-unset");
+    cloud_site(&dir).stop();
+    let kept = |file: &str, v: serde_json::Value| {
+        idn_common::fsutil::write_private(&dir.join("site").join(file), v.to_string().as_bytes())
+            .unwrap();
+    };
+    kept(
+        "cloud-backup.json",
+        serde_json::json!({"on": true, "remote": {"kind": "folder", "path": "/mnt/x"}}),
+    );
+    // (Made just now: the next isn't due for long.)
+    let now = idn_common::epoch::secs();
+    kept(
+        crate::backups::SCHEDULE_FILE,
+        serde_json::json!({"on": true, "every_hours": 24, "folder": "/mnt/x",
+            "last_ok": now, "last_at": now}),
+    );
+    let said = |site: &Handle, name: &str| -> Vec<serde_json::Value> {
+        let state = &site.api.as_ref().expect("its API serves").state;
+        let (events, _, _) = state.watch.events.since(0);
+        events
+            .into_iter()
+            .map(|(_, e)| e)
+            .filter(|e| e["event"] == name)
+            .collect()
+    };
+    let (cloud, backup) = ("cloud_backup_failed", "site_backup_failed");
+    for _ in 0..2 {
+        let site = cloud_site(&dir);
+        let state = &site.api.as_ref().expect("its API serves").state;
+        state.cloud_poll();
+        state.cloud_poll();
+        for name in [cloud, backup] {
+            // (The site's own look may be the one that says it.)
+            idn_common::testing::wait_for(name, Duration::from_secs(10), || {
+                !said(&site, name).is_empty()
+            });
+            let l = said(&site, name);
+            assert_eq!(l.len(), 1, "{l:?}");
+            assert_eq!(l[0]["level"], "error");
+        }
+        assert_eq!(state.backups_state()["folder"], "");
+        site.stop();
+    }
+    let site = cloud_site(&dir);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let copies = dir.join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    state
+        .storage_command(
+            "storage.location_add",
+            &serde_json::json!({"id": "loc-copies", "name": "Copies",
+                "remote": {"kind": "folder", "path": copies}}),
+        )
+        .unwrap();
+    // (The hours far from now: nothing is copied by itself.)
+    let hour = u64::from(idn_open_protocol::localtime::now().hour);
+    state
+        .cloud_backup(&serde_json::json!({"location": "loc-copies",
+            "from_hour": (hour + 12) % 24, "to_hour": (hour + 13) % 24}))
+        .unwrap();
+    state.cloud_poll();
+    idn_common::testing::wait_for("its end", Duration::from_secs(10), || {
+        said(&site, cloud).len() == 2
+    });
+    let l = said(&site, cloud);
+    assert_eq!(l[1]["level"], "ok");
+    assert_eq!(l[1]["over"], true);
+    // The site's job says what is missing.
+    let c = state.cloud_state();
+    let jobs = c["here"]["jobs"].as_array().unwrap();
+    let job = jobs.iter().find(|j| j["name"] == "site").unwrap();
+    let note = job["note"].as_str().unwrap();
+    assert!(note.contains("no passphrase is set"), "{note}");
+    state
+        .backup_schedule(&serde_json::json!({"passphrase": "a-backup-passphrase"}))
+        .unwrap();
+    state.backup_now().unwrap();
+    let l = said(&site, backup);
+    assert_eq!(l.len(), 2, "{l:?}");
+    assert_eq!(l[1]["over"], true);
     site.stop();
 }
 
@@ -3021,7 +3178,7 @@ fn a_site_restored_without_its_cloud_key_leaves_the_machines_their_plans() {
 #[test]
 fn a_machine_with_nothing_is_handed_the_sign_in_with_its_restore() {
     let machine = Arc::new(CloudMachine::default());
-    let (dir, site, fp) = with_cloud_backup("idn-sm-cloud-restore-new", machine.clone());
+    let (dir, site, fp) = with_cloud_backup("idn-sm-cloud-restore-new", machine.clone(), None);
     let state = &site.api.as_ref().expect("its API serves").state;
     cloud_until(&site, "the machine told there is no plan for it", &|| {
         machine
@@ -3038,15 +3195,428 @@ fn a_machine_with_nothing_is_handed_the_sign_in_with_its_restore() {
     let sent = machine.sent();
     let restores: Vec<_> = sent.iter().filter(|b| b["restore"].is_object()).collect();
     assert_eq!(restores.len(), 1);
-    let plan = idn_cloud::Plan::from_json(&restores[0]["restore"]["plan"]).unwrap();
+    // (The machine may not have the location yet.)
+    let theirs = idn_storage::Storage::at(&dir.join("theirs"));
+    let plan = idn_cloud::Plan::from_json(&restores[0]["restore"]["plan"], &theirs).unwrap();
     assert_eq!(plan.folder, "Church");
     assert!(plan.machine.starts_with("Stage PC ("), "{}", plan.machine);
-    assert_eq!(plan.remote.to_json()["path"], copies);
+    assert_eq!(plan.location.remote.to_json()["path"], copies);
     assert!(
         sent.iter().all(|b| !b["plan"].is_object()),
         "a plan to keep: {sent:?}"
     );
     site.stop();
+}
+
+/// A lost machine's copy is restored onto another, and its folder given to that one: the
+/// plan it is sent copies there from then on. A machine that is connected keeps its own.
+#[test]
+fn a_machine_takes_the_place_of_a_lost_one() {
+    let machine = Arc::new(CloudMachine {
+        library: true,
+        ..Default::default()
+    });
+    let (_dir, site, fp) = with_cloud_backup("idn-sm-cloud-adopt", machine.clone(), None);
+    let state = &site.api.as_ref().expect("its API serves").state;
+    let lost = "Old PC (aa11bb)";
+    let last_plan = || {
+        let sent = machine.sent();
+        let last = sent.iter().rev().find(|b| b["plan"].is_object());
+        last.map(|b| b["plan"]["machine"].as_str().unwrap().to_owned())
+    };
+    cloud_until(&site, "the machine's own folder", &|| {
+        last_plan().is_some_and(|f| f.starts_with("Stage PC ("))
+    });
+    // Its copy, asked for with the machine it is of; a folder is named on a machine only.
+    let look = |more: serde_json::Value| {
+        let mut v = serde_json::json!({"job": "library", "machine": fp, "from": lost});
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        state.restore_preview(&v)
+    };
+    look(serde_json::json!({})).unwrap();
+    let asked = machine
+        .sent()
+        .into_iter()
+        .find(|b| b["restore"].is_object())
+        .unwrap();
+    assert_eq!(asked["restore"]["do"], "look");
+    assert_eq!(asked["restore"]["from"], lost);
+    let e = look(serde_json::json!({"to": "/srv/x"})).unwrap_err();
+    assert!(e.starts_with("to:"), "{e}");
+    let adopt = |old: &str, machine: &str| {
+        state.restore_adopt_machine(&serde_json::json!({"old_folder": old, "machine": machine}))
+    };
+    let other = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    site.authority()
+        .enrol_approved(&other.spki(), "Lobby", "app")
+        .unwrap();
+    let e = adopt(lost, "nobody").unwrap_err();
+    assert!(e.starts_with("machine:"), "{e}");
+    let its = format!("Lobby ({})", other.fingerprint()[..6].to_lowercase());
+    let e = adopt(&its, &fp).unwrap_err();
+    assert!(e.contains("is connected"), "{e}");
+    let r = adopt(lost, &fp).unwrap();
+    assert_eq!(
+        (r["machine"].as_str(), &r["folder"]),
+        (Some(&*fp), &lost.into())
+    );
+    assert!(r["was"].as_str().unwrap().starts_with("Stage PC ("), "{r}");
+    cloud_until(&site, "the lost machine's folder", &|| {
+        last_plan().as_deref() == Some(lost)
+    });
+    site.stop();
+}
+
+/// A new Site Manager takes the place of a lost one from what a destination holds alone:
+/// listed, its newest backup staged with the passphrase, the lost one's site at the next
+/// start, its folder in the destination still its own, nothing to type in again with the
+/// recovery file.
+#[test]
+fn a_new_site_manager_takes_the_place_of_a_lost_one() {
+    let d = idn_common::testing::TempDir::new("idn-sm-take-place");
+    let cfg = |dir: &str| Config {
+        dir: d.join(dir),
+        passphrase: None,
+        discovery_port: idn_common::testing::test_port(),
+        api_port: Some(idn_common::testing::test_port()),
+        announce: false,
+        open_new_site: None,
+        password: None,
+        restored: false,
+        host: None,
+        voice: false,
+        link: None,
+    };
+    let copies = d.join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    let remote = serde_json::json!({"kind": "folder", "path": copies});
+    let a = start(cfg("a"), |_| {}).expect("A starts");
+    let site_a = a.authority().ca_fingerprint();
+    let recovery = {
+        let state = &a.api.as_ref().unwrap().state;
+        for (id, name, remote) in [
+            ("loc-copies", "Copies", remote.clone()),
+            (
+                "loc-store",
+                "Store",
+                serde_json::json!({"kind": "s3", "endpoint": "https://s3.example.invalid",
+                    "bucket": "media", "access_key": "AKIAEXAMPLEKEY7890",
+                    "secret_key": "s3-secret-example-0123456789"}),
+            ),
+        ] {
+            state
+                .storage_command(
+                    "storage.location_add",
+                    &serde_json::json!({"id": id, "name": name, "remote": remote}),
+                )
+                .unwrap();
+        }
+        state
+            .cloud_backup(&serde_json::json!({"on": true, "location": "loc-copies"}))
+            .unwrap();
+        let r = state
+            .storage_command(
+                "storage.recovery_export",
+                &serde_json::json!({"passphrase": "a-backup-passphrase"}),
+            )
+            .unwrap();
+        r["data"].as_str().unwrap().to_owned()
+    };
+    let settings = d.join("a").join("cloud-backup.json");
+    let folder = {
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        v["machines"][&site_a].as_str().unwrap().to_owned()
+    };
+    let backup = a.backup("a-backup-passphrase").unwrap();
+    a.stop();
+    let there = copies.join("IDN/site").join(&folder).join("current");
+    std::fs::create_dir_all(&there).unwrap();
+    let name = "site-backup-o-1-20300102-030405.idnsite";
+    std::fs::write(there.join(name), &backup).unwrap();
+    // The new one: nothing set up.
+    let b = start(cfg("b"), |_| {}).expect("B starts");
+    let state = &b.api.as_ref().unwrap().state;
+    state
+        .restore_sources(&serde_json::json!({"remote": remote}))
+        .unwrap();
+    idn_common::testing::wait_for("the list", Duration::from_secs(60), || {
+        state.restore_sources_state()["sources"]["running"].is_null()
+    });
+    let l = state.restore_sources_state()["sources"]["last"].clone();
+    let listed = l["copies"].as_array().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|c| c["kind"] == "site" && c["machine"] == *folder),
+        "{l}"
+    );
+    let take = |pass: &str, backups: &str| {
+        let r = state.restore_take_place(&serde_json::json!({"recovery": recovery,
+            "name": "Copies", "from": folder, "passphrase": pass, "backup_passphrase": backups}))?;
+        assert_eq!(r["ok"], true);
+        let now = || state.restore_sources_state()["take_place"].clone();
+        idn_common::testing::wait_for("its end", Duration::from_secs(60), || {
+            now()["running"].is_null()
+        });
+        Ok::<_, String>(now()["last"].clone())
+    };
+    let e = take("another-passphrase", "").unwrap_err();
+    assert!(!e.contains("another-passphrase"), "{e}");
+    // What goes wrong once it runs is in its state; nothing of it is left here.
+    let r = take("a-backup-passphrase", "another-passphrase").unwrap();
+    let e = r["error"].as_str().unwrap();
+    assert!(!e.is_empty() && !e.contains("another-passphrase"), "{r}");
+    assert!(r["restart"].is_null());
+    assert!(state.storage.here.locations().is_empty());
+    let r = take("a-backup-passphrase", "").unwrap();
+    assert_eq!((&r["restart"], &r["file"]), (&true.into(), &name.into()));
+    assert_eq!(
+        (&r["error"], &r["folder_known"]),
+        (&"".into(), &true.into())
+    );
+    // One entered between that and the restart is kept.
+    state
+        .storage_command(
+            "storage.location_add",
+            &serde_json::json!({"id": "loc-late", "name": "Late", "remote": remote}),
+        )
+        .unwrap();
+    b.stop();
+    let b = start(cfg("b"), |_| {}).expect("B starts again");
+    assert_eq!(b.authority().ca_fingerprint(), site_a);
+    let state = &b.api.as_ref().unwrap().state;
+    // Nothing is typed in again: the locations came with the recovery file, sealed with this
+    // machine's key now, and the cloud backup goes on where it did, in the same folder.
+    let c = state.cloud_state();
+    assert_eq!(
+        (&c["on"], &c["location"]),
+        (&true.into(), &"loc-copies".into())
+    );
+    assert_eq!(c["location_error"], "");
+    assert_eq!(c["machine"], folder);
+    let all = state.storage.here.locations();
+    let secrets = all.get("loc-store").unwrap().remote.to_json();
+    assert_eq!(secrets["secret_key"], "s3-secret-example-0123456789");
+    assert_eq!(all.get("loc-late").unwrap().name, "Late");
+    // The scheduled backups go on with the passphrase given.
+    assert_eq!(state.backups_state()["passphrase_set"], true);
+    b.stop();
+}
+
+/// A site's backup restored onto another machine: the locations entered there before and
+/// after it was staged are the ones the site has then, not the backup's, whose sign-ins only
+/// the lost machine could open.
+#[test]
+fn a_restored_site_keeps_the_locations_entered_on_the_new_machine() {
+    let d = idn_common::testing::TempDir::new("idn-sm-restore-locations");
+    let cfg = |dir: &str| Config {
+        dir: d.join(dir),
+        passphrase: None,
+        discovery_port: idn_common::testing::test_port(),
+        api_port: Some(idn_common::testing::test_port()),
+        announce: false,
+        open_new_site: None,
+        password: None,
+        restored: false,
+        host: None,
+        voice: false,
+        link: None,
+    };
+    let add = |h: &Handle, id: &str, key: &str| {
+        let state = &h.api.as_ref().unwrap().state;
+        let v = serde_json::json!({"id": id, "name": id, "remote": {"kind": "s3",
+            "endpoint": "https://s3.example.invalid", "bucket": "media",
+            "access_key": "AKIAEXAMPLEKEY7890", "secret_key": key}});
+        state.storage_command("storage.location_add", &v).unwrap();
+    };
+    let a = start(cfg("a"), |_| {}).expect("A starts");
+    for id in ["loc-1", "loc-2", "loc-3"] {
+        add(&a, id, "the-lost-machines-key");
+    }
+    let site_a = a.authority().ca_fingerprint();
+    let backup = a.backup("a-backup-passphrase").unwrap();
+    a.stop();
+    let b = start(cfg("b"), |_| {}).expect("B starts");
+    add(&b, "loc-1", "entered-before-it");
+    b.stage_restore(&backup, "a-backup-passphrase", false, false)
+        .unwrap();
+    add(&b, "loc-2", "entered-after-it");
+    b.stop();
+    let b = start(cfg("b"), |_| {}).expect("B starts again");
+    assert_eq!(b.authority().ca_fingerprint(), site_a);
+    let state = &b.api.as_ref().unwrap().state;
+    let all = state.storage.here.locations();
+    let key = |id: &str| all.get(id).unwrap().remote.to_json()["secret_key"].clone();
+    assert_eq!(key("loc-1"), "entered-before-it");
+    assert_eq!(key("loc-2"), "entered-after-it");
+    assert!(all.listed("loc-3").is_some_and(|l| l.location.is_err()));
+    b.stop();
+}
+
+/// Backups are made on time while one is sent for ever; what goes to a place left behind is
+/// let go of; none is begun while transfers are paused, and it goes there after.
+#[test]
+fn a_send_that_never_ends_holds_up_no_backup() {
+    let d = idn_common::testing::TempDir::new("idn-sm-slow-send");
+    let out = d.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let site = start(
+        Config {
+            dir: d.join("sm"),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: Some(idn_common::testing::test_port()),
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            voice: false,
+            link: None,
+        },
+        |_| {},
+    )
+    .expect("it starts");
+    let state = &site.api.as_ref().unwrap().state;
+    let storage = |cmd: &str, v: serde_json::Value| state.storage_command(cmd, &v).unwrap();
+    // (So slow that the first piece is waited for longer than the test lives.)
+    storage(
+        "storage.location_add",
+        serde_json::json!({"id": "loc-1", "name": "Slow", "limit": "100B",
+            "remote": {"kind": "folder", "path": out}}),
+    );
+    state
+        .backup_schedule(
+            &serde_json::json!({"on": true, "every_hours": 1, "location": "loc-1",
+            "folder": "one", "passphrase": "a-backup-passphrase"}),
+        )
+        .unwrap();
+    let names = |folder: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let whole = |folder: &str| {
+        let l = names(&out.join(folder));
+        l.iter().filter(|n| n.ends_with(".idnsite")).count()
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        idn_common::testing::wait_for(what, Duration::from_secs(60), done);
+    };
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (step, look) = (Duration::from_millis(20), Duration::from_millis(50));
+    crate::backups::begin_every(state, stop.clone(), step, look).unwrap();
+    let on_its_way = || {
+        names(&out.join("one"))
+            .iter()
+            .any(|n| n.ends_with(".partial"))
+    };
+    // (The first is made by the schedule itself.)
+    until("the send begun", &on_its_way);
+    until("the first noted", &|| {
+        state.backups_state()["last_file"] != ""
+    });
+    // Another is due, as if the hour had passed.
+    let file = d.join("sm").join(crate::backups::SCHEDULE_FILE);
+    let mut s: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    s["last_ok"] = 0.into();
+    s["last_at"] = 0.into();
+    idn_common::fsutil::write_private(&file, s.to_string().as_bytes()).unwrap();
+    let made = state.backups_folder();
+    let here = || {
+        let l = names(&made);
+        l.iter().filter(|n| n.ends_with(".idnsite")).count()
+    };
+    until("the next made", &|| here() == 2);
+    assert!(on_its_way() && whole("one") == 0);
+    assert_eq!(state.backups_state()["unsent"], true);
+    // Another folder: the one that hangs isn't waited for.
+    storage(
+        "storage.location_change",
+        serde_json::json!({"id": "loc-1", "limit": ""}),
+    );
+    state
+        .backup_schedule(&serde_json::json!({"location": "loc-1", "folder": "two"}))
+        .unwrap();
+    until("all sent", &|| state.backups_state()["unsent"] == false);
+    assert_eq!((whole("one"), whole("two")), (0, 2));
+    assert!(!on_its_way(), "half a file left");
+    assert!(state.backups_state()["sent_at"].is_u64());
+    // Paused: made, not sent, and no failure; sent once it is over.
+    storage("storage.live", serde_json::json!({"mode": "pause"}));
+    state.backup_now().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((here(), whole("two")), (3, 2));
+    assert_eq!(state.backups_state()["unsent"], true);
+    storage("storage.live", serde_json::json!({"mode": "resume"}));
+    until("sent after it", &|| whole("two") == 3);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    site.stop();
+}
+
+/// All that lies in a Site Manager's folder is in the one table that says what of it is
+/// backed up, sent or kept to the machine.
+#[test]
+fn every_file_of_a_state_folder_is_in_the_table() {
+    fn walk(dir: &std::path::Path, rel: &str, unknown: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if e.path().is_dir() {
+                walk(&e.path(), &rel, unknown);
+            } else if idn_open_protocol::state_table::marks_of(&rel).is_none() {
+                unknown.push(rel);
+            }
+        }
+    }
+    let (dir, site) = with_link("idn-sm-state-table");
+    let state = &site.api.as_ref().unwrap().state;
+    let copies = idn_common::testing::TempDir::new("idn-sm-state-table-copies");
+    state
+        .storage_command(
+            "storage.location_add",
+            &serde_json::json!({"id": "loc-1", "name": "Copies",
+                "remote": {"kind": "folder", "path": copies.path()}}),
+        )
+        .unwrap();
+    state
+        .cloud_backup(&serde_json::json!({"on": true, "location": "loc-1"}))
+        .unwrap();
+    let mut unknown = Vec::new();
+    walk(&dir, "", &mut unknown);
+    site.stop();
+    walk(&dir, "", &mut unknown);
+    assert_eq!(unknown, Vec::<String>::new());
+    // Those made only later, or on another machine.
+    for name in [
+        crate::users::AUDIT_FILE,
+        crate::backups::THIS_MACHINE,
+        crate::backups::OWN_SERVICES,
+        crate::backups::PASSPHRASE_FILE,
+        idn_cloud::sealed::KEY_FILE,
+        idn_cloud::runner::COPY_WORK,
+        idn_storage::locations::FILE,
+        idn_storage::WORK_DIR,
+        crate::storage::MACHINES_FILE,
+        crate::storage::ORDERS_FILE,
+        idn_cloud::runner::RESTORE_FILE,
+        idn_cloud::runner::CHECK_FILE,
+    ] {
+        assert!(
+            idn_open_protocol::state_table::marks_of(name).is_some(),
+            "{name}"
+        );
+    }
 }
 
 /// A part of the stop that is held up is waited for only so long, and goes on by itself;

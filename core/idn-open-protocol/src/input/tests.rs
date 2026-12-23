@@ -1097,3 +1097,47 @@ fn a_picture_decoded_for_an_ended_session_is_not_handed_over() {
     assert!(w.ahead.in_flight.is_empty());
     assert_eq!(w.delivered, None);
 }
+
+/// An input that wants pictures above 8 bits says so (`x_idn_precise`, §E.7) on every
+/// connection; one that doesn't never does.
+#[test]
+fn every_session_says_whether_more_than_8_bits_are_wanted() {
+    let hdr = Some(crate::color::Transfer::Pq);
+    for (precise, precise_hdr, says) in
+        [(true, None, true), (false, hdr, true), (false, None, false)]
+    {
+        let cfg = InputConfig {
+            precise,
+            precise_hdr,
+            ..InputConfig::new("HOST (Test)")
+        };
+        let mut w = Worker::new(cfg, queue(), Arc::new(AtomicBool::new(false))).unwrap();
+        // The first session, then the one after a reconnect.
+        for session in 0..2 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let sock = TcpStream::connect(addr).unwrap();
+            let (mut peer, _) = l.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            w.start_session(addr, sock, None).unwrap();
+            let asked = loop {
+                let f = crate::frame::read_frame(&mut peer, &Default::default())
+                    .unwrap()
+                    .expect("the streams it asks for");
+                let e = f
+                    .text_payload()
+                    .ok()
+                    .and_then(crate::control::parse_element);
+                if let Some(e) = e.filter(|e| e.name == "ndi_enabled_streams") {
+                    break e;
+                }
+            };
+            assert_eq!(
+                asked.attr("x_idn_precise"),
+                says.then_some("1"),
+                "session {session}"
+            );
+            w.end_session();
+        }
+    }
+}

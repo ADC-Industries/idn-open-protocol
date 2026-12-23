@@ -1,0 +1,19 @@
+[package]
+name = "idn-storage"
+description = "Named storage locations: one list of the places files go (a folder, an S3 store, an SMB share, Google Drive), their sign-ins sealed with this machine's key, one way to open one, one speed and one health record for each, and the file that takes them to another machine"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[dependencies]
+idn-common = { path = "../idn-common" }
+# (The sealed file with a passphrase, random numbers, the log.)
+idn-open-protocol = { path = "../idn-open-protocol" }
+# (The places themselves, and rclone for those not reached by IDN's own code.)
+idn-rclone = { path = "../idn-rclone" }
+# (Sign-ins sealed with this machine's key.)
+ring = "0.17"
+serde_json = "1"

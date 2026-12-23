@@ -173,22 +173,13 @@ fn here(sh: &Shared) -> Option<u64> {
             .as_ref()
             .map(crate::record::Recorder::position);
     }
-    let v = sh.soundcheck.lock_ok().as_ref()?.status();
-    v["playing"]
-        .as_bool()
-        .filter(|p| *p)
-        .and_then(|_| seconds_at(sh, &v))
+    let (at, playing) = sh.soundcheck.lock_ok().as_ref()?.place(sh.rate);
+    playing.then_some(at)
 }
 
 /// The soundcheck's place, samples.
 fn soundcheck_at(sh: &Shared) -> Option<u64> {
-    let v = sh.soundcheck.lock_ok().as_ref()?.status();
-    seconds_at(sh, &v)
-}
-
-fn seconds_at(sh: &Shared, status: &Value) -> Option<u64> {
-    let s = status["position"].as_f64()?;
-    Some((s.max(0.0) * f64::from(sh.rate)).round() as u64)
+    Some(sh.soundcheck.lock_ok().as_ref()?.place(sh.rate).0)
 }
 
 /// A change of the settings swapped in (by `change_settings`, `before` the settings it

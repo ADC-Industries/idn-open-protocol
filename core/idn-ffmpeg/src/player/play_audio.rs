@@ -66,6 +66,7 @@ impl Play {
             // A mono file's sound stays mono (its AAC frames decode to one channel: the
             // two forms would switch at every loop's cut frames).
             let mono = self.astream.as_ref().is_some_and(|s| s.channels == 1);
+            self.last_audio_t = self.last_audio_t.max(t);
             self.queue.insert(
                 (t, 1),
                 Item::Audio(

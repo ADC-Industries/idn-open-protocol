@@ -42,6 +42,8 @@ impl Worker {
         let Some(m) = self.machine.as_ref().filter(|m| m.epoch == epoch) else {
             return;
         };
+        // (Above 8 bits only when they are decoded so too.)
+        let precise = self.precise_now();
         if sound {
             match m
                 .sound
@@ -65,7 +67,7 @@ impl Worker {
                     .get_or_insert_with(|| crate::gpu::Uploads::new(hand));
                 let got = m.pic.as_ref().and_then(|r| {
                     let host = m.host.as_ref().and_then(|h| h.as_ref());
-                    crate::machine::get_picture_gpu(r, seq, up, host)
+                    crate::machine::get_picture_gpu(r, seq, up, host, precise)
                 });
                 if fresh {
                     self.log("<- media: pictures from shared memory go straight to the GPU");
@@ -82,7 +84,7 @@ impl Worker {
             match m
                 .pic
                 .as_ref()
-                .and_then(|r| crate::machine::get_picture(r, seq))
+                .and_then(|r| crate::machine::get_picture(r, seq, precise))
             {
                 Some(sh) => self.machine_picture(sh),
                 None => self.stat(|s| s.video_dropped += 1),
@@ -166,8 +168,9 @@ impl Worker {
         self.collect_ahead(true);
         // On the GPU (§E.27): copied from the source's slot into a buffer of this input's,
         // then its stamp looked at again, as a slot of the CPU ring is.
+        // (Not one with its 16-bit planes here: the GPU's is the 8-bit one.)
         #[cfg(feature = "gpu")]
-        if let Some((slot, gseq)) = sh.gpu
+        if let Some((slot, gseq)) = sh.gpu.filter(|_| sh.precise.is_none())
             && let Some((slots, control)) = self.machine.as_ref().and_then(|m| m.gpu.as_ref())
         {
             let sizes: Vec<(u32, u32)> = sh

@@ -328,6 +328,15 @@ pub fn controls() -> Value {
         "ms",
         "lin",
     );
+    // The most silence a recording has written for one gap; a longer one ends it.
+    v["desk"]["record_gap_max_s"] = ctl(
+        1.0,
+        crate::desk::RECORD_GAP_LIMIT_S as f64,
+        1.0,
+        crate::desk::RECORD_GAP_MAX_S as f64,
+        "s",
+        "lin",
+    );
     // Feedback detection (§M.31): each bus's mode, the desk's thresholds and notches.
     v["bus"]["feedback"] = json!({"options": options(&[(json!("off"), "Off"), (json!("detect"), "Detect"), (json!("notch"), "Detect and notch")]),
         "default": "off", "about": "the aux buses are on detect on a new desk"});

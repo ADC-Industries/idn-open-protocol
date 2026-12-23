@@ -294,6 +294,9 @@ struct Shared {
     recorder: Mutex<Option<crate::record::Recorder>>,
     /// Recordings starting or finishing now (a rate restart waits for them).
     recording_busy: std::sync::atomic::AtomicUsize,
+    /// The channel count kept for the next start (0: none), as its file has it: read
+    /// at the start and kept here (the state read the file every time it was made).
+    channels_saved: std::sync::atomic::AtomicUsize,
     /// The recordings' places and their background jobs (§M.34).
     places: recording::Places,
     /// `restart` asked for (§M.28): the saver starts the desk again.
@@ -492,6 +495,8 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.osc_client_keep_s = desk.osc_client_keep_s;
     // How late a block may start before the desk counts itself behind.
     s.behind_ms = desk.behind_ms;
+    // The most silence a recording has for one gap.
+    s.record_gap_max_s = desk.record_gap_max_s;
     // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
     s.endpoints = desk.endpoints.clone();
     // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).
@@ -994,6 +999,7 @@ impl Console {
             .ok_or("this desk keeps nothing (no state folder): start it with --channels")?;
         let b = serde_json::to_vec(&json!({ "channels": n })).map_err(|e| e.to_string())?;
         idn_common::fsutil::write_atomic(&dir.join(SHAPE_FILE), &b).map_err(|e| e.to_string())?;
+        self.shared.channels_saved.store(n, Ordering::Relaxed);
         self.changed();
         Ok(())
     }
@@ -1001,12 +1007,7 @@ impl Console {
     /// The channel count kept for the next start, when it isn't the one running.
     pub(super) fn channels_next(&self) -> Option<usize> {
         let now = self.shared.desk.lock_ok().settings_arc().channels.len();
-        self.shared
-            .cfg
-            .state_dir
-            .as_deref()
-            .and_then(saved_channel_count)
-            .filter(|&n| n != now)
+        Some(self.shared.channels_saved.load(Ordering::Relaxed)).filter(|&n| n != 0 && n != now)
     }
 
     /// `restart` (§M.28): the desk saved and started again at once by the IDN Node (about

@@ -1,30 +1,39 @@
 //! This machine's part of the site's backup to the cloud (idn-site-manager.md §SM.8.2),
 //! [`CloudCopy`]: the plan its Site Manager sends ([`idn_cloud::LINK_CLOUD`]: with this
-//! machine's folder in the remote, and a "now" with it), kept in the Node's state folder
-//! ([`PLAN_FILE`], its sign-in sealed with this machine's key, [`idn_cloud::Sealed`]), and
-//! what this machine has to copy: the media library, and the folders its programs told the
+//! machine's folder at the storage location it names, and a "now" with it), kept in the
+//! Node's state folder ([`PLAN_FILE`]; the location itself, with its sign-in, is among this
+//! machine's storage locations, `crate::storage`: one that comes later than the plan, or
+//! changes, is followed at once), and what this machine has to copy: the media library, and
+//! the folders its programs told the
 //! Node of ([`folders`]: a desk's and a switcher's recordings, the daily copies of the
 //! programs' settings). The copy itself, its looks and the restores are the runner's
 //! ([`idn_cloud::Runner`]), one per Node.
 //!
-//! The plan is the site's, and so is its sign-in: it is deleted, and the copy and a restore
+//! The plan is the site's, and so is its location: it is deleted, and the copy and a restore
 //! stopped, when the machine leaves its site or its site revokes it
 //! ([`CloudCopy::forget_plan`]; a revocation is looked for at each of the runner's looks
 //! too), and when another site becomes the active one ([`CloudCopy::site_changed`]).
 //!
 //! The Site Manager may also ask for a restore from the copy: a look at what it would do,
-//! or the restore itself. The plan that comes with one, its sign-in with it, is used for
+//! or the restore itself. The plan that comes with one, its location whole in it, is used for
 //! that one and not kept: a machine that holds nothing yet, sent no plan to keep, can
 //! restore all the same.
+//!
+//! A program on this machine can ask for one too, with no site joined
+//! ([`CloudCopy::here_asked`]): what a destination it names holds, what a restore from
+//! there would bring, and the restore, also of a program's folder that no program has told
+//! of here yet.
 
 use idn_cloud::backup::LIBRARY_JOB;
 use idn_cloud::runner::ANSWER_WAIT;
+use idn_cloud::verify::Only;
 use idn_cloud::{
-    Act, Asked, Folder, Part, Parts, Plan, Program, Runner, Sealed, Source, Timing, Wanted,
+    Act, Asked, Folder, Part, Parts, Plan, Program, Runner, Source, Storage, Timing, Wanted, Where,
 };
 use idn_common::sync::LockOk as _;
 use idn_library::server::LibraryServer;
 use idn_open_protocol::node::folders::OwnFolder;
+use idn_storage::Allowed;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +46,8 @@ pub const PLAN_FILE: &str = "cloud-backup.json";
 /// In the plan's file: the id of the site it came from. (Not `site`: that is one of the
 /// plan's parts, kept beside it.)
 const OF_SITE: &str = "of_site";
+/// The copy among the users of a storage location.
+const USE: &str = "cloud copy";
 /// Said of the recordings when no program told the Node of any.
 const NONE_TOLD: &str = "nothing to copy: no program on this machine has said where its \
                          recordings are (a desk or a switcher says so once it has run with \
@@ -48,6 +59,7 @@ type Revoked = Box<dyn Fn() -> bool + Send + Sync>;
 /// This machine as the runner sees it.
 struct Here {
     state: PathBuf,
+    storage: Arc<Storage>,
     /// The Node runs as the system's service: its media folder is the service's.
     service: AtomicBool,
     revoked: Mutex<Option<Revoked>>,
@@ -69,19 +81,17 @@ impl Here {
         self.state.join(PLAN_FILE)
     }
 
+    /// The plan kept, its location said to be used by the copy.
     fn kept(&self) -> Kept {
         let read = || -> Result<Option<(Plan, Parts)>, String> {
             let Some(v) = idn_common::fsutil::load_json::<Value>(&self.plan_file())
                 .map_err(|e| e.to_string())?
             else {
+                self.storage.set_use(USE, None);
                 return Ok(None);
             };
-            let plain = Sealed::new(&self.state)
-                .and_then(|s| s.open(v["sealed"].as_str().unwrap_or("")))
-                .map_err(|e| e.to_string())?;
-            let plan = serde_json::from_slice(&plain)
-                .map_err(|_| "its sealed part isn't a plan".to_owned())
-                .and_then(|v: Value| Plan::from_json(&v))?;
+            self.storage.set_use(USE, v["plan"]["location"].as_str());
+            let plan = Plan::from_json(&v["plan"], &self.storage)?;
             Ok(Some((plan, Parts::kept(&v))))
         };
         match read() {
@@ -135,8 +145,8 @@ impl Here {
     }
 
     /// What this machine holds that the site's plan copies, plan or not: files in its media
-    /// library, folders of its programs. The Site Manager sends the plan, and its sign-in,
-    /// only to a machine that holds one of them.
+    /// library, folders of its programs. The Site Manager sends the plan only to a machine that
+    /// holds one of them.
     fn has(&self) -> Value {
         let told = self.told.folders();
         let any = |part: Part| told.iter().any(|f| f.part == part && f.is_there());
@@ -191,9 +201,12 @@ impl CloudCopy {
             state: state.to_owned(),
             service: AtomicBool::new(false),
             revoked: Mutex::default(),
+            storage: Storage::at(state),
             told: folders::Told::load(state),
             said: Mutex::default(),
         });
+        // (Its location in use from the start, before the first look.)
+        here.kept();
         Arc::new(CloudCopy {
             runner: Runner::with_timing(state, here.clone(), timing),
             here,
@@ -284,7 +297,14 @@ impl CloudCopy {
             self.runner.run_now();
         }
         if let Some(r) = v.get("restore") {
-            self.restore(r, &crate::media::index_of)?;
+            // (A folder of this machine is only named on it.)
+            if r["to"].as_str().is_some_and(|t| !t.is_empty()) {
+                return Err("restore: to: only a program on the machine names a folder".into());
+            }
+            self.restore(r, None, &crate::media::index_of)?;
+        }
+        if let Some(f) = v.get("restore_first") {
+            self.first(f)?;
         }
         // (Asked before the runner's first look, just started: the answer must be of the
         // plan kept, not of no copy at all, which reads as "its files are gone".)
@@ -301,35 +321,104 @@ impl CloudCopy {
         )
     }
 
-    /// The plan of the item `v` kept, its sign-in sealed, unless it is the one kept.
+    /// The plan of the item `v` kept, unless it is the one kept.
     fn keep(&self, v: &Value, site: Option<&str>) -> Result<(), String> {
-        // (Checked before it is kept.)
-        let plan = Plan::from_json(&v["plan"])?;
-        let parts = Parts::kept(v);
+        // (Checked before it is kept. Its location may still be on its way.)
+        Plan::check_json(&v["plan"])?;
+        let mut plan = v["plan"].clone();
+        if let Some(p) = plan.as_object_mut() {
+            // (A location given whole is for one restore, and has the sign-in in it.)
+            p.remove("at");
+        }
+        let mut keep = json!({"plan": plan, OF_SITE: site});
+        Parts::kept(v).put(&mut keep);
         let file = self.here.plan_file();
-        let same_site = idn_common::fsutil::load_json::<Value>(&file)
-            .ok()
-            .flatten()
-            .is_some_and(|k| k[OF_SITE].as_str() == site);
-        if same_site && matches!(self.here.kept(), Kept::Plan(p, was) if *p == plan && was == parts)
-        {
+        let kept = idn_common::fsutil::load_json::<Value>(&file);
+        if kept.ok().flatten().as_ref() == Some(&keep) {
             return Ok(());
         }
-        let sealed = Sealed::new(&self.here.state)
-            .map_err(|e| e.to_string())?
-            .seal(v["plan"].to_string().as_bytes());
-        let mut keep = json!({"sealed": sealed, OF_SITE: site});
-        parts.put(&mut keep);
         idn_common::fsutil::write_private(&file, keep.to_string().as_bytes())
             .map_err(|e| e.to_string())
     }
 
+    /// What a program on this machine asks of restores (the `restore` request), with no site
+    /// needed; `v` has `"op"`:
+    /// - `"sources"` (`"location"`, `"remote"` or `"recovery"`, and `"folder"?`:
+    ///   [`Where::parse`]; `"job"?`, `"machine"?`: only those): what is there;
+    /// - `"preview"`, `"start"` (the same, and [`Asked::parse`]'s words: `"job"`, `"from"`,
+    ///   `"mode"`, `"as_of"?`, `"to"?`, `"keep_free"?`): what a restore of that copy would
+    ///   bring, and the restore;
+    /// - `"first"` (`"items"`): those items of the library before the others;
+    /// - `"stop"`: the list, look or restore running ended;
+    /// - `"state"`: nothing more.
+    ///
+    /// The answer to each: `{"sources": Runner::sources_state, "restore":
+    /// Runner::restore_state}`. A sign-in given is used for that call and not kept (a recovery
+    /// file's, with `"keep": true`, is: refused with `in_site`, while the machine is in a site,
+    /// whose list it is then). A raw rclone remote is refused: a program is no administrator.
+    pub fn here_asked(&self, v: &Value, in_site: bool) -> Result<Value, String> {
+        self.here_asked_with(v, in_site, &crate::media::index_of)
+    }
+
+    /// The place a program names in `v`.
+    fn place_given(&self, v: &Value, in_site: bool) -> Result<Where, String> {
+        if in_site && v["keep"] == true {
+            return Err(
+                "keep: this machine is in a site: its storage locations are set at the Site \
+                 Manager"
+                    .into(),
+            );
+        }
+        Where::parse_allowed(v, &self.here.storage, &Allowed::NO_RAW)
+    }
+
+    fn here_asked_with(
+        &self,
+        v: &Value,
+        in_site: bool,
+        library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
+    ) -> Result<Value, String> {
+        let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
+        match text("op").as_str() {
+            "sources" => {
+                let only = Only {
+                    job: text("job"),
+                    machine: text("machine"),
+                };
+                self.runner.sources(self.place_given(v, in_site)?, only)?;
+            }
+            op @ ("preview" | "start") => {
+                let mut ask = v.clone();
+                ask["do"] = json!(if op == "start" { "start" } else { "look" });
+                self.restore(&ask, Some(self.place_given(v, in_site)?), library)?;
+            }
+            "first" => self.first(v)?,
+            "stop" => {
+                self.runner.stop_sources(ANSWER_WAIT);
+                self.runner.stop_restore(ANSWER_WAIT);
+            }
+            "state" => {}
+            _ => return Err("op: sources, preview, start, first, stop or state".into()),
+        }
+        Ok(json!({"sources": self.runner.sources_state(),
+            "restore": self.runner.restore_state()}))
+    }
+
+    /// The `"items"` of `v` fetched before the others ([`Runner::restore_first`]).
+    fn first(&self, v: &Value) -> Result<(), String> {
+        self.runner
+            .restore_first(&idn_cloud::asked::items(v)?)
+            .map(drop)
+    }
+
     /// The `restore` of the Site Manager's item ([`Asked::parse`], with the `"plan"` it is
-    /// to use for a machine that keeps none). `library`: the open library of a media
-    /// folder. An error says why it was refused.
+    /// to use for a machine that keeps none), or of a program here, from the place `at` it
+    /// names. `library`: the open library of a media folder. An error says why it
+    /// was refused.
     fn restore(
         &self,
         r: &Value,
+        at: Option<Where>,
         library: &dyn Fn(&Path) -> Option<Arc<LibraryServer>>,
     ) -> Result<(), String> {
         let asked = Asked::parse(r).map_err(|e| format!("restore: {e}"))?;
@@ -338,9 +427,15 @@ impl CloudCopy {
             self.runner.stop_restore(ANSWER_WAIT);
             return Ok(());
         }
-        let own_plan = r["plan"].is_object();
-        let plan = if own_plan {
-            Plan::from_json(&r["plan"]).map_err(|e| format!("restore: the plan: {e}"))?
+        let own_plan = at.is_some() || r["plan"].is_object();
+        let plan = if let Some(at) = at {
+            if asked.from.is_empty() {
+                return Err("from: the machine's folder there whose copy it is".into());
+            }
+            at.plan(asked.from.clone())
+        } else if own_plan {
+            Plan::from_json(&r["plan"], &self.here.storage)
+                .map_err(|e| format!("restore: the plan: {e}"))?
         } else {
             match self.here.kept() {
                 Kept::Plan(p, _) => *p,
@@ -348,8 +443,8 @@ impl CloudCopy {
                 Kept::None => {
                     return Err(
                         "no backup plan is kept on this machine, and none came with the \
-                         restore (if the Site Manager can't open its sign-in, set the remote \
-                         again there)"
+                         restore (if the Site Manager can't open its location's sign-in, enter \
+                         it again there)"
                             .into(),
                     );
                 }
@@ -361,11 +456,25 @@ impl CloudCopy {
             .into_iter()
             .find(|f| f.job.name == asked.job)
         {
-            Some(f) => f.job,
+            Some(f) if asked.to.is_empty() || f.job.source == Path::new(&asked.to) => f.job,
+            Some(f) => {
+                return Err(format!(
+                    "{}: a program on this machine has said where that folder is ({}): \
+                     restore it there, with no other folder named",
+                    asked.job,
+                    f.job.source.display()
+                ));
+            }
+            None if !asked.to.is_empty() => self
+                .here
+                .told
+                .not_told_yet(&asked.job, Path::new(&asked.to), &self.here.library_dir())
+                .map_err(|why| format!("{}: {why}", asked.job))?,
             None if Part::of(&asked.job).is_some_and(|p| p != Part::Site) => {
                 return Err(format!(
                     "{}: no program on this machine has said where that folder is: start the \
-                     program it is of once, with this Node, then restore",
+                     program it is of once, with this Node, or name the folder (to), then \
+                     restore",
                     asked.job
                 ));
             }

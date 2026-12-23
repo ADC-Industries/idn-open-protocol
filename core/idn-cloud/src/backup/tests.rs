@@ -1,5 +1,6 @@
 use super::*;
 use idn_open_protocol::localtime::LocalTime;
+use idn_rclone::place::RclonePlace;
 
 #[test]
 fn a_wait_between_looks_ends_at_a_stop() {
@@ -26,6 +27,21 @@ fn at(day: u8, hour: u8) -> LocalTime {
         second: 0,
         weekday: 0,
     }
+}
+
+/// The folder `path` as a location.
+fn folder(path: &str) -> Location {
+    let remote = Remote::Folder {
+        path: path.into(),
+        mount: None,
+        create: false,
+    };
+    unlisted(remote, "")
+}
+
+/// The storage of a test in `d`.
+fn storage(d: &idn_common::testing::TempDir) -> Arc<Storage> {
+    Storage::at(&d.join("state"))
 }
 
 fn job(name: &str) -> Job {
@@ -87,25 +103,13 @@ fn two_jobs_never_share_a_folder() {
 #[test]
 fn each_job_of_each_machine_in_its_own_folder() {
     let plan = Plan {
-        remote: Remote::Folder {
-            path: "/mnt/nas".into(),
-            mount: None,
-            create: false,
-        },
+        location: folder("/mnt/nas"),
         folder: "IDN/".into(),
         machine: "Stage PC (3fa9c1)".into(),
         jobs: vec![job("library")],
         ..Default::default()
     };
     assert_eq!(plan.job_path("library"), "IDN/library/Stage PC (3fa9c1)");
-    let p = sync_params(&plan, &plan.jobs[0], "library", "2026-12-14/031500");
-    assert_eq!(p["dstFs"], "/mnt/nas/IDN/library/Stage PC (3fa9c1)/current");
-    assert_eq!(
-        p["_config"]["BackupDir"],
-        "/mnt/nas/IDN/library/Stage PC (3fa9c1)/removed/2026-12-14/031500"
-    );
-    assert_eq!(p["_async"], true);
-    assert_eq!(p["_filter"]["ExcludeRule"][0], "/.library/trash/**");
     // At the remote's top.
     let top = Plan {
         folder: String::new(),
@@ -117,45 +121,46 @@ fn each_job_of_each_machine_in_its_own_folder() {
 #[test]
 fn a_plan_names_its_machine() {
     let plan = Plan {
-        remote: Remote::Folder {
-            path: "/mnt/nas".into(),
-            mount: None,
-            create: false,
-        },
+        location: folder("/mnt/nas"),
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
-        limit: "5M".into(),
         ..Default::default()
     };
-    assert_eq!(Plan::from_json(&plan.to_json()).unwrap(), plan);
+    // Whole, for a machine that doesn't have the location; else by its id alone.
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-plan");
+    let storage = storage(&d);
+    let read = |v: &Value| Plan::from_json(v, &storage);
+    assert_eq!(read(&plan.to_json_whole()).unwrap(), plan);
     let mut v = plan.to_json();
+    assert!(v["at"].is_null());
+    assert!(read(&v).unwrap_err().starts_with("location:"));
+    storage.locations().add(plan.location.clone()).unwrap();
+    assert_eq!(read(&v).unwrap(), plan);
     v["machine"] = json!("");
-    assert!(Plan::from_json(&v).is_err());
+    assert!(read(&v).is_err());
     v["machine"] = json!("../other");
-    assert!(Plan::from_json(&v).is_err());
+    assert!(read(&v).is_err());
 }
 
 #[test]
 fn a_plan_says_when_a_run_is_held_back() {
     let plan = Plan {
         machine: "box".into(),
-        remote: Remote::Folder {
-            path: "/mnt/nas".into(),
-            mount: None,
-            create: false,
-        },
+        location: folder("/mnt/nas"),
         hold_back_percent: 80,
         ..Default::default()
     };
-    let mut v = plan.to_json();
-    assert_eq!(Plan::from_json(&v).unwrap().hold_back_percent, 80);
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-hold");
+    let storage = storage(&d);
+    let mut v = plan.to_json_whole();
+    assert_eq!(Plan::from_json(&v, &storage).unwrap().hold_back_percent, 80);
     // (Half when it isn't said; more than all is refused.)
     v.as_object_mut().unwrap().remove("hold_back_percent");
-    assert_eq!(Plan::from_json(&v).unwrap().hold_back_percent, 50);
+    assert_eq!(Plan::from_json(&v, &storage).unwrap().hold_back_percent, 50);
     v["hold_back_percent"] = json!(101);
-    assert!(Plan::from_json(&v).is_err());
+    assert!(Plan::from_json(&v, &storage).is_err());
     v["hold_back_percent"] = json!(0);
-    assert_eq!(Plan::from_json(&v).unwrap().hold_back_percent, 0);
+    assert_eq!(Plan::from_json(&v, &storage).unwrap().hold_back_percent, 0);
 }
 
 #[test]
@@ -184,11 +189,7 @@ fn a_round_passes_over_an_odd_name_and_says_so() {
     let odd = src.join(std::ffi::OsStr::from_bytes(b"caf\xe9.wav"));
     std::fs::write(&odd, "x").unwrap();
     let plan = Plan {
-        remote: Remote::Folder {
-            path: dest.to_string_lossy().into_owned(),
-            mount: None,
-            create: false,
-        },
+        location: folder(&dest.to_string_lossy()),
         machine: "box".into(),
         jobs: vec![Job {
             name: "media".into(),
@@ -197,7 +198,7 @@ fn a_round_passes_over_an_odd_name_and_says_so() {
         }],
         ..Default::default()
     };
-    let b = Backup::start(d.join("work"), plan);
+    let b = Backup::start(d.join("work"), plan, storage(&d));
     let round = |after: u64| {
         b.run_now();
         let end = Instant::now() + Duration::from_secs(20);
@@ -227,24 +228,18 @@ fn a_round_passes_over_an_odd_name_and_says_so() {
 #[test]
 fn a_new_speed_doesnt_start_the_copy_again() {
     let plan = Plan {
-        remote: Remote::Folder {
-            path: "/mnt/nas".into(),
-            mount: None,
-            create: false,
-        },
+        location: folder("/mnt/nas"),
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
         jobs: vec![job("library")],
-        limit: "5M".into(),
         ..Default::default()
     };
     let k = start_key(&plan);
-    // Only the speed: the running copy takes it (its rclone told).
-    for limit in ["1M", "", "8M:off"] {
-        let p = Plan {
-            limit: limit.into(),
-            ..plan.clone()
-        };
+    // Only the location's limit, or its name: the running copy goes on.
+    for (limit, name) in [("1M", "a"), ("", "b"), ("8M:off", "a")] {
+        let mut p = plan.clone();
+        p.location.limit = limit.into();
+        p.location.name = name.into();
         assert_eq!(start_key(&p), k, "{limit}");
     }
     // Hours, remote, jobs: a new copy.
@@ -259,10 +254,9 @@ fn a_new_speed_doesnt_start_the_copy_again() {
     };
     assert_ne!(start_key(&jobs), k);
     let elsewhere = Plan {
-        remote: Remote::Folder {
-            path: "/mnt/other".into(),
-            mount: None,
-            create: false,
+        location: Location {
+            remote: folder("/mnt/other").remote,
+            ..plan.location.clone()
         },
         ..plan
     };
@@ -281,12 +275,12 @@ fn failed_copies_wait_longer_each_time() {
 #[test]
 fn a_failed_copy_says_when() {
     let mut js = JobState::default();
-    failed(&mut js, "the remote: unreachable", true, None, "now-1");
+    failed(&mut js, "the location: unreachable", true, None, "now-1");
     assert!(js.failed_at > 0);
-    assert_eq!(js.last_error, "the remote: unreachable");
+    assert_eq!(js.last_error, "the location: unreachable");
     // Tried again once (a "now"), then done for the round.
     assert!(js.retry.is_some());
-    failed(&mut js, "the remote: unreachable", true, None, "now-1");
+    failed(&mut js, "the location: unreachable", true, None, "now-1");
     assert!(js.is_done("now-1") && js.done_night.is_empty());
     assert!(js.failed_at > 0);
 }
@@ -303,62 +297,28 @@ fn a_job_cut_off_by_the_hours_goes_after_the_others() {
 
 #[test]
 fn a_file_too_large_for_the_hours_said() {
-    // As the manual gives core/stats' answer, two files on their way.
-    let s = json!({"bytes": 10, "speed": 1000.0, "transferring": [
-        {"bytes": 5, "eta": 10, "name": "a.wav", "percentage": 1, "speed": 2000.0,
-            "speedAvg": 1900.0, "size": 1000},
-        {"bytes": 5, "eta": null, "name": "Easter/service.mp4", "percentage": 0,
-            "speed": 20480.0, "speedAvg": 0.0, "size": 314_572_800u64}
-    ]});
-    let f = in_flight(&s).unwrap();
-    assert_eq!(
-        (f.name.as_str(), f.size),
-        ("Easter/service.mp4", 314_572_800)
-    );
+    let f = InFlight {
+        name: "Easter/service.mp4".into(),
+        size: 314_572_800,
+        speed: 20_480.0,
+    };
     let mut plan = Plan {
         from_hour: 1,
         to_hour: 2,
-        limit: "20k".into(),
         ..Default::default()
     };
     assert_eq!(
-        cut_warning(&f, &plan, &plan.limit),
+        cut_warning(&f, &plan, "20k"),
         "a file of 300 MB (Easter/service.mp4) can't be sent within the hours at \
              20 KB/s (the cap 20k): widen the hours or raise the cap"
     );
     // One that fits the hours (all day), cut off because it began late.
     plan.to_hour = 1;
-    assert!(cut_warning(&f, &plan, &plan.limit).contains("sent again whole next time"));
-    // A file with no speed of its own: the copy's.
-    let s = json!({"speed": 50.0, "transferring": [{"name": "b", "size": 4096}]});
-    assert_eq!(in_flight(&s).unwrap().speed, 50.0);
-    assert_eq!(in_flight(&json!({"transferring": []})), None);
-    assert_eq!(in_flight(&json!({})), None);
+    assert!(cut_warning(&f, &plan, "20k").contains("sent again whole next time"));
     assert_eq!(hours_secs(22, 4), 6 * 3600);
     assert_eq!(hours_secs(3, 3), 86_400);
     assert_eq!(size_text(1536.0 * 1024.0 * 1024.0), "1.5 GB");
     assert_eq!(size_text(12.0), "12 B");
-}
-
-#[test]
-fn files_counted_from_rclones_answers() {
-    // As the manual gives core/stats' answer.
-    let s = json!({"bytes": 5_000_000, "checks": 3, "transfers": 2, "totalTransfers": 4,
-            "errors": 0, "speed": 1000.5});
-    assert_eq!(stats_counts(&s), (5_000_000, 2));
-    // core/transferred: one sent, one only checked, one failed, one deleted.
-    let t = json!({"transferred": [
-        {"name": "a.mp4", "size": 10, "bytes": 10, "checked": false, "what": "transferring",
-            "timestamp": 1, "error": "", "jobid": 3},
-        {"name": "b.mp4", "size": 10, "bytes": 0, "checked": true, "what": "checking",
-            "timestamp": 1, "error": "", "jobid": 3},
-        {"name": "c.mp4", "size": 10, "bytes": 4, "checked": false, "what": "transferring",
-            "timestamp": 1, "error": "connection reset", "jobid": 3},
-        {"name": "d.mp4", "size": 10, "bytes": 0, "checked": true, "what": "deleting",
-            "timestamp": 1, "error": "", "jobid": 3}
-    ]});
-    assert_eq!(transferred_files(&t), 1);
-    assert_eq!(transferred_files(&json!({})), 0);
 }
 
 #[test]
@@ -395,11 +355,7 @@ fn a_round_to_a_folder_runs_without_rclone() {
     std::fs::write(src.join("songs/b.txt"), "two").unwrap();
     std::fs::write(src.join(".library/trash/old.txt"), "old").unwrap();
     let plan = |to: &Path| Plan {
-        remote: Remote::Folder {
-            path: to.to_string_lossy().into_owned(),
-            mount: None,
-            create: false,
-        },
+        location: folder(&to.to_string_lossy()),
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
         jobs: vec![Job {
@@ -424,12 +380,12 @@ fn a_round_to_a_folder_runs_without_rclone() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let b = Backup::start(d.join("work"), plan(&dest));
+    let b = Backup::start(d.join("work"), plan(&dest), storage(&d));
     let j = round(&b, 0);
     assert_eq!(j["last_error"], "", "{j}");
     // (Not its counts: where the hours allow, the night's own round follows a "now" at
     // once, sends nothing, and leaves them at 0.)
-    assert_eq!(b.status()["program"], "");
+    assert_eq!(j["location_failed"], false);
     let cur = dest.join("IDN/media/Stage PC (3fa9c1)/current");
     assert_eq!(std::fs::read_to_string(cur.join("a.txt")).unwrap(), "one");
     assert_eq!(
@@ -438,12 +394,11 @@ fn a_round_to_a_folder_runs_without_rclone() {
     );
     assert!(!cur.join(".library").exists());
     // Read back whole, with no rclone either.
-    let stop = AtomicBool::new(false);
+    let stop = Arc::default();
     let rep = crate::verify::verify(
-        &d.join("verify"),
-        &plan(&dest).remote,
+        &storage(&d),
+        &plan(&dest).location,
         "IDN",
-        "",
         &Default::default(),
         &stop,
         &mut |_, _, _| {},
@@ -474,7 +429,7 @@ fn a_round_to_a_folder_runs_without_rclone() {
     drop(b);
     // A folder that isn't there: the job's error, and nothing made there.
     let gone = d.join("gone");
-    let b = Backup::start(d.join("work2"), plan(&gone));
+    let b = Backup::start(d.join("work2"), plan(&gone), storage(&d));
     let j = round(&b, 0);
     assert!(j["last_error"].as_str().unwrap().contains("gone"), "{j}");
     assert!(!gone.exists());
@@ -503,15 +458,20 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     }
     let top = format!("idn-stop-test-{}", idn_common::epoch::millis());
     let plan = |limit: &str| Plan {
-        remote: Remote::S3 {
-            provider: String::new(),
-            endpoint: p[0].clone(),
-            region: p[1].clone(),
-            access_key: p[3].clone(),
-            secret_key: p[4].clone(),
-            bucket: p[2].clone(),
-            path: top.clone(),
-        },
+        location: unlisted(
+            Remote::S3 {
+                provider: String::new(),
+                endpoint: p[0].clone(),
+                region: p[1].clone(),
+                access_key: p[3].clone(),
+                secret_key: p[4].clone(),
+                bucket: p[2].clone(),
+                path: top.clone(),
+                path_style: None,
+                ca: None,
+            },
+            limit,
+        ),
         folder: "IDN".into(),
         machine: "Stage PC (3fa9c1)".into(),
         jobs: vec![Job {
@@ -519,7 +479,6 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
             source: src.clone(),
             exclude: Vec::new(),
         }],
-        limit: limit.into(),
         ..Default::default()
     };
     let job = |b: &Backup| b.status()["jobs"][0].clone();
@@ -542,7 +501,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
         let v: Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
         v["files"].as_object().unwrap().len()
     };
-    let b = Backup::start(d.join("work"), plan(""));
+    let b = Backup::start(d.join("work"), plan(""), storage(&d));
     b.run_now();
     let j = finished(&b, 0);
     assert_eq!(j["last_error"], "", "{j}");
@@ -550,7 +509,9 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     assert_eq!(remembered(), 5);
     drop(b);
     // When the store got each file.
-    let place = idn_rclone::place::open(&plan("").remote).unwrap().unwrap();
+    let place = idn_rclone::place::open(&plan("").location.remote)
+        .unwrap()
+        .unwrap();
     let put_at = || {
         let mut at = std::collections::BTreeMap::new();
         place
@@ -566,7 +527,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     std::thread::sleep(Duration::from_millis(1100));
     // A new large file, sent slowly: stopped while it is on its way.
     std::fs::write(src.join("lab/stopx1.bin"), vec![9u8; 4_000_000]).unwrap();
-    let b = Backup::start(d.join("work"), plan("500k"));
+    let b = Backup::start(d.join("work"), plan("500k"), storage(&d));
     b.run_now();
     let end = Instant::now() + Duration::from_secs(30);
     while job(&b)["bytes"].as_u64().unwrap_or(0) == 0 && Instant::now() < end {
@@ -576,7 +537,7 @@ fn a_copy_to_a_real_store_stopped_mid_file_sends_only_that_file_again() {
     drop(b);
     assert_eq!(remembered(), 5);
     // The next round: only the file cut off goes.
-    let b = Backup::start(d.join("work"), plan(""));
+    let b = Backup::start(d.join("work"), plan(""), storage(&d));
     b.run_now();
     let j = finished(&b, first_ok);
     assert_eq!(j["last_error"], "", "{j}");
@@ -597,11 +558,7 @@ fn all_day(d: &idn_common::testing::TempDir) -> Plan {
     std::fs::create_dir_all(&dest).unwrap();
     std::fs::write(src.join("a.txt"), "one").unwrap();
     Plan {
-        remote: Remote::Folder {
-            path: dest.to_string_lossy().into_owned(),
-            mount: None,
-            create: false,
-        },
+        location: folder(&dest.to_string_lossy()),
         machine: "box".into(),
         jobs: vec![Job {
             name: "media".into(),
@@ -623,7 +580,7 @@ fn a_night_copied_is_not_copied_again_after_a_restart() {
     let last_ok = |b: &Backup| b.status()["jobs"][0]["last_ok"].as_u64().unwrap();
     let night = || night(0, 0, &idn_open_protocol::localtime::now());
     let tonight = night();
-    let b = Backup::start(d.join("work"), plan.clone());
+    let b = Backup::start(d.join("work"), plan.clone(), storage(&d));
     idn_common::testing::wait_for("the night's copy", Duration::from_secs(20), || {
         last_ok(&b) > 0
     });
@@ -641,7 +598,7 @@ fn a_night_copied_is_not_copied_again_after_a_restart() {
                 *runs.lock_ok() += 1;
                 Vec::new()
             }),
-            Speed::new(""),
+            storage(&d),
             Arc::default(),
         )
     };
@@ -682,7 +639,7 @@ fn a_copy_waits_for_a_restore() {
         d.join("work"),
         plan,
         Arc::new(|_: &Job| Vec::new()),
-        Speed::new(""),
+        storage(&d),
         gate.clone(),
     );
     b.run_now();
@@ -699,6 +656,48 @@ fn a_copy_waits_for_a_restore() {
     assert!(j["last_error"] == "" && j["failed_at"] == 0, "{j}");
 }
 
+/// A copy under way that a restore holds is said to be held, not to run, until it goes on
+/// after the restore.
+#[test]
+fn a_copy_under_way_is_said_to_be_held_by_a_restore() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-held-running");
+    let plan = all_day(&d);
+    // (Hours at this speed.)
+    std::fs::write(d.join("media/big.bin"), vec![7u8; 2 << 20]).unwrap();
+    let gate: Arc<Gate> = Arc::default();
+    let storage = storage(&d);
+    let mut plan = plan;
+    plan.location.limit = "1k".into();
+    storage.locations().add(plan.location.clone()).unwrap();
+    let id = plan.location.id.clone();
+    let b = Backup::start_after(
+        None,
+        d.join("work"),
+        plan,
+        Arc::new(|_: &Job| Vec::new()),
+        storage.clone(),
+        gate.clone(),
+    );
+    let said = || {
+        let j = b.status()["jobs"][0].clone();
+        (j["running"] == true, j["held"] == true)
+    };
+    let wait = Duration::from_secs(20);
+    idn_common::testing::wait_for("the copy", wait, || said() == (true, false));
+    let hold = gate.hold();
+    // At once, while it still ends, and once it has.
+    assert_eq!(said(), (false, true));
+    assert!(hold.idle(wait));
+    assert_eq!(said(), (false, true));
+    let no_limit = json!({"limit": ""});
+    storage.locations().change(&id, &no_limit).unwrap();
+    drop(hold);
+    idn_common::testing::wait_for("the copy's end", wait, || {
+        b.status()["jobs"][0]["last_ok"] != 0
+    });
+    assert_eq!(said(), (false, false));
+}
+
 /// One copy at a time works in a folder, whoever runs the other.
 #[test]
 fn the_working_folder_is_one_copys_at_a_time() {
@@ -710,4 +709,49 @@ fn the_working_folder_is_one_copys_at_a_time() {
     assert!(lock_work(d.path(), &stop).is_none());
     drop(mine);
     assert!(lock_work(d.path(), &stop).is_some());
+}
+
+/// A job copied through rclone, file by file; one told to stop says so.
+#[test]
+fn a_job_is_copied_through_rclone_one_file_a_call() {
+    let d = idn_common::testing::TempDir::new("idn-cloud-backup-rclone");
+    let plan = all_day(&d);
+    let r = idn_rclone::testing::Stand::default();
+    let stop = AtomicBool::new(false);
+    let place = RclonePlace::new(&r, &plan.location.remote, &d.join("tmp"), &stop);
+    let limit = own::Limiter::default();
+    let state: Shared = Arc::default();
+    state.0.lock_ok().jobs.push(JobState::default());
+    let run = |stamp: &str| {
+        copy(
+            &place,
+            &limit,
+            &String::new,
+            &d.join("work"),
+            &plan,
+            &plan.jobs[0],
+            "media",
+            stamp,
+            &state,
+            0,
+            &stop,
+            true,
+            &Gate::default(),
+        )
+    };
+    assert!(run("2030-01-02/030405").is_ok_and(|warning| warning.is_empty()));
+    let to = d.join("dest/media/box");
+    let text = |path: &str| std::fs::read_to_string(to.join(path)).unwrap();
+    assert_eq!(text("current/a.txt"), "one");
+    {
+        let st = state.0.lock_ok();
+        assert_eq!((st.jobs[0].files, st.jobs[0].bytes), (1, 3));
+    }
+    std::fs::write(d.join("media/a.txt"), "newer").unwrap();
+    assert!(run("2030-01-03/030405").is_ok());
+    assert_eq!(text("current/a.txt"), "newer");
+    assert_eq!(text("removed/2030-01-03/030405/a.txt"), "one");
+    assert!(!r.methods().iter().any(|m| m.starts_with("sync/")));
+    stop.store(true, Ordering::Relaxed);
+    assert!(matches!(run("2030-01-04/030405"), Err(Fail::Stopped)));
 }

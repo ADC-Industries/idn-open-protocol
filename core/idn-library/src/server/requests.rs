@@ -81,7 +81,9 @@ pub(crate) fn refuse_unknown_fields(kind: &str, v: &Value, known: &[&str]) -> Re
 impl LibraryServer {
     /// A request from a program on the library's machine (IDN Data, through the IDN
     /// Node's `library` request, idn-node.md §N.26), `{"op", …}`:
-    /// - `rescan`: the folder looked at now → `{"changed"}`;
+    /// - `rescan`: the folder looked at now → `{"changed"}`, and while a restore still brings
+    ///   items back `"coming"` ([`ComingCounts::to_json`]): the index's file doesn't have
+    ///   those yet;
     /// - `set` `{id, title, tags, rev?, overwrite?}` → the item;
     /// - `move` `{id, folder, confirm?, rev?, overwrite?}` → `{"id", "path"}`;
     /// - `delete` `{id, by, confirm?, reason?, rev?, overwrite?}` → `{"overridden"}` (into
@@ -101,7 +103,13 @@ impl LibraryServer {
     pub fn local(&self, v: &Value) -> Result<Value, String> {
         let s = |k: &str| v[k].as_str().unwrap_or("");
         match s("op") {
-            "rescan" => Ok(json!({"changed": self.rescan()})),
+            "rescan" => {
+                let mut v = json!({"changed": self.rescan()});
+                if let Some(c) = self.coming_now() {
+                    v["coming"] = c.to_json();
+                }
+                Ok(v)
+            }
             "set" => self
                 .set_info_by(
                     s("id"),
@@ -279,9 +287,12 @@ impl LibraryServer {
                     c.items
                         .retain(|i| k.iter().any(|x| x.as_str() == Some(i.kind.as_str())));
                 }
-                // (`archived`, `protected`, `pinned`: only items so, or not so.)
+                // (`archived`, `coming`, `protected`, `pinned`: only items so, or not so.)
                 if let Some(a) = v["archived"].as_bool() {
                     c.items.retain(|i| i.archived == a);
+                }
+                if let Some(k) = v["coming"].as_bool() {
+                    c.items.retain(|i| i.coming.is_some() == k);
                 }
                 if let Some(p) = v["protected"].as_bool() {
                     c.items.retain(|i| i.protected.is_some() == p);
@@ -456,7 +467,7 @@ impl LibraryServer {
                                 .ok_or_else(|| "no links served".to_owned())
                         })
                     }
-                    _ => Err("no such item".into()),
+                    _ => Err(self.not_here(&id)),
                 }
             }
             kinds::RECORDING_LINK if self.play.links.lock_ok().is_some() => {

@@ -36,6 +36,12 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Its API's state, for the tests of the parts behind it.
+    #[cfg(test)]
+    pub(crate) fn state_of_tests(&self) -> Arc<crate::State> {
+        self.api.as_ref().expect("its API serves").state.clone()
+    }
+
     /// The site authority (machines, approvals, options, keys).
     pub fn authority(&self) -> &Authority {
         &self.authority
@@ -155,14 +161,14 @@ impl Handle {
     }
 
     /// The status's `cloud` part (§SM.8.2), as `GET /api/v1/status` answers it: the
-    /// settings (`on`, `remote` with its sign-in masked, `folder`, the hours, `limit`,
-    /// `keep_days`, `hold_back_percent`, `overdue_days`, what is copied), `sign_in_error`
-    /// (why the sign-in can't be opened here, empty when it can), `machine` (this machine's folder in
-    /// the remote), `here` (this machine's own copy, null until it first ran: its `jobs`,
-    /// the site's backups, the library served here and Voice's recordings), `machines`
-    /// (each other machine by fingerprint: `online`, `folder`, its last `answer` with its
-    /// jobs, and when, `at`), `now_at`, `copies`, `verify` (the read-back check),
-    /// `signing_in` and `rclone`. `None` without the API ([`Config::api_port`]); change it
+    /// settings (`on`, `location`: the storage location's id, `folder`, the hours,
+    /// `keep_days`, `hold_back_percent`, `overdue_days`, what is copied), `location_error`
+    /// (why the location can't be used from here, empty when it can), `machine` (this
+    /// machine's folder there), `here` (this machine's own copy, null until it first ran:
+    /// its `jobs`, the site's backups, the library served here and Voice's recordings),
+    /// `machines` (each other machine by fingerprint: `online`, `folder`, its last `answer`
+    /// with its jobs, and when, `at`), `now_at`, `copies`, `verify` (the read-back check)
+    /// and `rclone`. `None` without the API ([`Config::api_port`]); change it
     /// with [`run`](Self::run) (`SiteCommand::CloudBackup` and the others).
     pub fn cloud_status(&self) -> Option<serde_json::Value> {
         self.api.as_ref().map(|p| p.state.cloud_state())
@@ -489,12 +495,12 @@ impl Handle {
     }
 
     /// A backup of the running site (§SM.8), encrypted with `passphrase`: the folder's
-    /// files ([`crate::BACKUP_SKIP`] left out) and a consistent copy of its open database.
+    /// files ([`crate::backup_skip`] left out) and a consistent copy of its open database.
     /// The way to back up a Site Manager that runs: its database's file, copied as it is
     /// while open, may be caught mid-write. Refused when the state is in Postgres (back up
     /// the database instead).
     pub fn backup(&self, passphrase: &str) -> io::Result<Vec<u8>> {
-        let b = crate::backups::make(&self.dir, crate::BACKUP_SKIP, passphrase)?;
+        let b = crate::backups::make(&self.dir, &crate::backup_skip(), passphrase)?;
         self.log("host: a backup made");
         Ok(b)
     }

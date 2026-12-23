@@ -346,6 +346,67 @@ fn the_codec_monitored_is_the_layout_sent() {
     assert_eq!(codec_property(&out.shared), "shq4");
 }
 
+/// Ready planes above 8 bits go out with their 8-bit rounding beside them, and are refused
+/// where their sizes, count or layout aren't the picture's.
+#[test]
+fn planes_above_8_bits_go_out_beside_their_rounding() {
+    use crate::shq::Plane16;
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Precise")).unwrap();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = got.clone();
+    let _tap = out.tap(move |f: &TappedFrame| {
+        g.lock_ok().push((
+            f.planes[0].data[0],
+            f.precise.as_ref().map(|p| p[0].data[0]),
+        ));
+    });
+    let (w, h) = (16usize, 8usize);
+    let precise = |layout: Fourcc| -> Vec<Plane16> {
+        layout
+            .plane_sizes(w, h)
+            .into_iter()
+            .map(|(width, height)| Plane16 {
+                width,
+                height,
+                data: vec![514 << 6; width * height],
+            })
+            .collect()
+    };
+    let frame = |layout: Fourcc| PlanarFrame {
+        layout,
+        width: w,
+        height: h,
+        planes: Arc::new(precise(layout).iter().map(Plane16::to_8bit).collect()),
+        timestamp: None,
+        timecode: None,
+        audio: None,
+        coded: None,
+    };
+    for layout in [Fourcc::Shq2, Fourcc::Shq0] {
+        out.send_planes_precise(frame(layout), Arc::new(precise(layout)))
+            .unwrap();
+    }
+    // An 8-bit picture after them has none.
+    out.send_planes(frame(Fourcc::Shq2)).unwrap();
+    // (514 of 1023 is 128.5: rounded up.)
+    let ten = (129, Some(514 << 6));
+    assert_eq!(*got.lock_ok(), [ten, ten, (129, None)]);
+    let refused = |f: PlanarFrame, p: Vec<Plane16>| {
+        assert!(matches!(
+            out.send_planes_precise(f, Arc::new(p)),
+            Err(SendError::BadFrame(_))
+        ));
+    };
+    refused(frame(Fourcc::Shq2), precise(Fourcc::Shq0));
+    refused(frame(Fourcc::Shq2), precise(Fourcc::Shq2)[..2].to_vec());
+    refused(frame(Fourcc::Shq4), precise(Fourcc::Shq4));
+}
+
 #[test]
 fn frames_carry_the_site_clocks_tag_while_it_is_usable() {
     crate::node::clock::set_test("00-1d-00-00-00-00-5e-11");

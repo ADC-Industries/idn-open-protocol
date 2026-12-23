@@ -50,10 +50,6 @@ mod passthrough;
 mod pick;
 use crate::Way;
 
-/// The bits a sample of the pictures the player sends: it hands on 8-bit planes whatever
-/// the file holds, so receivers are never told more (a sender that says more feeds its
-/// encoder full-precision samples).
-pub(crate) const SENT_BITS: u8 = 8;
 pub use convert::*;
 use memory::*;
 pub(crate) use passthrough::*;
@@ -97,7 +93,23 @@ pub struct PlayerConfig {
     /// default): every picture. A 4K60 file on a 2160p30 program spent 25 ms a picture
     /// on downloads, fell behind and paused its sound (gaps in the program's sound).
     pub picture_rate: Option<(u32, u32)>,
+    /// Send the pictures of a file of 10 bits or more in 10 bits (default on; 12-bit ones
+    /// as 10). Off: in 8 bits, as a file of 8 bits always is. 10 bits cost more CPU, memory
+    /// and network. A picture with alpha and an RGB one go out in 8 bits. So does an output
+    /// described by the application ([`OutputConfig::color_info`]) as 8 bits.
+    /// `IDN_PLAYER_10BIT=0` turns it off for the whole program.
+    pub ten_bit: bool,
+    /// The most memory, MB, the pictures read ahead and waiting for their time take (256 by
+    /// default): at it, reading waits for one to be shown, but for two pictures at least,
+    /// and while a file with sound has hardly any of it left (one that stores its sound
+    /// after its pictures). About 300 ms are read ahead below it; a 2160p picture of 10 bits
+    /// takes 37 MB, its 8-bit rounding included, one of 8 bits 12 MB. Pictures kept on the
+    /// GPU aren't counted.
+    pub read_ahead_mb: u32,
 }
+
+/// The default of [`PlayerConfig::read_ahead_mb`]: 300 ms of 2160p60 in 8 bits.
+const READ_AHEAD_MB: u32 = 256;
 
 /// A player's decoding while nothing needs its pictures as samples
 /// ([`Output::needs_pictures`]): every receiver passes the file's compressed pictures
@@ -131,6 +143,8 @@ impl Default for PlayerConfig {
             decoder: None,
             idle: IdleDecode::Warm,
             picture_rate: None,
+            ten_bit: true,
+            read_ahead_mb: READ_AHEAD_MB,
         }
     }
 }
@@ -209,7 +223,7 @@ impl FilePlayer {
         mut out_cfg: OutputConfig,
         path: impl AsRef<Path>,
         ff: Arc<Ffmpeg>,
-        cfg: PlayerConfig,
+        mut cfg: PlayerConfig,
     ) -> io::Result<Self> {
         let path = path.as_ref().to_string_lossy().into_owned();
         let mut demux = Demuxer::open(&path)?;
@@ -233,9 +247,10 @@ impl FilePlayer {
         // The file's colour, so receivers convert (and tone-map HDR) as it was made.
         // (A description of the application's own stands.)
         let own_colour = out_cfg.color_info.is_none();
-        let bits = video.map_or(8, |v| {
-            describe(&stream_description(&demux.streams[v]), &mut out_cfg.color)
-        });
+        let stream = video.map(|v| stream_description(&demux.streams[v]));
+        if let Some(d) = &stream {
+            describe(d, &mut out_cfg.color);
+        }
         let policy = out_cfg.codec.as_ref().map(|c| c.policy).unwrap_or_default();
         let mbps = out_cfg.codec.as_ref().map_or(8.0, |c| c.mbps_1080p);
         out_cfg.codec = cfg.compressed.then(|| CodecOutput {
@@ -249,8 +264,9 @@ impl FilePlayer {
             fixed: false,
         });
         let out = Arc::new(Output::new(publisher, out_cfg)?);
+        cfg.ten_bit = may_send_ten(&out, cfg.ten_bit, own_colour);
         if own_colour {
-            out.set_bits(bits.min(SENT_BITS));
+            out.set_bits(stream.map_or(8, |d| sent_bits(d.format, cfg.ten_bit)));
         }
         let vinfo = video.map(|v| {
             let s = &demux.streams[v];
@@ -353,7 +369,7 @@ pub(crate) struct PassThrough {
 
 /// Something to hand over at its time.
 enum Item {
-    Video(PlanarFrame),
+    Video(Sent),
     /// A picture kept on the GPU (§E.27): its sizes, and it there.
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     VideoGpu(PlanarFrame, idn_open_protocol::gpu::GpuPicture),
@@ -400,7 +416,7 @@ struct Play {
     ctl: Arc<Control>,
     cfg: PlayerConfig,
     scaler: Option<Scaler>,
-    /// The 4:2:2 picture the decoded frame is converted into (kept between frames).
+    /// The picture the decoded frame is converted into (kept between frames).
     scaled: Option<Frame>,
     /// Download target for GPU frames converted on this thread.
     sw: Frame,
@@ -440,6 +456,12 @@ struct Play {
     /// The latest video time queued (µs, offset included): the pass's end when the
     /// file has no duration.
     last_video_t: i64,
+    /// The latest sound's time queued (µs, offset included): far behind the pictures', the
+    /// file's sound is over.
+    last_audio_t: i64,
+    /// The memory of the last picture queued with its planes: what one still at the
+    /// download helpers is taken to need.
+    picture_bytes: usize,
     /// Timecode = tc0 + media time (µs) × 10, kept increasing across loops and seeks.
     tc0: i64,
     last_tc: i64,
@@ -461,8 +483,8 @@ struct Play {
     /// This pass's pictures, and the last one; a file whose pass is one picture and no
     /// sound (a still) keeps it and sends it again each period, not decoded again.
     pass_pictures: usize,
-    last_picture: Option<PlanarFrame>,
-    still: Option<PlanarFrame>,
+    last_picture: Option<Sent>,
+    still: Option<Sent>,
     /// The output is still to be described as the first decoded picture says
     /// ([`Play::say_colour`]).
     describe: bool,
@@ -507,7 +529,10 @@ impl Play {
                 (take(v, &mut demux), a2)
             }
         };
-        let rotation = vstream.as_ref().map_or(0, |s| s.rotation);
+        let make = Make {
+            rotation: vstream.as_ref().map_or(0, |s| s.rotation),
+            ten_bit: cfg.ten_bit,
+        };
         let range = vstream
             .as_ref()
             .map_or(ff::AVColorRange::AVCOL_RANGE_UNSPECIFIED, |s| s.color_range);
@@ -527,7 +552,10 @@ impl Play {
             .filter(|_| {
                 choice == crate::DecoderChoice::Auto && cfg.remember_decoder && device.is_some()
             })
-            .and_then(|s| Some((remembered(&decoder_key(s))?, decoder_key(s))));
+            .and_then(|s| {
+                let key = decoder_key(s, cfg.ten_bit);
+                Some((remembered(&key)?, key))
+            });
         let start_software = memory.as_ref().is_some_and(|m| m.0);
         let vdec = vstream.as_ref().and_then(|s| {
             FileDecoder::open(s, device.filter(|_| !start_software))
@@ -579,7 +607,7 @@ impl Play {
         let downloads = match vstream.as_ref().filter(|_| device.is_some()) {
             Some(_) => {
                 let what = format!("player: {vname} (GPU)");
-                play_video::start_downloads(rotation, range, what)
+                play_video::start_downloads(make, range, what)
                     .map_err(|e| {
                         idn_open_protocol::log::log(&format!(
                             "player: no download helpers ({e}); pictures downloaded here"
@@ -590,6 +618,7 @@ impl Play {
             None => None,
         };
         let thin = cfg.picture_rate.and_then(Thin::new);
+        let start_us = demux.start_us;
         Play {
             demux,
             vstream,
@@ -631,6 +660,8 @@ impl Play {
             clock_started: false,
             loop_offset: 0,
             last_video_t: 0,
+            last_audio_t: start_us,
+            picture_bytes: 0,
             last_tc: 0,
             skip_until: 0,
             paused,
@@ -669,6 +700,7 @@ impl Play {
                 && self.queue.len() < 64
                 && !self.downloads_full()
                 && !self.due_soon()
+                && (self.pictures_fit() || self.sound_short())
             {
                 if self.at_end && (!self.cfg.looped || !self.loop_around()?) {
                     break;
@@ -749,9 +781,10 @@ impl Play {
                     self.late_run += 1;
                     self.ctl.status.lock_ok().late_pictures += 1;
                     let keep = match self.queue.get_mut(&k) {
-                        Some(Item::Video(f)) => {
-                            f.planes = Arc::default();
-                            f.coded.is_some()
+                        Some(Item::Video(s)) => {
+                            s.frame.planes = Arc::default();
+                            s.precise = None;
+                            s.frame.coded.is_some()
                         }
                         _ => true,
                     };

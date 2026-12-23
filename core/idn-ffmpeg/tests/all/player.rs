@@ -690,8 +690,8 @@ fn the_last_picture_of_a_file_is_shown() {
     assert_eq!(white, 1, "its last picture");
 }
 
-/// Each item of a list goes out described in its own file's colours, and in the bits the player
-/// sends (8, of a 10-bit file too): a 10-bit HDR clip, a BT.601 photo, and BT.709 SDR again for an RGB picture after them.
+/// Each item of a list goes out described in its own file's colours and bits: a 10-bit HDR
+/// clip, a BT.601 photo, and BT.709 SDR again for an RGB picture after them.
 #[test]
 fn a_lists_items_keep_their_own_colours() {
     use idn_ffmpeg::player::{ListConfig, ListItem, ListPlayer};
@@ -780,10 +780,80 @@ fn a_lists_items_keep_their_own_colours() {
         .collect();
     assert!(from.len() >= 3, "{seen:?}");
     assert_eq!(from[..3], turn, "{seen:?}");
-    for (matrix, bits) in [("bt_2020", 8), ("bt_601", 8), ("bt_709", 8)] {
+    for (matrix, bits) in [("bt_2020", 10), ("bt_601", 8), ("bt_709", 8)] {
         assert!(
             with_bits.contains(&(matrix.to_owned(), bits)),
             "{matrix}, {bits} bits: {with_bits:?}"
         );
+    }
+}
+
+/// A 10-bit file's ramp reaches a receiver that asks for more than 8 bits with levels
+/// between the 8-bit ones, and as an 8-bit picture with the setting off.
+#[test]
+fn a_10_bit_file_plays_in_10_bits() {
+    let d = dir("a_10_bit_file_plays_in_10");
+    let path = d.join("ramp.mkv");
+    // Flat steps of one 10-bit level, 16 samples wide.
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(
+            "color=black:s=320x176:r=25:d=2,format=yuv422p10le,\
+             geq=lum='400+floor(X/16)':cb=512:cr=512",
+        )
+        .args(["-c:v", "ffv1"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        idn_common::testing::skip("ffmpeg", "no ffmpeg here");
+        return;
+    }
+    let p = publisher();
+    for ten_bit in [true, false] {
+        let player = FilePlayer::open(
+            &p,
+            OutputConfig {
+                port: free_port(),
+                ..OutputConfig::new("Ramp")
+            },
+            &path,
+            Arc::new(Ffmpeg::probe()),
+            PlayerConfig {
+                looped: true,
+                ten_bit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            player.output().color_info().bits,
+            if ten_bit { 10 } else { 8 }
+        );
+        let rx = Input::open(InputConfig {
+            machine: false,
+            link: Some(LinkConfig::ephemeral()),
+            precise: true,
+            ..InputConfig::new(&format!("127.0.0.1:{}", player.output().port()))
+        })
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut got = None;
+        while got.is_none() && Instant::now() < end {
+            if let Some(InputEvent::Video(v)) = rx.recv(Duration::from_millis(50)) {
+                got = Some(v);
+            }
+        }
+        let v = got.expect("a picture");
+        assert_eq!(v.picture.high_precision, ten_bit);
+        if !ten_bit {
+            continue;
+        }
+        let y = &v.picture.precise.as_ref().expect("precise planes")[0];
+        // The middle of each step, away from its edges, in 10-bit levels.
+        let exact = (0..20)
+            .filter(|s| y.data[80 * y.width + s * 16 + 8].abs_diff((400 + *s as u16) << 6) < 32)
+            .count();
+        assert_eq!(exact, 20, "every 10-bit level");
     }
 }

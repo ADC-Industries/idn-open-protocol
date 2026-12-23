@@ -32,6 +32,11 @@ pub const BEHIND_MS: f32 = 5.0;
 pub const BEHIND_MS_MIN: f32 = 0.5;
 /// The largest [`Settings::behind_ms`], milliseconds (where the clock skips ahead).
 pub const BEHIND_MS_MAX: f32 = 50.0;
+/// The most silence a recording has written for one gap by default
+/// ([`Settings::record_gap_max_s`]), seconds.
+pub const RECORD_GAP_MAX_S: u64 = 60;
+/// The largest [`Settings::record_gap_max_s`], seconds (the smallest is 1).
+pub const RECORD_GAP_LIMIT_S: u64 = 3600;
 /// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
 /// characters.
 pub const MAX_CLOCK_DEVICE: usize = 256;
@@ -312,6 +317,7 @@ impl Settings {
             edit_cut_fade_ms: crate::record::edit::play::CUT_FADE_MS,
             osc_client_keep_s: OSC_CLIENT_KEEP_S,
             behind_ms: BEHIND_MS,
+            record_gap_max_s: RECORD_GAP_MAX_S,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
             // switcher's feed or a patch (a new desk had none free).
@@ -511,6 +517,7 @@ impl Settings {
         } else {
             BEHIND_MS
         };
+        self.record_gap_max_s = self.record_gap_max_s.clamp(1, RECORD_GAP_LIMIT_S);
         for d in &mut self.dca {
             d.fader = fader(d.fader);
             colour(&mut d.color);

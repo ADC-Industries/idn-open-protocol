@@ -1,10 +1,10 @@
 //! A restore rehearsal of the cloud backup (idn-site-manager.md §SM.8.2):
-//! `cloud_backup_verify {job?, machine?}` reads the copies in the remote back without
+//! `cloud_backup_verify {job?, machine?}` reads the copies in the location back without
 //! restoring them ([`idn_cloud::verify`]: every file read whole, a library's copy against
 //! the index it carries), as the runner's one job at a time ([`idn_cloud::Runner::check`]).
 //! The status's `cloud.verify` says how far it is and the last one's report; one that finds
 //! a copy not whole is the event `cloud_backup_verify_failed`, one that finds all whole
-//! `cloud_backup_verified`. Nothing is written in the remote.
+//! `cloud_backup_verified`. Nothing is written there.
 
 use super::*;
 use idn_cloud::verify::{Only, Report};
@@ -64,13 +64,15 @@ fn event_of(rep: &Report, only: &Only) -> (&'static str, &'static str, String, V
 }
 
 impl State {
-    /// `cloud_backup_verify {job?, machine?}` (admins): the copies in the remote read back
+    /// `cloud_backup_verify {job?, machine?}` (admins): the copies in the location read back
     /// (those of one job's folder, `library`; of one machine, its folder's name or its
     /// fingerprint), on a thread of its own: `{"ok": true, "started"}`. Refused while a
-    /// check or a restore runs here, or with no remote set.
+    /// check or a restore runs here, or with no location set, or one
+    /// only another machine reaches.
     pub(crate) fn cloud_backup_verify(&self, v: &Value) -> Result<Value, String> {
         let s = self.cloud_settings();
-        let remote = self.remote_of(&s)?.ok_or(NO_REMOTE)?;
+        let location = self.location_of(&s)?.ok_or(NO_LOCATION)?;
+        self.reached_here(&location)?;
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_owned();
         let mut only = Only {
             job: text("job"),
@@ -80,10 +82,21 @@ impl State {
         if let Some(f) = s.machines.get(&only.machine) {
             only.machine.clone_from(f);
         }
-        let plan = s.plan(remote, self.own_folder(&s));
+        let plan = s.plan(location, self.own_folder(&s));
         let started = self.cloud.runner.check(&plan, only)?;
         self.log("cloud backup: a check of the copies began");
         Ok(json!({"ok": true, "started": started}))
+    }
+
+    /// An error when `l` is another machine's own (a folder of its disk): it isn't here.
+    pub(super) fn reached_here(&self, l: &Location) -> Result<(), String> {
+        match l.is_for(SITE_MANAGER) {
+            true => Ok(()),
+            false => Err(format!(
+                "location: {} is on another machine: it can't be read here",
+                l.name
+            )),
+        }
     }
 
     /// The event for a check of `only` that ran to its end.
@@ -136,7 +149,7 @@ mod tests {
         assert_eq!(f["missing"], 1);
         // One that couldn't be done: why.
         let rep = Report {
-            error: "the remote: 403 Forbidden".into(),
+            error: "the location: 403 Forbidden".into(),
             ..Default::default()
         };
         let (name, _, text, _) = event_of(&rep, &only);

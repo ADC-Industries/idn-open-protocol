@@ -207,10 +207,12 @@ fn screen_and_input_go_through_the_session_helper() {
     let port = free_tcp();
     let router =
         idn_node::link::local_api::router_with(n.clone(), token.clone(), cmds, Some(sup.clone()));
-    h.rt.spawn(async move {
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
+    // Bound before anything may connect: a listener bound inside the task can come
+    // after the first caller.
+    let l =
+        h.rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))
             .unwrap();
+    h.rt.spawn(async move {
         let _ = idn_node::link::local_api::serve(l, router, std::future::pending()).await;
     });
 

@@ -855,6 +855,73 @@ async fn a_range_is_exported_with_a_chapter_for_each_talk() {
 
 #[cfg(feature = "opus")]
 #[tokio::test(flavor = "multi_thread")]
+async fn recordings_named_by_their_ids_are_exported() {
+    let (addr, v, site) = server_with(|c| {
+        c.export_max_range = Duration::from_secs(3600);
+        c.export_max_sound = Duration::from_secs(4);
+        c.export_max_ids = 4;
+    })
+    .await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let at = now_ms() - 8 * 3_600_000;
+    // One talk recorded in two channels, and one hours later (past the range limit).
+    let a = record(&v, Some(1), "ann", at, &tone(1.0, 0.1));
+    let copy = record(&v, Some(2), "ann", at, &tone(1.0, 0.1));
+    let late = record(&v, Some(1), "bob", at + 7_200_000, &tone(1.0, 0.1));
+    let other = record(&v, Some(1), "bob", at + 60_000, &tone(1.0, 0.1));
+    let export = "/voice/api/recordings/export";
+    let ask = |ids: &[u64], mode: &str| json!({"ids": ids, "mode": mode});
+
+    // In the order they happened, one named twice once, the one not named left out.
+    let body = ask(&[late, a, late], "packed");
+    let (st, h, body) = request(addr, "POST", export, &ann, &body).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(header(&h, "x-voice-export-clips"), "2");
+    assert_eq!(header(&h, "x-voice-export-missing"), "0");
+    let (_, cues) = wav_parts(&body);
+    assert_eq!(cues.len(), 2);
+    assert!(cues[0].1.starts_with("ann"), "{cues:?}");
+    assert_eq!(cues[1].0, 60_000);
+    // Named from the first start to the last end.
+    let name = idn_voice::export::file_name(at, at + 7_201_000, idn_voice::export::Format::Wav);
+    assert_eq!(
+        header(&h, "content-disposition"),
+        format!("attachment; filename=\"{name}\"")
+    );
+    let (_, d) = audited(&site, "voice.recording.export").await.unwrap();
+    assert_eq!(d["ids"], json!([late, a]));
+    assert_eq!(d["ids_more"], 0);
+    // Both recordings of one talk, when both are named.
+    let (st, h, _) = request(addr, "POST", export, &ann, &ask(&[a, copy], "real")).await;
+    assert_eq!(st, 200);
+    assert_eq!(header(&h, "x-voice-export-clips"), "2");
+
+    // Real mode counts the time between them: too long.
+    let (st, e) = call(addr, "POST", export, &ann, ask(&[a, late], "real")).await;
+    assert_eq!(st, 413, "{e}");
+    assert!(e.to_string().contains("fewer recordings"), "{e}");
+    // An unknown one: refused, and named.
+    let (st, e) = call(addr, "POST", export, &ann, ask(&[a, 9999], "packed")).await;
+    assert_eq!(st, 404, "{e}");
+    assert!(e.to_string().contains("9999"), "{e}");
+    // Not both ids and a range, no filters with ids, not too many, administrators only.
+    for bad in [
+        json!({"ids": [a], "since_ms": at, "until_ms": at + 1000}),
+        json!({"ids": [a], "channel": 1}),
+        json!({"ids": []}),
+        json!({"ids": [a, copy, late, other, 9999]}),
+        json!({}),
+    ] {
+        let (st, e) = call(addr, "POST", export, &ann, bad.clone()).await;
+        assert_eq!(st, 400, "{bad}: {e}");
+    }
+    let (st, _) = call(addr, "POST", export, &bob, ask(&[a], "real")).await;
+    assert_eq!(st, 403);
+}
+
+#[cfg(feature = "opus")]
+#[tokio::test(flavor = "multi_thread")]
 async fn exports_are_held_to_their_limits() {
     let (addr, v, _) = server_with(|c| {
         c.export_max_range = Duration::from_secs(3600);

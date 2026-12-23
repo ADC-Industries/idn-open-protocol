@@ -80,36 +80,60 @@ export interface EndpointOptions {
   linkLimits?: LinkLimits;
   /**
    * Where Voice's recordings are kept. Left out: `{ store: 'database' }`. Checked whole by
-   * the constructor (a store it doesn't know, a key it doesn't know, what a bucket needs
-   * missing: refused, naming it, `voiceRecordings.s3.bucket: …`). Changed later, the
+   * the constructor (a store it doesn't know, a key it doesn't know, no location named:
+   * refused, naming it, `voiceRecordings.location: …`). Changed later, the
    * recordings made before stay where they were put and are still played from there.
    */
   voiceRecordings?: VoiceRecordingsOptions;
+  /**
+   * The folders (full paths) a storage location of kind `folder` may lie in when it is made or
+   * changed through `request()` or `requestRaw()` (`/api/storage`), and a `ca` file one names.
+   * Left out or empty: no folder locations that way (403). Links and `..` are followed first.
+   * `addStorageLocation()` and `changeStorageLocation()` are the application's own calls and
+   * take any folder: don't pass them what a tenant typed without a check of your own.
+   */
+  storageFolders?: string[];
+  /** Whether a location made that way may be a raw rclone remote (kind `rclone`). Default `false`. */
+  storageRawRclone?: boolean;
 }
 
 /** Where Voice's recordings are kept (`EndpointOptions.voiceRecordings`). */
 export interface VoiceRecordingsOptions {
   /**
-   * Left out: as it was (`database` at first). `database`: files in the state folder, copied into the store with the
-   * other state files (with `store` set; else the folder is the store). `folder`: files in
-   * the state folder only, left out of the store's copy. `s3`: an S3-compatible bucket
-   * (Garage, MinIO, AWS S3): each recording is sent there as an Ogg Opus file once its talk
-   * ended, and its file removed once the bucket has it; while the bucket can't be reached
-   * recordings wait in the state folder and are tried again (`Health.voice_recordings`).
+   * Left out: as it was (`database` at first). `database`: files in the state folder, copied
+   * into the store with the other state files (with `store` set; else the folder is the
+   * store). `location`: a storage location of this endpoint (`addStorageLocation`: a folder,
+   * an S3-compatible store, an SMB share, a Google Drive, …): each recording is sent there
+   * as an Ogg Opus file once its talk ended, and its file removed once the location has it.
+   * While the location can't be reached, or isn't set up yet, recordings wait in the state
+   * folder and are tried again (`Health.voice_recordings`). A location changed later is
+   * followed at once, with no restart.
+   *
+   * The files are named `<folder>/<site>/<yyyy-mm-dd>/<channel or "direct">/<HHMMSS>-<who>-<id>.opus`
+   * (UTC), `who` the talker's stable id (`person-…`, `driver-…`, `handset-…`; a site user's
+   * name), never a display name; each part lower case letters, digits, `-`, `_` and `.`.
    */
-  store?: 'database' | 'folder' | 's3' | 'remote';
-  /** The bucket, for `s3` (needed then; refused with another store). */
-  s3?: VoiceRecordingsS3;
+  store?: 'database' | 'location';
+  /** The storage location's id, for `location` (needed then; this and the rest below refused with `database`). */
+  location?: string;
+  /** The folder in the location (default `voice`; empty: its top). */
+  folder?: string;
+  /** The site's part of the names; default the site CA's fingerprint's first 16 hex digits. */
+  site?: string;
+  /** Recordings sent at once, 1 to 16 (default 2). */
+  uploads?: number;
+  /** The first wait after a failure, seconds, 1 to 3600 (default 5); each next one twice the last. */
+  retryMinS?: number;
+  /** The longest wait between tries, seconds, up to 86400 (default 300). */
+  retryMaxS?: number;
+  /** The longest one recording's sending, reading or removal may take, seconds, 5 to 3600 (default 120). */
+  timeoutS?: number;
   /**
-   * The destination, for `remote` (needed then; refused with another store): a Google
-   * Drive or an SMB share, which the rclone shipped with IDN serves as a bucket on this
-   * machine only, or a folder, written directly with no rclone program. Recordings go
-   * there as for `s3` and lie there as plain `.opus` files under the same names, in a
-   * folder named as `bucket`. For a Drive or a share rclone is started at the first
-   * recording sent and kept running; while the destination can't be reached recordings
-   * wait in the state folder and are tried again (`Health.voice_recordings`).
+   * Tries of one recording's removal, 1 to 100 (default 3): a store with versioning or an
+   * object lock may refuse it; after the last the file is left there for good
+   * (`Health.voice_recordings.delete_failed`). The recording's entry goes at once either way.
    */
-  remote?: VoiceRecordingsRemote;
+  deleteTries?: number;
   /**
    * How transcripts of recordings are made on request (Voice's
    * `POST /api/recordings/{id}/transcript`): by whisper on this machine, from models put
@@ -144,51 +168,42 @@ export interface VoiceTranscriptsOptions {
   threads?: number;
 }
 
-/**
- * A destination for Voice's recordings (`VoiceRecordingsOptions.remote`): a Drive or a
- * share rclone serves, or a folder written directly.
- */
-export interface VoiceRecordingsRemote {
-  /** The destination, with its sign-in. Never logged, shown in the health or in an error. */
-  to: VoiceRecordingsDestination;
-  /** The folder in the destination the recordings go under: lower case letters, digits, `-` and `.` (default `voice`). */
-  bucket?: string;
-  /** The names' first parts (`idn/voice`); default none. */
-  prefix?: string;
-  /** The site's part of the names; default the site CA's fingerprint's first 16 hex digits. */
-  site?: string;
-  /** Recordings sent at once, 1 to 16 (default 2). */
-  uploads?: number;
-  /** The first wait after a failure, seconds, 1 to 3600 (default 5); each next one twice the last. */
-  retryMinS?: number;
-  /** The longest wait between tries, seconds (default 300). */
-  retryMaxS?: number;
-  /** The longest one call may take, seconds, 5 to 3600 (default 60; never under 120 for a served destination). */
-  timeoutS?: number;
-  /** Tries of one recording's removal, 1 to 100 (default 3). */
-  deleteTries?: number;
-}
-
-/** Where a served destination is (`VoiceRecordingsRemote.to`). */
-export type VoiceRecordingsDestination =
+/** Where a storage location is (`StorageLocationSettings.remote`), with its sign-in. */
+export type StorageRemote =
   | {
       kind: 'folder';
       /** A folder on this machine (a full path). */
       path: string;
       /**
        * The mounted share the folder is on (an NFS or other mount; `path` is inside it).
-       * Given, nothing is written or read while that share isn't mounted: recordings wait
-       * and are tried again, instead of landing on the disk under the mount.
+       * Given, nothing is written or read while that share isn't mounted, instead of files
+       * landing on the disk under the mount.
        */
       mount?: string;
       /**
-       * `true`: the folder is made when it isn't there, at the first recording sent (and
-       * only once `mount`, if given, is mounted: never under a share that isn't). Until
-       * then a read finds no recording in it and makes nothing. Default `false`: a folder
-       * that isn't there is an error (a disk not attached), recordings wait and are tried
-       * again.
+       * `true`: the folder is made when it isn't there, at the first file sent (and only once
+       * `mount`, if given, is mounted). Default `false`: a folder that isn't there is an
+       * error (a disk not attached).
        */
       create?: boolean;
+    }
+  | {
+      kind: 's3';
+      /** The service's address: `https://s3.example.com` (`http://` for one on the site's own network); none: Amazon's. */
+      endpoint?: string;
+      /** The region requests are signed for (Garage's own setting, often `garage`). */
+      region?: string;
+      bucket: string;
+      /** A folder in the bucket; default its top. */
+      path?: string;
+      access_key: string;
+      secret_key: string;
+      /** Path-style addresses (`https://host/bucket/key`); default: with an `endpoint`. */
+      path_style?: boolean;
+      /** A PEM file of the authority the service's certificate is checked against (beside the system's). */
+      ca?: string;
+      /** rclone's name for the service (`Minio`, `Wasabi`, `Other`, …). */
+      provider?: string;
     }
   | {
       kind: 'smb';
@@ -216,8 +231,7 @@ export type VoiceRecordingsDestination =
        * A Google service account's key: the text of its JSON key file (`"type":
        * "service_account"`, with its `client_email` and `private_key`). It sees what is
        * shared with that account (a folder, or a shared drive it is a member of), with no
-       * sign-in by a person. Give this or `token`, not both. Never logged, shown in the
-       * health or in an error.
+       * sign-in by a person. Give this or `token`, not both.
        */
       service_account?: string;
       /** A Google client of your own (better limits); default rclone's. Not used with `service_account`. */
@@ -231,46 +245,42 @@ export type VoiceRecordingsDestination =
        * own at Google, so give it a shared drive it is a member of.
        */
       shared_drive?: string;
+    }
+  | {
+      kind: 'rclone';
+      /** Any rclone remote, as rclone writes one (`sftp,host=…:path`). */
+      fs: string;
     };
 
-/**
- * An S3-compatible bucket for Voice's recordings. Objects are named
- * `<prefix>/<site>/<yyyy-mm-dd>/<channel or "direct">/<HHMMSS>-<who>-<id>.opus` (UTC),
- * `who` the talker's stable id (`person-…`, `driver-…`, `handset-…`; a site user's name),
- * never a display name; each part lower case letters, digits, `-`, `_` and `.`.
- */
-export interface VoiceRecordingsS3 {
-  /** The service's address: `https://s3.example.com` (`http://` for one on the site's own network). */
-  endpoint: string;
-  /** The region requests are signed for (default `us-east-1`; Garage's own setting, often `garage`). */
-  region?: string;
-  bucket: string;
-  /** The keys' first parts (`voice`, `idn/voice`); default none. */
-  prefix?: string;
-  /** The site's part of the keys; default the site CA's fingerprint's first 16 hex digits. */
-  site?: string;
-  /** The access key's id. */
-  accessKey: string;
-  /** The access key's secret. Never logged, shown in the health or in an error. */
-  secretKey: string;
-  /** Path-style addresses (`https://host/bucket/key`, what Garage and MinIO take); default true. */
-  pathStyle?: boolean;
-  /** Recordings sent at once, 1 to 16 (default 2). */
-  uploads?: number;
-  /** The first wait after the bucket failed, seconds, 1 to 3600 (default 5); each next one twice the last. */
-  retryMinS?: number;
-  /** The longest wait between tries, seconds, up to 86400 (default 300). */
-  retryMaxS?: number;
-  /** The longest one call to the bucket may take, seconds, 5 to 3600 (default 60). */
-  timeoutS?: number;
-  /**
-   * Tries of one object's removal, 1 to 100 (default 3): a bucket with versioning or an
-   * object lock may refuse it; after the last the object is left there for good
-   * (`Health.voice_recordings.delete_failed`). The recording's entry goes at once either way.
-   */
-  deleteTries?: number;
-  /** A PEM file of the authority the service's certificate is checked against (beside the system's); it must exist. */
-  ca?: string;
+/** A storage location as it is given (`addStorageLocation`). */
+export interface StorageLocationSettings {
+  /** For people; one of its own. */
+  name: string;
+  /** Where it is, with its sign-in. The sign-in is kept sealed, and never shown again, logged or in an error. */
+  remote: StorageRemote;
+  /** Its speed limit on this machine, as rclone writes one (`10M`: 10 MiB/s; `5M:20M`: sending, fetching); default none. */
+  limit?: string;
+  /** Only for a location entered again whose id the settings still name; default a new one. */
+  id?: string;
+}
+
+/** A storage location as it is shown: never its sign-in. */
+export interface StorageLocation {
+  id: string;
+  name: string;
+  remote: { kind: string; [setting: string]: unknown };
+  scope: 'site' | 'machine';
+  limit: string;
+  health?: StorageHealth;
+  [field: string]: unknown;
+}
+
+/** How a storage location does on this machine, whatever uses it. */
+export interface StorageHealth {
+  state: 'ok' | 'never_used' | 'failing' | 'not_mounted' | 'not_there' | 'refused' | (string & {});
+  /** Who uses it (`voice recordings`). */
+  used_by: string[];
+  [field: string]: unknown;
 }
 
 export interface InboxLimits {
@@ -434,7 +444,8 @@ export interface ItemMessage {
 export type KnownEvent =
   | 'joined' | 'recovered' | 'revoked' | 'revocations_applied' | 'online' | 'offline'
   | 'dead_letter' | 'linked' | 'version' | 'request' | 'join_requested' | 'join_code_burned'
-  | 'clock_unlocked' | 'probe_link' | 'audit' | 'note' | 'compat_changed';
+  | 'clock_unlocked' | 'probe_link' | 'audit' | 'note' | 'compat_changed'
+  | 'storage_location_failed' | 'storage_location_working';
 
 /**
  * A machine's version compatibility changed (`Machine.compat.status`), told once per change:
@@ -514,12 +525,14 @@ export interface VoiceMessage {
   msg: 'voice';
   type: VoiceNoticeType | (string & {});
   /**
-   * `voice.sos`, `voice.sos_realert`: `{event, id, handset: {id, name}, from, driver,
-   * first_ms, time_ms, position: {lat, lon} | null, text, count}`; `voice.sos_ack`: `{event,
-   * id, handset, from, by, time_ms}`; `voice.talk_start`, `voice.talk_end`: `{event, from,
-   * key, target: {channel, channel_id} | {all} | {user} | {call}, handset?, why (end),
-   * time_ms}`; `voice.message`: a MESSAGE `{seq, conv, from, text, time_ms, handset?,
-   * from_id?}`; `voice.presence`: `{users, handsets, time_ms}`.
+   * `voice.sos`, `voice.sos_realert`: `{event, id, handset: {id, name} | null,
+   * person: {id, name, key} | null, from, driver, first_ms, time_ms, position: {lat, lon} |
+   * null, text, count}` (a handset's or a person's, the other null); `voice.sos_ack`:
+   * `{event, id, handset, person, from, by, time_ms}`; `voice.talk_start`,
+   * `voice.talk_end`: `{event, from, key, target: {channel, channel_id} | {all} | {user} |
+   * {call}, handset?, why (end), time_ms}`; `voice.message`: a MESSAGE `{seq, conv, from, text, time_ms, handset?,
+   * from_id?}`; `voice.presence`: `{users, handsets, people, time_ms}`, each
+   * handset and person with `dispatch` (whether they have that permission).
    */
   body: Record<string, unknown>;
 }
@@ -737,18 +750,22 @@ export interface Health {
 
 /** Voice's recordings in the health (`Health.voice_recordings`). */
 export interface VoiceRecordingsHealth {
-  /** `database`, `folder`, `s3` or `remote`. */
+  /** `database` or `location`. */
   store: string;
-  /** Recordings in the state folder waiting to be sent to the bucket (those being sent too). */
+  /** The storage location's id; null for `database`. */
+  location: string | null;
+  /** How the location does, whatever uses it (`StorageHealth.state`); null for `database`. */
+  state: string | null;
+  /** Recordings in the state folder waiting to be sent to the location (those being sent too). */
   waiting: number;
   /** Their files' bytes. */
   waiting_bytes: number;
-  /** The bucket's last failure, until a call to it works again (never its secret); null: none. */
+  /** The last failure of a recording's sending or removal, until one works again (never a sign-in); null: none. */
   last_error: string | null;
-  /** Recordings sent to the bucket since the start. */
+  /** Recordings sent to the location since the start. */
   uploaded: number;
   /**
-   * Objects a removal couldn't take out of the bucket (refused, as by an object lock or
+   * Files a removal couldn't take out of the location (refused, as by an object lock or
    * versioning, or failing at every try), left there, since the start.
    */
   delete_failed: number;
@@ -922,6 +939,28 @@ export declare class Endpoint {
   modules(): Promise<Array<{ scope: string; name: string; toml: string; json: unknown }>>;
   putModule(scope: string, name: string, settings: string | Record<string, unknown>): Promise<{ warnings: string[] }>;
   removeModule(scope: string, name: string): Promise<null>;
+
+  /** The endpoint's storage locations: the places `voiceRecordings` can name. */
+  storageLocations(): Promise<{ locations: StorageLocation[]; live: unknown; worst: string }>;
+  /**
+   * Adds one, and resolves to its id. Kept over a restart. The application's own call: not held
+   * to `EndpointOptions.storageFolders` and `storageRawRclone`.
+   */
+  addStorageLocation(location: StorageLocationSettings): Promise<{ ok: true; id: string; location: StorageLocation }>;
+  /**
+   * Changes the fields given; a sign-in left out stays. What uses it follows at once. While
+   * something uses it, a `remote` that is another place (another folder, bucket, share or host)
+   * is refused unless `moved` is `true`: the files were moved there, or may be left behind.
+   * The application's own call, as `addStorageLocation`.
+   */
+  changeStorageLocation(
+    id: string,
+    change: { name?: string; remote?: Record<string, unknown>; limit?: string; moved?: boolean },
+  ): Promise<{ ok: true; id: string; location: StorageLocation }>;
+  /** Removes it from the list (refused while something uses it); nothing in the place itself is touched. */
+  removeStorageLocation(id: string): Promise<{ ok: true }>;
+  /** Writes a small file there, reads it back and removes it; `ok`: that worked. A minute or so at most. */
+  testStorageLocation(id: string): Promise<{ ok: boolean; health: StorageHealth }>;
 
   releases(): Promise<unknown[]>;
   addRelease(file: string): Promise<unknown>;

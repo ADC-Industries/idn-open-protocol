@@ -366,6 +366,7 @@ fn samples() -> Vec<Command> {
             edit_cut_fade_ms: Some(10),
             osc_client_keep_s: Some(600),
             behind_ms: Some(2.5),
+            record_gap_max_s: Some(120),
         },
         Command::Preamp {
             n: 1,
@@ -647,6 +648,7 @@ fn typed_round_trips() {
                 edit_cut_fade_ms: None,
                 osc_client_keep_s: None,
                 behind_ms: None,
+                record_gap_max_s: None,
             },
             json!({"automix": true, "block": 64, "rate": 96000, "output_delay": [null, 5.0]}),
         ),

@@ -160,13 +160,13 @@ impl Folder {
         Folder::new(Part::Site, SITE_JOB, source, rules(&["*.part", &aside]))
     }
 
-    /// The folder of a media library ([`crate::LIBRARY_EXCLUDE`] left out).
+    /// The folder of a media library ([`crate::library_exclude`] left out).
     pub fn library(source: PathBuf) -> Folder {
         Folder::new(
             Part::Library,
             LIBRARY_JOB,
             source,
-            rules(crate::LIBRARY_EXCLUDE),
+            rules(&crate::library_exclude()),
         )
     }
 

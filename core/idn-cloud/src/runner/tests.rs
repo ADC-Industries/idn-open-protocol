@@ -1,7 +1,9 @@
 use super::*;
 use crate::folders::Part;
+use crate::sources::unlisted;
 use idn_common::testing::{TempDir, wait_for};
 use idn_rclone::Remote;
+use idn_storage::{Location, Scope, THIS_MACHINE};
 use std::time::UNIX_EPOCH;
 
 /// 2030-01-02 00:00:00, in seconds.
@@ -59,6 +61,14 @@ fn recordings(dir: &Path) -> Folder {
     Folder::of_program("recordings-desk", dir.to_owned(), &[]).unwrap()
 }
 
+fn folder(path: &Path) -> Remote {
+    Remote::Folder {
+        path: path.to_string_lossy().into_owned(),
+        mount: None,
+        create: false,
+    }
+}
+
 impl Here {
     fn new(name: &str) -> Here {
         Here::timed(name, Timing::default())
@@ -83,16 +93,11 @@ impl Here {
     /// All day, to `dest`, at `limit`.
     fn plan(&self, limit: &str) -> Plan {
         Plan {
-            remote: Remote::Folder {
-                path: self.d.join("dest").to_string_lossy().into_owned(),
-                mount: None,
-                create: false,
-            },
+            location: unlisted(folder(&self.d.join("dest")), limit),
             folder: "IDN".into(),
             machine: "box".into(),
             from_hour: 0,
             to_hour: 0,
-            limit: limit.into(),
             ..Default::default()
         }
     }
@@ -222,14 +227,32 @@ fn nothing_starts_after_a_stop() {
     ));
 }
 
-/// The plan that can't be used now leaves the copy running; a new speed is taken by it.
+/// The plan that can't be used now leaves the copy running; a new limit of its location is
+/// taken by it, another place starts it again there: at once, with no word from the program.
 #[test]
-fn a_plan_that_cant_be_read_stops_nothing() {
-    let h = Here::new("idn-cloud-runner-broken");
+fn a_plan_that_cant_be_read_stops_nothing_and_a_changed_location_is_followed() {
+    let h = Here::timed(
+        "idn-cloud-runner-broken",
+        Timing {
+            first: Duration::ZERO,
+            ..Default::default()
+        },
+    );
     put(&h.d.join("rec"), "a.txt", b"one", JAN2);
-    h.want(h.plan(""));
-    h.runner.follow();
-    wait_for("the copy", WAIT, || h.job()["last_ok"] != 0);
+    let locations = h.runner.storage().locations();
+    let scope = Scope::Machine(THIS_MACHINE.into());
+    let l = Location::new("Dest", folder(&h.d.join("dest")), scope, "").unwrap();
+    locations.add(l.clone()).unwrap();
+    let plan = |l: &Location| Plan {
+        location: l.clone(),
+        ..h.plan("")
+    };
+    h.want(plan(&l));
+    h.runner.begin();
+    wait_for("the copy", WAIT, || h.job()["last_ok"].as_u64() > Some(0));
+    assert_eq!(h.runner.status()["location"], l.id.as_str());
+    let health = h.runner.storage().health(&l.id);
+    assert_eq!(health.state, idn_storage::State::Ok);
     let key = || {
         let c = h.runner.0.copy.lock_ok();
         c.running.as_ref().map(|(k, _)| k.clone())
@@ -238,10 +261,66 @@ fn a_plan_that_cant_be_read_stops_nothing() {
     *h.program.wanted.lock_ok() = Wanted::Broken("sealed with another key".into());
     h.runner.follow();
     assert_eq!(key(), before);
-    h.want(h.plan("5M"));
+    let changed = l.changed(&json!({"limit": "5M"})).unwrap();
+    h.want(plan(&changed));
+    locations.change(&l.id, &json!({"limit": "5M"})).unwrap();
     h.runner.follow();
     assert_eq!(key(), before);
-    assert_eq!(h.runner.0.speed.limit(), "5M");
+    assert_eq!(h.runner.storage().speed_of(&l.id).limit(), "5M");
+    // Another place under the same id.
+    let other = h.d.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let change = json!({"remote": {"path": other.to_string_lossy()}});
+    h.want(plan(&changed.changed(&change).unwrap()));
+    locations.change(&l.id, &change).unwrap();
+    wait_for("the copy at the other place", WAIT, || {
+        read(&other, "IDN/recordings-desk/box/current/a.txt").is_some()
+    });
+}
+
+/// Two jobs that find the location out of reach make one outage of it, told once, and its
+/// end once; the jobs say the failure is the location's.
+#[test]
+fn an_outage_of_the_location_is_told_once() {
+    let h = Here::new("idn-cloud-runner-outage");
+    put(&h.d.join("rec"), "a.txt", b"one", JAN2);
+    put(&h.d.join("rec2"), "b.txt", b"two", JAN2);
+    let second = Folder::of_program("recordings-other", h.d.join("rec2"), &[]).unwrap();
+    h.program.folders.lock_ok().push(second);
+    let dest = h.d.join("away");
+    let scope = Scope::Machine(THIS_MACHINE.into());
+    let l = Location::new("Dest", folder(&dest), scope, "").unwrap();
+    let storage = h.runner.storage().clone();
+    storage.locations().add(l.clone()).unwrap();
+    let told: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let tell = told.clone();
+    storage.set_sink(move |e| tell.lock_ok().push(e.name));
+    h.want(Plan {
+        location: l.clone(),
+        ..h.plan("")
+    });
+    h.runner.follow();
+    let jobs = |k: &str| -> Vec<Value> {
+        let s = h.runner.status();
+        let all = s["jobs"].as_array().unwrap().iter();
+        all.map(|j| j[k].clone()).collect()
+    };
+    wait_for("both failures", WAIT, || {
+        jobs("location_failed") == [json!(true), json!(true)]
+    });
+    assert!(storage.health(&l.id).state.is_bad());
+    assert!(storage.health(&l.id).next_retry.is_some());
+    std::fs::create_dir_all(&dest).unwrap();
+    h.runner.wake();
+    wait_for("both copies", WAIT, || {
+        jobs("last_ok").iter().all(|t| t.as_u64() > Some(0))
+    });
+    assert_eq!(jobs("location_failed"), [json!(false), json!(false)]);
+    let events = told.lock_ok().clone();
+    assert_eq!(
+        events,
+        [idn_storage::health::FAILED, idn_storage::health::WORKING]
+    );
 }
 
 /// Two programs in one process: neither's copy, restore nor stop is the other's.
@@ -283,13 +362,15 @@ fn a_look_says_what_a_restore_would_do_and_is_kept() {
     assert_eq!(last["preview"]["missing"], 1);
     assert_eq!(last["preview"]["differing"], 1);
     assert_eq!(last["days"], json!(["2030-01-03"]));
+    assert_eq!(last["room"]["need"], 3 + 5);
+    assert_eq!(last["room"]["keep_free"], engine::KEEP_FREE);
+    assert!(last["preview"]["items"].is_null(), "no library's copy");
     assert!(last["done"].is_null());
     assert!(last["ended"].as_u64() >= last["started"].as_u64());
     // Nothing changed here.
     assert_eq!(read(&rec, "a.txt"), None);
     assert_eq!(read(&rec, "songs/b.txt").as_deref(), Some("mine!"));
-    assert!(!h.d.join("state").join(RESTORE_WORK).exists());
-    assert_eq!(*h.program.restored.lock_ok(), [last.clone()]);
+    assert_eq!(*h.program.restored.lock_ok(), std::slice::from_ref(&last));
     // Still told after a restart, where the program ended.
     let again = Runner::new(&h.d.join("state"), h.program.clone());
     assert_eq!(
@@ -399,6 +480,8 @@ fn the_copy_waits_for_the_restore() {
         Duration::from_millis(300),
         || h.job()["running"] == true || h.job()["last_ok"] != 0
     ));
+    // (None was under way: nothing is held up, only not begun.)
+    assert_eq!(h.job()["held"], false);
     // (Something to copy: an empty folder would be held back.)
     put(&h.d.join("rec"), "a.txt", b"one", JAN2);
     h.runner.stop_restore(WAIT);
@@ -502,4 +585,126 @@ fn a_library_takes_what_is_restored_as_items() {
     assert_eq!(last["done"]["fetched"], 1, "{last}");
     assert!(library.id_of("a/lost.wav").is_some());
     assert!(!dir.join(".library/facts.json").exists());
+}
+
+/// Another machine's copy, into this one's folder; nothing begun without the room asked
+/// to be left free.
+#[test]
+fn another_machines_copy_is_restored_where_there_is_room() {
+    let h = Here::new("idn-cloud-runner-from");
+    put(
+        &h.d.join("dest/IDN/recordings-desk/Old PC (aa11bb)"),
+        "current/a.txt",
+        b"theirs",
+        JAN2,
+    );
+    let ask = |more: Value| {
+        let mut v = merge();
+        v["from"] = json!("Old PC (aa11bb)");
+        for (k, x) in more.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        h.restore(v, "").unwrap();
+        h.restored()
+    };
+    let last = ask(json!({"keep_free": u64::MAX}));
+    assert!(
+        last["error"].as_str().unwrap().starts_with("no room:"),
+        "{last}"
+    );
+    assert_eq!(read(&h.d.join("rec"), "a.txt"), None);
+    let last = ask(json!({"keep_free": 0}));
+    assert_eq!(last["error"], "", "{last}");
+    assert_eq!(last["from"], "Old PC (aa11bb)");
+    assert_eq!(read(&h.d.join("rec"), "a.txt").as_deref(), Some("theirs"));
+    // Its own: there is none.
+    h.restore(merge(), "").unwrap();
+    assert!(h.restored()["error"].as_str().unwrap().contains("no copy"));
+}
+
+/// What a destination holds is listed, and a site's newest backup fetched, with nothing
+/// wanted here.
+#[test]
+fn a_destination_given_with_the_call_is_looked_through() {
+    let h = Here::new("idn-cloud-runner-sources");
+    h.a_copy();
+    let site = h.d.join("dest/IDN/site/Office (aa11bb)");
+    let name = "site-backup-o-1-20300102-030405.idnsite";
+    put(&site, &format!("current/{name}"), b"sealed", JAN2);
+    let at = json!({"remote": {"kind": "folder",
+        "path": h.d.join("dest").to_string_lossy()}});
+    let at = Where::parse(&at, h.runner.storage()).unwrap();
+    assert_eq!(
+        h.runner.sources_state(),
+        json!({"running": null, "last": null})
+    );
+    h.runner.sources(at.clone(), Only::default()).unwrap();
+    wait_for("the list", WAIT, || {
+        h.runner.sources_state()["running"].is_null()
+    });
+    let last = h.runner.sources_state()["last"].clone();
+    assert_eq!(last["error"], "", "{last}");
+    assert_eq!(last["copies"][0]["kind"], "recordings");
+    assert_eq!(last["copies"][0]["days"], json!(["2030-01-03"]));
+    assert_eq!(last["copies"][1]["kind"], "site");
+    let into = h.d.join("backups");
+    let f = h
+        .runner
+        .site_backup(at.clone(), "Office (aa11bb)", None, &into)
+        .unwrap();
+    assert_eq!(f, into.join(name));
+    assert!(h.runner.site_backup(at, "Lobby", None, &into).is_err());
+}
+
+/// Which items come first is said of a library's restore only, and refused by name for
+/// ids it doesn't know.
+#[test]
+fn what_comes_first_is_said_of_a_librarys_restore() {
+    let h = Here::new("idn-cloud-runner-first");
+    let ids = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(h.runner.restore_first(&ids(&["x"])).is_err(), "none runs");
+    let dir = h.d.join("library");
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = LibraryServer::open(&dir, "Lib").unwrap();
+    let copy = h.d.join("dest/IDN/library/box/current");
+    put(&copy, "a.wav", &vec![7u8; 256 << 10], JAN2);
+    put(&copy, "b.wav", &vec![7u8; 256 << 10], JAN2);
+    let item = |id: &str, path: &str| {
+        json!({"id": id, "path": path, "size": 256 << 10, "mtime": JAN2, "title": id,
+            "tags": [], "kind": "sound"})
+    };
+    let index =
+        json!({"items": [item("1111111111111111", "a.wav"), item("2222222222222222", "b.wav")]});
+    put(
+        &copy,
+        ".library/index-readable.json",
+        index.to_string().as_bytes(),
+        JAN2,
+    );
+    let from = Source {
+        job: Folder::library(dir.clone()).job,
+        library: Some(library.clone()),
+        ..h.source("100B", true)
+    };
+    let asked = json!({"do": "start", "job": "library", "mode": "merge"});
+    h.runner
+        .restore(&Asked::parse(&asked).unwrap(), from)
+        .unwrap();
+    wait_for("the items listed", WAIT, || {
+        h.runner.restore_state()["running"]["items"]["coming"] == 2
+    });
+    assert_eq!(h.runner.restore_first(&ids(&["2222222222222222"])), Ok(1));
+    let e = h
+        .runner
+        .restore_first(&ids(&["2222222222222222", "3333333333333333"]))
+        .unwrap_err();
+    assert!(
+        e.contains("3333333333333333") && !e.contains("2222222222222222"),
+        "{e}"
+    );
+    h.runner.stop_restore(WAIT);
+    let last = h.runner.restore_state()["last"].clone();
+    assert_eq!(last["stopped"], true);
+    assert_eq!(last["items"]["here"], 0);
+    assert!(library.catalog().items.is_empty(), "listed no more");
 }

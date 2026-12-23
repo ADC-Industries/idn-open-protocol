@@ -43,6 +43,7 @@ pub(super) fn play(mut args: idn_open_protocol::cli::Args) {
             }
             "--no-pass-through" => cfg.pass_through = false,
             "--speedhq" => cfg.compressed = false,
+            "--8-bit" => cfg.ten_bit = false,
             "--idle" => {
                 use idn_ffmpeg::player::IdleDecode;
                 let v: String = args.value("--idle");

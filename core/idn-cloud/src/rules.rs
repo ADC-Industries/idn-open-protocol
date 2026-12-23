@@ -1,4 +1,5 @@
-//! A copy's settings but where it goes ([`Rules`]): when it runs, how fast, what it keeps.
+//! A copy's settings but its storage location ([`Rules`]): its folder there, when it runs,
+//! what it keeps. (How fast it goes is the location's.)
 //! Their defaults and ranges are here alone: a program's API ([`Rules::change`]), its kept
 //! settings ([`Rules::kept`]) and a plan sent to a machine ([`crate::Plan::from_json`]) are
 //! all read with them.
@@ -11,24 +12,29 @@ pub const HOLD_BACK_PERCENT: u32 = 50;
 /// The most days what was deleted or replaced here is kept.
 pub const KEEP_DAYS_MOST: u32 = 3650;
 
-/// When a copy runs, how fast, and what it keeps.
+/// The most hours a half-sent file is left alone ([`Rules::leftover_hours`]).
+pub const LEFTOVER_HOURS_MOST: u32 = 8760;
+
+/// Its folder in the location, when a copy runs, and what it keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {
-    /// The folder in the destination everything goes under ("" its top): a plain path
+    /// The folder in the location everything goes under ("" its top): a plain path
     /// there, with no `..` and no `:`. `IDN` by default.
     pub folder: String,
     /// Local hours it may run: from (0–23, 1 by default) to (0–23, not included, 5 by
     /// default); the same: all day.
     pub from_hour: u8,
     pub to_hour: u8,
-    /// The most it may send a second, as rclone writes it (`5M`); empty (the default): no
-    /// limit.
-    pub limit: String,
-    /// Days what was deleted or replaced here is kept in the destination's `removed` (1 to
+    /// Days what was deleted or replaced here is kept in the location's `removed` (1 to
     /// [`KEEP_DAYS_MOST`], 30 by default).
     pub keep_days: u32,
     /// See [`crate::Plan::hold_back_percent`] (0 to 100, [`HOLD_BACK_PERCENT`] by default).
     pub hold_back_percent: u32,
+    /// Hours a half-sent file in the location (a folder's, an S3 store's) is left alone
+    /// after the last of it came, as another machine's copy may still be sending it; then it
+    /// is taken for one a run cut short left, and removed (1 to [`LEFTOVER_HOURS_MOST`], 24
+    /// by default).
+    pub leftover_hours: u32,
 }
 
 impl Default for Rules {
@@ -37,9 +43,9 @@ impl Default for Rules {
             folder: "IDN".into(),
             from_hour: 1,
             to_hour: 5,
-            limit: String::new(),
             keep_days: 30,
             hold_back_percent: HOLD_BACK_PERCENT,
+            leftover_hours: 24,
         }
     }
 }
@@ -49,9 +55,9 @@ const FIELDS: [&str; 6] = [
     "folder",
     "from_hour",
     "to_hour",
-    "limit",
     "keep_days",
     "hold_back_percent",
+    "leftover_hours",
 ];
 
 /// Field `k` of `v`: a whole number `from` to `to`, `None` when it isn't given (or
@@ -73,7 +79,7 @@ impl Rules {
     pub fn change(&mut self, v: &Value) -> Result<(), String> {
         let mut r = self.clone();
         if !v["folder"].is_null() {
-            const PLAIN: &str = "folder: a plain folder name in the remote";
+            const PLAIN: &str = "folder: a plain folder name in the location";
             let f = v["folder"].as_str().ok_or(PLAIN)?;
             let f = f.trim().trim_matches('/');
             if f.contains("..") || f.contains(':') {
@@ -86,19 +92,14 @@ impl Rules {
                 *h = n as u8;
             }
         }
-        if !v["limit"].is_null() {
-            r.limit = v["limit"]
-                .as_str()
-                .map(str::trim)
-                .filter(|l| idn_rclone::rc::limit_ok(l))
-                .ok_or("limit: as rclone writes it (5M, 500k), or empty")?
-                .to_owned();
-        }
         if let Some(n) = number(v, "keep_days", 1, KEEP_DAYS_MOST)? {
             r.keep_days = n;
         }
         if let Some(n) = number(v, "hold_back_percent", 0, 100)? {
             r.hold_back_percent = n;
+        }
+        if let Some(n) = number(v, "leftover_hours", 1, LEFTOVER_HOURS_MOST)? {
+            r.leftover_hours = n;
         }
         *self = r;
         Ok(())
@@ -119,9 +120,9 @@ impl Rules {
         v["folder"] = json!(self.folder);
         v["from_hour"] = json!(self.from_hour);
         v["to_hour"] = json!(self.to_hour);
-        v["limit"] = json!(self.limit);
         v["keep_days"] = json!(self.keep_days);
         v["hold_back_percent"] = json!(self.hold_back_percent);
+        v["leftover_hours"] = json!(self.leftover_hours);
     }
 }
 
@@ -133,8 +134,8 @@ mod tests {
     fn each_setting_has_one_range() {
         let mut r = Rules::default();
         r.change(
-            &json!({"folder": " /Church/ ", "from_hour": 22, "to_hour": 0, "limit": " 5M ",
-            "keep_days": 3650, "hold_back_percent": 0}),
+            &json!({"folder": " /Church/ ", "from_hour": 22, "to_hour": 0,
+            "keep_days": 3650, "hold_back_percent": 0, "leftover_hours": 48}),
         )
         .unwrap();
         assert_eq!(
@@ -143,9 +144,9 @@ mod tests {
                 folder: "Church".into(),
                 from_hour: 22,
                 to_hour: 0,
-                limit: "5M".into(),
                 keep_days: 3650,
                 hold_back_percent: 0,
+                leftover_hours: 48,
             }
         );
         let before = r.clone();
@@ -160,7 +161,7 @@ mod tests {
                 json!({"hold_back_percent": 101}),
                 "hold_back_percent: 0 to 100",
             ),
-            (json!({"limit": "5 M/s"}), "limit:"),
+            (json!({"leftover_hours": 0}), "leftover_hours: 1 to 8760"),
             (json!({"folder": "a/../b"}), "folder:"),
             (json!({"folder": "C:"}), "folder:"),
         ] {

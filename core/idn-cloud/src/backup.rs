@@ -1,7 +1,7 @@
 //! The nightly copy ([`Backup`]): some folders ([`Job`]) of one machine copied to a remote
 //! ([`Plan`]) in the hours they may be ([`Plan::from_hour`]–[`Plan::to_hour`], local
-//! time), at the speed they may take ([`Plan::limit`], shared with the other copies on the
-//! same machine and changed as a copy runs: [`Speed`]), one after the other, each once a
+//! time), at the speed the plan's location may take (shared with everything else that uses
+//! it on the same machine, and changed as a copy runs), one after the other, each once a
 //! night.
 //!
 //! In the remote, under the plan's folder, each job of each machine has a folder of its
@@ -24,7 +24,12 @@
 //! (rclone ended under it, the remote unreachable) is tried again while its hours last:
 //! [`RETRY_FIRST`] later, the wait doubling up to [`RETRY_MOST`]; a copy asked for now
 //! ([`Backup::run_now`]) is tried again once. A "now" or [`Backup::wake`] tries at once
-//! what waits (rclone that wouldn't start, a copy to try again).
+//! what waits.
+//!
+//! What goes wrong with the place itself (out of reach, a refused sign-in, rclone that
+//! doesn't start) is told to the location's health
+//! ([`idn_storage::Storage::report_failed`]), once for all that use it; the job says so too
+//! (`location_failed`).
 //!
 //! A run is held back (it fails, and the copy stays whole as it was) when the folder here
 //! has no files while its copy has some, or, with a copy of [`HOLD_BACK_MIN_FILES`] files
@@ -33,10 +38,10 @@
 //! whose name a copy can't keep is passed over, the others copied, and named in the
 //! job's `warning`.
 //!
-//! A folder and an S3 store are copied to by this crate's own code ([`crate::own`]: no
-//! rclone program is started or needed); every other kind of remote through rclone. What
-//! either leaves in the remote is the same, so a copy begun by one is carried on by the
-//! other.
+//! Every kind of remote is copied to in the same order ([`crate::own`]): a run stopped at
+//! any point leaves each file's old or new version in `current`. A folder and an S3 store
+//! are reached by IDN's own code (no rclone program is started or needed), every other kind
+//! through rclone, one file a call.
 //!
 //! When each job was last copied whole, and for which night, is kept in the working folder
 //! ([`Kept`]): a program started again in its hours doesn't copy again what this night has.
@@ -46,10 +51,11 @@
 use crate::gate::Gate;
 use crate::own;
 use crate::rules::Rules;
-use crate::speed::Member;
-use crate::{Rclone, Remote, Speed};
+use crate::sources::unlisted;
+use crate::{Location, Remote, Storage};
 use idn_common::sync::LockOk as _;
-use idn_rclone::place::{Place, RclonePlace, days_from_civil, wait_unless_stopped};
+use idn_rclone::place::{Place, days_from_civil, told, trouble, wait_unless_stopped};
+use idn_storage::Opened;
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,12 +63,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How often a running copy is looked at.
+/// How often a running copy looks at its hours and at its share's mount.
 const LOOK: Duration = Duration::from_secs(5);
 /// How long the runner rests between looks at the clock.
 const REST: Duration = Duration::from_secs(20);
-/// After rclone failed to start: tried again after this long (or at a "now").
-const START_AGAIN: Duration = Duration::from_secs(300);
 /// A failed copy is tried again this long after its first failure…
 pub const RETRY_FIRST: Duration = Duration::from_secs(60);
 /// …the wait doubling after each, to at most this.
@@ -107,8 +111,9 @@ pub struct Job {
 /// Where and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    pub remote: Remote,
-    /// The folder in the remote everything goes under ("" its top).
+    /// The storage location the copies go to.
+    pub location: Location,
+    /// The folder in it everything goes under ("" its top).
     pub folder: String,
     /// This machine's folder under each job's ([`machine_folder`]): set by the Site
     /// Manager, which keeps one per machine.
@@ -118,46 +123,82 @@ pub struct Plan {
     /// (The defaults and ranges of these and what follows: [`Rules`].)
     pub from_hour: u8,
     pub to_hour: u8,
-    /// The most it may send a second, as rclone writes it (`5M`); empty: no limit. Shared
-    /// by the copies sending on a machine ([`Speed`]).
-    pub limit: String,
-    /// Days files deleted or replaced here are kept in the remote's `removed`.
+    /// Days files deleted or replaced here are kept in the location's `removed`.
     pub keep_days: u32,
     /// A run is held back when more than this share (percent, 1–100) of the files a
     /// job's copy has are gone here at once, or all of them, the copy having
     /// [`HOLD_BACK_MIN_FILES`] or more; 0, or a smaller copy: only when the folder here has
     /// no files at all. [`HOLD_BACK_PERCENT`] when not set.
     pub hold_back_percent: u32,
+    /// See [`Rules::leftover_hours`].
+    pub leftover_hours: u32,
 }
 
 impl Plan {
-    /// Where and when, as sent to a machine ([`crate::LINK_CLOUD`]), the sign-in with it
-    /// (not the jobs: each machine has its own).
+    /// Where and when, as sent to a machine ([`crate::LINK_CLOUD`]): the location by its id
+    /// (a machine has the site's locations of its own), so no sign-in is in it; not the
+    /// jobs, as each machine has its own.
     pub fn to_json(&self) -> Value {
-        json!({"remote": self.remote.to_json(), "folder": self.folder,
+        json!({"location": self.location.id, "folder": self.folder,
             "machine": self.machine, "from_hour": self.from_hour, "to_hour": self.to_hour,
-            "limit": self.limit, "keep_days": self.keep_days,
-            "hold_back_percent": self.hold_back_percent})
+            "keep_days": self.keep_days,
+            "hold_back_percent": self.hold_back_percent,
+            "leftover_hours": self.leftover_hours})
     }
 
-    /// To `remote` by `rules`, for the machine whose folder is `machine`, with no jobs.
-    pub fn of(rules: &Rules, remote: Remote, machine: String) -> Plan {
+    /// [`Plan::to_json`] with the location whole (`"at"`), its sign-in too: for a machine that
+    /// doesn't have it in its list. Never kept, never shown.
+    pub fn to_json_whole(&self) -> Value {
+        let mut v = self.to_json();
+        v["at"] = self.location.to_json();
+        v
+    }
+
+    /// To `location` by `rules`, for the machine whose folder is `machine`, with no jobs.
+    pub fn of(rules: &Rules, location: Location, machine: String) -> Plan {
         Plan {
-            remote,
+            location,
             folder: rules.folder.clone(),
             machine,
             jobs: Vec::new(),
             from_hour: rules.from_hour,
             to_hour: rules.to_hour,
-            limit: rules.limit.clone(),
             keep_days: rules.keep_days,
             hold_back_percent: rules.hold_back_percent,
+            leftover_hours: rules.leftover_hours,
         }
     }
 
-    /// From [`Plan::to_json`]'s form, with no jobs.
-    pub fn from_json(v: &Value) -> Result<Plan, String> {
-        // (No folder said: the remote's top.)
+    /// From [`Plan::to_json`]'s form, with no jobs, its location looked up in `storage` (or as
+    /// given whole, [`Plan::to_json_whole`]).
+    pub fn from_json(v: &Value, storage: &Storage) -> Result<Plan, String> {
+        let (rules, machine) = Plan::read(v)?;
+        let location = match &v["at"] {
+            Value::Null => {
+                let id = v["location"].as_str().unwrap_or("");
+                if storage.locations().listed(id).is_none() {
+                    return Err(format!("location: {id} isn't on this machine yet"));
+                }
+                let found = storage.locations().get(id);
+                found.map_err(|e| format!("location: {e}"))?
+            }
+            whole => Location::from_json(whole).map_err(|e| format!("location: {e}"))?,
+        };
+        Ok(Plan::of(&rules, location, machine))
+    }
+
+    /// Whether `v` is [`Plan::to_json`]'s form, whether its location is known here or not (it
+    /// may come later than the plan).
+    pub fn check_json(v: &Value) -> Result<(), String> {
+        Plan::read(v)?;
+        match v["location"].as_str() {
+            Some(id) if !id.is_empty() => Ok(()),
+            _ => Err("location: a storage location's id".into()),
+        }
+    }
+
+    fn read(v: &Value) -> Result<(Rules, String), String> {
+        // (No folder said: the location's top.)
         let mut rules = Rules {
             folder: String::new(),
             ..Default::default()
@@ -167,7 +208,7 @@ impl Plan {
         if !folder_name_ok(&machine) {
             return Err("machine: this machine's folder's name (a plain name)".into());
         }
-        Ok(Plan::of(&rules, Remote::from_json(&v["remote"])?, machine))
+        Ok((rules, machine))
     }
 
     /// The folder of a job (its folder's name, [`job_folders`]) of this machine in the
@@ -193,20 +234,19 @@ impl Default for Plan {
             mount: None,
             create: false,
         };
-        Plan::of(&rules, nowhere, String::new())
+        Plan::of(&rules, unlisted(nowhere, ""), String::new())
     }
 }
 
 /// What a running copy ([`Backup`]) is started from, for telling whether a changed plan
-/// needs a new one: the plan and its jobs, but its speed, which a running copy takes as it
-/// changes ([`Speed::set_limit`]: a file under way too, where a new copy would send it
-/// again whole).
+/// needs a new one: the plan and its jobs, with what its location is and how it is signed in
+/// to, but not the location's name or its limit, which a running copy takes as it changes (a
+/// file under way too, where a new copy would send it again whole). A hash of all that: no
+/// sign-in is in it.
 pub fn start_key(plan: &Plan) -> String {
-    let mut v = plan.to_json();
-    if let Some(o) = v.as_object_mut() {
-        o.remove("limit");
-    }
-    format!("{:?}", (v, &plan.jobs))
+    let at = plan.location.remote.to_json();
+    let all = format!("{:?}", (plan.to_json(), at, &plan.jobs));
+    idn_open_protocol::hash::sha256_hex(all.as_bytes())
 }
 
 /// `s` made a folder's name every remote takes and every system shows: the characters
@@ -318,7 +358,10 @@ pub struct JobState {
     pub name: String,
     /// Where its copy is in the remote, from the remote's top ([`Plan::job_path`]).
     pub folder: String,
+    /// Its copy runs now. (Said as not running while [`JobState::held`]: it is ending.)
     pub running: bool,
+    /// A restore stopped its copy under way: it goes on once the restore has ended.
+    pub held: bool,
     /// The last whole copy (Unix seconds; 0 none yet).
     pub last_ok: u64,
     /// Why the last one failed or stopped ("" it didn't).
@@ -326,6 +369,9 @@ pub struct JobState {
     /// When the last run failed (Unix seconds; 0: it didn't: it finished, was stopped,
     /// or was cut off by the end of its hours), with `last_error` saying why.
     pub failed_at: u64,
+    /// That failure is the location's own (out of reach, a refused sign-in): its health tells
+    /// of it.
+    pub location_failed: bool,
     /// The copy running now, or the last: bytes and files sent.
     pub bytes: u64,
     pub files: u64,
@@ -368,8 +414,6 @@ impl JobState {
 #[derive(Debug, Default)]
 struct State {
     jobs: Vec<JobState>,
-    /// rclone isn't there or won't start: why.
-    program: String,
     /// "Now"s asked for, counted.
     now_seq: u64,
     /// Wake-ups (a "now", [`Backup::wake`]), counted: what waits is tried at once.
@@ -381,31 +425,32 @@ type Shared = Arc<(Mutex<State>, Condvar)>;
 /// The nightly copy, running on its own thread until dropped.
 pub struct Backup {
     state: Shared,
+    gate: Arc<Gate>,
     machine: String,
+    location: String,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Backup {
-    /// Starts copying by `plan`, its files in `work`, alone: nothing done before a job, no
-    /// restore to make way for, the plan's own speed.
-    pub fn start(work: PathBuf, plan: Plan) -> Backup {
-        let speed = Speed::new(&plan.limit);
+    /// Starts copying by `plan`, its files in `work`, its location opened by `storage`, alone:
+    /// nothing done before a job, no restore to make way for.
+    pub fn start(work: PathBuf, plan: Plan, storage: Arc<Storage>) -> Backup {
         let before: BeforeRun = Arc::new(|_: &Job| Vec::new());
-        Backup::start_after(None, work, plan, before, speed, Arc::default())
+        Backup::start_after(None, work, plan, before, storage, Arc::default())
     }
 
     /// Starts copying by `plan` once `after` (the copy it replaces, being stopped:
     /// [`Backup::stop_soon`]) has ended, waited for on the new copy's own thread: the
     /// caller never waits, and only one copy at a time works in `work`. `before` is done
-    /// before each job's run; the copy goes at `speed` (the plan's, held by the caller from
-    /// one copy to the next: a change holds as it runs), and never while `gate` is held.
+    /// before each job's run; the plan's location is opened by `storage`, and the copy goes
+    /// at its speed there (a change holds as it runs), never while `gate` is held.
     pub(crate) fn start_after(
         after: Option<Stopping>,
         work: PathBuf,
         plan: Plan,
         before: BeforeRun,
-        speed: Arc<Speed>,
+        storage: Arc<Storage>,
         gate: Arc<Gate>,
     ) -> Backup {
         let folders = job_folders(&plan.jobs);
@@ -428,9 +473,9 @@ impl Backup {
         // (Said from the start; read again once the copy before this one has ended.)
         Kept::load(&work).give(&plan, &mut state.0.lock_ok().jobs);
         let stop = Arc::new(AtomicBool::new(false));
-        let machine = plan.machine.clone();
+        let (machine, location) = (plan.machine.clone(), plan.location.id.clone());
         let thread = {
-            let (state, stop) = (state.clone(), stop.clone());
+            let (state, stop, gate) = (state.clone(), stop.clone(), gate.clone());
             std::thread::Builder::new()
                 .name("idn-backup".into())
                 .spawn(move || {
@@ -442,21 +487,23 @@ impl Backup {
                     };
                     Kept::load(&work).give(&plan, &mut state.0.lock_ok().jobs);
                     run(
-                        &work, &plan, &folders, &before, &state, &stop, &speed, &gate,
+                        &work, &plan, &folders, &before, &state, &stop, &storage, &gate,
                     );
                 })
                 .ok()
         };
         Backup {
             state,
+            gate,
             machine,
+            location,
             stop,
             thread,
         }
     }
 
     /// Told to stop, not waited for: its thread ends at its next look (a call to rclone
-    /// under way ends first), its rclone with it. What it gives back is waited for by
+    /// under way ends first), letting go of what it opened. What it gives back is waited for by
     /// the next copy in the same folder ([`Backup::start_after`]), or by a stop that must
     /// end ([`Stopping::wait_for`]).
     pub fn stop_soon(mut self) -> Stopping {
@@ -476,22 +523,27 @@ impl Backup {
         self.state.1.notify_all();
     }
 
-    /// Tries at once what waits: rclone that wouldn't start (a program put right), a copy
-    /// to try again.
+    /// Tries at once what waits: a copy to try again.
     pub fn wake(&self) {
         self.state.0.lock_ok().signal += 1;
         self.state.1.notify_all();
     }
 
-    /// How it is doing: `{"program", "machine", "jobs": [{"name", "folder", "running",
-    /// "last_ok", "last_error", "failed_at", "bytes", "files", "retry_at", "warning"}]}`.
+    /// How it is doing: `{"location" (its id), "machine", "jobs": [{"name", "folder",
+    /// "running", "held", "last_ok", "last_error", "location_failed", "failed_at", "bytes",
+    /// "files", "retry_at", "warning"}]}` (`held`: a restore stopped its copy under way, which
+    /// goes on after it; `running` is false then. `location_failed`: the last failure is the
+    /// location's, which its health tells of).
     pub fn status(&self) -> Value {
+        let held = self.gate.held();
         let st = self.state.0.lock_ok();
         json!({
-            "program": st.program,
+            "location": self.location,
             "machine": self.machine,
             "jobs": st.jobs.iter().map(|j| json!({"name": j.name, "folder": j.folder,
-                "running": j.running, "last_ok": j.last_ok, "last_error": j.last_error,
+                "running": j.running && !held, "held": held && (j.running || j.held),
+                "last_ok": j.last_ok, "last_error": j.last_error,
+                "location_failed": j.location_failed,
                 "failed_at": j.failed_at, "bytes": j.bytes, "files": j.files,
                 "retry_at": j.retry_at, "warning": j.warning}))
                 .collect::<Vec<_>>(),
@@ -582,7 +634,7 @@ impl Kept {
     /// What is known of `plan`'s jobs put into their states.
     fn give(&self, plan: &Plan, jobs: &mut [JobState]) {
         for (js, job) in jobs.iter_mut().zip(&plan.jobs) {
-            let Some(k) = self.0.get(&copy_id(&plan.remote, &js.folder)) else {
+            let Some(k) = self.0.get(&copy_id(&plan.location.remote, &js.folder)) else {
                 continue;
             };
             js.last_ok = k["last_ok"].as_u64().unwrap_or(0);
@@ -599,7 +651,8 @@ impl Kept {
         let mut kept = Kept::load(work);
         let entry = json!({"last_ok": js.last_ok, "night": js.done_night,
             "source": job.source.to_string_lossy(), "cut_off": js.cut_off});
-        kept.0.insert(copy_id(&plan.remote, &js.folder), entry);
+        kept.0
+            .insert(copy_id(&plan.location.remote, &js.folder), entry);
         while kept.0.len() > KEPT_MOST {
             let oldest = kept
                 .0
@@ -690,14 +743,15 @@ fn run(
     folders: &[String],
     before: &BeforeRun,
     state: &Shared,
-    stop: &AtomicBool,
-    speed: &Arc<Speed>,
+    stop: &Arc<AtomicBool>,
+    storage: &Arc<Storage>,
     gate: &Arc<Gate>,
 ) {
-    // What copies while a round runs (rclone, or this crate's own code for a folder or
-    // an S3 store), sharing the plan's speed.
-    let mut held: Option<Engine> = None;
-    let mut failed_at: Option<Instant> = None;
+    let at = plan.location.id.as_str();
+    // The location, opened for a round.
+    let mut held: Option<Opened> = None;
+    // It couldn't be reached when last tried, and its health was told so.
+    let mut out_of_reach = false;
     // A "now" under way: its own round of the jobs.
     let mut now_round: Option<String> = None;
     // (From 0, as the state starts: a "now" asked before this thread began is seen.)
@@ -708,7 +762,7 @@ fn run(
     let mut remote_ok: Option<String> = None;
     while !stop.load(Ordering::Relaxed) {
         if gate.held() {
-            let_go(held.take());
+            held = None;
             gate.wait_free(WAIT_LOOK);
             continue;
         }
@@ -717,7 +771,6 @@ fn run(
             let mut st = state.0.lock_ok();
             if st.signal != signal_seen {
                 signal_seen = st.signal;
-                failed_at = None;
                 for js in &mut st.jobs {
                     js.retry = None;
                     js.retry_at = 0;
@@ -768,66 +821,66 @@ fn run(
         };
         let Some(i) = due else {
             if let Some(t) = waiting {
-                // (A failed job waits to be tried again: rclone kept for it.)
+                // (A failed job waits to be tried again.)
                 let d = t.saturating_duration_since(Instant::now()).min(REST);
                 rest(state, d, now_seen, signal_seen);
                 continue;
             }
-            // Nothing to do: the round is over, what copies let go of until the next.
-            let_go(held.take());
+            // Nothing to do: the round is over, the place let go of until the next.
+            held = None;
             if now_round.take().is_none() {
                 rest(state, REST, now_seen, signal_seen);
             }
             continue;
         };
+        // The location opened, and looked at once a round before any job: a refused sign-in
+        // said as it is, not as whatever each copy would make of it.
+        let looked = remote_ok.as_deref() == Some(key.as_str());
+        let mut there = Ok(());
         if held.is_none() {
-            if failed_at.is_some_and(|t| t.elapsed() < START_AGAIN) {
-                rest(state, REST, now_seen, signal_seen);
-                continue;
-            }
-            match Engine::start(work, plan, speed) {
-                Ok(e) => {
-                    state.0.lock_ok().program.clear();
-                    held = Some(e);
-                    failed_at = None;
-                }
-                Err(e) => {
-                    state.0.lock_ok().program = e.to_string();
-                    idn_open_protocol::log::log(&format!("backup: {e}"));
-                    failed_at = Some(Instant::now());
-                    // (A "now" can't be done without it: its round ends. The next "now"
-                    // tries the program again at once.)
-                    now_round = None;
-                    continue;
-                }
+            match storage.open_location(&plan.location, "", stop.clone()) {
+                Ok(o) => held = Some(o),
+                Err(e) => there = Err(e),
             }
         }
-        let Some(engine) = held.as_ref() else {
+        if let Some(o) = held.as_ref().filter(|_| !looked) {
+            there = o.reach(plan.folder.trim_matches('/'));
+        }
+        if let Err(e) = there {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            // (Opened again the next time: an rclone that ended is started then.)
+            held = None;
+            out_of_reach = true;
+            storage.report_failed(at, &e);
+            let why = plan.location.remote.hide(&format!("the location: {e}"));
+            let still = night(
+                plan.from_hour,
+                plan.to_hour,
+                &idn_open_protocol::localtime::now(),
+            );
+            let mut st = state.0.lock_ok();
+            let due_now =
+                |j: &JobState| !j.is_done(&key) && j.retry.is_none_or(|t| t <= Instant::now());
+            for js in st.jobs.iter_mut().filter(|j| due_now(j)) {
+                failed(js, &why, now_round.is_some(), still.as_deref(), &key);
+                js.location_failed = true;
+            }
+            storage.retry_at(at, soonest(&st.jobs));
+            continue;
+        }
+        let Some(place) = held.as_ref() else {
             continue;
         };
-        // The remote looked at once a round before any job: a refused sign-in said as
-        // rclone says it, not as whatever each copy would make of it.
-        if remote_ok.as_deref() != Some(key.as_str()) {
-            if let Err(e) = engine.check(work, plan, stop) {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let why = format!("the remote: {e}");
-                let still = night(
-                    plan.from_hour,
-                    plan.to_hour,
-                    &idn_open_protocol::localtime::now(),
-                );
-                let mut st = state.0.lock_ok();
-                let due_now =
-                    |j: &JobState| !j.is_done(&key) && j.retry.is_none_or(|t| t <= Instant::now());
-                for js in st.jobs.iter_mut().filter(|j| due_now(j)) {
-                    let why = plan.remote.hide(&why);
-                    failed(js, &why, now_round.is_some(), still.as_deref(), &key);
-                }
-                continue;
-            }
+        if !looked {
             remote_ok = Some(key.clone());
+            // (Not said to work after a failed job before one succeeded: a place that can be
+            // read but not written to would come and go at every try.)
+            if std::mem::take(&mut out_of_reach) {
+                storage.report_ok(at);
+            }
+            clear_leftovers(place, plan, folders, stop, gate);
         }
         // (Until the copy and its tidying end: no restore begins meanwhile.)
         let Some(copying) = gate.copy() else {
@@ -852,19 +905,44 @@ fn run(
             stamps[i] = s.clone();
             s
         };
-        let result = engine.copy(
-            work,
-            plan,
-            job,
-            &folders[i],
-            &stamp,
-            state,
-            i,
-            stop,
-            now_round.is_some(),
-            gate,
-        );
+        let result = {
+            let _busy = place.sending();
+            copy(
+                &**place,
+                place.limiter(),
+                &|| storage.speed_of(at).limit(),
+                work,
+                plan,
+                job,
+                &folders[i],
+                &stamp,
+                state,
+                i,
+                stop,
+                now_round.is_some(),
+                gate,
+            )
+        };
         let ok = result.is_ok();
+        // Whether what failed is the location: told to its health, not found again in every
+        // job.
+        let blamed = match &result {
+            Ok(_) => {
+                storage.report_ok(at);
+                None
+            }
+            Err(Fail::Failed(e)) => match place.reach("") {
+                Err(gone) => {
+                    out_of_reach = true;
+                    Some(gone)
+                }
+                Ok(()) => crate::restore::place_failed(e).then(|| told(trouble(e), e.to_string())),
+            },
+            Err(_) => None,
+        };
+        if let Some(e) = &blamed {
+            storage.report_failed(at, e);
+        }
         let still = night(
             plan.from_hour,
             plan.to_hour,
@@ -873,9 +951,11 @@ fn run(
         let mut st = state.0.lock_ok();
         let js = &mut st.jobs[i];
         js.running = false;
+        js.held = matches!(result, Err(Fail::Held));
         match result {
             Ok(warning) => {
                 js.last_ok = idn_common::epoch::secs();
+                js.location_failed = false;
                 js.last_error.clear();
                 js.failed_at = 0;
                 if !warning.is_empty() {
@@ -890,6 +970,7 @@ fn run(
             }
             Err(Fail::Hours(warning)) => {
                 js.last_error = "stopped at the end of its hours: goes on the next night".into();
+                js.location_failed = false;
                 js.failed_at = 0;
                 if !warning.is_empty() {
                     idn_open_protocol::log::log(&format!("backup: {}: {warning}", job.name));
@@ -907,147 +988,73 @@ fn run(
             Err(Fail::Failed(e)) => {
                 failed(
                     js,
-                    &plan.remote.hide(&e.to_string()),
+                    &plan.location.remote.hide(&e.to_string()),
                     now_round.is_some(),
                     still.as_deref(),
                     &key,
                 );
+                js.location_failed = blamed.is_some();
             }
         }
+        if blamed.is_some() {
+            storage.retry_at(at, soonest(&st.jobs));
+        }
         drop(st);
-        if engine.gave_up() {
-            // (rclone kept stopping: started afresh for the next. One that stopped once is
-            // started again by its keeper within seconds, as its log says.)
-            let_go(held.take());
-        } else if ok && !stop.load(Ordering::Relaxed) {
-            engine.prune(work, plan, &folders[i], stop, gate);
+        if ok && !stop.load(Ordering::Relaxed) {
+            // `removed` days older than the plan's days deleted.
+            own::prune(
+                &**place,
+                &plan.job_path(&folders[i]),
+                plan.keep_days,
+                &|| stop.load(Ordering::Relaxed) || gate.held(),
+            );
+        } else if !ok {
+            // (Opened again for the next: an rclone that ended for good is started then.)
+            held = None;
+            if blamed.is_some() {
+                remote_ok = None;
+            }
         }
         drop(copying);
     }
-    let_go(held.take());
 }
 
-/// What copies for a round: rclone, or this crate's own code where the destination is a
-/// folder or an S3 store ([`own`]); with its share of the plan's speed.
-enum Engine {
-    Program(Arc<Rclone>, Member),
-    Own {
-        place: Box<dyn Place>,
-        limit: Arc<own::Limiter>,
-        member: Member,
-    },
+/// When the first of `jobs` that waits is tried again (Unix seconds).
+fn soonest(jobs: &[JobState]) -> Option<u64> {
+    jobs.iter().map(|j| j.retry_at).filter(|t| *t > 0).min()
 }
 
-impl Engine {
-    /// The one `plan`'s destination takes, started (rclone's work files in `work`).
-    fn start(work: &Path, plan: &Plan, speed: &Arc<Speed>) -> io::Result<Engine> {
-        match idn_rclone::place::open(&plan.remote)? {
-            Some(place) => {
-                let limit = Arc::new(own::Limiter::new(&speed.limit()));
-                let member = speed.join(&limit);
-                Ok(Engine::Own {
-                    place,
-                    limit,
-                    member,
-                })
-            }
-            None => {
-                let r = Arc::new(Rclone::start_with(&work.join("rclone"), &speed.limit())?);
-                let member = speed.join(&r);
-                Ok(Engine::Program(r, member))
-            }
-        }
+/// What runs cut short left half sent in the location removed, once old enough
+/// ([`own::clear_leftovers`]); a failure is logged, never the copies'. (rclone tidies
+/// what it leaves itself.)
+fn clear_leftovers(
+    place: &Opened,
+    plan: &Plan,
+    folders: &[String],
+    stop: &AtomicBool,
+    gate: &Gate,
+) {
+    if !matches!(plan.location.remote.kind(), "folder" | "s3") {
+        return;
     }
-
-    /// The destination reached and signed in to ([`Place::reach`]); ended early (an error)
-    /// once `stop` is set.
-    fn check(&self, work: &Path, plan: &Plan, stop: &AtomicBool) -> io::Result<()> {
-        let folder = plan.folder.trim_matches('/');
-        match self {
-            Engine::Program(r, _) => reading(r, work, plan, stop).reach(folder),
-            Engine::Own { place, .. } => place.reach(folder),
-        }
-    }
-
-    /// One folder copied ([`copy`], [`copy_own`]): what is to be done about ("" nothing:
-    /// [`JobState::warning`]).
-    #[allow(clippy::too_many_arguments)]
-    fn copy(
-        &self,
-        work: &Path,
-        plan: &Plan,
-        job: &Job,
-        folder: &str,
-        stamp: &str,
-        state: &Shared,
-        i: usize,
-        stop: &AtomicBool,
-        run_now: bool,
-        gate: &Gate,
-    ) -> Result<String, Fail> {
-        match self {
-            Engine::Program(r, member) => copy(
-                r, member, work, plan, job, folder, stamp, state, i, stop, run_now, gate,
-            )
-            .map(|()| String::new()),
-            Engine::Own {
-                place,
-                limit,
-                member,
-            } => copy_own(
-                place.as_ref(),
-                limit,
-                member,
-                work,
-                plan,
-                job,
-                folder,
-                stamp,
-                state,
-                i,
-                stop,
-                run_now,
-                gate,
-            ),
-        }
-    }
-
-    /// Whether its program kept stopping and isn't started again (never, for this
-    /// crate's own code).
-    fn gave_up(&self) -> bool {
-        match self {
-            Engine::Program(r, _) => r.gave_up(),
-            Engine::Own { .. } => false,
-        }
-    }
-
-    /// `removed` days older than the plan's days deleted.
-    fn prune(&self, work: &Path, plan: &Plan, folder: &str, stop: &AtomicBool, gate: &Gate) {
-        let tidy = |place: &dyn Place| {
-            own::prune(place, &plan.job_path(folder), plan.keep_days, &|| {
-                stop.load(Ordering::Relaxed) || gate.held()
-            })
-        };
-        match self {
-            Engine::Program(r, _) => tidy(&reading(r, work, plan, stop)),
-            Engine::Own { place, .. } => tidy(place.as_ref()),
-        }
-    }
-}
-
-/// The destination of `plan` as `r` reaches it, for what isn't rclone's own sync.
-fn reading<'a>(r: &'a Rclone, work: &Path, plan: &Plan, stop: &'a AtomicBool) -> RclonePlace<'a> {
-    RclonePlace::new(r, &plan.remote, &work.join("reading"), stop)
-}
-
-/// A round's engine let go of: no longer sharing the speed, its rclone stopped.
-fn let_go(engine: Option<Engine>) {
-    match engine {
-        Some(Engine::Program(r, member)) => {
-            drop(member);
-            r.halt();
-        }
-        Some(Engine::Own { .. }) | None => {}
+    let own: Vec<String> = folders.iter().map(|f| plan.job_path(f)).collect();
+    let hours = u64::from(plan.leftover_hours);
+    let cleared = own::clear_leftovers(
+        &**place,
+        plan.folder.trim_matches('/'),
+        &own,
+        idn_common::epoch::secs().saturating_sub(hours * 3600),
+        &|| stop.load(Ordering::Relaxed) || gate.held(),
+    );
+    match cleared {
+        Ok(0) => {}
+        Ok(n) => idn_open_protocol::log::log(&format!(
+            "backup: {n} half-sent files of runs cut short removed from the location"
+        )),
+        Err(e) => idn_open_protocol::log::log(&format!(
+            "backup: half-sent files in the location: {}",
+            plan.location.remote.hide(&e.to_string())
+        )),
     }
 }
 
@@ -1058,7 +1065,9 @@ fn sent_file(work: &Path, remote: &Remote, base: &str) -> PathBuf {
         .join(format!("{}.json", copy_id(remote, base)))
 }
 
-/// The copy at `base` of `remote`, told apart from every other (no sign-in in it).
+/// The copy at `base` of `remote`, told apart from every other (no sign-in in it): by what
+/// the place is, not by the location's id or name, so the same place entered again goes on
+/// with what is remembered of it.
 fn copy_id(remote: &Remote, base: &str) -> String {
     let id =
         idn_open_protocol::hash::sha256_hex(format!("{}\n{base}", remote.public_json()).as_bytes());
@@ -1081,14 +1090,14 @@ fn readable(dir: &Path) -> Result<(), Fail> {
     }
 }
 
-/// One folder copied by this crate's own code ([`own::sync`]), until done, failed,
-/// stopped or out of its hours; busy (`member`'s share of the speed) meanwhile. What it
-/// passed over is the warning it ends with ("" nothing).
+/// One folder copied ([`own::sync`]), until done, failed, stopped or out of its hours.
+/// `cap`: the location's limit now, for people. What it passed over is the warning it ends
+/// with ("" nothing).
 #[allow(clippy::too_many_arguments)]
-fn copy_own(
+fn copy(
     place: &dyn Place,
     limit: &own::Limiter,
-    member: &Member,
+    cap: &dyn Fn() -> String,
     work: &Path,
     plan: &Plan,
     job: &Job,
@@ -1101,8 +1110,8 @@ fn copy_own(
     gate: &Gate,
 ) -> Result<String, Fail> {
     readable(&job.source)?;
-    plan.remote.mounted().map_err(Fail::Failed)?;
-    let _busy = member.busy();
+    let remote = &plan.location.remote;
+    remote.mounted().map_err(Fail::Failed)?;
     {
         let mut st = state.0.lock_ok();
         let js = &mut st.jobs[i];
@@ -1113,7 +1122,7 @@ fn copy_own(
     }
     let base = plan.job_path(folder);
     let filter = own::Filter::new(&job.exclude);
-    let mut sent = own::Sent::load(&sent_file(work, &plan.remote, &base));
+    let mut sent = own::Sent::load(&sent_file(work, remote, &base));
     // Why it was ended at a look, and the file on its way then.
     let mut why: Option<Fail> = None;
     let mut slow_look = Instant::now();
@@ -1151,7 +1160,7 @@ fn copy_own(
             slow_look = Instant::now();
             // A folder on a share that dropped since the copy began: stopped before
             // more lands on the disk under it.
-            if let Err(e) = plan.remote.mounted() {
+            if let Err(e) = remote.mounted() {
                 why = Some(Fail::Failed(e));
                 return true;
             }
@@ -1174,7 +1183,7 @@ fn copy_own(
                                     speed: *speed,
                                 },
                                 plan,
-                                &member.limit(),
+                                &cap(),
                             )
                         })
                         .unwrap_or_default(),
@@ -1193,6 +1202,8 @@ fn copy_own(
             Some(Fail::Hours(cut)) if cut.is_empty() => Fail::Hours(skipped),
             other => other.unwrap_or(Fail::Stopped),
         }),
+        // (A listing ended by the stop.)
+        Err(own::End::Failed(_)) if stop.load(Ordering::Relaxed) => Err(Fail::Stopped),
         Err(own::End::Failed(e)) => Err(Fail::Failed(e)),
     }
 }
@@ -1267,176 +1278,12 @@ fn rest(state: &Shared, d: Duration, now_seen: u64, signal_seen: u64) {
     let _ = state.1.wait_timeout(st, d);
 }
 
-/// One folder copied, until done, failed, stopped or out of its hours; its rclone busy
-/// (`member`'s share of the speed) meanwhile. The copy is listed first: rclone's own sync
-/// would move all of it away for a folder whose disk isn't there ([`own::hold_back`]).
-#[allow(clippy::too_many_arguments)]
-fn copy(
-    r: &Rclone,
-    member: &Member,
-    work: &Path,
-    plan: &Plan,
-    job: &Job,
-    folder: &str,
-    stamp: &str,
-    state: &Shared,
-    i: usize,
-    stop: &AtomicBool,
-    run_now: bool,
-    gate: &Gate,
-) -> Result<(), Fail> {
-    readable(&job.source)?;
-    // A folder on a share that isn't mounted: no copy is started (one tried again after
-    // the share dropped wrote onto the disk under it until the first look found out).
-    plan.remote.mounted().map_err(Fail::Failed)?;
-    {
-        let mut st = state.0.lock_ok();
-        let js = &mut st.jobs[i];
-        js.running = true;
-        js.bytes = 0;
-        js.files = 0;
-        js.retry_at = 0;
-    }
-    own::hold_back(
-        &reading(r, work, plan, stop),
-        &job.source,
-        &own::Filter::new(&job.exclude),
-        &plan.job_path(folder),
-        plan.hold_back_percent,
-    )
-    .map_err(|e| {
-        if stop.load(Ordering::Relaxed) {
-            Fail::Stopped
-        } else {
-            Fail::Failed(e)
-        }
-    })?;
-    // (Its share of the speed given before it starts.)
-    let _busy = member.busy();
-    let started = r.call("sync/sync", &sync_params(plan, job, folder, stamp))?;
-    let id = started["jobid"].as_u64().ok_or_else(|| {
-        Fail::Failed(io::Error::other(format!(
-            "rclone didn't start the copy: {started}"
-        )))
-    })?;
-    let group = format!("job/{id}");
-    // The largest file on its way at the last look.
-    let mut flight: Option<InFlight> = None;
-    loop {
-        if !wait_unless_stopped(LOOK, stop) {
-            let _ = r.call("job/stop", &json!({ "jobid": id }));
-            return Err(Fail::Stopped);
-        }
-        if gate.held() {
-            let _ = r.call("job/stop", &json!({ "jobid": id }));
-            let _ = r.call("core/stats-delete", &json!({ "group": group }));
-            return Err(Fail::Held);
-        }
-        // A folder on a share that dropped since the copy began: stopped at this look,
-        // before more lands on the disk under it.
-        if let Err(e) = plan.remote.mounted() {
-            let _ = r.call("job/stop", &json!({ "jobid": id }));
-            let _ = r.call("core/stats-delete", &json!({ "group": group }));
-            return Err(Fail::Failed(e));
-        }
-        let s = r.call("job/status", &json!({ "jobid": id }))?;
-        let finished = s["finished"] == true;
-        if let Some((bytes, files, f)) = sent(r, &group, finished) {
-            flight = f;
-            let mut st = state.0.lock_ok();
-            st.jobs[i].bytes = bytes;
-            st.jobs[i].files = files;
-        }
-        if finished {
-            let _ = r.call("core/stats-delete", &json!({ "group": group }));
-            return if s["success"] == true {
-                Ok(())
-            } else {
-                Err(Fail::Failed(io::Error::other(crate::rc::hidden(
-                    s["error"].as_str().unwrap_or("failed"),
-                ))))
-            };
-        }
-        let out_of_hours = !run_now
-            && night(
-                plan.from_hour,
-                plan.to_hour,
-                &idn_open_protocol::localtime::now(),
-            )
-            .is_none();
-        if stop.load(Ordering::Relaxed) || out_of_hours {
-            let _ = r.call("job/stop", &json!({ "jobid": id }));
-            return Err(if out_of_hours {
-                Fail::Hours(
-                    flight
-                        .map(|f| cut_warning(&f, plan, &member.limit()))
-                        .unwrap_or_default(),
-                )
-            } else {
-                Fail::Stopped
-            });
-        }
-    }
-}
-
-/// rclone's `sync/sync` of a job into its folder's `current`, what it replaces or removes
-/// moved to `removed/STAMP` (`YYYY-MM-DD/HHMMSS`).
-fn sync_params(plan: &Plan, job: &Job, folder: &str, stamp: &str) -> Value {
-    let base = plan.job_path(folder);
-    json!({
-        "srcFs": job.source.to_string_lossy(),
-        "dstFs": plan.remote.fs(&format!("{base}/current")),
-        "_async": true,
-        "_config": {"BackupDir": plan.remote.fs(&format!("{base}/removed/{stamp}"))},
-        "_filter": {"ExcludeRule": job.exclude},
-    })
-}
-
-/// What a copy (rclone's stats `group`) has sent so far: bytes, files whole
-/// (`transfers`), and the largest file on its way. At its end, when rclone counted bytes
-/// but no file, the files are counted from its list of finished transfers.
-fn sent(r: &Rclone, group: &str, end: bool) -> Option<(u64, u64, Option<InFlight>)> {
-    let s = r.call("core/stats", &json!({ "group": group })).ok()?;
-    let (bytes, mut files) = stats_counts(&s);
-    if end
-        && files == 0
-        && bytes > 0
-        && let Ok(t) = r.call("core/transferred", &json!({ "group": group }))
-    {
-        files = transferred_files(&t);
-    }
-    Some((bytes, files, in_flight(&s)))
-}
-
 /// A file on its way: its name, size and the speed it goes at (bytes a second).
 #[derive(Debug, Clone, PartialEq)]
 struct InFlight {
     name: String,
     size: u64,
     speed: f64,
-}
-
-/// The largest file on its way, from rclone's `core/stats` answer (`transferring`, where
-/// rclone gives each one's size and speed; the group's speed where a file has none).
-fn in_flight(s: &Value) -> Option<InFlight> {
-    let group_speed = s["speed"].as_f64().unwrap_or(0.0);
-    s["transferring"]
-        .as_array()?
-        .iter()
-        .filter_map(|t| {
-            let size = t["size"].as_u64().filter(|n| *n > 0)?;
-            let speed = [&t["speed"], &t["speedAvg"]]
-                .into_iter()
-                .filter_map(Value::as_f64)
-                .find(|v| *v > 0.0)
-                .unwrap_or(group_speed);
-            Some(InFlight {
-                name: t["name"].as_str().unwrap_or("").to_owned(),
-                size,
-                speed,
-            })
-        })
-        .max_by_key(|f| f.size)
 }
 
 /// How long the plan's hours last, in seconds (the same hour from and to: all day).
@@ -1466,9 +1313,9 @@ fn size_text(b: f64) -> String {
     }
 }
 
-/// What a file cut off at the end of the hours leaves to be done about: rclone sends a
-/// cut-off file again whole, so one larger than the hours hold at the speed it took (the
-/// plan's cap `limit` now) never arrives.
+/// What a file cut off at the end of the hours leaves to be done about: a
+/// cut-off file is sent again whole, so one larger than the hours hold at the speed it took (the
+/// location's cap `limit` now) never arrives.
 fn cut_warning(f: &InFlight, plan: &Plan, limit: &str) -> String {
     let name = if f.name.is_empty() {
         String::new()
@@ -1497,31 +1344,6 @@ fn cut_warning(f: &InFlight, plan: &Plan, limit: &str) -> String {
              next time"
         )
     }
-}
-
-/// Bytes and files sent, from rclone's `core/stats` answer.
-fn stats_counts(s: &Value) -> (u64, u64) {
-    (
-        s["bytes"].as_u64().unwrap_or(0),
-        s["transfers"].as_u64().unwrap_or(0),
-    )
-}
-
-/// Files sent whole, from rclone's `core/transferred` answer: those transferred (not only
-/// checked or deleted) without an error.
-fn transferred_files(t: &Value) -> u64 {
-    t["transferred"]
-        .as_array()
-        .map(|l| {
-            l.iter()
-                .filter(|x| {
-                    x["checked"] != true
-                        && x["error"].as_str().unwrap_or("").is_empty()
-                        && matches!(x["what"].as_str(), None | Some("transferring"))
-                })
-                .count() as u64
-        })
-        .unwrap_or(0)
 }
 
 /// `YYYY-MM-DD` as days since 1970-01-01.

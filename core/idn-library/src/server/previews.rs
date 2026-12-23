@@ -309,14 +309,25 @@ impl LibraryServer {
     }
 
     /// [`kinds::THUMB`] for a library that makes its thumbnails here: the JPEG of an item
-    /// whose file is here.
+    /// whose file is here. While a program is missing, an item waiting for its thumbnail is
+    /// answered with that program named.
     pub(super) fn thumb_answer(&self, id: &str) -> Result<Vec<u8>, String> {
         // (An archived item's thumbnail too: it stays in the library.)
         if self.path_of(id).is_none() && !self.is_archived(id) {
             return Err("no such item".into());
         }
-        let file = self.thumbnail_file(id).ok_or("no thumbnail")?;
-        std::fs::read(file).map_err(|_| "no thumbnail".to_owned())
+        if let Some(b) = self.thumbnail_file(id).and_then(|p| std::fs::read(p).ok()) {
+            return Ok(b);
+        }
+        let decided = |f: &BTreeMap<String, (u64, u64, Value)>| {
+            f.get(id).is_some_and(|(_, _, f)| !f["thumb"].is_null())
+        };
+        match self.thumbnail_maker() {
+            Some(Err(why)) if !decided(&self.known.facts.lock_ok()) => {
+                Err(format!("{}: {why}", make::NO_THUMB))
+            }
+            _ => Err(make::NO_THUMB.into()),
+        }
     }
 
     /// Serves play links to this library's items, its recordings' files and its preview

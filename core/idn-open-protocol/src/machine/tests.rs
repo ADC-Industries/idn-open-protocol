@@ -56,6 +56,8 @@ fn picture(seq: u64) -> Shared {
                 data: vec![129; 32 * 36],
             },
         ],
+        precise: None,
+        high_precision: false,
         metadata: Some("<x/>".into()),
         gpu: None,
         gpu_only: false,
@@ -139,7 +141,7 @@ fn a_picture_filled_in_place_reads_as_one_put() {
         true
     });
     assert!(ok);
-    assert_eq!(get_picture(&ring, 9), Some(want));
+    assert_eq!(get_picture(&ring, 9, false), Some(want));
     // A filler that couldn't: not written.
     assert!(!put_picture_filled(&ring, 10, &sizes.parts(), |_| false));
 }
@@ -165,7 +167,7 @@ fn a_picture_goes_from_the_ring_to_the_gpu() {
     }
     assert!(put_picture(&ring, 5, &p.parts()));
     let mut up = crate::gpu::Uploads::new(&hand);
-    let (got, g) = get_picture_gpu(&ring, 5, &mut up, None).unwrap();
+    let (got, g) = get_picture_gpu(&ring, 5, &mut up, None, false).unwrap();
     let g = g.expect("uploaded");
     assert!(got.planes.iter().all(|p| p.data.is_empty()));
     assert_eq!((got.planes[1].width, got.planes[1].height), (32, 36));
@@ -183,7 +185,7 @@ fn a_picture_goes_from_the_ring_to_the_gpu() {
             .iter_mut()
             .for_each(|b| *b = (seq * 9) as u8);
         assert!(put_picture(&ring, seq, &q.parts()));
-        let (_, g) = get_picture_gpu(&ring, seq, &mut up, None).unwrap();
+        let (_, g) = get_picture_gpu(&ring, seq, &mut up, None, false).unwrap();
         let back = g.unwrap().read_planes(&hand).unwrap();
         assert_eq!(back[0], q.planes[0].data, "picture {seq}");
         assert_eq!(back[2], q.planes[2].data, "picture {seq}");
@@ -206,7 +208,7 @@ fn a_picture_goes_from_the_ring_to_the_gpu() {
                 .enumerate()
                 .for_each(|(i, b)| *b = (i % 199) as u8);
             assert!(put_picture(&ring, 20, &q.parts()));
-            let (got, g) = get_picture_gpu(&ring, 20, &mut up, Some(host)).unwrap();
+            let (got, g) = get_picture_gpu(&ring, 20, &mut up, Some(host), false).unwrap();
             assert!(got.planes.iter().all(|p| p.data.is_empty()));
             let back = g.unwrap().read_planes(&hand).unwrap();
             for (b, want) in back.iter().zip(&q.planes) {
@@ -217,11 +219,11 @@ fn a_picture_goes_from_the_ring_to_the_gpu() {
     }
     drop(host);
     // Gone from its slot: none.
-    assert!(get_picture_gpu(&ring, 5 + PIC_SLOTS as u64, &mut up, None).is_none());
+    assert!(get_picture_gpu(&ring, 5 + PIC_SLOTS as u64, &mut up, None, false).is_none());
     // In the source's GPU ring too: its samples here, nothing uploaded.
     p.gpu = Some((0, 1));
     assert!(put_picture(&ring, 6, &p.parts()));
-    let (got, g) = get_picture_gpu(&ring, 6, &mut up, None).unwrap();
+    let (got, g) = get_picture_gpu(&ring, 6, &mut up, None, false).unwrap();
     assert!(g.is_none());
     assert_eq!(got.planes[0].data, p.planes[0].data);
 }
@@ -239,7 +241,7 @@ fn a_picture_on_the_gpu_only_keeps_its_sizes_not_its_samples() {
     p.gpu = Some((2, 41));
     p.gpu_only = true;
     assert!(put_picture(&ring, 7, &p.parts()));
-    let got = get_picture(&ring, 7).unwrap();
+    let got = get_picture(&ring, 7, false).unwrap();
     assert_eq!(got.gpu, Some((2, 41)));
     assert!(got.gpu_only);
     assert_eq!(got.planes.len(), 3);
@@ -249,7 +251,7 @@ fn a_picture_on_the_gpu_only_keeps_its_sizes_not_its_samples() {
     // In both: the samples too.
     p.gpu_only = false;
     assert!(put_picture(&ring, 8, &p.parts()));
-    let got = get_picture(&ring, 8).unwrap();
+    let got = get_picture(&ring, 8, false).unwrap();
     assert_eq!((got.gpu, got.gpu_only), (Some((2, 41)), false));
     assert_eq!(got.planes[0].data, picture(7).planes[0].data);
     // The GPU slots' stamps are in the control page.
@@ -269,20 +271,55 @@ fn a_picture_whose_planes_dont_match_its_fourcc_is_refused() {
         p.height = 18;
     }
     assert!(put_picture(&w, 1, &wide.parts()));
-    assert_eq!(get_picture(&w, 1), None);
+    assert_eq!(get_picture(&w, 1, false), None);
     // SHQ2 with its chroma planes missing.
     let mut short = picture(2);
     short.planes.truncate(1);
     assert!(put_picture(&w, 2, &short.parts()));
-    assert_eq!(get_picture(&w, 2), None);
+    assert_eq!(get_picture(&w, 2, false), None);
     // SHQ7 without its alpha plane.
     let mut alpha = picture(3);
     alpha.fourcc = Fourcc::Shq7;
     assert!(put_picture(&w, 3, &alpha.parts()));
-    assert_eq!(get_picture(&w, 3), None);
+    assert_eq!(get_picture(&w, 3, false), None);
     // As its fourcc says: read.
     assert!(put_picture(&w, 4, &picture(4).parts()));
-    assert_eq!(get_picture(&w, 4), Some(picture(4)));
+    assert_eq!(get_picture(&w, 4, false), Some(picture(4)));
+}
+
+/// A picture above 8 bits: its 16-bit planes go beside the 8-bit ones, and come out only
+/// for a reader that asks for them; either is told that the source has them.
+#[test]
+fn sixteen_bit_planes_come_out_for_a_reader_that_asks() {
+    let mut p = picture(1);
+    let sixteen: Vec<Plane16> = p
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(k, p)| Plane16 {
+            width: p.width,
+            height: p.height,
+            data: (0..p.data.len()).map(|i| (k * 20_000 + i) as u16).collect(),
+        })
+        .collect();
+    p.precise = Some(sixteen.clone());
+    p.high_precision = true;
+    let need = picture_bytes(&p.planes, Some("<x/>")) + precise_bytes(&sixteen);
+    let ring = Ring::create("idn-test-h", need, PIC_SLOTS).unwrap();
+    assert!(put_picture(&ring, 1, &p.parts()));
+    assert_eq!(get_picture(&ring, 1, true), Some(p.clone()));
+    let eight = Shared {
+        precise: None,
+        ..p.clone()
+    };
+    assert_eq!(get_picture(&ring, 1, false), Some(eight.clone()));
+    // Only the 8-bit planes put in: said to be from more than 8 bits, with none here.
+    assert!(put_picture(&ring, 2, &eight.parts()));
+    assert_eq!(get_picture(&ring, 2, true), Some(eight.clone()));
+    // Of other sizes than the 8-bit ones: left out.
+    p.precise.as_mut().unwrap()[1].width = 16;
+    assert!(put_picture(&ring, 3, &p.parts()));
+    assert_eq!(get_picture(&ring, 3, true), Some(eight));
 }
 
 #[test]
@@ -292,17 +329,17 @@ fn pictures_go_round_the_ring_and_old_ones_are_gone() {
     let r = Ring::open(w.name(), w.slot_bytes(), PIC_SLOTS, w.region.namespace()).unwrap();
     for seq in 1..=6u64 {
         assert!(put_picture(&w, seq, &picture(seq).parts()));
-        assert_eq!(get_picture(&r, seq), Some(picture(seq)));
+        assert_eq!(get_picture(&r, seq, false), Some(picture(seq)));
     }
     // Six written into four slots: 1 and 2 are written over.
-    assert_eq!(get_picture(&r, 2), None);
-    assert_eq!(get_picture(&r, 3), Some(picture(3)));
+    assert_eq!(get_picture(&r, 2, false), None);
+    assert_eq!(get_picture(&r, 3, false), Some(picture(3)));
     // Too big for its slot: refused, nothing written.
     let mut big = picture(7);
     big.planes[0].data = vec![0; w.slot_bytes()];
     big.planes[0].height = w.slot_bytes() / 64;
     assert!(!put_picture(&w, 7, &big.parts()));
-    assert_eq!(get_picture(&r, 7), None);
+    assert_eq!(get_picture(&r, 7, false), None);
     assert!(is_this_machine("127.0.0.1".parse().unwrap()));
     assert!(!is_this_machine("203.0.113.9".parse().unwrap()));
 }

@@ -20,11 +20,13 @@ impl Console {
         let snapshot = snapshot_json(sh, &s);
         let settings = settings_json(&s);
         // Recording and soundcheck (§M.13): with each channel kept live by its input.
+        // (Made with the recorder let go: the clock takes it every block.)
         let record = sh
             .recorder
             .lock_ok()
             .as_ref()
-            .map(crate::record::Recorder::status);
+            .map(crate::record::Recorder::status_later);
+        let record = record.map(|made| made());
         let soundcheck = soundcheck_json(sh, &s);
         let afv = {
             let a = sh.afv.lock_ok().clone();
@@ -353,24 +355,23 @@ fn settings_json(s: &Settings) -> Value {
 
 /// The virtual soundcheck's status, with each channel kept live by its input.
 fn soundcheck_json(sh: &Shared, s: &Settings) -> Option<Value> {
-    sh.soundcheck.lock_ok().as_ref().map(|sc| {
-        let live = sh.live.lock_ok();
-        let mut v = sc.status();
-        v["live"] = json!(
-            s.channels
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    c.source
-                        .unwrap_or(i + 1)
-                        .checked_sub(1)
-                        .and_then(|k| live.get(k).copied())
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>()
-        );
-        v
-    })
+    // (The soundcheck let go before the rest is made: the clock takes it every block.)
+    let mut v = sh.soundcheck.lock_ok().as_ref().map(crate::record::Soundcheck::status)?;
+    let live = sh.live.lock_ok().clone();
+    v["live"] = json!(
+        s.channels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                c.source
+                    .unwrap_or(i + 1)
+                    .checked_sub(1)
+                    .and_then(|k| live.get(k).copied())
+                    .unwrap_or(false)
+            })
+            .collect::<Vec<_>>()
+    );
+    Some(v)
 }
 
 /// The snapshots that hold the IEM mixes too.

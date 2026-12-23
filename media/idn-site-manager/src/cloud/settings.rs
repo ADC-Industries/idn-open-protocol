@@ -1,22 +1,20 @@
 //! The cloud backup's settings as kept ([`CLOUD_FILE`]), the plan they make ([`Planned`])
-//! and each machine's folder in the remote ([`folder_for`]).
+//! and each machine's folder in the storage location ([`folder_for`]).
 
 use super::*;
 
 /// The settings' file in the Site Manager's folder.
 pub(super) const CLOUD_FILE: &str = "cloud-backup.json";
-/// What is asked of a person when the kept sign-in can't be opened here.
-pub(super) const SIGN_IN_AGAIN: &str = "the sign-in can't be opened here: set the remote again";
-/// Refused with no remote set.
-pub(super) const NO_REMOTE: &str =
-    "no remote set (cloud_backup's remote, or a Google Drive sign-in)";
+/// Refused with no location set.
+pub(super) const NO_LOCATION: &str =
+    "no storage location set (cloud_backup's location: one of storage.locations)";
 
 /// The settings as kept.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Settings {
     pub on: bool,
-    /// The remote's sign-in sealed ([`Sealed`]); "" none yet.
-    pub sealed: String,
+    /// The storage location copies go to, by its id; "" none yet.
+    pub location: String,
     /// The plan's other parts but whose it is.
     pub rules: Rules,
     /// What is copied, here and on the machines.
@@ -33,7 +31,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             on: false,
-            sealed: String::new(),
+            location: String::new(),
             rules: Rules::default(),
             parts: Parts::default(),
             overdue_days: watch::OVERDUE_DAYS,
@@ -44,7 +42,7 @@ impl Default for Settings {
 
 impl Settings {
     fn to_json(&self) -> Value {
-        let mut v = json!({"on": self.on, "sealed": self.sealed,
+        let mut v = json!({"on": self.on, "location": self.location,
             "overdue_days": self.overdue_days, "machines": self.machines});
         self.rules.put(&mut v);
         self.parts.put(&mut v);
@@ -54,7 +52,7 @@ impl Settings {
     pub(super) fn from_json(v: &Value) -> Settings {
         Settings {
             on: v["on"] == true,
-            sealed: v["sealed"].as_str().unwrap_or("").to_owned(),
+            location: v["location"].as_str().unwrap_or("").to_owned(),
             rules: Rules::kept(v),
             parts: Parts::kept(v),
             overdue_days: idn_cloud::rules::number(v, "overdue_days", 0, watch::OVERDUE_DAYS_MOST)
@@ -73,9 +71,9 @@ impl Settings {
         }
     }
 
-    /// The plan for the machine whose folder is `machine`, its `remote` opened (no jobs).
-    pub(super) fn plan(&self, remote: Remote, machine: String) -> Plan {
-        Plan::of(&self.rules, remote, machine)
+    /// The plan for the machine whose folder is `machine`, to `location` (no jobs).
+    pub(super) fn plan(&self, location: Location, machine: String) -> Plan {
+        Plan::of(&self.rules, location, machine)
     }
 }
 
@@ -126,8 +124,9 @@ pub(super) enum Planned {
     /// The backup is off.
     Off,
     On(Box<Plan>),
-    /// On, but the remote's sign-in can't be opened here, and why: nothing can be copied
-    /// from here nor a plan sent, and none is taken back either.
+    /// On, but its storage location can't be used here (gone from the list, or its sign-in
+    /// can't be opened), and why: nothing can be copied from here nor a plan sent, and none
+    /// is taken back either.
     Broken(String),
 }
 
@@ -144,44 +143,6 @@ impl Planned {
             Planned::Broken(why) => Some(why),
             _ => None,
         }
-    }
-}
-
-/// A sign-in as last opened: what it was opened from (its sealed text, and when the key's
-/// file was written) and what came of it.
-type OpenedAs = (
-    String,
-    Option<std::time::SystemTime>,
-    Result<Remote, String>,
-);
-
-/// The last sign-in opened: opened again only once it, or the key, changes (the machines
-/// are looked at every few seconds).
-#[derive(Default)]
-pub(super) struct Opened(Mutex<Option<OpenedAs>>);
-
-impl Opened {
-    fn open(&self, dir: &Path, sealed: &str) -> Result<Remote, String> {
-        let key = std::fs::metadata(dir.join(idn_cloud::sealed::KEY_FILE))
-            .and_then(|m| m.modified())
-            .ok();
-        let mut last = self.0.lock_ok();
-        if let Some((s, k, r)) = last.as_ref()
-            && s == sealed
-            && *k == key
-        {
-            return r.clone();
-        }
-        let r = Sealed::new(dir)
-            .map_err(|e| format!("this machine's key: {e}"))
-            .and_then(|s| s.open(sealed).map_err(|e| e.to_string()))
-            .and_then(|plain| {
-                let v: Value = serde_json::from_slice(&plain)
-                    .map_err(|_| "its sealed part isn't a remote".to_owned())?;
-                Remote::from_json(&v)
-            });
-        *last = Some((sealed.to_owned(), key, r.clone()));
-        r
     }
 }
 
@@ -213,12 +174,34 @@ impl State {
         s
     }
 
-    /// The remote, its sign-in opened; `None` when none is set.
-    pub(super) fn remote_of(&self, s: &Settings) -> Result<Option<Remote>, String> {
-        if s.sealed.is_empty() {
+    /// The storage location copies go to, with its sign-in; `None` when none is set.
+    pub(super) fn location_of(&self, s: &Settings) -> Result<Option<Location>, String> {
+        if s.location.is_empty() {
             return Ok(None);
         }
-        self.cloud.opened.open(&self.dir, &s.sealed).map(Some)
+        let all = self.storage.here.locations();
+        all.get(&s.location).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// Whether machine `fp` copies to the location of `s`: one location is every machine's,
+    /// another one's own (a folder of its disk). This Site Manager goes by the site's
+    /// fingerprint here.
+    pub(super) fn copies_to(&self, s: &Settings, fp: &str) -> bool {
+        let machine = match fp == self.authority.ca_fingerprint() {
+            true => SITE_MANAGER,
+            false => fp,
+        };
+        let listed = self.storage.here.locations().listed(&s.location);
+        listed.is_none_or(|l| match &l.scope {
+            Scope::Site => true,
+            Scope::Machine(m) => m == machine,
+        })
+    }
+
+    /// The location the settings name said to be in use ([`idn_storage::Storage::set_use`]),
+    /// also while the backup is off: it is what they would copy to.
+    pub(super) fn cloud_uses(&self, s: &Settings) {
+        self.storage.here.set_use(USE, Some(&s.location));
     }
 
     /// This Site Manager's own folder: kept under the site's fingerprint, else made from
@@ -235,25 +218,25 @@ impl State {
         if !s.on {
             return Planned::Off;
         }
-        match self.remote_of(s) {
-            Ok(Some(remote)) => Planned::On(Box::new(s.plan(remote, self.own_folder(s)))),
-            Ok(None) => Planned::Broken("no remote is set".into()),
+        match self.location_of(s) {
+            Ok(Some(l)) => Planned::On(Box::new(s.plan(l, self.own_folder(s)))),
+            Ok(None) => Planned::Broken(NO_LOCATION.into()),
             Err(e) => Planned::Broken(e),
         }
     }
 
     /// The fields of `v` changed in `s`, checked ([`State::cloud_backup`]).
     pub(super) fn cloud_change(&self, s: &mut Settings, v: &Value) -> Result<(), String> {
-        if !v["remote"].is_null() {
-            let r = Remote::from_json(&v["remote"])?;
-            if let Remote::Folder { path, .. } = &r
-                && !Path::new(path).is_absolute()
-            {
-                return Err("remote: a folder's full path".into());
+        if !v["location"].is_null() {
+            let id = v["location"].as_str().ok_or("location: its id")?.trim();
+            if !id.is_empty() {
+                let known = self.storage.here.locations().get(id);
+                known.map_err(|e| format!("location: {e}"))?;
             }
-            s.sealed = Sealed::new(&self.dir)
-                .map_err(|e| format!("this machine's key: {e}"))?
-                .seal(r.to_json().to_string().as_bytes());
+            s.location = id.to_owned();
+            if id.is_empty() && s.on && v["on"].is_null() {
+                return Err("location: needed while the backup is on".into());
+            }
         }
         s.rules.change(v)?;
         s.parts.change(v)?;
@@ -263,16 +246,18 @@ impl State {
         match &v["on"] {
             Value::Null => {}
             Value::Bool(on) => {
-                if *on && s.sealed.is_empty() {
-                    return Err("where to first (remote, or a Google Drive sign-in)".into());
+                if *on && s.location.is_empty() {
+                    return Err(NO_LOCATION.into());
                 }
                 s.on = *on;
             }
             _ => return Err("on: true or false".into()),
         }
-        // (A plan the machines will be sent: its sign-in opens here.)
-        if s.on && self.plan_of(s).plan().is_none() {
-            return Err(SIGN_IN_AGAIN.into());
+        // (A plan the machines will be sent: its location can be used here.)
+        if s.on
+            && let Planned::Broken(why) = self.plan_of(s)
+        {
+            return Err(format!("location: {why}"));
         }
         Ok(())
     }
@@ -306,7 +291,7 @@ mod tests {
         assert_eq!(Settings::from_json(&json!({})), Settings::default());
         let s = Settings {
             on: true,
-            sealed: "x".into(),
+            location: "loc-1".into(),
             rules: Rules {
                 hold_back_percent: 0,
                 keep_days: 7,
@@ -321,25 +306,5 @@ mod tests {
             machines: [("ab".to_owned(), "Stage PC (ab)".to_owned())].into(),
         };
         assert_eq!(Settings::from_json(&s.to_json()), s);
-    }
-
-    /// A sign-in is opened once, and again when it or this machine's key changes.
-    #[test]
-    fn a_sign_in_is_opened_again_when_its_key_changes() {
-        let d = idn_common::testing::TempDir::new("idn-sm-cloud-opened");
-        let remote = json!({"kind": "folder", "path": "/mnt/nas"});
-        let sealed = Sealed::new(d.path())
-            .unwrap()
-            .seal(remote.to_string().as_bytes());
-        let o = Opened::default();
-        for _ in 0..2 {
-            assert_eq!(
-                o.open(d.path(), &sealed).unwrap().to_json()["path"],
-                "/mnt/nas"
-            );
-        }
-        std::fs::remove_file(d.join(idn_cloud::sealed::KEY_FILE)).unwrap();
-        assert!(o.open(d.path(), &sealed).is_err());
-        assert!(o.open(d.path(), &sealed).is_err());
     }
 }

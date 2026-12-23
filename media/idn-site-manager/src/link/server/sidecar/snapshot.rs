@@ -17,19 +17,14 @@ const MANIFEST: &str = "snapshot.json";
 const VOICE_DIR: &str = "voice";
 const VOICE_STORE: &str = "voice.redb";
 
-/// Files never copied (`depth` 0: the state folder's own entries): the MQTT broker's
-/// database (its sessions; the sidecar has none), the database (copied by its tables),
-/// Voice's open database when `voice_open` (copied by its tables too), databases moved
-/// into Postgres (`*.redb.moved`), and files being written or set aside.
-fn skipped(name: &str, depth: usize, voice_open: bool) -> bool {
-    name == "site.redb"
-        || (voice_open && depth == 1 && name == VOICE_STORE)
-        || name == "mqtt.redb"
-        || name.ends_with(".redb.moved")
-        || name.ends_with(".tmp")
-        || name.ends_with(".part")
-        || name.contains(".bad-")
-        || name.starts_with(".partial")
+/// What is never copied as a file, by its path in the state folder: the database and,
+/// when `voice_open`, Voice's (each copied by its tables); files being written or set
+/// aside, and this machine's own keys and work folders
+/// ([`idn_open_protocol::state_table::not_in_snapshot`]).
+fn skipped(rel: &str, voice_open: bool) -> bool {
+    rel == "site.redb"
+        || (voice_open && rel.strip_prefix(VOICE_DIR) == Some("/voice.redb"))
+        || idn_open_protocol::state_table::not_in_snapshot(rel)
 }
 
 impl SiteManager {
@@ -133,7 +128,7 @@ impl SiteManager {
         let (mut files, mut bytes) = snap::copy_dir(
             data,
             out,
-            &|n: &str, depth: usize| skipped(n, depth, voice_open),
+            &|rel: &str| skipped(rel, voice_open),
             log_name.as_deref(),
         )?;
         if let Some(v) = voice {
@@ -282,19 +277,13 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
         }
         snap::empty_dir(data)?;
     }
-    // The database too at the top (the snapshot's own copy, made by the snapshot), not the
-    // manifest; below, what a snapshot never copies.
+    // The database too (the snapshot's own copy), not the manifest, nor what a snapshot
+    // never copies.
     let (files, _) = snap::copy_dir(
         from,
         data,
-        &|n: &str, depth: usize| {
-            // (Voice's database in a snapshot is its consistent copy: put back.)
-            if depth == 0 {
-                n == MANIFEST
-            } else {
-                skipped(n, depth, false)
-            }
-        },
+        // (Voice's database in a snapshot is its consistent copy: put back.)
+        &|rel: &str| rel == MANIFEST || (rel != "site.redb" && skipped(rel, false)),
         None,
     )?;
     renew_after_restore(data)?;
@@ -387,7 +376,7 @@ mod tests {
 
     #[test]
     fn files_being_written_or_set_aside_are_left_out() {
-        let skipped = |n: &str| skipped(n, 0, false);
+        let skipped = |n: &str| skipped(n, false);
         assert!(skipped("site.redb"));
         assert!(skipped("mqtt.redb"));
         assert!(skipped("mqtt.json.123.0.abc.tmp"));
@@ -395,16 +384,21 @@ mod tests {
         assert!(skipped("mqtt.json.bad-1-2-3"));
         assert!(!skipped("mqtt.json"));
         assert!(!skipped("ca.key"));
+        // The key the sign-ins are sealed with stays with them.
+        assert!(!skipped("cloud.key"));
+        // What lies in this machine's work folders.
+        assert!(skipped("cloud/done.json"));
+        assert!(skipped("voice/rec-store/rclone.conf"));
     }
 
     /// Voice's open database is left to its consistent copy; closed, its file is copied.
     #[test]
     fn voice_database_left_to_its_copy_while_open() {
-        assert!(skipped("voice.redb", 1, true));
-        assert!(!skipped("voice.redb", 1, false));
-        assert!(!skipped("voice.redb", 0, true));
+        assert!(skipped("voice/voice.redb", true));
+        assert!(!skipped("voice/voice.redb", false));
+        assert!(!skipped("voice.redb", true));
         // Its copy's temporary file is never in a snapshot.
-        assert!(skipped("voice-backup-0123abcd.redb.part", 1, true));
+        assert!(skipped("voice/voice-backup-0123abcd.redb.part", true));
     }
 
     /// A folder whose database was moved into Postgres is refused, `replace` or not, and

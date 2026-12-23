@@ -14,6 +14,8 @@ export CARGO_TARGET_DIR=/target IDN_BUILD="$IDN_BUILD" IDN_BUILD_DATE="$IDN_BUIL
 # which doesn't load it itself, found none on a clean Debian 12).
 # $ORIGIN/lib too: the lab's handoff has the programs and lib/ in one folder.
 export RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib:\$ORIGIN/lib -C link-arg=-Wl,--disable-new-dtags"
+# The sources named as in every build (scripts/remap.sh), not by the container's folders.
+RUSTFLAGS+=" --remap-path-prefix=/cargo-home/registry/src=/cargo --remap-path-prefix=/src=/idn"
 # As package.sh: the GPU programs in a cargo run of their own (wgpu stays out of the rest).
 # Not here: the OBS plugin (it links each system's own OBS and FFmpeg).
 # The Site Manager (and the Node that runs one) with the Postgres store (idn-store.md

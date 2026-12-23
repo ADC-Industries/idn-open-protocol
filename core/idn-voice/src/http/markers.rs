@@ -5,7 +5,7 @@
 use super::recordings::{LIST_MAX, channel_id, handset_of};
 use super::{admin, asked_here, bad, err, not_here};
 use crate::Voice;
-use crate::store::{Message, Note, SosRecord};
+use crate::store::{Message, Note, SosFrom, SosRecord};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -56,14 +56,31 @@ fn sos_marker(r: &SosRecord) -> Value {
         "end_ms": r.ack_ms,
         "from": r.from,
         "from_id": r.from_id,
-        "handset": r.handset,
-        "handset_id": r.handset_id,
-        "driver": r.driver,
+        "handset": null,
+        "handset_id": null,
+        "driver": null,
+        "person": null,
+        "person_id": null,
         "last_ms": r.time_ms,
         "count": r.count,
         "position": r.position,
         "by": r.by,
     });
+    match &r.raised {
+        SosFrom::Handset {
+            handset_id,
+            handset,
+            driver,
+        } => {
+            m["handset"] = json!(handset);
+            m["handset_id"] = json!(handset_id);
+            m["driver"] = json!(driver);
+        }
+        SosFrom::Person { person_id, person } => {
+            m["person"] = json!(person);
+            m["person_id"] = json!(person_id);
+        }
+    }
     if !r.text.is_empty() {
         m["text"] = json!(r.text);
     }
@@ -129,7 +146,7 @@ pub(super) async fn list(
             for r in v.hub.store.sos_records(since, until).map_err(fail)? {
                 if handset
                     .as_ref()
-                    .is_none_or(|(id, _, _)| r.handset_id == *id)
+                    .is_none_or(|(id, _, _)| r.raised.handset_id() == Some(id.as_str()))
                 {
                     out.push((r.first_ms, format!("sos:{:020}", r.key), sos_marker(&r)));
                 }

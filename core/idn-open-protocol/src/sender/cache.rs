@@ -146,7 +146,9 @@ fn ring_numbers() -> usize {
 /// [`ring_numbers`] from the setting's text, if any.
 fn ring_numbers_from(v: Option<&str>) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(RING_NUMBERS, |n| n.clamp(RING_NUMBERS_MIN, RING_NUMBERS_MAX))
+        .map_or(RING_NUMBERS, |n| {
+            n.clamp(RING_NUMBERS_MIN, RING_NUMBERS_MAX)
+        })
 }
 
 impl MachineRings {
@@ -202,7 +204,8 @@ impl MachineRings {
 
     /// `f`'s picture in this output's picture ring for receivers on this machine (§E.26),
     /// written once however many receivers ask, and never after a newer one; a ring too
-    /// small for it is replaced by a larger one (a new generation, offered again).
+    /// small for it is replaced by a larger one (a new generation, offered again). Its
+    /// 16-bit planes go in beside the 8-bit ones while a receiver wants them.
     pub(super) fn picture(&self, f: &Arc<MediaFrame>) -> InRing {
         self.picture_by(f, None)
     }
@@ -224,13 +227,20 @@ impl MachineRings {
         if m.pictures_written.back().is_some_and(|e| e.0 > number) {
             return InRing::Stale;
         }
-        let need = if fill.is_some() {
+        let eight = if fill.is_some() {
             crate::machine::PIC_HEAD
                 + f.planes.iter().map(|p| p.width * p.height).sum::<usize>()
                 + f.metadata.as_deref().map_or(0, str::len)
         } else {
             crate::machine::picture_bytes(&f.planes, f.metadata.as_deref())
         };
+        // (Not when they would make it larger than a slot may be.)
+        let precise = f.precise.as_deref().map(Vec::as_slice).filter(|v| {
+            fill.is_none()
+                && m.precise_users > 0
+                && crate::machine::slot_can_hold(eight + crate::machine::precise_bytes(v))
+        });
+        let need = eight + precise.map_or(0, crate::machine::precise_bytes);
         if m.pic.as_ref().is_none_or(|r| !r.fits(need)) {
             let Ok(r) =
                 crate::machine::Ring::create("idn-machine-p", need, crate::machine::PIC_SLOTS)
@@ -248,7 +258,7 @@ impl MachineRings {
         #[cfg(not(feature = "gpu"))]
         let gpu = None;
         // Every reader takes it on the GPU: its samples aren't copied here at all.
-        let gpu_only = gpu.is_some() && m.cpu_takers == 0;
+        let gpu_only = gpu.is_some() && m.cpu_takers == 0 && precise.is_none();
         // No samples to write for those that read them here (a picture on the GPU only).
         if fill.is_none() && f.samples_missing() && !gpu_only {
             return InRing::No;
@@ -263,6 +273,8 @@ impl MachineRings {
             timecode: f.timecode,
             timestamp: f.timestamp,
             planes: &f.planes,
+            precise,
+            high_precision: f.precise.is_some(),
             metadata: f.metadata.as_deref(),
             gpu,
             gpu_only,
@@ -280,7 +292,18 @@ impl MachineRings {
             m.pictures_written.pop_front();
         }
         m.pictures_written.push_back((number, seq));
+        if precise.is_some() {
+            if m.precise_written.len() >= 8 {
+                m.precise_written.pop_front();
+            }
+            m.precise_written.push_back(seq);
+        }
         InRing::At(seq)
+    }
+
+    /// Whether picture `seq` of the ring, one of the last few, has its 16-bit planes there.
+    pub(super) fn has_precise(&self, seq: u64) -> bool {
+        self.rings.lock_ok().precise_written.contains(&seq)
     }
 
     /// `f`'s sound in this output's sound ring (§E.26), as [`picture`](Self::picture) does.

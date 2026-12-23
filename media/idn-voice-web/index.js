@@ -7,7 +7,7 @@ export { Emitter } from './src/events.js';
 export { LEVEL_DEFAULTS, levelGain, measureLevel, parsePeaks, peakOf } from './src/level.js';
 export { GAIN_MAX_DB, RECORDING_DEFAULTS, RecordingPlayer, mixGains } from './src/recording.js';
 export { SPEED_MAX, SPEED_MIN, Stretcher, stretch } from './src/stretch.js';
-export { RecordingTimeline, TIMELINE_DEFAULTS } from './src/timeline.js';
+export { RecordingTimeline, TIMELINE_DEFAULTS, markersQuery, recordingsQuery } from './src/timeline.js';
 export { TimeMap } from './src/timemap.js';
 export { Jitter } from './src/jitter.js';
 export { Mixer, StreamPlayer } from './src/player.js';

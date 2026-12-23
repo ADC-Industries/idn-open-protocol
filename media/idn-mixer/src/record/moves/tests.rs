@@ -51,6 +51,47 @@ fn a_change_patched_back_is_the_settings_after_it() {
     assert_eq!(change(&a, &a), None);
 }
 
+/// A change of channels and of a bus at once is one patch with both, and patches applied
+/// to settings give the same whether they set channels alone (those channels alone go
+/// through JSON) or more (the whole desk does).
+#[test]
+fn channels_and_the_rest_change_and_apply_alike() {
+    let a = Settings::new(8);
+    let mut b = a.clone();
+    b.channels[5].fader = -3.0;
+    b.channels[6].mute = true;
+    b.main.fader = -1.5;
+    let p = change(&a, &b).unwrap();
+    assert_eq!(p["channels"]["5"]["fader"], -3.0);
+    assert_eq!(p["channels"]["6"]["mute"], true);
+    assert_eq!(p["main"]["fader"], -1.5);
+    assert!(p["channels"].get("0").is_none());
+    let whole = |patches: &[Value]| {
+        let mut v = serde_json::to_value(&a).unwrap();
+        patches.iter().for_each(|p| apply(&mut v, p));
+        serde_json::from_value::<Settings>(v).unwrap()
+    };
+    let cases: [Vec<Value>; 4] = [
+        vec![
+            fader(0, 2, -9.0).set,
+            fader(1, 2, -8.0).set,
+            fader(2, 7, 1.0).set,
+        ],
+        vec![json!({"channels": {"1": {"mute": true}, "3": {"pan": 0.25}}})],
+        vec![fader(0, 2, -9.0).set, json!({"main": {"fader": -4.0}})],
+        // A channel the desk doesn't have: left out, either way.
+        vec![fader(0, 30, -9.0).set, fader(0, 1, -2.0).set],
+    ];
+    for patches in cases {
+        let mut s = a.clone();
+        apply_to(&mut s, &patches).unwrap();
+        assert_eq!(s, whole(&patches), "{patches:?}");
+    }
+    // A different number of channels: every channel is in the patch's reach again.
+    let c = Settings::new(4);
+    assert!(change(&a, &c).is_some());
+}
+
 /// What is not part of a mix makes no move: the X32, the headphones, solo.
 #[test]
 fn what_is_not_a_mix_makes_no_move() {

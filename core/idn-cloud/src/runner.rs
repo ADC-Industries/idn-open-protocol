@@ -10,22 +10,28 @@
 //!   a restore ([`Runner::restore`]), or a check of the copies ([`Runner::check`]). All
 //!   begin, are told apart, stop and end the same way; the last restore (or look) and the
 //!   last check are kept in the program's folder ([`RESTORE_FILE`], [`CHECK_FILE`]) and so
-//!   still told after a restart.
+//!   still told after a restart. So are, but for the keeping, the list of what a place given
+//!   with the call holds ([`Runner::sources`]) and a site's backup fetched from one
+//!   ([`Runner::site_backup`]), for a machine that has nothing yet.
+//!
+//! Every place is one of the program's storage locations ([`idn_storage::Storage`], the one
+//! of its folder), or opened as one: the copy and all jobs share a location's speed, tell its
+//! health how they went, and a change of the list is followed at once.
 //!
 //! While a restore runs the copy is held ([`crate::gate`]): it would copy a folder half
-//! restored. A look and a check only read, and run beside it (a check of all copies may
+//! restored. All others only read, and run beside it (a check of all copies may
 //! take days: held, no copy would be made meanwhile).
 //!
-//! Files in the program's folder, but for those: [`COPY_WORK`] (the copy's own),
-//! [`RESTORE_WORK`] and [`CHECK_WORK`] (made for one job, removed at its end).
+//! Files in the program's folder, but for those: [`COPY_WORK`] (the copy's own).
 
 use crate::asked::{Act, Asked};
 use crate::backup::{self, BeforeRun, Stopping};
 use crate::folders::{self, Folder, Parts};
 use crate::gate::Gate;
 use crate::restore::{self as engine, Ask, Host, Mode, Progress};
+use crate::sources::{self, Room, SourceCopy, Where};
 use crate::verify::{self, Only, Report};
-use crate::{Backup, Job, Plan, Speed};
+use crate::{Backup, Job, Plan, Storage};
 use idn_common::epoch::secs as now;
 use idn_common::sync::LockOk as _;
 use idn_library::server::LibraryServer;
@@ -37,10 +43,6 @@ use std::time::{Duration, Instant};
 
 /// The copy's working folder in the program's folder.
 pub const COPY_WORK: &str = "cloud";
-/// A restore's working folder there.
-pub const RESTORE_WORK: &str = "cloud-restore.tmp";
-/// A check's working folder there.
-pub const CHECK_WORK: &str = "cloud-verify.tmp";
 /// The last restore, or look at one, that ended.
 pub const RESTORE_FILE: &str = "cloud-backup-restore.json";
 /// The last check's report.
@@ -99,6 +101,9 @@ pub struct Timing {
     /// [`Runner::stop`] waits this long at most for what runs to end (5 s): a call to
     /// rclone under way may take longer, and then ends by itself.
     pub stop: Duration,
+    /// Bytes a restore leaves free on the disk here, unless it is asked with its own
+    /// ([`engine::KEEP_FREE`]).
+    pub keep_free: u64,
 }
 
 impl Default for Timing {
@@ -107,13 +112,14 @@ impl Default for Timing {
             look: Duration::from_secs(60),
             first: Duration::from_secs(5),
             stop: Duration::from_secs(5),
+            keep_free: engine::KEEP_FREE,
         }
     }
 }
 
 /// Which copy a restore brings back, and into what.
 pub struct Source {
-    /// Where the copy is: its remote, folder, machine and speed (not its jobs).
+    /// Where the copy is: its location, folder and machine (not its jobs).
     pub plan: Plan,
     /// The folder here, and what of it isn't copied.
     pub job: Job,
@@ -136,9 +142,11 @@ struct CopyHere {
     /// The last copy told to stop with none started after it, still ending: the next
     /// start waits for it.
     ending: Option<Stopping>,
-    /// The folders wanted with nothing to copy, each with why; the machine's folder.
+    /// The folders wanted with nothing to copy, each with why; the machine's folder, and the
+    /// location's id.
     notes: Vec<(String, String)>,
     machine: String,
+    location: String,
 }
 
 /// A job beside the copy.
@@ -146,11 +154,23 @@ struct CopyHere {
 enum What {
     Restore(Asked),
     Check(Only),
+    Sources,
+    SiteBackup,
 }
 
 impl What {
     fn is_restore(&self) -> bool {
         matches!(self, What::Restore(_))
+    }
+
+    /// Why another can't begin while it runs.
+    fn busy(&self) -> &'static str {
+        match self {
+            What::Restore(_) => "a restore, or a look at one, is already running here",
+            What::Check(_) => "a check of the copies is already running here",
+            What::Sources => "a list of the copies is being made here",
+            What::SiteBackup => "a site's backup is being fetched here",
+        }
     }
 }
 
@@ -159,7 +179,7 @@ impl What {
 struct At {
     /// A restore's: bytes fetched, the file on its way.
     restore: Progress,
-    /// A check's: copies done, copies found, the copy now.
+    /// A check's, and a list's: copies done, copies found, the copy now.
     check: (usize, usize, String),
 }
 
@@ -172,6 +192,8 @@ struct Running {
     stop: Arc<AtomicBool>,
     kept_plan: bool,
     at: Arc<Mutex<At>>,
+    /// The library a restore brings items back into.
+    library: Option<Arc<LibraryServer>>,
 }
 
 /// The one job at a time.
@@ -182,6 +204,8 @@ struct Slot {
     running: Option<Running>,
     last_restore: Value,
     last_check: Value,
+    /// The last list of copies: not kept over a restart.
+    last_sources: Value,
 }
 
 /// The looks: asked for (counted), or ended.
@@ -197,9 +221,7 @@ struct Inner {
     program: Arc<dyn Program>,
     timing: Timing,
     gate: Arc<Gate>,
-    /// The plan's speed, kept from one copy to the next: a change of it is taken by the
-    /// copy running.
-    speed: Arc<Speed>,
+    storage: Arc<Storage>,
     /// What is wanted read and followed by one thread at a time: an older answer never
     /// followed after a newer.
     following: Mutex<()>,
@@ -223,17 +245,28 @@ fn kept_value(file: &Path) -> Value {
 
 impl Runner {
     /// The cloud copy of `program`, whose folder is `dir`: nothing runs until
-    /// [`Runner::begin`] or a call that asks for something.
+    /// [`Runner::begin`] or a call that asks for something. Its places are the storage
+    /// locations of the same folder ([`Storage::at`]).
     pub fn new(dir: &Path, program: Arc<dyn Program>) -> Runner {
         Runner::with_timing(dir, program, Timing::default())
     }
 
     pub fn with_timing(dir: &Path, program: Arc<dyn Program>, timing: Timing) -> Runner {
+        let looks: Arc<(Mutex<Looks>, Condvar)> = Arc::default();
+        let storage = Storage::at(dir);
+        // (A changed location is another plan: followed at once.)
+        let poked = Arc::downgrade(&looks);
+        storage.locations().on_change(move || {
+            if let Some(l) = poked.upgrade() {
+                l.0.lock_ok().asked += 1;
+                l.1.notify_all();
+            }
+        });
         Runner(Arc::new(Inner {
             program,
             timing,
             gate: Arc::default(),
-            speed: Speed::new(""),
+            storage,
             following: Mutex::default(),
             copy: Mutex::default(),
             slot: Mutex::new(Slot {
@@ -242,13 +275,17 @@ impl Runner {
                 ..Default::default()
             }),
             ended: Condvar::new(),
-            looks: Arc::default(),
+            looks,
             dir: dir.to_owned(),
         }))
     }
 
-    /// Starts the looks at what is wanted ([`Timing`]); again: nothing more. What a job
-    /// the program ended under left in the working folders is removed first.
+    /// The storage locations its places are in.
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.0.storage
+    }
+
+    /// Starts the looks at what is wanted ([`Timing`]); again: nothing more.
     pub fn begin(&self) {
         {
             let mut l = self.0.looks.0.lock_ok();
@@ -256,11 +293,6 @@ impl Runner {
                 return;
             }
             l.begun = true;
-        }
-        if self.0.slot.lock_ok().running.is_none() {
-            for d in [RESTORE_WORK, CHECK_WORK] {
-                let _ = std::fs::remove_dir_all(self.0.dir.join(d));
-            }
         }
         let me = Arc::downgrade(&self.0);
         let looks = self.0.looks.clone();
@@ -363,13 +395,13 @@ impl Runner {
         let mut v = match &c.running {
             Some((_, b)) => b.status(),
             None if c.notes.is_empty() => return Value::Null,
-            None => json!({"program": "", "machine": c.machine, "jobs": []}),
+            None => json!({"location": c.location, "machine": c.machine, "jobs": []}),
         };
         if let Some(jobs) = v["jobs"].as_array_mut() {
             let notes = c.notes.iter().map(|(name, note)| {
-                json!({"name": name, "folder": "", "running": false, "last_ok": 0,
-                    "last_error": "", "failed_at": 0, "bytes": 0, "files": 0,
-                    "retry_at": 0, "warning": "", "note": note})
+                json!({"name": name, "folder": "", "running": false, "held": false,
+                    "last_ok": 0, "last_error": "", "location_failed": false, "failed_at": 0,
+                    "bytes": 0, "files": 0, "retry_at": 0, "warning": "", "note": note})
             });
             jobs.splice(0..0, notes);
         }
@@ -384,7 +416,7 @@ impl Runner {
             return Ok(());
         }
         let Source {
-            plan,
+            mut plan,
             job,
             library,
             kept_plan,
@@ -397,20 +429,25 @@ impl Runner {
             // (With the recordings being made, left as they are.)
             exclude.extend(engine::library_skips(l));
         }
+        // (What this machine still owes, and what it sent, stay its own: only the folder
+        // read is another's.)
+        if !asked.from.is_empty() {
+            plan.machine.clone_from(&asked.from);
+        }
         let ask = Ask {
             base: plan.job_path(&folder),
-            remote: plan.remote,
+            location: plan.location,
             target: job.source,
             exclude,
             mode: asked.act.mode().unwrap_or(Mode::Merge),
             as_of: asked.as_of.clone(),
-            limit: plan.limit,
             owed: Some(engine::owed_file(&self.0.dir, &job.name)),
         };
         let asked = asked.clone();
         let what = What::Restore(asked.clone());
+        let into = library.clone().filter(|_| asked.act != Act::Look);
         self.0
-            .start(what, kept_plan, move |me, started, stop, at| {
+            .start(what, kept_plan, into, move |me, started, stop, at| {
                 let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     me.restore(&asked, started, &ask, library.as_ref(), stop, at)
                 }))
@@ -428,22 +465,19 @@ impl Runner {
         Ok(())
     }
 
-    /// The copies in the remote of `plan` (those `only` names) checked: read back whole,
+    /// The copies in the location of `plan` (those `only` names) checked: read back whole,
     /// nothing written there ([`verify::verify`]). When it began. Refused while another job
     /// runs.
     pub fn check(&self, plan: &Plan, only: Only) -> Result<u64, String> {
-        let (remote, folder, limit) =
-            (plan.remote.clone(), plan.folder.clone(), plan.limit.clone());
+        let (location, folder) = (plan.location.clone(), plan.folder.clone());
         let what = What::Check(only.clone());
-        self.0.start(what, true, move |me, _, stop, at| {
-            let work = me.dir.join(CHECK_WORK);
+        let begun = self.0.start(what, true, None, move |me, _, stop, at| {
             me.program.log("cloud backup: a check of the copies began");
             let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 verify::verify(
-                    &work,
-                    &remote,
+                    &me.storage,
+                    &location,
                     &folder,
-                    &limit,
                     &only,
                     stop,
                     &mut |n, of, copy| at.lock_ok().check = (n, of, copy.to_owned()),
@@ -460,7 +494,105 @@ impl Runner {
                 me.program.checked(&report, &only);
             }
             last
-        })
+        })?;
+        Ok(begun.0)
+    }
+
+    /// The copies at `from` listed ([`sources::list`]), those `only` names: waited for
+    /// [`ANSWER_WAIT`] at most, then told by [`Runner::sources_state`]. Needs nothing
+    /// wanted and nothing copied here. Refused while another job runs.
+    pub fn sources(&self, from: Where, only: Only) -> Result<(), String> {
+        let what = What::Sources;
+        let begun = self
+            .0
+            .start(what, false, None, move |me, started, stop, at| {
+                let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sources::list(&me.storage, &from, &only, stop, &mut |n, of, copy| {
+                        at.lock_ok().check = (n, of, copy.to_owned());
+                    })
+                }));
+                let stopped = stop.load(Ordering::Relaxed);
+                let (copies, error) = match listed {
+                    Ok(Ok(l)) => (l, String::new()),
+                    // (A stop isn't an error.)
+                    Ok(Err(_)) if stopped => (Vec::new(), String::new()),
+                    Ok(Err(e)) => (Vec::new(), from.location.remote.hide(&e.to_string())),
+                    Err(_) => (Vec::new(), "the list ended on an internal error".into()),
+                };
+                json!({"started": started, "ended": now(), "stopped": stopped,
+                    "error": error,
+                    "copies": copies.iter().map(SourceCopy::to_json).collect::<Vec<_>>()})
+            })?;
+        self.0.wait_ended(begun.1, ANSWER_WAIT);
+        Ok(())
+    }
+
+    /// `{"running": null | {"started", "done", "of", "copy"}, "last": null | {"started",
+    /// "ended", "stopped", "error", "copies": each [`SourceCopy::to_json`]}}`: the last list only
+    /// since this program started.
+    pub fn sources_state(&self) -> Value {
+        let s = self.0.slot.lock_ok();
+        let running = s.running.as_ref().and_then(|r| {
+            let What::Sources = &r.what else {
+                return None;
+            };
+            let (done, of, copy) = r.at.lock_ok().check.clone();
+            Some(json!({"started": r.started, "done": done, "of": of, "copy": copy}))
+        });
+        json!({"running": running, "last": s.last_sources})
+    }
+
+    /// The list being made, or the fetch of a site's backup, told to stop, and waited for
+    /// `most` at most.
+    pub fn stop_sources(&self, most: Duration) {
+        self.0
+            .stop_job(most, |r| matches!(r.what, What::Sources | What::SiteBackup));
+    }
+
+    /// The newest backup (as of the end of the day `as_of`) in the copy of the Site Manager
+    /// whose folder is `machine` fetched into `into` ([`sources::site_backup`]): its file.
+    /// Waits for the end; refused while another job runs.
+    pub fn site_backup(
+        &self,
+        from: Where,
+        machine: &str,
+        as_of: Option<String>,
+        into: &Path,
+    ) -> Result<PathBuf, String> {
+        let (tell, told) = std::sync::mpsc::channel();
+        let (machine, into) = (machine.to_owned(), into.to_owned());
+        self.0
+            .start(What::SiteBackup, false, None, move |me, _, stop, _| {
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let as_of = as_of.as_deref();
+                    sources::site_backup(&me.storage, &from, &machine, as_of, &into, stop)
+                }));
+                let _ = tell.send(match got {
+                    Ok(r) => r.map_err(|e| from.location.remote.hide(&e.to_string())),
+                    Err(_) => Err("the fetch ended on an internal error".into()),
+                });
+                Value::Null
+            })?;
+        told.recv()
+            .unwrap_or_else(|_| Err("the fetch ended before its end".into()))
+    }
+
+    /// The items `ids` of the library being restored fetched before the others, in that
+    /// order (a second call's in place of the first's); how many of them still come. An
+    /// error names those the library doesn't list, and changes nothing.
+    pub fn restore_first(&self, ids: &[String]) -> Result<usize, String> {
+        let library = {
+            let s = self.0.slot.lock_ok();
+            let r = s
+                .running
+                .as_ref()
+                .filter(|r| r.what.is_restore())
+                .ok_or("no restore is running here")?;
+            r.library
+                .clone()
+                .ok_or("no library is being restored here")?
+        };
+        library.coming_first(ids)
     }
 
     /// The look or restore running told to stop, and waited for `most` at most. A check
@@ -488,7 +620,10 @@ impl Runner {
 
     /// `{"running": null | {"do", "job", "mode", "as_of", "started", "bytes", "file"},
     /// "last": null | {"do", "job", "mode", "as_of", "started", "ended", "stopped", "error",
-    /// "preview", "days", "done"}}`.
+    /// "preview", "days", "done"}}`; `"from"` and `"to"` too, where the restore was asked
+    /// with them. A library's restore, running or ended, also has `"items"`
+    /// ([`idn_library::ComingCounts::to_json`]); a look ended, `"room"`
+    /// ([`Room::to_json`]).
     pub fn restore_state(&self) -> Value {
         let s = self.0.slot.lock_ok();
         let running = s.running.as_ref().and_then(|r| {
@@ -499,6 +634,9 @@ impl Runner {
             let mut v = asked_json(a, r.started);
             v["bytes"] = json!(at.restore.bytes);
             v["file"] = json!(at.restore.file);
+            if let Some(l) = &r.library {
+                v["items"] = l.coming_counts().to_json();
+            }
             Some(v)
         });
         json!({"running": running, "last": s.last_restore})
@@ -570,12 +708,11 @@ impl Inner {
             (p.jobs, notes) = folders::wanted(self.program.folders(), &parts);
             p
         });
-        let machine = plan.as_ref().map(|p| p.machine.clone()).unwrap_or_default();
+        let (machine, location) = match &plan {
+            Some(p) => (p.machine.clone(), p.location.id.clone()),
+            None => Default::default(),
+        };
         let plan = plan.filter(|p| !p.jobs.is_empty());
-        // (A change of the speed alone is taken by the copy running: not started again.)
-        if let Some(p) = &plan {
-            self.speed.set_limit(&p.limit);
-        }
         let key = plan.as_ref().map(backup::start_key);
         let mut c = self.copy.lock_ok();
         // (Stopped meanwhile: nothing started.)
@@ -585,6 +722,7 @@ impl Inner {
         c.followed = true;
         c.notes = notes;
         c.machine = machine;
+        c.location = location;
         if c.running.as_ref().map(|(k, _)| k) == key.as_ref() {
             return;
         }
@@ -601,7 +739,7 @@ impl Inner {
                     self.dir.join(COPY_WORK),
                     p,
                     before_run(&self.dir),
-                    self.speed.clone(),
+                    self.storage.clone(),
                     self.gate.clone(),
                 );
                 c.running = Some((key, b));
@@ -612,23 +750,20 @@ impl Inner {
 
     /// `what` begun on a thread of its own: `work` (given when it began, its stop and where
     /// it says how far it is) does it, and gives what is said of it at its end. When it
-    /// began.
+    /// began, and its number.
     fn start(
         self: &Arc<Self>,
         what: What,
         kept_plan: bool,
-        work: impl FnOnce(&Inner, u64, &AtomicBool, &Mutex<At>) -> Value + Send + 'static,
-    ) -> Result<u64, String> {
+        library: Option<Arc<LibraryServer>>,
+        work: impl FnOnce(&Inner, u64, &Arc<AtomicBool>, &Mutex<At>) -> Value + Send + 'static,
+    ) -> Result<(u64, u64), String> {
         let mut s = self.slot.lock_ok();
         if s.stopped {
             return Err("the program is stopping".into());
         }
         if let Some(r) = &s.running {
-            return Err(if r.what.is_restore() {
-                "a restore, or a look at one, is already running here".into()
-            } else {
-                "a check of the copies is already running here".into()
-            });
+            return Err(r.what.busy().into());
         }
         s.rounds += 1;
         let running = Running {
@@ -638,6 +773,7 @@ impl Inner {
             stop: Arc::default(),
             kept_plan,
             at: Arc::default(),
+            library,
         };
         let (me, round, started) = (self.clone(), running.round, running.started);
         let (stop, at) = (running.stop.clone(), running.at.clone());
@@ -647,18 +783,19 @@ impl Inner {
             .spawn(move || {
                 let last = work(&me, started, &stop, &at);
                 let mut s = me.slot.lock_ok();
-                let restore = s.running.take_if(|r| r.round == round);
-                match restore {
-                    Some(r) if r.what.is_restore() => s.last_restore = last,
-                    Some(_) => s.last_check = last,
-                    None => {}
+                let ended = s.running.take_if(|r| r.round == round);
+                match ended.as_ref().map(|r| &r.what) {
+                    Some(What::Restore(_)) => s.last_restore = last,
+                    Some(What::Check(_)) => s.last_check = last,
+                    Some(What::Sources) => s.last_sources = last,
+                    Some(What::SiteBackup) | None => {}
                 }
                 drop(s);
                 me.ended.notify_all();
             })
             .map_err(|e| format!("it couldn't start: {e}"))?;
         s.running = Some(running);
-        Ok(started)
+        Ok((started, round))
     }
 
     /// The job running told to stop when it is one `which` says, and waited for.
@@ -703,22 +840,22 @@ impl Inner {
         started: u64,
         ask: &Ask,
         library: Option<&Arc<LibraryServer>>,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         at: &Mutex<At>,
     ) -> Value {
         let day = asked.as_of.as_deref().unwrap_or("now");
         let mut out = restore_json(asked, started);
-        let work = self.dir.join(RESTORE_WORK);
-        let _ = std::fs::remove_dir_all(&work);
+        let keep = asked.keep_free.unwrap_or(self.timing.keep_free);
         let result: std::io::Result<()> = match asked.act.mode() {
             None => {
                 self.program.log(&format!(
                     "cloud restore: a look at {} (as of {day}) begun",
                     asked.job
                 ));
-                engine::look(&work, ask, stop).map(|(preview, days)| {
+                engine::look(&self.storage, ask, stop).map(|(preview, days)| {
                     out["preview"] = preview.to_json();
                     out["days"] = json!(days);
+                    out["room"] = Room::of(&ask.target, preview.need(), keep).to_json();
                 })
             }
             Some(mode) => {
@@ -727,24 +864,28 @@ impl Inner {
                     asked.job,
                     mode.name()
                 ));
+                if let Some(l) = library {
+                    // (No counts of an earlier one told as this one's.)
+                    l.coming_clear();
+                }
                 // The copy held until the restore ends: one under way ends first.
                 let hold = self.gate.hold();
                 while !hold.idle(HOLD_LOOK) && !stop.load(Ordering::Relaxed) {}
                 let (in_library, plain);
                 let host: &dyn Host = match library {
                     Some(l) => {
-                        in_library = engine::LibraryHost::new(l, BY);
+                        in_library = engine::LibraryHost::new(l, BY).keeping_free(keep);
                         &in_library
                     }
                     None => {
-                        plain = engine::Plain::new(&ask.target);
+                        plain = engine::Plain::new(&ask.target).keeping_free(keep);
                         &plain
                     }
                 };
                 let done = if stop.load(Ordering::Relaxed) {
                     Err(std::io::ErrorKind::Interrupted.into())
                 } else {
-                    engine::run(&work, ask, host, stop, &mut |p: &Progress| {
+                    engine::run(&self.storage, ask, host, stop, &mut |p: &Progress| {
                         at.lock_ok().restore.clone_from(p);
                     })
                 };
@@ -755,14 +896,18 @@ impl Inner {
                 })
             }
         };
-        let _ = std::fs::remove_dir_all(&work);
+        if let Some(l) = library
+            && asked.act != Act::Look
+        {
+            out["items"] = l.coming_counts().to_json();
+        }
         let stopped = stop.load(Ordering::Relaxed) || out["stopped"] == true;
         out["stopped"] = json!(stopped);
         if let Err(e) = result
             // (A stop isn't an error.)
             && !stopped
         {
-            out["error"] = json!(ask.remote.hide(&e.to_string()));
+            out["error"] = json!(ask.location.remote.hide(&e.to_string()));
         }
         out["ended"] = json!(now());
         out
@@ -784,10 +929,16 @@ fn before_run(dir: &Path) -> BeforeRun {
     })
 }
 
-/// `{"do", "job", "mode", "as_of", "started"}`.
+/// `{"do", "job", "mode", "as_of", "started"}`, and `"from"`, `"to"` where asked with.
 fn asked_json(a: &Asked, started: u64) -> Value {
-    json!({"do": a.act.name(), "job": a.job, "mode": a.act.mode().map(Mode::name),
-        "as_of": a.as_of, "started": started})
+    let mut v = json!({"do": a.act.name(), "job": a.job, "mode": a.act.mode().map(Mode::name),
+        "as_of": a.as_of, "started": started});
+    for (k, x) in [("from", &a.from), ("to", &a.to)] {
+        if !x.is_empty() {
+            v[k] = json!(x);
+        }
+    }
+    v
 }
 
 /// What is said of a look or restore that ended, before its results.

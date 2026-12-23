@@ -46,13 +46,16 @@ pub mod talk {
     pub const TAKEN: &str = "taken";
     /// The talker left the channel.
     pub const LEFT: &str = "left";
-    /// The handset's driver changed.
+    /// Who may be, or talk, in the channel changed; or the person's assignment did (a
+    /// person the site's program signed in: a handset's says [`DRIVER_CHANGED`]).
+    pub const ACCESS_CHANGED: &str = "access changed";
+    /// The handset's driver, or their assignment, changed.
     pub const DRIVER_CHANGED: &str = "driver changed";
     /// The handset's talk in the channel was switched off.
     pub const TALK_OFF: &str = "talk switched off";
 
     /// Every reason above.
-    pub const ALL: [&str; 11] = [
+    pub const ALL: [&str; 12] = [
         RELEASED,
         REPLACED,
         NEW_RECORDING,
@@ -62,6 +65,7 @@ pub mod talk {
         TOO_LONG,
         TAKEN,
         LEFT,
+        ACCESS_CHANGED,
         DRIVER_CHANGED,
         TALK_OFF,
     ];
@@ -93,7 +97,10 @@ mod tests {
             }
         }
         let resumable: Vec<&str> = bye::ALL.into_iter().filter(|w| bye::resumable(w)).collect();
-        assert_eq!(resumable, [bye::BEHIND, bye::RESUMED_ELSEWHERE, bye::QUIC_OFF]);
+        assert_eq!(
+            resumable,
+            [bye::BEHIND, bye::RESUMED_ELSEWHERE, bye::QUIC_OFF]
+        );
         assert!(!bye::resumable("this handset was revoked"));
         for w in talk::ALL {
             assert!(!(talk::own(w) && talk::interrupted(w)), "{w}");

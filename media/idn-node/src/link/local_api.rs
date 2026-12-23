@@ -27,6 +27,11 @@
 //!   settings given, one table or more, the rest of the document kept), `PUT
 //!   /settings/files/{name}/enabled` `{"enabled": bool}` (a module file on or off),
 //!   `GET /settings/backup`, `POST /settings/restore`, `PUT|DELETE /secrets/{name}`
+//! - the storage locations ([`crate::storage`]): `GET /storage/locations`, `POST
+//!   /storage/locations` (one added), `PUT|DELETE /storage/locations/{id}`, `POST
+//!   /storage/locations/{id}/test`, `POST /storage/recovery_export` `{"passphrase"}`,
+//!   `POST /storage/live` `{"mode", "limit"?, "lift_after_s"?}`; in a site the list is the
+//!   site's: looked at and tested here, changed at its Site Manager
 //!
 //! No pages: the application that carries the Node shows its state and settings.
 //!
@@ -129,6 +134,15 @@ pub fn router_with(
         .route("/settings/backup", get(settings_backup))
         .route("/settings/restore", post(settings_restore))
         .route("/secrets/{name}", put(secret_put).delete(secret_delete))
+        // The storage locations (crate::storage).
+        .route("/storage/locations", get(storage_list).post(storage_add))
+        .route(
+            "/storage/locations/{id}",
+            put(storage_change).delete(storage_remove),
+        )
+        .route("/storage/locations/{id}/test", post(storage_test))
+        .route("/storage/recovery_export", post(storage_recovery))
+        .route("/storage/live", post(storage_live))
         // The application carrying IDN here (idn-node.md §N.12.4), read only: its command
         // runs as the Node's account, so it is registered by root / an administrator with
         // `idn-node update carrier` (the file), never through this API.
@@ -937,6 +951,62 @@ async fn stream_ws(
         },
     };
     crate::link::streams_ws::websocket(api.node.clone(), service, class, ws).await
+}
+
+// ---- the storage locations (crate::storage)
+
+/// `f` run on this machine's storage locations, off the async threads (a disk, a remote);
+/// `in_site`: whether the machine is in a site.
+async fn storage_do(
+    api: Api,
+    f: impl FnOnce(&Arc<crate::storage::NodeStorage>, bool) -> std::io::Result<serde_json::Value>
+    + Send
+    + 'static,
+) -> Response {
+    let sup = match settings_sup(&api) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let in_site = api.node.status().site.is_some();
+    let r = tokio::task::spawn_blocking(move || f(sup.storage(), in_site))
+        .await
+        .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn storage_list(State(api): State<Api>) -> Response {
+    storage_do(api, |s, _| Ok(s.locations().list_json())).await
+}
+
+async fn storage_add(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
+    storage_do(api, move |s, in_site| s.add(&v, in_site)).await
+}
+
+async fn storage_change(
+    State(api): State<Api>,
+    Path(id): Path<String>,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
+    storage_do(api, move |s, in_site| s.change(&id, &v, in_site)).await
+}
+
+async fn storage_remove(State(api): State<Api>, Path(id): Path<String>) -> Response {
+    storage_do(api, move |s, _| s.remove(&id)).await
+}
+
+async fn storage_test(State(api): State<Api>, Path(id): Path<String>) -> Response {
+    storage_do(api, move |s, _| s.test(&id)).await
+}
+
+async fn storage_recovery(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
+    storage_do(api, move |s, in_site| s.recovery_export(&v, in_site)).await
+}
+
+async fn storage_live(State(api): State<Api>, Json(v): Json<serde_json::Value>) -> Response {
+    storage_do(api, move |s, in_site| s.live(&v, in_site)).await
 }
 
 // ---- the carrier (idn-node.md §N.12)

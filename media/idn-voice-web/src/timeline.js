@@ -82,6 +82,47 @@ function names(list) {
   return s;
 }
 
+/** `{since_ms, until_ms, limit, before_id}` as a URL's query, what isn't a number left out. */
+function apiQuery({ sinceMs, untilMs, limit, beforeId } = {}) {
+  const p = new URLSearchParams();
+  // (The API takes whole numbers: the range is never made smaller.)
+  if (Number.isFinite(sinceMs)) p.set('since_ms', String(Math.floor(sinceMs)));
+  if (Number.isFinite(untilMs)) p.set('until_ms', String(Math.ceil(untilMs)));
+  if (Number.isFinite(limit)) p.set('limit', String(Math.floor(limit)));
+  if (Number.isFinite(beforeId)) p.set('before_id', String(beforeId));
+  return p;
+}
+
+/**
+ * What `list` was asked (`{sinceMs, untilMs, limit, beforeId}`) as the query of
+ * `GET BASE/api/recordings` (`since_ms`, `until_ms`, `limit`, `before_id`).
+ */
+export function recordingsQuery(q) {
+  return apiQuery(q);
+}
+
+/**
+ * What `markers` was asked (`{sinceMs, untilMs}`, and a `limit` of the page's) as the
+ * query of `GET BASE/api/markers` (`since_ms`, `until_ms`, `limit`).
+ */
+export function markersQuery(q) {
+  return apiQuery({ ...q, beforeId: undefined });
+}
+
+/**
+ * A marker with its times as `atMs` and `endMs`, given so or as the API writes them
+ * (`at_ms`, `end_ms`); null for one with no usable time.
+ */
+function markerOf(m) {
+  if (!m || typeof m !== 'object') return null;
+  if (Number.isFinite(m.atMs) && (Number.isFinite(m.endMs) || !Number.isFinite(m.end_ms))) return m;
+  const atMs = Number.isFinite(m.atMs) ? m.atMs : m.at_ms;
+  if (!Number.isFinite(atMs)) return null;
+  const out = { ...m, atMs };
+  if (!Number.isFinite(m.endMs) && Number.isFinite(m.end_ms)) out.endMs = m.end_ms;
+  return out;
+}
+
 function markerKey(m) {
   return m.id !== undefined && m.id !== null ? `id:${m.id}` : `${m.kind}:${m.atMs}`;
 }
@@ -149,6 +190,7 @@ export class RecordingTimeline extends Emitter {
     this._live = false;
     this._newestStartSeen = 0;
     this._markersUntil = 0;
+    this._markerTold = false;
     this._lastPosClock = -Infinity;
     this._lastSchedClock = -Infinity;
     this._closed = false;
@@ -542,7 +584,21 @@ export class RecordingTimeline extends Emitter {
     if (!this._markersFn) return [];
     const got = await this._markersFn({ sinceMs, untilMs });
     if (!Array.isArray(got)) throw new TypeError('markers() gave no array');
-    return got.filter((m) => m && Number.isFinite(m.atMs));
+    const out = [];
+    let ignored = 0;
+    let first;
+    for (const m of got) {
+      const mk = markerOf(m);
+      if (mk) out.push(mk);
+      else if (ignored++ === 0) first = m;
+    }
+    // (Once a load: a poll every few seconds would say it again and again.)
+    if (ignored && !this._markerTold) {
+      this._markerTold = true;
+      const what = `${ignored} marker${ignored === 1 ? '' : 's'} without a time left out: atMs (or at_ms) must be a number`;
+      this.emit('error', new VoiceError(what, 'marker-ignored', { marker: first, count: ignored }));
+    }
+    return out;
   }
 
   _addMarkers(list) {
@@ -569,6 +625,7 @@ export class RecordingTimeline extends Emitter {
       throw new RangeError('load needs sinceMs before untilMs');
     }
     const seq = ++this._loadSeq;
+    this._markerTold = false;
     let entries;
     try {
       entries = await this._listAll(sinceMs, untilMs);
